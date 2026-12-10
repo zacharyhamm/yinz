@@ -566,6 +566,7 @@ mod apply;
 mod override_floating;
 mod override_retain;
 mod override_tiled;
+mod pane_render_report;
 mod reapply;
 mod rejection;
 

@@ -1054,6 +1054,9 @@ pub struct Output {
     styled_underlines: bool,
     osc8_hyperlinks: bool,
     pane_render_report: PaneRenderReport,
+    /// Whether `add_pane_contents` builds the plugin pane render report. Off by default: the
+    /// report is built only while a plugin subscribes to it.
+    collect_pane_render_report: bool,
     /// Record consumed output only for the client the watchers follow.
     pub pane_change_client: Option<ClientId>,
     pub rendered_pane_contents: HashSet<PaneId>,
@@ -1890,14 +1893,23 @@ impl Output {
             .map(|s| s.cursor_is_visible(cursor_x, cursor_y, z_index))
             .unwrap_or(true)
     }
+    /// Turn building the plugin pane render report on or off for later `add_pane_contents` calls.
+    pub fn set_collect_pane_render_report(&mut self, collect: bool) {
+        self.collect_pane_render_report = collect;
+    }
+    /// Record a pane's contents for the plugin pane render report. `pane_contents` runs only when
+    /// collection is on and the pane has recipients, so callers pay nothing otherwise.
     pub fn add_pane_contents(
         &mut self,
         client_ids: &[ClientId],
         pane_id: PaneId,
-        pane_contents: PaneContents,
+        pane_contents: impl FnOnce() -> PaneContents,
     ) {
+        if !self.collect_pane_render_report || client_ids.is_empty() {
+            return;
+        }
         self.pane_render_report
-            .add_pane_contents(client_ids, pane_id, pane_contents);
+            .add_pane_contents(client_ids, pane_id, pane_contents());
     }
     pub fn drain_pane_render_report(&mut self) -> PaneRenderReport {
         let empty_pane_render_report = PaneRenderReport::default();

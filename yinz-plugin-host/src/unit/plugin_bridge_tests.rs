@@ -10580,3 +10580,88 @@ fn attachment_generation_shared_render_starts_empty_and_keeps_deferred_prints_an
         "fresh-late-done"
     );
 }
+
+const SUBSCRIBES_TO_PANE_RENDER_REPORT: &str = r#"
+(define (load config) (yinz-command (hash "Subscribe" (list "PaneRenderReport"))))
+(define (update event) #f)
+"#;
+
+fn pane_render_gate_messages(test: &TestBridge) -> Vec<bool> {
+    test.receiver::<ScreenInstruction>()
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::SetPluginPaneRenderReportWanted(wanted) => Some(wanted),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pane_render_report_gate_follows_subscribers_and_forgets_history_on_close() {
+    use yinz_types::{data::PaneId, internal_ids::TerminalId};
+
+    let mut test = TestBridge::new();
+    let plugin = PluginId::new(1);
+    let client = ClientId::new(1);
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
+
+    assert!(!test.bridge.sync_pane_render_report_gate());
+    assert_eq!(
+        pane_render_gate_messages(&test),
+        Vec::<bool>::new(),
+        "the screen starts with the gate closed, so nothing is said"
+    );
+
+    let context = test.context(1, client.get(), SUBSCRIBES_TO_PANE_RENDER_REPORT);
+    test.load(context).unwrap();
+    assert!(test.bridge.sync_pane_render_report_gate());
+    assert!(test.bridge.sync_pane_render_report_gate());
+    assert_eq!(
+        pane_render_gate_messages(&test),
+        [true],
+        "the screen is told once"
+    );
+
+    let mut report = PaneRenderReport::default();
+    report.add_pane_contents(
+        &[client],
+        pane,
+        PaneContents {
+            viewport: vec!["kept".into()],
+            ..Default::default()
+        },
+    );
+    test.bridge
+        .handle_pane_render_report(report.clone(), shutdown.clone())
+        .unwrap();
+    assert_eq!(
+        test.bridge.previous_pane_render_report.as_ref(),
+        Some(&report)
+    );
+
+    // An unsubscribe does not tell the plugin thread; the next sync notices.
+    let (_, subscriptions) = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin_and_subscriptions(plugin, client)
+        .unwrap();
+    subscriptions
+        .lock()
+        .unwrap()
+        .remove(&EventType::PaneRenderReport);
+    assert!(!test.bridge.sync_pane_render_report_gate());
+    assert_eq!(pane_render_gate_messages(&test), [false]);
+    assert_eq!(
+        test.bridge.previous_pane_render_report, None,
+        "closing forgets the history, so the next subscriber's first report is complete"
+    );
+    assert_eq!(
+        test.bridge
+            .get_changed_panes_per_client(&report.all_pane_contents, None),
+        report.all_pane_contents,
+    );
+    test.bridge.unload_plugin(plugin).unwrap();
+}

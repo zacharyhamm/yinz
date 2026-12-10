@@ -902,10 +902,12 @@ fn subscriber_full_close_sequence() {
 
 #[test]
 fn delivery_path_a_and_b_produce_same_content() {
-    for attached in [true, false] {
+    // Path A, the plugin report, exists only while a plugin wants one; path B reads panes.
+    for (attached, plugin_wants_report) in [(true, true), (true, false), (false, false)] {
         let (mut screen, messages) =
             create_new_screen_with_message_capture(Size { cols: 60, rows: 6 });
         new_tab(&mut screen, 1, TabId::new(0));
+        screen.core.plugin_pane_render_report_wanted = plugin_wants_report;
         screen
             .core
             .tabs
@@ -966,16 +968,26 @@ fn delivery_path_a_and_b_produce_same_content() {
             );
         }
 
-        // Exercise the real render dispatch: a report with a regular client, direct pane
-        // queries after detach. Both must deliver the literal input to the right subscriber.
+        // Exercise the real render dispatch: a report with a regular client while a plugin
+        // wants it, direct pane queries otherwise. Both must deliver the literal input to the
+        // right subscriber.
+        let case = format!("attached={attached} plugin_wants_report={plugin_wants_report}");
+        SUBSCRIBER_SNAPSHOT_READS.with_borrow_mut(Vec::clear);
         screen.render_to_clients().unwrap();
-        assert_eq!(*messages.lock().unwrap(), expected, "attached={attached}");
+        assert_eq!(*messages.lock().unwrap(), expected, "{case}");
+        let direct_reads = SUBSCRIBER_SNAPSHOT_READS.with_borrow_mut(std::mem::take);
+        assert_eq!(
+            direct_reads.is_empty(),
+            attached && plugin_wants_report,
+            "subscribers read the plugin report when there is one, and the panes otherwise: \
+             {case}, {direct_reads:?}"
+        );
 
         screen.render_to_clients().unwrap();
         assert_eq!(
             *messages.lock().unwrap(),
             expected,
-            "unchanged output must not be delivered twice; attached={attached}"
+            "unchanged output must not be delivered twice; {case}"
         );
     }
 }
@@ -1514,4 +1526,106 @@ fn pane_output_uses_subscriber_generations_and_cleans_up_each_client() {
     }
     expected.sort();
     assert_eq!(deliveries, expected);
+}
+
+/// Pane render reports sent to the plugin thread by one render.
+fn pane_render_reports_sent(
+    receiver: &channels::Receiver<(PluginInstruction, ErrorContext)>,
+) -> Vec<yinz_types::data::PaneRenderReport> {
+    receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::PaneRenderReport(report) => Some(report),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pane_render_report_is_built_and_sent_only_while_a_plugin_wants_it() {
+    let (mut screen, messages) = create_new_screen_with_message_capture(Size { cols: 60, rows: 6 });
+    new_tab(&mut screen, 1, TabId::new(0));
+    let (to_plugin, plugin_receiver) = channels::unbounded();
+    screen
+        .core
+        .bus
+        .senders
+        .replace_to_plugin(SenderWithContext::new(to_plugin));
+    let (to_background_jobs, background_jobs) = channels::unbounded();
+    screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(to_background_jobs));
+    let pane = yinz_types::data::PaneId::Terminal(TERMINAL_1);
+    let subscriber = ClientId::new(100);
+    screen.subscribe_to_pane_renders(subscriber, vec![pane], None, false);
+    let write = |screen: &mut Screen, text: &str| {
+        screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(0))
+            .unwrap()
+            .handle_pty_bytes(TERMINAL_1, format!("\r\n{text}").into_bytes())
+            .unwrap();
+        // As `Screen::handle_pty_bytes` does.
+        screen.mark_subscriber_pane_dirty(pane);
+    };
+    let delivered = |text: &str| {
+        messages
+            .lock()
+            .unwrap()
+            .get(&subscriber)
+            .into_iter()
+            .flatten()
+            .any(|message| {
+                matches!(message,
+                ServerToClientMsg::PaneRenderUpdate { viewport, is_initial: false, .. }
+                    if viewport.iter().any(|line| line == text))
+            })
+    };
+
+    write(&mut screen, "while nobody wants a report");
+    screen.render_to_clients().unwrap();
+    assert!(
+        pane_render_reports_sent(&plugin_receiver).is_empty(),
+        "no report is sent while no plugin subscribes"
+    );
+    assert!(
+        delivered("while nobody wants a report"),
+        "`yinz subscribe` clients still hear changes"
+    );
+
+    background_jobs.try_iter().for_each(drop);
+    screen.set_plugin_pane_render_report_wanted(true).unwrap();
+    assert!(
+        background_jobs
+            .try_iter()
+            .any(|(job, _)| matches!(job, BackgroundJob::RenderToClients)),
+        "a new subscriber's report is rendered without waiting for pane output"
+    );
+    screen.set_plugin_pane_render_report_wanted(true).unwrap();
+    assert!(
+        !background_jobs
+            .try_iter()
+            .any(|(job, _)| matches!(job, BackgroundJob::RenderToClients)),
+        "only opening the gate schedules a render"
+    );
+    screen.render_to_clients().unwrap();
+    let reports = pane_render_reports_sent(&plugin_receiver);
+    assert_eq!(reports.len(), 1);
+    let client_panes = &reports[0].all_pane_contents[&ClientId::new(1)];
+    assert!(
+        client_panes[&pane]
+            .viewport
+            .iter()
+            .any(|line| line == "while nobody wants a report"),
+        "the first report covers the panes as they stand: {client_panes:?}"
+    );
+
+    screen.set_plugin_pane_render_report_wanted(false).unwrap();
+    write(&mut screen, "after the last subscriber left");
+    screen.render_to_clients().unwrap();
+    assert!(pane_render_reports_sent(&plugin_receiver).is_empty());
+    assert!(
+        delivered("after the last subscriber left"),
+        "{:#?}",
+        messages.lock().unwrap().get(&subscriber)
+    );
 }

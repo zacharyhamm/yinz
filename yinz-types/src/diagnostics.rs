@@ -368,6 +368,7 @@ pub enum ScreenContext {
     AgentEventProjects,
     SubscribeAgentEvents,
     SetCliEventSubscribersPresent,
+    SetPluginPaneRenderReportWanted,
     // Pane-targeting CLI variants
     ScrollUpWithPaneId,
     ScrollDownWithPaneId,

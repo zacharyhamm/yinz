@@ -181,6 +181,9 @@ pub struct PluginBridge {
     keybinds: HashMap<ClientId, Keybinds>,
     base_modes: HashMap<ClientId, InputMode>,
     previous_pane_render_report: Option<PaneRenderReport>,
+    /// Whether the screen was last told that a plugin subscribes to `PaneRenderReport`. The
+    /// screen builds and sends the per-frame report only while this is set.
+    pane_render_report_wanted: bool,
     /// The last `HostTerminalThemeChanged` broadcast to every plugin, replayed
     /// to a plugin that subscribes to it after the fact so it does not wait
     /// for the next host report to learn the session's hue.
@@ -366,6 +369,7 @@ impl PluginBridge {
             keybinds: HashMap::new(),
             base_modes: HashMap::new(),
             previous_pane_render_report: None,
+            pane_render_report_wanted: false,
             last_host_terminal_theme_mode: None,
             last_session_save_time: Arc::new(Mutex::new(None)),
             plugin_aliases: Arc::new(Mutex::new(plugin_aliases)),
@@ -1766,6 +1770,74 @@ impl PluginBridge {
             }
         }
         result
+    }
+
+    /// Tell the screen whether any running plugin subscribes to `PaneRenderReport`, if that
+    /// changed since it was last told, and return the answer.
+    ///
+    /// Called after every subscription the plugin thread hears about, which opens the gate
+    /// promptly, and before every report, which closes it after unsubscribes, unloads, reloads
+    /// and crashes that the plugin thread is not told about. Closing forgets the comparison
+    /// history, so the next subscriber's first report covers every pane.
+    pub fn sync_pane_render_report_gate(&mut self) -> bool {
+        // Collected before any subscription set is locked: the same lock order as
+        // `update_plugins`.
+        let instances = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .running_plugins_and_subscriptions();
+        let wanted = instances.iter().any(|(_, _, _, subscriptions)| {
+            subscriptions
+                .lock()
+                .unwrap()
+                .contains(&EventType::PaneRenderReport)
+        });
+        if wanted != self.pane_render_report_wanted {
+            self.pane_render_report_wanted = wanted;
+            if !wanted {
+                self.previous_pane_render_report = None;
+            }
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetPluginPaneRenderReportWanted(wanted));
+        }
+        wanted
+    }
+
+    /// Give a plugin that just subscribed to `PaneRenderReport` the panes as last reported, so
+    /// its first event is complete even though later reports only carry what changed. Nothing
+    /// is sent when no report was kept: the next report is then complete for everyone.
+    pub fn send_pane_render_history_to_plugin(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        let Some(history) = self.previous_pane_render_report.as_ref() else {
+            return Ok(());
+        };
+        // A shared plugin acts for every client; any other instance only sees its own.
+        let plugin_is_shared = self.plugin_is_shared(&plugin_id);
+        let updates: Vec<_> = history
+            .all_pane_contents
+            .iter()
+            .filter(|(client, panes)| {
+                (plugin_is_shared || **client == client_id) && !panes.is_empty()
+            })
+            .map(|(client, panes)| {
+                (
+                    Some(plugin_id),
+                    Some(*client),
+                    Event::PaneRenderReport(panes.clone()),
+                )
+            })
+            .collect();
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.update_plugins(updates, shutdown_sender)
+            .context("send pane render history to a new subscriber")
     }
 
     pub fn handle_pane_render_report(

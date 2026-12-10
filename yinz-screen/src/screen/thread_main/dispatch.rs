@@ -2006,6 +2006,9 @@ pub(super) fn dispatch(
                 screen.log_and_report_session_state()?;
             }
         },
+        ScreenInstruction::SetPluginPaneRenderReportWanted(wanted) => {
+            screen.set_plugin_pane_render_report_wanted(wanted)?;
+        },
         ScreenInstruction::UpdateBackgroundPluginSubscriptions(
             plugin_id,
             client_id,

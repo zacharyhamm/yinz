@@ -735,6 +735,10 @@ interface ConfigurationSetting {name: string; label: string; kind: string; choic
 interface ConfigurationSnapshot {action_children: Record<string, ConfigurationNode[]>; action_properties: Record<string, Record<string, string | number | boolean>>; section_timing: Record<string, string>; sections: string[]; templates: Record<string, ConfigurationNode[]>; actions: ConfigurationNode[]; revision: string; catalog: ConfigurationSetting[]; saved: ConfigurationNode[]; clients: Record<string, ConfigurationNode[]>; overrides: ConfigurationPatch[]; notice: string;}
 ```
 
+`PaneRenderReport` is built only while a plugin subscribes to it. A plugin's first event after it subscribes
+covers every pane, as of the latest report. Later events carry only the panes whose viewport, selection or
+cursor changed.
+
 `SetProjectContext` replaces the registered project names, pane assignments, and
 optional map of project names to saved sources. Omitted sources default to an empty
 map. The project picker shows each source as secondary literal text, with `Current`

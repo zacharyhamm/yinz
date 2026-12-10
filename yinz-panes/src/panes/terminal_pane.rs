@@ -2376,6 +2376,8 @@ impl Pane for TerminalPane {
         get_full_scrollback: bool,
         max_scrollback_lines: Option<usize>,
     ) -> PaneContents {
+        #[cfg(test)]
+        PANE_CONTENTS_READS.set(PANE_CONTENTS_READS.get() + 1);
         self.grid
             .pane_contents(get_full_scrollback, max_scrollback_lines)
     }
@@ -2388,6 +2390,13 @@ impl Pane for TerminalPane {
         self.grid
             .pane_contents_with_ansi(get_full_scrollback, max_scrollback_lines)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read a terminal pane's plain-text contents. Lets render-path
+    /// tests prove that no contents are built when nothing will consume them.
+    pub(crate) static PANE_CONTENTS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The agent record a pane starts with: an explicitly marked plugin or direct CLI launch.

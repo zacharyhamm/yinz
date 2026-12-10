@@ -1077,6 +1077,9 @@ pub enum ScreenInstruction {
     AgentEventProjects(u64, AgentEventProjectMemberships),
     SubscribeAgentEvents(ClientId, yinz_ipc::ipc::EventSubscription),
     SetCliEventSubscribersPresent(bool),
+    /// Whether a running plugin subscribes to `PaneRenderReport`, so the screen builds and sends
+    /// the per-frame report. Set by the plugin thread, which keeps the subscriptions.
+    SetPluginPaneRenderReportWanted(bool),
     AgentControl(yinz_types::agent::control::AgentRequest, ClientId),
     AgentControlReply(
         yinz_types::agent::control::AgentRequest,

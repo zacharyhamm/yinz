@@ -1521,3 +1521,136 @@ fn a_headless_load_failure_is_toasted_once() {
     assert_eq!(toasts, 1, "{:?}", session.logged());
     assert!(added(&log, failing).is_empty());
 }
+
+/// Says, as a tab name, what each `PaneRenderReport` it hears holds for two terminals ("-" for a
+/// pane the event leaves out), and unsubscribes on any `CustomMessage`. It subscribes only once
+/// its permissions are granted, so no report can reach it before it may read one. `NAME` tells
+/// two copies apart. It declares a pane: unsubscribing then does not tell the plugin thread.
+const PANE_RENDER_SUBSCRIBER: &str = r#"
+(yinz-declare-pane)
+(define (line panes key)
+  (if (hash-contains? panes key) (car (hash-ref (hash-ref panes key) "viewport")) "-"))
+(define (say text) (yinz-command (hash "RenameTabWithId" (list 1 (string-append "NAME " text)))))
+(define (load config)
+  (yinz-then (yinz-wait-for-permissions (list "ReadPaneContents" "ChangeApplicationState"))
+    (lambda (ignored) (yinz-command (hash "Subscribe" (list "PaneRenderReport" "CustomMessage"))))))
+(define (update event)
+  (when (and (hash? event) (hash-contains? event "PaneRenderReport"))
+    (let ((panes (hash-ref event "PaneRenderReport")))
+      (say (string-append "t1=" (line panes "terminal_1") " t2=" (line panes "terminal_2")))))
+  (when (and (hash? event) (hash-contains? event "CustomMessage"))
+    (yinz-command (hash "Unsubscribe" (list "PaneRenderReport")))
+    (say "unsubscribed"))
+  #f)
+(define (render rows cols) "")
+"#;
+
+fn pane_render_report(t1: &str, t2: &str) -> PluginInstruction {
+    let mut report = yinz_types::data::PaneRenderReport::default();
+    for (id, line) in [(1, t1), (2, t2)] {
+        report.add_pane_contents(
+            &[CLIENT],
+            PaneId::Terminal(TerminalId::new(id)),
+            yinz_types::data::PaneContents {
+                viewport: vec![line.to_owned()],
+                ..Default::default()
+            },
+        );
+    }
+    PluginInstruction::PaneRenderReport(report)
+}
+
+fn tab_names(log: &[ScreenInstruction]) -> Vec<String> {
+    log.iter()
+        .filter_map(|instruction| match instruction {
+            ScreenInstruction::RenameTabWithId(_, name, _) => {
+                Some(String::from_utf8_lossy(name).into_owned())
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn pane_render_gate(log: &[ScreenInstruction]) -> Vec<bool> {
+    log.iter()
+        .filter_map(|instruction| match instruction {
+            ScreenInstruction::SetPluginPaneRenderReportWanted(wanted) => Some(*wanted),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Through the real plugin thread: a subscription opens the screen's report gate, reports reach
+/// subscribers as a complete first event and then as changes, a later subscriber's first event is
+/// complete too, and once nobody subscribes the next report closes the gate and is dropped.
+#[test]
+#[serial(plugin_tests)]
+fn pane_render_reports_follow_the_plugin_subscription_gate() {
+    let session = Session::new();
+    let (first, second) = (PluginId::new(0), PluginId::new(1));
+    let named = |name: &str, text: &str| {
+        let wanted = format!("{name} {text}");
+        move |i: &ScreenInstruction| tab_names(std::slice::from_ref(i)) == [wanted.clone()]
+    };
+
+    answer(session.launch(session.write(
+        "first.scm",
+        &PANE_RENDER_SUBSCRIBER.replace("NAME", "first"),
+    )));
+    session.wait_for("the gate opening for the first subscriber", |i| {
+        pane_render_gate(std::slice::from_ref(i)) == [true]
+    });
+
+    session
+        .sender
+        .send(pane_render_report("one", "two"))
+        .unwrap();
+    session.wait_for("a complete first report", named("first", "t1=one t2=two"));
+    session
+        .sender
+        .send(pane_render_report("uno", "two"))
+        .unwrap();
+    session.wait_for("only the changed pane", named("first", "t1=uno t2=-"));
+
+    answer(session.launch(session.write(
+        "second.scm",
+        &PANE_RENDER_SUBSCRIBER.replace("NAME", "second"),
+    )));
+    session.wait_for(
+        "the later subscriber's complete first event",
+        named("second", "t1=uno t2=two"),
+    );
+
+    for plugin in [first, second] {
+        session.message(plugin, "unsubscribe");
+    }
+    session.wait_for("the first unsubscribing", named("first", "unsubscribed"));
+    session.wait_for("the second unsubscribing", named("second", "unsubscribed"));
+    session
+        .sender
+        .send(pane_render_report("tres", "dos"))
+        .unwrap();
+    session.wait_for("the gate closing", |i| {
+        pane_render_gate(std::slice::from_ref(i)) == [false]
+    });
+
+    let log = session.log.lock().clone();
+    assert_eq!(
+        pane_render_gate(&log),
+        [true, false],
+        "the screen hears only the gate's changes"
+    );
+    let names = tab_names(&log);
+    assert!(
+        !names.iter().any(|name| name.contains("tres")),
+        "the report that closed the gate reached no plugin: {names:?}"
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("second t1="))
+            .count(),
+        1,
+        "the history replay went to the new subscriber alone: {names:?}"
+    );
+}

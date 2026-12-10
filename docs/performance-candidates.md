@@ -92,7 +92,32 @@ Ranked by measured share of the text path. Shares are from the bench profile, wh
 | 6 | Zero-width characters | `diacritic_value` (`yinz-core/src/kitty_placeholders.rs:78`), called from `Grid::record_placeholder_diacritic` (`yinz-terminal/src/panes/grid.rs:2703`) | About 5% of 16-pane `unicode_wide` frames; 11% of 1-pane `unicode_wide` ingest | Binary search on every zero-width character. Check first whether the previous cell is a placeholder. |
 | 7 | SGR output formatting | `write_changed_styles` and `serialize_chunks` in `yinz-terminal/src/output/mod.rs`; `impl Display for CharacterStyles` in `yinz-terminal/src/panes/terminal_character.rs:568` | 3–12% of 1-pane frames | SGR goes through `core::fmt`, and each cell adds `anyhow` context. |
 | 8 | Allocation churn | Row/`VecDeque` churn in `yinz-terminal/src/panes/grid.rs`; `CharacterChunk` in `yinz-terminal/src/output/mod.rs:1821` | 6–17% (all malloc/free) | Malloc/free from Row and `VecDeque` creation and destruction on scroll, scrollback eviction, and `CharacterChunk` Vec growth. `CharacterChunk` (1096 bytes) also holds its 256-entry `changed_colors` palette inline (about 1 KB), which costs two memcpys per chunk; `Rc` or borrow it. |
-| 9 | `Grid::pane_contents` every render | `yinz-terminal/src/panes/grid.rs`, gathered in the tiled, floating, and overlay panes' `render` | Not in the bench | Runs for every pane of the rendered tab on every render, changed or not, even though no builtin plugin subscribes to `PaneRenderReport`. |
+| 9 | `Grid::pane_contents` every render (addressed) | `yinz-terminal/src/panes/grid.rs`, gathered in the tiled, floating, and overlay panes' `render` through `Output::add_pane_contents` | Not in the bench; see below | Ran for every pane of the rendered tab on every render, changed or not, even though no builtin plugin subscribes to `PaneRenderReport`. Now gated on plugin subscribers: see [Pane render report gate](#pane-render-report-gate). |
+
+### Pane render report gate
+
+The screen now builds the plugin `PaneRenderReport` only while a running plugin subscribes to it. The plugin thread
+sends `SetPluginPaneRenderReportWanted` when that changes: it opens the gate on a subscription, and closes it when a
+report arrives and no running instance still subscribes. `Output::add_pane_contents` takes a closure, which runs only
+while the output collects the report and the pane has recipients, so floating panes and overlays on a tab nobody
+views are never read either. Panes hidden by fullscreen or stacking stay in the report while a plugin subscribes,
+as before. Reporting only the panes that rendered this frame was not done: the plugin bridge replaces each client's
+whole pane map, so a partial report would need per-pane merging and explicit pruning of closed panes.
+
+Before, measured with a standalone harness that drives `Grid` (opt-level 3, 16 codegen units, no LTO, like the
+bench profile) on a heavily loaded host (load average 50–62 on 32 cores), so order-of-magnitude only: building the
+report took 23–378 µs per frame. With 16 KiB of output per pane per frame, that was 1–12% of ingest plus
+`Grid::render`. With 512 bytes per pane per frame (typing, a status line), it was 25–53%. On idle repaints,
+`Grid::render` took 0.25–4 µs while the report still took 40–378 µs, 100x or more the real render work. At the
+10 ms render debounce, that is up to 4–38 ms of screen-thread time per second. The harness leaves out output
+serialization, pane frames and the cross-thread send, so these shares overstate the report's share of a whole
+frame.
+
+After, with no plugin subscribed, the render paths do no report work by construction: `pane_contents` is not
+called and no report is sent to the plugin thread. Tests count the reads through the real tiled, floating and
+overlay renders (`yinz-panes`) and check the screen's sends (`yinz-screen`). No fresh measurement was taken: the
+host was not quiet when this landed (load average about 89 on 32 cores). Costs while a plugin subscribes are
+unchanged.
 
 ### One vte call per escape sequence
 

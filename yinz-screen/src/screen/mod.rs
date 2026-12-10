@@ -899,6 +899,9 @@ struct ScreenCore {
     /// Whether a `yinz events` client is listening, so pane and tab state is reported even
     /// when no plugin asked for it. Set by the plugin thread, which keeps the subscribers.
     pub(super) cli_event_subscribers_present: bool,
+    /// Whether a running plugin subscribes to `PaneRenderReport`. Renders build the report, and
+    /// send it to the plugin thread, only while this is set. Set by the plugin thread.
+    pub(super) plugin_pane_render_report_wanted: bool,
     background_plugin_subscriptions: HashMap<(PluginId, ClientId), HashSet<EventType>>,
     /// Running plugins that declare no pane, with what each was loaded from. They never get a
     /// pane record; `launch_or_focus_plugin` matches against them so a second launch does not
@@ -1650,6 +1653,7 @@ impl Screen {
                 replacement_pending: false,
                 deferred_tab_closes: HashSet::new(),
                 cli_event_subscribers_present: false,
+                plugin_pane_render_report_wanted: false,
                 background_plugin_subscriptions: HashMap::new(),
                 paneless_plugins: HashMap::new(),
                 failed_paneless_plugins: HashSet::new(),

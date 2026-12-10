@@ -1109,6 +1109,18 @@ pub fn plugin_thread_main(
                         .senders
                         .send_to_screen(ScreenInstruction::ClearHintTextCache);
                 }
+                // Every subscription change may open or close the screen's report gate.
+                if plugin_bridge.sync_pane_render_report_gate()
+                    && events.contains(&EventType::PaneRenderReport)
+                {
+                    plugin_bridge
+                        .send_pane_render_history_to_plugin(
+                            plugin_id,
+                            client_id,
+                            shutdown_send.clone(),
+                        )
+                        .non_fatal();
+                }
             },
             PluginInstruction::RequestPermissions {
                 plugin_id,
@@ -1724,9 +1736,14 @@ pub fn plugin_thread_main(
                     .non_fatal();
             },
             PluginInstruction::PaneRenderReport(pane_render_report) => {
-                plugin_bridge
-                    .handle_pane_render_report(pane_render_report, shutdown_send.clone())
-                    .non_fatal();
+                // Unsubscribes, unloads and crashes do not tell this thread, so a report is
+                // where the gate notices nobody wants it any more. Such a report is dropped,
+                // so stale panes never become a later subscriber's history.
+                if plugin_bridge.sync_pane_render_report_gate() {
+                    plugin_bridge
+                        .handle_pane_render_report(pane_render_report, shutdown_send.clone())
+                        .non_fatal();
+                }
             },
             PluginInstruction::UserInput {
                 client_id,

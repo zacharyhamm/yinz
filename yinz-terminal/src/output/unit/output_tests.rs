@@ -4049,3 +4049,52 @@ mod row_shifts {
         assert!(parts.iter().all(|part| part.row_shift == chunk.row_shift));
     }
 }
+
+#[test]
+fn pane_render_report_contents_are_built_only_when_collected_for_recipients() {
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    let contents = yinz_types::data::PaneContents {
+        viewport: vec!["hello".to_owned()],
+        ..Default::default()
+    };
+    let (first, second) = (ClientId::new(1), ClientId::new(2));
+    let calls = std::cell::Cell::new(0);
+    let build = || {
+        calls.set(calls.get() + 1);
+        contents.clone()
+    };
+
+    let mut output = create_test_output();
+    output.add_pane_contents(&[first, second], pane, build);
+    assert_eq!(calls.get(), 0, "collection is off by default");
+    assert!(output
+        .drain_pane_render_report()
+        .all_pane_contents
+        .is_empty());
+
+    output.set_collect_pane_render_report(true);
+    output.add_pane_contents(&[], pane, build);
+    assert_eq!(calls.get(), 0, "a pane without recipients is not read");
+    assert!(output
+        .drain_pane_render_report()
+        .all_pane_contents
+        .is_empty());
+
+    output.add_pane_contents(&[first, second], pane, build);
+    assert_eq!(
+        calls.get(),
+        1,
+        "the contents are read once for every recipient"
+    );
+    let report = output.drain_pane_render_report();
+    for client in [first, second] {
+        assert_eq!(
+            report.all_pane_contents[&client].get(&pane),
+            Some(&contents)
+        );
+    }
+
+    output.set_collect_pane_render_report(false);
+    output.add_pane_contents(&[first], pane, build);
+    assert_eq!(calls.get(), 1, "turning collection off stops the reads");
+}

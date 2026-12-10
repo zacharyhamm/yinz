@@ -95,6 +95,19 @@ impl Screen {
         Ok(())
     }
 
+    /// Build and send the plugin pane render report from now on only if `wanted`.
+    pub(super) fn set_plugin_pane_render_report_wanted(&mut self, wanted: bool) -> Result<()> {
+        let opened = wanted && !self.core.plugin_pane_render_report_wanted;
+        self.core.plugin_pane_render_report_wanted = wanted;
+        if opened {
+            // A new subscriber gets the panes as they stand, not the next change to them. Not a
+            // full render: that would also re-read every `yinz subscribe` pane.
+            self.schedule_render()
+                .context("render the panes for a new pane render report subscriber")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn schedule_render(&mut self) -> Result<()> {
         self.sync_tab_bar_rows()?;
         // here we schedule the RenderToClients background job which debounces renders every 10ms
@@ -354,6 +367,8 @@ impl Screen {
                 self.core.sixel_host_capabilities.clone(),
                 self.core.synchronized_output_capabilities.clone(),
             );
+            // Pane text for plugins is read only while one subscribes to it.
+            output.set_collect_pane_render_report(self.core.plugin_pane_render_report_wanted);
 
             output.set_input_overlay_clients(
                 self.palette
@@ -534,11 +549,15 @@ impl Screen {
 
             self.deliver_to_pane_subscribers(Some(&pane_render_report));
 
-            let _ = self
-                .core
-                .bus
-                .senders
-                .send_to_plugin(PluginInstruction::PaneRenderReport(pane_render_report));
+            // Empty reports are sent too while a plugin subscribes: the plugin thread keeps
+            // each deferred client's history from them.
+            if self.core.plugin_pane_render_report_wanted {
+                let _ = self
+                    .core
+                    .bus
+                    .senders
+                    .send_to_plugin(PluginInstruction::PaneRenderReport(pane_render_report));
+            }
 
             let mut bell_state_changed = false;
             let mut has_bell = false;

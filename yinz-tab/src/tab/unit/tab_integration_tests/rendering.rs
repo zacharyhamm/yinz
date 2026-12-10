@@ -772,3 +772,74 @@ fn pane_subtitles_only_occupy_the_expanded_stack_content() {
         }
     }
 }
+
+#[test]
+fn pane_render_report_holds_every_pane_only_while_collected_for_a_viewed_tab() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client = ClientId::new(1);
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    let (first, hidden, floating) = (
+        PaneId::Terminal(crate::TerminalId::new(1)),
+        PaneId::Terminal(crate::TerminalId::new(2)),
+        PaneId::Terminal(crate::TerminalId::new(3)),
+    );
+    tab.new_pane(
+        hidden,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(client),
+        None,
+    )
+    .unwrap();
+    tab.toggle_pane_fullscreen(first);
+    assert_eq!(tab.fullscreen_pane_id(), Some(first), "TEST: fullscreen");
+    tab.toggle_floating_panes(Some(client), None, None).unwrap();
+    tab.new_pane(
+        floating,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(client),
+        None,
+    )
+    .unwrap();
+    let render = |tab: &mut Tab, collect: bool| {
+        tab.set_force_render();
+        let mut output = Output::default();
+        output.set_collect_pane_render_report(collect);
+        tab.render(&mut output, None).unwrap();
+        output.drain_pane_render_report()
+    };
+
+    assert!(
+        render(&mut tab, false).all_pane_contents.is_empty(),
+        "nothing is reported unless the output collects it"
+    );
+    let report = render(&mut tab, true);
+    assert_eq!(
+        report.all_pane_contents.keys().copied().collect::<Vec<_>>(),
+        [client]
+    );
+    assert_eq!(
+        report.all_pane_contents[&client]
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>(),
+        HashSet::from([first, hidden, floating]),
+        "tiled panes, the one behind the fullscreen pane included, and floating panes"
+    );
+
+    tab.remove_client(client);
+    assert!(
+        render(&mut tab, true).all_pane_contents.is_empty(),
+        "a tab nobody views reports nothing"
+    );
+}
