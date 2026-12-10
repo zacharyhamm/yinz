@@ -72,6 +72,19 @@ const TERMINATING_STRING: &str = "\0";
 const DELETE_KEY: &str = "\u{007F}";
 const BACKSPACE_KEY: &str = "\u{0008}";
 
+/// One full rise and fall of the agent waiting pulse.
+const WAITING_PULSE_PERIOD: time::Duration = time::Duration::from_millis(1800);
+/// Strength of the brightest pulse frame, also held once the pulse settles.
+const WAITING_PULSE_PEAK: f32 = 0.7;
+/// Full pulse cycles before the border settles on a static highlight.
+const WAITING_PULSE_CYCLES: u32 = 3;
+
+/// How long after a wait starts the border keeps pulsing: the full cycles plus a final rise, so
+/// the hand-off to the static [`WAITING_PULSE_PEAK`] hold happens at the peak with no jump.
+fn waiting_pulse_cap() -> time::Duration {
+    WAITING_PULSE_PERIOD * WAITING_PULSE_CYCLES + WAITING_PULSE_PERIOD / 2
+}
+
 /// The ansi encoding of some keys
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AnsiEncoding {
@@ -2192,16 +2205,25 @@ impl Pane for TerminalPane {
     fn waiting_pulse_started_at(&self) -> Option<Instant> {
         self.waiting_pulse_started_at
     }
+    fn waiting_pulse_is_animating(&self, now: Instant) -> bool {
+        self.waiting_pulse_started_at
+            .is_some_and(|start| now.saturating_duration_since(start) < waiting_pulse_cap())
+    }
     fn sample_waiting_pulse(&mut self, now: Instant, enabled: bool) {
         let pulse = self
             .waiting_pulse_started_at
             .filter(|_| enabled)
             .map(|start| {
-                // Two eased 900ms halves, sampled from elapsed time rather than tick count.
-                let phase = (now.saturating_duration_since(start).as_nanos() % 1_800_000_000)
-                    as f32
-                    / 900_000_000.0;
-                0.7 * Easing::EaseInOut.apply(1.0 - (phase - 1.0).abs())
+                // Two eased halves per period, sampled from elapsed time rather than tick count,
+                // so a late or missing tick can neither stretch nor shorten the pulse.
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed >= waiting_pulse_cap() {
+                    // Settled: a constant value leaves `should_render` alone below.
+                    return WAITING_PULSE_PEAK;
+                }
+                let period = WAITING_PULSE_PERIOD.as_nanos();
+                let phase = (elapsed.as_nanos() % period) as f32 / (period / 2) as f32;
+                WAITING_PULSE_PEAK * Easing::EaseInOut.apply(1.0 - (phase - 1.0).abs())
             });
         if self.waiting_pulse != pulse {
             self.waiting_pulse = pulse;

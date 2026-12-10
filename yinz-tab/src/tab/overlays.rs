@@ -772,10 +772,16 @@ impl Tab {
         }
     }
 
-    pub fn has_visible_waiting_pulse(&self, client_id_override: Option<ClientId>) -> bool {
+    /// Whether a visible waiting border is still pulsing at `now` and so needs animation ticks.
+    /// A border past its bounded pulse window holds a static highlight and does not count.
+    pub fn has_visible_waiting_pulse(
+        &self,
+        now: Instant,
+        client_id_override: Option<ClientId>,
+    ) -> bool {
         self.get_all_pane_ids().into_iter().any(|id| {
             self.get_pane_with_id(id)
-                .is_some_and(|pane| pane.waiting_pulse_started_at().is_some())
+                .is_some_and(|pane| pane.waiting_pulse_is_animating(now))
                 && self.waiting_border_is_visible(id, client_id_override)
         })
     }

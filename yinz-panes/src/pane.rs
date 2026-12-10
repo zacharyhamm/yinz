@@ -773,6 +773,12 @@ pub trait Pane: TiledGridPane {
     fn waiting_pulse_started_at(&self) -> Option<Instant> {
         None
     }
+    /// Whether the waiting border is still in its bounded pulse window at `now`. Past the window
+    /// the border holds a static highlight and needs no animation ticks. Derived from elapsed
+    /// time since [`Pane::waiting_pulse_started_at`], never from tick count.
+    fn waiting_pulse_is_animating(&self, _now: Instant) -> bool {
+        false
+    }
     /// Sample the pulse strength once per frame.
     fn sample_waiting_pulse(&mut self, _now: Instant, _enabled: bool) {}
     fn waiting_pulse(&self) -> Option<f32> {

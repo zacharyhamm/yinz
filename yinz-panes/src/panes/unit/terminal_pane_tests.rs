@@ -2651,6 +2651,98 @@ fn waiting_pulse_uses_elapsed_time_and_rearms_only_for_a_new_wait() {
     assert!(!pane.stack_list_entry_label(false).contains('🔔'));
 }
 
+#[test]
+fn waiting_pulse_settles_on_a_static_peak_after_its_bounded_window() {
+    use super::{waiting_pulse_cap, WAITING_PULSE_PEAK};
+    use std::time::Duration;
+    let mut pane = agent_pane();
+    let waiting = AgentInfo {
+        kind: "claude".into(),
+        state: AgentState::Waiting,
+        source: AgentSource::Reported,
+        detail: None,
+        waiting_on: Some("approval".into()),
+        wait_reason: None,
+        wait_needs_a_person: true,
+        cwd: None,
+        session_id: None,
+        run_id: None,
+    };
+    pane.set_agent_info(Some(waiting.clone()));
+    let start = pane.waiting_pulse_started_at().unwrap();
+    let cap = waiting_pulse_cap();
+    let just_before = start + cap - Duration::from_millis(1);
+
+    // A first sample taken long after the cap already shows the hold, not a fresh pulse.
+    pane.set_should_render(false);
+    pane.sample_waiting_pulse(start + Duration::from_secs(3600), true);
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+    assert!(pane.should_render(), "the first held frame still paints");
+
+    assert!(pane.waiting_pulse_is_animating(start));
+    assert!(pane.waiting_pulse_is_animating(just_before));
+    assert!(!pane.waiting_pulse_is_animating(start + cap));
+    assert!(!pane.waiting_pulse_is_animating(start + Duration::from_secs(3600)));
+
+    // Inside the window the pulse still varies: the last trough comes a half period before the
+    // cap, and the window closes on the rise back to the peak.
+    pane.sample_waiting_pulse(start + cap - Duration::from_millis(900), true);
+    assert_eq!(pane.waiting_pulse(), Some(0.0));
+    pane.sample_waiting_pulse(just_before, true);
+    let rising = pane.waiting_pulse().unwrap();
+    assert!(
+        rising > 0.69 && rising < WAITING_PULSE_PEAK,
+        "the final rise hands off at the peak without a jump: {rising}"
+    );
+
+    pane.set_should_render(false);
+    pane.sample_waiting_pulse(start + cap, true);
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+    assert!(pane.should_render(), "the settling frame paints the hold");
+    // Elapsed time, not tick count: late, repeated or far-off samples all stay on the hold and
+    // never ask for another repaint.
+    for later in [
+        cap + Duration::from_millis(50),
+        cap,
+        cap + Duration::from_millis(50),
+        cap + Duration::from_secs(3600),
+    ] {
+        pane.set_should_render(false);
+        pane.sample_waiting_pulse(start + later, true);
+        assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+        assert!(!pane.should_render(), "a held border does not repaint");
+        assert!(!pane.waiting_pulse_is_animating(start + later));
+    }
+
+    // Disabling removes the highlight; re-enabling after the cap restores the hold without
+    // restarting the pulse.
+    pane.sample_waiting_pulse(start + cap + Duration::from_secs(1), false);
+    assert_eq!(pane.waiting_pulse(), None);
+    pane.sample_waiting_pulse(start + cap + Duration::from_secs(2), true);
+    assert_eq!(pane.waiting_pulse(), Some(WAITING_PULSE_PEAK));
+    assert!(!pane.waiting_pulse_is_animating(start + cap + Duration::from_secs(2)));
+    assert_eq!(pane.waiting_pulse_started_at(), Some(start));
+
+    // Repeating the same wait keeps the episode settled; only a new wait re-arms the pulse.
+    assert!(!pane.set_agent_info(Some(waiting.clone())));
+    assert!(!pane.waiting_pulse_is_animating(start + cap));
+    for next in [
+        None,
+        Some(AgentInfo {
+            state: AgentState::Busy,
+            ..waiting.clone()
+        }),
+    ] {
+        pane.set_agent_info(next);
+        assert!(!pane.waiting_pulse_is_animating(start));
+        assert_eq!(pane.waiting_pulse(), None);
+        pane.set_agent_info(Some(waiting.clone()));
+        let rearmed = pane.waiting_pulse_started_at().unwrap();
+        assert!(pane.waiting_pulse_is_animating(rearmed));
+        assert!(!pane.waiting_pulse_is_animating(rearmed + cap));
+    }
+}
+
 fn frame_params(is_main_client: bool) -> FrameParams {
     FrameParams {
         focused_client: is_main_client.then_some(crate::ClientId::new(1)),

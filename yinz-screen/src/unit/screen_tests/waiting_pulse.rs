@@ -859,6 +859,115 @@ fn waiting_pulse_clock_stops_for_hidden_borders_and_disabled_animations() {
     assert!(waiting_since(&screen).is_some());
 }
 
+/// Three 1.8 s pulse cycles and a final rise to the peak, matching the pane's bounded window.
+const PULSE_WINDOW: Duration = Duration::from_millis(6300);
+/// The waiting border color at the pulse's peak strength in `pair`'s palette.
+const PEAK_COLOR: AnsiCode = AnsiCode::RgbCode((127, 142, 157));
+
+fn has_peak_border(grid: &Grid) -> bool {
+    grid.as_character_lines().iter().flatten().any(|cell| {
+        matches!(cell.character, '─' | '│' | '┌' | '└' | '┐' | '┘')
+            && cell.styles.foreground == Some(PEAK_COLOR)
+    })
+}
+
+#[test]
+fn waiting_pulse_settles_on_a_static_border_and_stops_the_clock_after_its_window() {
+    let (mut screen, jobs) = pair(false, false, false, PaneFrameStyle::Full);
+    apply_pane_agent_report(&mut screen, WAITING, Some(waiting())).unwrap();
+    let start = waiting_since(&screen).unwrap();
+    let (server_tx, server_rx) = channels::unbounded();
+    screen.core.bus.senders.to_server = Some(SenderWithContext::new(server_tx));
+    let mut grid = grid_for_render_snapshot(SIZE);
+    screen.core.tabs.get_mut(&TAB).unwrap().set_force_render();
+    screen.core.pinned_now = Some(start);
+    render_frame_into(&mut screen, &server_rx, CLIENT, &mut grid);
+    assert_eq!(screen.animation_clock_period(start), Some(PERIOD));
+    assert!(drain_background_jobs(&jobs).contains(&BackgroundJob::StartAnimationClock(PERIOD)));
+    assert!(
+        !has_peak_border(&grid),
+        "the pulse starts from the idle border"
+    );
+    let settled = start + PULSE_WINDOW;
+    assert_eq!(
+        screen.animation_clock_period(settled - Duration::from_millis(1)),
+        Some(PERIOD),
+        "the pulse runs for its whole window"
+    );
+
+    // The first frame at the end of the window paints the static hold and releases the clock.
+    screen.core.pinned_now = Some(settled);
+    screen.on_animation_tick(settled).unwrap();
+    render_frame_into(&mut screen, &server_rx, CLIENT, &mut grid);
+    assert_eq!(screen.animation_clock_period(settled), None);
+    assert!(!screen.animations_are_live(settled));
+    assert!(drain_background_jobs(&jobs).contains(&BackgroundJob::StopAnimationClock));
+    let pane = screen.core.tabs[&TAB].get_pane_with_id(WAITING).unwrap();
+    assert_eq!(pane.waiting_pulse(), Some(0.7));
+    assert!(pane.stack_list_entry_label(false).contains('🔔'));
+    assert!(
+        has_peak_border(&grid),
+        "a settled wait keeps a static waiting border, not the idle one"
+    );
+    let held = grid.as_character_lines();
+
+    // Later frames keep the clock stopped and repaint nothing.
+    let later = settled + Duration::from_secs(3600);
+    screen.core.pinned_now = Some(later);
+    screen.core.tabs.get_mut(&TAB).unwrap().set_force_render();
+    render_frame_into(&mut screen, &server_rx, CLIENT, &mut grid);
+    assert_eq!(screen.animation_clock_period(later), None);
+    assert!(grid.as_character_lines() == held);
+    assert!(!drain_background_jobs(&jobs).contains(&BackgroundJob::StartAnimationClock(PERIOD)));
+
+    // Coming back to the tab after the window shows the hold without restarting the clock.
+    new_tab(&mut screen, 3, TabId::new(1));
+    screen.render_to_clients().unwrap();
+    assert_eq!(screen.animation_clock_period(later), None);
+    screen
+        .go_to_tab(yinz_types::internal_ids::TabNumber::new(1), CLIENT)
+        .unwrap();
+    screen.core.tabs.get_mut(&TAB).unwrap().set_force_render();
+    render_frame_into(&mut screen, &server_rx, CLIENT, &mut grid);
+    assert_eq!(screen.core.active_tab_ids.get(&CLIENT), Some(&TAB));
+    assert_eq!(screen.animation_clock_period(later), None);
+    assert!(has_peak_border(&grid));
+    assert!(!drain_background_jobs(&jobs).contains(&BackgroundJob::StartAnimationClock(PERIOD)));
+
+    // Turning animations off removes the highlight; turning them back on restores the hold
+    // without restarting the pulse.
+    screen.set_pane_animations(false);
+    screen.render_to_clients().unwrap();
+    let pane = screen.core.tabs[&TAB].get_pane_with_id(WAITING).unwrap();
+    assert_eq!(pane.waiting_pulse(), None);
+    screen.set_pane_animations(true);
+    screen.render_to_clients().unwrap();
+    assert_eq!(screen.animation_clock_period(later), None);
+    let pane = screen.core.tabs[&TAB].get_pane_with_id(WAITING).unwrap();
+    assert_eq!(pane.waiting_pulse(), Some(0.7));
+    assert_eq!(waiting_since(&screen), Some(start));
+    assert!(!drain_background_jobs(&jobs).contains(&BackgroundJob::StartAnimationClock(PERIOD)));
+
+    // Only a new wait episode pulses again.
+    apply_pane_agent_report(
+        &mut screen,
+        WAITING,
+        Some(AgentInfo {
+            state: AgentState::Busy,
+            ..waiting()
+        }),
+    )
+    .unwrap();
+    assert_eq!(waiting_since(&screen), None);
+    apply_pane_agent_report(&mut screen, WAITING, Some(waiting())).unwrap();
+    let rearmed = waiting_since(&screen).unwrap();
+    screen.core.pinned_now = Some(rearmed);
+    screen.render_to_clients().unwrap();
+    assert_eq!(screen.animation_clock_period(rearmed), Some(PERIOD));
+    assert!(drain_background_jobs(&jobs).contains(&BackgroundJob::StartAnimationClock(PERIOD)));
+    assert_eq!(screen.animation_clock_period(rearmed + PULSE_WINDOW), None);
+}
+
 #[test]
 fn waiting_pulse_counts_exterior_shared_boundaries_when_the_pane_is_covered() {
     for direction in [Direction::Right, Direction::Down] {

@@ -82,6 +82,14 @@ fn mark_agent(tab: &mut Tab, id: PaneId) {
     );
 }
 
+/// Start of `id`'s waiting episode, so visibility checks ask about an instant inside the bounded
+/// pulse window however long the test has taken to get here.
+fn waiting_since(tab: &Tab, id: PaneId) -> std::time::Instant {
+    tab.get_pane_with_id(id)
+        .and_then(|pane| pane.waiting_pulse_started_at())
+        .expect("the pane is waiting on a person")
+}
+
 fn draw(tab: &mut Tab) -> String {
     let mut output = Output::default();
     tab.render(&mut output, None).unwrap();
@@ -3412,12 +3420,13 @@ fn centered_agent_waiting_pulse_uses_packed_geometry() {
         info.state = AgentState::Waiting;
         info.wait_needs_a_person = true;
         tab.set_pane_agent(waiting, Some(info));
+        let pulse_at = waiting_since(&tab, waiting);
         draw(&mut tab);
         let pane = tab.get_pane_with_id(waiting).unwrap();
         let displayed = pane.render_geom();
         let original = pane.current_geom();
         assert!(displayed.x + displayed.cols.as_usize() < original.x);
-        assert!(tab.has_visible_waiting_pulse(None));
+        assert!(tab.has_visible_waiting_pulse(pulse_at, None));
         let cover = PaneId::Terminal(TerminalId::new(3));
         tab.new_pane(
             cover,
@@ -3440,7 +3449,7 @@ fn centered_agent_waiting_pulse_uses_packed_geometry() {
         .unwrap();
         draw(&mut tab);
         assert!(
-            tab.has_visible_waiting_pulse(None),
+            tab.has_visible_waiting_pulse(pulse_at, None),
             "{style:?}: original slot is covered, displayed border is visible"
         );
         tab.overlay_panes
@@ -3458,7 +3467,7 @@ fn centered_agent_waiting_pulse_uses_packed_geometry() {
             .unwrap();
         draw(&mut tab);
         assert!(
-            !tab.has_visible_waiting_pulse(None),
+            !tab.has_visible_waiting_pulse(pulse_at, None),
             "{style:?}: displayed border is covered"
         );
     }
@@ -3596,10 +3605,11 @@ fn centered_agent_waiting_pulse_remains_visible_in_the_packed_margin() {
     info.state = AgentState::Waiting;
     info.wait_needs_a_person = true;
     tab.set_pane_agent(waiting, Some(info));
+    let pulse_at = waiting_since(&tab, waiting);
     draw(&mut tab);
     let geom = tab.get_pane_with_id(waiting).unwrap().render_geom();
     assert!(geom.x > 0);
-    assert!(tab.has_visible_waiting_pulse(None));
+    assert!(tab.has_visible_waiting_pulse(pulse_at, None));
     let x = geom.x + geom.cols.as_usize() - 1;
     tab.new_pane(
         PaneId::Terminal(TerminalId::new(3)),
@@ -3622,7 +3632,7 @@ fn centered_agent_waiting_pulse_remains_visible_in_the_packed_margin() {
     .unwrap();
     draw(&mut tab);
     assert!(
-        tab.has_visible_waiting_pulse(None),
+        tab.has_visible_waiting_pulse(pulse_at, None),
         "the shared boundary is covered but the left gutter border remains visible"
     );
 }
@@ -3858,6 +3868,7 @@ fn fullscreen_gutters_and_waiting_pulses_respect_side_ui_and_occlusion() {
                 info.state = AgentState::Waiting;
                 info.wait_needs_a_person = true;
                 tab.set_pane_agent(id, Some(info));
+                let pulse_at = waiting_since(&tab, id);
                 if no_ui {
                     tab.toggle_pane_no_ui_fullscreen(id);
                 } else {
@@ -3879,7 +3890,7 @@ fn fullscreen_gutters_and_waiting_pulses_respect_side_ui_and_occlusion() {
                         );
                     }
                     assert_eq!(
-                        tab.has_visible_waiting_pulse(None),
+                        tab.has_visible_waiting_pulse(pulse_at, None),
                         style != PaneFrameStyle::Full
                     );
                 } else if floating {
@@ -3921,13 +3932,14 @@ fn fullscreen_gutters_and_waiting_pulses_respect_side_ui_and_occlusion() {
         info.state = AgentState::Waiting;
         info.wait_needs_a_person = true;
         tab.set_pane_agent(id, Some(info));
+        let pulse_at = waiting_since(&tab, id);
         if no_ui {
             tab.toggle_pane_no_ui_fullscreen(id);
         } else {
             tab.toggle_pane_fullscreen(id);
         }
         draw(&mut tab);
-        assert!(tab.has_visible_waiting_pulse(None));
+        assert!(tab.has_visible_waiting_pulse(pulse_at, None));
         let cover = PaneId::Terminal(TerminalId::new(3));
         let coordinates = |x| FloatingPaneCoordinates {
             x: Some(PercentOrFixed::Fixed(x)),
@@ -3948,11 +3960,11 @@ fn fullscreen_gutters_and_waiting_pulses_respect_side_ui_and_occlusion() {
         )
         .unwrap();
         draw(&mut tab);
-        assert!(tab.has_visible_waiting_pulse(None));
+        assert!(tab.has_visible_waiting_pulse(pulse_at, None));
         tab.overlay_panes
             .change_pane_coordinates(cover, coordinates(19), true)
             .unwrap();
         draw(&mut tab);
-        assert!(!tab.has_visible_waiting_pulse(None));
+        assert!(!tab.has_visible_waiting_pulse(pulse_at, None));
     }
 }

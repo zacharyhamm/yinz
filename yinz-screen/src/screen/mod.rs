@@ -1004,7 +1004,9 @@ impl Screen {
     /// stops the clock getting stuck on and burning wakeups over an idle session.
     ///
     /// A toast sliding or a bell fading is continuous motion and needs [`FRAME_PERIOD`].
-    /// Waiting borders pulse slowly enough to use 50ms frames.
+    /// Waiting borders pulse slowly enough to use 50ms frames, and only for a bounded window after
+    /// the wait starts; after that they hold a static highlight that needs no ticks, so a wait
+    /// left unattended for hours does not keep the clock running.
     /// The plugin loading dots are a four-character
     /// "still working" pulse that changes once every [`DOT_PERIOD`], and holding the clock at 60fps
     /// for them means a full `render_to_clients` - global panes, every tab's layout, every pane's
@@ -1036,6 +1038,7 @@ impl Screen {
                 .any(|id| {
                     self.core.tabs.get(&id).is_some_and(|tab| {
                         tab.has_visible_waiting_pulse(
+                            now,
                             self.core
                                 .followed_client_id
                                 .filter(|_| self.watched_tab_id() == Some(id)),
