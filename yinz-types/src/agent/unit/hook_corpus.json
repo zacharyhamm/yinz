@@ -1,0 +1,1046 @@
+[
+  {
+    "name": "claude-session-start-compact",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_compaction_preserves_state_without_claiming_a_turn_boundary",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "session_id": "conversation",
+      "source": "compact",
+      "trigger": "auto",
+      "compact_summary": "summary"
+    }
+  },
+  {
+    "name": "claude-pre-compact-null-source",
+    "provider": "claude",
+    "kind": "explicit-null",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_compaction_preserves_state_without_claiming_a_turn_boundary",
+    "flat": {
+      "hook_event_name": "PreCompact",
+      "session_id": "conversation",
+      "source": null,
+      "trigger": "manual",
+      "compact_summary": "summary"
+    }
+  },
+  {
+    "name": "claude-post-compact-null-trigger",
+    "provider": "claude",
+    "kind": "explicit-null",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_compaction_preserves_state_without_claiming_a_turn_boundary",
+    "flat": {
+      "hook_event_name": "PostCompact",
+      "session_id": "conversation",
+      "source": null,
+      "trigger": null,
+      "compact_summary": "summary"
+    }
+  },
+  {
+    "name": "claude-user-prompt-submit",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_notification_and_a_prompt_submission_each_carry_their_text",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "prompt": "fix the flaky test",
+      "source": "user"
+    }
+  },
+  {
+    "name": "claude-notification",
+    "provider": "claude",
+    "kind": "unknown-fields",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_notification_and_a_prompt_submission_each_carry_their_text",
+    "flat": {
+      "hook_event_name": "Notification",
+      "notification_type": "permission_prompt",
+      "message": "Claude needs your permission to use Bash",
+      "title": "Claude Code"
+    }
+  },
+  {
+    "name": "claude-stop-last-words",
+    "provider": "claude",
+    "kind": "unknown-fields",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_stop_event_carries_the_agents_last_words",
+    "flat": {
+      "session_id": "abc",
+      "transcript_path": "/tmp/t.jsonl",
+      "cwd": "/work",
+      "permission_mode": "default",
+      "hook_event_name": "Stop",
+      "stop_hook_active": false,
+      "last_assistant_message": "Ran the tests; they pass."
+    }
+  },
+  {
+    "name": "claude-stop-unknown-field",
+    "provider": "claude",
+    "kind": "unknown-fields",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hook_event_parses_with_nothing_but_its_name",
+    "flat": {
+      "hook_event_name": "Stop",
+      "something_new_in_a_years_time": {
+        "a": 1
+      }
+    }
+  },
+  {
+    "name": "claude-pre-tool-use",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_evaluation_stays_busy_until_a_prompt_notification",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "s1",
+      "cwd": "/work",
+      "permission_mode": "default",
+      "tool_name": "Bash",
+      "tool_use_id": "toolu_1",
+      "tool_input": {
+        "command": "git status"
+      }
+    }
+  },
+  {
+    "name": "claude-permission-request",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "s1",
+      "cwd": "/work",
+      "permission_mode": "acceptEdits",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm -rf target"
+      }
+    }
+  },
+  {
+    "name": "claude-permission-denied",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "PermissionDenied",
+      "session_id": "s1",
+      "cwd": "/work",
+      "tool_name": "Bash",
+      "tool_use_id": "toolu_2"
+    }
+  },
+  {
+    "name": "claude-post-tool-use-response",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::tool_payload_survives_host_normalization_and_broadcast_pruning",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "session_id": "s",
+      "tool_use_id": "c",
+      "tool_name": "shell",
+      "agent_id": "worker",
+      "tool_response": {
+        "text": "雪雪雪",
+        "password": "must-not-persist"
+      }
+    }
+  },
+  {
+    "name": "claude-post-tool-use-capture",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::supplied_tool_captures_are_bounded_and_sanitized_before_broadcast",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "session_id": "s",
+      "tool_name": "shell",
+      "tool_use_id": "call",
+      "agent_id": "worker",
+      "parent_tool_use_id": "parent",
+      "tool_response": {
+        "exit_code": 1
+      },
+      "duration_ms": 12,
+      "is_error": true,
+      "tool_capture": {
+        "name": "shell",
+        "call_id": "call",
+        "turn_id": null,
+        "worker_id": "worker",
+        "parent_call_id": null,
+        "source_event": "PostToolUse",
+        "status": "failed",
+        "arguments": null,
+        "output": {
+          "text": "{\"exit_code\":1}",
+          "format": "json",
+          "original_bytes": 13,
+          "redacted": false,
+          "truncated": false,
+          "attachments_omitted": false
+        },
+        "error": null,
+        "duration_ms": 12,
+        "output_unavailable": false,
+        "metadata_truncated": false,
+        "metadata_redacted": false,
+        "identity": "0123abcd"
+      },
+      "archive_only": true
+    }
+  },
+  {
+    "name": "claude-post-tool-use-failure",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::failed_question_diagnostic_is_archived_only_for_nonsecret_groups",
+    "flat": {
+      "hook_event_name": "PostToolUseFailure",
+      "tool_name": "request_user_input",
+      "session_id": "s",
+      "tool_use_id": "q",
+      "error": "cancelled",
+      "is_interrupt": true
+    }
+  },
+  {
+    "name": "claude-elicitation",
+    "provider": "claude",
+    "kind": "unknown-fields",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "s1",
+      "cwd": "/work",
+      "message": "Which database?",
+      "mcp_server_name": "db"
+    }
+  },
+  {
+    "name": "claude-elicitation-result",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "ElicitationResult",
+      "session_id": "s1",
+      "cwd": "/work"
+    }
+  },
+  {
+    "name": "claude-subagent-start",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "flat": {
+      "hook_event_name": "SubagentStart",
+      "session_id": "s1",
+      "cwd": "/work",
+      "agent_id": "worker",
+      "agent_type": "general-purpose"
+    }
+  },
+  {
+    "name": "claude-subagent-stop",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "flat": {
+      "hook_event_name": "SubagentStop",
+      "session_id": "s1",
+      "cwd": "/work",
+      "agent_id": "worker",
+      "agent_type": ""
+    }
+  },
+  {
+    "name": "claude-stop-assistant-messages",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::codex_message_tail_and_payload_limits_are_marked_and_keep_newest_in_order",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "s1",
+      "turn_id": "turn",
+      "messages_omitted": true,
+      "assistant_messages": [
+        {
+          "worker_id": "w",
+          "created_at_ms": 5,
+          "source_id": "one",
+          "turn_id": "turn",
+          "text": "done",
+          "incomplete": false
+        },
+        {
+          "source_id": "two",
+          "turn_id": "turn",
+          "text": "more",
+          "future_message_field": 1
+        }
+      ]
+    }
+  },
+  {
+    "name": "claude-stop-failure",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "StopFailure",
+      "session_id": "s1",
+      "last_assistant_message": "API error",
+      "error": "rate_limit"
+    }
+  },
+  {
+    "name": "claude-session-end",
+    "provider": "claude",
+    "kind": "unknown-fields",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "flat": {
+      "hook_event_name": "SessionEnd",
+      "session_id": "s1",
+      "reason": "exit"
+    }
+  },
+  {
+    "name": "claude-interrupt",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Interrupt",
+      "session_id": "s1",
+      "cwd": "/work"
+    }
+  },
+  {
+    "name": "claude-background-idle",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means (CLAUDE_BACKGROUND_IDLE)",
+    "flat": {
+      "hook_event_name": "BackgroundIdle",
+      "session_id": "conversation",
+      "prompt_id": "p1",
+      "_yinz_claude_background": false
+    }
+  },
+  {
+    "name": "claude-permission-status",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_status_is_bounded_input_evidence_without_parent_state",
+    "flat": {
+      "hook_event_name": "ClaudePermissionStatus",
+      "session_id": "conversation",
+      "_yinz_claude_permission": {
+        "source": {
+          "pid": 123,
+          "started": 456
+        },
+        "updated_ms": 500000,
+        "observed_ms": 500000,
+        "status": "Active"
+      }
+    }
+  },
+  {
+    "name": "claude-stop-turn-evidence",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "p1",
+      "_yinz_claude_turn_complete": true,
+      "_yinz_claude_answered": true,
+      "_yinz_claude_background": true,
+      "_yinz_claude_recovered_after": "previous"
+    }
+  },
+  {
+    "name": "claude-interrupted-stop-serialized",
+    "provider": "claude",
+    "kind": "hookevent-shape",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_internal_terminal_provenance_survives_bounded_hook_copy",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "",
+      "source": null,
+      "cwd": null,
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": null,
+      "message": null,
+      "permission_mode": null,
+      "prompt": null,
+      "agent_id": null,
+      "_yinz_claude_turn_complete": false,
+      "_yinz_claude_answered": false,
+      "_yinz_claude_interrupted": true
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "claude-notifications-evidence",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::claude_native_notification_facts_survive_pruning_and_relay",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "session_id": "conversation",
+      "prompt_id": "launch",
+      "tool_use_id": "tool",
+      "tool_name": "Bash",
+      "_yinz_claude_notifications": {
+        "source": {
+          "pid": 1,
+          "started": 2
+        },
+        "launches": [
+          {
+            "task": "task",
+            "tool": "tool",
+            "prompt": "prompt",
+            "kind": "Bash"
+          }
+        ],
+        "notice": null,
+        "cancellation": null,
+        "tasks": [],
+        "unavailable": false,
+        "unsupported_tasks": []
+      }
+    }
+  },
+  {
+    "name": "claude-notifications-old-evidence",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::notification_identity_is_never_truncated_and_transfer_retains_remaining_budget",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "_yinz_claude_notifications": {
+        "tasks": []
+      }
+    }
+  },
+  {
+    "name": "claude-recovered-prompt-serialized",
+    "provider": "claude",
+    "kind": "hookevent-shape",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "source": null,
+      "cwd": null,
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": null,
+      "message": "queued text",
+      "permission_mode": null,
+      "prompt": null,
+      "agent_id": null,
+      "prompt_id": "queued",
+      "_yinz_claude_recovered_after": "previous"
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "claude-message-display-final",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::display_message_bursts_only_broadcast_events_and_preserve_pruned_batch_metadata",
+    "flat": {
+      "hook_event_name": "MessageDisplay",
+      "session_id": "session",
+      "turn_id": "turn",
+      "message_id": "message",
+      "index": 7,
+      "final": true,
+      "delta": ""
+    }
+  },
+  {
+    "name": "claude-message-display-incomplete",
+    "provider": "claude",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::display_message_bursts_only_broadcast_events_and_preserve_pruned_batch_metadata",
+    "flat": {
+      "hook_event_name": "MessageDisplay",
+      "session_id": "session",
+      "turn_id": "turn",
+      "message_id": "message",
+      "index": 3,
+      "final": false,
+      "delta": "雪雪",
+      "message_incomplete": true
+    }
+  },
+  {
+    "name": "claude-nested-nulls",
+    "provider": "claude",
+    "kind": "explicit-null",
+    "origin": "hooks.rs HookEvent: Option<nested> fields read null as None",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "tool_capture": null,
+      "_yinz_claude_notifications": null,
+      "_yinz_claude_permission": null,
+      "tool_response": null,
+      "error": null,
+      "duration_ms": null,
+      "final": null
+    }
+  },
+  {
+    "name": "codex-permission-request",
+    "provider": "codex",
+    "kind": "unknown-fields",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::fixture",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "session",
+      "turn_id": "turn",
+      "transcript_path": "/tmp/codex.jsonl",
+      "permission_mode": "default",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git status"
+      },
+      "future_field": [
+        1,
+        2
+      ],
+      "approvals_reviewer": "auto_review"
+    }
+  },
+  {
+    "name": "codex-session-start-ready",
+    "provider": "codex",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::codex_bootstrap_marker_survives_pruning_and_provider_hooks_omit_it",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "session_id": "s1",
+      "cwd": "/work",
+      "_yinz_codex_hooks_ready": true
+    }
+  },
+  {
+    "name": "codex-pre-compact",
+    "provider": "codex",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_compaction_preserves_state_without_claiming_a_turn_boundary",
+    "flat": {
+      "hook_event_name": "PreCompact",
+      "session_id": "s1",
+      "cwd": "/work"
+    }
+  },
+  {
+    "name": "agy-user-prompt-submit-translated",
+    "provider": "agy",
+    "kind": "hookevent-shape",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::agy_events_are_translated_and_enriched_from_transcript",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "agy-conv-1",
+      "source": null,
+      "cwd": "/home/user/code",
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": null,
+      "message": null,
+      "permission_mode": null,
+      "prompt": "fix authentication timeout",
+      "agent_id": null,
+      "transcript_path": "/tmp/agy-transcript.jsonl",
+      "prompt_sha256": "5f1d7c0e"
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "agy-stop-confirmation",
+    "provider": "agy",
+    "kind": "hookevent-shape",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::agy_native_submissions_and_normalized_confirmations_round_trip",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "source": null,
+      "cwd": null,
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": "final answer",
+      "message": null,
+      "permission_mode": null,
+      "prompt": null,
+      "agent_id": null,
+      "turn_id": "3",
+      "prompt_id": "conversation:3",
+      "_yinz_agy_turn_complete": true
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "agy-normalized-object",
+    "provider": "agy",
+    "kind": "unknown-fields",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::agy_script_envelopes_require_an_event_string_and_object_payload",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "session_id": "conversation",
+      "future_field": true
+    }
+  },
+  {
+    "name": "opencode-pre-tool-use-translated",
+    "provider": "opencode",
+    "kind": "hookevent-shape",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels_as_raw",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "ses_1",
+      "source": null,
+      "cwd": "/work",
+      "notification_type": null,
+      "tool_use_id": "call_1",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build --release"
+      },
+      "last_assistant_message": null,
+      "message": null,
+      "permission_mode": null,
+      "prompt": null,
+      "agent_id": null
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "opencode-session-start-translated",
+    "provider": "opencode",
+    "kind": "hookevent-shape",
+    "origin": "yinz-types/src/agent/opencode.rs::to_hook_event (session.created without an id)",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "session_id": "",
+      "source": "startup",
+      "cwd": null,
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": null,
+      "message": null,
+      "permission_mode": null,
+      "prompt": null,
+      "agent_id": null
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "opencode-message-display-translated",
+    "provider": "opencode",
+    "kind": "hookevent-shape",
+    "origin": "yinz-types/src/agent/opencode.rs::to_hook_event (assistant.message)",
+    "flat": {
+      "hook_event_name": "MessageDisplay",
+      "session_id": "ses_1",
+      "source": null,
+      "cwd": "/work",
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": null,
+      "message": null,
+      "permission_mode": null,
+      "prompt": null,
+      "agent_id": null,
+      "message_id": "msg_1",
+      "turn_id": "msg_1",
+      "index": 0,
+      "final": true,
+      "delta": "all done"
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "opencode-stop-wire",
+    "provider": "opencode",
+    "kind": "event",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::opencode_events_are_read_at_the_seam_and_the_translated_event_is_what_travels_as_raw",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "ses_1",
+      "cwd": "/work",
+      "last_assistant_message": "done",
+      "turn_id": "msg_1"
+    }
+  },
+  {
+    "name": "muse-elicitation-translated",
+    "provider": "muse",
+    "kind": "hookevent-shape",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::muse_notifications_are_translated_to_the_wait_they_name",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "ses_1",
+      "source": null,
+      "cwd": "/work",
+      "notification_type": null,
+      "tool_use_id": null,
+      "tool_name": null,
+      "tool_input": null,
+      "last_assistant_message": null,
+      "message": "Allow `cargo build`?",
+      "permission_mode": "default",
+      "prompt": null,
+      "agent_id": null
+    },
+    "hookevent_shape": true
+  },
+  {
+    "name": "muse-user-prompt-submit",
+    "provider": "muse",
+    "kind": "explicit-null",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::muse_notifications_are_translated_to_the_wait_they_name",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "ses_1",
+      "cwd": "/work",
+      "prompt": "fix it",
+      "turn_id": "turn_1",
+      "permission_mode": "default",
+      "transcript_path": null
+    }
+  },
+  {
+    "name": "muse-session-start-ready",
+    "provider": "muse",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::muse_bootstrap_marker_survives_pruning_and_provider_hooks_omit_it",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "session_id": "",
+      "_yinz_muse_hooks_ready": true
+    }
+  },
+  {
+    "name": "pi-elicitation-dialog",
+    "provider": "pi",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/hooks.rs HookEvent::pi_dialog_kind",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "pi-1",
+      "message": "Pick a file",
+      "pi_dialog_kind": "select"
+    }
+  },
+  {
+    "name": "pi-elicitation-result",
+    "provider": "pi",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "ElicitationResult",
+      "session_id": "pi-1"
+    }
+  },
+  {
+    "name": "pi-post-compact-idle",
+    "provider": "pi",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_compaction_preserves_state_without_claiming_a_turn_boundary",
+    "flat": {
+      "hook_event_name": "PostCompact",
+      "session_id": "pi-1",
+      "source": "idle"
+    }
+  },
+  {
+    "name": "minimal",
+    "provider": "claude",
+    "kind": "minimal",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit"
+    }
+  },
+  {
+    "name": "unfamiliar-event",
+    "provider": "custom",
+    "kind": "unfamiliar",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means (SomethingNewInAYearsTime)",
+    "flat": {
+      "hook_event_name": "SomethingNewInAYearsTime",
+      "session_id": "s1",
+      "attendees": [
+        "a",
+        "b"
+      ],
+      "nested": {
+        "deep": [
+          1,
+          {
+            "x": null
+          }
+        ]
+      },
+      "tool_name": "Calendar",
+      "odd_null": null
+    }
+  },
+  {
+    "name": "cross-family-on-stop",
+    "provider": "claude",
+    "kind": "cross-family",
+    "origin": "classification repro 7",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "s1",
+      "tool_name": "Bash",
+      "prompt": "what was asked",
+      "notification_type": "idle_prompt",
+      "permission_mode": "plan"
+    }
+  },
+  {
+    "name": "explicit-defaults",
+    "provider": "claude",
+    "kind": "explicit-defaults",
+    "origin": "classification repro 3",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "s1",
+      "archive_only": false,
+      "message_incomplete": false,
+      "messages_omitted": false,
+      "assistant_messages": []
+    }
+  },
+  {
+    "name": "alias-tool-call-id",
+    "provider": "opencode",
+    "kind": "alias",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::tool_call_identity_accepts_both_provider_spellings_and_survives_pruning",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "tool_call_id": "tool-2"
+    },
+    "expect": {
+      "hook_event_name": "PreToolUse",
+      "tool_use_id": "tool-2"
+    }
+  },
+  {
+    "name": "alias-tool-call-id-null",
+    "provider": "opencode",
+    "kind": "alias",
+    "origin": "hooks.rs HookEvent::tool_use_id alias",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "tool_call_id": null
+    },
+    "expect": {
+      "hook_event_name": "PreToolUse",
+      "tool_use_id": null
+    }
+  },
+  {
+    "name": "alias-is-error",
+    "provider": "pi",
+    "kind": "alias",
+    "origin": "hooks.rs HookEvent::is_error alias (no existing test sends it at the top level)",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "tool_use_id": "t",
+      "isError": true
+    },
+    "expect": {
+      "hook_event_name": "PostToolUse",
+      "tool_use_id": "t",
+      "is_error": true
+    }
+  },
+  {
+    "name": "reject-both-tool-id-spellings",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "classification repro 5",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "tool_use_id": "a",
+      "tool_call_id": "b"
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-both-is-error-spellings",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "classification repro 5",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "is_error": true,
+      "isError": false
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-string-duration",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "yinz-agent-runtime/src/unit/agent_hooks_tests.rs::malformed_tool_metadata_diagnostics_do_not_quote_payload_values",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "tool_name": "shell",
+      "duration_ms": "confidential-value"
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-float-duration",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::duration_ms is u64",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "duration_ms": 1.5
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-negative-index",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::index is u64",
+    "flat": {
+      "hook_event_name": "MessageDisplay",
+      "index": -1
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-null-session-id",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::session_id is a defaulted String",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": null
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-null-archive-only",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::archive_only is a defaulted bool",
+    "flat": {
+      "hook_event_name": "Stop",
+      "archive_only": null
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-null-assistant-messages",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::assistant_messages is a defaulted Vec",
+    "flat": {
+      "hook_event_name": "Stop",
+      "assistant_messages": null
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-missing-name",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::hook_event_name is required",
+    "flat": {
+      "session_id": "s1"
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-null-name",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::hook_event_name is required",
+    "flat": {
+      "hook_event_name": null
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-numeric-name",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::hook_event_name is a String",
+    "flat": {
+      "hook_event_name": 5
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-invalid-tool-capture",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "tool_capture.rs ToolCapture requires its fields",
+    "flat": {
+      "hook_event_name": "PostToolUse",
+      "tool_capture": {
+        "name": "x"
+      }
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-invalid-permission-sample",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "claude_permissions.rs Sample requires source",
+    "flat": {
+      "hook_event_name": "ClaudePermissionStatus",
+      "_yinz_claude_permission": {
+        "status": "Active"
+      }
+    },
+    "reject": true
+  },
+  {
+    "name": "reject-string-flag",
+    "provider": "claude",
+    "kind": "reject",
+    "origin": "hooks.rs HookEvent::_yinz_codex_hooks_ready is a bool",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "_yinz_codex_hooks_ready": "true"
+    },
+    "reject": true
+  }
+]
