@@ -206,11 +206,21 @@ impl RetainedScene {
     }
 
     pub fn refresh(&mut self, inputs: SceneInputs<'_>, cache: &mut GlyphCache) {
+        self.refresh_at(inputs, cache, Instant::now());
+    }
+
+    /// [`Self::refresh`] with an explicit clock for the atlas overflow retry, which
+    /// [`GlyphCache::retry_at`] turns into a loop wake.
+    pub(crate) fn refresh_at(
+        &mut self,
+        inputs: SceneInputs<'_>,
+        cache: &mut GlyphCache,
+        now: Instant,
+    ) {
         // Before any row is shaped, so a full rebuild of this grid, the atlas
         // retry below and a freshly replaced cache all keep their runs.
         cache.fit_shaped_runs(inputs.state.size());
         self.refresh_once(inputs, cache);
-        let now = Instant::now();
         if cache.exhausted() && cache.may_flush(now) {
             // The retry sees the already updated placement/held state. Keep
             // damage from either pass, scoped to this public refresh only.
@@ -330,9 +340,22 @@ fn held_images(
     )
 }
 
+/// Whether the drawn cursor blinks: it is visible and its effective options blink.
+fn cursor_blinks(state: &TerminalState, cursor: CursorOptions) -> bool {
+    state.cursor_is_visible() && cursor.blinks(state.cursor_is_blinking())
+}
+
+/// Whether the scene depends on the blink phase: some cell blinks or the drawn cursor
+/// blinks. While false, the blink timer stays idle and the phase may be reset freely.
+pub fn blink_active(state: &TerminalState, cursor: CursorOptions) -> bool {
+    state.has_blinking_cells() || cursor_blinks(state, cursor)
+}
+
+/// The rows a blink phase flip changes: blinking rows plus the drawn blinking cursor's
+/// row. Empty exactly when [`blink_active`] is false.
 pub fn blink_damage(state: &TerminalState, cursor: CursorOptions) -> Damage {
     let mut rows: Vec<usize> = state.screen().blinking_rows().collect();
-    if state.cursor_is_visible() && cursor.blinks(state.cursor_is_blinking()) {
+    if cursor_blinks(state, cursor) {
         rows.push(state.cursor_position().0);
     }
     Damage::Rows(rows)

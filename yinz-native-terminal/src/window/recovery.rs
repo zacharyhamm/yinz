@@ -35,6 +35,10 @@ pub(super) const RECOVERY_CANCEL_ARMING: Duration = Duration::from_secs(1);
 /// machine to count as having slept, as for the TTY client.
 const SUSPEND_THRESHOLD: Duration = Duration::from_secs(5);
 
+/// How often a connected recoverable window samples the suspend detector while otherwise
+/// idle, which bounds how soon after a resume a stale SSH forward is noticed.
+pub(super) const SUSPEND_POLL: Duration = Duration::from_millis(500);
+
 /// Detects a machine sleep between two samples by comparing clocks, not by measuring the gap
 /// between event-loop wakes. [`Instant`] excludes sleep on Linux (`CLOCK_MONOTONIC`) and macOS
 /// (`CLOCK_UPTIME_RAW`), while the wall clock keeps running, so only a sleep, or a forward wall
@@ -955,6 +959,13 @@ impl App {
             }
         }
         Some(wake)
+    }
+
+    /// The next suspend-detector sample of a connected recoverable attachment. Without it,
+    /// an idle window would not wake to notice a resume until some event arrived; a local
+    /// attachment, which a suspend cannot make stale, never wakes for this.
+    pub(super) fn suspend_wake(&self, now: Instant) -> Option<Instant> {
+        (self.recovery.is_some() && self.sender.is_some()).then(|| now + SUSPEND_POLL)
     }
 
     /// Adoption of a recovery attempt: the forward moves into the window, writes stay bounded,

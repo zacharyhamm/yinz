@@ -15,7 +15,7 @@ use crate::render::atlas::GlyphCache;
 use crate::render::cursor_trail::{CursorTrail, TrailMesh};
 use crate::render::pacing::{Decision, Pacer};
 use crate::render::renderer::{Frame, Renderer};
-use crate::render::retained::RetainedScene;
+use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
     notice_scene, BlinkPhase, CursorOptions, Margins, Notice, NoticeScroll, RecoveryNotice,
     RowContext, RowScene, SceneInputs,
@@ -216,7 +216,9 @@ struct App {
     scroll_animations: ScrollAnimations,
     scroll_layer: ScrollLayer,
     blink: BlinkPhase,
-    next_blink: Instant,
+    /// When the blink phase next flips; `None` while nothing on screen blinks, so an idle
+    /// window does not wake for it (#463).
+    next_blink: Option<Instant>,
     scale: f64,
     zoom: f32,
     startup_mode: StartupMode,
@@ -328,6 +330,8 @@ impl Connecting {
 }
 
 const FIRST_FRAME_TIMEOUT: Duration = session::OPENING_TIMEOUT;
+/// Half a cursor or text blink period: how long each blink phase lasts.
+const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const STARTUP_FAILED_TITLE: &str = "Yinz: startup failed";
 const NO_DISPLAY: &str =
     "could not open a graphical display (DISPLAY/WAYLAND_DISPLAY); run from a \
@@ -2152,7 +2156,7 @@ impl App {
             scroll_animations: ScrollAnimations::default(),
             scroll_layer: ScrollLayer::default(),
             blink: BlinkPhase::On,
-            next_blink: now + Duration::from_millis(500),
+            next_blink: None,
             scale: 1.0,
             zoom: 1.0,
             startup_mode,
@@ -4680,6 +4684,79 @@ impl App {
         event_loop.set_control_flow(flow);
     }
 
+    /// Flips the blink phase every [`BLINK_INTERVAL`] while something on screen blinks,
+    /// repainting only the rows that blink. While nothing blinks the timer stays idle and
+    /// the phase rests at On, which the scene then ignores; every change that stops a
+    /// blink damages its own rows. The loop calls this after every event batch, so frames,
+    /// focus changes and settings reloads that start a blink arm the timer at once.
+    fn blink_tick(&mut self, now: Instant) {
+        let cursor = self.cursor_options();
+        if !blink_active(&self.state, cursor) {
+            self.next_blink = None;
+            self.blink = BlinkPhase::On;
+            return;
+        }
+        let Some(deadline) = self.next_blink else {
+            // The phase is already On: blinking starts with a full visible half-period.
+            self.next_blink = Some(now + BLINK_INTERVAL);
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.blink = match self.blink {
+            BlinkPhase::On => BlinkPhase::Off,
+            BlinkPhase::Off => BlinkPhase::On,
+        };
+        self.next_blink = Some(now + BLINK_INTERVAL);
+        self.retained.mark(&blink_damage(&self.state, cursor));
+        self.pacer.schedule();
+    }
+
+    /// Schedules the draws whose time has come without a frame or event behind them: the
+    /// splash's next step and a retry of a glyph atlas overflow.
+    fn schedule_due_redraws(&mut self, now: Instant) {
+        let splash = self.splash.as_ref().and_then(splash::Splash::wake_at);
+        if [splash, self.cache.retry_at()]
+            .into_iter()
+            .flatten()
+            .any(|at| at <= now)
+        {
+            self.pacer.schedule();
+        }
+    }
+
+    /// The loop's next wake: the earliest pending deadline, or `None` when nothing is due
+    /// and the window may sleep until an event arrives. `redraw` is the pacer's decision
+    /// for `now`, made after [`Self::schedule_due_redraws`].
+    fn next_wake(&self, now: Instant, redraw: Decision) -> Option<Instant> {
+        let future = |at: Option<Instant>| at.filter(|at| *at > now);
+        let first_frame = (self.connecting.is_none() && !self.connection_geometry.received_frame)
+            .then_some(self.connection_geometry.first_frame_deadline);
+        let redraw = match redraw {
+            Decision::At(deadline) => Some(deadline),
+            Decision::Now | Decision::Idle => None,
+        };
+        [
+            self.next_blink,
+            future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
+            future(self.cache.retry_at()),
+            future(self.opening.as_ref().map(OpeningGeometry::wake_at)),
+            first_frame,
+            self.capture_deadline(),
+            self.pending_switch.as_ref().map(|pending| pending.deadline),
+            self.recovery_wake(now),
+            self.suspend_wake(now),
+            self.reopen.as_ref().and_then(reopen::Reopen::deadline),
+            self.restart.as_ref().map(|restart| restart.wake(now)),
+            self.successor_wake(),
+            redraw,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn capture_deadline(&self) -> Option<Instant> {
         self.args
             .duration_secs
@@ -4878,67 +4955,25 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         self.advance_scroll_animations(now);
-        if now >= self.next_blink {
-            self.blink = if self.blink == BlinkPhase::On {
-                BlinkPhase::Off
-            } else {
-                BlinkPhase::On
-            };
-            self.next_blink = now + Duration::from_millis(500);
-            self.retained.mark_everything();
-            self.pacer.schedule();
-        }
-        let mut wake = self.next_blink;
-        if let Some(at) = self.splash.as_ref().and_then(splash::Splash::wake_at) {
-            if at <= now {
-                self.pacer.schedule();
-            } else {
-                wake = wake.min(at);
-            }
-        }
-        if let Some(opening) = &self.opening {
-            let deadline = opening.wake_at();
-            if deadline > now {
-                wake = wake.min(deadline);
-            }
-        }
+        self.blink_tick(now);
+        self.schedule_due_redraws(now);
         if let Some(connecting) = &self.connecting {
             let grid = self.switch_grid(self.last_measured_geometry);
             *connecting
                 .grid
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = grid;
-        } else if !self.connection_geometry.received_frame {
-            wake = wake.min(self.connection_geometry.first_frame_deadline);
         }
-        if let Some(deadline) = self.capture_deadline() {
-            wake = wake.min(deadline);
+        let redraw = redraw_decision(&self.pacer, self.surfaces.as_ref().map(Surfaces::size), now);
+        if redraw == Decision::Now
+            && let Some(surfaces) = &self.surfaces
+        {
+            surfaces.window.request_redraw();
         }
-        if let Some(pending) = &self.pending_switch {
-            wake = wake.min(pending.deadline);
-        }
-        if let Some(at) = self.recovery_wake(now) {
-            wake = wake.min(at);
-        }
-        if let Some(at) = self.reopen.as_ref().and_then(reopen::Reopen::deadline) {
-            wake = wake.min(at);
-        }
-        if let Some(restart) = &self.restart {
-            wake = wake.min(restart.wake(now));
-        }
-        if let Some(at) = self.successor_wake() {
-            wake = wake.min(at);
-        }
-        match redraw_decision(&self.pacer, self.surfaces.as_ref().map(Surfaces::size), now) {
-            Decision::Now => {
-                if let Some(surfaces) = &self.surfaces {
-                    surfaces.window.request_redraw();
-                }
-            },
-            Decision::At(deadline) => wake = wake.min(deadline),
-            Decision::Idle => {},
-        }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        event_loop.set_control_flow(match self.next_wake(now, redraw) {
+            Some(wake) => ControlFlow::WaitUntil(wake),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {

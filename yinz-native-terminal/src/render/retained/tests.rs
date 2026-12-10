@@ -1231,3 +1231,164 @@ fn a_full_rebuild_of_a_grid_with_more_distinct_runs_than_the_floor_reshapes_none
     assert_eq!(cache.shaped_runs(), words.len());
     assert_eq!(retained.flatten(), rebuilt(&state, &mut cache));
 }
+
+#[test]
+fn blink_active_agrees_with_blink_damage_for_cells_and_the_drawn_cursor() {
+    use crate::emulation::screen_buffer::CursorShape;
+    let blinking_cells = |painter: &mut Painter| {
+        painter.styled(2, 0, "blinks", |cell| {
+            cell.attrs |= yinz_types::structured_render::ATTR_SLOW_BLINK
+        });
+    };
+    let steady = CursorOptions::default();
+    let forced = |blink| CursorOptions {
+        blink: Some(blink),
+        ..CursorOptions::default()
+    };
+    let hollow = CursorOptions {
+        hollow: true,
+        ..CursorOptions::default()
+    };
+    type Case = (
+        &'static str,
+        fn(&mut Painter),
+        CursorOptions,
+        Option<Vec<usize>>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "steady cursor",
+            |p| p.cursor(1, 0, CursorShape::Block),
+            steady,
+            None,
+        ),
+        (
+            "steady cursor forced to blink",
+            |p| p.cursor(1, 0, CursorShape::Block),
+            forced(true),
+            Some(vec![1]),
+        ),
+        (
+            "blinking cursor",
+            |p| p.blinking_cursor(1, 0, CursorShape::Block),
+            steady,
+            Some(vec![1]),
+        ),
+        (
+            "blinking cursor with cursor_blink false",
+            |p| p.blinking_cursor(1, 0, CursorShape::Block),
+            forced(false),
+            None,
+        ),
+        (
+            "blinking cursor drawn hollow",
+            |p| p.blinking_cursor(1, 0, CursorShape::Block),
+            hollow,
+            None,
+        ),
+        (
+            "hidden cursor forced to blink",
+            |p| p.hidden_cursor(1, 0),
+            forced(true),
+            None,
+        ),
+        (
+            "blinking cells only",
+            |p| {
+                p.hidden_cursor(1, 0);
+                p.styled(2, 0, "blinks", |cell| {
+                    cell.attrs |= yinz_types::structured_render::ATTR_SLOW_BLINK
+                });
+            },
+            hollow,
+            Some(vec![2]),
+        ),
+    ];
+    for (name, paint, cursor, rows) in cases {
+        let state = Painter::state(4, 8, paint);
+        assert_eq!(blink_active(&state, cursor), rows.is_some(), "{name}");
+        assert_eq!(
+            blink_damage(&state, cursor),
+            Damage::Rows(rows.unwrap_or_default()),
+            "{name}"
+        );
+    }
+    let both = Painter::state(4, 8, |painter| {
+        blinking_cells(painter);
+        painter.blinking_cursor(1, 0, CursorShape::Block);
+    });
+    assert!(blink_active(&both, steady));
+    assert_eq!(blink_damage(&both, steady), Damage::Rows(vec![2, 1]));
+}
+
+#[test]
+fn an_atlas_overflow_retry_deadline_heals_a_screen_that_fits_after_a_flush() {
+    use std::time::Duration;
+    let mut cache = tiny_cache();
+    let mut retained = RetainedScene::new();
+    let refresh_at = |retained: &mut RetainedScene,
+                      state: &TerminalState,
+                      cache: &mut GlyphCache,
+                      now: Instant| {
+        retained.refresh_at(
+            SceneInputs {
+                state,
+                phase: BlinkPhase::On,
+                paints: &Paints::default(),
+                cursor: CursorOptions::default(),
+                hovered_link: None,
+                preedit: None,
+            },
+            cache,
+            now,
+        );
+    };
+    assert_eq!(cache.retry_at(), None, "a fresh atlas has nothing to retry");
+    let overflowed = Instant::now();
+    refresh_at(&mut retained, &overflowing(), &mut cache, overflowed);
+    assert!(cache.exhausted(), "the screen must overflow the tiny atlas");
+    let retry = overflowed + Duration::from_secs(1);
+    assert_eq!(cache.retry_at(), Some(retry));
+    let flushes = cache.flushes();
+
+    // A screen whose glyphs fit a renewed atlas arrives before the retry may flush:
+    // its new glyphs draw blank, and nothing but a later refresh repairs them.
+    let replaced = Painter::state(6, 40, |painter| {
+        painter.text(
+            0,
+            0,
+            "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}",
+        )
+    });
+    retained.mark(&Damage::Everything);
+    refresh_at(
+        &mut retained,
+        &replaced,
+        &mut cache,
+        overflowed + Duration::from_millis(300),
+    );
+    assert_eq!(
+        cache.flushes(),
+        flushes,
+        "flushed before the retry deadline"
+    );
+    assert_eq!(cache.retry_at(), Some(retry));
+    let fresh = rebuilt(&replaced, &mut tiny_cache());
+    assert_ne!(
+        retained.flatten(),
+        fresh,
+        "the replaced screen drew in full"
+    );
+
+    // The redraw the loop schedules at the deadline needs no new damage to heal it.
+    refresh_at(&mut retained, &replaced, &mut cache, retry);
+    assert_eq!(cache.flushes(), flushes + 1);
+    assert!(!cache.exhausted());
+    assert_eq!(
+        cache.retry_at(),
+        None,
+        "a healed atlas leaves no wake behind"
+    );
+    assert!(retained.rebuilt_everything());
+    assert_eq!(retained.flatten(), fresh);
+}

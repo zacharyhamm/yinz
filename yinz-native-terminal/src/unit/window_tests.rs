@@ -12146,3 +12146,440 @@ fn startup_splash_skips_duration_bounded_captures() {
     assert!(app.splash.is_none());
     assert!(app.pane_ready());
 }
+
+/// A focused App on a five-row screen painted by `paint`, its scene settled and its pacer
+/// idle, for driving the blink timer with explicit clocks.
+#[cfg(unix)]
+fn blink_app(paint: impl FnOnce(&mut crate::testing::painter::Painter)) -> (App, Instant) {
+    let mut app = switch_app(CliArgs::default());
+    app.focused = true;
+    app.settings.cursor_blink = None;
+    app.settings.cursor_style = None;
+    app.settings.cursor_unfocused_hollow = None;
+    app.state = crate::testing::painter::Painter::state(5, 18, paint);
+    refresh_cursor_scene(&mut app);
+    refresh_cursor_scene(&mut app);
+    let now = Instant::now();
+    app.pacer.drawn(now);
+    (app, now)
+}
+
+#[cfg(unix)]
+fn blinking_text(painter: &mut crate::testing::painter::Painter, row: usize) {
+    painter.styled(row, 0, "blinks", |cell| {
+        cell.attrs |= yinz_types::structured_render::ATTR_SLOW_BLINK
+    });
+}
+
+/// Asserts the blink timer is idle: no deadline, the phase at rest, no damage, no draw and
+/// no wake of its own.
+#[cfg(unix)]
+fn assert_blink_idle(app: &mut App, now: Instant, context: &str) {
+    assert_eq!(app.next_blink, None, "{context}: armed");
+    assert_eq!(app.blink, BlinkPhase::On, "{context}: phase");
+    assert_eq!(app.pacer.decide(now), Decision::Idle, "{context}: draw");
+    assert_eq!(app.next_wake(now, Decision::Idle), None, "{context}: wake");
+    refresh_cursor_scene(app);
+    assert!(
+        app.retained.rebuilt_rows().is_empty() && !app.retained.rebuilt_everything(),
+        "{context}: damage"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_timer_stays_idle_when_nothing_blinks() {
+    type Case = (
+        &'static str,
+        fn(&mut App),
+        fn(&mut crate::testing::painter::Painter),
+    );
+    let cases: [Case; 4] = [
+        (
+            "focused with cursor_blink false",
+            |app| app.settings.cursor_blink = Some(false),
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+        ),
+        (
+            "unfocused with the default hollow cursor",
+            |app| app.focused = false,
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+        ),
+        ("hidden cursor", |_| {}, |p| p.hidden_cursor(1, 3)),
+        (
+            "steady cursor",
+            |_| {},
+            |p| p.cursor(1, 3, CursorShape::Block),
+        ),
+    ];
+    for (context, configure, paint) in cases {
+        let (mut app, now) = blink_app(|p| {
+            p.text(0, 0, "steady text");
+            paint(p);
+        });
+        configure(&mut app);
+        refresh_cursor_scene(&mut app);
+        for at in [now, now + BLINK_INTERVAL, now + 3 * BLINK_INTERVAL] {
+            app.blink_tick(at);
+            assert_blink_idle(&mut app, at, context);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_tick_damages_only_blinking_rows_and_the_cursor_row() {
+    let (mut app, now) = blink_app(|p| {
+        p.text(0, 0, "steady text");
+        p.text(2, 0, "more steady text");
+        blinking_text(p, 3);
+        p.blinking_cursor(1, 3, CursorShape::Block);
+    });
+    app.blink_tick(now);
+    assert_eq!(app.next_blink, Some(now + BLINK_INTERVAL), "arming");
+    assert_eq!(app.blink, BlinkPhase::On);
+    assert_eq!(
+        app.pacer.decide(now),
+        Decision::Idle,
+        "arming draws nothing"
+    );
+    assert_eq!(
+        app.next_wake(now, Decision::Idle),
+        Some(now + BLINK_INTERVAL)
+    );
+    app.blink_tick(now + BLINK_INTERVAL - Duration::from_millis(1));
+    assert_eq!(app.blink, BlinkPhase::On, "flipped early");
+
+    let mut at = now;
+    for phase in [BlinkPhase::Off, BlinkPhase::On, BlinkPhase::Off] {
+        at += BLINK_INTERVAL;
+        app.blink_tick(at);
+        assert_eq!(app.blink, phase);
+        assert_eq!(app.next_blink, Some(at + BLINK_INTERVAL));
+        assert_ne!(app.pacer.decide(at), Decision::Idle, "{phase:?}: no draw");
+        refresh_cursor_scene(&mut app);
+        assert!(!app.retained.rebuilt_everything(), "{phase:?}");
+        assert_eq!(app.retained.rebuilt_rows(), [1, 3], "{phase:?}");
+        assert_eq!(
+            app.retained.flatten(),
+            fresh_unfocused_hollow_scene(&mut app),
+            "{phase:?}"
+        );
+        app.pacer.drawn(at);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_timer_rearms_on_each_trigger() {
+    use crate::testing::painter::Painter;
+    type Case = (
+        &'static str,
+        fn(&mut Painter),
+        fn(&mut App),
+        fn(&mut App, Instant),
+    );
+    let cases: [Case; 6] = [
+        (
+            "a frame with blinking cells",
+            |p| p.cursor(1, 3, CursorShape::Block),
+            |_| {},
+            |app, now| {
+                let frame = Painter::applied(&mut app.state, |p| {
+                    blinking_text(p, 3);
+                    p.cursor(1, 3, CursorShape::Block);
+                });
+                app.present_frame(frame, now);
+            },
+        ),
+        (
+            "a blinking DECSCUSR",
+            |p| p.cursor(1, 3, CursorShape::Block),
+            |_| {},
+            |app, now| {
+                let frame = Painter::applied(&mut app.state, |p| {
+                    p.blinking_cursor(1, 3, CursorShape::Block)
+                });
+                app.present_frame(frame, now);
+            },
+        ),
+        (
+            "cursor_blink unset again",
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+            |app| app.settings.cursor_blink = Some(false),
+            |app, _| {
+                let previous = app.cursor_options();
+                app.settings.cursor_blink = None;
+                app.cursor_options_changed(previous);
+            },
+        ),
+        (
+            "cursor_blink forced on",
+            |p| p.cursor(1, 3, CursorShape::Block),
+            |app| app.settings.cursor_blink = Some(false),
+            |app, _| {
+                let previous = app.cursor_options();
+                app.settings.cursor_blink = Some(true);
+                app.cursor_options_changed(previous);
+            },
+        ),
+        (
+            "focus regained without the hollow cursor",
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+            |app| app.focused = false,
+            |app, _| app.set_focused(true).unwrap(),
+        ),
+        (
+            "a hidden cursor shown",
+            |p| p.hidden_cursor(1, 3),
+            |_| {},
+            |app, now| {
+                let frame = Painter::applied(&mut app.state, |p| {
+                    p.blinking_cursor(1, 3, CursorShape::Block)
+                });
+                app.present_frame(frame, now);
+            },
+        ),
+    ];
+    for (context, paint, configure, trigger) in cases {
+        let (mut app, now) = blink_app(|p| {
+            p.text(0, 0, "steady text");
+            paint(p);
+        });
+        let (sender, _peer) = switch_peer();
+        app.sender = Some(sender);
+        configure(&mut app);
+        refresh_cursor_scene(&mut app);
+        app.blink_tick(now);
+        assert_blink_idle(&mut app, now, context);
+
+        let armed = now + Duration::from_millis(1);
+        trigger(&mut app, armed);
+        app.blink_tick(armed);
+        assert_eq!(app.next_blink, Some(armed + BLINK_INTERVAL), "{context}");
+        assert_eq!(app.blink, BlinkPhase::On, "{context}");
+        refresh_cursor_scene(&mut app);
+        assert_eq!(
+            app.retained.flatten(),
+            fresh_unfocused_hollow_scene(&mut app),
+            "{context}: armed"
+        );
+        app.pacer.drawn(armed);
+
+        let flip = armed + BLINK_INTERVAL;
+        app.blink_tick(flip);
+        assert_eq!(app.blink, BlinkPhase::Off, "{context}: first tick");
+        assert_ne!(app.pacer.decide(flip), Decision::Idle, "{context}");
+        refresh_cursor_scene(&mut app);
+        assert_eq!(
+            app.retained.flatten(),
+            fresh_unfocused_hollow_scene(&mut app),
+            "{context}: first tick"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_stop_while_off_leaves_scene_correct() {
+    use crate::testing::painter::Painter;
+    type Case = (&'static str, fn(&mut Painter), fn(&mut App, Instant));
+    let cases: [Case; 4] = [
+        (
+            "focus lost with the hollow cursor",
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+            |app, _| app.set_focused(false).unwrap(),
+        ),
+        (
+            "cursor_blink false",
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+            |app, _| {
+                let previous = app.cursor_options();
+                app.settings.cursor_blink = Some(false);
+                app.cursor_options_changed(previous);
+            },
+        ),
+        (
+            "a steady DECSCUSR",
+            |p| p.blinking_cursor(1, 3, CursorShape::Block),
+            |app, now| {
+                let frame =
+                    Painter::applied(&mut app.state, |p| p.cursor(1, 3, CursorShape::Block));
+                app.present_frame(frame, now);
+            },
+        ),
+        (
+            "a frame clearing the cell blink attribute",
+            |p| {
+                blinking_text(p, 3);
+                p.cursor(1, 3, CursorShape::Block);
+            },
+            |app, now| {
+                let frame = Painter::applied(&mut app.state, |p| {
+                    p.text(3, 0, "blinks");
+                    p.cursor(1, 3, CursorShape::Block);
+                });
+                app.present_frame(frame, now);
+            },
+        ),
+    ];
+    for (context, paint, stop) in cases {
+        let (mut app, now) = blink_app(|p| {
+            p.text(0, 0, "steady text");
+            paint(p);
+        });
+        let (sender, _peer) = switch_peer();
+        app.sender = Some(sender);
+        app.blink_tick(now);
+        let off = now + BLINK_INTERVAL;
+        app.blink_tick(off);
+        assert_eq!(app.blink, BlinkPhase::Off, "{context}");
+        refresh_cursor_scene(&mut app);
+        let blinked = app.retained.flatten();
+        assert_eq!(blinked, fresh_unfocused_hollow_scene(&mut app), "{context}");
+        app.pacer.drawn(off);
+
+        let stopped = off + Duration::from_millis(100);
+        stop(&mut app, stopped);
+        app.blink_tick(stopped);
+        assert_eq!(app.next_blink, None, "{context}: still armed");
+        assert_eq!(app.blink, BlinkPhase::On, "{context}: phase left Off");
+        refresh_cursor_scene(&mut app);
+        let healed = app.retained.flatten();
+        assert_eq!(healed, fresh_unfocused_hollow_scene(&mut app), "{context}");
+        assert_ne!(healed, blinked, "{context}: the stop changed nothing");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_idle_wake_merge_keeps_every_other_deadline() {
+    let (mut app, now) = blink_app(|p| p.cursor(1, 3, CursorShape::Block));
+    app.blink_tick(now);
+    assert_eq!(
+        app.next_wake(now, Decision::Idle),
+        None,
+        "an idle window sleeps"
+    );
+    assert_eq!(
+        app.next_wake(now, Decision::Now),
+        None,
+        "a redraw is not a wake"
+    );
+    let paced = now + Duration::from_millis(7);
+    assert_eq!(app.next_wake(now, Decision::At(paced)), Some(paced));
+
+    // A deadline later than an absent one is still kept, and the earliest of several wins.
+    app.args.duration_secs = Some(30);
+    let capture = app.capture_deadline().unwrap();
+    assert_eq!(app.next_wake(now, Decision::Idle), Some(capture));
+    app.connection_geometry.received_frame = false;
+    let first_frame = app.connection_geometry.first_frame_deadline;
+    assert_eq!(
+        app.next_wake(now, Decision::Idle),
+        Some(capture.min(first_frame))
+    );
+    app.connection_geometry.received_frame = true;
+    let _peer = stage_test_switch(&mut app, 7, now, Err(anyhow!("not opened")));
+    let pending = now + FIRST_FRAME_TIMEOUT;
+    assert_eq!(
+        app.next_wake(now, Decision::Idle),
+        Some(capture.min(pending))
+    );
+    assert_eq!(app.next_wake(now, Decision::At(paced)), Some(paced));
+    app.pending_switch = None;
+    app.args.duration_secs = None;
+
+    // The armed blink timer wakes the window unless something is due sooner.
+    let frame = crate::testing::painter::Painter::applied(&mut app.state, |p| {
+        p.blinking_cursor(1, 3, CursorShape::Block)
+    });
+    app.present_frame(frame, now);
+    app.blink_tick(now);
+    assert_eq!(
+        app.next_wake(now, Decision::Idle),
+        Some(now + BLINK_INTERVAL)
+    );
+    assert_eq!(app.next_wake(now, Decision::At(paced)), Some(paced));
+}
+
+#[test]
+#[cfg(unix)]
+fn blink_idle_window_still_wakes_to_retry_an_atlas_overflow() {
+    use crate::render::atlas::GlyphCache;
+    use crate::text::font::{FontStack, DEFAULT_FONT_SIZE};
+    let (mut app, _) = blink_app(|p| {
+        p.text(0, 0, "abcdefghijklmnopqrstuvwxyz0123456789");
+        p.text(1, 0, "ABCDEFGHIJKLMNOPQRSTUVWXYZ!?#$%&*+-=");
+        p.text(
+            2,
+            0,
+            "\u{4f60}\u{597d}\u{4e16}\u{754c}\u{6f22}\u{5b57}\u{4e2d}\u{6587}",
+        );
+        p.text(
+            3,
+            0,
+            "\u{3042}\u{3044}\u{3046}\u{3048}\u{304a}\u{30a2}\u{30a4}\u{30a6}",
+        );
+        p.cursor(4, 0, CursorShape::Block);
+    });
+    app.cache = GlyphCache::tiny(FontStack::embedded(DEFAULT_FONT_SIZE).unwrap());
+    app.retained.mark_everything();
+    refresh_cursor_scene(&mut app);
+    assert!(
+        app.cache.exhausted(),
+        "the screen must overflow the tiny atlas"
+    );
+    let retry = app.cache.retry_at().expect("an overflow leaves a retry");
+    let before = retry - Duration::from_millis(1);
+    app.blink_tick(before);
+    assert_eq!(app.next_blink, None, "nothing blinks");
+
+    app.schedule_due_redraws(before);
+    assert_eq!(app.pacer.decide(before), Decision::Idle, "retried early");
+    assert_eq!(app.next_wake(before, Decision::Idle), Some(retry));
+
+    app.schedule_due_redraws(retry);
+    assert_ne!(
+        app.pacer.decide(retry),
+        Decision::Idle,
+        "no retry at the deadline"
+    );
+    assert_eq!(
+        app.next_wake(retry, Decision::Idle),
+        None,
+        "a past retry is not a wake"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn suspend_wake_replaces_the_blink_wake_only_for_a_connected_recoverable_attachment() {
+    use crate::prepared_tests::stub_ssh;
+    const TEST: &str = "window::tests::suspend_wake_replaces_the_blink_wake_only_for_a_connected_recoverable_attachment";
+    if stub_ssh() {
+        return;
+    }
+    // A local window, attached or not, never wakes to sample the detector.
+    let (mut local, now) = blink_app(|p| p.cursor(1, 3, CursorShape::Block));
+    assert_eq!(local.suspend_wake(now), None);
+    local.sender = Some(switch_peer().0);
+    assert_eq!(local.suspend_wake(now), None);
+    assert_eq!(local.next_wake(now, Decision::Idle), None);
+
+    let replacements = Replacements::default();
+    let mut window = RemoteWindow::attach(TEST, true, &replacements);
+    let now = Instant::now();
+    // Whatever the cursor does, the detector's wake stands on its own.
+    window.app.next_blink = None;
+    let poll = super::recovery::SUSPEND_POLL;
+    assert_eq!(window.app.suspend_wake(now), Some(now + poll));
+    assert_eq!(window.app.next_wake(now, Decision::Idle), Some(now + poll));
+
+    // Once the attachment is lost, the recovery wake takes over.
+    window.lose();
+    let now = Instant::now();
+    assert_eq!(window.app.suspend_wake(now), None);
+    assert!(window.app.recovery_wake(now).is_some());
+    window.finish();
+}

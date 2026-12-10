@@ -380,6 +380,15 @@ impl GlyphCache {
             .is_none_or(|overflowed_at| now.duration_since(overflowed_at) >= OVERFLOW_RETRY)
     }
 
+    /// When a refresh may next retry a flush after an overflow left the atlas exhausted.
+    /// Glyphs that did not fit stay blank until then, so the window loop wakes and redraws
+    /// at this time instead of waiting for an unrelated event.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.overflowed_at
+            .filter(|_| self.exhausted)
+            .map(|overflowed_at| overflowed_at + OVERFLOW_RETRY)
+    }
+
     pub fn note_overflow(&mut self, now: Instant) {
         if self.overflowed_at.is_none() {
             report!(
