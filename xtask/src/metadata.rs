@@ -47,9 +47,21 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
     // plugin aliases, pane tabs, multipanes): above the core identities and agent contracts,
     // below yinz-types, and free of plugin contracts.
     ("yinz-layout-types", &["yinz-core", "yinz-agent-types"]),
+    // The plugin and action contracts (plugin events and commands, actions, options, keybinds,
+    // hooks, context menus, the command palette, plugin data): above the core identities, agent
+    // contracts and layout contracts, below yinz-types. This is the tree a plugin SDK links.
+    (
+        "yinz-plugin-types",
+        &["yinz-core", "yinz-agent-types", "yinz-layout-types"],
+    ),
     (
         "yinz-types",
-        &["yinz-core", "yinz-agent-types", "yinz-layout-types"],
+        &[
+            "yinz-core",
+            "yinz-agent-types",
+            "yinz-layout-types",
+            "yinz-plugin-types",
+        ],
     ),
     // The error prelude and logging traits, without the host runtime or the shared models: error
     // variants name only identities from yinz-core.

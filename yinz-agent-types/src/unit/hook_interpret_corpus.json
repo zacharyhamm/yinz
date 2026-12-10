@@ -1177,7 +1177,7 @@
     "name": "interp-subagent-stop-no-agent-id",
     "provider": "claude",
     "kind": "worker",
-    "origin": "yinz-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "origin": "yinz-plugin-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
     "flat": {
       "hook_event_name": "SubagentStop",
       "session_id": "conversation",

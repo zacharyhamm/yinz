@@ -2694,8 +2694,8 @@ impl WarpRelationships {
 
 use crate::geometry::FloatingPaneCoordinates;
 
-// These layout-contract items live in `yinz-layout-types`; the re-export keeps their
-// `yinz_types::data::` paths naming the same items.
+// These layout-contract items live in `yinz-layout-types`; the re-export keeps their `data::`
+// paths naming the same items.
 pub use yinz_layout_types::{
     command::OriginatingPlugin,
     overlay::{validate_background_opacity, OverlayKind, OverlayPlacement},

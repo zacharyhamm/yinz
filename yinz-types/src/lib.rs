@@ -11,26 +11,17 @@ pub use yinz_core::{
 
 pub mod animation;
 pub mod cli;
-pub mod compact_bytes;
 pub mod diagnostics;
 pub mod envs;
-pub mod plugin_data;
 pub mod text;
 pub mod text_input;
 pub mod ui_components;
-
-pub mod mouse;
-pub mod multiplayer;
-pub mod notifications;
-pub mod own_pane;
 
 // The layout contracts live in `yinz-layout-types`: `multipane` and `pane_tabs` keep their paths
 // here, and `input::{command, git_plugin, layout, plugins}` and the `data` overlay, plugin tag and
 // originating-plugin items re-export the rest.
 pub use yinz_layout_types::{multipane, pane_tabs};
 
-pub mod agent;
-pub mod command_palette;
 pub mod update_client;
 
 #[cfg(test)]
@@ -45,22 +36,11 @@ mod internal_ids_contract_tests;
 #[path = "unit/units_tests.rs"]
 mod units_tests;
 
-pub mod data;
 pub mod input;
 #[cfg(feature = "test-support")]
 pub mod test_generators;
 
 pub mod session_manifest;
-
-pub mod authoring;
-
-pub mod pick;
-
-pub mod configuration;
-
-pub mod project_provider;
-
-pub mod session_destination;
 
 pub mod session_update;
 
@@ -68,9 +48,17 @@ pub mod session_migration;
 
 pub mod web;
 
-// The agent contracts live in `yinz-agent-types`: `agent` re-exports them (keeping `history`
-// here) and `program_status` keeps its old path.
+// The agent contracts live in `yinz-agent-types`: `program_status` keeps its old path here, and
+// `agent` (re-exported from `yinz-plugin-types` below) re-exports them beside `history`.
 pub use yinz_agent_types::program_status;
+
+// The plugin and action contracts live in `yinz-plugin-types`; these re-exports, with
+// `input::{actions, context_menu, hooks, keybinds, options}`, keep their `yinz_types::` paths
+// naming the same items.
+pub use yinz_plugin_types::{
+    agent, authoring, command_palette, compact_bytes, configuration, data, mouse, multiplayer,
+    notifications, own_pane, pick, plugin_data, project_provider, session_destination,
+};
 
 pub mod render_negotiation;
 pub mod structured_render;

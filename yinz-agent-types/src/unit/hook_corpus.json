@@ -237,7 +237,7 @@
     "name": "claude-subagent-start",
     "provider": "claude",
     "kind": "event",
-    "origin": "yinz-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "origin": "yinz-plugin-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
     "flat": {
       "hook_event_name": "SubagentStart",
       "session_id": "s1",
@@ -250,7 +250,7 @@
     "name": "claude-subagent-stop",
     "provider": "claude",
     "kind": "event",
-    "origin": "yinz-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "origin": "yinz-plugin-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
     "flat": {
       "hook_event_name": "SubagentStop",
       "session_id": "s1",
@@ -303,7 +303,7 @@
     "name": "claude-session-end",
     "provider": "claude",
     "kind": "unknown-fields",
-    "origin": "yinz-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "origin": "yinz-plugin-types/src/input/unit/actions_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
     "flat": {
       "hook_event_name": "SessionEnd",
       "session_id": "s1",

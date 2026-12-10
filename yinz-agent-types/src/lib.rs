@@ -3,9 +3,10 @@
 //! The agent contracts: hook events and the hook model, control and launch models, provider
 //! descriptors and their registry, tracking, tool capture and `program_status`. This crate
 //! depends on no workspace crate except `yinz-core`, whose `agent_theme` module it re-exports as
-//! `theme`. `yinz-types` re-exports it at `yinz_types::agent` (adding the `history` module, which
-//! stays beside `plugin_data`) and `yinz_types::program_status`, so the old paths name the same
-//! items.
+//! `theme`. `yinz-plugin-types` re-exports it at `yinz_plugin_types::agent`, adding the `history`
+//! module beside `plugin_data`, which it uses; `yinz-types` re-exports that module at
+//! `yinz_types::agent` and this crate's `program_status` at `yinz_types::program_status`, so the
+//! old paths name the same items.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -2,7 +2,7 @@
 //
 // Rust counterparts (keep in parity):
 // - yinz_types::agent::history::{Cursor, Range} and Range::overlaps
-//   (yinz-types/src/agent/history.rs): null timestamps sort before dated entries,
+//   (yinz-plugin-types/src/agent/history.rs): null timestamps sort before dated entries,
 //   revision breaks ties; activity ranges exclude their prose boundaries and
 //   different worker scopes never overlap.
 // - agent_proto::conversation::activity_ranges / activity

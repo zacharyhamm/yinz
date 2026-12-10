@@ -556,7 +556,7 @@ owning issue.
 | Five-round-trip callback (enter, call, output, logs, `%async-loaded`) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #392, #395 | **Decision** |
 | `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
-| Hand-written byte-position tables | `yinz-types/src/compact_bytes.rs`, `yinz-steel/src/binary.rs` | Replaced by typed byte positions; codec moved out of Steel | #390 | **Decision** |
+| Hand-written byte-position tables | `yinz-plugin-types/src/compact_bytes.rs`, `yinz-steel/src/binary.rs` | Replaced by typed byte positions; codec moved out of Steel | #390 | **Decision** |
 | Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Replaced by typed replies | #398 | **Decision** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
 | Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |

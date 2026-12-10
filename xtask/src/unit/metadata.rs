@@ -55,11 +55,14 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
         ("yinz-core", "yinz-types"),
         ("yinz-core", "yinz-agent-types"),
         ("yinz-agent-types", "yinz-types"),
-        // Plugin contracts still live in yinz-types, so this row is the layout crate gaining a
-        // plugin dependency.
+        // The layout crate reaching up to the shared session, update, web and render models.
         ("yinz-layout-types", "yinz-types"),
         ("yinz-core", "yinz-layout-types"),
         ("yinz-agent-types", "yinz-layout-types"),
+        ("yinz-core", "yinz-plugin-types"),
+        ("yinz-agent-types", "yinz-plugin-types"),
+        ("yinz-layout-types", "yinz-plugin-types"),
+        ("yinz-plugin-types", "yinz-types"),
         ("yinz-plugin-location", "yinz-types"),
         ("yinz-key-codec", "yinz-agent-types"),
         ("yinz-terminal-graphics", "yinz-agent-types"),

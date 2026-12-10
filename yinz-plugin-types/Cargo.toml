@@ -1,0 +1,24 @@
+[package]
+name = "yinz-plugin-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Plugin and action contracts for Yinz: plugin events and commands, actions, options, keybinds, hooks, context menus, the command palette and plugin data"
+
+[lints]
+workspace = true
+
+# Only `yinz-core`, `yinz-agent-types` and `yinz-layout-types` among workspace crates: the plugin
+# and action contracts sit above the core identities, agent contracts and layout contracts and
+# below `yinz-types`, and must never depend on `yinz-types`. This is the tree a plugin SDK links.
+[dependencies]
+yinz-core = { workspace = true }
+yinz-agent-types = { workspace = true }
+yinz-layout-types = { workspace = true }
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+unicode-width = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }

@@ -257,7 +257,7 @@ impl<T: Into<DataValue>> From<Option<T>> for DataValue {
 /// Build with the per-kind constructors and the flag methods:
 ///
 /// ```
-/// # use yinz_types::plugin_data::AttrDef;
+/// # use yinz_plugin_types::plugin_data::AttrDef;
 /// AttrDef::text("project").indexed();
 /// AttrDef::text("summary").full_text();
 /// AttrDef::int("updated_at_ms").indexed().required().default(0i64);

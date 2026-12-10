@@ -7519,6 +7519,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-plugin-types"
+version = "0.1.2-alpha.38"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "strum",
+ "strum_macros",
+ "thiserror 2.0.19",
+ "unicode-width 0.2.2",
+ "yinz-agent-types",
+ "yinz-core",
+ "yinz-layout-types",
+]
+
+[[package]]
 name = "yinz-process"
 version = "0.1.2-alpha.38"
 dependencies = [
@@ -7956,22 +7972,20 @@ dependencies = [
 name = "yinz-types"
 version = "0.1.2-alpha.38"
 dependencies = [
- "base64 0.22.1",
  "hegeltest",
- "regex",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "strip-ansi-escapes",
  "strum",
  "strum_macros",
- "thiserror 2.0.19",
  "unicode-segmentation",
  "unicode-width 0.2.2",
  "uuid",
  "yinz-agent-types",
  "yinz-core",
  "yinz-layout-types",
+ "yinz-plugin-types",
 ]
 
 [[package]]

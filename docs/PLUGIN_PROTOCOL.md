@@ -22,7 +22,8 @@ The notation describes data, not executable plugin source:
   events are single-key hashes, such as `(hash "Timer" 0.0)`.
 
 These definitions retain the host field names and tuple positions. The Rust wire
-models remain authoritative when adding or changing a command.
+models in `yinz-plugin-types` (`data::PluginCommand` and `data::Event`) remain
+authoritative when adding or changing a command.
 
 `GetCellPixelSize` reports the acting client's terminal cell width and height in
 pixels, or `null` until a valid report is available. It requires no permission.
