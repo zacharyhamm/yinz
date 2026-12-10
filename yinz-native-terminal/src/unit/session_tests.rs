@@ -1572,8 +1572,14 @@ fn native_participant_marks_local_first_and_switched_openings_only() {
                 panic!("expected an attachment to the existing session");
             };
             assert_eq!(cli_assets.native_participant, expected);
-            // Participation is its own revision: never ANSI exec, source updates or a resume.
-            assert!(!cli_assets.supports_in_place_update && !cli_assets.supports_source_update);
+            // Participation is its own revision: never ANSI exec or a resume. Source updates
+            // follow participation (#259).
+            assert!(!cli_assets.supports_in_place_update);
+            assert_eq!(
+                cli_assets.supports_source_update,
+                expected.is_some(),
+                "{participation:?}"
+            );
             assert!(cli_assets.native_update.is_none() && cli_assets.native_resume.is_none());
         }
     }
@@ -1596,7 +1602,7 @@ fn native_participant_marks_local_first_and_switched_openings_only() {
         panic!("expected a headless attachment");
     };
     assert!(
-        cli_assets.native_participant.is_none(),
+        cli_assets.native_participant.is_none() && !cli_assets.supports_source_update,
         "a headless capture never participates"
     );
     assert_eq!(

@@ -148,6 +148,11 @@ pub struct Capabilities {
     pub source_binary_sha256: Option<String>,
     #[serde(default)]
     pub source_update: bool,
+    /// The image's native windows advertise source updates and its promoted successors attest
+    /// their source identity (#259). Older images omit it: a source update pinning one must not
+    /// replace a native window, whose successor would fail readiness after publication.
+    #[serde(default)]
+    pub native_source_update: bool,
     pub build_version: String,
     pub client_server: usize,
     pub ssh_bootstrap: usize,

@@ -103,6 +103,11 @@ vte = { workspace = true }
 # The agent_report test starts reporters in their own session and finds the socket directory by uid.
 nix = { workspace = true, features = ["process", "signal", "user"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The source-update desktop acceptance types into the native window with XTEST and reads its
+# drawn pixels (#259). A protocol binding for the test process only.
+x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
+
 [workspace]
 exclude = ["vendor/vte"]
 members = [

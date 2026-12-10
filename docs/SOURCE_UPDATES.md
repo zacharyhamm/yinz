@@ -14,7 +14,8 @@ Both executable and builtin plugins come from that snapshot.
 Every participant must run Linux x86_64 or aarch64. Attached clients must advertise
 source-update support; upgrade older clients first. The pinned source must also
 contain source-update support. Unsupported participants or staged executables
-are refused before installation publication.
+are refused before installation publication. Native windows take part too; see
+[Native windows](#native-windows).
 
 Install these prerequisites on the server before invoking the action:
 
@@ -48,9 +49,51 @@ checks compare the running executable's digest with the pinned artifact.
 
 Installation, terminal adoption, client re-exec, rollback, and explicit client
 recovery use the ordinary in-place updater. Source updates retain terminal process
-identities and per-client state. An unsupported newly attached client or target
-stops preparation before publication. Other structural changes are checked again
-at quiescence by the existing coordinator.
+identities and per-client state. Clients attached when the operation starts are
+checked before the build and again before preparation; an unsupported one stops
+the operation before anything is published. A client that attaches later without
+source-update support is disconnected from the session instead, and the operation
+continues without changing its installation. A newly attached client whose target
+was not built stops preparation before publication. Other structural changes are
+checked again at quiescence by the existing coordinator.
+
+## Native windows
+
+A local interactive native window, a graphical window started by the `yinz` CLI,
+takes part in source updates. Embedded, forwarded, remote and headless-capture
+windows do not take part in in-place updates. The window advertises source-update
+support with its native participation. It receives the artifact through its own
+installation's participant helper, so a window from a separate installation gets
+its own copy, prepared and published there. The native restart then replaces the
+window in place (see [Native restart](native-terminal.md#native-restart)): the
+window execs its published installation, and its successor attaches with the
+original client's identity. At readiness the successor, like every other client,
+must attest that it runs the pinned executable's digest.
+
+Prerequisites: the window runs on Linux x86_64 or aarch64, like every participant.
+Its running build and the pinned source must both include native source-update
+support (#259).
+
+Each refusal below happens before any installation is published:
+
+- A native window from an older build participates in release updates but does
+  not advertise source updates. If it is attached when the operation starts, the
+  operation stops before the build with
+  `client N must be upgraded before a source update`. A window that attaches during
+  the build is refused before preparation with
+  `client N does not support source updates; no installation was published`.
+  Close that window, or reopen it from a current build, and retry.
+- A pinned source older than native source-update support cannot restart a native
+  window, because its successor could not attest its source identity. Before
+  publication, the coordinator reads the staged executable's capabilities and stops
+  with `the pinned source cannot restart native window client N: it predates native
+  source updates; no installation was published`. Close the native windows, or
+  update from a source that includes the support.
+- An older native window that attaches after preparation begins is disconnected,
+  as any unsupported late client is.
+
+The real-desktop acceptance (`restart_desktop.rs`, source update case) runs on local
+x86_64 only. aarch64 and mixed-architecture native windows are not validated.
 
 Use **Yinz update status** for operation progress. Journals and build records live
 under `<data-dir>/updates/<operation>/`; the source build log is

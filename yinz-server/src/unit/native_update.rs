@@ -1935,7 +1935,8 @@ fn verify_native_transitions(
     retire: &dyn Fn(&mut Peer),
 ) {
     use yinz_types::update_client::{NativeTransition as T, NativeTransitionRefusal as R};
-    // native_participant_*: the promotion carried the participant revision.
+    // native_participant_*: the promotion carried the participant revision and source-update
+    // support, which reach the inventory as an ordinary attachment's assets do (#259).
     let inventory = target.request(operation, Command::Inventory);
     let entry = inventory["clients"]
         .as_array()
@@ -1946,6 +1947,7 @@ fn verify_native_transitions(
         .unwrap();
     assert_eq!(entry["supports_update"], true, "{entry}");
     assert_eq!(entry["native_update"], true, "{entry}");
+    assert_eq!(entry["supports_source_update"], true, "{entry}");
     // native_transition_*: activation needs an authorized consume first.
     assert_eq!(transition(promoted, grant, T::Activate), Err(R::Stage));
     let mut other = grant.clone();

@@ -1312,7 +1312,7 @@ support preparing and committing a destination.
 |---|---|
 | Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. |
 | Source retention | True for graphical switching, false for headless capture. |
-| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty. A forwarded window never advertises the native participant revision; local CLI windows do (see [Native restart](#native-restart)). |
+| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty. A forwarded window never advertises the native participant revision or source updates. Local CLI windows advertise both (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
 | Config, config directory, clean, layout, data directory, maximum panes, cwd, debug and other local options | Wire defaults. The destination server supplies its session settings. |
 
 ### Frame features and image media
@@ -2168,7 +2168,10 @@ participant: list the replacement's clients, then run
 window as CURRENT. The coordinator prepares it with the journal's record, obtains a
 fresh grant for the original and launches it. The newer attempt fences any stale
 holder of the record, and the newer grant retires any stale provisional successor.
-Source updates are refused up front when a native window lacks source-update support.
+A source update refuses an older native window, one without source-update support,
+before it builds or publishes anything. It also refuses before publication when the
+pinned source predates native source updates. See
+[SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows).
 
 The same command recovers a record that Complete kept (see above). Readiness then
 requires a resumed client other than the stale successor. Once a successor has retired
@@ -2194,7 +2197,20 @@ probe). `src/unit/native_terminal/restart_desktop.rs` adds the Linux publisher l
 private headless sway, with real winit windows and the shipped publisher: the same
 publisher across a forward replacement on Wayland and Xwayland, a lease reclaimed after
 a failed exec, rollback claims after a successor dies past Consume or past Activate, and
-another destination's claim after `retired`.
+another destination's claim after `retired`. Its source update case (#259) runs on rootful
+Xwayland. The window's installation starts unprepared, and the coordinator streams it
+the stripped, marked real `yinz` (`source_fixture_release`), prepares it and publishes
+it. The successor is therefore the real `yinz`, not the shim. The case checks the
+journal, the transferred archive, and the installed and running digests (inode and
+`/proc/<pid>/exe`). It also checks the server's and the successor's attested digests,
+the preserved pane processes and keyboard input typed with XTEST that reaches a pane.
+It checks that the pane's echoed output is drawn in the successor's window, read with
+X11 GetImage, and that a pane's copy is served afterwards. In the display-free
+`native_restart.rs`, the successful replacement also checks that the promoted
+successor advertises source updates. The scripted coordinator module
+(`client_update_native.rs`) refuses a #257-era window, which participates without
+source support, at the source build's pre-build gate and at `execute_release`'s
+gate, with no installation or artifact changed.
 
 Two cases run a complete release update of a mixed session, with an ordinary terminal
 client and a native window on the same pane: `native_restart_mixed_session_prerelease_update`
@@ -2257,9 +2273,11 @@ the coordinator to completion first: the worker has exited with the journal Comp
 and the original restarted, so its session update lock is free for a later
 `--resume-client`.
 
-Source-mode enablement (#259) can reuse the shim staging (`ShimInstall`), the JSON
-progress events (`Proc`), the screen and typed-input hooks, and the channel-parameterised
-`Restart`.
+Both enablements reuse the shim staging (`ShimInstall`), the JSON progress events
+(`Proc`), the screen and typed-input hooks and the channel-parameterised `Restart`:
+release mode (#258) prepares the window's installation with a release image
+(`Stage::Release`), and the source-mode start (#259, `Stage::Source`) installs the shim
+without a prepared release.
 
 Platform coverage: these suites have run only on Linux. The headless cases are not
 Linux-specific: on macOS the kernel running-image checks are compiled out and the

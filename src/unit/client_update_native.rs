@@ -358,6 +358,14 @@ struct Scenario {
     native: ClientId,
     /// What the worker's recovery error must name, when not `--resume-client`.
     recovery_error: Option<String>,
+    /// The release the coordinator worker installs, when not [`fixture_release`].
+    pinned: Option<crate::update::Release>,
+    /// What the worker's refusal before publication must name, and whether it runs from
+    /// discovery (#259).
+    refusal: Option<(String, bool)>,
+    /// Whether the native participant advertises source updates: the production window does
+    /// (#259); the scripted window plays a #257-era image, which does not.
+    source_update: bool,
     /// The production window, when it is the participant.
     participant: Option<std::rc::Rc<yinz_native_terminal::restart_fixture::NativeParticipant>>,
     _first: Attached,
@@ -399,7 +407,7 @@ impl Scenario {
         });
         scripted.spawn(plan);
         let mut source = Peer::connect(&fixture.socket());
-        let native = wait_for_native(&mut source, &operation, |_| true);
+        let native = wait_for_native(&mut source, &operation, false, |_| true);
         fixture.prepare(&operation);
         let release = fixture_release();
         let receipts = fixture
@@ -422,6 +430,9 @@ impl Scenario {
             events: receive,
             native,
             recovery_error: None,
+            pinned: None,
+            refusal: None,
+            source_update: false,
             participant: None,
             _first: first,
         };
@@ -430,7 +441,7 @@ impl Scenario {
     }
 
     fn release(&self) -> crate::update::Release {
-        fixture_release()
+        self.pinned.clone().unwrap_or_else(fixture_release)
     }
 
     fn write_request(
@@ -439,21 +450,28 @@ impl Scenario {
         expect_recovery: bool,
     ) -> PathBuf {
         let path = self.fixture.root.path().join("coordinator.json");
+        let release = self.release();
         fs::write(
             &path,
             serde_json::to_vec(&CoordinatorFixture {
                 socket: self.fixture.socket(),
                 data: self.fixture.data.clone(),
                 operation: self.operation.clone(),
-                release: self.release(),
+                release: release.clone(),
                 stale_clients: false,
                 expect_recovery,
                 resume,
                 recovery_error: self.recovery_error.clone(),
-                build_version: channel_release(
-                    yinz_types::session_update::ReleaseChannel::Prerelease,
-                )
-                .build_version,
+                // A source update reports its own build; the prerelease label may differ from
+                // it (#258).
+                build_version: if release.source.is_some() {
+                    None
+                } else {
+                    channel_release(yinz_types::session_update::ReleaseChannel::Prerelease)
+                        .build_version
+                },
+                refusal: self.refusal.as_ref().map(|(text, _)| text.clone()),
+                discover: self.refusal.as_ref().is_some_and(|(_, discover)| *discover),
             })
             .unwrap(),
         )
@@ -560,9 +578,12 @@ impl Scenario {
     /// The replacement's native participant that is not a promoted successor.
     fn reconnected(&self) -> ClientId {
         let mut replacement = Peer::connect(&self.fixture.socket());
-        wait_for_native(&mut replacement, &self.operation, |client| {
-            client.resumed.is_none()
-        })
+        wait_for_native(
+            &mut replacement,
+            &self.operation,
+            self.source_update,
+            |client| client.resumed.is_none(),
+        )
     }
 }
 
@@ -706,9 +727,12 @@ pub(super) fn fixture_release() -> crate::update::Release {
     channel_release(yinz_types::session_update::ReleaseChannel::Prerelease).release
 }
 
+/// Wait for a native participant that `accept` takes and require its update advertisement: a
+/// window built with #259 advertises source updates, a #257-era one does not.
 pub(super) fn wait_for_native(
     peer: &mut Peer,
     operation: &str,
+    source_update: bool,
     accept: impl Fn(&yinz_types::session_update::Client) -> bool,
 ) -> ClientId {
     let deadline = Instant::now() + TIMEOUT;
@@ -723,7 +747,10 @@ pub(super) fn wait_for_native(
                 client.supports_update,
                 "a native participant supports update"
             );
-            assert!(!client.supports_source_update);
+            assert_eq!(
+                client.supports_source_update, source_update,
+                "the native participant's source-update advertisement: {client:?}"
+            );
             return client.id;
         }
         assert!(Instant::now() < deadline, "no native participant attached");
@@ -1004,7 +1031,7 @@ impl Production {
             failures: Failures::default(),
         });
         let mut source = Peer::connect(&fixture.socket());
-        let native = wait_for_native(&mut source, &operation, |_| true);
+        let native = wait_for_native(&mut source, &operation, true, |_| true);
         fixture.prepare(&operation);
         let receipts = fixture
             .data
@@ -1021,6 +1048,9 @@ impl Production {
             events: receive,
             native,
             recovery_error: None,
+            pinned: None,
+            refusal: None,
+            source_update: true,
             participant: Some(participant.clone()),
             _first: first,
         };
@@ -1219,4 +1249,131 @@ fn native_coordinator_production_window_hold_expiry_after_failed_finish() {
     scenario.assert_healthy(1);
     let restarts = production.participant.restart_failures();
     assert!(restarts[0].contains("hold limit"), "{restarts:?}");
+}
+
+/// A source release for this host whose artifact was never built. The participant gates under
+/// test refuse before any artifact is read or transferred, so no archive exists anywhere (#259).
+fn unbuilt_source_release() -> crate::update::Release {
+    let target = crate::update::target(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    crate::update::Release {
+        channel: Default::default(),
+        source: Some(crate::update::SourceRelease {
+            commit: "a".repeat(40),
+            artifacts: vec![yinz_types::update_client::SourceArtifact {
+                target: target.into(),
+                size: 1,
+                sha256: "b".repeat(64),
+                binary_sha256: "c".repeat(64),
+            }],
+        }),
+        tag_name: yinz_runtime::consts::VERSION.into(),
+        assets: vec![],
+    }
+}
+
+/// An installation's executable: its inode and SHA-256.
+fn installed_image(executable: &Path) -> (u64, String) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        fs::metadata(executable).unwrap().ino(),
+        crate::live_update::artifacts::digest_file(executable).unwrap(),
+    )
+}
+
+/// A #257-era native window (native participant, no source-update advertisement) attached when
+/// a source update starts is refused before anything is staged or published. From discovery,
+/// the source build's participant gate refuses it before the build and the journal ends Failed.
+/// Through `execute_release`, its own gate refuses before preparation begins. Either way the
+/// window is never asked to restart, no installation or artifact changes, and the session, its
+/// clients and its pane processes are untouched.
+fn older_native_window_refused_before_publication(discover: bool) {
+    let mut scenario = Scenario::start(Plan::Succeed);
+    let native = scenario.native;
+    let reason = if discover {
+        format!("client {native} must be upgraded before a source update")
+    } else {
+        format!("client {native} does not support source updates; no installation was published")
+    };
+    let release = unbuilt_source_release();
+    let target = release.source.as_ref().unwrap().artifacts[0].target.clone();
+    scenario.pinned = Some(release);
+    scenario.refusal = Some((reason, discover));
+    let executable = scenario.fixture.binary.clone();
+    let before = installed_image(&executable);
+    let pane: i32 = fs::read_to_string(scenario.fixture.root.path().join("first-input.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let clients: Vec<ClientId> = Peer::connect(&scenario.fixture.socket())
+        .inventory(&scenario.operation)
+        .clients
+        .into_iter()
+        .map(|client| client.id)
+        .collect();
+    assert!(clients.contains(&native), "{clients:?}");
+
+    scenario.coordinate(None, false);
+
+    let journal = scenario.journal();
+    let expected = if discover {
+        crate::live_update::journal::Phase::Failed
+    } else {
+        crate::live_update::journal::Phase::Discover
+    };
+    assert_eq!(journal.phase, expected, "{journal:?}");
+    assert!(journal.source_build, "{journal:?}");
+    assert!(
+        journal.release.is_none() && journal.participants.is_empty(),
+        "preparation never began: {journal:?}"
+    );
+    assert!(journal.restart_attempted.is_empty() && journal.restarted_clients.is_empty());
+    let directory = scenario
+        .fixture
+        .data
+        .join("updates")
+        .join(&scenario.operation);
+    assert!(
+        !directory.join("source").join("launch.json").exists(),
+        "no source build was launched"
+    );
+    assert!(
+        !crate::live_update::artifacts::archive_path(
+            &scenario.fixture.data,
+            &scenario.operation,
+            &target
+        )
+        .unwrap()
+        .exists(),
+        "no source artifact was staged or transferred"
+    );
+    assert_eq!(
+        installed_image(&executable),
+        before,
+        "the shared installation is unchanged"
+    );
+    assert!(
+        scenario.events.try_recv().is_err(),
+        "the window was never asked to restart"
+    );
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pane), None)
+        .expect("the pane process survives");
+    let after: Vec<ClientId> = Peer::connect(&scenario.fixture.socket())
+        .inventory(&scenario.operation)
+        .clients
+        .into_iter()
+        .map(|client| client.id)
+        .collect();
+    assert_eq!(after, clients, "the session keeps every client");
+    scenario.assert_healthy(0);
+}
+
+#[test]
+fn source_update_refuses_an_older_native_window_before_its_build() {
+    older_native_window_refused_before_publication(true);
+}
+
+#[test]
+fn source_update_refuses_an_older_native_window_before_preparation() {
+    older_native_window_refused_before_publication(false);
 }

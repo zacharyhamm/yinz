@@ -1039,7 +1039,7 @@ pub(super) fn execute_release(
         reconcile_update_participants(paths, store, source, &release, &migration)?;
         store.journal.migration = Some(migration);
         store.save()?;
-        let destination_pane_metadata = {
+        let staged = {
             let transaction = update::transaction::Transaction::open(
                 &inventory.executable,
                 inventory
@@ -1053,7 +1053,7 @@ pub(super) fn execute_release(
                 transaction.status() == update::transaction::Status::Prepared,
                 "server installation is not prepared for migration"
             );
-            validate_capabilities(&transaction.binary())?.pane_metadata
+            validate_capabilities(&transaction.binary())?
         };
         store.phase(Phase::Transfer)?;
         let released = source.request(
@@ -1061,7 +1061,7 @@ pub(super) fn execute_release(
             Command::ReleaseMigration {
                 snapshot: store.journal.snapshot.clone(),
                 forward_agent_reports: true,
-                destination_pane_metadata,
+                destination_pane_metadata: staged.pane_metadata,
             },
         )?;
         source_forwards = released["agent_reports"].as_bool() == Some(true);
@@ -1099,6 +1099,17 @@ pub(super) fn execute_release(
         original.configuration = frozen.configuration;
         original.themes = frozen.themes;
         store.save()?;
+        require_native_source_support(
+            &release,
+            &staged,
+            &store
+                .journal
+                .source
+                .as_ref()
+                .context("missing frozen clients")?
+                .clients,
+            &store.journal.disconnected_clients,
+        )?;
         publish_participants(paths, store, source)?;
         start_replacement(store)
     })();
@@ -1182,6 +1193,32 @@ pub(super) fn execute_release(
         return Err(error);
     }
     commit(paths, store, Some(source), &mut replacement)
+}
+
+/// A native window's successor runs the published image and must attest its source identity at
+/// readiness (#259). Refuse before publication when the pinned source predates that support and
+/// a native window takes part. This uses the server's staged image: a native window is local, so
+/// its installation stages the same pinned source.
+pub(super) fn require_native_source_support(
+    release: &update::Release,
+    staged: &yinz_types::session_update::Capabilities,
+    clients: &[yinz_types::session_update::Client],
+    disconnected: &[ClientId],
+) -> Result<()> {
+    if release.source.is_none() || staged.native_source_update {
+        return Ok(());
+    }
+    match clients
+        .iter()
+        .find(|client| client.native_update && !disconnected.contains(&client.id))
+    {
+        Some(client) => bail!(
+            "the pinned source cannot restart native window client {}: it predates native \
+             source updates; no installation was published",
+            client.id
+        ),
+        None => Ok(()),
+    }
 }
 
 fn cleanup_remote_helpers(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {

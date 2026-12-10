@@ -1389,6 +1389,15 @@ struct CoordinatorFixture {
     /// coordinator's `PINNED_BUILD_VERSION`.
     #[serde(default)]
     build_version: Option<String>,
+    /// Text the update's refusal must contain: the update is expected to stop before any
+    /// installation is published (#259).
+    #[serde(default)]
+    refusal: Option<String>,
+    /// Run the source update from discovery, through `run_with_channel`, so its pre-build
+    /// participant gate decides; `release` only selects source mode (#259). Requires `refusal`:
+    /// a passing gate would start a real workspace build.
+    #[serde(default)]
+    discover: bool,
 }
 
 #[test]
@@ -1421,6 +1430,29 @@ fn coordinator_test_worker() {
         }
         resumed.unwrap();
         eprintln!("coordinator stage: complete");
+        return;
+    }
+    if request.discover {
+        let expected = request
+            .refusal
+            .as_deref()
+            .expect("a discovery run must be refused before its build");
+        assert!(
+            request.release.source.is_some(),
+            "only source updates are discovered"
+        );
+        eprintln!("coordinator stage: discover source update");
+        let error = crate::live_update::coordinator::run_with_channel(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &request.socket,
+            &request.data,
+            &request.operation,
+            true,
+            request.release.channel,
+        )
+        .unwrap_err();
+        eprintln!("coordinator stage: refused: {error:#}");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
         return;
     }
     eprintln!("coordinator stage: open journal");
@@ -1464,6 +1496,12 @@ fn coordinator_test_worker() {
         inventory,
         request.release,
     );
+    if let Some(expected) = &request.refusal {
+        let error = executed.unwrap_err();
+        eprintln!("coordinator stage: refused: {error:#}");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        return;
+    }
     if request.expect_recovery {
         let error = executed.unwrap_err();
         eprintln!("coordinator stage: recovery required: {error:#}");
@@ -1666,6 +1704,8 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
             resume: None,
             recovery_error: None,
             build_version: None,
+            refusal: None,
+            discover: false,
         })
         .unwrap(),
     )

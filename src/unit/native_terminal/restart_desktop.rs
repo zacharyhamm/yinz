@@ -1,6 +1,6 @@
 //! Real-process acceptance of the native update restart on Linux desktops, with the clipboard
-//! publisher lease (#428, from #257 and #333). Each case runs on a private headless sway, and
-//! L1 also on a rootful Xwayland.
+//! publisher lease (#428, from #257 and #333), and of the native source update (#259). Each case
+//! runs on a private headless sway, L1 also on a rootful Xwayland and S1 only there.
 //!
 //! As in `native_restart.rs`, the coordinator, migration, servers, the source window's restart,
 //! the `execve`, the leased entry and the successor are production code. Here the source and
@@ -15,6 +15,13 @@
 //! L3, L4 and L5 follow the ordering rule of `native_restart.rs`: the successor is deferred at
 //! the consume gate until the first coordinator exited with the journal Complete.
 //!
+//! S1 is the source update (#259), on a rootful Xwayland. The window's installation starts
+//! unprepared ([`Stage::Source`]): the coordinator streams it the stripped, marked real `yinz`
+//! and prepares and publishes it, so the exec'd successor is the real `yinz`, not the shim, and
+//! emits no progress lines. The case observes it through the journal, the inventories,
+//! `/proc/<pid>/exe` and the desktop: the test types into its window with XTEST and reads the
+//! window's pixels with GetImage.
+//!
 //! Run with (Linux, `sway`, `Xwayland` and `wl-clipboard` on PATH):
 //! `cargo x test -- -p yinz --run-ignored only -j 2
 //!  -E 'binary(yinz) & test(/^live_update::tests::client_update_real::restart_desktop::/)'
@@ -25,7 +32,7 @@
 #[path = "desktop_fixture.rs"]
 mod desktop_fixture;
 
-use super::native_restart::{grant_of, shim_binary, Event, Restart};
+use super::native_restart::{grant_of, shim_binary, Event, Restart, Stage};
 use super::*;
 use crate::live_update::journal::Phase;
 use desktop_fixture::Desktop;
@@ -53,6 +60,22 @@ struct Case {
 
 impl Case {
     fn start(label: &str, backend: Backend, holds: &str, failures: usize) -> Self {
+        Self::start_staged(
+            label,
+            backend,
+            holds,
+            failures,
+            Stage::Release(&shim_binary()),
+        )
+    }
+
+    fn start_staged(
+        label: &str,
+        backend: Backend,
+        holds: &str,
+        failures: usize,
+        stage: Stage<'_>,
+    ) -> Self {
         let mut desktop = Desktop::sway(label);
         let display = (backend == Backend::X11).then(|| desktop.start_xwayland());
         let runtime = desktop.runtime.clone();
@@ -62,7 +85,7 @@ impl Case {
             yinz_types::session_update::ReleaseChannel::Prerelease,
             holds,
             failures,
-            &shim_binary(),
+            stage,
             |fixture| {
                 // The windows' own configuration (the server reads `--config`): copies go to
                 // the separate publisher process, whose lease the restart carries.
@@ -422,4 +445,352 @@ fn native_restart_desktop_retired_successor_leaves_the_lease_to_another_destinat
     let ticket = case.claimant(&record, Direction::Forward);
     assert!(grant_of(&launch).0 < 2);
     assert_eq!(case.adopt(&lease, &ticket), before, "the same publisher");
+}
+
+/// The test's own X11 client of the rootful Xwayland: it finds a process's window, types into
+/// it with XTEST and reads its drawn pixels (#259).
+struct X11 {
+    connection: x11rb::rust_connection::RustConnection,
+    root: u32,
+}
+
+impl X11 {
+    fn connect(display: &str) -> Self {
+        let (connection, screen) = x11rb::connect(Some(display)).unwrap();
+        let root = x11rb::connection::Connection::setup(&connection).roots[screen].root;
+        Self { connection, root }
+    }
+
+    /// Wait for the viewable top-level window whose `_NET_WM_PID` is `pid`. There is no window
+    /// manager, so winit's windows are the root's children.
+    fn window_of(&self, pid: u32) -> u32 {
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState};
+        let atom = self
+            .connection
+            .intern_atom(false, b"_NET_WM_PID")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let children = self
+                .connection
+                .query_tree(self.root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .children;
+            let found = children.into_iter().find(|&window| {
+                let viewable = self
+                    .connection
+                    .get_window_attributes(window)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+                let owner = self
+                    .connection
+                    .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| reply.value32().and_then(|mut values| values.next()));
+                viewable && owner == Some(pid)
+            });
+            if let Some(window) = found {
+                return window;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "process {pid} mapped no X11 window"
+            );
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+    }
+
+    /// Focus `window` and type `text` with XTEST: printable ASCII, `\x1b` (Escape) and `\r`
+    /// (Return), each an unshifted key of the server's keymap.
+    fn type_into(&self, window: u32, text: &str) {
+        use x11rb::protocol::{
+            xproto::{ConnectionExt as _, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT},
+            xtest::ConnectionExt as _,
+        };
+        let setup = x11rb::connection::Connection::setup(&self.connection);
+        let (first, last) = (setup.min_keycode, setup.max_keycode);
+        let mapping = self
+            .connection
+            .get_keyboard_mapping(first, last - first + 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let per = usize::from(mapping.keysyms_per_keycode);
+        self.connection
+            .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+            .unwrap();
+        for character in text.chars() {
+            let keysym = match character {
+                '\x1b' => 0xff1b,
+                '\r' => 0xff0d,
+                ' '..='~' => u32::from(character),
+                other => panic!("cannot type {other:?}"),
+            };
+            let index = mapping
+                .keysyms
+                .chunks(per)
+                .position(|keysyms| keysyms.first() == Some(&keysym))
+                .unwrap_or_else(|| panic!("no unshifted key types {character:?}"));
+            let code = first + u8::try_from(index).unwrap();
+            for event in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+                self.connection
+                    .xtest_fake_input(event, code, x11rb::CURRENT_TIME, self.root, 0, 0, 0)
+                    .unwrap();
+            }
+        }
+        // A round trip: the server has processed every fake event.
+        self.connection.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    /// How many of `window`'s on-screen pixels are within `tolerance` of `rgb`.
+    fn pixels(&self, window: u32, rgb: [u8; 3], tolerance: u8) -> usize {
+        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, ImageOrder};
+        let setup = x11rb::connection::Connection::setup(&self.connection);
+        let screen = setup
+            .roots
+            .iter()
+            .find(|screen| screen.root == self.root)
+            .unwrap();
+        let geometry = self
+            .connection
+            .get_geometry(window)
+            .unwrap()
+            .reply()
+            .unwrap();
+        // GetImage needs a rectangle inside the screen.
+        let width = (i32::from(screen.width_in_pixels) - i32::from(geometry.x.max(0)))
+            .min(i32::from(geometry.width));
+        let height = (i32::from(screen.height_in_pixels) - i32::from(geometry.y.max(0)))
+            .min(i32::from(geometry.height));
+        assert!(
+            width > 0 && height > 0,
+            "the window is off screen: {geometry:?}"
+        );
+        let image = self
+            .connection
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                window,
+                0,
+                0,
+                u16::try_from(width).unwrap(),
+                u16::try_from(height).unwrap(),
+                !0,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .flat_map(|depth| depth.visuals.iter())
+            .find(|visual| visual.visual_id == image.visual)
+            .unwrap();
+        let bits = setup
+            .pixmap_formats
+            .iter()
+            .find(|format| format.depth == image.depth)
+            .unwrap()
+            .bits_per_pixel;
+        assert!(
+            bits == 32
+                && setup.image_byte_order == ImageOrder::LSB_FIRST
+                && (visual.red_mask, visual.green_mask, visual.blue_mask)
+                    == (0xff0000, 0xff00, 0xff),
+            "unexpected pixel format: {bits} bpp, {:?}, {visual:?}",
+            setup.image_byte_order
+        );
+        let close = |a: u8, b: u8| a.abs_diff(b) <= tolerance;
+        image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| {
+                close(pixel[2], rgb[0]) && close(pixel[1], rgb[1]) && close(pixel[0], rgb[2])
+            })
+            .count()
+    }
+}
+
+/// A pane's pid, from the file its script writes when it starts.
+fn pane_pid(root: &Path, name: &str) -> i32 {
+    let path = root.join(name);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(pid) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
+/// The background colour the typed line selects. No theme draws it.
+const PROBE: [u8; 3] = [19, 197, 122];
+
+/// S1 (#259): a source update ("Update Yinz from local main") replaces a local native window
+/// with the pinned build. The artifact is the stripped, marked real `yinz` of
+/// `source_fixture_release`, shared by the server and the window's separate installation, which
+/// starts with nothing prepared: the coordinator streams the artifact to the window's own
+/// participant, prepares and publishes it there, and the window execs it. Its successor is the
+/// real `yinz`, not the shim. Readiness (`verify_source_readiness`) accepts the replacement
+/// server and the promoted successor only with the pinned digest. Afterwards the installed and
+/// running digests agree, the panes' processes are the same, the successor's keyboard input
+/// reaches a pane and the pane's output is drawn in the successor's window, and the successor's
+/// clipboard serves a pane's copy.
+#[test]
+#[ignore = "needs headless sway, Xwayland and wl-clipboard"]
+fn native_restart_desktop_source_update_runs_the_pinned_build() {
+    use crate::live_update::artifacts::{archive_path, digest_file};
+    use std::os::unix::fs::MetadataExt;
+    let case = Case::start_staged("s1-x11", Backend::X11, "", 0, Stage::Source);
+    let restart = &case.restart;
+    let root = restart.fixture.root.path();
+    let panes = [
+        pane_pid(root, "first-input.pid"),
+        pane_pid(root, "second-input.pid"),
+    ];
+    let source = restart.source.pid();
+    let installed = fs::metadata(&restart.window.executable).unwrap().ino();
+    let artifact = restart.release.source.as_ref().unwrap().artifacts[0].clone();
+    assert_ne!(
+        digest_file(&restart.window.executable).unwrap(),
+        artifact.binary_sha256,
+        "the window starts from another image"
+    );
+
+    restart.coordinate(None, false);
+
+    // (1) Complete with the window restarted: readiness verified both source identities.
+    let journal = restart.journal();
+    assert_eq!(journal.phase, Phase::Complete, "{journal:?}");
+    assert!(journal.restarted_clients.contains(&restart.native));
+    assert!(journal.restart_required.is_empty(), "{journal:?}");
+    // (2) The artifact was streamed to the window's own installation.
+    let received =
+        archive_path(&restart.window.data(), &restart.operation, &artifact.target).unwrap();
+    assert_eq!(digest_file(&received).unwrap(), artifact.sha256);
+    // (3) The installed and running digests are the pinned executable's.
+    assert_ne!(
+        fs::metadata(&restart.window.executable).unwrap().ino(),
+        installed,
+        "Publish installed a new inode"
+    );
+    assert_eq!(
+        digest_file(&restart.window.executable).unwrap(),
+        artifact.binary_sha256
+    );
+    assert_eq!(restart.source.pid(), source, "a real execve");
+    assert_eq!(
+        digest_file(Path::new(&format!("/proc/{source}/exe"))).unwrap(),
+        artifact.binary_sha256,
+        "the window process runs the pinned executable"
+    );
+    assert_eq!(
+        super::native_restart::running_image(source),
+        yinz_client::update::resume::ExecutableIdentity::of_path(&restart.window.executable)
+            .unwrap(),
+        "the window process runs the published installation"
+    );
+    let inventory = restart.inventory();
+    assert_eq!(
+        inventory.running_binary_sha256.as_deref(),
+        Some(artifact.binary_sha256.as_str())
+    );
+    let resumed = restart.resumed();
+    assert_eq!(resumed.len(), 1, "{inventory:?}");
+    let successor = inventory
+        .clients
+        .iter()
+        .find(|client| client.id == resumed[0])
+        .unwrap();
+    assert!(
+        successor.native_update && successor.supports_source_update,
+        "{successor:?}"
+    );
+    // The successor's own participant attests its running image's source identity.
+    let attested: Installation =
+        serde_json::from_value(Peer::connect(&restart.fixture.socket()).participant(
+            &restart.operation,
+            successor.id,
+            ParticipantRequest::Inventory,
+        ))
+        .unwrap();
+    assert_eq!(attested.executable, restart.window.executable);
+    assert_eq!(
+        attested.capabilities.source_binary_sha256.as_deref(),
+        Some(artifact.binary_sha256.as_str())
+    );
+    assert!(attested.capabilities.native_source_update);
+    // (4) The panes' processes survived the update unchanged.
+    assert_eq!(
+        [
+            pane_pid(root, "first-input.pid"),
+            pane_pid(root, "second-input.pid")
+        ],
+        panes
+    );
+    for pid in panes {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+            .expect("the pane process survives the source update");
+    }
+    // (5) Input and output, before any other pane opens: the line typed into the successor's
+    // window reaches the first pane, whose echo selects a background colour, and the window
+    // draws it.
+    let x11 = X11::connect(case.desktop.display.as_deref().unwrap());
+    let window = x11.window_of(source);
+    assert_eq!(
+        x11.pixels(window, PROBE, 8),
+        0,
+        "nothing draws the probe colour yet"
+    );
+    let line = format!(
+        "\x1b[48;2;{};{};{}m{}x259",
+        PROBE[0],
+        PROBE[1],
+        PROBE[2],
+        " ".repeat(24)
+    );
+    x11.type_into(window, &format!("{line}\r"));
+    let input = root.join("first-input");
+    let deadline = Instant::now() + TIMEOUT;
+    while !fs::read_to_string(&input).is_ok_and(|text| text.contains(&line)) {
+        assert!(
+            Instant::now() < deadline,
+            "the typed line never reached the pane: {:?}",
+            fs::read_to_string(&input)
+        );
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+    // 24 cells of the colour, at least a few pixels each.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let drawn = x11.pixels(window, PROBE, 8);
+        if drawn >= 24 * 16 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the window drew {drawn} pixels of the echoed colour"
+        );
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+    // (6) The successor's clipboard serves a pane's copy.
+    case.copy("after the source update");
+    case.wait_paste("after the source update");
 }

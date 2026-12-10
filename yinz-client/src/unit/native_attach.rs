@@ -200,6 +200,11 @@ fn native_attach_drives_grant_measure_baseline_ack_and_ticket() {
         Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
         "a promoted successor answers Ready and is a later recovery target"
     );
+    assert!(
+        promotion.supports_source_update,
+        "a promoted successor runs the published image and attests its source identity"
+    );
+    assert!(!promotion.supports_in_place_update);
     assert_eq!(
         promotion.update_resume,
         Some((grant.operation.clone(), grant.source_client))

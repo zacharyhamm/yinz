@@ -182,6 +182,61 @@ fn staged_update_defaults_missing_pane_metadata_support_to_false() {
 }
 
 #[test]
+fn source_update_refuses_to_publish_an_image_without_native_support_over_a_native_window() {
+    // A staged image from before #259: it reports every other capability, including source
+    // updates, but not native source participation.
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("yinz");
+    let mut peer = serde_json::to_value(capabilities()).unwrap();
+    assert_eq!(
+        peer.as_object_mut().unwrap().remove("native_source_update"),
+        Some(serde_json::Value::Bool(true))
+    );
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{peer}'\n");
+    yinz_test_support::write_warm_script(&executable, &script);
+    let older = validate_capabilities(&executable).unwrap();
+    assert!(older.source_update && !older.native_source_update);
+    let source = update::Release {
+        channel: Default::default(),
+        tag_name: "2.0.0".into(),
+        assets: vec![],
+        source: Some(update::SourceRelease {
+            commit: "a".repeat(40),
+            artifacts: vec![],
+        }),
+    };
+    let release = update::Release {
+        source: None,
+        ..source.clone()
+    };
+    let client = |id: u32, native_update: bool| yinz_types::session_update::Client {
+        native_update,
+        id: id.into(),
+        supports_update: true,
+        supports_source_update: true,
+        resumed: None,
+        configuration: String::new(),
+        themes: None,
+        mode: Default::default(),
+    };
+    let clients = [client(1, false), client(2, true)];
+    let refusal =
+        coordinator::require_native_source_support(&source, &older, &clients, &[]).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "the pinned source cannot restart native window client 2: it predates native source \
+         updates; no installation was published"
+    );
+    // Without a native window, or once that window was disconnected, the image is acceptable,
+    // as it is for a release update, which never uses source identities.
+    coordinator::require_native_source_support(&source, &older, &clients[..1], &[]).unwrap();
+    coordinator::require_native_source_support(&source, &older, &clients, &[2.into()]).unwrap();
+    coordinator::require_native_source_support(&release, &older, &clients, &[]).unwrap();
+    // This image advertises it, and the window's successor will attest its identity.
+    coordinator::require_native_source_support(&source, &capabilities(), &clients, &[]).unwrap();
+}
+
+#[test]
 fn staged_update_contracts_allow_different_release_labels() {
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("yinz");

@@ -295,6 +295,26 @@ pub(super) struct ShimInstall {
 }
 
 impl ShimInstall {
+    /// Install the shim with its own data directory and nothing prepared, as a source update
+    /// finds it: the coordinator must stream the source artifact to it and prepare it (#259).
+    pub(super) fn install(fixture: &Fixture) -> Self {
+        let directory = fixture.executables().join("window");
+        fs::create_dir(&directory).unwrap();
+        let executable = directory.join("yinz");
+        yinz_test_support::copy_executable(&shim_binary(), &executable);
+        let xdg = fixture.root.path().join("window-xdg");
+        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &xdg.join("yinz")).unwrap();
+        Self {
+            executable: executable.canonicalize().unwrap(),
+            xdg,
+        }
+    }
+
+    /// The window's data directory.
+    pub(super) fn data(&self) -> PathBuf {
+        self.xdg.join("yinz")
+    }
+
     /// Install the shim and prepare `release_image` as its release for `operation`.
     pub(super) fn stage(
         fixture: &Fixture,
@@ -302,25 +322,29 @@ impl ShimInstall {
         release: &crate::update::Release,
         release_image: &Path,
     ) -> Self {
-        let directory = fixture.executables().join("window");
-        fs::create_dir(&directory).unwrap();
-        let executable = directory.join("yinz");
-        yinz_test_support::copy_executable(&shim_binary(), &executable);
-        let xdg = fixture.root.path().join("window-xdg");
-        let data = xdg.join("yinz");
-        yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data).unwrap();
+        let install = Self::install(fixture);
+        let data = install.data();
         let prepared = fixture.executables().join("window-release");
         fs::create_dir(&prepared).unwrap();
         yinz_test_support::copy_executable(release_image, &prepared.join("yinz"));
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &prepared).unwrap();
         // Drop process locks while retaining the durable prepared installation.
-        drop(Transaction::prepare(&prepared, &executable, &data, operation).unwrap());
-        write_receipt(&data, &executable, operation, release);
-        Self {
-            executable: executable.canonicalize().unwrap(),
-            xdg,
-        }
+        drop(Transaction::prepare(&prepared, &install.executable, &data, operation).unwrap());
+        write_receipt(&data, &install.executable, operation, release);
+        install
     }
+}
+
+/// How the installations are readied for the update.
+pub(super) enum Stage<'a> {
+    /// A release update: the server installation and the window's shim installation are
+    /// prepared, the window's with this image (#428).
+    Release(&'a Path),
+    /// A source update from the stripped, marked real `yinz` (`source_fixture_release`). Nothing
+    /// is prepared: the coordinator transfers the artifact to the window's own installation and
+    /// prepares and publishes both, so the window execs the real `yinz` (#259). Only a desktop
+    /// surface can run that successor.
+    Source,
 }
 
 /// One update of a session with an ordinary terminal client and a native shim window.
@@ -328,6 +352,8 @@ pub(super) struct Restart {
     pub(super) fixture: Fixture,
     pub(super) operation: String,
     pub(super) window: ShimInstall,
+    /// The release the coordinator installs.
+    pub(super) release: crate::update::Release,
     /// The source window's original client.
     pub(super) native: ClientId,
     pub(super) source: Proc,
@@ -354,7 +380,7 @@ impl Restart {
             ReleaseChannel::Prerelease,
             holds,
             failures,
-            release_image,
+            Stage::Release(release_image),
             |_| {},
             |_: &mut Command| {},
         )
@@ -367,7 +393,7 @@ impl Restart {
             channel,
             "",
             0,
-            &shim_binary(),
+            Stage::Release(&shim_binary()),
             |_| {},
             |_: &mut Command| {},
         )
@@ -380,7 +406,7 @@ impl Restart {
         channel: ReleaseChannel,
         holds: &str,
         failures: usize,
-        release_image: &Path,
+        stage: Stage<'_>,
         configure: impl FnOnce(&Fixture),
         environment: impl Fn(&mut Command) + 'static,
     ) -> Self {
@@ -399,10 +425,25 @@ impl Restart {
         let operation = uuid::Uuid::new_v4().to_string();
         // Both installations' receipts pin the release the coordinator is given: Prepare
         // refuses an operation reused with other release metadata.
-        let release = channel_release(channel).release;
-        fixture.prepare(&operation);
-        write_receipt(&fixture.data, &fixture.binary, &operation, &release);
-        let window = ShimInstall::stage(&fixture, &operation, &release, release_image);
+        let (release, window) = match stage {
+            Stage::Release(release_image) => {
+                let release = channel_release(channel).release;
+                fixture.prepare(&operation);
+                write_receipt(&fixture.data, &fixture.binary, &operation, &release);
+                let window = ShimInstall::stage(&fixture, &operation, &release, release_image);
+                (release, window)
+            },
+            Stage::Source => {
+                assert_eq!(
+                    surface, "desktop",
+                    "only a window can run the real successor"
+                );
+                (
+                    super::source_fixture_release(&fixture, &operation),
+                    ShimInstall::install(&fixture),
+                )
+            },
+        };
         let environment: ShimEnvironment = Box::new(environment);
         ENVIRONMENT.with(|slot| *slot.borrow_mut() = Some(environment));
         let mut restart = Self {
@@ -414,6 +455,7 @@ impl Restart {
             fixture,
             operation,
             window,
+            release,
             native: ClientId::new(1),
             channel,
             surface,
@@ -424,7 +466,7 @@ impl Restart {
         restart.source = restart.spawn_source("source", holds, failures);
         restart.source.event("attached");
         let mut peer = Peer::connect(&restart.fixture.socket());
-        restart.native = wait_for_native(&mut peer, &restart.operation, |_| true);
+        restart.native = wait_for_native(&mut peer, &restart.operation, true, |_| true);
         restart
     }
 
@@ -474,7 +516,7 @@ impl Restart {
         let window = self.spawn_source(name, holds, 0);
         window.event("attached");
         let mut peer = Peer::connect(&self.fixture.socket());
-        let id = wait_for_native(&mut peer, &self.operation, |client| {
+        let id = wait_for_native(&mut peer, &self.operation, true, |client| {
             !known.contains(&client.id) && client.resumed.is_none()
         });
         (window, id)
@@ -499,19 +541,26 @@ impl Restart {
         recovery_error: Option<&str>,
     ) {
         let path = self.fixture.root.path().join("coordinator.json");
-        let release = channel_release(self.channel);
+        // A source update reports its own build; a release label may differ from it (#258).
+        let build_version = if self.release.source.is_some() {
+            None
+        } else {
+            channel_release(self.channel).build_version
+        };
         fs::write(
             &path,
             serde_json::to_vec(&CoordinatorFixture {
                 socket: self.fixture.socket(),
                 data: self.fixture.data.clone(),
                 operation: self.operation.clone(),
-                release: release.release,
+                release: self.release.clone(),
                 stale_clients: false,
                 expect_recovery,
                 resume,
                 recovery_error: recovery_error.map(str::to_owned),
-                build_version: release.build_version,
+                build_version,
+                refusal: None,
+                discover: false,
             })
             .unwrap(),
         )
@@ -598,7 +647,7 @@ impl Restart {
     /// A native participant that is neither resumed nor one of `except`.
     pub(super) fn participant_except(&self, except: &[ClientId]) -> ClientId {
         let mut peer = Peer::connect(&self.fixture.socket());
-        wait_for_native(&mut peer, &self.operation, |client| {
+        wait_for_native(&mut peer, &self.operation, true, |client| {
             client.resumed.is_none() && !except.contains(&client.id)
         })
     }
@@ -717,10 +766,23 @@ fn native_restart_replaces_the_window_through_a_real_exec() {
     assert_eq!(journal.phase, Phase::Complete, "{journal:?}");
     assert!(journal.restarted_clients.contains(&restart.native));
     assert!(journal.restart_required.is_empty(), "{journal:?}");
+    let resumed = restart.resumed();
     assert_eq!(
-        restart.resumed().len(),
+        resumed.len(),
         1,
         "the successor attached with the original client's identity"
+    );
+    // The production promotion advertises the participant revision and source-update support,
+    // and the server reports both (#259).
+    let successor = restart
+        .inventory()
+        .clients
+        .into_iter()
+        .find(|client| client.id == resumed[0])
+        .unwrap();
+    assert!(
+        successor.native_update && successor.supports_update && successor.supports_source_update,
+        "{successor:?}"
     );
 
     // Once retired, a recovery reports success without a launch.

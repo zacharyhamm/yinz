@@ -354,10 +354,12 @@ pub fn native_first_message(
         named_config,
     );
     // Native windows do not participate in replacement of a terminal-attached process. A local
-    // graphical CLI window takes part through its own native revision instead (#257); it never
-    // advertises source updates.
+    // graphical CLI window takes part through its own native revision instead (#257). Source
+    // updates follow that participation (#259): the window serves the source participant
+    // requests through its own installation and attests its running image, so it advertises
+    // them exactly when it participates. Headless, forwarded and remote openings never do.
     cli_assets.supports_in_place_update = false;
-    cli_assets.supports_source_update = false;
+    cli_assets.supports_source_update = participant;
     cli_assets.supports_session_requests = false;
     cli_assets.native_participant =
         participant.then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION);

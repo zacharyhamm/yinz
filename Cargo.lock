@@ -6986,6 +6986,7 @@ dependencies = [
  "url",
  "uuid",
  "vte 0.15.0",
+ "x11rb",
  "yinz-agent-runtime",
  "yinz-bus",
  "yinz-cli",
