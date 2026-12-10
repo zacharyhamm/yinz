@@ -159,6 +159,7 @@ pub(crate) fn capabilities() -> Capabilities {
         source_binary_sha256: yinz_runtime::session_update::running_executable_digest().ok(),
         source_update: true,
         native_source_update: true,
+        native_remote_resume: true,
         build_version: yinz_runtime::consts::VERSION.into(),
         client_server: yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
         ssh_bootstrap: yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,

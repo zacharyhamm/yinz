@@ -36,6 +36,26 @@ pub type Prepare =
 pub type Reattach =
     Arc<dyn Fn(&str, &AtomicBool, Instant) -> anyhow::Result<PreparedRemote> + Send + Sync>;
 
+/// A remote CLI window's update participation (#260). Only the `yinz terminal --remote`
+/// launcher passes it: `env` is the SSH environment its preparation reads, which the window's
+/// restart record carries so the successor reattaches with it. Embedders never pass it, so
+/// their windows decline updates.
+#[derive(Clone)]
+pub struct RemoteUpdates {
+    pub env: Arc<std::sync::OnceLock<yinz_types::envs::EnvironmentVariables>>,
+}
+
+/// How a remote window's successor reaches its recorded host (#260): `reattach` builds the
+/// launcher's attach-only [`Reattach`] to a host with the recorded SSH environment, which never
+/// creates or resurrects a session, and `exit` ends the process for a signal, as the launcher's
+/// window does.
+#[derive(Clone, Copy)]
+pub struct RemoteHooks {
+    pub reattach:
+        fn(&yinz_runtime::RuntimePaths, String, yinz_types::envs::EnvironmentVariables) -> Reattach,
+    pub exit: RemoteExit,
+}
+
 /// Starts the signal handler once the window can be woken, with the hook that wakes it.
 pub(crate) type StartSignals = Box<dyn FnOnce(Box<dyn Fn() + Send>) -> Result<Subscription>>;
 
@@ -164,6 +184,28 @@ pub(crate) fn graphical_signals(
     watch_signals(attachment, exit, wake, signals)
 }
 
+/// A wake installed once the window's event loop exists. A signal before then only cancels
+/// the preparation that `Attachment::cancelled` stops.
+#[derive(Clone, Default)]
+pub(crate) struct LateWake(Arc<std::sync::Mutex<Option<Wake>>>);
+
+type Wake = Box<dyn Fn() + Send>;
+
+impl LateWake {
+    pub(crate) fn install(&self, wake: Box<dyn Fn() + Send>) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(wake);
+    }
+
+    pub(crate) fn hook(&self) -> Box<dyn Fn() + Send> {
+        let slot = self.0.clone();
+        Box::new(move || {
+            if let Some(wake) = &*slot.lock().unwrap_or_else(|error| error.into_inner()) {
+                wake();
+            }
+        })
+    }
+}
+
 fn watch_signals(
     attachment: Arc<Attachment>,
     exit: RemoteExit,
@@ -215,6 +257,13 @@ fn watch_signals(
 /// SIGINT, SIGTERM, SIGHUP and SIGQUIT are handled for the whole run. The forward is released
 /// when the attachment ends, however it ends. A window that loses its forward after its first
 /// frame replaces it through `reattach`; headless and duration-limited captures end on loss.
+///
+/// With `updates`, an interactive window takes part in in-place updates and restarts in place
+/// (#260); recording, duration-limited and headless runs still decline.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launcher's inputs, passed through once"
+)]
 pub fn run_remote(
     paths: Arc<yinz_runtime::RuntimePaths>,
     args: yinz_cli::args::TerminalArgs,
@@ -223,6 +272,7 @@ pub fn run_remote(
     prepare: Prepare,
     reattach: Reattach,
     exit: RemoteExit,
+    updates: Option<RemoteUpdates>,
 ) -> Result<Ended> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     let started = Instant::now();
@@ -263,7 +313,19 @@ pub fn run_remote(
         attachment.clone(),
         limit,
         Box::new(move |wake| watch_signals(attachment, exit, wake, signals)),
+        updates,
     )
+}
+
+/// Handle a remote successor's signals from before its preparation (#260): a signal while the
+/// forward is prepared cancels that preparation; once the window runs it wakes the window,
+/// which closes, and the process ends after [`SIGNAL_GRACE`] as a launched window does.
+pub(crate) fn successor_signals(
+    attachment: Arc<Attachment>,
+    exit: RemoteExit,
+    wake: &LateWake,
+) -> Result<Subscription> {
+    graphical_signals(attachment, exit, wake.hook())
 }
 
 /// Prepare on this thread, where no event loop runs, then capture from `started`, so a bounded
@@ -311,6 +373,8 @@ pub(crate) fn headless(
                 args.opening_size(),
                 // A capture ends on a lost forward, so its writes stay unbounded.
                 crate::session::Limits::default(),
+                // A capture never takes part in updates.
+                crate::session::Participation::Declined,
             )
         })
         .and_then(|connection| crate::session::headless_since(connection, args, started));

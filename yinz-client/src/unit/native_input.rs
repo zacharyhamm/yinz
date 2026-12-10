@@ -1351,6 +1351,59 @@ fn native_input_publisher_lease_probe_is_exact() {
     probe("exact", &format!("echo '{exact}'")).unwrap();
 }
 
+/// #260's remote-window launchers probe the forward image for remote-target records exactly;
+/// any other answer is UnsupportedRemoteTarget, before the window detaches.
+#[test]
+fn native_input_remote_target_probe_is_exact() {
+    let root = tempfile::tempdir().unwrap();
+    let probe = |name: &str, body: &str| -> Result<()> {
+        let path = root.path().join(name);
+        yinz_test_support::write_warm_script(&path, body);
+        PinnedExecutable::open(&path)
+            .unwrap()
+            .check_remote_target_support()
+    };
+    let unsupported = |result: Result<()>| match refusal(result) {
+        NativeInputError::UnsupportedRemoteTarget(report) => report,
+        other => panic!("expected an unsupported remote target, got {other:?}"),
+    };
+    let older = unsupported(probe(
+        "older",
+        "echo \"error: unexpected argument '$1' found\" >&2\nexit 2",
+    ));
+    assert_eq!(older.exit_code, Some(2));
+    assert_eq!(
+        older.stderr,
+        "error: unexpected argument '--native-remote-target-support' found\n"
+    );
+    let plain = probe(
+        "plain",
+        "echo 'Error: this build does not support native resume against a remote target' >&2\nexit 1",
+    );
+    let report = entry_failure_report(plain.as_ref().unwrap_err());
+    assert_eq!(
+        report.lines().last(),
+        Some("code=unsupported-remote-target"),
+        "{report}"
+    );
+    assert_eq!(refusal(plain).code(), "unsupported-remote-target");
+    let newer = unsupported(probe("newer", r#"echo '{"remote_target":2}'"#));
+    assert_eq!(newer.stdout, "{\"remote_target\":2}\n");
+    // Neither the native-input nor the publisher report is a remote-target report.
+    unsupported(probe(
+        "input-only",
+        &format!("echo '{}'", support_report(true).unwrap()),
+    ));
+    unsupported(probe(
+        "publisher-only",
+        &format!("echo '{}'", publisher_support_report(true).unwrap()),
+    ));
+    assert!(remote_target_support_report(false).is_err());
+    let exact = remote_target_support_report(true).unwrap();
+    assert_eq!(exact, "{\"remote_target\":1}");
+    probe("exact", &format!("echo '{exact}'")).unwrap();
+}
+
 /// The publisher's read-only view of #361's current attempt: no lock, no claim.
 #[test]
 fn native_input_attempt_watch_follows_the_current_attempt() {

@@ -6,7 +6,7 @@ use std::time::Instant;
 use yinz_cli::args::{CliArgs, TerminalArgs};
 use yinz_client::remote_failure::{host_key_diagnostic, BootstrapCategory, BootstrapError};
 use yinz_client::remote_sessions::{self, Discovered, PreparedRemote, RemoteTarget};
-use yinz_native_terminal::{Ended, Reattach, RemoteExit};
+use yinz_native_terminal::{Ended, Reattach, RemoteExit, RemoteHooks, RemoteUpdates};
 use yinz_process::ssh;
 use yinz_runtime::errors::prelude::*;
 
@@ -203,6 +203,27 @@ pub(crate) fn reattach(
     )
 }
 
+/// A remote window successor's [`Reattach`] (#260): attach-only, to the recorded host with the
+/// recorded SSH environment, which it never reads again.
+pub(crate) fn successor_reattach(
+    paths: &yinz_runtime::RuntimePaths,
+    host: String,
+    env: yinz_types::envs::EnvironmentVariables,
+) -> Reattach {
+    reattach(paths, host, Arc::new(OnceLock::from(env)))
+}
+
+/// How the leased entry reaches a remote window's recorded host (#260).
+pub(crate) fn successor_hooks() -> RemoteHooks {
+    RemoteHooks {
+        reattach: successor_reattach,
+        exit: RemoteExit {
+            publish: crate::remote_commands::publish_exit_signal,
+            terminate: crate::remote_commands::exit,
+        },
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Launch<'a> {
     Managed(&'a str),
@@ -276,7 +297,7 @@ pub(crate) fn run(
             Ok(prepared)
         })
     };
-    let reattach = reattach(paths, host.clone(), env);
+    let reattach = reattach(paths, host.clone(), env.clone());
     yinz_native_terminal::run_remote(
         std::sync::Arc::new(paths.clone()),
         args,
@@ -288,6 +309,8 @@ pub(crate) fn run(
             publish: crate::remote_commands::publish_exit_signal,
             terminate: crate::remote_commands::exit,
         },
+        // The interactive window takes part in in-place updates (#260).
+        Some(RemoteUpdates { env }),
     )
 }
 

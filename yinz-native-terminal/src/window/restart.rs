@@ -40,6 +40,10 @@ pub(super) const HOLD_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const LAUNCH_LIMIT: Duration = Duration::from_secs(5);
 /// How long a launch waits for a superseded holder to release the record.
 const UNCLAIMED_LIMIT: Duration = Duration::from_secs(2);
+/// How long a remote window waits for its session to close the detached attachment before it
+/// ends its forward's ssh and execs (#260), so the `Restarting` reply and the detach reach the
+/// session first. Within [`LAUNCH_LIMIT`].
+pub(super) const FORWARD_RELEASE_LIMIT: Duration = Duration::from_secs(2);
 /// How long a released lease waits for its claimant: the successor's admission budget plus
 /// a recovery attempt.
 #[cfg(target_os = "linux")]
@@ -80,61 +84,120 @@ pub(super) struct FailedRestart {
     original: ClientId,
     session: String,
     reason: String,
+    /// The SSH host a remote window's session lives on (#260). Its recovery commands run there,
+    /// since run on this host they would address a same-named local session.
+    host: Option<String>,
+    /// How to reopen the session in an ordinary window.
+    reattach: String,
     /// What the pending reconnect shows in place of the cancellable switch overlay.
     pub(super) overlay: String,
 }
 
 impl FailedRestart {
-    fn new(original: ClientId, target: &SessionConnection, reason: String) -> Self {
+    pub(super) fn new(
+        original: ClientId,
+        target: &SessionConnection,
+        reason: String,
+        endpoint: &session::Endpoint,
+        opts: &CliArgs,
+    ) -> Self {
         let session = target
             .name
             .as_ref()
             .map_or_else(|| "SESSION".to_owned(), |name| name.to_string());
-        let overlay = format!(
-            "This window was not updated. Reconnecting to {session}; input resumes when it \
-             appears.\n{reason}"
-        );
+        let host = match endpoint {
+            session::Endpoint::Forwarded(Some(host)) => Some(host.clone()),
+            _ => None,
+        };
+        let overlay = match &host {
+            Some(host) => format!(
+                "This window was not updated. Reconnecting to {host} / {session}; input resumes \
+                 when it appears.\n{reason}"
+            ),
+            None => format!(
+                "This window was not updated. Reconnecting to {session}; input resumes when it \
+                 appears.\n{reason}"
+            ),
+        };
+        let reattach = super::reopen::reattach_guidance(&session, endpoint, opts);
         Self {
             original,
             session,
             reason,
+            host,
+            reattach,
             overlay,
         }
     }
 
+    /// The `--resume-client` recovery, on the session's host.
     fn recovery(&self, current: &str) -> String {
-        format!(
-            "yinz update --resume-client {} --client {current} --session {}",
-            self.original,
-            yinz_runtime::session_checkpoint::shell_argument(&self.session)
+        on_host(
+            self.host.as_deref(),
+            &format!(
+                "yinz update --resume-client {} --client {current} --session {}",
+                self.original,
+                yinz_runtime::session_checkpoint::shell_argument(&self.session)
+            ),
         )
+    }
+
+    /// Where CURRENT, this window's client ID, is listed.
+    fn client_list(&self) -> String {
+        match &self.host {
+            Some(_) => on_host(
+                self.host.as_deref(),
+                &format!(
+                    "yinz --session {} action list-clients",
+                    yinz_runtime::session_checkpoint::shell_argument(&self.session)
+                ),
+            ),
+            None => "yinz action list-clients".to_owned(),
+        }
     }
 
     /// The notice the reconnected window shows until Esc.
     pub(super) fn notice(&self) -> String {
         format!(
             "This window was not updated and still runs the previous version. Esc dismisses.\n\
-             Recover with `{}`, where CURRENT is this window's ID in `yinz action list-clients`.\n\
+             Recover with `{}`, where CURRENT is this window's ID in `{}`.\n\
              {}",
             self.recovery("CURRENT"),
+            self.client_list(),
             self.reason
         )
     }
 
     /// The error window shown when the reconnect itself fails.
-    fn reconnect_failed_text(&self, error: &anyhow::Error, log_file: &Path) -> String {
+    pub(super) fn reconnect_failed_text(&self, error: &anyhow::Error, log_file: &Path) -> String {
+        let session = match &self.host {
+            Some(host) => format!("{host} / {}", self.session),
+            None => self.session.clone(),
+        };
         format!(
             "This window was not updated and could not reconnect to {session}. Press Esc or \
              close this window to exit.\n\
              The session {session} may still be running. {reattach} Then recover with `{}`, \
-             where CURRENT is the reopened window's ID in `yinz action list-clients`.\n\
+             where CURRENT is the reopened window's ID in `{}`.\n\
              The update stopped: {}\nThe reconnect failed: {error:#}\nDetails: {}",
             self.recovery("CURRENT"),
+            self.client_list(),
             self.reason,
             log_file.display(),
-            session = self.session,
-            reattach = super::reopen::reattach_guidance(&self.session),
+            reattach = self.reattach,
         )
+    }
+}
+
+/// `command` as run on the session's host: through `ssh HOST` for a remote window's session
+/// (#260), since run on this host it would address a same-named local session.
+pub(super) fn on_host(host: Option<&str>, command: &str) -> String {
+    match host {
+        Some(host) => format!(
+            "ssh {} {command}",
+            yinz_runtime::session_checkpoint::shell_argument(host)
+        ),
+        None => command.to_owned(),
     }
 }
 
@@ -269,6 +332,7 @@ impl Job {
                 return Err(Failure { error, kept: own });
             },
         };
+        let remote = state.remote.is_some();
         let pinned = |record: &BoundRecord| record.executables().forward == forward.identity();
         let hint = request.record.as_deref();
         let (reused, stale) = match own {
@@ -319,7 +383,7 @@ impl Job {
                 }
             },
         };
-        if let Err(error) = probe(&forward, &lease, deadline) {
+        if let Err(error) = probe(&forward, &lease, remote, deadline) {
             lease.cancel();
             let kept = if fresh {
                 // Dropping a fresh launcher-owned record removes it.
@@ -341,9 +405,13 @@ impl Job {
 }
 
 /// The forward image must admit this record revision, and both images must serve a lease
-/// before one is released.
-fn probe(forward: &PinnedExecutable, lease: &Lease, deadline: Instant) -> Result<()> {
+/// before one is released. A remote window's forward image must also admit its remote target
+/// (#260), or it would refuse the record only after the window detached.
+fn probe(forward: &PinnedExecutable, lease: &Lease, remote: bool, deadline: Instant) -> Result<()> {
     forward.check_support()?;
+    if remote {
+        forward.check_remote_target_support()?;
+    }
     #[cfg(target_os = "linux")]
     if lease.prepared.is_some() {
         forward.check_publisher_lease_support()?;
@@ -612,6 +680,11 @@ impl App {
                                 deadline: Instant::now() + HOLD_LIMIT,
                             };
                             self.restart = Some(restart);
+                            // A fixture may interrupt the window's forward here (#260).
+                            #[cfg(feature = "attachment-test-support")]
+                            super::successor::hooks::hold(
+                                super::successor::hooks::HoldPoint::SourceHeld,
+                            );
                         },
                         Err(error) => {
                             self.fail_restart(restart.request, error, Some(prepared), true)
@@ -740,9 +813,28 @@ impl App {
         self.reconnect_after_restart(request.target, request.original, reason);
     }
 
+    /// The attachment was lost during a native restart (#260), so nothing more can be
+    /// answered on it. End the stage, keep a prepared record for a newer attempt and reconnect
+    /// to the restart target, never to the retired source. False when no restart was running.
+    pub(super) fn restart_lost(&mut self, diagnostic: &str) -> bool {
+        let Some(restart) = self.restart.take() else {
+            return false;
+        };
+        self.capture_pending = None;
+        // A preparation still running cleans up what it prepares once its result is dropped.
+        let prepared = match restart.stage {
+            Stage::Held { prepared, .. } => Some(prepared),
+            Stage::Capturing { .. } | Stage::Preparing { .. } => None,
+        };
+        let error = anyhow!("the attachment was lost during the native restart: {diagnostic}");
+        self.fail_restart(restart.request, error, prepared, true);
+        true
+    }
+
     /// Never stay on the retired source: attach to the restart target, the replacement
     /// server, as an ordinary participant. The reconnect replaces any other staged switch,
-    /// since cancelling that one would leave the window on the retired source.
+    /// since cancelling that one would leave the window on the retired source. A remote window
+    /// reconnects through a fresh forward to its own host (#260), never to a local session.
     fn reconnect_after_restart(
         &mut self,
         target: SessionConnection,
@@ -753,11 +845,26 @@ impl App {
         if let Some(pending) = self.pending_switch.take() {
             self.retire_updates(pending.id);
         }
-        let failed = FailedRestart::new(original, &target, reason);
+        let failed = FailedRestart::new(original, &target, reason, &self.endpoint, &self.opts);
         let id = self.next_connection_id;
         self.next_connection_id += 1;
         let destination = failed.session.clone();
-        match PendingSwitch::stage(self, id, target, destination) {
+        let staged = match (&failed.host, &self.recovery) {
+            (Some(host), Some(recovery)) => PendingSwitch::stage_recovery(
+                self,
+                recovery.reattach.clone(),
+                host.clone(),
+                id,
+                1,
+                Instant::now() + yinz_client::remote_recovery::ATTEMPT_TIMEOUT,
+                destination,
+            ),
+            (Some(host), None) => Err(anyhow!(
+                "the window cannot replace its forward to {host} to reconnect"
+            )),
+            (None, _) => PendingSwitch::stage(self, id, target, destination),
+        };
+        match staged {
             Ok(mut pending) => {
                 pending.restart = Some(failed);
                 self.switch_notice = None;
@@ -861,10 +968,7 @@ impl App {
             },
             _ => false,
         };
-        // Detach: the source session hears ClientExited before the image is replaced.
-        self.requests.detach();
-        self.messages.take();
-        self.sender.take();
+        self.detach_for_exec(deadline);
         mark_close_on_exec()
             .context("close inherited descriptors on exec")
             .non_fatal();
@@ -890,6 +994,56 @@ impl App {
         }
         self.reconnect_after_restart(request.target, request.original, refusal_text(&error));
         Ok(())
+    }
+
+    /// Detach before exec: the source session hears ClientExited before the image is replaced.
+    /// A remote window then ends its forward (#260), whose ssh is this process's child and
+    /// would otherwise outlive the exec. It first waits, within [`FORWARD_RELEASE_LIMIT`], for
+    /// the session to close the detached attachment, so ssh has carried the `Restarting` reply
+    /// and the detach: killing it with them unsent would leave the coordinator's launch request
+    /// unanswered until the server's request window ends. The successor prepares its own.
+    fn detach_for_exec(&mut self, deadline: Instant) {
+        self.requests.detach();
+        let messages = self.messages.take();
+        let sender = self.sender.take();
+        let Some(prepared) = self.prepared.take() else {
+            drop(messages);
+            drop(sender);
+            return;
+        };
+        let limit = deadline.min(Instant::now() + FORWARD_RELEASE_LIMIT);
+        if let Some(sender) = sender.map(AttachedSender::into_inner) {
+            let detached = session::send(
+                &sender,
+                ClientToServerMsg::ClientExited,
+                Some(limit.min(Instant::now() + Duration::from_millis(100))),
+            );
+            match (detached, &messages) {
+                (Ok(()), Some(messages)) => {
+                    if !messages.wait_closed(limit) {
+                        log::warn!(
+                            "the session did not close the detached attachment before its \
+                             forward was released"
+                        );
+                    }
+                },
+                (Ok(()), None) => {},
+                (Err(error), _) => Err::<(), _>(error)
+                    .context("detach the native client before exec")
+                    .non_fatal(),
+            }
+            if let Ok(sender) = sender.lock() {
+                sender
+                    .shutdown()
+                    .context("close native connection")
+                    .non_fatal();
+            }
+        }
+        drop(messages);
+        let reported = prepared.release();
+        if !reported.trim().is_empty() {
+            log::info!("the released forward reported: {}", reported.trim_end());
+        }
     }
 
     /// After a failed exec: claim the released publisher back for the attempt this window

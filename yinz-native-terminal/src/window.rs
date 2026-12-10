@@ -264,6 +264,13 @@ struct App {
     cancelled: Option<i32>,
     /// A remote window's recovery of a lost forward; `None` when a loss ends the window.
     recovery: Option<Recovery>,
+    /// The SSH environment a remote CLI window that takes part in updates read at launch, or
+    /// a remote successor's recorded one (#260). Its restart record carries it with the host,
+    /// so the successor reattaches with it. `None` for every other window.
+    remote_updates: Option<Arc<std::sync::OnceLock<yinz_types::envs::EnvironmentVariables>>>,
+    /// What the next adopted recovery attempt shows until Esc: a remote successor's fallback
+    /// explains the update it could not restore (#260).
+    adopted_notice: Option<String>,
     #[cfg(test)]
     recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
@@ -338,6 +345,15 @@ impl std::fmt::Display for MalformedAttachment {
 impl std::error::Error for MalformedAttachment {}
 
 struct AttachedSender(Sender);
+
+impl AttachedSender {
+    /// The sender, without the detach this wrapper sends when dropped: the caller detaches.
+    fn into_inner(self) -> Sender {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so its only field is moved out exactly once.
+        unsafe { std::ptr::read(&this.0) }
+    }
+}
 
 impl Drop for AttachedSender {
     fn drop(&mut self) {
@@ -942,6 +958,7 @@ pub(crate) fn run_remote(
     attachment: Arc<crate::remote::Attachment>,
     limit: Option<Instant>,
     start_signals: crate::remote::StartSignals,
+    updates: Option<crate::remote::RemoteUpdates>,
 ) -> Result<crate::remote::Ended> {
     use std::io::IsTerminal;
     let show_errors = shows_startup_errors(&args, std::io::stderr().is_terminal());
@@ -983,6 +1000,7 @@ pub(crate) fn run_remote(
     }
     app.requests.shutdown = attachment.shutdown.clone();
     app.show_errors = show_errors;
+    app.remote_updates = updates.map(|updates| updates.env);
     let worker = match startup_error {
         Some(error) => {
             // Signals still end the run while the error is shown.
@@ -2158,6 +2176,8 @@ impl App {
             recovery: None,
             #[cfg(test)]
             recovery_observer: None,
+            remote_updates: None,
+            adopted_notice: None,
             lost: RefCell::new(None),
             write_timeout: None,
             exit_requested: false,
@@ -2206,6 +2226,7 @@ impl App {
             open_by: None,
         };
         self.recovery = reattach.map(|reattach| Recovery::new(host.clone(), reattach));
+        let participation = self.remote_participation();
         let (tx, results) = mpsc::sync_channel(1);
         let grid = Arc::new(Mutex::new(self.connection_geometry.seed));
         let worker = {
@@ -2227,6 +2248,7 @@ impl App {
                                 &Default::default(),
                                 size,
                                 limits,
+                                participation,
                             )
                         });
                         (prepared, connection)
@@ -2324,8 +2346,14 @@ impl App {
             return;
         }
         self.prepared = Some(prepared);
+        // A remote CLI window's own forward takes part in updates (#260); an embedder's never.
+        let host = if self.remote_participation().participant() {
+            Host::YinzCli
+        } else {
+            Host::Embedding
+        };
         let opened = self
-            .open_connection(Some(connection), Host::Embedding)
+            .open_connection(Some(connection), host)
             .and_then(|()| self.publish_palette());
         // The session's first repaint is due from now, not from when the window opened.
         self.connection_geometry.first_frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
@@ -2446,17 +2474,23 @@ impl App {
         self.opening_writes = session::OpeningWrites::named(connection.named_startup);
         self.endpoint = connection.endpoint;
         self.write_timeout = connection.write_timeout;
-        self.updates = match (host, &self.endpoint) {
-            (Host::YinzCli, session::Endpoint::Local) => {
-                let data_dir = self
-                    .opts
-                    .data_dir
-                    .as_deref()
-                    .unwrap_or(self.paths.data_dir());
-                Some(Updates::new(Some(data_dir.to_owned())))
+        // A remote window serves updates through its own client installation, like a local
+        // one: `--remote` refuses `--data-dir`, so it is this host's data directory (#260).
+        let participates = match (host, &self.endpoint) {
+            (Host::YinzCli, session::Endpoint::Local) => true,
+            (Host::YinzCli, session::Endpoint::Forwarded(Some(_))) => {
+                self.remote_participation().participant()
             },
-            _ => None,
+            _ => false,
         };
+        self.updates = participates.then(|| {
+            let data_dir = self
+                .opts
+                .data_dir
+                .as_deref()
+                .unwrap_or(self.paths.data_dir());
+            Updates::new(Some(data_dir.to_owned()))
+        });
         self.handshake = self.opening_handshake();
         let (tx, rx) = reader_queue();
         let sender = AttachedSender(connection.sender);
@@ -2926,11 +2960,31 @@ impl App {
         }
     }
 
+    /// Whether a remote window's openings take part in in-place update (#260): only the
+    /// `yinz terminal --remote` window, which owns its forward and can replace it, while it is
+    /// interactive. Recording, duration-limited and headless runs decline, as do embedders,
+    /// which never pass [`crate::remote::RemoteUpdates`].
+    fn remote_participation(&self) -> session::Participation {
+        if self.remote_updates.is_some()
+            && self.recovery.is_some()
+            && self.args.record.is_none()
+            && self.args.duration_secs.is_none()
+            && !self.args.headless
+        {
+            session::Participation::Participant
+        } else {
+            session::Participation::Declined
+        }
+    }
+
     fn opening_handshake(&self) -> session::Handshake {
         if self.updates.is_some()
             && self.args.record.is_none()
             && self.args.duration_secs.is_none()
-            && matches!(self.endpoint, session::Endpoint::Local)
+            && matches!(
+                self.endpoint,
+                session::Endpoint::Local | session::Endpoint::Forwarded(Some(_))
+            )
         {
             session::Handshake::CaptureOpening
         } else {
@@ -3750,8 +3804,17 @@ impl App {
         self.selection.clear();
         self.composition = Composition::new();
         self.mouse_mode = pending.mouse_mode;
-        // A failed restart's reconnect says the window was not updated and how to recover.
-        self.switch_notice = pending.restart.as_ref().map(restart::FailedRestart::notice);
+        // A failed restart's reconnect says the window was not updated and how to recover, as
+        // does a remote successor's fallback once its recovery attempt lands (#260).
+        let adopted = pending
+            .attempt
+            .as_ref()
+            .and_then(|_| self.adopted_notice.take());
+        self.switch_notice = pending
+            .restart
+            .as_ref()
+            .map(restart::FailedRestart::notice)
+            .or(adopted);
         self.connection_geometry = ConnectionGeometry::new(size, now);
         self.connection_geometry.reported = geometry;
         self.connection_geometry.received_frame = true;

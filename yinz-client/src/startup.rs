@@ -142,6 +142,7 @@ impl<'a> StartupContext<'a> {
         };
         CliAssets {
             native_participant: None,
+            native_remote: false,
             config_file_path,
             config_dir,
             should_ignore_config: self.cli_args.is_setup_clean(),

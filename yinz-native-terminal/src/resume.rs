@@ -7,7 +7,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{ClientId, SessionConnection},
     input::native_terminal::TerminalConfig,
-    update_client::{NativeGrant, NATIVE_RESUME_REVISION},
+    update_client::{NativeGrant, NATIVE_REMOTE_TARGET_REVISION, NATIVE_RESUME_REVISION},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +36,36 @@ pub(crate) struct NativeResume {
     /// anything, and launchers probe for the lease before exec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard_lease: Option<ClipboardLease>,
+    /// The SSH target of a remote window (#260), only inside #361's bound v4 state. An image
+    /// without remote targets refuses such a state through `deny_unknown_fields` before it
+    /// consumes anything, and launchers probe for remote-target support before exec. A local
+    /// window's record leaves it out, so its bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteResumeTarget>,
+}
+
+/// Where a remote window's successor reattaches: the SSH host exactly as the launch gave it,
+/// and the Yinz configuration's SSH environment the launch read, which every reconnection of
+/// the window reuses rather than reading the configuration again. OpenSSH still reads its own
+/// configuration on each invocation. The record is private (0600, in the secure temporary
+/// root), the same trust boundary as the terminal client's resume record, which carries the
+/// whole configuration.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteResumeTarget {
+    pub revision: u32,
+    pub host: String,
+    pub env: yinz_types::envs::EnvironmentVariables,
+}
+
+impl RemoteResumeTarget {
+    pub(crate) fn new(host: String, env: yinz_types::envs::EnvironmentVariables) -> Self {
+        Self {
+            revision: NATIVE_REMOTE_TARGET_REVISION,
+            host,
+            env,
+        }
+    }
 }
 
 /// The lease a bound state may carry. Only Linux serves and claims leases; elsewhere any lease
@@ -67,8 +97,22 @@ impl NativeResume {
             .name
             .as_ref()
             .context("native resume requires a named session")?;
-        yinz_session::sessions::validate_session_name(target.as_str())
-            .map_err(|_| anyhow!("invalid active local session name"))?;
+        match &self.remote {
+            // The session lives on the recorded host, so only its name's syntax is checked here.
+            Some(remote) => {
+                anyhow::ensure!(
+                    remote.revision == NATIVE_REMOTE_TARGET_REVISION,
+                    "unsupported native resume remote target revision {}",
+                    remote.revision
+                );
+                yinz_process::ssh::validate_ssh_host(&remote.host)
+                    .map_err(|_| anyhow!("invalid native resume SSH host"))?;
+                yinz_client::remote_sessions::validate_name(target.as_str())
+                    .map_err(|_| anyhow!("invalid native resume session name"))?;
+            },
+            None => yinz_session::sessions::validate_session_name(target.as_str())
+                .map_err(|_| anyhow!("invalid native resume session name"))?,
+        }
         anyhow::ensure!(
             self.target.layout.is_none()
                 && self.target.cwd.is_none()
@@ -128,6 +172,11 @@ impl NativeResume {
         anyhow::ensure!(
             state.clipboard_lease.is_none(),
             "an unleased native resume record carries a clipboard publisher lease"
+        );
+        // Only #361's bound state carries a remote target, as with the lease.
+        anyhow::ensure!(
+            state.remote.is_none(),
+            "an unleased native resume record names a remote target"
         );
         Ok(state)
     }

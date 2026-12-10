@@ -89,6 +89,7 @@ fn restore_one(
             &operation,
             vec![session_update::Client {
                 native_update: false,
+                native_remote: false,
                 id: client,
                 supports_update: true,
                 supports_source_update: false,
@@ -165,6 +166,7 @@ fn restoration_for_another_update_is_refused_before_recording_clients() {
             &other,
             vec![session_update::Client {
                 native_update: false,
+                native_remote: false,
                 id: 7.into(),
                 supports_update: true,
                 supports_source_update: false,
@@ -212,6 +214,7 @@ fn restored_clients_resolve_named_user_layouts_in_the_session_layout_dir() {
             &operation,
             vec![session_update::Client {
                 native_update: false,
+                native_remote: false,
                 id: client,
                 supports_update: true,
                 supports_source_update: false,

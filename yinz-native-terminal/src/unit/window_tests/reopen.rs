@@ -154,8 +154,10 @@ fn with_reopened(
             state,
             grant.clone(),
             super::Record::Claim(claim),
-            UdsStream::from(local).into(),
-            socket.clone(),
+            super::Transport::Local {
+                stream: UdsStream::from(local).into(),
+                socket: socket.clone(),
+            },
         );
         app.last_measured_geometry = Some(Geometry {
             cell: SizeInPixels {

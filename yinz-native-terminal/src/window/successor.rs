@@ -71,6 +71,12 @@ pub(crate) mod hooks {
         AfterConsume,
         /// After the leased publisher was adopted, before the retire and lease close.
         AfterActivate,
+        /// A source window's: right after it replied `NativePrepared`, before any launch, so a
+        /// fixture can interrupt its forward while the restart is held (#260).
+        SourceHeld,
+        /// A successor's: after the baseline was acknowledged, before the promotion opens, so a
+        /// fixture can interrupt its forward between preparation and promotion (#260).
+        BeforePromotion,
     }
 
     /// What a successor did, in order.
@@ -558,7 +564,8 @@ impl App {
 
     /// Before promotion: withdraw the attempt and attach to the recorded session ordinarily,
     /// as a participant, keeping launcher ownership of the record for a newer attempt. The
-    /// session is probed and never created.
+    /// session is probed and never created. A remote successor reattaches to its recorded host
+    /// through recovery (#260), never to a same-named local session.
     pub(super) fn successor_fallback(
         &mut self,
         reopen: Reopen,
@@ -568,6 +575,7 @@ impl App {
         let identity = reopen.bound_identity();
         let original = identity.as_ref().map(|(_, _, original)| *original);
         let name = reopen.name().to_owned();
+        let host = reopen.remote_host().map(str::to_owned);
         observe!(hooks::Observed::Fallback {
             error: format!("{error:#}")
         });
@@ -583,9 +591,13 @@ impl App {
                 .to_log()
                 .ok();
         }
+        if let Some(host) = host {
+            self.remote_fallback(&host, &name, original, error);
+            return;
+        }
         let guidance = format!(
             "could not restore the native window on session {name:?}. {}",
-            super::reopen::reattach_guidance(&name)
+            super::reopen::recorded_guidance(&name, None)
         );
         let session = yinz_types::internal_ids::SessionName::new(&name);
         let attached = match yinz_session::sessions::session_status(&self.paths, &session) {
@@ -600,22 +612,59 @@ impl App {
             Ok(()) => {
                 self.connection_geometry.first_frame_deadline =
                     Instant::now() + FIRST_FRAME_TIMEOUT;
-                self.switch_notice = Some(fallback_notice(&name, original));
+                self.switch_notice = Some(fallback_notice(&name, original, None));
                 self.pacer.schedule();
             },
             Err(attach) => self.fail_with(attach.context(error).context(guidance), exit),
         }
     }
+
+    /// A remote successor's fallback (#260): reconnect to the recorded host's session through
+    /// recovery, which reattaches only to an existing session and stops with that host's
+    /// guidance on a permanent failure. The notice explains the update once it lands.
+    fn remote_fallback(
+        &mut self,
+        host: &str,
+        name: &str,
+        original: Option<ClientId>,
+        error: anyhow::Error,
+    ) {
+        // Whatever the admission forward carried is released with the attempt's state.
+        self.release_attachment();
+        self.args.session_name = Some(name.to_owned());
+        self.endpoint = session::Endpoint::Forwarded(Some(host.to_owned()));
+        self.adopted_notice = Some(fallback_notice(name, original, Some(host)));
+        self.begin_reconnecting(&format!("{error:#}"), Instant::now());
+    }
 }
 
 /// The notice an ordinary fallback attachment shows until Esc: what happened, how to remove
 /// it, and the `--resume-client` recovery this window still supports as CURRENT.
-pub(super) fn fallback_notice(name: &str, original: Option<ClientId>) -> String {
+/// A remote successor's recovery runs on its `host` (#260).
+pub(super) fn fallback_notice(
+    name: &str,
+    original: Option<ClientId>,
+    host: Option<&str>,
+) -> String {
     let session = yinz_runtime::session_checkpoint::shell_argument(name);
     let original = original.map_or_else(|| "ORIGINAL".to_owned(), |id| id.to_string());
+    let recovery = super::restart::on_host(
+        host,
+        &format!("yinz update --resume-client {original} --client CURRENT --session {session}"),
+    );
+    let list = match host {
+        Some(_) => super::restart::on_host(
+            host,
+            &format!("yinz --session {session} action list-clients"),
+        ),
+        None => "yinz action list-clients".to_owned(),
+    };
+    let target = match host {
+        Some(host) => format!("{host} / {name}"),
+        None => name.to_owned(),
+    };
     format!(
-        "Reattached to {name} without restoring the update's window state. Esc dismisses.\n\
-         Recover the update with `yinz update --resume-client {original} --client CURRENT \
-         --session {session}`, where CURRENT is this window's ID in `yinz action list-clients`."
+        "Reattached to {target} without restoring the update's window state. Esc dismisses.\n\
+         Recover the update with `{recovery}`, where CURRENT is this window's ID in `{list}`."
     )
 }

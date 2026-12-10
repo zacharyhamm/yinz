@@ -22,6 +22,14 @@ pub const NATIVE_INPUT_SUPPORT_ARG: &str = "--native-resume-support";
 /// separate from [`NATIVE_INPUT_SUPPORT_ARG`], so lease-free launches of images without the
 /// publisher lease keep working.
 pub const NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG: &str = "--native-clipboard-publisher-support";
+/// Print the exact remote-target native resume support of this executable as JSON, then exit.
+/// A remote window's launcher probes its forward image with it before exec (#260), because an
+/// image without it refuses a record naming an SSH host through `deny_unknown_fields`. It is
+/// separate from [`NATIVE_INPUT_SUPPORT_ARG`], so local restarts to images without remote
+/// targets keep working.
+pub const NATIVE_REMOTE_TARGET_SUPPORT_ARG: &str = "--native-remote-target-support";
+/// The only remote-target record revision this build writes and admits.
+pub const NATIVE_REMOTE_TARGET_REVISION: u32 = 1;
 /// The only publisher lease revision this build serves and claims.
 pub const NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION: u32 = 1;
 /// The only `--native-entry` revision this build accepts.

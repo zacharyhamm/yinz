@@ -211,6 +211,7 @@ fn source_update_refuses_to_publish_an_image_without_native_support_over_a_nativ
     };
     let client = |id: u32, native_update: bool| yinz_types::session_update::Client {
         native_update,
+        native_remote: false,
         id: id.into(),
         supports_update: true,
         supports_source_update: true,
@@ -220,8 +221,7 @@ fn source_update_refuses_to_publish_an_image_without_native_support_over_a_nativ
         mode: Default::default(),
     };
     let clients = [client(1, false), client(2, true)];
-    let refusal =
-        coordinator::require_native_source_support(&source, &older, &clients, &[]).unwrap_err();
+    let refusal = coordinator::require_native_support(&source, &older, &clients, &[]).unwrap_err();
     assert_eq!(
         refusal.to_string(),
         "the pinned source cannot restart native window client 2: it predates native source \
@@ -229,11 +229,69 @@ fn source_update_refuses_to_publish_an_image_without_native_support_over_a_nativ
     );
     // Without a native window, or once that window was disconnected, the image is acceptable,
     // as it is for a release update, which never uses source identities.
-    coordinator::require_native_source_support(&source, &older, &clients[..1], &[]).unwrap();
-    coordinator::require_native_source_support(&source, &older, &clients, &[2.into()]).unwrap();
-    coordinator::require_native_source_support(&release, &older, &clients, &[]).unwrap();
+    coordinator::require_native_support(&source, &older, &clients[..1], &[]).unwrap();
+    coordinator::require_native_support(&source, &older, &clients, &[2.into()]).unwrap();
+    coordinator::require_native_support(&release, &older, &clients, &[]).unwrap();
     // This image advertises it, and the window's successor will attest its identity.
-    coordinator::require_native_source_support(&source, &capabilities(), &clients, &[]).unwrap();
+    coordinator::require_native_support(&source, &capabilities(), &clients, &[]).unwrap();
+}
+
+#[test]
+fn staged_update_refuses_to_publish_an_image_without_remote_native_support_over_a_remote_window() {
+    // A staged image from before #260: it restarts local native windows on every channel, but
+    // cannot admit a remote window's successor.
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("yinz");
+    let mut peer = serde_json::to_value(capabilities()).unwrap();
+    assert_eq!(
+        peer.as_object_mut().unwrap().remove("native_remote_resume"),
+        Some(serde_json::Value::Bool(true))
+    );
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{peer}'\n");
+    yinz_test_support::write_warm_script(&executable, &script);
+    let older = validate_capabilities(&executable).unwrap();
+    assert!(older.native_source_update && !older.native_remote_resume);
+    let release = update::Release {
+        channel: Default::default(),
+        tag_name: "2.0.0".into(),
+        assets: vec![],
+        source: None,
+    };
+    let source = update::Release {
+        source: Some(update::SourceRelease {
+            commit: "a".repeat(40),
+            artifacts: vec![],
+        }),
+        ..release.clone()
+    };
+    let client =
+        |id: u32, native_update: bool, native_remote: bool| yinz_types::session_update::Client {
+            native_update,
+            native_remote,
+            id: id.into(),
+            supports_update: true,
+            supports_source_update: true,
+            resumed: None,
+            configuration: String::new(),
+            themes: None,
+            mode: Default::default(),
+        };
+    let clients = [client(1, true, false), client(2, true, true)];
+    for release in [&release, &source] {
+        let refusal =
+            coordinator::require_native_support(release, &older, &clients, &[]).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "the staged release cannot restart remote native window client 2: it predates \
+             remote native updates; no installation was published"
+        );
+    }
+    // A local native window alone, a disconnected remote window, a remote client that is not a
+    // native window, and an image with remote native resume are all accepted.
+    coordinator::require_native_support(&release, &older, &clients[..1], &[]).unwrap();
+    coordinator::require_native_support(&source, &older, &clients, &[2.into()]).unwrap();
+    coordinator::require_native_support(&release, &older, &[client(3, false, true)], &[]).unwrap();
+    coordinator::require_native_support(&source, &capabilities(), &clients, &[]).unwrap();
 }
 
 #[test]
@@ -302,6 +360,7 @@ fn manual_source_commit_requires_pinned_digest_and_source_identity_capability() 
     attached.target = expected.target.clone();
     let client = |id: u32| yinz_types::session_update::Client {
         native_update: false,
+        native_remote: false,
         id: id.into(),
         supports_update: true,
         supports_source_update: true,

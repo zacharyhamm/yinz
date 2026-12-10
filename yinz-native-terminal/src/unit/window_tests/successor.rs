@@ -52,6 +52,21 @@ impl Bound {
 /// Run `exercise` with an App reopening from a verified bound input whose state names a
 /// session served by `listener`.
 fn with_bound(exercise: impl FnOnce(&mut App, Server, UnixListener, &mut Bound, &Wakes)) {
+    with_bound_over(
+        |local, socket| super::super::Transport::Local {
+            stream: UdsStream::from(local).into(),
+            socket,
+        },
+        exercise,
+    );
+}
+
+/// [`with_bound`] over the transport `transport` builds from the provisional stream and the
+/// session socket.
+fn with_bound_over(
+    transport: impl FnOnce(UnixStream, PathBuf) -> super::super::Transport,
+    exercise: impl FnOnce(&mut App, Server, UnixListener, &mut Bound, &Wakes),
+) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -127,8 +142,7 @@ fn with_bound(exercise: impl FnOnce(&mut App, Server, UnixListener, &mut Bound, 
         state,
         grant,
         super::super::Record::Bound(input),
-        UdsStream::from(local).into(),
-        socket,
+        transport(local, socket),
     );
     app.last_measured_geometry = Some(Geometry {
         cell: SizeInPixels {
@@ -144,11 +158,31 @@ fn with_bound(exercise: impl FnOnce(&mut App, Server, UnixListener, &mut Bound, 
 /// attachment's first frame. Returns the promoted attachment's server side.
 fn promote(
     app: &mut App,
-    mut provisional: Server,
+    provisional: Server,
     listener: &UnixListener,
     bound: &Bound,
     wakes: &Wakes,
 ) -> Server {
+    let (ordinary, assets) = promote_with(
+        app,
+        provisional,
+        || listener.accept().unwrap().0,
+        bound,
+        wakes,
+    );
+    assert!(!assets.native_remote, "a local successor is not remote");
+    ordinary
+}
+
+/// [`promote`] with the promoted attachment's server side from `accept`; also returns the
+/// promotion opening's assets.
+fn promote_with(
+    app: &mut App,
+    mut provisional: Server,
+    accept: impl FnOnce() -> UnixStream,
+    bound: &Bound,
+    wakes: &Wakes,
+) -> (Server, yinz_types::input::cli_assets::CliAssets) {
     app.start_reopen().unwrap();
     let ClientToServerMsg::AttachClient { cli_assets, .. } = provisional.receive() else {
         panic!("expected the provisional opening");
@@ -187,8 +221,7 @@ fn promote(
             .is_some_and(|reopen| reopen.promoted)
             .then_some(())
     });
-    let (promotion, _) = listener.accept().unwrap();
-    let mut ordinary = Server::new(promotion);
+    let mut ordinary = Server::new(accept());
     let ClientToServerMsg::AttachClient { cli_assets, .. } = ordinary.receive() else {
         panic!("expected the ticketed opening");
     };
@@ -208,7 +241,7 @@ fn promote(
     ordinary.send(ServerToClientMsg::RenderFrame {
         frame: frame(30, 10, "ORDINARY"),
     });
-    ordinary
+    (ordinary, cli_assets)
 }
 
 /// Pump until the successor asks for `transition`.
@@ -441,6 +474,7 @@ fn native_successor_fallback_notice_says_how_to_dismiss_and_recover() {
     let notice = crate::window::successor::fallback_notice(
         "my session",
         Some(yinz_types::data::ClientId::new(7)),
+        None,
     );
     for expected in [
         "Reattached to my session without restoring the update's window state. Esc dismisses.",
@@ -450,6 +484,134 @@ fn native_successor_fallback_notice_says_how_to_dismiss_and_recover() {
         assert!(notice.contains(expected), "{notice:?} lacks {expected:?}");
     }
     // Without a bound identity the guidance keeps the placeholder.
-    let notice = crate::window::successor::fallback_notice("local", None);
+    let notice = crate::window::successor::fallback_notice("local", None, None);
     assert!(notice.contains("--resume-client ORIGINAL"), "{notice}");
+}
+
+/// The SSH environment a remote window's record carries (#260).
+fn recorded_env() -> yinz_types::envs::EnvironmentVariables {
+    yinz_types::envs::EnvironmentVariables::from_data(
+        [("SSH_AUTH_SOCK".into(), "/recorded/agent.sock".into())].into(),
+    )
+}
+
+/// A reattachment that records the names it was asked for and refuses each attempt.
+fn refusing_reattach(names: Arc<Mutex<Vec<String>>>) -> crate::remote::Reattach {
+    Arc::new(move |name, _, _| {
+        names.lock().unwrap().push(name.to_owned());
+        Err(anyhow!("connect to host port 22: Connection refused"))
+    })
+}
+
+/// A remote window's successor (#260) promotes over the forward it admitted through, keeps it,
+/// and stays a remote participant, so a second update restarts it remotely again.
+#[test]
+fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    const TEST: &str = "window::reopen::tests::successor::native_successor_remote_promotes_over_its_forward_and_stays_remote";
+    if stub_ssh() {
+        return;
+    }
+    let (stub, prepared) = Fixture::start(TEST, Mode::Relay);
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let reattach = refusing_reattach(names.clone());
+    with_bound_over(
+        |local, _socket| {
+            super::super::Transport::Remote(super::super::RemoteAdmission {
+                host: "host".into(),
+                admitted: Ok((prepared, UdsStream::from(local).into())),
+                started: Instant::now(),
+                reattach,
+                env: recorded_env(),
+            })
+        },
+        |app, provisional, listener, bound, wakes| {
+            let (mut ordinary, assets) =
+                promote_with(app, provisional, || stub.accept_peer(), bound, wakes);
+            assert_eq!(
+                assets.native_participant,
+                Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION)
+            );
+            assert!(assets.supports_source_update && assets.native_remote);
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                listener.accept().is_err(),
+                "a remote successor never connects to a same-named local session"
+            );
+            requested(app, &mut ordinary, bound, NativeTransition::Consume);
+            decide(
+                app,
+                &mut ordinary,
+                NativeTransition::Consume,
+                Ok(()),
+                settled,
+            );
+            assert_eq!(stage(app), Some(Stage::Settled { retired: true }));
+            // The promoted window keeps its admission forward and remains a remote participant.
+            assert!(app.prepared.is_some() && stub.alive());
+            assert!(matches!(
+                &app.endpoint,
+                session::Endpoint::Forwarded(Some(host)) if host == "host"
+            ));
+            assert!(app.updates.is_some() && app.recovery.is_some());
+            assert_eq!(
+                session::Participation::of(&app.opening_handshake()),
+                session::Participation::Participant
+            );
+            let target = app.remote_target().unwrap().unwrap();
+            assert_eq!(target.host, "host");
+            assert_eq!(target.env, recorded_env());
+            assert!(names.lock().unwrap().is_empty());
+            app.release_attachment();
+            assert!(stub.reaped());
+        },
+    );
+}
+
+/// A remote successor whose admission forward could not be prepared still opens, keeps the
+/// record and reconnects to the recorded host through recovery (#260), never locally.
+#[test]
+fn native_successor_remote_admission_failure_falls_back_to_the_recorded_host() {
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let reattach = refusing_reattach(names.clone());
+    with_bound_over(
+        |_local, _socket| {
+            super::super::Transport::Remote(super::super::RemoteAdmission {
+                host: "host".into(),
+                admitted: Err(anyhow!("ssh: connect to host port 22: Connection refused")),
+                started: Instant::now(),
+                reattach,
+                env: recorded_env(),
+            })
+        },
+        |app, _provisional, listener, bound, wakes| {
+            let before = bound.entries();
+            let error = app.start_reopen().unwrap_err();
+            app.reopen_failed(error, || panic!("the fallback keeps the window open"));
+            assert!(app.reopen.is_none());
+            assert!(app.native_record.is_some(), "the launcher keeps the record");
+            assert_eq!(bound.entries(), before);
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                listener.accept().is_err(),
+                "the fallback never attaches a same-named local session"
+            );
+            assert!(app.recovering(), "the fallback reconnects through recovery");
+            let notice = app.adopted_notice.clone().expect("the fallback's notice");
+            assert!(
+                notice.contains("Reattached to host / active")
+                    && notice.contains(
+                        "`ssh host yinz update --resume-client 8 --client CURRENT --session \
+                         active`"
+                    )
+                    && notice.contains("`ssh host yinz --session active action list-clients`"),
+                "{notice}"
+            );
+            app.recovery_tick(Instant::now() + Duration::from_secs(120), SystemTime::now());
+            wake_until(app, wakes, "the attempt's refusal", |app| {
+                app.pending_switch.is_none().then_some(())
+            });
+            assert_eq!(*names.lock().unwrap(), ["active"]);
+        },
+    );
 }

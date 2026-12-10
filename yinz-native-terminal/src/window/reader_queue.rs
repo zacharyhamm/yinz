@@ -14,6 +14,8 @@ struct State {
 struct Queue {
     state: Mutex<State>,
     space: Condvar,
+    /// Signalled when a message arrives or the reader finishes.
+    changed: Condvar,
 }
 
 impl Queue {
@@ -33,6 +35,7 @@ pub(super) fn reader_queue() -> (ReaderSender, ReaderMessages) {
             sender_open: true,
         }),
         space: Condvar::new(),
+        changed: Condvar::new(),
     });
     (ReaderSender(queue.clone()), ReaderMessages(queue))
 }
@@ -69,6 +72,7 @@ impl ReaderSender {
             return Err(SendError(message));
         };
         messages.push_back(message);
+        self.0.changed.notify_all();
         Ok(())
     }
 }
@@ -76,6 +80,7 @@ impl ReaderSender {
 impl Drop for ReaderSender {
     fn drop(&mut self) {
         self.0.lock().sender_open = false;
+        self.0.changed.notify_all();
     }
 }
 
@@ -92,6 +97,33 @@ impl ReaderMessages {
             Err(TryRecvError::Empty)
         } else {
             Err(TryRecvError::Disconnected)
+        }
+    }
+
+    /// Discard what arrives until the reader finished, because its stream ended, or until
+    /// `deadline`. True when the reader finished.
+    pub(super) fn wait_closed(&self, deadline: std::time::Instant) -> bool {
+        let mut state = self.0.lock();
+        loop {
+            if let Some(messages) = &mut state.messages
+                && !messages.is_empty()
+            {
+                messages.clear();
+                self.0.space.notify_one();
+            }
+            if !state.sender_open {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .0
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
         }
     }
 

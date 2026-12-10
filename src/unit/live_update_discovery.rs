@@ -187,6 +187,7 @@ fn prerelease_capability_refusal_is_terminal_before_preparation() {
     let error = fixture
         .run(vec![yinz_types::session_update::Client {
             native_update: false,
+            native_remote: false,
             id: 1.into(),
             supports_update: false,
             supports_source_update: false,

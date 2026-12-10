@@ -383,6 +383,7 @@ fn test_client_messages() {
         session_update::Command::RestoreClients {
             clients: vec![session_update::Client {
                 native_update: false,
+                native_remote: false,
                 id: ClientId::new(42),
                 supports_update: true,
                 supports_source_update: true,
@@ -932,6 +933,7 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
             native_participant: None,
+            native_remote: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -966,6 +968,7 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
             native_participant: None,
+            native_remote: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -1000,6 +1003,7 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
             native_participant: None,
+            native_remote: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -6977,6 +6981,26 @@ fn native_promotion_ticket_roundtrip() {
         pane_to_focus: None,
     });
     assert!(CliAssets::default().native_promotion.is_none());
+}
+
+#[test]
+fn native_remote_participant_roundtrip() {
+    use yinz_types::update_client::NATIVE_PARTICIPANT_REVISION;
+
+    // A remote window's participant opening (#260), and its promoted successor's.
+    for native_remote in [true, false] {
+        test_client_roundtrip!(ClientToServerMsg::AttachClient {
+            cli_assets: CliAssets {
+                native_participant: Some(NATIVE_PARTICIPANT_REVISION),
+                native_remote,
+                supports_source_update: true,
+                ..Default::default()
+            },
+            tab_number_to_focus: None,
+            pane_to_focus: None,
+        });
+    }
+    assert!(!CliAssets::default().native_remote);
 }
 
 #[test]

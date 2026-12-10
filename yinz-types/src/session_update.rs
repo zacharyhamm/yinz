@@ -114,6 +114,10 @@ pub struct Client {
     /// A native graphical participant: restart it with the native two-phase restart.
     #[serde(default)]
     pub native_update: bool,
+    /// The native participant is attached through its own SSH forward (#260): its successor
+    /// runs the image its own installation staged, which must admit remote-target records.
+    #[serde(default)]
+    pub native_remote: bool,
     pub resumed: Option<(String, ClientId)>,
     pub configuration: String,
     /// File-sourced themes for `configuration`, which omits them. Older sources leave this absent.
@@ -153,6 +157,11 @@ pub struct Capabilities {
     /// replace a native window, whose successor would fail readiness after publication.
     #[serde(default)]
     pub native_source_update: bool,
+    /// The image's native windows restart remote (SSH-forwarded) participants in place: its
+    /// successors admit a record naming an SSH host and reattach through a fresh forward
+    /// (#260). Older images omit it: an update staging one must not restart a remote window.
+    #[serde(default)]
+    pub native_remote_resume: bool,
     pub build_version: String,
     pub client_server: usize,
     pub ssh_bootstrap: usize,

@@ -117,6 +117,10 @@ fn inventory(
                     .update_client_assets
                     .get(&id)
                     .is_some_and(|a| a.native_participant.is_some()),
+                native_remote: state
+                    .update_client_assets
+                    .get(&id)
+                    .is_some_and(|a| a.native_participant.is_some() && a.native_remote),
                 id,
                 supports_update: state
                     .update_client_assets

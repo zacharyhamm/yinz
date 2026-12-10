@@ -146,8 +146,7 @@ pub(crate) fn run_resume_surface_free(
     state: crate::resume::NativeResume,
     grant: NativeGrant,
     record: reopen::Record,
-    stream: interprocess::local_socket::Stream,
-    socket: std::path::PathBuf,
+    transport: reopen::Transport,
 ) -> Result<i32> {
     let (wake, wakes) = mpsc::channel();
     let args = TerminalArgs {
@@ -173,7 +172,7 @@ pub(crate) fn run_resume_surface_free(
         Clipboard::in_memory,
     )?;
     app.last_measured_geometry = Some(fixture_geometry());
-    app.install_reopen(state, grant, record, stream, socket);
+    app.install_reopen(state, grant, record, transport);
     let mut exited = false;
     if let Err(error) = app.start_reopen() {
         app.reopen_failed(error, || exited = true);
@@ -190,6 +189,9 @@ pub(crate) fn run_resume_surface_free(
         (Ok(()), None, None) => Ok(0),
     }
 }
+
+/// How a fixture window opens its attachment.
+type Connect = Box<dyn FnOnce(&mut App) -> Result<()> + Send>;
 
 /// A surface-free production window attached as a native update participant.
 pub struct NativeParticipant {
@@ -236,6 +238,68 @@ impl NativeParticipant {
         session: &str,
         options: SourceOptions,
     ) -> Result<Self> {
+        Self::spawn(
+            paths,
+            opts,
+            session,
+            options,
+            Box::new(|app| app.open_connection(None, Host::YinzCli)),
+        )
+    }
+
+    /// Attach to `session` on `host` as the `yinz terminal --remote` window does (#260):
+    /// through a forward `reattach` prepares with `env`, attach-only, as an update participant
+    /// whose lost forward is replaced through `reattach`.
+    pub fn attach_remote(
+        paths: yinz_runtime::RuntimePaths,
+        host: &str,
+        session: &str,
+        reattach: crate::remote::Reattach,
+        env: yinz_types::envs::EnvironmentVariables,
+        options: SourceOptions,
+    ) -> Result<Self> {
+        let host = host.to_owned();
+        Self::spawn(
+            paths,
+            CliArgs::default(),
+            session,
+            options,
+            Box::new(move |app| {
+                let name = app.args.session_name.clone().unwrap_or_default();
+                let prepared = reattach(
+                    &name,
+                    &AtomicBool::new(false),
+                    Instant::now() + yinz_client::remote_sessions::CONNECT_BUDGET,
+                )
+                .context("prepare the remote source window's forward")?;
+                app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(env)));
+                app.recovery = Some(super::recovery::Recovery::new(host.clone(), reattach));
+                let connection = session::forwarded(
+                    prepared.connect()?,
+                    Some(host),
+                    prepared.session().as_str().to_owned(),
+                    &app.args,
+                    &Default::default(),
+                    fixture_geometry().grid,
+                    session::Limits {
+                        write_timeout: Some(yinz_client::remote_recovery::WRITE_TIMEOUT),
+                        open_by: None,
+                    },
+                    app.remote_participation(),
+                )?;
+                app.prepared = Some(prepared);
+                app.open_connection(Some(connection), Host::YinzCli)
+            }),
+        )
+    }
+
+    fn spawn(
+        paths: yinz_runtime::RuntimePaths,
+        opts: CliArgs,
+        session: &str,
+        options: SourceOptions,
+        connect: Connect,
+    ) -> Result<Self> {
         let (send, launches) = mpsc::channel();
         *LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()) = Some(send);
         install_seam(&options);
@@ -272,11 +336,11 @@ impl NativeParticipant {
                     app.splash = None;
                     app.exec = exec;
                     app.last_measured_geometry = Some(fixture_geometry());
-                    app.open_connection(None, Host::YinzCli)?;
+                    connect(&mut app)?;
                     let updates = app
                         .updates
                         .as_mut()
-                        .context("a local CLI window participates in updates")?;
+                        .context("a CLI window participates in updates")?;
                     if let Some(installation) = installation {
                         updates.set_test_executable(installation);
                     }

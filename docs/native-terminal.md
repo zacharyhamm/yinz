@@ -1312,7 +1312,7 @@ support preparing and committing a destination.
 |---|---|
 | Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. |
 | Source retention | True for graphical switching, false for headless capture. |
-| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty. A forwarded window never advertises the native participant revision or source updates. Local CLI windows advertise both (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
+| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty, and no forwarded window advertises the terminal client's in-place update. Only the interactive `yinz terminal --remote` window, over the forward its own process prepared, advertises the native participant revision, source updates and `native_remote_participant` (#260); embedded forwards (`run_forwarded`), recordings, duration-limited runs and headless captures never do. Local CLI windows advertise the revision and source updates (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
 | Config, config directory, clean, layout, data directory, maximum panes, cwd, debug and other local options | Wire defaults. The destination server supplies its session settings. |
 
 ### Frame features and image media
@@ -1840,12 +1840,16 @@ crate boundaries and IPC transport.
 
 ### Private graphical capture
 
-Every local interactive opening of an update-enabled CLI window is an update
-participant: its first opening, every switch, a native restart's failure reconnect and
-a successor's fallback attachment advertise the native participant revision
-(`native_participant`). Forwarded, embedded, provisional, headless, recording and
-remote openings never do. A participant answers update requests, and a restart
-captures it.
+Every interactive opening of an update-enabled CLI window is an update participant: a
+local window's, and a `yinz terminal --remote` window's over the SSH forward its own
+process prepared (#260). Its first opening, every switch, every recovery of a lost
+forward, a native restart's failure reconnect and a successor's fallback attachment
+advertise the native participant revision (`native_participant`); a remote window's
+also advertise `native_remote_participant`. Embedded forwards, provisional, headless,
+recording and duration-limited openings never do. A participant answers update
+requests, and a restart captures it. A remote window's record also names its SSH host
+and the SSH environment its launch read, so the successor reattaches to that host with
+that environment, attach-only. A forwarded window still refuses session switches.
 
 The internal native record describes the active local graphical attachment,
 including its session name, original client ID, operation, applied colors and fonts,
@@ -2131,8 +2135,9 @@ same failures and recovery. Each window keeps its original client: the successor
 promotes under it, and the window's pane content and input continue without
 reattachment, alongside the session's ordinary terminal clients.
 
-A window participates only when it is a local, interactive, graphical CLI opening: the
-window `yinz terminal` opens on this host, without `--record` or `--duration-secs`. Its opening advertises the native participant revision, and the
+A window participates only when it is an interactive, graphical CLI opening: the
+window `yinz terminal` opens, on this host or with `--remote HOST` (#260, see
+[Remote windows](#remote-windows)), without `--record` or `--duration-secs`. Its opening advertises the native participant revision, and the
 server counts that as update support. It never advertises the terminal client's
 in-place exec support. Since #259 it also advertises source-update support, so the
 window takes part in updates from local main (see
@@ -2140,8 +2145,7 @@ window takes part in updates from local main (see
 reconnects and the promoted successor keep the opening's participation. These windows
 do not participate:
 
-- forwarded (remote) windows;
-- windows embedded in another host;
+- windows embedded in another host, including forwards they own (`run_forwarded`);
 - `--record` and `--duration-secs` openings;
 - `--headless` attachments, which open no window;
 - windows from builds without native restart (before #257).
@@ -2152,12 +2156,56 @@ What a non-participating window does to an update depends on the channel:
 |---|---|
 | Stable | Disconnected from the session during preparation, like any client without update support. The rest of the session updates. Reopen the window afterwards. |
 | Prerelease | The update refuses up front, before anything is prepared: `client N does not support prerelease updates; update it manually first`. Close or update that window, then retry. |
-| Local source (#259) | A window attached when the operation starts stops it before the build: `client N must be upgraded before a source update`. A window that attaches during the build is refused before preparation: `client N does not support source updates; no installation was published`. Nothing is published either way. Forwarded, remote, embedded, recording and headless windows never advertise source updates, so reopening them does not help. Detach that window, run the update from a local native window or an ANSI `yinz attach`, and retry. Reopen a local window from an older build with a current build. See [Native windows](SOURCE_UPDATES.md#native-windows). |
+| Local source (#259) | A window attached when the operation starts stops it before the build: `client N must be upgraded before a source update`. A window that attaches during the build is refused before preparation: `client N does not support source updates; no installation was published`. Nothing is published either way. Embedded, recording and headless windows never advertise source updates, so reopening them does not help. Detach that window, run the update from a local native window or an ANSI `yinz attach`, and retry. Reopen a local window from an older build with a current build. See [Native windows](SOURCE_UPDATES.md#native-windows). |
 
 On Linux the restart carries the clipboard publisher lease (see "Publisher lease across
 replacement"). On macOS, release updates are enabled and the restart is lease-free. A
 copy is written eagerly to the pasteboard, so no publisher has to outlive the window.
 Native verification that pasteboard text survives the replacement is tracked as #432.
+
+#### Remote windows
+
+A `yinz terminal --remote HOST` window restarts in place like a local one (#260),
+against the session on HOST. The server sees the window as a remote native participant
+(`native_remote` in its inventory). The successor's executable must report
+`--native-remote-target-support` (`{"remote_target":1}`), probed before the window
+replies `NativePrepared`, so an executable that could not reach the host refuses while
+the window is still attached. After `Restarting`, the window sends its detach, waits up
+to 2 seconds (within the launch limit) for the session to close the attachment, so ssh
+carries the reply and the detach, and then ends its forward's ssh before the exec. The
+coordinator therefore receives `Restarting` without waiting out the server's 30-second
+request window.
+
+The successor runs the leased entry on the window's host. It prepares a fresh forward to
+the recorded host with the recorded SSH environment, attach-only, within its 24-second
+budget, and presents its grant and promotes through that forward. It never probes or
+connects to a local session, so a same-named session on the window's host is untouched.
+The promoted attachment keeps the forward as its own, advertises
+`native_remote_participant` again, so a later update still restarts it remotely, and
+replaces a lost forward as the launched window does. Signals end the successor as they
+end a launched remote window.
+
+A lost forward during an update reconnects to the session's name, never to the source's
+`.retired-<operation>` name, which commit ends. A loss while the restart is capturing,
+preparing or held ends the restart, keeps a prepared record for a newer attempt and
+reconnects to the restart target. A failed restart reconnects through a fresh forward to
+HOST, and a successor that cannot promote, or cannot prepare its forward at all, falls
+back to the session on HOST through recovery, keeping the record. Recovery commands for
+these windows run on the session's host, because run on the window's host they would
+address a same-named local session:
+
+| Situation | Guidance shown |
+|---|---|
+| Failed restart, reconnected | `ssh HOST yinz update --resume-client ORIGINAL --client CURRENT --session SESSION`, where CURRENT is the window's ID in `ssh HOST yinz --session SESSION action list-clients`. |
+| Reconnect after a failed restart failed | Reopen with `yinz terminal --remote HOST -- SESSION`, then the same `ssh HOST` recovery. |
+| Successor fallback | The fallback notice gives the same `ssh HOST` recovery once the reconnect lands; a permanent SSH failure stops with `yinz terminal --remote HOST -- SESSION`. |
+
+A staged image without remote native resume (from before #260) is refused before
+publication on every channel when a remote native window takes part: `the staged
+release cannot restart remote native window client N: it predates remote native
+updates; no installation was published`. The check uses the server's staged image; the
+window's installation stages the same release or pinned source on its own host.
+Installations on a different architecture from the server are not validated.
 
 #### Native restart recovery
 

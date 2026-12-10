@@ -59,10 +59,12 @@ checked again at quiescence by the existing coordinator.
 
 ## Native windows
 
-A local interactive native window, a graphical window started by the `yinz` CLI,
-takes part in source updates. Embedded, forwarded and remote windows, `--record`
-and `--duration-secs` openings, and `--headless` attachments do not take part in
-in-place updates (see [Release updates](native-terminal.md#release-updates)). The
+An interactive native window, a graphical window started by the `yinz` CLI,
+takes part in source updates, whether local or opened with `yinz terminal --remote
+HOST` (#260, see [Remote windows](native-terminal.md#remote-windows)). Embedded
+windows, including forwards an embedder owns, `--record` and `--duration-secs`
+openings, and `--headless` attachments do not take part in in-place updates (see
+[Release updates](native-terminal.md#release-updates)). The
 window advertises source-update support with its native participation. It
 receives the artifact through its own installation's participant helper, so a
 window from a separate installation gets its own copy, prepared and published
@@ -91,8 +93,12 @@ Each refusal below happens before any installation is published:
   with `the pinned source cannot restart native window client N: it predates native
   source updates; no installation was published`. Close the native windows, or
   update from a source that includes the support.
-- A forwarded, remote, embedded, `--record`, `--duration-secs` or `--headless`
-  window never advertises source updates, by design. It is refused with the same
+- A remote native window needs a staged image with remote native resume (#260).
+  An older one is refused before publication, on every channel, with `the staged
+  release cannot restart remote native window client N: it predates remote native
+  updates; no installation was published`.
+- An embedded, `--record`, `--duration-secs` or `--headless` window never
+  advertises source updates, by design. It is refused with the same
   messages as an older window: before the build if it is attached when the
   operation starts, before preparation if it attaches during the build. Reopening
   it does not help. Detach that window, run the update from a local native window
@@ -101,7 +107,10 @@ Each refusal below happens before any installation is published:
   begins is disconnected, as any unsupported late client is.
 
 The real-desktop acceptance (`restart_desktop.rs`, source update case) runs on local
-x86_64 only. aarch64 and mixed-architecture native windows are not validated.
+x86_64 only. The Docker SSH acceptance (`sequential_update_ssh.rs`, `native_window`)
+restarts a remote window surface-free against a same-architecture SSH host. aarch64
+and mixed-architecture native windows, including a remote window whose host differs in
+architecture from the server's, are not validated.
 
 Use **Yinz update status** for operation progress. Journals and build records live
 under `<data-dir>/updates/<operation>/`; the source build log is

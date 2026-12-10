@@ -101,7 +101,13 @@ fn main() {
         #[cfg(feature = "native-terminal")]
         let native = Some(yinz_client::update::resume::NativeCallbacks {
             reopen: Box::new(yinz_native_terminal::reopen_native),
-            admit: Box::new(yinz_native_terminal::admit_native_input),
+            admit: Box::new(|paths, input| {
+                yinz_native_terminal::admit_native_input_with(
+                    paths,
+                    input,
+                    native_remote::successor_hooks(),
+                )
+            }),
         });
         #[cfg(not(feature = "native-terminal"))]
         let native = None;
@@ -138,6 +144,21 @@ fn main() {
             feature = "native-terminal",
             target_os = "linux"
         ))) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                std::process::exit(1);
+            },
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref()
+        == Some(yinz_types::update_client::NATIVE_REMOTE_TARGET_SUPPORT_ARG)
+    {
+        // Native builds admit a remote window's record and reattach through its host (#260).
+        match yinz_client::update::resume::remote_target_support_report(cfg!(
+            feature = "native-terminal"
+        )) {
             Ok(report) => println!("{report}"),
             Err(error) => {
                 eprintln!("Error: {error:#}");

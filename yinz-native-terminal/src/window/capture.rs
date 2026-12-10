@@ -2,7 +2,7 @@
 //! on the source connection, then polls for completion on the same window thread.
 use super::*;
 use crate::input::clipboard::{ClipboardRead, REAP_MARGIN};
-use crate::resume::{ClipboardState, NativeResume, WindowState};
+use crate::resume::{ClipboardState, NativeResume, RemoteResumeTarget, WindowState};
 #[cfg(test)]
 use yinz_client::update::resume::NativeRecord;
 use yinz_types::data::ClientId;
@@ -78,12 +78,34 @@ impl App {
                 && self.opening.is_none()
                 && self.pending_switch.is_none()
                 && self.startup_error.is_none(),
-            "capture requires the current attached local graphical window"
+            "capture requires the current attached graphical participant window"
         );
         self.args
             .session_name
             .as_deref()
             .context("missing active session name")
+    }
+
+    /// Where a remote window's successor reattaches (#260): the host this window's forward
+    /// reaches and the SSH environment it was prepared with. A local window has none.
+    pub(super) fn remote_target(&self) -> Result<Option<RemoteResumeTarget>> {
+        match &self.endpoint {
+            session::Endpoint::Local => Ok(None),
+            session::Endpoint::Forwarded(Some(host)) => {
+                let env = self
+                    .remote_updates
+                    .as_ref()
+                    .and_then(|env| env.get())
+                    .context(
+                        "the SSH configuration read at launch is unavailable to the restart \
+                         record",
+                    )?;
+                Ok(Some(RemoteResumeTarget::new(host.clone(), env.clone())))
+            },
+            session::Endpoint::Forwarded(None) => {
+                bail!("a forward without a known host cannot be resumed")
+            },
+        }
     }
 
     /// Begin capturing this window for a native restart: measure the live window, then read
@@ -118,6 +140,7 @@ impl App {
             "window capture already in progress"
         );
         let target = identity.target.unwrap_or_else(|| source.clone());
+        let remote = self.remote_target()?;
         let state = NativeResume {
             operation: identity.operation,
             source_client: identity.original,
@@ -140,6 +163,7 @@ impl App {
             clipboard: ClipboardState::unavailable(),
             selection: self.selection.source_selection(&self.state),
             clipboard_lease: None,
+            remote,
         };
         state.validate()?;
         let read = self

@@ -573,3 +573,127 @@ fn native_resume_bound_writer_sheds_an_oversized_observation() {
     assert!(matches!(&decoded.clipboard.primary, ClipboardText::Text(text) if text == "kept"));
     assert_eq!(decoded.clipboard_lease, lease);
 }
+
+/// A remote window's record (#260): the host and SSH environment its successor reattaches
+/// with, validated as the launcher validates them, and admitted only on the bound path.
+fn remote() -> NativeResume {
+    let mut state = fixture();
+    state.remote = Some(crate::resume::RemoteResumeTarget::new(
+        "box.example".into(),
+        yinz_types::envs::EnvironmentVariables::from_data(
+            [("SSH_AUTH_SOCK".into(), "/agent.sock".into())].into(),
+        ),
+    ));
+    state
+}
+
+#[test]
+fn native_resume_remote_target_validates_its_host_name_and_revision() {
+    let state = remote();
+    state.validate().unwrap();
+    let value = serde_json::to_value(&state).unwrap();
+    assert_eq!(value["remote"]["revision"], 1);
+    assert_eq!(value["remote"]["host"], "box.example");
+    let decoded: NativeResume = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        decoded.remote.unwrap().env,
+        remote().remote.unwrap().env,
+        "the SSH environment survives the record verbatim"
+    );
+    // A local record does not carry the field, so older successors read it unchanged.
+    assert!(serde_json::to_value(fixture())
+        .unwrap()
+        .get("remote")
+        .is_none());
+
+    let mut newer = remote();
+    newer.remote.as_mut().unwrap().revision = 2;
+    assert!(newer.validate().is_err());
+    let mut option = remote();
+    option.remote.as_mut().unwrap().host = "-oProxyCommand=evil".into();
+    let error = option.validate().unwrap_err();
+    assert!(format!("{error:#}").contains("invalid native resume SSH host"));
+    let mut name = remote();
+    name.target.name = Some("../escape".into());
+    let error = name.validate().unwrap_err();
+    assert!(format!("{error:#}").contains("invalid native resume session name"));
+
+    // Unknown fields in the target are refused, not ignored.
+    let mut extra = serde_json::to_value(remote()).unwrap();
+    extra["remote"]["port"] = 22.into();
+    assert!(serde_json::from_value::<NativeResume>(extra).is_err());
+}
+
+#[test]
+fn native_resume_remote_target_is_refused_on_the_unleased_path() {
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    let state = remote();
+    let mut v3 = yinz_client::update::resume::NativeRecord::create(&paths).unwrap();
+    v3.write(&serde_json::to_value(&state).unwrap()).unwrap();
+    let mut refused = None;
+    let _ = yinz_client::update::resume::dispatch_resume(paths.clone(), &v3.path(), |_, claim| {
+        refused = Some(format!("{:#}", NativeResume::decode(&claim).err().unwrap()));
+        Ok(0)
+    });
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|error| error.contains("names a remote target")),
+        "{refused:?}"
+    );
+}
+
+/// The entry without the launcher's hooks cannot reach the host: it refuses before it probes
+/// or connects to anything, and keeps the record.
+#[cfg(feature = "attachment-test-support")]
+#[test]
+fn native_resume_remote_record_without_launcher_hooks_is_refused_before_any_probe() {
+    use yinz_runtime::{paths::PathInputs, RuntimePaths};
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
+    let state = remote();
+    let records = tempfile::tempdir().unwrap();
+    let (record, input) = {
+        use yinz_client::update::resume::{
+            open_input, BoundRecord, Direction, ExecutableIdentity, Executables,
+        };
+        let running = ExecutableIdentity::current().unwrap();
+        let mut record = BoundRecord::create_in(
+            records.path(),
+            state.operation,
+            state.source_client,
+            Executables {
+                forward: running,
+                rollback: running,
+            },
+            &serde_json::to_value(&state).unwrap(),
+        )
+        .unwrap();
+        let grant = yinz_types::update_client::NativeClaim {
+            attempt: uuid::Uuid::from_u128(1),
+            generation: 1,
+            destination: yinz_types::session_update::ServerIdentity {
+                server_pid: 1,
+                server_instance: "test".into(),
+            },
+        };
+        let ticket = record.authorize(Direction::Forward, &grant).unwrap();
+        (record.path(), open_input(&record.path(), &ticket).unwrap())
+    };
+    let decoded = NativeResume::decode_bound(&input).unwrap();
+    assert_eq!(decoded.remote.as_ref().unwrap().host, "box.example");
+    let error = crate::restart_fixture::admit_surface_free(paths.clone(), input).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("is on box.example, which this entry cannot reach")
+            && error.contains("Reattach with `yinz terminal --remote box.example -- active`."),
+        "{error}"
+    );
+    assert!(record.exists());
+    let name = state.target.name.unwrap();
+    assert!(!paths.socket_path(&name).unwrap().exists());
+}

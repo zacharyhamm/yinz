@@ -64,7 +64,7 @@ use yinz_types::{
     update_client::{
         self, NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION, NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,
         NATIVE_ENTRY_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_ENTRY_REVISION, NATIVE_INPUT_SUPPORT_ARG,
-        RESUME_ARG,
+        NATIVE_REMOTE_TARGET_REVISION, NATIVE_REMOTE_TARGET_SUPPORT_ARG, RESUME_ARG,
     },
 };
 
@@ -108,6 +108,20 @@ pub fn publisher_support_report(supported: bool) -> Result<String> {
     );
     Ok(format!(
         r#"{{"publisher_lease":{NATIVE_CLIPBOARD_PUBLISHER_LEASE_REVISION}}}"#
+    ))
+}
+
+/// The exact remote-target support this executable reports for
+/// [`NATIVE_REMOTE_TARGET_SUPPORT_ARG`] (#260): a native build whose successors admit a bound
+/// record naming an SSH host and reattach through a fresh forward. Every other build refuses
+/// the probe.
+pub fn remote_target_support_report(supported: bool) -> Result<String> {
+    anyhow::ensure!(
+        supported,
+        "this build does not support native resume against a remote target"
+    );
+    Ok(format!(
+        r#"{{"remote_target":{NATIVE_REMOTE_TARGET_REVISION}}}"#
     ))
 }
 
@@ -206,6 +220,9 @@ pub enum NativeInputError {
     /// The executable's publisher lease probe did not print this build's exact report, so it
     /// cannot claim a Linux clipboard publisher lease. Lease-free launches are unaffected.
     UnsupportedPublisher(ProbeReport),
+    /// The executable's remote-target probe did not print this build's exact report, so it
+    /// cannot admit a remote window's record (#260). Local launches are unaffected.
+    UnsupportedRemoteTarget(ProbeReport),
 }
 
 /// What a failed support probe reported. Output is truncated to a bounded length and decoded
@@ -276,6 +293,7 @@ impl NativeInputError {
             Self::ExecFailed(_) => "exec-failed",
             Self::UnsupportedExecutable(_) => "unsupported-executable",
             Self::UnsupportedPublisher(_) => "unsupported-publisher",
+            Self::UnsupportedRemoteTarget(_) => "unsupported-remote-target",
         }
     }
 }
@@ -324,6 +342,11 @@ impl std::fmt::Display for NativeInputError {
                 f,
                 "native resume executable does not report this build's clipboard publisher \
                  lease support ({report})"
+            ),
+            Self::UnsupportedRemoteTarget(report) => write!(
+                f,
+                "native resume executable does not report this build's remote-target support \
+                 ({report})"
             ),
         }
     }
@@ -1396,6 +1419,19 @@ impl PinnedExecutable {
             NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,
             &publisher_support_report(true)?,
             NativeInputError::UnsupportedPublisher,
+        )
+    }
+
+    /// Run the executable's remote-target probe and require this build's exact report, then
+    /// the unchanged identity. A remote window's launcher calls it for the forward image before
+    /// exec (#260): an image without it would refuse the record after the window detached. A
+    /// mismatch is the typed [`NativeInputError::UnsupportedRemoteTarget`]. The input probe of
+    /// [`Self::check_support`] is unchanged, so local launches keep working.
+    pub fn check_remote_target_support(&self) -> Result<()> {
+        self.exact_probe(
+            NATIVE_REMOTE_TARGET_SUPPORT_ARG,
+            &remote_target_support_report(true)?,
+            NativeInputError::UnsupportedRemoteTarget,
         )
     }
 

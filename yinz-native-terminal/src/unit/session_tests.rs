@@ -1205,6 +1205,7 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
                 write_timeout,
                 open_by: Some(Instant::now() + exchange),
             },
+            Participation::Declined,
         )
         .unwrap();
         assert_eq!(connection.write_timeout, write_timeout);
@@ -1257,6 +1258,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
         &Default::default(),
         args.opening_size(),
         Limits::default(),
+        Participation::Declined,
     )
     .unwrap();
     let mut peer = IpcReceiverWithContext::<ClientToServerMsg>::new(Stream::from(peer).into());
@@ -1299,6 +1301,57 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
         };
         assert!(assets.native_update.is_none() && assets.native_resume.is_none());
         assert!(!assets.supports_in_place_update && !assets.supports_source_update);
+    }
+}
+
+/// Only a participant forward to a known host advertises remote participation (#260); an
+/// embedder's forward, a forward without a host and a headless capture decline.
+#[test]
+fn native_forwarded_participant_opening_advertises_remote_participation() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    let opening = |host: Option<&str>, headless: bool, participation: Participation| {
+        let args = TerminalArgs {
+            headless,
+            ..Default::default()
+        };
+        let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let _connection = forwarded(
+            Stream::from(local).into(),
+            host.map(str::to_owned),
+            "work".into(),
+            &args,
+            &Default::default(),
+            args.opening_size(),
+            Limits::default(),
+            participation,
+        )
+        .unwrap();
+        let mut peer = IpcReceiverWithContext::<ClientToServerMsg>::new(Stream::from(peer).into());
+        peer.set_recv_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (ClientToServerMsg::AttachClient { cli_assets, .. }, _) =
+            peer.recv_client_msg().msg().unwrap()
+        else {
+            panic!("expected forwarded AttachClient");
+        };
+        cli_assets
+    };
+    let participant = opening(Some("box"), false, Participation::Participant);
+    assert_eq!(
+        participant.native_participant,
+        Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION)
+    );
+    assert!(participant.supports_source_update && participant.native_remote);
+    assert!(
+        !participant.supports_in_place_update && participant.native_update.is_none(),
+        "a remote window never advertises the terminal client's in-place update"
+    );
+    for declined in [
+        opening(Some("box"), false, Participation::Declined),
+        opening(None, false, Participation::Participant),
+        opening(Some("box"), true, Participation::Participant),
+    ] {
+        assert!(declined.native_participant.is_none());
+        assert!(!declined.supports_source_update && !declined.native_remote);
     }
 }
 

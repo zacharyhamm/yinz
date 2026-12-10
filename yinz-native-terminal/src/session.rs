@@ -111,9 +111,10 @@ pub(crate) fn mark_send_failure(error: anyhow::Error) -> anyhow::Error {
         error.context("send native client message")
     }
 }
-/// Whether a local opening takes part in in-place update (#257). Only a local interactive
-/// opening of an update-enabled CLI window participates; forwarded, embedded, provisional,
-/// headless, recording and remote openings decline.
+/// Whether an opening takes part in in-place update (#257). Only the interactive opening of an
+/// update-enabled CLI window participates: a local one, or a remote window's over the SSH
+/// forward its own process owns (#260). Embedded forwards, provisional, headless, recording
+/// and duration-limited openings decline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Participation {
     #[default]
@@ -130,7 +131,7 @@ impl Participation {
         }
     }
 
-    fn participant(self) -> bool {
+    pub(crate) fn participant(self) -> bool {
         self == Self::Participant
     }
 }
@@ -609,6 +610,14 @@ fn shell_path(path: &Path) -> String {
     argument
 }
 
+/// Open an attachment over a forward. A participant opening is a remote CLI window's (#260):
+/// it advertises the native participant revision and source updates, and marks itself remote,
+/// so its restart record carries the forward's host. It never advertises the terminal client's
+/// in-place update, which replaces a terminal-attached process.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the forwarded opening's inputs, passed through once"
+)]
 pub(crate) fn forwarded(
     stream: Stream,
     host: Option<String>,
@@ -617,7 +626,10 @@ pub(crate) fn forwarded(
     focus: &yinz_types::data::SessionConnection,
     size: Size,
     limits: Limits,
+    participation: Participation,
 ) -> Result<Connection> {
+    // Only a forward to a known host, which this process prepared, can be resumed.
+    let participant = participation.participant() && host.is_some() && !args.headless;
     let opening = ClientToServerMsg::AttachClient {
         cli_assets: yinz_types::input::cli_assets::CliAssets {
             terminal_window_size: size,
@@ -626,6 +638,10 @@ pub(crate) fn forwarded(
             ),
             timezone: yinz_runtime::client_time::capture_timezone(),
             retains_source_on_switch: !args.headless,
+            native_participant: participant
+                .then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
+            supports_source_update: participant,
+            native_remote: participant,
             ..Default::default()
         },
         pane_to_focus: focus.pane_id,
@@ -679,11 +695,15 @@ fn open(
 }
 
 /// The ordinary attachment that promotes a reopened window's provisional one. It carries
-/// the promotion ticket and no claim, so the destination routes it as ordinary.
+/// the promotion ticket and no claim, so the destination routes it as ordinary. A remote
+/// successor promotes through its forward (`Forwarded`), with writes bounded by
+/// `write_timeout` as every attachment that recovers a lost forward bounds them (#260).
 pub(crate) fn promotion(
     stream: Stream,
     name: String,
     cli_assets: yinz_types::input::cli_assets::CliAssets,
+    endpoint: Endpoint,
+    write_timeout: Option<Duration>,
 ) -> Result<Connection> {
     ensure!(
         cli_assets.native_promotion.is_some()
@@ -694,14 +714,14 @@ pub(crate) fn promotion(
     open(
         stream,
         name,
-        Endpoint::Local,
+        endpoint,
         ClientToServerMsg::AttachClient {
             cli_assets,
             tab_number_to_focus: None,
             pane_to_focus: None,
         },
         None,
-        None,
+        write_timeout,
     )
 }
 

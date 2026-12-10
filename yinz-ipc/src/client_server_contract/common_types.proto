@@ -989,6 +989,8 @@ message CliAssets {
   optional string native_promotion_json = 27;
   // A local graphical CLI window participating in in-place update. Never sent with 25 or 26.
   optional uint32 native_participant = 28;
+  // The participant is attached through its own SSH forward. Sent only with 28.
+  bool native_remote_participant = 29;
 }
 
 message LayoutInfo {

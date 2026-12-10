@@ -8560,6 +8560,11 @@ impl RemotePeer {
 
     /// The opening and palette seeds; returns the grid the attachment opened at.
     fn opened(&mut self, paints: &Paints) -> Size {
+        self.opened_assets(paints).terminal_window_size
+    }
+
+    /// The opening and palette seeds; returns the opening's assets.
+    fn opened_assets(&mut self, paints: &Paints) -> yinz_types::input::cli_assets::CliAssets {
         let ClientToServerMsg::AttachClient { cli_assets, .. } = self.recv() else {
             panic!("the attachment did not open with AttachClient");
         };
@@ -8569,7 +8574,7 @@ impl RemotePeer {
                 std::mem::discriminant(&seed)
             );
         }
-        cli_assets.terminal_window_size
+        cli_assets
     }
 
     /// Answer the window's native offer, as a session selecting portable media does.
@@ -8661,11 +8666,35 @@ impl RemoteWindow {
         replacements: &Replacements,
         duration_secs: Option<u64>,
     ) -> Self {
+        Self::attach_configured(test, show_errors, replacements, |app| {
+            app.args.duration_secs = duration_secs;
+        })
+        .0
+    }
+
+    /// The `yinz terminal --remote` window, which takes part in updates (#260), launched with
+    /// the SSH environment `env`. Returns its opening's assets too.
+    fn attach_participant(
+        test: &str,
+        replacements: &Replacements,
+        env: yinz_types::envs::EnvironmentVariables,
+    ) -> (Self, yinz_types::input::cli_assets::CliAssets) {
+        Self::attach_configured(test, true, replacements, |app| {
+            app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(env)));
+        })
+    }
+
+    fn attach_configured(
+        test: &str,
+        show_errors: bool,
+        replacements: &Replacements,
+        configure: impl FnOnce(&mut App),
+    ) -> (Self, yinz_types::input::cli_assets::CliAssets) {
         use crate::prepared_tests::{Fixture, Mode};
         let (fixture, prepared) = Fixture::start(test, Mode::Relay);
         let (wake, wakes) = mpsc::channel();
         let mut app = switch_app(CliArgs::default());
-        app.args.duration_secs = duration_secs;
+        configure(&mut app);
         app.connection_geometry.received_frame = false;
         app.show_errors = show_errors;
         app.wake_reader = Arc::new(move |id| wake.send(id).is_ok());
@@ -8685,7 +8714,7 @@ impl RemoteWindow {
         );
         app.remote_wake(|| panic!("the attachment keeps the window open"));
         let mut peer = RemotePeer::new(fixture.accept_peer());
-        peer.opened(&app.paints);
+        let assets = peer.opened_assets(&app.paints);
         peer.send(advertisement(Some(
             yinz_types::render_negotiation::REVISION,
         )));
@@ -8720,14 +8749,17 @@ impl RemoteWindow {
         ));
         // The tick that counts the attachment healthy from its first frame.
         app.recovery_tick(Instant::now(), SystemTime::now());
-        Self {
-            app,
-            attachment,
-            worker: Some(worker),
-            wakes,
-            fixture,
-            peer: Some(peer),
-        }
+        (
+            Self {
+                app,
+                attachment,
+                worker: Some(worker),
+                wakes,
+                fixture,
+                peer: Some(peer),
+            },
+            assets,
+        )
     }
 
     /// Drop the session end, as a lost link does, and wait for the window to notice.
@@ -10794,6 +10826,7 @@ fn staged_confirmation_restores_the_destinations_socket_write_timeout() {
         2,
         1,
         now + FIRST_FRAME_TIMEOUT,
+        "destination".into(),
     )
     .unwrap();
 
@@ -11590,6 +11623,9 @@ fn remote_recovery_retries_when_the_opener_has_yet_to_publish_at_expiry() {
         .is_some());
 }
 
+#[cfg(unix)]
+#[path = "window_tests/remote_restart.rs"]
+mod remote_restart;
 #[cfg(all(unix, feature = "attachment-test-support"))]
 #[path = "session_inventory.rs"]
 mod session_inventory;

@@ -46,6 +46,13 @@ pub struct CliAssets {
     /// for an unadmitted native resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_participant: Option<u32>,
+    /// The native participant is attached through an SSH forward its own process owns (#260),
+    /// so its restart record carries the forward's host. Set only together with
+    /// `native_participant`: on a remote window's participant openings and on its promoted
+    /// successor's promotion opening, never on a provisional `native_update` or `native_resume`
+    /// opening. Older clients leave it false.
+    #[serde(default)]
+    pub native_remote: bool,
     /// The native client resolved its layout identity with checked reads.
     #[serde(default)]
     pub checked_native_layout: bool,

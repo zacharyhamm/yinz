@@ -1099,7 +1099,7 @@ pub(super) fn execute_release(
         original.configuration = frozen.configuration;
         original.themes = frozen.themes;
         store.save()?;
-        require_native_source_support(
+        require_native_support(
             &release,
             &staged,
             &store
@@ -1195,23 +1195,39 @@ pub(super) fn execute_release(
     commit(paths, store, Some(source), &mut replacement)
 }
 
-/// A native window's successor runs the published image and must attest its source identity at
-/// readiness (#259). Refuse before publication when the pinned source predates that support and
-/// a native window takes part. This uses the server's staged image: a native window is local, so
-/// its installation stages the same pinned source.
-pub(super) fn require_native_source_support(
+/// Refuse before publication when the staged image could not restart a native window that takes
+/// part, so nothing is published for an update that would strand it.
+///
+/// - A native window's successor runs the published image and must attest its source identity
+///   at readiness (#259), so a pinned source that predates native source updates is refused.
+/// - A remote native window (#260) restarts against its SSH target, which only an image with
+///   remote native resume admits, so a staged image without it is refused on every channel.
+///
+/// This judges the server's staged image, the same release or pinned source each participating
+/// client installation stages. A remote window's installation stages it on the window's own
+/// host; installations on a different architecture are not validated here.
+pub(super) fn require_native_support(
     release: &update::Release,
     staged: &yinz_types::session_update::Capabilities,
     clients: &[yinz_types::session_update::Client],
     disconnected: &[ClientId],
 ) -> Result<()> {
+    let mut native = clients
+        .iter()
+        .filter(|client| client.native_update && !disconnected.contains(&client.id));
+    if !staged.native_remote_resume
+        && let Some(client) = native.clone().find(|client| client.native_remote)
+    {
+        bail!(
+            "the staged release cannot restart remote native window client {}: it predates \
+             remote native updates; no installation was published",
+            client.id
+        );
+    }
     if release.source.is_none() || staged.native_source_update {
         return Ok(());
     }
-    match clients
-        .iter()
-        .find(|client| client.native_update && !disconnected.contains(&client.id))
-    {
+    match native.next() {
         Some(client) => bail!(
             "the pinned source cannot restart native window client {}: it predates native \
              source updates; no installation was published",

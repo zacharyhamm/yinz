@@ -64,7 +64,7 @@ impl SuspendDetector {
 /// A recoverable window's policy state, kept across losses so the backoff carries over.
 pub(super) struct Recovery {
     pub(super) host: String,
-    reattach: Reattach,
+    pub(super) reattach: Reattach,
     pub(super) backoff: Backoff,
     pub(super) attempt_number: usize,
     /// Since when the current attachment has been healthy.
@@ -154,9 +154,11 @@ impl Drop for Attempt {
 }
 
 impl PendingSwitch {
-    /// Start recovery attempt `number`: prepare a replacement forward to `name` through
-    /// `reattach`, open the attachment at the window's grid with bounded writes, seed the
-    /// palette, and start its reader with `id`. Everything must finish by `deadline`.
+    /// Start recovery attempt `number`: prepare a replacement forward to the session `name`
+    /// through `reattach`, open the attachment at the window's grid with bounded writes, seed
+    /// the palette, and start its reader with `id`. Everything must finish by `deadline`. The
+    /// opening keeps the window's update participation (#260), so a recovered remote window
+    /// is still a participant.
     pub(super) fn stage_recovery(
         app: &App,
         reattach: Reattach,
@@ -164,8 +166,9 @@ impl PendingSwitch {
         id: u64,
         number: usize,
         deadline: Instant,
+        name: String,
     ) -> Result<Self> {
-        let name = app.args.session_name.clone().unwrap_or_default();
+        let participation = session::Participation::of(&app.opening_handshake());
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
         let (tx, messages) = reader_queue();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -220,6 +223,7 @@ impl PendingSwitch {
                                 write_timeout: Some(WRITE_TIMEOUT),
                                 open_by: Some(deadline),
                             },
+                            participation,
                         )?;
                         for message in seeds {
                             let by = session::write_deadline(deadline, connection.write_timeout);
@@ -278,7 +282,7 @@ impl PendingSwitch {
                 .context("start native reconnect attempt")?
         };
         Ok(Self {
-            handshake: Default::default(),
+            handshake: app.opening_handshake(),
             id,
             deadline,
             destination: name,
@@ -300,6 +304,12 @@ impl PendingSwitch {
             }),
         })
     }
+}
+
+/// Whether `name` is a source an in-place update retired: `.retired-<operation>`.
+pub(super) fn retired_name(name: &str) -> bool {
+    name.strip_prefix(".retired-")
+        .is_some_and(|operation| uuid::Uuid::parse_str(operation).is_ok())
 }
 
 /// The overlay a recovering window shows over its last frame.
@@ -391,8 +401,21 @@ impl App {
             && !self.recovering()
     }
 
+    /// The session a recovery reattaches to: the attached session's current name. While an
+    /// in-place update has retired the source as `.retired-<operation>`, its replacement holds
+    /// the name the session had before, so a participant recovers to that name and never to the
+    /// retired source, which the update's commit ends (#260).
+    pub(super) fn recovery_destination(&self) -> String {
+        let current = self.args.session_name.clone().unwrap_or_default();
+        match &self.renamed_from {
+            Some(previous) if self.updates.is_some() && retired_name(&current) => previous.clone(),
+            _ => current,
+        }
+    }
+
     /// Drop the lost attachment, keeping the last frame on screen, and schedule the first
-    /// attempt, or stop when the loss is permanent.
+    /// attempt, or stop when the loss is permanent. A loss during a native restart ends the
+    /// restart and reconnects to its target instead (#260).
     pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
         if self.stop_if_recovery_cancelled() || !self.recoverable() {
             return;
@@ -400,13 +423,20 @@ impl App {
         self.requests.detach();
         self.lost.borrow_mut().take();
         // Retire the reader before releasing the forward. A rename or detach may already
-        // be queued when a write fails or the machine wakes from sleep.
-        if let Some(messages) = self.messages.take()
-            && let Some(outcome) = queued_attachment_end(&messages, &mut self.args.session_name)
-        {
-            drop(messages);
-            self.finish_recovery_end(outcome);
-            return;
+        // be queued when a write fails or the machine wakes from sleep. A queued rename keeps
+        // the name it replaced, as a delivered one does, so recovery can tell a retired source.
+        let before = self.args.session_name.clone();
+        if let Some(messages) = self.messages.take() {
+            let ended = queued_attachment_end(&messages, &mut self.args.session_name);
+            if self.args.session_name != before {
+                self.capture_pending = None;
+                self.renamed_from = before;
+            }
+            if let Some(outcome) = ended {
+                drop(messages);
+                self.finish_recovery_end(outcome);
+                return;
+            }
         }
         // The replacement never saw presses on this attachment. Ignore their releases,
         // just as we ignore releases for buttons pressed before the first repaint.
@@ -433,7 +463,27 @@ impl App {
         // Late wakes from the lost reader now name a retired id, which matches nothing.
         self.connection_id = self.next_connection_id;
         self.next_connection_id += 1;
+        if self.restart_lost(&diagnostic) {
+            return;
+        }
+        // A failed restart's reconnect has its own forward and ends in its own error window,
+        // so it outlives the attachment it replaces.
+        if self
+            .pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.restart.is_some())
+        {
+            log::warn!("the attachment was lost while reconnecting after a failed restart");
+            self.pacer.schedule();
+            return;
+        }
         self.pending_switch = None;
+        self.begin_reconnecting(&diagnostic, now);
+    }
+
+    /// Enter reconnecting: show the overlay and schedule the first attempt, or stop on a
+    /// permanent diagnostic. A remote successor's fallback (#260) enters here directly.
+    pub(super) fn begin_reconnecting(&mut self, diagnostic: &str, now: Instant) {
         let session = self.session_label().to_owned();
         let Some(recovery) = &mut self.recovery else {
             return;
@@ -459,7 +509,7 @@ impl App {
             surfaces.window.request_redraw();
         }
         self.pacer.schedule();
-        if yinz_client::remote_failure::permanent_diagnostic(&diagnostic) {
+        if yinz_client::remote_failure::permanent_diagnostic(diagnostic) {
             self.stop_recovery(anyhow!("{diagnostic}"));
             return;
         }
@@ -553,8 +603,16 @@ impl App {
         }
         let id = self.next_connection_id;
         self.next_connection_id += 1;
-        let staged =
-            PendingSwitch::stage_recovery(self, reattach, host, id, number, now + ATTEMPT_TIMEOUT);
+        let name = self.recovery_destination();
+        let staged = PendingSwitch::stage_recovery(
+            self,
+            reattach,
+            host,
+            id,
+            number,
+            now + ATTEMPT_TIMEOUT,
+            name,
+        );
         match staged {
             Ok(pending) => self.pending_switch = Some(pending),
             Err(error) => self.attempt_failed(number, error, now),
@@ -635,10 +693,11 @@ impl App {
         if self.stop_if_recovery_cancelled() {
             return;
         }
+        // A failed restart's reconnect ends in its own error window, however it fails.
         if self
             .pending_switch
             .as_ref()
-            .is_some_and(|p| p.attempt.is_some())
+            .is_some_and(|p| p.attempt.is_some() && p.restart.is_none())
             && definitive_native_fault(&error)
         {
             self.stop_recovery(error);

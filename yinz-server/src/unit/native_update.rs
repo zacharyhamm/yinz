@@ -1948,6 +1948,32 @@ fn verify_native_transitions(
     assert_eq!(entry["supports_update"], true, "{entry}");
     assert_eq!(entry["native_update"], true, "{entry}");
     assert_eq!(entry["supports_source_update"], true, "{entry}");
+    // native_remote_*: this promotion was local, so it is not a remote participant; a remote
+    // window's participant opening is reported as one (#260).
+    assert_eq!(entry["native_remote"], false, "{entry}");
+    let mut remote = Peer::connect(endpoint);
+    attach_native(
+        &mut remote,
+        CliAssets {
+            terminal_window_size: SIZE,
+            native_participant: Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
+            native_remote: true,
+            supports_source_update: true,
+            ..Default::default()
+        },
+    );
+    let inventory = target.request(operation, Command::Inventory);
+    let remotes: Vec<_> = inventory["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|client| client["native_remote"] == true)
+        .cloned()
+        .collect();
+    assert_eq!(remotes.len(), 1, "{inventory}");
+    assert_eq!(remotes[0]["native_update"], true, "{inventory}");
+    assert_eq!(remotes[0]["supports_source_update"], true, "{inventory}");
+    remote.send(ClientToServerMsg::ClientExited);
     // native_transition_*: activation needs an authorized consume first.
     assert_eq!(transition(promoted, grant, T::Activate), Err(R::Stage));
     let mut other = grant.clone();

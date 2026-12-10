@@ -164,6 +164,7 @@ fn open(mut app: App, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
                 &Default::default(),
                 app.args.opening_size(),
                 session::Limits::default(),
+                session::Participation::Declined,
             )
             .unwrap();
             assert!(matches!(

@@ -52,7 +52,7 @@ mod remote;
 mod resume;
 mod session;
 mod window;
-pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit};
+pub use remote::{run_remote, Ended, Prepare, Reattach, RemoteExit, RemoteHooks, RemoteUpdates};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Host {
@@ -171,7 +171,7 @@ pub fn reopen_native(
              resume record remains at {}. {}",
             name.as_str(),
             claim.path().display(),
-            window::reopen::reattach_guidance(name.as_str())
+            window::reopen::recorded_guidance(name.as_str(), None)
         );
         window::run(
             paths.clone(),
@@ -209,8 +209,8 @@ pub fn reopen_native(
         state,
         grant,
         window::reopen::Record::Claim(claim),
-        stream,
-        socket,
+        window::reopen::Transport::Local { stream, socket },
+        None,
     )
 }
 
@@ -220,11 +220,26 @@ pub fn reopen_native(
 /// participant attachment and leaves the record for a newer attempt; after promotion the
 /// record is consumed, and the lease activated, only on the destination's authorized
 /// decisions. An invalid state is refused before anything is consumed.
+///
+/// A record naming a remote target is refused here: only [`admit_native_input_with`], given the
+/// launcher's [`RemoteHooks`], reaches a remote host.
 pub fn admit_native_input(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     input: yinz_client::update::resume::NativeInput,
 ) -> anyhow::Result<i32> {
-    admit(paths, input, Surface::Window)
+    admit(paths, input, Surface::Window, None)
+}
+
+/// [`admit_native_input`] that also admits a remote window's successor (#260): it prepares an
+/// attach-only forward to the recorded host with the recorded SSH environment through
+/// `hooks.reattach`, inside the successor's budget, and never touches a local session of the
+/// same name. Signals end it through `hooks.exit`, as they end the launched remote window.
+pub fn admit_native_input_with(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    input: yinz_client::update::resume::NativeInput,
+    hooks: RemoteHooks,
+) -> anyhow::Result<i32> {
+    admit(paths, input, Surface::Window, Some(hooks))
 }
 
 /// Where an admitted successor runs. The checks, refusals and record handling before it are
@@ -242,8 +257,10 @@ fn admit(
     paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     input: yinz_client::update::resume::NativeInput,
     surface: Surface,
+    hooks: Option<RemoteHooks>,
 ) -> anyhow::Result<i32> {
     use yinz_runtime::errors::prelude::*;
+    let started = std::time::Instant::now();
     let state = resume::NativeResume::decode_bound(&input)?;
     let binding = input.binding();
     let grant = yinz_types::update_client::NativeGrant {
@@ -257,13 +274,14 @@ fn admit(
         .name
         .clone()
         .context("native resume state has no session name")?;
+    let host = state.remote.as_ref().map(|remote| remote.host.clone());
     let refuse = |reason: String| -> anyhow::Result<i32> {
         let error = anyhow!(
             "migrated session {:?} {reason}; refusing to create or restore it. The native \
              resume record remains at {} for another attempt. {}",
             name.as_str(),
             input.path().display(),
-            window::reopen::reattach_guidance(name.as_str())
+            window::reopen::recorded_guidance(name.as_str(), host.as_deref())
         );
         match surface {
             Surface::Window => {
@@ -285,6 +303,15 @@ fn admit(
             Surface::Free => Err(error),
         }
     };
+    if let Some(remote) = state.remote.clone() {
+        let Some(hooks) = hooks else {
+            return refuse(format!(
+                "is on {}, which this entry cannot reach",
+                remote.host
+            ));
+        };
+        return admit_remote(paths, state, grant, input, surface, hooks, remote, started);
+    }
     match yinz_session::sessions::session_status(&paths, &name) {
         Ok(yinz_ipc::probe::SessionProbe::Alive) => {},
         Ok(yinz_ipc::probe::SessionProbe::Unresponsive) => {
@@ -299,13 +326,95 @@ fn admit(
         Err(error) => return refuse(format!("refused the connection ({error})")),
     };
     let record = window::reopen::Record::Bound(input);
+    let transport = window::reopen::Transport::Local { stream, socket };
     match surface {
-        Surface::Window => window::reopen::run_resume(paths, state, grant, record, stream, socket),
+        Surface::Window => window::reopen::run_resume(paths, state, grant, record, transport, None),
         #[cfg(feature = "attachment-test-support")]
-        Surface::Free => window::live_restart::run_resume_surface_free(
-            paths, state, grant, record, stream, socket,
-        ),
+        Surface::Free => {
+            window::live_restart::run_resume_surface_free(paths, state, grant, record, transport)
+        },
     }
+}
+
+/// Admit a remote window's successor (#260). Nothing local is probed or connected: the forward
+/// to the recorded host is prepared attach-only, within the successor's budget from `started`.
+/// A preparation that fails opens the window anyway, in the remote fallback, which keeps the
+/// record and reattaches to that host. A signal while preparing cancels it and ends the run.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one admission's inputs, passed through once"
+)]
+fn admit_remote(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    state: resume::NativeResume,
+    grant: yinz_types::update_client::NativeGrant,
+    input: yinz_client::update::resume::NativeInput,
+    surface: Surface,
+    hooks: RemoteHooks,
+    remote: resume::RemoteResumeTarget,
+    started: std::time::Instant,
+) -> anyhow::Result<i32> {
+    use yinz_runtime::errors::prelude::*;
+    let name = state
+        .target
+        .name
+        .as_ref()
+        .map(|name| name.as_str().to_owned())
+        .context("native resume state has no session name")?;
+    let attachment = std::sync::Arc::new(remote::Attachment::default());
+    let wake = remote::LateWake::default();
+    let signals = match surface {
+        Surface::Window => Some(
+            remote::successor_signals(attachment.clone(), hooks.exit, &wake)
+                .context("handle the remote successor's signals")?,
+        ),
+        #[cfg(feature = "attachment-test-support")]
+        Surface::Free => None,
+    };
+    let reattach = (hooks.reattach)(&paths, remote.host.clone(), remote.env.clone());
+    let deadline = started + window::reopen::BOUND_ADMIT_LIMIT;
+    let admitted = reattach(&name, &attachment.cancelled, deadline)
+        .and_then(|prepared| {
+            let stream = prepared
+                .connect()
+                .context("connect through the forward to the recorded host")?;
+            Ok((prepared, stream))
+        })
+        .with_context(|| format!("reattach to {} / {name}", remote.host));
+    if let Err(error) = &admitted {
+        log::warn!("the remote successor could not prepare its admission forward: {error:#}");
+    }
+    if !attachment.attach() {
+        drop(admitted);
+        input.relinquish();
+        return Ok(attachment
+            .cancelled_status()
+            .unwrap_or(yinz_client::INTERRUPTED_EXIT_STATUS));
+    }
+    let transport = window::reopen::Transport::Remote(window::reopen::RemoteAdmission {
+        host: remote.host,
+        admitted,
+        started,
+        reattach,
+        env: remote.env,
+    });
+    let record = window::reopen::Record::Bound(input);
+    let ran = match surface {
+        Surface::Window => window::reopen::run_resume(
+            paths,
+            state,
+            grant,
+            record,
+            transport,
+            Some((attachment, wake)),
+        ),
+        #[cfg(feature = "attachment-test-support")]
+        Surface::Free => {
+            window::live_restart::run_resume_surface_free(paths, state, grant, record, transport)
+        },
+    };
+    drop(signals);
+    ran
 }
 
 pub mod host_reply;
@@ -330,6 +439,8 @@ pub fn run_forwarded(
         focus,
         args.opening_size(),
         session::Limits::default(),
+        // An embedder's forward never takes part in updates.
+        session::Participation::Declined,
     );
     if args.headless {
         session::headless(connection?, &args)
@@ -402,7 +513,17 @@ pub mod restart_fixture {
         paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
         input: yinz_client::update::resume::NativeInput,
     ) -> anyhow::Result<i32> {
-        crate::admit(paths, input, crate::Surface::Free)
+        crate::admit(paths, input, crate::Surface::Free, None)
+    }
+
+    /// [`admit_surface_free`] for a remote window's successor (#260): as
+    /// [`crate::admit_native_input_with`] admits it, without a surface or signal handling.
+    pub fn admit_surface_free_with(
+        paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+        input: yinz_client::update::resume::NativeInput,
+        hooks: crate::RemoteHooks,
+    ) -> anyhow::Result<i32> {
+        crate::admit(paths, input, crate::Surface::Free, Some(hooks))
     }
 }
 

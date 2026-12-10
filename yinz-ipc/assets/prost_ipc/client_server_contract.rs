@@ -1610,6 +1610,9 @@ pub struct CliAssets {
     /// A local graphical CLI window participating in in-place update. Never sent with 25 or 26.
     #[prost(uint32, optional, tag="28")]
     pub native_participant: ::core::option::Option<u32>,
+    /// The participant is attached through its own SSH forward. Sent only with 28.
+    #[prost(bool, tag="29")]
+    pub native_remote_participant: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

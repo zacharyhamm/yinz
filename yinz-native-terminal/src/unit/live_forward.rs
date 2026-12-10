@@ -62,6 +62,7 @@ impl ForwardedWindow {
             focus,
             args.opening_size(),
             session::Limits::default(),
+            session::Participation::Declined,
         );
         let mut app = App::new(
             paths,

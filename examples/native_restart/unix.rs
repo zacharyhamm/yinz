@@ -12,7 +12,8 @@ use yinz_client::update::resume::{
 use yinz_native_terminal::restart_fixture::{self as fx, HoldPoint, Launch, Observed};
 use yinz_runtime::RuntimePaths;
 use yinz_types::update_client::{
-    NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG, RESUME_ARG,
+    NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG, NATIVE_EXPECT_ARG, NATIVE_INPUT_SUPPORT_ARG,
+    NATIVE_REMOTE_TARGET_SUPPORT_ARG, RESUME_ARG,
 };
 
 /// The real `yinz` that serves every invocation the shim does not handle itself.
@@ -102,6 +103,8 @@ fn hold_point(point: HoldPoint) {
     let name = match point {
         HoldPoint::AfterConsume => "after-consume",
         HoldPoint::AfterActivate => "after-activate",
+        HoldPoint::SourceHeld => "source-held",
+        HoldPoint::BeforePromotion => "before-promotion",
     };
     if Holds::get().is_some_and(|holds| holds.armed(name)) {
         hold(name);
@@ -179,6 +182,9 @@ pub(super) fn main() {
         Some(NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG) => {
             print_report(resume::publisher_support_report(cfg!(target_os = "linux")))
         },
+        Some(NATIVE_REMOTE_TARGET_SUPPORT_ARG) => {
+            print_report(resume::remote_target_support_report(true))
+        },
         Some("source") => match source(&args[1..]) {
             Ok(code) => code,
             Err(error) => {
@@ -221,14 +227,55 @@ fn process_paths() -> anyhow::Result<RuntimePaths> {
     Ok(paths)
 }
 
+/// The SSH environment of a remote source and its successor: this process's `PATH`, which
+/// names the fixture's ssh, as the launcher's configured environment would.
+fn remote_env() -> yinz_types::envs::EnvironmentVariables {
+    yinz_types::envs::EnvironmentVariables::from_data(std::collections::HashMap::from([(
+        "PATH".into(),
+        std::env::var("PATH").unwrap_or_default(),
+    )]))
+}
+
+/// The launcher's attach-only reattachment (#260), as `yinz terminal --remote` builds it:
+/// each attempt prepares a forward to the existing session with the recorded environment.
+fn remote_reattach(
+    paths: &RuntimePaths,
+    host: String,
+    env: yinz_types::envs::EnvironmentVariables,
+) -> yinz_native_terminal::Reattach {
+    let sockets = paths.socket_dir().to_owned();
+    Arc::new(move |name, cancelled, deadline| {
+        yinz_client::remote_sessions::prepare_remote(
+            &sockets,
+            &host,
+            yinz_client::remote_sessions::RemoteTarget::Attach(name.to_owned()),
+            &env,
+            deadline,
+            cancelled,
+        )
+    })
+}
+
+fn remote_hooks() -> yinz_native_terminal::RemoteHooks {
+    yinz_native_terminal::RemoteHooks {
+        reattach: remote_reattach,
+        exit: yinz_native_terminal::RemoteExit {
+            publish: |_| {},
+            terminate: |status| std::process::exit(status),
+        },
+    }
+}
+
 /// The production source window, until it execs or stops.
 fn source(args: &[OsString]) -> anyhow::Result<i32> {
     let mut session = None;
+    let mut host = None;
     let mut failures = 0;
     let mut args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--session" => session = args.next(),
+            "--remote" => host = args.next(),
             "--fail-execs" => {
                 failures = args
                     .next()
@@ -242,12 +289,23 @@ fn source(args: &[OsString]) -> anyhow::Result<i32> {
     let paths = process_paths()?;
     // The source window's screens, so a case sees pane content before the update (#258).
     fx::set_observer(observed);
+    HOLDS.get_or_init(|| Holds::from_env(None));
+    fx::set_hold(hold_point);
     let options = fx::SourceOptions {
         installation: None,
         failures,
         real_exec: true,
         on_launch: Some(launched),
     };
+    if let Some(host) = host {
+        anyhow::ensure!(!desktop(), "a remote source window runs surface-free");
+        let env = remote_env();
+        let reattach = remote_reattach(&paths, host.clone(), env.clone());
+        let participant =
+            fx::NativeParticipant::attach_remote(paths, &host, &session, reattach, env, options)?;
+        report(serde_json::json!({ "event": "attached", "pid": pid(), "remote": host }));
+        return watch(|| participant.failure(), || participant.restart_failures());
+    }
     if desktop() {
         return desktop_source(paths, &session, options);
     }
@@ -366,7 +424,7 @@ fn resume_entry(args: &[OsString]) -> i32 {
     {
         Box::new(yinz_native_terminal::admit_native_input)
     } else {
-        Box::new(fx::admit_surface_free)
+        Box::new(|paths, input| fx::admit_surface_free_with(paths, input, remote_hooks()))
     };
     let native = NativeCallbacks {
         reopen: Box::new(|_: Arc<RuntimePaths>, _: NativeClaim| {

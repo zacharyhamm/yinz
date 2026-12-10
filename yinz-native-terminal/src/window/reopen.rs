@@ -17,6 +17,11 @@
 //! ordinary participant attachment of the recorded session and keeps launcher ownership of
 //! the record. After promotion [`super::successor`] consumes the record and activates the
 //! lease only on the destination's authorized decisions.
+//!
+//! A remote window's successor (#260) admits over a forward it prepares to the recorded host
+//! with the recorded SSH environment, attach-only, and promotes over the same forward, which it
+//! then keeps as its own and replaces through recovery when it is lost. Its fallback reattaches
+//! to the recorded host, never to a same-named local session.
 use super::*;
 use crate::emulation::selection::SourceSelection;
 use crate::resume::{NativeResume, WindowState};
@@ -35,11 +40,38 @@ const REOPEN_LIMIT: Duration = Duration::from_secs(30);
 /// A bound successor's budget from its start: process and window start, provisional open,
 /// measure, baseline, ack and promotion, within the at least 25 s its launcher leaves of the
 /// destination's attempt.
-pub(super) const BOUND_ADMIT_LIMIT: Duration = Duration::from_secs(24);
+pub(crate) const BOUND_ADMIT_LIMIT: Duration = Duration::from_secs(24);
 /// How long promotion waits for a successor's lease claim, matching the publisher's
 /// first-frame bound.
 #[cfg(target_os = "linux")]
 const CLAIM_LIMIT: Duration = Duration::from_secs(2);
+
+/// How a reopening reaches the destination's sockets.
+pub(crate) enum Transport {
+    /// The live local session's socket, already connected.
+    Local { stream: Stream, socket: PathBuf },
+    /// A remote window's successor (#260).
+    Remote(RemoteAdmission),
+}
+
+/// A remote successor's admission (#260): the forward prepared to the recorded host, connected
+/// once, or why it could not be. `started` is when admission began, so its SSH preparation is
+/// inside the successor's budget.
+pub(crate) struct RemoteAdmission {
+    pub(crate) host: String,
+    pub(crate) admitted: Result<(yinz_client::remote_sessions::PreparedRemote, Stream)>,
+    pub(crate) started: Instant,
+    pub(crate) reattach: crate::remote::Reattach,
+    pub(crate) env: yinz_types::envs::EnvironmentVariables,
+}
+
+/// A remote reopening's forward: held from admission until promotion opens over it, after
+/// which it is the window's. `failure` is why admission could not prepare one.
+struct RemoteReopen {
+    host: String,
+    forward: Option<yinz_client::remote_sessions::PreparedRemote>,
+    failure: Option<anyhow::Error>,
+}
 
 /// What a reopening presents and finally consumes.
 pub(crate) enum Record {
@@ -82,6 +114,8 @@ pub(super) struct Reopen {
     promoted: bool,
     /// The planned outer position and monitor, until the decorated frame is fitted.
     pub(super) frame: Option<placement::Frame>,
+    /// A remote successor's forward (#260).
+    remote: Option<RemoteReopen>,
 }
 
 impl Reopen {
@@ -109,6 +143,11 @@ impl Reopen {
 
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The recorded host of a remote successor (#260).
+    pub(super) fn remote_host(&self) -> Option<&str> {
+        self.remote.as_ref().map(|remote| remote.host.as_str())
     }
 
     /// End the attempt: withdraw an unfinished provisional attachment, and consume a v3
@@ -152,12 +191,30 @@ impl Reopen {
     }
 }
 
-/// How to reopen the session in an ordinary window after a failure.
-pub(crate) fn reattach_guidance(name: &str) -> String {
-    format!(
-        "Reattach with `yinz terminal -- {}`.",
-        yinz_runtime::session_checkpoint::shell_argument(name)
-    )
+/// How to reopen the session in an ordinary window after a failure. A remote window's session
+/// is reopened through its host (#260), since `yinz terminal -- NAME` would attach a same-named
+/// local session.
+pub(crate) fn reattach_guidance(
+    name: &str,
+    endpoint: &session::Endpoint,
+    opts: &CliArgs,
+) -> String {
+    match endpoint.native_attach(name, opts) {
+        Some(command) => format!("Reattach with `{command}`."),
+        None => format!(
+            "Reattach with `yinz terminal -- {}`.",
+            yinz_runtime::session_checkpoint::shell_argument(name)
+        ),
+    }
+}
+
+/// [`reattach_guidance`] for a recorded target: `host` is the remote host, if any.
+pub(crate) fn recorded_guidance(name: &str, host: Option<&str>) -> String {
+    let endpoint = match host {
+        Some(host) => session::Endpoint::Forwarded(Some(host.to_owned())),
+        None => session::Endpoint::Local,
+    };
+    reattach_guidance(name, &endpoint, &CliArgs::default())
 }
 
 impl App {
@@ -169,8 +226,7 @@ impl App {
         state: NativeResume,
         grant: NativeGrant,
         record: Record,
-        stream: Stream,
-        socket: PathBuf,
+        transport: Transport,
     ) {
         let limit = match record {
             Record::Claim(_) => REOPEN_LIMIT,
@@ -210,7 +266,30 @@ impl App {
             log::info!("the reopened window has a system clipboard; its content is kept");
         }
         self.args.session_name = Some(name.clone());
-        let deadline = Instant::now() + limit;
+        let (stream, socket, remote, deadline) = match transport {
+            Transport::Local { stream, socket } => {
+                (Some(stream), socket, None, Instant::now() + limit)
+            },
+            Transport::Remote(admission) => {
+                // The successor keeps the recorded SSH environment for its own restart record
+                // and replaces a lost forward through the recorded host, attach-only.
+                self.recovery = Some(Recovery::new(admission.host.clone(), admission.reattach));
+                self.remote_updates = Some(Arc::new(std::sync::OnceLock::from(admission.env)));
+                let (stream, socket, forward, failure) = match admission.admitted {
+                    Ok((forward, stream)) => {
+                        let socket = forward.socket().to_owned();
+                        (Some(stream), socket, Some(forward), None)
+                    },
+                    Err(error) => (None, PathBuf::new(), None, Some(error)),
+                };
+                let remote = RemoteReopen {
+                    host: admission.host,
+                    forward,
+                    failure,
+                };
+                (stream, socket, Some(remote), admission.started + limit)
+            },
+        };
         // The ordinary first-frame deadline starts once the promotion opens.
         self.connection_geometry.first_frame_deadline = deadline + FIRST_FRAME_TIMEOUT;
         self.reopen = Some(Reopen {
@@ -219,7 +298,7 @@ impl App {
             lease,
             window: state.window,
             selection: state.selection,
-            stream: Some(stream),
+            stream,
             driver: None,
             messages: None,
             socket,
@@ -228,6 +307,7 @@ impl App {
             presented: false,
             promoted: false,
             frame: None,
+            remote,
         });
     }
 
@@ -252,6 +332,13 @@ impl App {
         let assets = self.reopen_assets(geometry.grid);
         let wake = self.wake_reader.clone();
         let reopen = self.reopen.as_mut().context("no native reopening")?;
+        if let Some(failure) = reopen
+            .remote
+            .as_mut()
+            .and_then(|remote| remote.failure.take())
+        {
+            return Err(failure.context("prepare the forward to the recorded host"));
+        }
         let stream = reopen
             .stream
             .take()
@@ -442,15 +529,38 @@ impl App {
         self.settle_lease_claim();
         let assets = self.reopen_assets(size);
         let reopen = self.reopen.as_mut().context("no native reopening")?;
-        let assets = reopen
+        let mut assets = reopen
             .driver
             .as_ref()
             .context("no provisional attachment")?
             .promotion_assets(assets)?;
+        // A fixture may interrupt a remote successor's forward here (#260).
+        #[cfg(feature = "attachment-test-support")]
+        super::successor::hooks::hold(super::successor::hooks::HoldPoint::BeforePromotion);
+        let (endpoint, write_timeout) = match &reopen.remote {
+            // A remote successor promotes over its admission forward and stays remote, so a
+            // later update still sees a remote participant (#260).
+            Some(remote) => {
+                assets.native_remote = true;
+                (
+                    session::Endpoint::Forwarded(Some(remote.host.clone())),
+                    Some(yinz_client::remote_recovery::WRITE_TIMEOUT),
+                )
+            },
+            None => (session::Endpoint::Local, None),
+        };
         let stream = yinz_ipc::consts::ipc_connect(&socket)
             .map_err(|error| session::connect_error(&name, &socket, &error))?;
-        let connection = session::promotion(stream, name, assets)?;
+        let connection = session::promotion(stream, name, assets, endpoint, write_timeout)?;
         reopen.promoted = true;
+        if let Some(forward) = reopen
+            .remote
+            .as_mut()
+            .and_then(|remote| remote.forward.take())
+        {
+            self.prepared = Some(forward);
+            self.write_timeout = Some(yinz_client::remote_recovery::WRITE_TIMEOUT);
+        }
         self.open_connection(Some(connection), Host::YinzCli)?;
         self.connection_geometry.first_frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         self.publish_palette()
@@ -529,7 +639,7 @@ impl App {
         let guidance = format!(
             "could not reopen the native window on session {:?}. {}",
             reopen.name,
-            reattach_guidance(&reopen.name)
+            recorded_guidance(&reopen.name, reopen.remote_host())
         );
         reopen.abandon();
         // A promotion that opened its ordinary attachment releases it with the error.
@@ -562,13 +672,16 @@ impl App {
 
 /// Open the reopened window and drive it until it closes. `stream` is already connected
 /// to the live session's socket; nothing here can spawn, create or resurrect a session.
+///
+/// A remote successor (#260) handles signals as the launched remote window does: `signals`
+/// carries its cancellation and exit, and a signal closes the window and ends the process.
 pub(crate) fn run_resume(
     paths: Arc<yinz_runtime::RuntimePaths>,
     state: NativeResume,
     grant: NativeGrant,
     record: Record,
-    stream: Stream,
-    socket: PathBuf,
+    transport: Transport,
+    signals: Option<(Arc<crate::remote::Attachment>, crate::remote::LateWake)>,
 ) -> Result<i32> {
     use std::io::IsTerminal;
     let args = TerminalArgs {
@@ -596,6 +709,12 @@ pub(crate) fn run_resume(
         .build()
         .map_err(|error| anyhow::Error::from(error).context(NO_DISPLAY))?;
     let proxy = event_loop.create_proxy();
+    if let Some((_, wake)) = &signals {
+        let signal_proxy = proxy.clone();
+        wake.install(Box::new(move || {
+            let _ = signal_proxy.send_event(REMOTE_WAKE);
+        }));
+    }
     let mut app = App::new(
         paths,
         args,
@@ -609,12 +728,20 @@ pub(crate) fn run_resume(
         app.display_env = Some(display_env);
     }
     app.show_errors = show_errors;
-    app.install_reopen(state, grant, record, stream, socket);
+    if let Some((attachment, _)) = &signals {
+        app.requests.shutdown = attachment.shutdown.clone();
+        app.attachment = Some(attachment.clone());
+    }
+    app.install_reopen(state, grant, record, transport);
     let ran = event_loop
         .run_app(&mut app)
         .context("run native event loop");
     if let Some(reopen) = app.reopen.take() {
         reopen.abandon();
+    }
+    if signals.is_some() {
+        // Detach before the forward goes, so the session hears it.
+        app.release_attachment();
     }
     ran?;
     match (app.error, app.cancelled) {
