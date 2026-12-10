@@ -89,7 +89,7 @@ pub struct RunEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool: Option<yinz_tile::agent::tool_capture::ToolCapture>,
+    pub tool: Option<crate::agent::tool_capture::ToolCapture>,
     pub revision: u64,
     #[serde(default)]
     pub event_id: Option<String>,
@@ -419,7 +419,7 @@ pub fn stored_run_id(agent: &AgentInfo) -> Option<String> {
 /// this used to cut to — `WAITING_DETAIL_CHARS`, and a bare `600` for a prompt — are a toast's
 /// budget and a sidebar cell's, and they were only ever applied here because the timeline was
 /// stored as one blob that grew with every event.
-pub fn run_entry(event: &yinz_tile::agent::AgentHook) -> Option<(RunEntryKind, String)> {
+pub fn run_entry(event: &crate::agent::AgentHook) -> Option<(RunEntryKind, String)> {
     let (kind, text) = match event.hook_event_name() {
         "UserPromptSubmit" => (
             RunEntryKind::Prompt,
@@ -492,7 +492,7 @@ const PROMPT_EVENT: &str = "UserPromptSubmit";
 /// besides — `crate::text::sanitize` drops the `\r` that leaves a CRLF notification looking cut
 /// to the scanner, and expands the tabs that would otherwise make one delivery differ from the
 /// next. Stable for exactly as long as `sanitize` and [`crate::envelope`] are.
-pub fn run_event_id(event: &yinz_tile::agent::AgentHook, recorded: &str) -> Option<String> {
+pub fn run_event_id(event: &crate::agent::AgentHook, recorded: &str) -> Option<String> {
     if let Some(id) = event
         .tool_use_id()
         .filter(|id| !id.is_empty())

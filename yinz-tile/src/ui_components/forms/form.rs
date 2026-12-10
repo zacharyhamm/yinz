@@ -1,14 +1,9 @@
 //! The focus container: what turns a pile of widgets into a form.
 //!
-//! A `Form` owns the focus ring, routes keys to whichever widget has focus,
-//! routes clicks to whichever widget's recorded rectangle contains the point,
-//! and places the host cursor. That last one is the reason this exists rather
-//! than each screen wiring its own widgets: `show_cursor` must be called
-//! *before* any `print_*`, because the host reads the cursor position out of
-//! the render. Every hand-rolled screen has had to know that
-//! (see layout-manager's "Update cursor BEFORE rendering (critical!)"), and
-//! every one of them re-derived the cursor column by hand. Here it happens once,
-//! in [`Form::render`].
+//! A `Form` owns the focus ring, routes keys to the focused widget, and routes
+//! clicks using the widgets' recorded rectangles. Rendering computes the text
+//! and cursor update together. The caller applies the update before delivering
+//! the [`RenderBuffer::output`] returned by [`Form::render`].
 //!
 //! Arrows traverse inactive controls. Enter activates a control; active controls
 //! own their arrows until Enter, Esc, or traversal ends the interaction.

@@ -3,7 +3,7 @@
 //! Guest lifecycle, host commands, and transaction sequencing remain in Scheme.
 
 /// The session's reading of a Claude Code hook event, for plugins that link only this crate.
-pub use yinz_tile::agent;
+pub use yinz_agent_runtime as agent;
 pub mod agents;
 pub mod completion;
 pub mod decisions;

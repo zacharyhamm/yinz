@@ -157,7 +157,7 @@ fn tool_pages_continue_when_the_store_byte_cap_shortens_a_fetch() {
         "tool_name": "shell",
         "tool_response": serde_json::json!("bounded-output ".repeat(8000)),
     }));
-    let capture = yinz_tile::agent::tool_capture::prepare("codex", &hook).unwrap();
+    let capture = crate::agent::tool_capture::prepare("codex", &hook).unwrap();
     for revision in 1..=100 {
         let mut e = entry(revision, RunEntryKind::ToolResult, &capture.text(), 1);
         e.tool = Some(capture.clone());
@@ -189,7 +189,7 @@ fn tool_payload_round_trip_search_and_exact_retrieval() {
         "tool_use_id": "one",
         "tool_response": serde_json::json!({"text":"searchable needle", "password":"never-store-this"}),
     }));
-    let capture = yinz_tile::agent::tool_capture::prepare("codex", &hook).unwrap();
+    let capture = crate::agent::tool_capture::prepare("codex", &hook).unwrap();
     for revision in 1..=3 {
         let mut e = entry(revision, RunEntryKind::ToolResult, &capture.text(), 1);
         e.tool = Some(capture.clone());
@@ -360,7 +360,7 @@ fn retained_tool_payloads_are_searchable_and_hits_stay_distinct() {
     let backend = backend();
     let mut r = run("tool-run", "codex", "main", 1);
     let mut e = entry(1, RunEntryKind::Message, "Tool finished", 1);
-    e.tool = yinz_tile::agent::tool_capture::prepare(
+    e.tool = crate::agent::tool_capture::prepare(
         "codex",
         &flat_hook(json!({
             "hook_event_name": "PostToolUse",
@@ -403,7 +403,7 @@ fn literal_tool_search_decodes_payloads_and_preserves_scope() {
     let mut r = run("literal-tools", "codex", "main", 1);
     let payload = r#"said "Hello World" at C:\Work\File"#;
     let mut e = entry(1, RunEntryKind::Message, "Tool finished", 1);
-    e.tool = yinz_tile::agent::tool_capture::prepare(
+    e.tool = crate::agent::tool_capture::prepare(
         "codex",
         &flat_hook(json!({
             "hook_event_name": "PostToolUse",
@@ -476,7 +476,7 @@ fn literal_tool_search_decodes_payloads_and_preserves_scope() {
 fn tool_search_pages_nonmatches_and_reports_scan_ceiling() {
     let backend = backend();
     let mut r = run("paged-tools", "codex", "main", 1);
-    let capture = yinz_tile::agent::tool_capture::prepare(
+    let capture = crate::agent::tool_capture::prepare(
         "codex",
         &flat_hook(json!({
             "hook_event_name": "PostToolUse",

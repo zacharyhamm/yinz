@@ -244,7 +244,7 @@ fn cross() -> anyhow::Result<PathBuf> {
 fn check(sh: &Shell) -> anyhow::Result<()> {
     let mut failed: Vec<&str> = Vec::new();
 
-    let boundaries = crate::metadata::check_dependency_boundaries(sh);
+    let boundaries = crate::metadata::check_dependency_boundaries(sh, &crate::project_root());
     if let Err(error) = &boundaries {
         eprintln!("Dependency boundaries: {error:#}");
     }

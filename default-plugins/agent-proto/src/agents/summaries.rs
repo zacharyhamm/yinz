@@ -251,7 +251,7 @@ pub fn rename_title(summary: &Summary) -> Option<&str> {
 /// The name to give the pane of an agent that has just been asked for something.
 ///
 /// The other half of [`rename_title`], and the earlier one: a summary title arrives when the
-/// turn ends, and this is what the pane carries while it runs. `yinz_tile::agent::clean_line`
+/// turn ends, and this is what the pane carries while it runs. `crate::agent::clean_line`
 /// does the whole job — a prompt is several lines of a person's typing, and it collapses the
 /// whitespace runs, drops the control characters a paste carries, and cuts to
 /// [`super::WAITING_DETAIL_CHARS`] with a `…`. Cutting there rather than to the model title's tighter
@@ -267,8 +267,8 @@ pub fn prompt_title(prompt: &str) -> Option<String> {
     // cut either way, so a title shortens from a sentence rather than from a temp path.
     crate::envelope::title(prompt)
         .as_deref()
-        .and_then(yinz_tile::agent::clean_line)
-        .or_else(|| yinz_tile::agent::clean_line(prompt))
+        .and_then(crate::agent::clean_line)
+        .or_else(|| crate::agent::clean_line(prompt))
 }
 
 /// One summary as the toast the daemon shows the moment it is made.

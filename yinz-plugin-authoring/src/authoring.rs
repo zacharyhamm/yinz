@@ -19,6 +19,14 @@ pub use {
 pub const MAX_PLUGIN_NAME_LEN: usize = 64;
 
 /// Whether a path names a Scheme plugin source.
+///
+/// ```
+/// use std::path::Path;
+/// use yinz_plugin_authoring::authoring::{is_script_plugin, edits::apply_edits};
+///
+/// assert!(is_script_plugin(Path::new("keys.scm")));
+/// assert!(apply_edits("(load)", &[]).is_err());
+/// ```
 pub fn is_script_plugin(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),

@@ -85,6 +85,7 @@ dependencies = [
  "serde_json",
  "unicode-width 0.2.2",
  "url",
+ "yinz-agent-runtime",
  "yinz-tile",
  "yinz-tile-markdown",
  "yinz-tile-utils",
@@ -7945,10 +7946,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-width 0.2.2",
- "yinz-agent-runtime",
- "yinz-plugin-authoring",
- "yinz-project-config",
- "yinz-runtime",
+ "yinz-errors",
  "yinz-types",
 ]
 

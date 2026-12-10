@@ -69,6 +69,13 @@ fn gate_runs_integration_and_aggregates_failures() {
 printf '%s|%s\n' "$NEXTEST_TEST_THREADS" "$*" >> "$GATE_LOG"
 case "$*" in
   'metadata '*) cat "$GATE_METADATA" ;;
+  'tree --locked -p yinz-tile --edges '*) echo 'yinz-tile v0.1.0' ;;
+  'tree --locked -p yinz-tile-markdown --edges '*)
+    echo 'yinz-tile-markdown v0.1.0'
+    if [ "$GATE_GRAPH_FAILURE" = 1 ]; then
+      echo 'fixture could not resolve Markdown dependencies' >&2
+      exit 17
+    fi ;;
   'tree -q -p yinz -e '*) [ "$GATE_FAILURE" = 1 ] && echo 'nix v0.30.1 [ioctl]' || echo 'nix v0.30.1 []' ;;
   'tree -q -p yinz-integration-tests '*) echo 'nix v0.30.1 []' ;;
   'nextest run --profile unit'*|'test --no-fail-fast'*|'test --doc'*)
@@ -82,7 +89,12 @@ exit 0
     )
     .unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    for (failure, no_nextest) in [("0", "0"), ("1", "0"), ("0", "1")] {
+    for (failure, no_nextest, graph_failure) in [
+        ("0", "0", "0"),
+        ("1", "0", "0"),
+        ("0", "1", "0"),
+        ("0", "0", "1"),
+    ] {
         let log = root.path().join("calls");
         fs::write(&log, "").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -94,16 +106,23 @@ exit 0
             .env("GATE_METADATA", &metadata)
             .env("GATE_FAILURE", failure)
             .env("GATE_NO_NEXTEST", no_nextest)
+            .env("GATE_GRAPH_FAILURE", graph_failure)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.success(),
-            failure == "0",
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            failure == "0" && graph_failure == "0",
+            "{stdout}\n{stderr}"
         );
         let calls = fs::read_to_string(log).unwrap();
+        for root in ["yinz-tile", "yinz-tile-markdown"] {
+            let expected = format!(
+                "3|tree --locked -p {root} --edges normal,build --target all --prefix none --format {{p}} --color never"
+            );
+            assert!(calls.lines().any(|line| line == expected), "{calls}");
+        }
         assert!(
             calls.contains("3|tree -q -p yinz -e normal,build --prefix none"),
             "{calls}"
@@ -137,6 +156,35 @@ exit 0
                 ),
                 "{stdout}"
             );
+        }
+        if graph_failure == "1" {
+            assert!(
+                stdout.contains(">> ci phase dependency boundaries: failed"),
+                "{stdout}"
+            );
+            assert!(
+                stderr.contains("Failed to resolve the yinz-tile-markdown plugin dependency graph")
+                    && stderr.contains("fixture could not resolve Markdown dependencies"),
+                "{stderr}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == ">> Failed: dependency boundaries"),
+                "{stdout}"
+            );
+            for phase in [
+                "integration-test features",
+                "format --check",
+                "lint",
+                "test",
+                "integration-test",
+            ] {
+                assert!(
+                    stdout.contains(&format!(">> ci phase {phase}: passed")),
+                    "{stdout}"
+                );
+            }
         }
     }
 }

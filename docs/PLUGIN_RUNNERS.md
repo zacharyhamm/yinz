@@ -262,6 +262,56 @@ headless plugin is never rendered.
 **Decision**: batch delivery keeps event order. The host renders once at the end
 of a batch when any result in it requested a render.
 
+### Rust widgets in a runner
+
+Use ordinary `yinz-tile` and `yinz-tile-markdown` dependencies in your plugin's
+manifest. Both default dependency graphs omit the host runtime. On Linux x86_64
+with Cargo 1.100.0, the locked normal graph went from 164 to 81 packages for
+`yinz-tile` and from 168 to 86 for `yinz-tile-markdown`. Each count uses a
+separate `cargo tree --locked -p <package> -e normal --prefix none --format '{p}'`
+with default features and counts distinct package name and version pairs,
+including the selected package. SDK shipping in #412 follows the #206 types
+split recorded in Q3.
+
+Reserve stdout for v1 protocol frames, each with a four-byte big-endian length
+followed by UTF-8 JSON. Put the widget strings in the `render` result's frame
+text and send diagnostics to stderr.
+
+- For text, tables, ribbons and lists, use `serialize_text`, `serialize_table`,
+  `serialize_ribbon` and `serialize_nested_list`, or their `_with_coordinates`
+  variants.
+- For buttons and labels, use `Button::serialize` and `Label::serialize`. For
+  forms and dialogs, use `Form::render_buffer_in_viewport` and
+  `Dialog::render_buffer`. Use the buffer's `output` as render text. A `cursor`
+  of `None` preserves the current cursor. For `Some(None)`, send a `ShowCursor`
+  host call with `null` to hide it. For `Some(Some((x, y)))`, send `ShowCursor`
+  with `[x, y]` to place it. Complete the host call before returning the render
+  result.
+- For images, include `png_transmit_sequence` once per image per client, then
+  `place_image_sequence` to establish the virtual placement for that client.
+  Include `image_row` for each row on every render. Prefix each row with a
+  cursor move when placing the image at explicit coordinates. A reconnecting
+  client has a fresh image store and needs its own transmission and placement.
+
+Rust callers migrating tile's host imports can use these paths directly.
+
+| Previous import | Import from |
+|---|---|
+| `yinz_tile::agent` | `yinz_agent_runtime` or `agent_proto::agent` |
+| `yinz_tile::plugin_authoring` | `yinz_plugin_authoring::authoring` |
+| `yinz_tile::project_config` | `yinz_project_config` |
+| `yinz_tile::prelude::ToAnyhow` | `yinz_runtime::errors::prelude::ToAnyhow` |
+
+For the pure Scheme naming and edit helpers, disable the authoring crate's
+default features in your dependency declaration. The default `worker` feature
+brings in `yinz-runtime` and supports the worker-backed APIs.
+
+```toml
+[dependencies.yinz-plugin-authoring]
+path = "../yinz/yinz-plugin-authoring"
+default-features = false
+```
+
 ## Deferred rendering
 
 **Decision**: `render` returns the latest accepted frame for that client and

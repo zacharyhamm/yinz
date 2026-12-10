@@ -577,7 +577,7 @@ fn v4_archive_upgrade_adds_nullable_attribution_without_changing_legacy_rows() {
             "tool_name": "shell",
             "agent_id": format!("worker-{revision:03}"),
         }));
-        let capture = yinz_tile::agent::tool_capture::prepare("claude", &hook).unwrap();
+        let capture = crate::agent::tool_capture::prepare("claude", &hook).unwrap();
         b.apply(vec![yinz_tile::prelude::Mutation::put(rows::ENTRY_ENTITY)
             .uid(format!("legacy-tool-{revision:03}"))
             .set("run_id", "run")
@@ -864,8 +864,8 @@ fn collapsed_activity_never_reads_current_payloads_even_for_discarded_workers() 
         "hook_event_name": "PostToolUse",
         "tool_name": "shell",
     }));
-    let mut capture = yinz_tile::agent::tool_capture::prepare("claude", &hook).unwrap();
-    capture.output = Some(yinz_tile::agent::tool_capture::Payload {
+    let mut capture = crate::agent::tool_capture::prepare("claude", &hook).unwrap();
+    capture.output = Some(crate::agent::tool_capture::Payload {
         text: "x".repeat(16_000),
         format: "text".into(),
         original_bytes: 16_000,
@@ -1014,7 +1014,7 @@ fn scalar_attribution_preserves_legacy_precedence_for_current_and_unmarked_rows(
         "tool_name": "shell",
         "agent_id": "payload-worker",
     }));
-    let tool = yinz_tile::agent::tool_capture::prepare("claude", &hook).unwrap();
+    let tool = crate::agent::tool_capture::prepare("claude", &hook).unwrap();
     for legacy in [false, true] {
         let offset = if legacy { 10 } else { 0 };
         let mut entries = [

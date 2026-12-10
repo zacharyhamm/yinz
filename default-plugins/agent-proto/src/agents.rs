@@ -146,7 +146,7 @@ pub fn checkout_location(host: Option<&str>, cwd: Option<&str>) -> Option<Locati
 // `yinz_types::agent` now, because the server reads it too: where a spawned agent pane
 // goes is decided before the process has said anything, from the same list `agent-service`
 // latches "detected" from. Re-exported so every caller in the plugins keeps one name for it.
-pub use yinz_tile::agent::{kind_from_command, kind_of, program, KINDS};
+pub use crate::agent::{kind_from_command, kind_of, program, KINDS};
 
 /// The agent kind a pane title names, or `None`.
 ///
@@ -158,7 +158,7 @@ pub fn kind_from_title(title: &str) -> Option<String> {
     title
         .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
         .find_map(|word| {
-            yinz_tile::agent::provider::provider(word)
+            crate::agent::provider::provider(word)
                 .filter(|provider| provider.kind == word)
                 .map(|provider| provider.kind.clone())
         })
@@ -201,7 +201,7 @@ pub fn is_shell(command: &str) -> bool {
     // A login shell is spelled `-zsh` in argv, which is not a dash-segment to
     // strip but a marker to ignore.
     let stem = stem.strip_prefix('-').unwrap_or(stem);
-    yinz_tile::agent::SHELLS.contains(&stem)
+    crate::agent::SHELLS.contains(&stem)
 }
 
 /// Whether a kind the user typed is one we will show to the model.
@@ -347,7 +347,7 @@ pub fn activity_hash(activity: &Activity, pane_id: u32) -> Option<u64> {
 // What an agent says about itself
 // ---------------------------------------------------------------------------
 
-pub use yinz_tile::agent::{
+pub use crate::agent::{
     clean_hint, hook_detail, hook_detail_for, question_text, waiting_detail,
     waiting_needs_a_person, HOOK_DETAIL_CHARS, HOOK_SESSION_END, WAITING_DETAIL_CHARS,
 };
@@ -451,7 +451,7 @@ pub type HookFeeds = BTreeMap<u32, HookFeed>;
 /// `SessionEnd` is `None` here too, and deliberately: it does not move a feed to a
 /// state, it ends one. Callers check [`HOOK_SESSION_END`] first.
 pub fn hook_phase(kind: &str, event: &crate::wire::AgentHook) -> Option<HookPhase> {
-    yinz_tile::agent::hook_state_for(kind, event).and_then(HookPhase::from_state)
+    crate::agent::hook_state_for(kind, event).and_then(HookPhase::from_state)
 }
 
 /// A line already cleaned for a toast, cut again to what one cell of a row can hold.

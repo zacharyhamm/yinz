@@ -1,6 +1,7 @@
 //! Helper functions for querying cargo metadata
 use anyhow::Context;
 use serde_json::Value;
+use std::{collections::BTreeSet, path::Path};
 use xshell::{cmd, Shell};
 
 /// Get cargo metadata for the workspace
@@ -13,10 +14,57 @@ pub fn get_cargo_metadata(sh: &Shell) -> anyhow::Result<Value> {
     serde_json::from_str(&metadata_json).context("Failed to parse cargo metadata JSON")
 }
 
-/// Check every dependency entry Cargo reports, including build, dev, optional and target ones.
-pub fn check_dependency_boundaries(sh: &Shell) -> anyhow::Result<()> {
-    let _pd = sh.push_dir(crate::project_root());
-    validate_dependency_boundaries(&get_cargo_metadata(sh)?)
+/// Check declared workspace dependencies and the resolved graphs for plugin consumers.
+pub fn check_dependency_boundaries(sh: &Shell, workspace: &Path) -> anyhow::Result<()> {
+    let _pd = sh.push_dir(workspace);
+    validate_dependency_boundaries(&get_cargo_metadata(sh)?)?;
+
+    let cargo = crate::cargo().context("Failed to find cargo executable")?;
+    // Select each library separately so other workspace members cannot enable its features.
+    for root in ["yinz-tile", "yinz-tile-markdown"] {
+        let package_format = "{p}";
+        let tree = cmd!(
+            sh,
+            "{cargo} tree --locked -p {root} --edges normal,build --target all --prefix none --format {package_format} --color never"
+        )
+        .read()
+        .with_context(|| format!("Failed to resolve the {root} plugin dependency graph"))?;
+        validate_plugin_graph(root, &tree)?;
+    }
+    Ok(())
+}
+
+const PLUGIN_FORBIDDEN_DEPENDENCIES: &[&str] = &[
+    "tokio",
+    "log4rs",
+    "kdl",
+    "nix",
+    "yinz-runtime",
+    "yinz-agent-runtime",
+    "yinz-plugin-authoring",
+    "yinz-project-config",
+];
+
+fn validate_plugin_graph(root: &str, tree: &str) -> anyhow::Result<()> {
+    let package_names: BTreeSet<_> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    anyhow::ensure!(
+        package_names.contains(root),
+        "Cargo tree did not list {root} in its plugin dependency graph"
+    );
+
+    let forbidden: Vec<_> = package_names
+        .into_iter()
+        .filter(|name| PLUGIN_FORBIDDEN_DEPENDENCIES.contains(name))
+        .collect();
+    anyhow::ensure!(
+        forbidden.is_empty(),
+        "{root} plugin dependency graph contains forbidden packages: {}",
+        forbidden.join(", ")
+    );
+    Ok(())
 }
 
 const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
@@ -89,16 +137,8 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-test-support",
         ],
     ),
-    (
-        "yinz-tile",
-        &[
-            "yinz-project-config",
-            "yinz-plugin-authoring",
-            "yinz-types",
-            "yinz-runtime",
-            "yinz-agent-runtime",
-        ],
-    ),
+    ("yinz-tile", &["yinz-types", "yinz-errors"]),
+    ("yinz-tile-markdown", &["yinz-tile"]),
     ("yinz-key-codec", &["yinz-core"]),
     ("yinz-host-protocol", &["yinz-types"]),
     ("yinz-storage", &["yinz-types", "yinz-runtime"]),

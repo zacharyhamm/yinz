@@ -5748,7 +5748,7 @@ fn a_redelivered_notification_does_not_land_twice() {
 /// Reports that differ only beyond the retained prefix must not share a history id.
 #[test]
 fn a_notification_cut_by_the_broadcast_cap_gets_no_id() {
-    let lines = yinz_tile::agent::HOOK_BROADCAST_MAX_BYTES / 10;
+    let lines = crate::agent::HOOK_BROADCAST_MAX_BYTES / 10;
     let prune = |text: &str| {
         let event = prompt_event(text);
         event
@@ -5780,7 +5780,7 @@ fn a_notification_cut_by_the_broadcast_cap_gets_no_id() {
 /// an opener whose closer the cap cut off.
 #[test]
 fn an_oversize_collapsed_paste_is_recorded_without_its_wrapper() {
-    let body = "build\n".repeat(yinz_tile::agent::HOOK_BROADCAST_MAX_BYTES / 4);
+    let body = "build\n".repeat(crate::agent::HOOK_BROADCAST_MAX_BYTES / 4);
     let event = prompt_event(&format!(
         "\n\n<pasted_content id=\"8c9e\">\n{body}\n</pasted_content id=\"8c9e\">\n"
     ));

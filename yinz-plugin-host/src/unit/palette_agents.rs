@@ -101,20 +101,38 @@ fn live_agent_labels_use_panel_project_and_checkout_metadata() {
 
 fn repository() -> (tempfile::TempDir, DataAccess) {
     let temp = tempfile::tempdir().unwrap();
-    git(temp.path(), &["init", "-b", "main"]);
-    git(
-        temp.path(),
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    );
+    let fixture_git = |args: &[&str]| {
+        // Ignore inherited config sources, including config-defined hooks that do not use hooksPath.
+        let output = process::Command::new("git")
+            .current_dir(temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    fixture_git(&["init", "-b", "main", "--template="]);
+    fixture_git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
     let data = DataAccess::sqlite(&temp.path().join("data"));
     for definition in project_data::store::shared_defs() {
         data.plugin_data()

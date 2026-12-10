@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::fs;
 
 /// Every library with all its allowed edges, and Agent with its authoring dev-dependency.
 fn allowed_workspace() -> Value {
@@ -67,6 +68,8 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
         ("yinz-key-codec", "yinz-agent-types"),
         ("yinz-terminal-graphics", "yinz-agent-types"),
         ("yinz-errors", "yinz-types"),
+        ("yinz-tile", "yinz-runtime"),
+        ("yinz-tile-markdown", "yinz-types"),
         ("yinz-key-codec", "yinz-types"),
         ("yinz-terminal-graphics", "yinz-types"),
         ("yinz-steel", "yinz-steel-builtins"),
@@ -249,7 +252,111 @@ fn engine_free_crates_reject_engines_directly_and_through_workspace_crates() {
 
 #[test]
 fn current_workspace_respects_dependency_boundaries() {
-    check_dependency_boundaries(&Shell::new().unwrap()).unwrap();
+    check_dependency_boundaries(&Shell::new().unwrap(), &crate::project_root()).unwrap();
+}
+
+#[test]
+fn plugin_graph_matches_exact_package_names() {
+    let root = "yinz-tile-markdown";
+    let clean = "yinz-tile-markdown v1.0.0 (/repo)\nyinz-tile v1.0.0\ntokio-util v0.7.0\nnix-extra v1.0.0\n";
+    validate_plugin_graph(root, clean).unwrap();
+    for name in [
+        "tokio",
+        "log4rs",
+        "kdl",
+        "nix",
+        "yinz-runtime",
+        "yinz-agent-runtime",
+        "yinz-plugin-authoring",
+        "yinz-project-config",
+    ] {
+        let tree = format!("{clean}{name} v0.1.0\n{name} v0.2.0 (*)\n");
+        assert_eq!(
+            validate_plugin_graph(root, &tree).unwrap_err().to_string(),
+            format!("{root} plugin dependency graph contains forbidden packages: {name}")
+        );
+    }
+    assert!(validate_plugin_graph(root, "yinz-tile v1.0.0")
+        .unwrap_err()
+        .to_string()
+        .contains("did not list yinz-tile-markdown"));
+}
+
+#[test]
+fn plugin_boundary_rejects_transitive_dependency_enabled_by_markdown() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let members: Vec<_> = LIBRARY_DEPENDENCIES.iter().map(|(name, _)| name).collect();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[workspace]\nresolver = \"3\"\nmembers = {members:?}\nexclude = [\"vendor/tokio\"]\n"
+        ),
+    )
+    .unwrap();
+    let write_manifest = |dir: &str, name: &str, sections: &str| {
+        fs::write(
+            root.join(dir).join("Cargo.toml"),
+            format!(
+                "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n{sections}"
+            ),
+        )
+        .unwrap();
+    };
+    for (dir, name) in members
+        .into_iter()
+        .map(|&name| (name, name))
+        .chain([("vendor/tokio", "tokio")])
+    {
+        fs::create_dir_all(root.join(dir).join("src")).unwrap();
+        fs::write(root.join(dir).join("src/lib.rs"), "").unwrap();
+        write_manifest(dir, name, "");
+    }
+    write_manifest(
+        "yinz-tile",
+        "yinz-tile",
+        r#"[features]
+fixture-host = ["dep:innocent_alias"]
+
+[dependencies]
+innocent_alias = { package = "tokio", path = "../vendor/tokio", optional = true }
+"#,
+    );
+    let sh = Shell::new().unwrap();
+    let cargo = crate::cargo().unwrap();
+    for forbidden in [false, true] {
+        let features = if forbidden {
+            r#", features = ["fixture-host"]"#
+        } else {
+            ""
+        };
+        write_manifest(
+            "yinz-tile-markdown",
+            "yinz-tile-markdown",
+            &format!(
+                r#"[dependencies]
+yinz-tile = {{ path = "../yinz-tile"{features} }}
+"#
+            ),
+        );
+
+        {
+            let _dir = sh.push_dir(root);
+            cmd!(sh, "{cargo} generate-lockfile --offline")
+                .run()
+                .unwrap();
+            validate_dependency_boundaries(&get_cargo_metadata(&sh).unwrap()).unwrap();
+        }
+        let result = check_dependency_boundaries(&sh, root);
+        if forbidden {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "yinz-tile-markdown plugin dependency graph contains forbidden packages: tokio"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[test]

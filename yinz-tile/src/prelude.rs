@@ -3,8 +3,7 @@ pub use crate::clock::{
 };
 pub use crate::ui_components::*;
 pub use crate::*;
-pub use yinz_runtime::consts::VERSION;
-pub use yinz_runtime::errors::prelude::*;
+pub use yinz_errors::prelude::*;
 pub use yinz_types::data::*;
 pub use yinz_types::input::actions;
 pub use yinz_types::pane_size::Size;
@@ -32,3 +31,5 @@ pub use yinz_types::multipane::{
 };
 
 pub use yinz_types::pane_tabs::*;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

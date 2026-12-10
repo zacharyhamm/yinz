@@ -8,7 +8,7 @@ fn one_entry_matching_text_and_tool_payload_produces_one_hit() {
     let backend = backend();
     let mut run = run("both", "codex", "main", 1);
     let mut entry = entry(7, RunEntryKind::Message, "matching needle", 1);
-    entry.tool = yinz_tile::agent::tool_capture::prepare(
+    entry.tool = crate::agent::tool_capture::prepare(
         "codex",
         &flat_hook(json!({
             "hook_event_name": "PostToolUse",

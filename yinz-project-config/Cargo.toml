@@ -16,8 +16,7 @@ kdl = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# Only the host-side readers and writers touch the filesystem; `parse` and the types also build
-# for the wasm plugins through yinz-tile.
+# The filesystem readers and writers use these dependencies on non-Wasm targets.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libc = { workspace = true }
 sha2 = { workspace = true }

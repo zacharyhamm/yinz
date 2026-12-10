@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 # The pure store seam, schemas and project registry, re-exported unchanged.
 project-data = { path = "../project-data" }
+yinz-agent-runtime = { workspace = true }
 yinz-types = { workspace = true }
 yinz-tile = { path = "../../yinz-tile" }
 yinz-tile-utils = { path = "../../yinz-tile-utils" }

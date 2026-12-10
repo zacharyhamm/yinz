@@ -1,5 +1,5 @@
 //! Pure agent launch planning and pane aliases shared by the host and Scheme model bridge.
-pub use yinz_tile::agent::launch::*;
+pub use crate::agent::launch::*;
 use yinz_tile::prelude::AGENT_PANE_CONTEXT;
 
 /// The plugin alias for each of the two agent panes.
