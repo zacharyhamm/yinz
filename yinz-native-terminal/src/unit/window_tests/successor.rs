@@ -607,10 +607,10 @@ fn native_successor_remote_admission_failure_falls_back_to_the_recorded_host() {
             assert!(
                 notice.contains("Reattached to host / active")
                     && notice.contains(
-                        "`ssh host yinz update --resume-client 8 --client CURRENT --session \
-                         active`"
+                        "`ssh host 'yinz update --resume-client 8 --client CURRENT --session \
+                         active'`"
                     )
-                    && notice.contains("`ssh host yinz --session active action list-clients`"),
+                    && notice.contains("`ssh host 'yinz --session active action list-clients'`"),
                 "{notice}"
             );
             app.recovery_tick(Instant::now() + Duration::from_secs(120), SystemTime::now());

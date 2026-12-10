@@ -1420,3 +1420,26 @@ fn native_restart_mixed_session_prerelease_update() {
 fn native_restart_mixed_session_stable_update() {
     check_mixed_release_update(ReleaseChannel::Stable);
 }
+
+/// A remote window's launcher (#260) probes its forward image for exactly this report before
+/// exec, so this binary's answer is what every remote restart depends on. It runs the real
+/// binary's dispatch in `src/main.rs`, as the native restart cases' installations do.
+#[test]
+#[cfg(feature = "native-terminal")]
+fn native_remote_target_support_probe_is_exact() {
+    let runtime = NativeEntryRuntime::new();
+    let output = runtime
+        .command()
+        .arg(yinz_types::update_client::NATIVE_REMOTE_TARGET_SUPPORT_ARG)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "{\"remote_target\":1}\n"
+    );
+    yinz_client::update::resume::PinnedExecutable::open(&runtime.binary)
+        .unwrap()
+        .check_remote_target_support()
+        .unwrap();
+}

@@ -79,7 +79,9 @@ pub(crate) fn exec(
 /// A failed restart's reconnect to the restart target. After a failed exec the window has no
 /// attachment left, and before one it is attached to the source that commit retires, so the
 /// reconnect cannot be cancelled. Its failure ends in an error window, never in a dismissible
-/// switch notice. Once it lands, the window says it was not updated and how to recover.
+/// switch notice. A remote window (#260) reconnects through recovery instead, retrying with
+/// backoff until it lands or a permanent failure stops it in that error window. Once it lands,
+/// the window says it was not updated and how to recover.
 pub(super) struct FailedRestart {
     original: ClientId,
     session: String,
@@ -190,13 +192,13 @@ impl FailedRestart {
 }
 
 /// `command` as run on the session's host: through `ssh HOST` for a remote window's session
-/// (#260), since run on this host it would address a same-named local session.
+/// (#260), since run on this host it would address a same-named local session. ssh hands the
+/// remote shell its arguments joined by spaces, so `command`, already quoted for a shell, is
+/// quoted once more as a single argument: the remote shell then reads it as written here.
 pub(super) fn on_host(host: Option<&str>, command: &str) -> String {
+    use yinz_runtime::session_checkpoint::shell_argument;
     match host {
-        Some(host) => format!(
-            "ssh {} {command}",
-            yinz_runtime::session_checkpoint::shell_argument(host)
-        ),
+        Some(host) => format!("ssh {} {}", shell_argument(host), shell_argument(command)),
         None => command.to_owned(),
     }
 }
@@ -834,7 +836,7 @@ impl App {
     /// Never stay on the retired source: attach to the restart target, the replacement
     /// server, as an ordinary participant. The reconnect replaces any other staged switch,
     /// since cancelling that one would leave the window on the retired source. A remote window
-    /// reconnects through a fresh forward to its own host (#260), never to a local session.
+    /// reconnects through recovery to its own host (#260), never to a local session.
     fn reconnect_after_restart(
         &mut self,
         target: SessionConnection,
@@ -846,23 +848,18 @@ impl App {
             self.retire_updates(pending.id);
         }
         let failed = FailedRestart::new(original, &target, reason, &self.endpoint, &self.opts);
+        if failed.host.is_some() && self.recovery.is_some() {
+            self.recover_after_restart(failed);
+            return;
+        }
         let id = self.next_connection_id;
         self.next_connection_id += 1;
         let destination = failed.session.clone();
-        let staged = match (&failed.host, &self.recovery) {
-            (Some(host), Some(recovery)) => PendingSwitch::stage_recovery(
-                self,
-                recovery.reattach.clone(),
-                host.clone(),
-                id,
-                1,
-                Instant::now() + yinz_client::remote_recovery::ATTEMPT_TIMEOUT,
-                destination,
-            ),
-            (Some(host), None) => Err(anyhow!(
+        let staged = match &failed.host {
+            Some(host) => Err(anyhow!(
                 "the window cannot replace its forward to {host} to reconnect"
             )),
-            (None, _) => PendingSwitch::stage(self, id, target, destination),
+            None => PendingSwitch::stage(self, id, target, destination),
         };
         match staged {
             Ok(mut pending) => {
@@ -874,6 +871,29 @@ impl App {
             },
             Err(error) => self.restart_reconnect_failed(failed, error),
         }
+    }
+
+    /// A remote window's reconnect after a failed restart (#260): release whatever attachment
+    /// is left and recover to the restart target on the window's host, with the backoff,
+    /// attempt deadline and permanent-failure policy of any lost forward, so an outage that
+    /// outlasts one attempt does not end the window. Each attempt reattaches only to an existing
+    /// session and opens as a participant. The target's name replaces the attached one, which
+    /// may be the source's `.retired-<operation>` name. Adoption shows the failed restart's
+    /// notice; a recovery that stops shows its way back.
+    fn recover_after_restart(&mut self, failed: FailedRestart) {
+        self.lost.borrow_mut().take();
+        self.release_attachment();
+        self.reset_pointer_state();
+        // Late wakes from a released reader now name a retired id, which matches nothing.
+        self.connection_id = self.next_connection_id;
+        self.next_connection_id += 1;
+        self.args.session_name = Some(failed.session.clone());
+        self.renamed_from = None;
+        self.switch_notice = None;
+        self.capture_pending = None;
+        let diagnostic = failed.reason.clone();
+        self.restart_recovery = Some(failed);
+        self.begin_reconnecting(&diagnostic, Instant::now());
     }
 
     /// The reconnect after a failed restart failed or timed out: show the way back instead

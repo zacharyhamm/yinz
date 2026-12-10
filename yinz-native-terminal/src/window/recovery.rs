@@ -438,19 +438,7 @@ impl App {
                 return;
             }
         }
-        // The replacement never saw presses on this attachment. Ignore their releases,
-        // just as we ignore releases for buttons pressed before the first repaint.
-        for (button, held) in [
-            (MouseButton::Left, self.buttons.0),
-            (MouseButton::Right, self.buttons.1),
-            (MouseButton::Middle, self.buttons.2),
-        ] {
-            if held {
-                self.buttons_pressed_before_repaint.insert(button);
-            }
-        }
-        self.buttons = (false, false, false);
-        self.scroll = ScrollAccumulator::default();
+        self.reset_pointer_state();
         // Bounded at 100ms by AttachedSender::drop, so a dead forward cannot block here.
         self.sender = None;
         if let Some(prepared) = self.prepared.take() {
@@ -466,19 +454,24 @@ impl App {
         if self.restart_lost(&diagnostic) {
             return;
         }
-        // A failed restart's reconnect has its own forward and ends in its own error window,
-        // so it outlives the attachment it replaces.
-        if self
-            .pending_switch
-            .as_ref()
-            .is_some_and(|pending| pending.restart.is_some())
-        {
-            log::warn!("the attachment was lost while reconnecting after a failed restart");
-            self.pacer.schedule();
-            return;
-        }
         self.pending_switch = None;
         self.begin_reconnecting(&diagnostic, now);
+    }
+
+    /// The replacement never saw presses on the lost attachment. Ignore their releases, just
+    /// as we ignore releases for buttons pressed before the first repaint.
+    pub(super) fn reset_pointer_state(&mut self) {
+        for (button, held) in [
+            (MouseButton::Left, self.buttons.0),
+            (MouseButton::Right, self.buttons.1),
+            (MouseButton::Middle, self.buttons.2),
+        ] {
+            if held {
+                self.buttons_pressed_before_repaint.insert(button);
+            }
+        }
+        self.buttons = (false, false, false);
+        self.scroll = ScrollAccumulator::default();
     }
 
     /// Enter reconnecting: show the overlay and schedule the first attempt, or stop on a
@@ -693,11 +686,10 @@ impl App {
         if self.stop_if_recovery_cancelled() {
             return;
         }
-        // A failed restart's reconnect ends in its own error window, however it fails.
         if self
             .pending_switch
             .as_ref()
-            .is_some_and(|p| p.attempt.is_some() && p.restart.is_none())
+            .is_some_and(|p| p.attempt.is_some())
             && definitive_native_fault(&error)
         {
             self.stop_recovery(error);
@@ -793,6 +785,13 @@ impl App {
             )
         };
         log::error!("{status}: {diagnostic}");
+        if let Some(failed) = self.restart_recovery.take() {
+            // A remote window recovering from a failed restart (#260) shows how to reopen the
+            // session and recover the update on its host.
+            self.recovery = None;
+            self.restart_reconnect_failed(failed, error);
+            return;
+        }
         self.release_error_window_state();
         self.recovery = None;
         self.error = Some(error);

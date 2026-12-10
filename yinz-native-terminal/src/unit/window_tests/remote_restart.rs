@@ -1,9 +1,9 @@
 //! A `yinz terminal --remote` window as an in-place update participant (#260), over a relayed
 //! stub forward: its opening, its restart record, the forward's release around the exec, its
-//! reconnect after a failed restart, a loss while the restart is held, and recovery while the
-//! source is retired.
+//! reconnect after a failed restart (retried with recovery's backoff), a loss while the restart
+//! is held, and recovery while the source is retired.
 use super::*;
-use crate::prepared_tests::stub_ssh;
+use crate::prepared_tests::{stub_ssh, Fixture, Mode};
 use crate::window::restart::{FailedRestart, FORWARD_RELEASE_LIMIT, PREPARE_LIMIT};
 use std::path::{Path, PathBuf};
 use yinz_client::update::resume::{AttemptTicket, BoundRecord, NativeInputError, PinnedExecutable};
@@ -59,6 +59,7 @@ fn refuse_exec(
 
 /// A participating remote window with a published installation.
 struct Participant {
+    test: String,
     window: RemoteWindow,
     replacements: Replacements,
     _dir: tempfile::TempDir,
@@ -85,6 +86,7 @@ impl Participant {
             .expect("a remote CLI window serves updates")
             .set_test_executable(executable.clone());
         let mut participant = Self {
+            test: test.to_owned(),
             window,
             replacements,
             _dir: dir,
@@ -207,27 +209,94 @@ impl Participant {
         }
     }
 
-    /// The staged reconnect to the restart target, carrying the failed restart.
+    /// The window recovers to the restart target on its own host, still a participant and
+    /// carrying the failed restart.
     fn reconnecting(&self) -> &FailedRestart {
-        assert!(self.window.app.restart.is_none());
-        let pending = self
-            .window
-            .app
-            .pending_switch
-            .as_ref()
-            .expect("the window stages its reconnect to the restart target");
-        assert_eq!(pending.destination, "work");
+        let app = &self.window.app;
+        assert!(app.restart.is_none());
         assert!(
-            pending.attempt.is_some(),
-            "a remote window reconnects through a fresh forward"
+            app.recovering(),
+            "a remote window reconnects through recovery"
         );
-        pending
-            .restart
+        assert!(app.startup_error.is_none());
+        assert_eq!(app.args.session_name.as_deref(), Some("work"));
+        assert!(
+            app.updates.is_some(),
+            "the window stays an update participant"
+        );
+        app.restart_recovery
             .as_ref()
-            .expect("the reconnect carries the failed restart")
+            .expect("the recovery carries the failed restart")
     }
 
-    /// The reconnect's forward was refused, so the window shows the host-aware way back.
+    /// Run the attempt that is due now and wait for its refusal by the default replacement
+    /// forward, a transient `Connection refused`. Returns when the next attempt is due.
+    fn refused_attempt(&mut self) -> Instant {
+        self.window.tick(Instant::now());
+        assert!(
+            self.window.app.pending_switch.is_some(),
+            "the first reconnect attempt is due at once"
+        );
+        self.window
+            .pump("the refused attempt", |app| app.pending_switch.is_none());
+        self.reconnecting();
+        self.window
+            .app
+            .recovery
+            .as_ref()
+            .and_then(|recovery| recovery.reconnecting.as_ref()?.next_retry)
+            .expect("a refused attempt schedules the next with backoff")
+    }
+
+    /// A transient refusal, then a reconnect after the backoff that lands on the restart
+    /// target as a participant. Returns the notice the reconnected window shows and the
+    /// replacement forward, whose session end the caller keeps.
+    fn reconnect_after_refusal(&mut self) -> (String, Fixture, RemotePeer) {
+        let expected = self.reconnecting().notice();
+        let next = self.refused_attempt();
+        let (replacement, prepared) = Fixture::start(&self.test, Mode::Relay);
+        self.replacements.push(Ok(prepared));
+        self.window.tick(next);
+        let mut peer = RemotePeer::new(replacement.accept_peer());
+        let assets = peer.opened_assets(&self.window.app.paints);
+        assert_eq!(
+            assets.native_participant,
+            Some(update_client::NATIVE_PARTICIPANT_REVISION),
+            "the reconnect opens as a participant"
+        );
+        peer.send(advertisement(Some(
+            yinz_types::render_negotiation::REVISION,
+        )));
+        self.window.pump("the replacement's offer", |app| {
+            app.pending_switch
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.handshake, session::Handshake::Offered(..)))
+        });
+        peer.select();
+        peer.send(destination_frame());
+        self.window
+            .pump("the reconnect's adoption", |app| !app.recovering());
+        let app = &self.window.app;
+        assert_eq!(
+            *self.replacements.names.lock().unwrap(),
+            ["work", "work"],
+            "each attempt reattaches the restart target on the window's host"
+        );
+        assert!(app.startup_error.is_none() && app.restart_recovery.is_none());
+        assert!(
+            app.updates.is_some(),
+            "the reconnected window stays a participant"
+        );
+        let notice = app
+            .switch_notice
+            .clone()
+            .expect("the failed restart's notice");
+        assert_eq!(notice, expected);
+        (notice, replacement, peer)
+    }
+
+    /// The reconnect stopped on a permanent failure, so the window shows the host-aware way
+    /// back.
     fn reconnect_failed(&mut self) -> String {
         self.window
             .pump("the reconnect's failure", |app| app.startup_error.is_some());
@@ -236,6 +305,7 @@ impl Participant {
             ["work"],
             "the reconnect reattaches the restart target on the window's host"
         );
+        assert!(self.window.app.recovery.is_none());
         self.window.app.startup_error.clone().unwrap()
     }
 }
@@ -314,23 +384,20 @@ fn remote_native_restart_records_its_host_and_releases_the_forward_after_the_rep
         participant.window.fixture.reaped(),
         "the forward's ssh was ended before the exec"
     );
-    // The exec failed: the window reconnects to its own host, never a local session.
-    let overlay = participant.reconnecting().overlay.clone();
-    assert!(
-        overlay.starts_with("This window was not updated. Reconnecting to host / work;"),
-        "{overlay}"
-    );
-    let text = participant.reconnect_failed();
+    // The exec failed: the window reconnects to its own host, never a local session, and a
+    // transient refusal only delays it.
+    let (notice, replacement, peer) = participant.reconnect_after_refusal();
     for expected in [
-        "could not reconnect to host / work.",
-        "Reattach with `yinz terminal --remote host -- work`.",
-        "`ssh host yinz update --resume-client 7 --client CURRENT --session work`",
-        "`ssh host yinz --session work action list-clients`",
+        "This window was not updated and still runs the previous version.",
+        "`ssh host 'yinz update --resume-client 7 --client CURRENT --session work'`",
+        "`ssh host 'yinz --session work action list-clients'`",
         "exec-failed",
     ] {
-        assert!(text.contains(expected), "{text:?} lacks {expected:?}");
+        assert!(notice.contains(expected), "{notice:?} lacks {expected:?}");
     }
     participant.window.finish();
+    drop(peer);
+    assert!(replacement.reaped());
 }
 
 #[test]
@@ -377,18 +444,55 @@ fn remote_native_restart_lost_while_held_keeps_the_record_and_reconnects_to_the_
     participant
         .window
         .pump("the loss during the restart", |app| {
-            app.restart.is_none() && app.pending_switch.is_some()
+            app.restart.is_none() && app.recovering()
         });
     participant.reconnecting();
     assert!(
         record.exists(),
         "the prepared record stays for a newer attempt"
     );
-    let text = participant.reconnect_failed();
+    // The outage outlasts the first attempt; the next one, after its backoff, reconnects.
+    let (notice, replacement, peer) = participant.reconnect_after_refusal();
     assert!(
-        text.contains("the attachment was lost during the native restart"),
-        "{text}"
+        notice.contains("the attachment was lost during the native restart"),
+        "{notice}"
     );
+    assert!(record.exists());
+    participant.window.finish();
+    drop(peer);
+    assert!(replacement.reaped());
+}
+
+#[test]
+fn remote_native_restart_reconnect_stops_with_the_host_guidance_on_a_permanent_failure() {
+    const TEST: &str = "window::tests::remote_restart::remote_native_restart_reconnect_stops_with_the_host_guidance_on_a_permanent_failure";
+    if stub_ssh() {
+        return;
+    }
+    let mut participant = Participant::attach(TEST);
+    participant.prepare();
+    drop(participant.window.peer.take());
+    participant
+        .window
+        .pump("the loss during the restart", |app| {
+            app.restart.is_none() && app.recovering()
+        });
+    participant.reconnecting();
+    participant
+        .replacements
+        .push(Err(anyhow!("Host key verification failed.")));
+    participant.window.tick(Instant::now());
+    let text = participant.reconnect_failed();
+    for expected in [
+        "could not reconnect to host / work.",
+        "Reattach with `yinz terminal --remote host -- work`.",
+        "`ssh host 'yinz update --resume-client 7 --client CURRENT --session work'`",
+        "`ssh host 'yinz --session work action list-clients'`",
+        "the attachment was lost during the native restart",
+        "Host key verification failed.",
+    ] {
+        assert!(text.contains(expected), "{text:?} lacks {expected:?}");
+    }
     participant.window.finish();
 }
 
@@ -431,10 +535,47 @@ fn remote_participant_recovery_after_retirement_reattaches_the_replacement_name(
     }
 }
 
+/// The arguments the remote `yinz` receives when the user runs `command`: a stub `ssh` hands
+/// the remote shell its arguments joined by spaces, as ssh does, and a stub `yinz` prints its
+/// arguments one per line. Anything else the remote shell ran prints too.
+fn run_on_host(command: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    yinz_test_support::write_warm_script(&dir.path().join("ssh"), r#"shift; exec /bin/sh -c "$*""#);
+    yinz_test_support::write_warm_script(&dir.path().join("yinz"), r#"printf '%s\n' "$@""#);
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}: {output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The command quoted in `text` after `before`, up to the next backtick.
+fn quoted_after<'a>(text: &'a str, before: &str) -> &'a str {
+    let start = text
+        .find(before)
+        .unwrap_or_else(|| panic!("{text:?} lacks {before:?}"));
+    let rest = &text[start + before.len()..];
+    &rest[..rest.find('`').unwrap()]
+}
+
 #[test]
 fn remote_failed_restart_guidance_runs_on_the_session_host() {
+    // A space and a shell metacharacter, which the remote shell must not split or run.
+    const NAME: &str = "my work;echo injected";
     let target = SessionConnection {
-        name: Some("my work".into()),
+        name: Some(NAME.into()),
         ..Default::default()
     };
     let remote = FailedRestart::new(
@@ -447,17 +588,57 @@ fn remote_failed_restart_guidance_runs_on_the_session_host() {
     let notice = remote.notice();
     assert!(
         notice.contains(
-            "Recover with `ssh box yinz update --resume-client 7 --client CURRENT --session \
-             'my work'`, where CURRENT is this window's ID in `ssh box yinz --session 'my work' \
-             action list-clients`."
+            "Recover with `ssh box 'yinz update --resume-client 7 --client CURRENT --session \
+             '\\''my work;echo injected'\\'''`, where CURRENT is this window's ID in `ssh box \
+             'yinz --session '\\''my work;echo injected'\\'' action list-clients'`."
         ),
         "{notice}"
     );
+    let recover = [
+        "update",
+        "--resume-client",
+        "7",
+        "--client",
+        "CURRENT",
+        "--session",
+        NAME,
+    ];
+    let list = ["--session", NAME, "action", "list-clients"];
+    assert_eq!(
+        run_on_host(quoted_after(&notice, "Recover with `")),
+        recover
+    );
+    assert_eq!(
+        run_on_host(quoted_after(&notice, "this window's ID in `")),
+        list
+    );
     let failed = remote.reconnect_failed_text(&anyhow!("refused"), Path::new("/log"));
     assert!(
-        failed.contains("Reattach with `yinz terminal --remote box -- 'my work'`."),
+        failed.contains("Reattach with `yinz terminal --remote box -- 'my work;echo injected'`."),
         "{failed}"
     );
+    assert_eq!(
+        run_on_host(quoted_after(&failed, "Then recover with `")),
+        recover
+    );
+    assert_eq!(
+        run_on_host(quoted_after(&failed, "reopened window's ID in `")),
+        list
+    );
+    // A remote successor's fallback gives the same guidance.
+    let fallback = crate::window::successor::fallback_notice(NAME, Some(ORIGINAL), Some("box"));
+    assert_eq!(
+        run_on_host(quoted_after(&fallback, "Recover the update with `")),
+        recover
+    );
+    assert_eq!(
+        run_on_host(quoted_after(&fallback, "this window's ID in `")),
+        list
+    );
+    let target = SessionConnection {
+        name: Some("my work".into()),
+        ..Default::default()
+    };
     // A local window's guidance is unchanged.
     let local = FailedRestart::new(
         ORIGINAL,

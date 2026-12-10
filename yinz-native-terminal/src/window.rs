@@ -271,6 +271,9 @@ struct App {
     /// What the next adopted recovery attempt shows until Esc: a remote successor's fallback
     /// explains the update it could not restore (#260).
     adopted_notice: Option<String>,
+    /// A remote window's failed native restart (#260) while recovery reconnects it to the
+    /// restart target: adoption shows its notice, and a recovery that stops shows its way back.
+    restart_recovery: Option<restart::FailedRestart>,
     #[cfg(test)]
     recovery_observer: Option<recovery::RecoveryObserver>,
     /// The loss a failed write on a recoverable attachment recorded, acted on in the same loop
@@ -2178,6 +2181,7 @@ impl App {
             recovery_observer: None,
             remote_updates: None,
             adopted_notice: None,
+            restart_recovery: None,
             lost: RefCell::new(None),
             write_timeout: None,
             exit_requested: false,
@@ -3806,13 +3810,14 @@ impl App {
         self.mouse_mode = pending.mouse_mode;
         // A failed restart's reconnect says the window was not updated and how to recover, as
         // does a remote successor's fallback once its recovery attempt lands (#260).
-        let adopted = pending
-            .attempt
-            .as_ref()
-            .and_then(|_| self.adopted_notice.take());
+        let (restarted, adopted) = match pending.attempt {
+            Some(_) => (self.restart_recovery.take(), self.adopted_notice.take()),
+            None => (None, None),
+        };
         self.switch_notice = pending
             .restart
             .as_ref()
+            .or(restarted.as_ref())
             .map(restart::FailedRestart::notice)
             .or(adopted);
         self.connection_geometry = ConnectionGeometry::new(size, now);

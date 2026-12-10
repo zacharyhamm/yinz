@@ -108,7 +108,9 @@ Each refusal below happens before any installation is published:
 
 The real-desktop acceptance (`restart_desktop.rs`, source update case) runs on local
 x86_64 only. The Docker SSH acceptance (`sequential_update_ssh.rs`, `native_window`)
-restarts a remote window surface-free against a same-architecture SSH host. aarch64
+restarts a remote window surface-free against a same-architecture SSH host on the stable
+and prerelease channels only; its source-channel case needs a desktop and is tracked as
+Agenda yinz #439. aarch64
 and mixed-architecture native windows, including a remote window whose host differs in
 architecture from the server's, are not validated.
 

@@ -183,6 +183,24 @@ impl RemoteWindow {
         })
     }
 
+    /// When this test first saw the remote coordinator record `client` as restarted. The
+    /// coordinator records it only once its `NativeLaunch` request has returned and the
+    /// successor is ready, so a launch reply that never arrived delays it by the server's
+    /// 30-second request window.
+    fn restarted_at(&self, client: ClientId) -> Instant {
+        let journal = observe("the remote coordinator's restart of the window", || {
+            let journal = self.sessions.journal(true, &self.operation);
+            let ended = matches!(
+                journal.phase,
+                Phase::Complete | Phase::Failed | Phase::RecoveryRequired
+            );
+            (journal.restarted_clients.contains(&client) || ended).then_some(journal)
+        });
+        let at = Instant::now();
+        assert!(journal.restarted_clients.contains(&client), "{journal:?}");
+        at
+    }
+
     /// The local session's server, clients and panes are untouched: a remote window's update
     /// and reconnections never reach a same-named local session.
     fn local_untouched(&self) {
@@ -261,19 +279,21 @@ fn restarts_remote_window_in_place(channel: ReleaseChannel) {
     );
     let before = window.remote_inventory();
     window.update();
+    let restarted = window.restarted_at(window.native);
     let journal = window.journal_in(&[Phase::Complete, Phase::Failed, Phase::RecoveryRequired]);
     assert_eq!(journal.phase, Phase::Complete, "{journal:?}");
     assert!(journal.errors.is_empty(), "{journal:?}");
     assert_eq!(journal.restarted_clients, vec![window.native]);
     assert!(journal.disconnected_clients.is_empty(), "{journal:?}");
     let launch = window.restarted_in_place();
-    // The window ended its forward once the session had its reply: the coordinator did not
-    // wait out the server's 30-second request window for `Restarting`.
-    let promoted = window.source.event("promoted");
+    // The window ended its forward once the session had its reply, so the coordinator's
+    // `NativeLaunch` request returned with `Restarting`: it did not wait out the server's
+    // 30-second request window before recording the restart. The successor's promotion cannot
+    // show this, since it uses the grant with the replacement directly.
+    let waited = restarted.saturating_duration_since(launch.at);
     assert!(
-        promoted.at.duration_since(launch.at) < Duration::from_secs(20),
-        "the successor promoted {:?} after the launch",
-        promoted.at.duration_since(launch.at)
+        waited < Duration::from_secs(20),
+        "the coordinator recorded the restart {waited:?} after the launch"
     );
     let after = window.remote_inventory();
     assert_ne!(after.server_instance, before.server_instance);

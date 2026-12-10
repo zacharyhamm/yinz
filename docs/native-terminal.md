@@ -2188,17 +2188,24 @@ end a launched remote window.
 A lost forward during an update reconnects to the session's name, never to the source's
 `.retired-<operation>` name, which commit ends. A loss while the restart is capturing,
 preparing or held ends the restart, keeps a prepared record for a newer attempt and
-reconnects to the restart target. A failed restart reconnects through a fresh forward to
-HOST, and a successor that cannot promote, or cannot prepare its forward at all, falls
-back to the session on HOST through recovery, keeping the record. Recovery commands for
-these windows run on the session's host, because run on the window's host they would
-address a same-named local session:
+reconnects to the restart target. A failed restart, including a failed exec, reconnects to
+the restart target on HOST through recovery: the same reconnecting overlay, backoff,
+attempt deadline and permanent-failure policy as any lost forward, so an outage that
+outlasts one attempt only delays the reconnect. Every attempt reattaches to the existing
+session as a participant and never creates one. A successor that cannot promote, or cannot
+prepare its forward at all, falls back to the session on HOST through recovery too, keeping
+the record. Recovery commands for these windows run on the session's host, because run on
+the window's host they would address a same-named local session. The remote command is
+quoted as one argument, because ssh hands the remote shell its arguments joined by spaces:
 
 | Situation | Guidance shown |
 |---|---|
-| Failed restart, reconnected | `ssh HOST yinz update --resume-client ORIGINAL --client CURRENT --session SESSION`, where CURRENT is the window's ID in `ssh HOST yinz --session SESSION action list-clients`. |
-| Reconnect after a failed restart failed | Reopen with `yinz terminal --remote HOST -- SESSION`, then the same `ssh HOST` recovery. |
+| Failed restart, reconnected | `ssh HOST 'yinz update --resume-client ORIGINAL --client CURRENT --session SESSION'`, where CURRENT is the window's ID in `ssh HOST 'yinz --session SESSION action list-clients'`. |
+| Reconnect after a failed restart stopped on a permanent failure | Reopen with `yinz terminal --remote HOST -- SESSION`, then the same `ssh HOST` recovery. |
 | Successor fallback | The fallback notice gives the same `ssh HOST` recovery once the reconnect lands; a permanent SSH failure stops with `yinz terminal --remote HOST -- SESSION`. |
+
+A session name that needs quoting is quoted inside the remote command as well, for example
+`ssh box 'yinz --session '\''my work'\'' action list-clients'`.
 
 A staged image without remote native resume (from before #260) is refused before
 publication on every channel when a remote native window takes part: `the staged
@@ -2213,8 +2220,13 @@ beside a same-named local session, and lets the remote server's own coordinator 
 stable and prerelease restarts in place (each followed by a second update of the promoted
 successor), the untouched local session, a forward lost before the successor's promotion
 (the `before-promotion` hold) and while the source's restart is held (`source-held`), and
-a failed exec. The source-channel case is not covered there: its successor is the real
-`yinz`, which needs a desktop. Run it with:
+a failed exec. The coordinator must record the restart within 20 seconds of the window's
+launch, so a `Restarting` reply lost in the forward, which leaves the coordinator waiting
+out the server's 30-second request window, fails the case. The source-channel case is not
+covered there: its successor is the real `yinz`, which needs a desktop. Its real-process
+acceptance, with a desktop and the Docker SSH fixture together, is tracked as Agenda yinz
+#439. Until then, remote source updates are covered only by the coordinator's gate and the
+window's source-update advertisement in unit tests. Run it with:
 
 ```sh
 cargo build --example native_restart
