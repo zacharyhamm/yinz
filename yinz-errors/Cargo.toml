@@ -12,4 +12,4 @@ workspace = true
 anyhow = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
-yinz-types = { workspace = true }
+yinz-core = { workspace = true }

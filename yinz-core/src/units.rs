@@ -21,7 +21,7 @@ macro_rules! time_unit {
 time_unit!(
     /// Absolute Unix milliseconds.
     /// ```compile_fail
-    /// use yinz_types::units::{UnixMillis, ElapsedMillis};
+    /// use yinz_core::units::{UnixMillis, ElapsedMillis};
     /// let _: UnixMillis = ElapsedMillis::new(1);
     /// ```
     UnixMillis(u64),
@@ -53,7 +53,7 @@ time_unit!(
 time_unit!(
     /// An elapsed number of seconds, including zero-disable settings.
     /// ```compile_fail
-    /// use yinz_types::units::{ElapsedSeconds, ElapsedMillis};
+    /// use yinz_core::units::{ElapsedSeconds, ElapsedMillis};
     /// let _: ElapsedSeconds = ElapsedMillis::new(1);
     /// ```
     ElapsedSeconds(u64),
@@ -64,7 +64,7 @@ time_unit!(
 time_unit!(
     /// Fractional seconds. Validation stays with the timer or protocol adapter.
     /// ```compile_fail
-    /// use yinz_types::units::{ElapsedSeconds, FractionalSeconds};
+    /// use yinz_core::units::{ElapsedSeconds, FractionalSeconds};
     /// let _: FractionalSeconds = ElapsedSeconds::new(1);
     /// ```
     FractionalSeconds(f64)
@@ -120,7 +120,3 @@ impl TryFrom<u128> for ElapsedMillis {
         u64::try_from(value).map(Self::new)
     }
 }
-
-#[cfg(test)]
-#[path = "unit/units_tests.rs"]
-mod tests;

@@ -53,6 +53,7 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
     for (source, destination) in [
         ("yinz-types", "yinz-cli"),
         ("yinz-core", "yinz-types"),
+        ("yinz-errors", "yinz-types"),
         ("yinz-key-codec", "yinz-types"),
         ("yinz-terminal-graphics", "yinz-types"),
         ("yinz-steel", "yinz-steel-builtins"),

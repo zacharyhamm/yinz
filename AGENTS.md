@@ -175,7 +175,7 @@ first attempt.
 | `yinz-terminal-graphics/` | Kitty graphics and Sixel protocol engine; re-exported as `yinz_terminal::panes::{kitty_graphics, sixel}` |
 | `yinz-client/` | Input handling and terminal I/O |
 | `yinz-types/`, `yinz-runtime/`, `yinz-storage/` | Shared models, host services (`RuntimePaths`, `RuntimeContext`), persistence |
-| `yinz-core/` | Key, coordinate and geometry primitives (`keys`, `position`, `pane_size`, `geometry`, `kitty_placeholders`), re-exported at their `yinz_types::` paths; no workspace dependencies and no agent, plugin or layout types |
+| `yinz-core/` | Identities (`internal_ids`, including `AttachmentGeneration`, and `pane_id`), key, coordinate and geometry primitives (`keys`, `position`, `pane_size`, `geometry`, `kitty_placeholders`), pane metadata limits (`pane_metadata`) and shared value types (`command`, `units`, `secrets`, `tab_bar`), re-exported at their `yinz_types::` paths; no workspace dependencies; agent, plugin and layout contracts stay in `yinz-types` |
 | `yinz-errors/` | Error prelude, `YinzError` and loggable-error helpers, free of host services |
 | `yinz-agent-runtime/` | Agent launch, hooks, reports and registry; paths arrive through `AgentEnvironment` |
 | `yinz-plugin-location/` | Plugin URL parsing; re-exported as `yinz_runtime::plugin_location` |

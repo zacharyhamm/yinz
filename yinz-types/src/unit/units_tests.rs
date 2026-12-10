@@ -1,4 +1,4 @@
-use super::*;
+use crate::units::*;
 
 #[test]
 fn units_keep_scalars_and_reject_overflow() {

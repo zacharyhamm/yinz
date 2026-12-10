@@ -1,8 +1,12 @@
 //! Shared models, without host facilities or configuration parsers.
 
-// Key, coordinate and geometry primitives live in `yinz-core`; these re-exports keep their
-// `yinz_types::` paths naming the same items.
-pub use yinz_core::{geometry, keys, kitty_placeholders, pane_size, position};
+// Identities (`internal_ids`, `pane_id`), key, coordinate and geometry primitives, and the shared
+// value types `command`, `secrets`, `tab_bar` and `units` live in `yinz-core`; these re-exports
+// keep their `yinz_types::` paths naming the same items.
+pub use yinz_core::{
+    command, geometry, internal_ids, keys, kitty_placeholders, pane_id, pane_size, position,
+    secrets, tab_bar, units,
+};
 
 pub mod animation;
 pub mod cli;
@@ -10,15 +14,12 @@ pub mod colors;
 pub mod compact_bytes;
 pub mod diagnostics;
 pub mod envs;
-pub mod internal_ids;
 pub mod plugin_data;
 pub mod text;
 pub mod text_input;
 pub mod ui_components;
 
 pub mod style;
-
-pub mod pane_id;
 
 pub mod mouse;
 pub mod multiplayer;
@@ -27,10 +28,8 @@ pub mod own_pane;
 
 pub mod multipane;
 pub mod pane_tabs;
-pub mod tab_bar;
 
 pub mod agent;
-pub mod command;
 pub mod command_palette;
 pub mod update_client;
 
@@ -38,7 +37,13 @@ pub mod update_client;
 #[path = "unit/model_contracts.rs"]
 mod model_contracts;
 
-pub mod units;
+// These tests cover yinz-core types through contract types that stay in this crate.
+#[cfg(test)]
+#[path = "unit/internal_ids_contract_tests.rs"]
+mod internal_ids_contract_tests;
+#[cfg(test)]
+#[path = "unit/units_tests.rs"]
+mod units_tests;
 
 pub mod data;
 pub mod input;
@@ -48,8 +53,6 @@ pub mod test_generators;
 pub mod session_manifest;
 
 pub mod authoring;
-
-pub mod secrets;
 
 pub mod pick;
 

@@ -1,13 +1,12 @@
 //! Canonical identities shared across crate boundaries.
 
-use crate::render_negotiation::AttachmentGeneration;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// A terminal identity.
 ///
 /// ```compile_fail
-/// use yinz_types::internal_ids::{TerminalId, PluginId};
+/// use yinz_core::internal_ids::{TerminalId, PluginId};
 /// let _: TerminalId = PluginId::new(0);
 /// ```
 #[derive(
@@ -43,7 +42,7 @@ impl fmt::Display for TerminalId {
 /// A plugin identity.
 ///
 /// ```compile_fail
-/// use yinz_types::internal_ids::{PluginId, ClientId};
+/// use yinz_core::internal_ids::{PluginId, ClientId};
 /// let _: PluginId = ClientId::new(0);
 /// ```
 #[derive(
@@ -68,15 +67,19 @@ impl fmt::Display for PluginId {
     }
 }
 
+/// Opaque identity of a single accepted socket, shared by both IPC directions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct AttachmentGeneration(pub [u8; 16]);
+
 /// A client identity.
 ///
 /// ```compile_fail
-/// use yinz_types::internal_ids::{ClientId, TerminalId};
+/// use yinz_core::internal_ids::{ClientId, TerminalId};
 /// let _: ClientId = TerminalId::new(0);
 /// ```
 ///
 /// ```compile_fail
-/// use yinz_types::internal_ids::ClientId;
+/// use yinz_core::internal_ids::ClientId;
 /// fn for_client(_: ClientId) {}
 /// for_client(1_u32);
 /// ```
@@ -248,7 +251,7 @@ unsigned_identity!(
     /// A stable tab identity. Moving a tab does not change this value.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{TabId, TabPosition};
+    /// use yinz_core::internal_ids::{TabId, TabPosition};
     /// let _: TabId = TabPosition::new(0);
     /// ```
     TabId(usize)
@@ -257,7 +260,7 @@ unsigned_identity!(
     /// A zero-based tab position in the current display order.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{TabPosition, TabNumber};
+    /// use yinz_core::internal_ids::{TabPosition, TabNumber};
     /// let _: TabPosition = TabNumber::new(1);
     /// ```
     TabPosition(usize)
@@ -272,7 +275,7 @@ unsigned_identity!(
     /// A plugin data watch identity, scoped to the server process.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{DataWatchId, NotificationId};
+    /// use yinz_core::internal_ids::{DataWatchId, NotificationId};
     /// let _: DataWatchId = NotificationId::new(0);
     /// ```
     DataWatchId(u64)
@@ -281,7 +284,7 @@ unsigned_identity!(
     /// A notification identity, including zero for the first notification.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{NotificationId, ContextMenuRequestId};
+    /// use yinz_core::internal_ids::{NotificationId, ContextMenuRequestId};
     /// let _: NotificationId = ContextMenuRequestId::new(0);
     /// ```
     NotificationId(u64)
@@ -290,7 +293,7 @@ unsigned_identity!(
     /// A context menu request identity, echoed by its responding plugin.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{ContextMenuRequestId, ContextMenuItemId};
+    /// use yinz_core::internal_ids::{ContextMenuRequestId, ContextMenuItemId};
     /// let _: ContextMenuRequestId = ContextMenuItemId::new(0);
     /// ```
     ContextMenuRequestId(u64)
@@ -299,7 +302,7 @@ unsigned_identity!(
     /// A configured context menu item identity, retained across a plugin hook.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{ContextMenuItemId, ContextMenuRequestId};
+    /// use yinz_core::internal_ids::{ContextMenuItemId, ContextMenuRequestId};
     /// let _: ContextMenuItemId = ContextMenuRequestId::new(0);
     /// ```
     ContextMenuItemId(u64)
@@ -309,7 +312,7 @@ numeric_identity!(
     /// A plugin data row identity. Its signed representation matches SQL and the plugin protocol.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{DataRowId, DataRevision};
+    /// use yinz_core::internal_ids::{DataRowId, DataRevision};
     /// let _: DataRowId = DataRevision::new(1);
     /// ```
     DataRowId(i64)
@@ -324,7 +327,7 @@ numeric_identity!(
     /// The revision read by a plugin data writer. Zero retains the absent-row sentinel.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{DataRevision, DataRowId};
+    /// use yinz_core::internal_ids::{DataRevision, DataRowId};
     /// let _: DataRevision = DataRowId::new(1);
     /// ```
     DataRevision(i64)
@@ -397,7 +400,7 @@ string_identity!(
     /// An empty identity retains the meaning of a legacy, unclaimed row.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::HostId;
+    /// use yinz_core::internal_ids::HostId;
     /// let display_hostname = String::from("laptop");
     /// let _: HostId = display_hostname;
     /// ```
@@ -409,7 +412,7 @@ string_identity!(
     /// Empty in legacy remote-pane handoffs, whose broker token supplies the address instead.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{SupervisorId, HostId};
+    /// use yinz_core::internal_ids::{SupervisorId, HostId};
     /// let _: SupervisorId = HostId::new("host-a");
     /// ```
     SupervisorId
@@ -419,7 +422,7 @@ unsigned_identity!(
     /// An operating-system process identity, distinct from a terminal pane identity.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{ProcessId, TerminalId};
+    /// use yinz_core::internal_ids::{ProcessId, TerminalId};
     /// let _: ProcessId = TerminalId::new(1);
     /// ```
     ProcessId(u32)
@@ -435,7 +438,8 @@ impl ProcessId {
     }
 }
 
-pub(crate) mod process_id_legacy_signed {
+#[doc(hidden)]
+pub mod process_id_legacy_signed {
     use super::ProcessId;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -493,7 +497,7 @@ string_identity!(
     /// Validation remains at the session creation and rename boundary.
     ///
     /// ```compile_fail
-    /// use yinz_types::internal_ids::{SessionName, HostId};
+    /// use yinz_core::internal_ids::{SessionName, HostId};
     /// let _: SessionName = HostId::new("main");
     /// ```
     SessionName

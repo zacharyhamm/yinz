@@ -3,18 +3,21 @@ name = "yinz-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Key, coordinate and geometry primitives for Yinz"
+description = "Identities and shared key, coordinate, geometry and value types for Yinz"
 
 [lints]
 workspace = true
 
-# No workspace crates: everything here is a low-churn primitive that leaves such as the key codec
-# and the terminal graphics engine can link without the rest of `yinz-types`.
+# No workspace crates: everything here is a low-churn identity or value type that leaves such as
+# the key codec, the terminal graphics engine and `yinz-errors` can link without the rest of
+# `yinz-types`. External crates are fine.
 [dependencies]
+regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
+unicode-width = { workspace = true }
 
 [dev-dependencies]
 hegeltest = "0.29.3"
-serde_json = { workspace = true }

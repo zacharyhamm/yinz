@@ -7204,10 +7204,12 @@ name = "yinz-core"
 version = "0.1.2-alpha.38"
 dependencies = [
  "hegeltest",
+ "regex",
  "serde",
  "serde_json",
  "strum_macros",
  "thiserror 2.0.19",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -7217,7 +7219,7 @@ dependencies = [
  "anyhow",
  "log",
  "thiserror 2.0.19",
- "yinz-types",
+ "yinz-core",
 ]
 
 [[package]]

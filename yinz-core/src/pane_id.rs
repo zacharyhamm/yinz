@@ -7,12 +7,12 @@ use std::str::FromStr;
 /// A terminal and a plugin with the same number are distinct identities.
 ///
 /// ```compile_fail
-/// use yinz_types::{pane_id::PaneId, internal_ids::PluginId};
+/// use yinz_core::{pane_id::PaneId, internal_ids::PluginId};
 /// let _ = PaneId::Terminal(PluginId::new(0));
 /// ```
 ///
 /// ```compile_fail
-/// use yinz_types::{pane_id::PaneId, internal_ids::ClientId};
+/// use yinz_core::{pane_id::PaneId, internal_ids::ClientId};
 /// let _ = PaneId::Plugin(ClientId::new(0));
 /// ```
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]

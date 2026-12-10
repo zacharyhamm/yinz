@@ -158,7 +158,7 @@ use thiserror::Error;
 pub enum YinzError {
     #[error("could not find command '{command}' for terminal {terminal_id}")]
     CommandNotFound {
-        terminal_id: yinz_types::internal_ids::TerminalId,
+        terminal_id: yinz_core::internal_ids::TerminalId,
         command: String,
     },
 
@@ -172,7 +172,7 @@ pub enum YinzError {
     /// worth taking every other pane in the session down with.
     #[error("could not start a pane in terminal {terminal_id}: {message}")]
     PaneStartFailed {
-        terminal_id: yinz_types::internal_ids::TerminalId,
+        terminal_id: yinz_core::internal_ids::TerminalId,
         message: String,
     },
 
@@ -187,7 +187,7 @@ pub enum YinzError {
 
     #[error("Cannot resize fixed panes")]
     CantResizeFixedPanes {
-        pane_ids: Vec<yinz_types::pane_id::PaneId>,
+        pane_ids: Vec<yinz_core::pane_id::PaneId>,
     },
     #[error("Pane size remains unchanged")]
     PaneSizeUnchanged,
@@ -202,12 +202,12 @@ pub enum YinzError {
 
     #[error("Client {client_id} is too slow to handle incoming messages")]
     ClientTooSlow {
-        client_id: yinz_types::internal_ids::ClientId,
+        client_id: yinz_core::internal_ids::ClientId,
     },
 
     #[error("Native output for client {client_id} is sealed")]
     NativeOutputSealed {
-        client_id: yinz_types::internal_ids::ClientId,
+        client_id: yinz_core::internal_ids::ClientId,
     },
 
     #[error("The plugin does not exist")]

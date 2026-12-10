@@ -36,11 +36,13 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-test-support",
         ],
     ),
-    // Low-churn key, coordinate and geometry primitives: no workspace crates.
+    // Low-churn identities and shared key, coordinate, geometry and value types: no workspace
+    // crates.
     ("yinz-core", &[]),
     ("yinz-types", &["yinz-core"]),
-    // The error prelude and logging traits, without the host runtime.
-    ("yinz-errors", &["yinz-types"]),
+    // The error prelude and logging traits, without the host runtime or the shared models: error
+    // variants name only identities from yinz-core.
+    ("yinz-errors", &["yinz-core"]),
     ("yinz-plugin-location", &["yinz-types"]),
     (
         "yinz-runtime",
