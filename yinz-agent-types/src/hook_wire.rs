@@ -328,6 +328,12 @@ pub(crate) fn native_agy_turn_complete(event: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+/// The Codex bridge's readiness announcement, read from the SessionStart hook it is building
+/// before the hook reaches ingress: `Some(true)` only when the selected conversation was idle.
+pub fn codex_hooks_ready(hook: &Value) -> Option<bool> {
+    hook.get("_yinz_codex_hooks_ready").and_then(Value::as_bool)
+}
+
 /// The model of the JSON the flat struct serializes to, without a JSON round trip: the eleven
 /// `Option` fields it always writes are [`HookField::Null`] when unset, `session_id` is always
 /// present, and the defaulted flags are present only when `true`.

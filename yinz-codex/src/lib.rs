@@ -898,7 +898,7 @@ async fn read_recovered_turn<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn verify_capability(program: &Path, hook: &Value, socket: Option<&Path>) -> Result<()> {
-    if hook["_yinz_codex_hooks_ready"] != true {
+    if yinz_types::agent::codex_hooks_ready(hook) != Some(true) {
         return Err(anyhow!("selected Codex conversation is not idle"));
     }
     let cwd = hook["cwd"]

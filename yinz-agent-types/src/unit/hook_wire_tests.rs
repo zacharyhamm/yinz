@@ -281,3 +281,20 @@ fn the_native_agy_confirmation_is_read_from_its_flat_name() {
         None
     );
 }
+
+#[test]
+fn the_codex_bridge_readiness_is_read_from_its_flat_name() {
+    assert_eq!(
+        codex_hooks_ready(&json!({"_yinz_codex_hooks_ready": true})),
+        Some(true)
+    );
+    assert_eq!(
+        codex_hooks_ready(&json!({"_yinz_codex_hooks_ready": false})),
+        Some(false)
+    );
+    assert_eq!(codex_hooks_ready(&json!({"session_id": "first"})), None);
+    assert_eq!(
+        codex_hooks_ready(&json!({"_yinz_codex_hooks_ready": "true"})),
+        None
+    );
+}

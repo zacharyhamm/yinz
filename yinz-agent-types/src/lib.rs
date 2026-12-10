@@ -354,6 +354,7 @@ pub mod control;
 pub mod hook_model;
 pub use hook_model::AgentHook;
 mod hook_wire;
+pub use hook_wire::codex_hooks_ready;
 pub mod opencode;
 pub mod provider;
 pub mod tool_capture;
