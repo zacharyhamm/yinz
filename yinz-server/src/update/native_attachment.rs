@@ -8,11 +8,40 @@ use yinz_bus::native_update::{
 use yinz_ipc::session_ownership::SessionOwnership;
 use yinz_types::update_client::{
     NativeBaselineHeader, NativeControlKind, NativeGrant, NativeMeasurement,
-    NativeProjectionRefusal, NativePromotion, NATIVE_RESUME_REVISION,
+    NativeProjectionRefusal, NativePromotion, NativeTransition, NativeTransitionRefusal,
+    NativeTransitionRequest, NATIVE_RESUME_REVISION,
 };
 
+/// A promoted native successor's validity points (#257). Readiness observed (V1) is the server
+/// recording `resumed(operation, original)` for it; consume authorized (V2) and activate
+/// authorized (V3) are later decisions, each taken under the migration's receipt epoch, so a
+/// decision is either recorded before the session retires or refused.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeReadiness {
+    pub grant: NativeGrant,
+    pub epoch: Arc<ReceiptEpoch>,
+    pub stage: ReadinessStage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadinessStage {
+    Promoted,
+    Observed,
+    ConsumeAuthorized,
+    ActivateAuthorized,
+}
+
+impl NativeReadiness {
+    /// V1: the server recorded `resumed` for this client.
+    pub fn observe(&mut self, resumed: &(String, ClientId)) {
+        if self.stage == ReadinessStage::Promoted && *resumed == key(&self.grant) {
+            self.stage = ReadinessStage::Observed;
+        }
+    }
+}
+
 pub(crate) const ATTEMPT_LIFETIME: Duration = Duration::from_secs(30);
-const ISSUE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const ISSUE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const REFUSAL: &str = "native resume has no authorized destination attachment";
 
@@ -110,7 +139,7 @@ fn send_screen(senders: &ThreadSenders, work: ScreenWork) -> Result<()> {
         .context("queue native update Screen work")
 }
 
-fn initialized(
+pub(crate) fn initialized(
     operation: &str,
     state: &RwLock<SessionState>,
     data: &Arc<RwLock<Option<SessionMetaData>>>,
@@ -837,7 +866,7 @@ impl Attachments {
         os: &mut Box<dyn ServerOsApi>,
         state: &RwLock<SessionState>,
         data: &Arc<RwLock<Option<SessionMetaData>>>,
-    ) -> Result<()> {
+    ) -> Result<NativeReadiness> {
         anyhow::ensure!(
             update_resume == Some(&key(&ticket.grant)),
             "promotion names a different original client"
@@ -860,11 +889,66 @@ impl Attachments {
             .as_ref()
             .context("the native claim has no open provisional attachment")?
             .acknowledged_by(ticket)?;
+        let readiness = NativeReadiness {
+            grant: attempt.grant.clone(),
+            epoch: attempt.receipt.epoch.clone(),
+            stage: ReadinessStage::Promoted,
+        };
         if let Some(attempt) = slot.current.take() {
             attempt.retire();
         }
         let _ = self.wake.try_send(());
-        Ok(())
+        Ok(readiness)
+    }
+
+    /// Decide one transition for a promoted successor (V2 consume, V3 activate). Pure and
+    /// in memory: the stage advances inside the receipt epoch's critical section, so the
+    /// decision is recorded before any revocation or refused as `Retired`. A replay of an
+    /// already authorized step is answered again while the epoch lives.
+    pub fn decide(
+        &self,
+        client: ClientId,
+        request: &NativeTransitionRequest,
+        state: &RwLock<SessionState>,
+    ) -> std::result::Result<(), NativeTransitionRefusal> {
+        use NativeTransitionRefusal as Refusal;
+        let mut state = state.write().map_err(|_| Refusal::Detached)?;
+        if !state.is_interactive(&client) {
+            return Err(Refusal::Detached);
+        }
+        let readiness = state
+            .native_readiness
+            .get_mut(&client)
+            .ok_or(Refusal::Detached)?;
+        if readiness.grant != request.grant {
+            return Err(Refusal::Mismatch);
+        }
+        let next = match (request.transition, readiness.stage) {
+            (
+                NativeTransition::Consume,
+                ReadinessStage::Observed | ReadinessStage::ConsumeAuthorized,
+            ) => ReadinessStage::ConsumeAuthorized,
+            (
+                NativeTransition::Activate,
+                ReadinessStage::ConsumeAuthorized | ReadinessStage::ActivateAuthorized,
+            ) => ReadinessStage::ActivateAuthorized,
+            _ => return Err(Refusal::Stage),
+        };
+        // A revoked epoch dominates: no newer grant can follow for this operation.
+        if !readiness.epoch.live() {
+            return Err(Refusal::Retired);
+        }
+        if self
+            .grants
+            .get(&key(&readiness.grant))
+            .is_some_and(|slot| slot.generation > readiness.grant.claim.generation)
+        {
+            return Err(Refusal::Superseded);
+        }
+        let epoch = readiness.epoch.clone();
+        epoch
+            .while_live(|| readiness.stage = next)
+            .ok_or(Refusal::Retired)
     }
 
     pub fn abort_peers(state: &RwLock<SessionState>) -> Result<()> {

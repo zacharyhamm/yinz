@@ -899,6 +899,13 @@ done
             &mut target,
             &before,
             &attachments,
+            &|| {
+                // A migration preparation revokes the receipt epoch permanently, even
+                // when it aborts, without moving the session's socket.
+                let next = uuid::Uuid::new_v4().to_string();
+                yinz_bus::migration::prepare_update(&senders, &next, active_id, WAIT).unwrap();
+                yinz_bus::migration::abort_session(&senders, &next, WAIT).unwrap();
+            },
         );
         active.write_to_pane("after-promotion");
         active.wait_for_render("ECHO:ACTIVE-CLIENT:after-promotion");
@@ -1627,6 +1634,7 @@ fn verify_native_promotion(
     target: &mut Peer,
     before: &serde_json::Value,
     attachments: &envs::SessionState,
+    retire: &dyn Fn(),
 ) {
     use yinz_client::update::native_attach::{Progress, ProvisionalAttachment};
     use yinz_types::update_client::NativePromotion;
@@ -1778,7 +1786,111 @@ fn verify_native_promotion(
         },
     );
     assert_eq!(inventory(operation)["clients"], after["clients"]);
+    verify_native_transitions(
+        endpoint,
+        operation,
+        source,
+        &grant,
+        &mut promoted,
+        promoted_id,
+        target,
+        retire,
+    );
     promoted.send(ClientToServerMsg::ClientExited);
+}
+
+/// The decision a promoted successor gets for one transition (#257).
+fn transition(
+    peer: &mut Peer,
+    grant: &NativeGrant,
+    transition: yinz_types::update_client::NativeTransition,
+) -> Result<(), yinz_types::update_client::NativeTransitionRefusal> {
+    peer.send(ClientToServerMsg::NativeTransition(
+        yinz_types::update_client::NativeTransitionRequest {
+            grant: grant.clone(),
+            transition,
+        },
+    ));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match peer.reader.recv_native_server_msg(Some(deadline)) {
+            IpcRecv::Msg(ServerToClientMsg::NativeTransitionDecision(decision), _) => {
+                assert_eq!(decision.transition, transition);
+                return decision.result;
+            },
+            IpcRecv::Msg(..) => {},
+            _ => panic!("no decision for {transition:?}"),
+        }
+    }
+}
+
+/// The server's validity points for a promoted successor: readiness observed, consume
+/// authorized, activate authorized, each refused with a typed reason once the successor is
+/// detached, superseded or retired. Native participants are reported as such.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scenario's live fixtures, passed through once"
+)]
+fn verify_native_transitions(
+    endpoint: &Path,
+    operation: &str,
+    source: ClientId,
+    grant: &NativeGrant,
+    promoted: &mut Peer,
+    promoted_id: ClientId,
+    target: &mut Peer,
+    retire: &dyn Fn(),
+) {
+    use yinz_types::update_client::{NativeTransition as T, NativeTransitionRefusal as R};
+    // native_participant_*: the promotion carried the participant revision.
+    let inventory = target.request(operation, Command::Inventory);
+    let entry = inventory["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|client| client["id"] == serde_json::to_value(promoted_id).unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["supports_update"], true, "{entry}");
+    assert_eq!(entry["native_update"], true, "{entry}");
+    // native_transition_*: activation needs an authorized consume first.
+    assert_eq!(transition(promoted, grant, T::Activate), Err(R::Stage));
+    let mut other = grant.clone();
+    other.claim.attempt = uuid::Uuid::new_v4();
+    assert_eq!(transition(promoted, &other, T::Consume), Err(R::Mismatch));
+    // An ordinary attachment never promoted from this grant is not a successor.
+    let mut plain = Peer::connect(endpoint);
+    attach_native(
+        &mut plain,
+        CliAssets {
+            terminal_window_size: SIZE,
+            ..Default::default()
+        },
+    );
+    assert_eq!(transition(&mut plain, grant, T::Consume), Err(R::Detached));
+    plain.send(ClientToServerMsg::ClientExited);
+    assert_eq!(transition(promoted, grant, T::Consume), Ok(()));
+    assert_eq!(
+        transition(promoted, grant, T::Consume),
+        Ok(()),
+        "a replayed decision is idempotent while the epoch lives"
+    );
+    // native_grant_*: the coordinator's grant for the same original supersedes this one.
+    let newer: NativeGrant =
+        serde_json::from_value(target.request(operation, Command::NativeGrant { client: source }))
+            .unwrap();
+    assert!(newer.claim.generation > grant.claim.generation);
+    assert_eq!(transition(promoted, grant, T::Activate), Err(R::Superseded));
+    // Retirement revokes the epoch for good: every later decision and grant is refused.
+    retire();
+    assert_eq!(transition(promoted, grant, T::Activate), Err(R::Retired));
+    assert_eq!(transition(promoted, grant, T::Consume), Err(R::Retired));
+    assert!(
+        target
+            .request_result(operation, Command::NativeGrant { client: source })
+            .is_err(),
+        "no grant can follow a revoked epoch"
+    );
 }
 
 /// A replayed ticket or a ticketless reattach after promotion is refused.

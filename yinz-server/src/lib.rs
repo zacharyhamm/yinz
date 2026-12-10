@@ -1076,6 +1076,8 @@ pub(crate) struct SessionState {
     resumed_updates: HashMap<ClientId, (String, ClientId)>,
     /// Promoted native clients, reported as resumed once they acknowledge a rendered frame.
     pending_native_resumed: HashMap<ClientId, (String, ClientId)>,
+    /// Promoted native successors' validity points, see [`update::native_attachment::NativeReadiness`].
+    native_readiness: HashMap<ClientId, update::native_attachment::NativeReadiness>,
     pending_update_clients: HashMap<(String, ClientId), (Config, InputMode)>,
 }
 
@@ -1099,6 +1101,7 @@ impl SessionState {
             update_control_socket: None,
             resumed_updates: HashMap::new(),
             pending_native_resumed: HashMap::new(),
+            native_readiness: HashMap::new(),
             pending_update_clients: HashMap::new(),
             update_executable: std::env::current_exe()
                 .ok()
@@ -1139,8 +1142,18 @@ impl SessionState {
         self.update_client_assets.remove(&client_id);
         self.resumed_updates.remove(&client_id);
         self.pending_native_resumed.remove(&client_id);
+        self.native_readiness.remove(&client_id);
         self.pipes.retain(|_p_id, c_id| c_id != &client_id);
         self.retire_interactive(client_id)
+    }
+
+    /// Record that `client` resumed the original attachment `resumed`: readiness observed (V1)
+    /// for a promoted native successor.
+    fn observe_resumed(&mut self, client: ClientId, resumed: (String, ClientId)) {
+        if let Some(readiness) = self.native_readiness.get_mut(&client) {
+            readiness.observe(&resumed);
+        }
+        self.resumed_updates.insert(client, resumed);
     }
 
     fn forget_session_requests(&mut self, client: ClientId) {
@@ -1770,8 +1783,9 @@ fn run_server(
             if let ServerInstruction::FirstClientConnected(assets, client)
             | ServerInstruction::AttachClient(assets, _, _, client) = &instruction
             {
+                let mut readiness = None;
                 let refusal = match (&instruction, &assets.native_promotion) {
-                    (ServerInstruction::AttachClient(..), Some(ticket)) => provisional
+                    (ServerInstruction::AttachClient(..), Some(ticket)) => match provisional
                         .promote(
                             ticket,
                             assets.update_resume.as_ref(),
@@ -1779,8 +1793,13 @@ fn run_server(
                             &mut os_input,
                             &session_state,
                             &session_data,
-                        )
-                        .err(),
+                        ) {
+                        Ok(promoted) => {
+                            readiness = Some(promoted);
+                            None
+                        },
+                        Err(error) => Some(error),
+                    },
                     (_, Some(_)) => Some(anyhow!("a promotion ticket requires AttachClient")),
                     (_, None) => assets
                         .update_resume
@@ -1806,6 +1825,14 @@ fn run_server(
                         .non_fatal();
                     remove_client!(client, os_input, session_state, session_data);
                     continue;
+                }
+                if let Some(readiness) = readiness {
+                    session_state
+                        .write()
+                        .to_anyhow()
+                        .context("record promoted native readiness")?
+                        .native_readiness
+                        .insert(*client, readiness);
                 }
             }
             // Advertise on the attachment itself: ConnStatus probes use a separate,
@@ -2696,7 +2723,7 @@ fn run_server(
                         if let Some(resumed) = state.pending_native_resumed.remove(&client_id)
                             && state.is_interactive(&client_id)
                         {
-                            state.resumed_updates.insert(client_id, resumed);
+                            state.observe_resumed(client_id, resumed);
                         }
                     }
                 },
@@ -2905,7 +2932,7 @@ fn run_server(
                             && state
                                 .update_client_assets
                                 .get(&client)
-                                .is_some_and(|a| a.supports_in_place_update)
+                                .is_some_and(update::update_participant)
                     }) {
                         send_to_client!(
                             client,
@@ -3018,7 +3045,7 @@ fn run_server(
                         && let Ok(mut state) = session_state.write()
                         && state.is_interactive(&client)
                         && state.update_client_assets.get(&client).is_some_and(|a| {
-                            a.supports_in_place_update
+                            update::update_participant(a)
                                 && a.update_resume
                                     .as_ref()
                                     .is_some_and(|(expected, original)| {
@@ -3026,11 +3053,28 @@ fn run_server(
                                     })
                         })
                     {
-                        state
-                            .resumed_updates
-                            .insert(client, (operation.clone(), *source_client));
+                        state.observe_resumed(client, (operation.clone(), *source_client));
                     }
                     update_requests.answer(client, reply);
+                },
+                ServerInstruction::NativeTransition { client, request } => {
+                    let transition = request.transition;
+                    let result = provisional.decide(client, &request, &session_state);
+                    if let Err(refusal) = result {
+                        log::info!("refusing native {transition:?} for client {client}: {refusal}");
+                    }
+                    send_to_client!(
+                        client,
+                        os_input,
+                        ServerToClientMsg::NativeTransitionDecision(
+                            yinz_types::update_client::NativeTransitionDecision {
+                                transition,
+                                result
+                            }
+                        ),
+                        session_state,
+                        session_data
+                    );
                 },
                 ServerInstruction::SessionReply(client, reply) => {
                     if let Some((sender, _)) = session_state

@@ -85,6 +85,24 @@ pub struct Journal {
     pub disconnected_clients: Vec<yinz_types::data::ClientId>,
     pub restart_required: Vec<yinz_types::data::ClientId>,
     pub errors: Vec<String>,
+    /// Each native window's bound record (#257), keyed by its original client. A retry names
+    /// it, so a newer attempt reuses it; Complete discards whatever no launch claimed.
+    #[serde(default)]
+    pub native_records: Vec<(yinz_types::data::ClientId, PathBuf)>,
+}
+
+impl Journal {
+    pub fn native_record(&self, original: yinz_types::data::ClientId) -> Option<PathBuf> {
+        self.native_records
+            .iter()
+            .find(|(id, _)| *id == original)
+            .map(|(_, path)| path.clone())
+    }
+
+    pub fn record_native(&mut self, original: yinz_types::data::ClientId, record: PathBuf) {
+        self.native_records.retain(|(id, _)| *id != original);
+        self.native_records.push((original, record));
+    }
 }
 
 // These prefixes identify the update failure in format-1 journals, including
@@ -275,6 +293,7 @@ impl Store {
                 disconnected_clients: Vec::new(),
                 restart_required: Vec::new(),
                 errors: Vec::new(),
+                native_records: Vec::new(),
             },
             Err(e) => return Err(e).context("read update journal"),
         };
@@ -299,11 +318,34 @@ impl Store {
     pub fn phase(&mut self, phase: Phase) -> Result<()> {
         self.journal.phase = phase;
         self.save()?;
+        if phase == Phase::Complete {
+            self.discard_native_records();
+        }
         log::info!(
             "session update operation={} phase={phase:?}",
             self.journal.operation
         );
         Ok(())
+    }
+}
+
+impl Store {
+    /// Remove the native records no launch claimed. A busy or replaced entry is logged and
+    /// kept, never forced.
+    fn discard_native_records(&self) {
+        for (original, path) in &self.journal.native_records {
+            match yinz_client::update::resume::discard_unclaimed(path) {
+                Ok(outcome) if outcome.complete() => {},
+                Ok(outcome) => log::warn!(
+                    "kept part of native resume record {} for original client {original}: {outcome:?}",
+                    path.display()
+                ),
+                Err(error) => log::warn!(
+                    "kept native resume record {} for original client {original}: {error:#}",
+                    path.display()
+                ),
+            }
+        }
     }
 }
 

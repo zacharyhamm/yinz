@@ -235,8 +235,18 @@ impl<'a> Sessions<'a> {
             source_client,
             executable,
             target,
+            native,
         } = request.request
         {
+            if native.is_some() {
+                // Native restart is two-phase and never execs a terminal-attached client.
+                return (
+                    Err(anyhow!(
+                        "a native restart was sent to a terminal-attached client; refusing it"
+                    )),
+                    None,
+                );
+            }
             if let Err(error) = self
                 .updates
                 .validate_restart(&operation, &executable, &target)

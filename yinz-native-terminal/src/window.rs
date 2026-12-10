@@ -1,6 +1,8 @@
 mod capture;
 mod paste;
+pub(crate) mod restart;
 mod splash;
+mod successor;
 use crate::emulation::color::Paints;
 use crate::emulation::screen_buffer::CursorShape;
 use crate::emulation::selection::LocalSelection;
@@ -142,6 +144,13 @@ struct App {
     configure_pending: bool,
     capture_pending: Option<PendingCapture>,
     capture_workers: capture::CaptureWorkers,
+    /// A native restart this window is preparing or holding (#257).
+    restart: Option<restart::Restart>,
+    /// The bound record this window launched from, kept for a newer attempt after a failure.
+    native_record: Option<yinz_client::update::resume::BoundRecord>,
+    exec: restart::Exec,
+    /// A successor admitted from a bound record, until its record is retired (#257).
+    successor: Option<successor::Successor>,
     requests: session_requests::Requests,
     inventory_source: session_requests::Source,
     inventory_env: Arc<yinz_types::envs::EnvironmentVariables>,
@@ -475,12 +484,22 @@ impl PendingSwitch {
         let opts = app.opts.clone();
         let size = app.switch_grid(app.live_geometry()?);
         let wake_reader = app.wake_reader.clone();
+        // A local switch, including the failed native restart's reconnect, keeps an
+        // update-enabled window an update participant (#257).
+        let participation = session::Participation::of(&app.opening_handshake());
         std::thread::Builder::new()
             .name("native-switch-reader".into())
             .spawn(move || {
                 let wake = || wake_reader(id);
-                match session::connect_to(&paths, &args, &opts, size, Some(&target), Some(deadline))
-                {
+                match session::connect_to(
+                    &paths,
+                    &args,
+                    &opts,
+                    size,
+                    Some(&target),
+                    Some(deadline),
+                    participation,
+                ) {
                     Ok(connection) => {
                         let opened = Ok((connection.name, AttachedSender(connection.sender)));
                         if opened_tx.send(opened).is_ok() && wake() {
@@ -2017,6 +2036,10 @@ impl App {
             normal_bounds: None,
             configure_pending: false,
             capture_pending: None,
+            restart: None,
+            native_record: None,
+            exec: restart::exec,
+            successor: None,
             capture_workers: Default::default(),
             surfaces: None,
             wake_reader,
@@ -2366,11 +2389,14 @@ impl App {
     ) -> Result<()> {
         let connection = match connection {
             Some(connection) => connection,
-            None => session::connect(
+            None => session::connect_to(
                 &self.paths,
                 &self.args,
                 &self.opts,
                 self.connection_geometry.seed,
+                None,
+                None,
+                self.local_participation(host),
             )?,
         };
         self.opening_writes = session::OpeningWrites::named(connection.named_startup);
@@ -2841,6 +2867,20 @@ impl App {
         Ok(())
     }
 
+    /// Whether a local opening for `host` takes part in in-place update: the CLI window's own
+    /// interactive opening, as [`Self::opening_handshake`] decides once it is attached.
+    fn local_participation(&self, host: Host) -> session::Participation {
+        if matches!(host, Host::YinzCli)
+            && self.args.record.is_none()
+            && self.args.duration_secs.is_none()
+            && !self.args.headless
+        {
+            session::Participation::Participant
+        } else {
+            session::Participation::Declined
+        }
+    }
+
     fn opening_handshake(&self) -> session::Handshake {
         if self.updates.is_some()
             && self.args.record.is_none()
@@ -3228,14 +3268,16 @@ impl App {
                 }
             },
             ServerToClientMsg::UpdateRequest(request) => {
-                reply_to_update(
-                    self.updates.as_mut(),
-                    self.connection_id,
-                    request,
-                    &self.sender.as_ref().context("missing active sender")?.0,
-                    None,
-                    self.write_timeout,
-                )?;
+                if let Some(request) = self.route_native_update(request)? {
+                    reply_to_update(
+                        self.updates.as_mut(),
+                        self.connection_id,
+                        request,
+                        &self.sender.as_ref().context("missing active sender")?.0,
+                        None,
+                        self.write_timeout,
+                    )?;
+                }
             },
             ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
@@ -3248,6 +3290,9 @@ impl App {
             },
             ServerToClientMsg::SwitchSession { connect_to_session } => {
                 self.begin_switch(connect_to_session, PendingSwitch::stage);
+            },
+            ServerToClientMsg::NativeTransitionDecision(decision) => {
+                self.successor_decision(decision);
             },
             ServerToClientMsg::ClipboardUpdate { content } => {
                 for (target, text) in crate::emulation::kitty::clipboard_update(&content) {
@@ -4678,6 +4723,8 @@ impl ApplicationHandler<u64> for App {
             );
             return;
         }
+        self.restart_tick(now);
+        self.successor_tick(now);
         // Also fails a staged switch or recovery attempt whose deadline passed.
         self.recovery_tick(now, SystemTime::now());
         if self.exit_requested {
@@ -4737,6 +4784,12 @@ impl ApplicationHandler<u64> for App {
         if let Some(at) = self.reopen.as_ref().and_then(reopen::Reopen::deadline) {
             wake = wake.min(at);
         }
+        if let Some(restart) = &self.restart {
+            wake = wake.min(restart.wake(now));
+        }
+        if let Some(at) = self.successor_wake() {
+            wake = wake.min(at);
+        }
         match redraw_decision(&self.pacer, self.surfaces.as_ref().map(Surfaces::size), now) {
             Decision::Now => {
                 if let Some(surfaces) = &self.surfaces {
@@ -4751,6 +4804,7 @@ impl ApplicationHandler<u64> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.cancel_reopen();
+        self.discard_native_record();
         self.release_attachment();
     }
 }

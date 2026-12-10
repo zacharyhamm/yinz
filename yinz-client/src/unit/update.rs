@@ -652,3 +652,56 @@ fn retiring_an_owner_keeps_its_running_publication_until_applied() {
     updates.settle_previous().unwrap();
     assert!(updates.published.is_none());
 }
+
+#[test]
+fn ansi_update_paths_refuse_native_restart_and_launch() {
+    let args = yinz_cli::args::CliArgs::default();
+    let mut config = crate::session_switch::LocalConfig::default();
+    let mut sessions = crate::session_switch::Sessions::new(
+        crate::test_support::test_paths(),
+        None,
+        "session".into(),
+        &args,
+        &mut config,
+    );
+    let restart = Request {
+        token: "restart".into(),
+        request: ClientRequest::Restart {
+            operation: "operation".into(),
+            source_client: yinz_types::data::ClientId::new(3),
+            executable: "/usr/bin/true".into(),
+            target: SessionConnection {
+                name: Some("session".into()),
+                ..Default::default()
+            },
+            native: Some(NativeRestart::default()),
+        },
+    };
+    let (reply, restart) = sessions.update(restart);
+    let error = reply.unwrap_err().to_string();
+    assert!(error.contains("native restart"), "{error}");
+    assert!(
+        restart.is_none(),
+        "an ANSI client must never exec for a native restart"
+    );
+    let launch = ClientRequest::NativeLaunch {
+        operation: "operation".into(),
+        source_client: yinz_types::data::ClientId::new(3),
+        grant: NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation: "operation".into(),
+            source_client: yinz_types::data::ClientId::new(3),
+            claim: NativeClaim {
+                attempt: uuid::Uuid::new_v4(),
+                generation: 1,
+                destination: yinz_types::session_update::ServerIdentity {
+                    server_pid: 1,
+                    server_instance: "destination".into(),
+                },
+            },
+        },
+    };
+    let mut updates = Updates::new(None);
+    let error = updates.handle("launch", launch).unwrap_err().to_string();
+    assert!(error.contains("native launch"), "{error}");
+}

@@ -1359,6 +1359,7 @@ mod rebind_saves {
                 Default::default(),
                 true,
                 false,
+                false,
                 None,
             );
             let yinz_ipc::ipc::ClientToServerMsg::FirstClientConnected { cli_assets: assets } =

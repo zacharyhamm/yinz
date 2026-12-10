@@ -40,6 +40,9 @@ mod cold;
 #[path = "client_update_retry.rs"]
 mod retry;
 
+#[path = "client_update_native.rs"]
+mod native;
+
 #[path = "client_update_plugin_recovery.rs"]
 mod plugin_recovery;
 
@@ -469,6 +472,7 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
                 request: Request {
                     token: uuid::Uuid::new_v4().to_string(),
                     request: ClientRequest::Restart {
+                        native: None,
                         operation: operation.clone(),
                         source_client: remaining,
                         executable: installation.executable.clone(),
@@ -563,6 +567,7 @@ fn attached_client_update_reexecs_published_inode_preserving_input_focus_and_ter
             &operation,
             client,
             ClientRequest::Restart {
+                native: None,
                 operation: operation.clone(),
                 source_client: client,
                 executable: installation.executable,
@@ -889,14 +894,6 @@ fn native_input_entry_refuses_bound_records_without_a_valid_lease_and_never_cons
             "attempt is no longer authorized",
             "stale-attempt",
         ),
-        // The production callback validates the verified state, then refuses bound input
-        // without consuming anything: admission of bound records belongs to #257.
-        (
-            "valid lease",
-            leased,
-            "this build does not admit bound native resume inputs",
-            "unsupported-record",
-        ),
     ] {
         let output = runtime
             .command()
@@ -916,6 +913,23 @@ fn native_input_entry_refuses_bound_records_without_a_valid_lease_and_never_cons
         );
         assert_eq!(native_record_snapshot(&path), before, "{name}");
     }
+    // A valid lease reaches admission (#257), which probes the recorded session and refuses
+    // to create it. Nothing is consumed, so a newer attempt can still use the record.
+    let output = runtime
+        .command()
+        .arg(yinz_types::update_client::RESUME_ARG)
+        .arg(&path)
+        .args(&leased)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "valid lease: {output:?}");
+    assert!(
+        stderr.contains("is not available; refusing to create or restore it")
+            && stderr.contains("for another attempt"),
+        "valid lease: {stderr}"
+    );
+    assert_eq!(native_record_snapshot(&path), before, "valid lease");
     assert!(record.discard().complete());
 }
 
@@ -1280,6 +1294,7 @@ fn failed_client_exec_reconnects_the_old_process_without_a_false_ready_ack() {
             &operation,
             client,
             ClientRequest::Restart {
+                native: None,
                 operation: operation.clone(),
                 source_client: client,
                 executable: fixture.binary.canonicalize().unwrap(),
@@ -1329,6 +1344,12 @@ struct CoordinatorFixture {
     release: crate::update::Release,
     #[serde(default)]
     stale_clients: bool,
+    /// The update is expected to end in RecoveryRequired instead of Complete (#257).
+    #[serde(default)]
+    expect_recovery: bool,
+    /// Run `--resume-client ORIGINAL --client CURRENT` instead of the update (#257).
+    #[serde(default)]
+    resume: Option<(ClientId, ClientId)>,
 }
 
 #[test]
@@ -1337,6 +1358,19 @@ fn coordinator_test_worker() {
     let path =
         std::env::var_os("YINZ_TEST_UPDATE_COORDINATOR").expect("coordinator fixture request");
     let request: CoordinatorFixture = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    if let Some((original, current)) = request.resume {
+        eprintln!("coordinator stage: resume client {original} through {current}");
+        crate::live_update::coordinator::resume_client(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &request.socket,
+            &request.data,
+            original,
+            current,
+        )
+        .unwrap();
+        eprintln!("coordinator stage: complete");
+        return;
+    }
     eprintln!("coordinator stage: open journal");
     let mut store = crate::live_update::journal::Store::open_with_channel(
         &request.socket,
@@ -1365,15 +1399,33 @@ fn coordinator_test_worker() {
         // installation must be discovered and staged by the same transaction.
         inventory.clients.truncate(1);
     }
+    if request.expect_recovery {
+        // A window whose exec failed after Restarting is noticed only when readiness
+        // never arrives; the healthy clients are ready well within this.
+        crate::live_update::coordinator::CLIENT_READY_TIMEOUT.set(Duration::from_secs(10));
+    }
     eprintln!("coordinator stage: execute release");
-    crate::live_update::coordinator::execute_release(
+    let executed = crate::live_update::coordinator::execute_release(
         &yinz_runtime::RuntimePaths::from_process().unwrap(),
         &mut store,
         &mut source,
         inventory,
         request.release,
-    )
-    .unwrap();
+    );
+    if request.expect_recovery {
+        let error = executed.unwrap_err();
+        eprintln!("coordinator stage: recovery required: {error:#}");
+        assert!(
+            format!("{error:#}").contains("--resume-client"),
+            "{error:#}"
+        );
+        assert_eq!(
+            store.journal.phase,
+            crate::live_update::journal::Phase::RecoveryRequired
+        );
+        return;
+    }
+    executed.unwrap();
     eprintln!("coordinator stage: complete");
 }
 
@@ -1562,6 +1614,8 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool) {
             operation: operation.clone(),
             release,
             stale_clients,
+            expect_recovery: false,
+            resume: None,
         })
         .unwrap(),
     )

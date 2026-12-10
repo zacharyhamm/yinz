@@ -13,6 +13,13 @@ pub(crate) fn unadmitted_native_resume(assets: &yinz_types::input::cli_assets::C
         || (assets.native_update.is_some() && assets.update_resume.is_some())
 }
 
+/// Whether an attached client takes part in in-place update: an ANSI client that execs a
+/// replacement, or a native graphical window that restarts through the native two-phase
+/// restart (#257).
+pub(crate) fn update_participant(assets: &yinz_types::input::cli_assets::CliAssets) -> bool {
+    assets.supports_in_place_update || assets.native_participant.is_some()
+}
+
 fn identity() -> session_update::ServerIdentity {
     session_update::ServerIdentity {
         server_pid: std::process::id(),
@@ -50,7 +57,7 @@ pub(crate) fn route_client_request(
             if !state
                 .update_client_assets
                 .get(&client)
-                .is_some_and(|a| a.supports_in_place_update) =>
+                .is_some_and(update_participant) =>
         {
             Some(update_client::UNSUPPORTED_CLIENT)
         },
@@ -106,11 +113,15 @@ fn inventory(
             .interactive_client_ids()
             .into_iter()
             .map(|id| session_update::Client {
+                native_update: state
+                    .update_client_assets
+                    .get(&id)
+                    .is_some_and(|a| a.native_participant.is_some()),
                 id,
                 supports_update: state
                     .update_client_assets
                     .get(&id)
-                    .is_some_and(|a| a.supports_in_place_update),
+                    .is_some_and(update_participant),
                 supports_source_update: state
                     .update_client_assets
                     .get(&id)
@@ -369,6 +380,27 @@ fn dispatch(
                 .context("client update request timed out; inspect its journal before retrying")?
                 .map_err(anyhow::Error::msg)?;
             serde_json::to_value(result).context("encode participant reply")
+        },
+        Command::NativeGrant { client: original } => {
+            // Runs on the requesting socket's router thread, never the server loop, which
+            // issues the grant and answers through the channel.
+            native_attachment::initialized(&request.operation, state, data)?;
+            let (reply, issued) = channels::bounded(1);
+            senders
+                .send_to_server(ServerInstruction::NativeUpdate(
+                    yinz_bus::native_update::Request::Issue {
+                        operation: request.operation.clone(),
+                        source: *original,
+                        reply,
+                    },
+                ))
+                .context("request a native destination grant")?;
+            let grant = issued
+                .recv_timeout(native_attachment::ISSUE_TIMEOUT + Duration::from_secs(2))
+                .context("native grant request timed out")?
+                .map_err(anyhow::Error::msg)
+                .context("issue a native destination grant")?;
+            serde_json::to_value(grant).context("encode native destination grant")
         },
         Command::DisconnectUpdateClient { client } => {
             let client = senders

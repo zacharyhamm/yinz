@@ -216,6 +216,9 @@ impl Updates {
             ClientRequest::Restart { .. } | ClientRequest::Ready { .. } => {
                 bail!("restart readiness must pass through the client render loop")
             },
+            ClientRequest::NativeLaunch { .. } => {
+                bail!("a native launch must pass through a native participant's render loop")
+            },
         };
         let job = self
             .jobs
@@ -291,7 +294,10 @@ impl Updates {
         }))
     }
 
-    pub(crate) fn validate_restart(
+    /// Check a restart against this client's prepared installation: every update operation
+    /// acknowledged, publication recorded for `operation`, the prepared executable, and an
+    /// attach-only named target.
+    pub fn validate_restart(
         &self,
         operation: &str,
         executable: &Path,

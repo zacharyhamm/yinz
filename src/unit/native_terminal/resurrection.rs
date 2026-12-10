@@ -857,6 +857,7 @@ load_plugins clear-defaults=true { "file:site.scm"; }"#,
         },
         true,
         false,
+        false,
         None,
     );
     let selection = NamedStartup {

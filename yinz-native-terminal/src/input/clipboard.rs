@@ -176,10 +176,6 @@ impl Clipboard {
         self.apply_mode();
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// Mark this window as carrying a publisher lease, before it binds: its copies are held
     /// until [`Self::adopt`] or [`Self::abandon_adoption`].
     #[cfg(target_os = "linux")]
@@ -188,10 +184,6 @@ impl Clipboard {
         self.apply_mode();
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// The desktop identity a lease claim presents: the bound context and the display server
     /// behind the window's own connection. `None` makes the window ineligible for a lease.
     #[cfg(target_os = "linux")]
@@ -209,10 +201,6 @@ impl Clipboard {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// Install the activated leased publisher. It never spawns a second publisher or falls
     /// back to an in-process provider for this window. Copies held while awaiting go to it in
     /// their order.
@@ -237,13 +225,6 @@ impl Clipboard {
     /// Give up a lease this window will not adopt: bind as an ordinary window, then send the
     /// held copies there in their order.
     #[cfg(target_os = "linux")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "lease abandonment seam for the #257 restart coordinator"
-        )
-    )]
     pub(crate) fn abandon_adoption(&mut self) {
         if !self.awaiting {
             return;
@@ -526,6 +507,19 @@ impl Clipboard {
             Backend::Publisher { .. } | Backend::Held { .. } => {
                 self.write(ClipboardTarget::Primary, text)
             },
+        }
+    }
+
+    /// The lease steps of the running publisher, for a worker thread that settles, prepares,
+    /// releases or closes its lease without holding this clipboard's lock (#257). `None` when
+    /// this window does not publish.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lease_control(
+        &self,
+    ) -> Option<anyhow::Result<super::clipboard_publisher::LeaseControl>> {
+        match &self.backend {
+            Backend::Publisher { handle, .. } => Some(handle.lease_control()),
+            _ => None,
         }
     }
 

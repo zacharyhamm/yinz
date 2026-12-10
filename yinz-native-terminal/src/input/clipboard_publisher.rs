@@ -1037,10 +1037,6 @@ enum Stop {
     Shutdown,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// A lease step the worker performs on the publisher's channel.
 enum LeaseRequest {
     Prepare(PrepareRequest),
@@ -1049,10 +1045,6 @@ enum LeaseRequest {
     Close,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 enum LeaseReply {
     Prepared(PublisherLease),
     Done,
@@ -1158,10 +1150,6 @@ impl PublisherHandle {
         Self::start(Worker::new(Launcher::Scripted(Arc::new(launch)), context)?)
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// The controller of a publisher activated through a lease. Later spawns, after the
     /// adopted publisher's lease closed and it exited, serve from the running image.
     pub(crate) fn adopted(
@@ -1183,10 +1171,6 @@ impl PublisherHandle {
         )
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     fn adopt_with(
         launcher: Launcher,
         context: DesktopContext,
@@ -1283,11 +1267,95 @@ impl PublisherHandle {
         state.gated && state.pending.iter().any(Option::is_some)
     }
 
-    /// Wait for every submitted write, then confirm the owned targets with the publisher.
+    /// A handle for this controller's lease steps that a worker thread can drive without the
+    /// window's clipboard lock (#257).
+    pub(crate) fn lease_control(&self) -> Result<LeaseControl> {
+        Ok(LeaseControl {
+            shared: self.shared.clone(),
+            wake: self
+                .wake
+                .try_clone()
+                .context("clone the clipboard publisher wake")?,
+        })
+    }
+
+    /// See [`LeaseControl::settle`].
     #[cfg_attr(
         not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "settle seam for the #257 restart coordinator")
+        expect(dead_code, reason = "the window settles through its lease control")
     )]
+    pub(crate) fn settle(&self, deadline: Instant) -> SettleOutcome {
+        match self.lease_control() {
+            Ok(control) => control.settle(deadline),
+            Err(_) => SettleOutcome::Unavailable,
+        }
+    }
+
+    /// See [`LeaseControl::prepare_lease`].
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "the window prepares through its lease control")
+    )]
+    pub(crate) fn prepare_lease(
+        &self,
+        operation: uuid::Uuid,
+        grace: Duration,
+        endpoint_root: &Path,
+        deadline: Instant,
+    ) -> Result<PublisherLease> {
+        self.lease_control()?
+            .prepare_lease(operation, grace, endpoint_root, deadline)
+    }
+
+    /// See [`LeaseControl::cancel_lease`].
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "the window cancels through its lease control")
+    )]
+    pub(crate) fn cancel_lease(&self, deadline: Instant) -> Result<()> {
+        self.lease_control()?.cancel_lease(deadline)
+    }
+
+    /// See [`LeaseControl::release_for_exec`].
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "the window releases through its lease control")
+    )]
+    pub(crate) fn release_for_exec(
+        &self,
+        original_record: &Path,
+        source_client: ClientId,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.lease_control()?
+            .release_for_exec(original_record, source_client, deadline)
+    }
+
+    /// See [`LeaseControl::close_recovery`].
+    #[cfg_attr(
+        not(any(test, feature = "attachment-test-support")),
+        expect(dead_code, reason = "the window closes through its lease control")
+    )]
+    pub(crate) fn close_recovery(&self, deadline: Instant) -> Result<()> {
+        self.lease_control()?.close_recovery(deadline)
+    }
+}
+
+/// The lease steps of one publisher controller (#333), shared with a worker thread so the
+/// window's event loop never waits on a settle, a preparation or a release (#257).
+pub(crate) struct LeaseControl {
+    shared: Arc<Shared>,
+    wake: UnixStream,
+}
+
+impl LeaseControl {
+    fn wake(&self) {
+        use std::io::Write as _;
+        // A full wake pipe already holds a wake.
+        let _ = (&self.wake).write(&[1]);
+    }
+
+    /// Wait for every submitted write, then confirm the owned targets with the publisher.
     pub(crate) fn settle(&self, deadline: Instant) -> SettleOutcome {
         let settled = self.shared.wait_until(deadline, |state| {
             state.worker_gone || state.acknowledged == state.submitted
@@ -1326,10 +1394,6 @@ impl PublisherHandle {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// Run one lease step on the worker and wait for its result until `deadline`.
     fn lease_call(
         &self,
@@ -1361,10 +1425,6 @@ impl PublisherHandle {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// Close the write gate, settle strictly and prepare a lease on the live publisher.
     /// Copies made from now on are held until [`Self::cancel_lease`]. On any refusal the gate
     /// stays closed, so a first copy cannot spawn a publisher after a lease-free decision;
@@ -1388,10 +1448,6 @@ impl PublisherHandle {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// End a prepared lease (or a refused preparation) and send the held copies in their
     /// order. Refused once the publisher recorded ReleaseForExec.
     pub(crate) fn cancel_lease(&self, deadline: Instant) -> Result<()> {
@@ -1399,10 +1455,6 @@ impl PublisherHandle {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// Hand the publisher to the exec: record ReleaseForExec for #361's record at
     /// `original_record`, then stop this controller without Shutdown. The publisher is never
     /// reaped or killed by this process afterwards. Refused with [`Refusal::NewerWrite`] while
@@ -1428,10 +1480,6 @@ impl PublisherHandle {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// On an adopted controller: end the lease, so ordinary Idle and Shutdown resume.
     /// Idempotent.
     pub(crate) fn close_recovery(&self, deadline: Instant) -> Result<()> {
@@ -1460,10 +1508,6 @@ pub(crate) enum Supervisor {
     Scripted,
     /// The controller spawned it and reaps it by pid.
     Child(Pid),
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-    )]
     /// An adopting controller: signals through the pidfd from `SO_PEERPIDFD`, and waits only
     /// if the publisher is its own child (after a same-pid exec). A pid-based kill could
     /// otherwise reach a reused pid.

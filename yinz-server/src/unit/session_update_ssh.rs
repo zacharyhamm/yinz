@@ -455,6 +455,7 @@ fn ssh_client_remote_session_update_keeps_terminal_and_reconnects() {
             &operation,
             original_client,
             ClientRequest::Restart {
+                native: None,
                 operation: operation.clone(),
                 source_client: original_client,
                 executable: installation.executable,

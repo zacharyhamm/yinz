@@ -1213,6 +1213,29 @@ impl BoundRecord {
         })
     }
 
+    /// Wait until no holder claims the original or the backup, or `deadline` passes. A launcher
+    /// that authorized a newer attempt calls this before exec, so a superseded holder that
+    /// observes its fence has released before the new image claims (#257). Probing takes each
+    /// lock only momentarily and changes nothing on disk. Fails with
+    /// [`NativeInputError::Busy`] while a holder still claims an entry at the deadline.
+    pub fn wait_unclaimed(&self, deadline: std::time::Instant) -> Result<()> {
+        loop {
+            let busy = [Entry::Original, Entry::Backup]
+                .into_iter()
+                .find_map(|entry| match self.dir.claim(entry) {
+                    Err(NativeInputError::Busy(entry)) => Some(entry),
+                    _ => None,
+                });
+            let Some(entry) = busy else {
+                return Ok(());
+            };
+            if std::time::Instant::now() >= deadline {
+                return Err(NativeInputError::Busy(entry).into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Exec the pinned executable for `ticket`. Returns only on failure, and the record stays
     /// owned by this launcher: nothing is unlinked, so the caller may retry with the same
     /// ticket or discard the record.
@@ -1457,6 +1480,12 @@ impl NativeInput {
 
     pub fn role(&self) -> Role {
         self.0.binding.role
+    }
+
+    /// The original's path, which every launch names, even after it has been consumed. A
+    /// successor that falls back to an ordinary attachment adopts the record from here.
+    pub fn path(&self) -> PathBuf {
+        self.0.dir.path(Entry::Original)
     }
 
     /// Re-verify the claimed entry and decode its state.

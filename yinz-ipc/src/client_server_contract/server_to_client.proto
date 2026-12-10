@@ -7,6 +7,7 @@ message ServerToClientMsg {
   reserved 11, 17, 19;
   optional bytes attachment_generation = 38;
   oneof message {
+    string native_transition_decision_json = 42;
     string native_update_grant_json = 39;
     NativeUpdateBaselineMsg native_update_baseline = 40;
     string native_update_projection_refused_json = 41;

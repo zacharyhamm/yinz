@@ -312,6 +312,7 @@ fn restart_ready() -> [ClientRequest; 2] {
     let source_client = yinz_types::data::ClientId::new(1);
     [
         ClientRequest::Restart {
+            native: None,
             operation: "update".into(),
             source_client,
             executable: "/unused".into(),
@@ -1106,7 +1107,7 @@ fn capture_identity(
         connection,
         operation,
         original,
-        grant: yinz_types::update_client::NativeGrant {
+        grant: Some(yinz_types::update_client::NativeGrant {
             revision: yinz_types::update_client::NATIVE_RESUME_REVISION,
             operation: operation.to_string(),
             source_client: original,
@@ -1118,7 +1119,7 @@ fn capture_identity(
                     server_instance: "capture-test-destination".into(),
                 },
             },
-        },
+        }),
     }
 }
 
@@ -1779,7 +1780,9 @@ fn native_capture_stalled_reader_setup_has_bounded_handback() {
             ..Default::default()
         };
         state.operation = operation;
-        state.grant.operation = operation.to_string();
+        if let Some(grant) = &mut state.grant {
+            grant.operation = operation.to_string();
+        }
         state
     };
     let state = state_for("local", uuid::Uuid::new_v4());

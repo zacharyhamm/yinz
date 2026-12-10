@@ -82,6 +82,8 @@ path = "src/tests/agent_report.rs"
 [dev-dependencies]
 kdl = { workspace = true }
 yinz-native-terminal = { path = "yinz-native-terminal", features = ["attachment-test-support"] }
+# The native coordinator tests drive participant helpers through the production client.
+yinz-client = { path = "yinz-client/", features = ["attachment-test-support"] }
 prost = { workspace = true }
 sysinfo = { version = "0.39.5", default-features = false, features = ["system"] }
 yinz-bus = { path = "yinz-bus" }

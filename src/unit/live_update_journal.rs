@@ -296,6 +296,63 @@ fn old_journals_default_to_stable_and_reject_prerelease_starts() {
     assert_eq!(resumed.journal.operation, operation);
 }
 
+/// Journals written before native restart (#257) have no native records and still open;
+/// recorded paths survive a save and Complete discards whatever no launch claimed.
+#[test]
+fn native_restart_journal_records_default_for_old_journals() {
+    use yinz_client::update::resume::{BoundRecord, ExecutableIdentity, Executables};
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let data = root.path().join("data");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let store = Store::open(&socket, &data, &operation).unwrap();
+    let path = store.directory.join("journal.json");
+    let mut old = serde_json::to_value(&store.journal).unwrap();
+    assert!(old
+        .as_object_mut()
+        .unwrap()
+        .remove("native_records")
+        .is_some());
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    drop(store);
+    let mut store = Store::open(&socket, &data, &operation).unwrap();
+    assert!(store.journal.native_records.is_empty());
+    let original = yinz_types::data::ClientId::new(4);
+    assert_eq!(store.journal.native_record(original), None);
+
+    let records = root.path().join("records");
+    yinz_runtime::shared::ensure_secure_dir(&records).unwrap();
+    let running = ExecutableIdentity::current().unwrap();
+    let record = BoundRecord::create_in(
+        &records,
+        uuid::Uuid::parse_str(&operation).unwrap(),
+        original,
+        Executables {
+            forward: running,
+            rollback: running,
+        },
+        &serde_json::json!({}),
+    )
+    .unwrap()
+    .hand_off();
+    store.journal.record_native(original, records.join("stale"));
+    store.journal.record_native(original, record.clone());
+    store.save().unwrap();
+    drop(store);
+    let mut store = Store::open(&socket, &data, &operation).unwrap();
+    assert_eq!(
+        store.journal.native_records,
+        vec![(original, record.clone())],
+        "one record per original, the latest kept"
+    );
+    assert!(record.exists());
+    store.phase(Phase::Complete).unwrap();
+    assert!(
+        !record.parent().unwrap().exists(),
+        "Complete discards an unclaimed native record"
+    );
+}
+
 /// A replacement starts at the size the session had when it froze, not the size its source
 /// server's first client had at startup - which no resize ever updates. Likewise it takes the
 /// file themes the source last held, not any its own startup assets inherited.

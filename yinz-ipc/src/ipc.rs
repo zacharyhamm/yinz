@@ -166,6 +166,8 @@ pub struct EventSubscription {
     strum_macros::VariantNames,
 )]
 pub enum ClientToServerMsg {
+    /// A promoted native successor asks its destination to authorize a transition (#257).
+    NativeTransition(yinz_types::update_client::NativeTransitionRequest),
     NativeUpdateControl(yinz_types::update_client::NativeControl),
     /// Ingress-only disposition. The socket must leave ordinary routing.
     RefusedNativeUpdate,
@@ -306,6 +308,8 @@ pub enum ClientToServerMsg {
     strum_macros::VariantNames,
 )]
 pub enum ServerToClientMsg {
+    /// The destination's decision on a [`ClientToServerMsg::NativeTransition`].
+    NativeTransitionDecision(yinz_types::update_client::NativeTransitionDecision),
     NativeUpdateGrant(yinz_types::update_client::NativeGrant),
     NativeUpdateBaseline {
         header: yinz_types::update_client::NativeBaselineHeader,

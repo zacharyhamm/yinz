@@ -1328,3 +1328,43 @@ fn native_input_attempt_watch_follows_the_current_attempt() {
     assert!(AttemptWatch::open(&record.path(), operation(), ClientId::new(8)).is_err());
     assert!(AttemptWatch::open(&record.path(), uuid::Uuid::from_u128(1), client()).is_err());
 }
+
+#[test]
+fn bound_record_wait_unclaimed_waits_for_a_superseded_holder() {
+    let (_root, mut record) = fresh();
+    let first = record
+        .authorize(Direction::Forward, &grant(1, "a"))
+        .unwrap();
+    record
+        .wait_unclaimed(std::time::Instant::now())
+        .expect("an unclaimed record needs no wait");
+    let held = open_input(&record.path(), &first).unwrap();
+    let before = snapshot(&record);
+    assert_eq!(
+        refusal(
+            record.wait_unclaimed(std::time::Instant::now() + std::time::Duration::from_millis(30))
+        ),
+        NativeInputError::Busy(Entry::Original)
+    );
+    // A newer attempt fences the holder; it relinquishes once it observes the fence.
+    record
+        .authorize(Direction::Forward, &grant(2, "a"))
+        .unwrap();
+    assert!(!held.authority_current().unwrap());
+    let relinquish = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        held.relinquish()
+    });
+    record
+        .wait_unclaimed(std::time::Instant::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+    relinquish.join().unwrap();
+    // Probing never changed an entry.
+    let after = snapshot(&record);
+    assert_eq!(
+        after.get(ORIGINAL_FILE),
+        before.get(ORIGINAL_FILE),
+        "the original is untouched"
+    );
+    assert_eq!(after.get(BACKUP_FILE), before.get(BACKUP_FILE));
+}

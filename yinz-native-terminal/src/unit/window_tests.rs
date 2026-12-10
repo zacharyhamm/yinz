@@ -2622,6 +2622,7 @@ fn native_startup_dimensions_seed_budget() {
             seed,
             new_session,
             true,
+            false,
             None,
         );
         let assets = match message {
@@ -3234,6 +3235,7 @@ fn native_startup_switch_uses_measured_geometry() {
         grid,
         true,
         true,
+        false,
         None,
     ) else {
         panic!("expected create handshake")

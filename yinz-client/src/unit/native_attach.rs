@@ -196,6 +196,11 @@ fn native_attach_drives_grant_measure_baseline_ack_and_ticket() {
     assert_eq!(promotion.native_resume, None);
     assert_eq!(promotion.native_promotion, Some(ticket));
     assert_eq!(
+        promotion.native_participant,
+        Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
+        "a promoted successor answers Ready and is a later recovery target"
+    );
+    assert_eq!(
         promotion.update_resume,
         Some((grant.operation.clone(), grant.source_client))
     );

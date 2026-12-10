@@ -416,6 +416,7 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
     replacement
         .clients
         .push(yinz_types::session_update::Client {
+            native_update: false,
             id: client,
             supports_update: true,
             supports_source_update: false,
@@ -540,6 +541,7 @@ fn session_rollback_feedback_distinguishes_busy_and_missing_clients() {
         let live_client = ClientId::new(2);
         if !matches!(state, Absent) {
             source.clients.push(yinz_types::session_update::Client {
+                native_update: false,
                 id: live_client,
                 supports_update: true,
                 supports_source_update: false,

@@ -1,0 +1,808 @@
+//! The source window's side of a native in-place update restart (#257).
+//!
+//! Restart is two-phase, so the destination's 30 s attempt lifetime starts only after the
+//! slow source work. `Restart{native}` captures the window, prepares the Linux publisher lease
+//! (#333) and writes #361's bound record pinned to the forward image (the prepared
+//! installation) and the rollback image (the running one), probes them, and replies
+//! `NativePrepared{record}`. The coordinator then obtains a destination grant and sends
+//! `NativeLaunch{grant}`: the window authorizes a forward attempt, waits briefly for a
+//! superseded holder, replies `Restarting`, releases the lease, detaches and execs the pinned
+//! image's leased `--resume-client` entry.
+//!
+//! The window never acknowledges a replacement it could not start. On any failure it ends
+//! its lease (held copies go out in their order), keeps the record when a newer attempt can
+//! still use it, and reconnects to the restart target through the ordinary switch path. That
+//! opening advertises the native participant revision, so the reconnected window stays an
+//! update participant and a valid CURRENT for `yinz update --resume-client`.
+use super::capture::CaptureIdentity;
+use super::*;
+use crate::resume::NativeResume;
+use std::path::{Path, PathBuf};
+use yinz_client::update::resume::{
+    input_error, AttemptTicket, BoundRecord, Direction, ExecutableIdentity, Executables,
+    PinnedExecutable,
+};
+use yinz_types::data::ClientId;
+use yinz_types::update_client::{
+    ClientReply, ClientRequest, NativeGrant, NativeRestart, NATIVE_RESUME_REVISION,
+};
+
+/// Capture, lease preparation, record write and probes, from receipt of the restart. Inside
+/// the server's 30 s pending-request window, before any grant exists.
+pub(super) const PREPARE_LIMIT: Duration = Duration::from_secs(20);
+/// How long a prepared window waits for its launch: the destination's grant issue timeout
+/// plus round trips.
+pub(super) const HOLD_LIMIT: Duration = Duration::from_secs(10);
+/// From receipt of the launch to exec, so at least 25 s of the destination's 30 s attempt
+/// remain for the successor.
+pub(super) const LAUNCH_LIMIT: Duration = Duration::from_secs(5);
+/// How long a launch waits for a superseded holder to release the record.
+const UNCLAIMED_LIMIT: Duration = Duration::from_secs(2);
+/// How long a released lease waits for its claimant: the successor's admission budget plus
+/// a recovery attempt.
+#[cfg(target_os = "linux")]
+const LEASE_GRACE: Duration = Duration::from_secs(60);
+/// A single bounded lease exchange off the restart path (cancel, close).
+#[cfg(target_os = "linux")]
+const LEASE_STEP: Duration = Duration::from_secs(2);
+/// How often the event loop looks at a capture or preparation that has no wake of its own.
+const POLL: Duration = Duration::from_millis(10);
+/// Refusal codes that leave the record usable by a newer attempt.
+const RETRYABLE: [&str; 5] = [
+    "exec-failed",
+    "stale-attempt",
+    "older-generation",
+    "busy",
+    "authorize-busy",
+];
+
+/// Execs the pinned image; returns only on failure. Tests inject a failure here.
+pub(crate) type Exec = fn(&BoundRecord, &PinnedExecutable, &AttemptTicket) -> anyhow::Error;
+
+pub(crate) fn exec(
+    record: &BoundRecord,
+    executable: &PinnedExecutable,
+    ticket: &AttemptTicket,
+) -> anyhow::Error {
+    record.exec(executable, ticket)
+}
+
+/// The restart request a window is working on.
+#[derive(Clone)]
+pub(super) struct Request {
+    connection: u64,
+    token: String,
+    operation: String,
+    id: uuid::Uuid,
+    original: ClientId,
+    executable: PathBuf,
+    target: SessionConnection,
+    record: Option<PathBuf>,
+}
+
+pub(super) struct Restart {
+    request: Request,
+    stage: Stage,
+}
+
+enum Stage {
+    Capturing {
+        deadline: Instant,
+    },
+    Preparing {
+        result: mpsc::Receiver<std::result::Result<Prepared, Failure>>,
+        deadline: Instant,
+    },
+    /// `NativePrepared` was sent.
+    Held {
+        prepared: Prepared,
+        deadline: Instant,
+    },
+}
+
+impl Restart {
+    pub(super) fn wake(&self, now: Instant) -> Instant {
+        match &self.stage {
+            Stage::Held { deadline, .. } => *deadline,
+            Stage::Capturing { deadline } | Stage::Preparing { deadline, .. } => {
+                (*deadline).min(now + POLL)
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> bool {
+        matches!(self.stage, Stage::Held { .. })
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire(&mut self) {
+        match &mut self.stage {
+            Stage::Capturing { deadline }
+            | Stage::Preparing { deadline, .. }
+            | Stage::Held { deadline, .. } => *deadline = Instant::now(),
+        }
+    }
+}
+
+/// A record ready for launch.
+pub(super) struct Prepared {
+    record: BoundRecord,
+    forward: PinnedExecutable,
+    lease: Lease,
+}
+
+/// A failed preparation, with the pre-existing record it leaves usable.
+struct Failure {
+    error: anyhow::Error,
+    kept: Option<BoundRecord>,
+}
+
+/// The window's publisher lease steps for one restart.
+#[derive(Default)]
+struct Lease {
+    #[cfg(target_os = "linux")]
+    control: Option<crate::input::clipboard_publisher::LeaseControl>,
+    #[cfg(target_os = "linux")]
+    prepared: Option<crate::input::clipboard_publisher::lease::PublisherLease>,
+}
+
+impl Lease {
+    /// End a prepared (or refused) lease off the window thread; the controller sends the held
+    /// copies in their order.
+    fn cancel(self) {
+        #[cfg(target_os = "linux")]
+        if let Some(control) = self.control {
+            let cancelled = std::thread::Builder::new()
+                .name("native-restart-lease-cancel".into())
+                .spawn(move || {
+                    control
+                        .cancel_lease(Instant::now() + LEASE_STEP)
+                        .context("cancel the clipboard publisher lease")
+                        .non_fatal();
+                });
+            cancelled
+                .context("start clipboard publisher lease cancel")
+                .non_fatal();
+        }
+    }
+}
+
+/// What the preparation worker needs, captured on the window thread.
+struct Job {
+    state: NativeResume,
+    own: Option<BoundRecord>,
+    request: Request,
+    root: PathBuf,
+    lease: Lease,
+    deadline: Instant,
+}
+
+impl Job {
+    /// Reuse the window's own record, or adopt the named one, when it is pinned to this
+    /// executable. Otherwise prepare the lease and write a fresh record; a fresh record
+    /// replaces whatever the window kept from an earlier restart.
+    fn run(self) -> std::result::Result<Prepared, Failure> {
+        let Self {
+            mut state,
+            own,
+            request,
+            root,
+            mut lease,
+            deadline,
+        } = self;
+        let forward = match PinnedExecutable::open(&request.executable) {
+            Ok(forward) => forward,
+            Err(error) => {
+                lease.cancel();
+                return Err(Failure { error, kept: own });
+            },
+        };
+        let pinned = |record: &BoundRecord| record.executables().forward == forward.identity();
+        let hint = request.record.as_deref();
+        let (reused, stale) = match own {
+            Some(own) if hint == Some(own.path().as_path()) && pinned(&own) => (Some(own), None),
+            other => (None, other),
+        };
+        let reused = reused.or_else(|| {
+            let hint = hint.filter(|path| path.exists())?;
+            BoundRecord::adopt(hint, request.id, request.original)
+                .context("adopt the recorded native resume record")
+                .to_log()
+                .ok()
+                .filter(pinned)
+        });
+        let (record, fresh) = match reused {
+            // A reused record carries the lease it was written with, if any, which the failed
+            // launch already ended. Its successor continues lease-free.
+            Some(record) => (record, false),
+            None => {
+                #[cfg(target_os = "linux")]
+                if let Some(control) = &lease.control {
+                    match control.prepare_lease(request.id, LEASE_GRACE, &root, deadline) {
+                        Ok(prepared) => lease.prepared = Some(prepared),
+                        Err(error) => log::info!(
+                            "continuing the native restart without a clipboard lease: {error:#}"
+                        ),
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    state.clipboard_lease = lease.prepared.clone();
+                }
+                let written = ExecutableIdentity::current().and_then(|rollback| {
+                    state.write_bound_in(
+                        &root,
+                        Executables {
+                            forward: forward.identity(),
+                            rollback,
+                        },
+                    )
+                });
+                match written {
+                    Ok(record) => (record, true),
+                    Err(error) => {
+                        lease.cancel();
+                        return Err(Failure { error, kept: stale });
+                    },
+                }
+            },
+        };
+        if let Err(error) = probe(&forward, &lease, deadline) {
+            lease.cancel();
+            let kept = if fresh {
+                // Dropping a fresh launcher-owned record removes it.
+                stale
+            } else {
+                Some(record)
+            };
+            return Err(Failure { error, kept });
+        }
+        if fresh && let Some(stale) = stale {
+            log_cleanup("replaced native resume record", stale.discard());
+        }
+        Ok(Prepared {
+            record,
+            forward,
+            lease,
+        })
+    }
+}
+
+/// The forward image must admit this record revision, and both images must serve a lease
+/// before one is released.
+fn probe(forward: &PinnedExecutable, lease: &Lease, deadline: Instant) -> Result<()> {
+    forward.check_support()?;
+    #[cfg(target_os = "linux")]
+    if lease.prepared.is_some() {
+        forward.check_publisher_lease_support()?;
+        PinnedExecutable::open(Path::new("/proc/self/exe"))
+            .context("pin the running image")?
+            .check_publisher_lease_support()?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = lease;
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "the native restart preparation timed out"
+    );
+    Ok(())
+}
+
+fn log_cleanup(what: &str, outcome: yinz_client::update::resume::CleanupOutcome) {
+    if outcome.complete() {
+        log::info!("removed {what}");
+    } else {
+        log::warn!("kept part of {what}: {outcome:?}");
+    }
+}
+
+/// The refusal text a coordinator records: the typed code first, when there is one.
+fn refusal_text(error: &anyhow::Error) -> String {
+    if let Some(input) = input_error(error) {
+        return format!("{}: {error:#}", input.code());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(refusal) = crate::input::clipboard_publisher::lease::refusal(error) {
+        return format!("clipboard lease {refusal:?}: {error:#}");
+    }
+    format!("{error:#}")
+}
+
+fn retryable(error: &anyhow::Error) -> bool {
+    input_error(error).is_some_and(|input| RETRYABLE.contains(&input.code()))
+}
+
+/// Mark every inherited descriptor from 3 up close-on-exec, so winit, GPU and display
+/// descriptors never reach the successor. Descriptors opened by this crate already are.
+fn mark_close_on_exec() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    const DESCRIPTORS: &str = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    const DESCRIPTORS: &str = "/dev/fd";
+    let descriptors: Vec<std::os::fd::RawFd> = std::fs::read_dir(DESCRIPTORS)
+        .context("list open descriptors")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in descriptors {
+        // SAFETY: the descriptor is borrowed for a single fcntl call. One closed since it was
+        // listed, including the listing's own, fails with EBADF and is skipped.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        match nix::fcntl::fcntl(
+            borrowed,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        ) {
+            Ok(_) | Err(nix::errno::Errno::EBADF) => {},
+            Err(error) => {
+                return Err(error).with_context(|| format!("mark descriptor {fd} close-on-exec"))
+            },
+        }
+    }
+    Ok(())
+}
+
+impl App {
+    /// Take the restart requests of a local update participant: a native restart, a launch,
+    /// and a promoted successor's readiness. Everything else, including an ANSI restart,
+    /// goes back to the caller for [`Updates`], which refuses restart readiness.
+    pub(super) fn route_native_update(
+        &mut self,
+        request: update_client::Request,
+    ) -> Result<Option<update_client::Request>> {
+        if self.updates.is_none() {
+            return Ok(Some(request));
+        }
+        let update_client::Request { token, request } = request;
+        match request {
+            ClientRequest::Restart {
+                native: Some(native),
+                operation,
+                source_client,
+                executable,
+                target,
+            } => {
+                let request = Request {
+                    connection: self.connection_id,
+                    token,
+                    id: uuid::Uuid::nil(),
+                    operation,
+                    original: source_client,
+                    executable,
+                    target,
+                    record: None,
+                };
+                if let Err(error) = self.begin_restart(request.clone(), native) {
+                    log::error!("refusing a native restart: {error:#}");
+                    self.send_update_reply(request.token, Err(refusal_text(&error)))?;
+                }
+                Ok(None)
+            },
+            ClientRequest::NativeLaunch {
+                operation,
+                source_client,
+                grant,
+            } => {
+                self.launch(token, &operation, source_client, grant)?;
+                Ok(None)
+            },
+            ClientRequest::Ready {
+                operation,
+                source_client,
+            } if self.answers_readiness() => {
+                let result = self.successor_readiness(&operation, source_client);
+                self.send_update_reply(token, result)?;
+                Ok(None)
+            },
+            request => Ok(Some(update_client::Request { token, request })),
+        }
+    }
+
+    /// Write one correlated reply on the active attachment.
+    pub(super) fn send_update_reply(
+        &self,
+        token: String,
+        result: std::result::Result<ClientReply, String>,
+    ) -> Result<()> {
+        let sender = &self.sender.as_ref().context("missing active sender")?.0;
+        let mut sender = sender
+            .lock()
+            .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
+        sender
+            .send_client_msg_until(
+                ClientToServerMsg::UpdateReply(update_client::Reply { token, result }),
+                Instant::now() + Duration::from_millis(250),
+            )
+            .map_err(session::mark_send_failure)
+            .context("send native update reply")?;
+        sender
+            .set_send_timeout(self.write_timeout)
+            .context("restore native IPC timeout")
+    }
+
+    fn begin_restart(&mut self, mut request: Request, native: NativeRestart) -> Result<()> {
+        anyhow::ensure!(
+            self.restart.is_none(),
+            "a native restart is already in progress"
+        );
+        self.updates
+            .as_ref()
+            .context("update participation is disabled for this attachment")?
+            .validate_restart(&request.operation, &request.executable, &request.target)?;
+        request.id = uuid::Uuid::parse_str(&request.operation)
+            .context("the native restart operation is not a UUID")?;
+        let name = self.capture_target(self.connection_id)?;
+        anyhow::ensure!(
+            request.target.name.as_ref().map(|name| name.as_str()) == Some(name),
+            "the restart target is not this window's session"
+        );
+        anyhow::ensure!(
+            self.capture_pending.is_none(),
+            "window capture already in progress"
+        );
+        request.record = native.record;
+        self.capture_for_restart(CaptureIdentity {
+            connection: request.connection,
+            operation: request.id,
+            original: request.original,
+            grant: None,
+        })?;
+        self.restart = Some(Restart {
+            request,
+            stage: Stage::Capturing {
+                deadline: Instant::now() + PREPARE_LIMIT,
+            },
+        });
+        self.pacer.schedule();
+        Ok(())
+    }
+
+    /// Capture the live window, or, in a surface-free fixture, the last measured content area.
+    fn capture_for_restart(&mut self, identity: CaptureIdentity) -> Result<()> {
+        if self.surfaces.is_some() {
+            return self.begin_capture(identity);
+        }
+        let geometry = self
+            .last_measured_geometry
+            .context("the window has no measured content area")?;
+        let inner = [
+            u32::try_from(geometry.grid.cols * geometry.cell.width).unwrap_or(u32::MAX),
+            u32::try_from(geometry.grid.rows * geometry.cell.height).unwrap_or(u32::MAX),
+        ];
+        let current = crate::resume::Bounds {
+            inner,
+            outer: None,
+            monitor: None,
+            scale: self.scale,
+        };
+        self.begin_capture_observed(identity, current, false, false)
+    }
+
+    /// Advance a restart's capture, preparation or hold.
+    pub(super) fn restart_tick(&mut self, now: Instant) {
+        let Some(mut restart) = self.restart.take() else {
+            return;
+        };
+        if restart.request.connection != self.connection_id {
+            // The window moved to another attachment; the restart was for the old one.
+            log::info!("abandoning a native restart for a departed attachment");
+            self.capture_pending = None;
+            self.abandon_stage(restart.stage, true);
+            return;
+        }
+        match restart.stage {
+            Stage::Capturing { deadline } => match self.poll_capture_state(now) {
+                Ok(Some(state)) => match self.start_preparation(&restart.request, state) {
+                    Ok(stage) => {
+                        restart.stage = stage;
+                        self.restart = Some(restart);
+                    },
+                    Err(error) => self.fail_restart(restart.request, error, None, false),
+                },
+                Ok(None) if now < deadline => self.restart = Some(restart),
+                Ok(None) => {
+                    self.capture_pending = None;
+                    let error = anyhow!("the native restart capture timed out");
+                    self.fail_restart(restart.request, error, None, false);
+                },
+                Err(error) => self.fail_restart(restart.request, error, None, false),
+            },
+            Stage::Preparing { result, deadline } => match result.try_recv() {
+                Ok(Ok(prepared)) => {
+                    let record = prepared.record.path();
+                    let token = restart.request.token.clone();
+                    match self.send_update_reply(token, Ok(ClientReply::NativePrepared { record }))
+                    {
+                        Ok(()) => {
+                            restart.stage = Stage::Held {
+                                prepared,
+                                deadline: Instant::now() + HOLD_LIMIT,
+                            };
+                            self.restart = Some(restart);
+                        },
+                        Err(error) => {
+                            self.fail_restart(restart.request, error, Some(prepared), true)
+                        },
+                    }
+                },
+                Ok(Err(failure)) => {
+                    self.keep_record(failure.kept);
+                    self.fail_restart(restart.request, failure.error, None, false);
+                },
+                Err(mpsc::TryRecvError::Empty) if now < deadline => {
+                    restart.stage = Stage::Preparing { result, deadline };
+                    self.restart = Some(restart);
+                },
+                Err(_) => {
+                    // A worker that finishes later cleans up what it prepared.
+                    let error = anyhow!("the native restart preparation timed out");
+                    self.fail_restart(restart.request, error, None, false);
+                },
+            },
+            Stage::Held { prepared, deadline } if now >= deadline => {
+                let error = anyhow!("no native launch arrived within the hold limit");
+                self.fail_restart(restart.request, error, Some(prepared), true);
+            },
+            stage @ Stage::Held { .. } => {
+                restart.stage = stage;
+                self.restart = Some(restart);
+            },
+        }
+    }
+
+    fn start_preparation(&mut self, request: &Request, state: NativeResume) -> Result<Stage> {
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "Linux leases"))]
+        let mut lease = Lease::default();
+        #[cfg(target_os = "linux")]
+        {
+            lease.control = self
+                .clipboard
+                .lock()
+                .map_err(|_| anyhow!("clipboard lock poisoned"))?
+                .lease_control()
+                .transpose()?;
+        }
+        let deadline = Instant::now() + PREPARE_LIMIT;
+        let root = self.paths.tmp_dir().to_owned();
+        yinz_runtime::shared::ensure_secure_dir(&root)
+            .context("prepare native resume temporary root")?;
+        let job = Job {
+            state,
+            own: self.native_record.take(),
+            request: request.clone(),
+            root,
+            lease,
+            deadline,
+        };
+        let (send, result) = mpsc::channel();
+        let wake = self.wake_reader.clone();
+        let connection = self.connection_id;
+        std::thread::Builder::new()
+            .name("native-restart-prepare".into())
+            .spawn(move || {
+                if let Err(mpsc::SendError(Ok(prepared))) = send.send(job.run()) {
+                    // The window gave up on this preparation: undo it.
+                    prepared.lease.cancel();
+                    drop(prepared.record);
+                }
+                wake(connection);
+            })
+            .context("start native restart preparation")?;
+        Ok(Stage::Preparing { result, deadline })
+    }
+
+    fn keep_record(&mut self, record: Option<BoundRecord>) {
+        if let Some(record) = record {
+            log::info!(
+                "keeping native resume record {} for another attempt",
+                record.path().display()
+            );
+            let path = record.path();
+            match self.native_record.replace(record) {
+                Some(replaced) if replaced.path() == path => {
+                    replaced.hand_off();
+                },
+                Some(replaced) => log_cleanup("replaced native resume record", replaced.discard()),
+                None => {},
+            }
+        }
+    }
+
+    /// End an unfinished stage without a reply: cancel its lease and keep its record.
+    fn abandon_stage(&mut self, stage: Stage, keep: bool) {
+        if let Stage::Held { prepared, .. } = stage {
+            prepared.lease.cancel();
+            if keep {
+                self.keep_record(Some(prepared.record));
+            }
+        }
+    }
+
+    /// Refuse the restart (unless already replied), end its lease, keep or discard its record
+    /// and reconnect to the restart target as a participant.
+    fn fail_restart(
+        &mut self,
+        request: Request,
+        error: anyhow::Error,
+        prepared: Option<Prepared>,
+        replied: bool,
+    ) {
+        log::error!("native restart failed: {error:#}");
+        if !replied {
+            self.send_update_reply(request.token.clone(), Err(refusal_text(&error)))
+                .context("refuse native restart")
+                .non_fatal();
+        }
+        if let Some(prepared) = prepared {
+            prepared.lease.cancel();
+            if replied || retryable(&error) {
+                self.keep_record(Some(prepared.record));
+            } else {
+                log_cleanup("refused native resume record", prepared.record.discard());
+            }
+        }
+        self.reconnect_after_restart(request.target);
+    }
+
+    /// Never stay on the retired source: attach to the restart target, the replacement
+    /// server, through the ordinary switch path.
+    fn reconnect_after_restart(&mut self, target: SessionConnection) {
+        log::info!("reconnecting the native window to {:?}", target.name);
+        self.begin_switch(target, PendingSwitch::stage);
+    }
+
+    fn launch(
+        &mut self,
+        token: String,
+        operation: &str,
+        original: ClientId,
+        grant: NativeGrant,
+    ) -> Result<()> {
+        let deadline = Instant::now() + LAUNCH_LIMIT;
+        let held = self.restart.as_ref().filter(|restart| {
+            restart.request.connection == self.connection_id
+                && matches!(restart.stage, Stage::Held { .. })
+        });
+        let Some(held) = held else {
+            return self.send_update_reply(
+                token,
+                Err("no prepared native restart is waiting for a launch".into()),
+            );
+        };
+        let request = &held.request;
+        let matches = request.operation == operation
+            && request.original == original
+            && grant.revision == NATIVE_RESUME_REVISION
+            && uuid::Uuid::parse_str(&grant.operation).ok() == Some(request.id)
+            && grant.source_client == original
+            && grant.claim.generation > 0
+            && !grant.claim.attempt.is_nil();
+        if !matches {
+            return self.send_update_reply(
+                token,
+                Err("the native launch does not match the prepared restart".into()),
+            );
+        }
+        let Some(Restart {
+            request,
+            stage: Stage::Held { mut prepared, .. },
+        }) = self.restart.take()
+        else {
+            bail!("the prepared native restart disappeared");
+        };
+        let authorized = prepared
+            .record
+            .authorize(Direction::Forward, &grant.claim)
+            .and_then(|ticket| {
+                prepared
+                    .record
+                    .wait_unclaimed(deadline.min(Instant::now() + UNCLAIMED_LIMIT))?;
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "the native launch exceeded its time limit"
+                );
+                Ok(ticket)
+            });
+        let ticket = match authorized {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.fail_restart(Request { token, ..request }, error, Some(prepared), false);
+                return Ok(());
+            },
+        };
+        let restarting = self.send_update_reply(token, Ok(ClientReply::Restarting));
+        if let Err(error) = restarting {
+            self.fail_restart(request, error, Some(prepared), true);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        let released = match (&prepared.lease.control, &prepared.lease.prepared) {
+            (Some(control), Some(_)) => {
+                match control.release_for_exec(&prepared.record.path(), original, deadline) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.fail_restart(request, error, Some(prepared), true);
+                        return Ok(());
+                    },
+                }
+            },
+            _ => false,
+        };
+        // Detach: the source session hears ClientExited before the image is replaced.
+        self.requests.detach();
+        self.messages.take();
+        self.sender.take();
+        mark_close_on_exec()
+            .context("close inherited descriptors on exec")
+            .non_fatal();
+        let error = (self.exec)(&prepared.record, &prepared.forward, &ticket);
+        log::error!("native restart exec failed: {error:#}");
+        #[cfg(target_os = "linux")]
+        if released {
+            self.reclaim_lease(&prepared, &ticket);
+        }
+        let Prepared { record, lease, .. } = prepared;
+        #[cfg(target_os = "linux")]
+        if !released {
+            lease.cancel();
+        }
+        #[cfg(not(target_os = "linux"))]
+        lease.cancel();
+        if retryable(&error) {
+            self.keep_record(Some(record));
+        } else {
+            log_cleanup("refused native resume record", record.discard());
+        }
+        self.reconnect_after_restart(request.target);
+        Ok(())
+    }
+
+    /// After a failed exec: claim the released publisher back for the attempt this window
+    /// authorized, activate it and end the lease, so held copies reach it in order.
+    #[cfg(target_os = "linux")]
+    fn reclaim_lease(&mut self, prepared: &Prepared, ticket: &AttemptTicket) {
+        use crate::input::clipboard_publisher::lease;
+        let Some(leased) = &prepared.lease.prepared else {
+            return;
+        };
+        let reclaimed = (|| -> Result<()> {
+            let mut clipboard = self
+                .clipboard
+                .lock()
+                .map_err(|_| anyhow!("clipboard lock poisoned"))?;
+            let desktop = clipboard
+                .desktop_identity()
+                .context("the window has no desktop identity")?;
+            let handle =
+                lease::claim(leased, ticket, &desktop)?.activate(desktop.context.clone())?;
+            clipboard.adopt(handle, desktop.context);
+            clipboard
+                .lease_control()
+                .context("the reclaimed publisher has no controller")??
+                .close_recovery(Instant::now() + LEASE_STEP)
+        })();
+        reclaimed
+            .context("reclaim the released clipboard publisher")
+            .non_fatal();
+    }
+
+    /// Closing the window discards a record no launch claimed.
+    pub(super) fn discard_native_record(&mut self) {
+        if let Some(restart) = self.restart.take() {
+            self.abandon_stage(restart.stage, false);
+        }
+        if let Some(record) = self.native_record.take() {
+            match yinz_client::update::resume::discard_unclaimed(&record.path()) {
+                Ok(outcome) => log_cleanup("unclaimed native resume record", outcome),
+                Err(error) => log::warn!(
+                    "keeping native resume record {}: {error:#}",
+                    record.hand_off().display()
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../unit/window_tests/restart.rs"]
+mod tests;

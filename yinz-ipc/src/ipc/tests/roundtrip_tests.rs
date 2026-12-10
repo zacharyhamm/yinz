@@ -208,6 +208,26 @@ fn test_native_update_messages() {
         }));
     }
     test_server_roundtrip!(ServerToClientMsg::NativeUpdateGrant(grant.clone()));
+    for transition in [
+        yinz_types::update_client::NativeTransition::Consume,
+        yinz_types::update_client::NativeTransition::Activate,
+    ] {
+        test_client_roundtrip!(ClientToServerMsg::NativeTransition(
+            yinz_types::update_client::NativeTransitionRequest {
+                grant: grant.clone(),
+                transition,
+            }
+        ));
+        for result in [
+            Ok(()),
+            Err(yinz_types::update_client::NativeTransitionRefusal::Retired),
+            Err(yinz_types::update_client::NativeTransitionRefusal::Superseded),
+        ] {
+            test_server_roundtrip!(ServerToClientMsg::NativeTransitionDecision(
+                yinz_types::update_client::NativeTransitionDecision { transition, result }
+            ));
+        }
+    }
     test_server_roundtrip!(ServerToClientMsg::NativeUpdateBaseline {
         header: baseline,
         frame: vec![0, 1, 255],
@@ -362,6 +382,7 @@ fn test_client_messages() {
         session_update::Command::ReplayAgentReports { reports: vec![] },
         session_update::Command::RestoreClients {
             clients: vec![session_update::Client {
+                native_update: false,
                 id: ClientId::new(42),
                 supports_update: true,
                 supports_source_update: true,
@@ -376,6 +397,7 @@ fn test_client_messages() {
             request: update_client::Request {
                 token: "nested-token".into(),
                 request: update_client::ClientRequest::Restart {
+                    native: None,
                     operation: "operation".into(),
                     source_client: ClientId::new(42),
                     executable: "/opt/yinz".into(),
@@ -909,6 +931,7 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
+            native_participant: None,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -942,6 +965,7 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
+            native_participant: None,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -975,6 +999,7 @@ fn test_client_messages() {
     });
     test_client_roundtrip!(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
+            native_participant: None,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
@@ -5045,6 +5070,7 @@ fn test_server_messages() {
             source_client: ClientId::new(42),
         },
         update_client::ClientRequest::Restart {
+            native: None,
             operation: "operation".into(),
             source_client: ClientId::new(42),
             executable: "/opt/yinz".into(),
@@ -6392,6 +6418,7 @@ fn update_wire_messages_preserve_operation_correlation_and_restart_source() {
     let request = ServerToClientMsg::UpdateRequest(Request {
         token: "request-token".into(),
         request: ClientRequest::Restart {
+            native: None,
             operation: "operation".into(),
             source_client: ClientId::new(42),
             executable: "/opt/yinz".into(),

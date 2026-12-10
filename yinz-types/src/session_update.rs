@@ -84,6 +84,12 @@ pub enum Command {
         client: ClientId,
         request: update_client::Request,
     },
+    /// Issue a native destination grant for the original `client` on a replacement whose
+    /// handoff committed. Returns the [`update_client::NativeGrant`]. A newer grant
+    /// supersedes any earlier attempt for the same original.
+    NativeGrant {
+        client: ClientId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +111,9 @@ pub struct Client {
     pub supports_update: bool,
     #[serde(default)]
     pub supports_source_update: bool,
+    /// A native graphical participant: restart it with the native two-phase restart.
+    #[serde(default)]
+    pub native_update: bool,
     pub resumed: Option<(String, ClientId)>,
     pub configuration: String,
     /// File-sourced themes for `configuration`, which omits them. Older sources leave this absent.

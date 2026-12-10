@@ -80,6 +80,8 @@ fn run_worker(fixture: &Fixture, operation: &str, release: &crate::update::Relea
                 data: fixture.data.clone(),
                 operation: operation.into(),
                 release: release.clone(),
+                expect_recovery: false,
+                resume: None,
             },
             initial,
         })

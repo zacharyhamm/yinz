@@ -3,17 +3,19 @@
 use super::*;
 use crate::input::clipboard::{ClipboardRead, REAP_MARGIN};
 use crate::resume::{ClipboardState, NativeResume, WindowState};
+#[cfg(test)]
 use yinz_client::update::resume::NativeRecord;
 use yinz_types::data::ClientId;
 
-/// The coordinator obtains `grant` from the destination after its handoff commits,
-/// so the record carries the claim the reopened window presents there.
+/// Who a capture is for. #256's v3 record carries the destination grant the reopened window
+/// presents. #257's two-phase restart captures before any grant exists (`None`), and the
+/// bound record's attempt entry carries each attempt's grant instead.
 #[derive(Clone)]
 pub(super) struct CaptureIdentity {
     pub connection: u64,
     pub operation: uuid::Uuid,
     pub original: ClientId,
-    pub grant: yinz_types::update_client::NativeGrant,
+    pub grant: Option<yinz_types::update_client::NativeGrant>,
 }
 
 /// Live clipboard capture workers, each holding its capture deadline.
@@ -59,7 +61,7 @@ pub(super) struct PendingCapture {
 }
 
 impl App {
-    fn capture_target(&self, connection: u64) -> Result<&str> {
+    pub(super) fn capture_target(&self, connection: u64) -> Result<&str> {
         anyhow::ensure!(
             self.connection_id == connection
                 && self.lost.borrow().is_none()
@@ -78,11 +80,8 @@ impl App {
             .context("missing active session name")
     }
 
-    // The coordinator that supplies a correlated identity belongs to the restart issue.
-    #[expect(
-        dead_code,
-        reason = "explicit capture seam for the future graphical coordinator"
-    )]
+    /// Begin capturing this window for a native restart: measure the live window, then read
+    /// the clipboard off the window thread. [`Self::poll_capture_state`] finishes it.
     pub(super) fn begin_capture(&mut self, identity: CaptureIdentity) -> Result<()> {
         let window = &self
             .surfaces
@@ -176,11 +175,17 @@ impl App {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "polled by the future graphical coordinator")
-    )]
+    /// Finish a v3 capture into #256's private record.
+    #[cfg(test)]
     pub(super) fn poll_capture(&mut self, now: Instant) -> Result<Option<NativeRecord>> {
+        match self.poll_capture_state(now)? {
+            Some(state) => state.write(&self.paths).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The captured state once the clipboard read finished or its deadline passed.
+    pub(super) fn poll_capture_state(&mut self, now: Instant) -> Result<Option<NativeResume>> {
         let mut pending = self
             .capture_pending
             .take()
@@ -200,6 +205,6 @@ impl App {
                 Err(_) => break,
             }
         }
-        pending.state.write(&self.paths).map(Some)
+        Ok(Some(pending.state))
     }
 }

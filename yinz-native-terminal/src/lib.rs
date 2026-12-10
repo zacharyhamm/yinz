@@ -200,21 +200,86 @@ pub fn reopen_native(
         Ok(stream) => stream,
         Err(error) => return refuse(format!("refused the connection ({error})")),
     };
-    window::reopen::run_resume(paths, state, claim, stream, socket)
+    let grant = state
+        .grant
+        .clone()
+        .context("native resume record has no grant")?;
+    window::reopen::run_resume(
+        paths,
+        state,
+        grant,
+        window::reopen::Record::Claim(claim),
+        stream,
+        socket,
+    )
 }
 
-/// Refuse a verified bound input from the leased entry without consuming it. Its original,
-/// backup, consumption marker and attempt entry stay unchanged: wiring bound records to window
-/// admission belongs to the update coordinator (#257).
-pub fn refuse_bound_native_input(
-    _: std::sync::Arc<yinz_runtime::RuntimePaths>,
+/// Admit a verified bound input from the leased entry (#257): reopen the recorded window and
+/// present the current attempt's grant to the live session's provisional socket. Nothing
+/// here creates or restores a session. Before promotion a refusal falls back to an ordinary
+/// participant attachment and leaves the record for a newer attempt; after promotion the
+/// record is consumed, and the lease activated, only on the destination's authorized
+/// decisions. An invalid state is refused before anything is consumed.
+pub fn admit_native_input(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     input: yinz_client::update::resume::NativeInput,
 ) -> anyhow::Result<i32> {
-    resume::NativeResume::decode_bound(&input)?;
-    anyhow::bail!(
-        yinz_client::update::resume::NativeInputError::UnsupportedRecord(
-            "this build does not admit bound native resume inputs"
-        )
+    use yinz_runtime::errors::prelude::*;
+    let state = resume::NativeResume::decode_bound(&input)?;
+    let binding = input.binding();
+    let grant = yinz_types::update_client::NativeGrant {
+        revision: yinz_types::update_client::NATIVE_RESUME_REVISION,
+        operation: binding.operation.to_string(),
+        source_client: binding.source_client,
+        claim: input.grant().clone(),
+    };
+    let name = state
+        .target
+        .name
+        .clone()
+        .context("native resume state has no session name")?;
+    let refuse = |reason: String| -> anyhow::Result<i32> {
+        let error = anyhow!(
+            "migrated session {:?} {reason}; refusing to create or restore it. The native \
+             resume record remains at {} for another attempt. {}",
+            name.as_str(),
+            input.path().display(),
+            window::reopen::reattach_guidance(name.as_str())
+        );
+        window::run(
+            paths.clone(),
+            yinz_cli::args::TerminalArgs {
+                session_name: Some(name.as_str().to_owned()),
+                ..Default::default()
+            },
+            Default::default(),
+            None,
+            None,
+            Host::YinzCli,
+            Err(error),
+        )?;
+        Ok(1)
+    };
+    match yinz_session::sessions::session_status(&paths, &name) {
+        Ok(yinz_ipc::probe::SessionProbe::Alive) => {},
+        Ok(yinz_ipc::probe::SessionProbe::Unresponsive) => {
+            return refuse("is not responding".into());
+        },
+        Ok(_) => return refuse("is not available".into()),
+        Err(kind) => return refuse(format!("cannot be probed ({kind})")),
+    }
+    let socket = paths.socket_path(&name)?;
+    let stream = match yinz_ipc::consts::ipc_connect(&socket) {
+        Ok(stream) => stream,
+        Err(error) => return refuse(format!("refused the connection ({error})")),
+    };
+    window::reopen::run_resume(
+        paths,
+        state,
+        grant,
+        window::reopen::Record::Bound(input),
+        stream,
+        socket,
     )
 }
 

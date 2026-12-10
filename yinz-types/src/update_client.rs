@@ -30,6 +30,112 @@ pub const NATIVE_INPUT_ENTRY_REVISION: u32 = 1;
 /// Native replacement protocol and versioned record support. Kept separate from ANSI restart.
 pub const NATIVE_RESUME_REVISION: u32 = 1;
 
+/// A local graphical CLI window that takes part in in-place update restart and readiness
+/// through the native two-phase restart (#257). Advertised in
+/// [`crate::input::cli_assets::CliAssets::native_participant`], never together with
+/// `native_update` or `native_resume`.
+pub const NATIVE_PARTICIPANT_REVISION: u32 = 1;
+
+/// Phase 1 of a native restart, carried by [`ClientRequest::Restart`]. The window captures
+/// its state, prepares its Linux clipboard publisher lease and writes (or adopts) its bound
+/// record, then replies [`ClientReply::NativePrepared`]. It carries no grant: the
+/// coordinator obtains one only after the slow source work, so the destination's attempt
+/// lifetime counts only launch and successor admission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRestart {
+    /// A record this window prepared earlier for the same operation and original client,
+    /// reused (adopted) instead of capturing fresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<PathBuf>,
+}
+
+/// A step a promoted native successor takes only after the destination authorizes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTransition {
+    /// Consume the verified bound resume input (#361).
+    Consume,
+    /// Activate the provisionally claimed Linux clipboard publisher lease (#333).
+    Activate,
+}
+
+/// Ask the destination to authorize `transition` for the successor that promoted with
+/// `grant`. The decision is taken under the migration's receipt epoch.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeTransitionRequest {
+    pub grant: NativeGrant,
+    pub transition: NativeTransition,
+}
+
+impl std::fmt::Debug for NativeTransitionRequest {
+    // The grant's claim is a bearer credential; NativeClaim's Debug omits its attempt.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeTransitionRequest")
+            .field("operation", &self.grant.operation)
+            .field("source_client", &self.grant.source_client)
+            .field("claim", &self.grant.claim)
+            .field("transition", &self.transition)
+            .finish()
+    }
+}
+
+/// Why the destination refused a native transition. Each reason selects a documented
+/// recovery (docs/native-terminal.md, Native restart recovery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTransitionRefusal {
+    /// The session's native receipt was revoked: a rename, a migration prepare or release,
+    /// or shutdown. No newer native grant can follow for this operation.
+    Retired,
+    /// The client holds no readiness entry: it was removed, or never promoted.
+    Detached,
+    /// A newer grant was issued for the same original client.
+    Superseded,
+    /// The transition is out of order: Consume needs observed readiness, Activate an
+    /// authorized Consume.
+    Stage,
+    /// The request names another grant than the one this client promoted with.
+    Mismatch,
+}
+
+impl NativeTransitionRefusal {
+    /// A stable token for logs and cross-process reports.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Retired => "retired",
+            Self::Detached => "detached",
+            Self::Superseded => "superseded",
+            Self::Stage => "stage",
+            Self::Mismatch => "mismatch",
+        }
+    }
+}
+
+impl std::fmt::Display for NativeTransitionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Retired => "the session's native receipt was retired",
+            Self::Detached => "the successor holds no native readiness entry",
+            Self::Superseded => "a newer native grant superseded this successor",
+            Self::Stage => "the native transition is out of order",
+            Self::Mismatch => "the native transition names another grant",
+        };
+        write!(f, "{text} ({})", self.token())
+    }
+}
+
+impl std::error::Error for NativeTransitionRefusal {}
+
+/// The destination's answer to one [`NativeTransitionRequest`] on the same attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeTransitionDecision {
+    pub transition: NativeTransition,
+    pub result: Result<(), NativeTransitionRefusal>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeClaim {
@@ -301,6 +407,18 @@ pub enum ClientRequest {
         source_client: crate::data::ClientId,
         executable: PathBuf,
         target: SessionConnection,
+        /// Present only for native participants: phase 1 of the native two-phase restart.
+        /// ANSI clients refuse a Restart that carries it. Omitted on the wire when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<NativeRestart>,
+    },
+    /// Phase 2 of a native restart: authorize the prepared record's next attempt with
+    /// `grant`, release the clipboard publisher for exec and exec the forward image.
+    /// Answered with [`ClientReply::Restarting`] just before exec.
+    NativeLaunch {
+        operation: String,
+        source_client: crate::data::ClientId,
+        grant: NativeGrant,
     },
 }
 
@@ -310,6 +428,11 @@ pub enum ClientReply {
     Participant(serde_json::Value),
     /// The old client has accepted restart; this is not an acknowledgement of the new client.
     Restarting,
+    /// A native participant prepared its bound record (phase 1). The coordinator records
+    /// `record` in its journal, then obtains a grant and sends [`ClientRequest::NativeLaunch`].
+    NativePrepared {
+        record: PathBuf,
+    },
     /// A replacement client has successfully written its first session render.
     Resumed {
         operation: String,

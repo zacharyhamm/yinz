@@ -1128,8 +1128,9 @@ false`, pastes have no such limit.
 On Linux, the same publisher process can keep serving the window's offers while the
 window's executable is replaced (forward) or rolled back. The handoff is bound to one
 replacement operation and to #361's bound native record (see [Verified resume
-inputs](#verified-resume-inputs)). The production entry still refuses bound records,
-so these steps are used only by the restart coordinator's seam and its tests.
+inputs](#verified-resume-inputs)). A native in-place update restart runs these steps
+(see [Native restart](#native-restart)): the source window prepares and releases, its
+successor claims and activates, and a failed exec reclaims the lease.
 
 1. **Prepare.** The source window closes its write gate, so new copies are held, not
    sent. It then waits until every sent copy is answered and asks the publisher for a
@@ -1311,7 +1312,7 @@ support preparing and committing a destination.
 |---|---|
 | Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. |
 | Source retention | True for graphical switching, false for headless capture. |
-| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty. |
+| Session requests, in-place update, source update, checked native layout | False. Update and bootstrap fields are empty. A forwarded window never advertises the native participant revision; local CLI windows do (see [Native restart](#native-restart)). |
 | Config, config directory, clean, layout, data directory, maximum panes, cwd, debug and other local options | Wire defaults. The destination server supplies its session settings. |
 
 ### Frame features and image media
@@ -1839,9 +1840,15 @@ crate boundaries and IPC transport.
 
 ### Private graphical capture
 
-The internal native v3 record describes the active local graphical attachment,
-including its session name, original client ID, operation, the destination's
-single-use grant, applied colors and fonts,
+Every local interactive opening of an update-enabled CLI window is an update
+participant: its first opening, every switch, a native restart's failure reconnect and
+a successor's fallback attachment advertise the native participant revision
+(`native_participant`). Forwarded, embedded, provisional, headless, recording and
+remote openings never do. A participant answers update requests, and a restart
+captures it.
+
+The internal native record describes the active local graphical attachment,
+including its session name, original client ID, operation, applied colors and fonts,
 zoom, scale and physical window bounds. Last observed normal bounds are independent
 of maximized and fullscreen state. Monitor identity and global position are optional.
 The compositor controls global placement on Wayland.
@@ -2026,8 +2033,78 @@ entry and then the directory are removed, each with an explicit outcome. Discard
 an unclaimed record, or finishing an interrupted retire, reports which entries were
 removed, already absent or kept because they were replaced or still claimed.
 
-The production entry validates the verified bound state and then refuses it without
-consuming anything: wiring bound records to window admission belongs to the update
-coordinator. The plain `--resume-client <path>` entry keeps reopening v3 records as
-described above, refuses historical v1 and v2 records, and refuses bound records
-untouched.
+The production entry admits a verified bound input (see [Native restart](#native-restart)).
+It refuses an invalid state before it opens a window or consumes anything. The plain
+`--resume-client <path>` entry keeps reopening v3 records as described above, refuses
+historical v1 and v2 records, and refuses bound records untouched. A v3 record carries
+the destination's grant; a bound v4 state leaves it out, because each attempt's grant
+lives in the private attempt entry.
+
+### Native restart
+
+An in-place update restarts a native window in two phases, so the destination's
+30-second attempt lifetime starts only after the slow source work.
+
+1. **Prepare** (`Restart` with native data, within 20 seconds). The window checks the
+   request (publication acknowledged for this operation, the prepared installation as
+   the executable, an attach-only target naming its own session), captures its state,
+   prepares the Linux publisher lease, and writes the bound record pinned to the
+   forward image (the prepared installation) and the rollback image (the running one).
+   A record the window kept from a failed launch, or the one the request names, is
+   reused when it is pinned to the same executable. The window probes the forward
+   image's support (and, when leased, both images' lease support) and replies
+   `NativePrepared` with the record path. The coordinator records it in its journal.
+2. **Hold** (at most 10 seconds). The coordinator obtains a grant for the original from
+   the replacement. A window whose launch does not arrive ends its lease, keeps the
+   record and reconnects.
+3. **Launch** (`NativeLaunch`, at most 5 seconds to exec). The window authorizes a
+   forward attempt with the grant, waits up to 2 seconds for a superseded holder to
+   release the record, replies `Restarting`, releases the lease for exec, detaches,
+   marks every inherited descriptor from 3 up close-on-exec and execs the pinned image's
+   leased `--resume-client` entry. At least 25 seconds of the attempt remain.
+4. **Admit** (within 24 seconds of the successor's start). The successor presents the
+   attempt's grant on the provisional socket, measures, applies and acknowledges the
+   baseline and promotes, as a reopened window does. A Linux lease claim runs alongside
+   and is bounded at 2 seconds; a refused or late claim continues lease-free. The
+   promoted attachment is a participant and answers readiness (pending, then resumed).
+5. **Consume and activate.** After the promoted first frame the successor asks the
+   destination to authorize consuming its record, and, when leased, to authorize
+   activating the lease. It consumes, then activates, only after each authorized
+   decision while its attempt is still current, then retires the record and closes the
+   lease.
+
+The destination records three validity points per promoted successor: readiness
+observed, consume authorized and activate authorized. Each decision is taken under the
+session's live receipt epoch. A decision is refused as `retired` once a rename, a
+migration preparation or release, or shutdown revoked the epoch; `detached` once the
+client is gone; `superseded` once a newer grant exists for the same original; `stage`
+out of order; and `mismatch` for another grant. A replayed authorized step is
+authorized again while the epoch lives.
+
+A native window never acknowledges a replacement it could not start. Before its reply
+it refuses with the typed code and discards the record unless a newer attempt can use
+it (`exec-failed`, `stale-attempt`, `older-generation`, `busy`, `authorize-busy`). After
+`Restarting`, a refused release cancels the lease, and a failed exec reclaims the
+released lease with the window's own attempt and keeps the record. In every failure the
+window reconnects to the restart target, the replacement, as a participant, never
+staying on the retired source. Closing a window discards a record no launch claimed,
+and Complete discards every unclaimed record in the journal.
+
+| Failure | What remains | Recovery |
+|---|---|---|
+| Refused prepare or launch, hold limit, failed exec | The window, reconnected as a participant; the record when retryable | `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with the reconnected window as CURRENT reuses the record with a newer attempt. |
+| Successor refused or expired before promotion | An ordinary participant attachment of the recorded session (probed, never created) that keeps launcher ownership of the record; the lease returns to released | The same `--resume-client` recovery, with the fallback window as CURRENT. A missing or dead session shows `yinz terminal -- SESSION` guidance. |
+| `superseded` or `detached` after promotion | The window, still attached; the record and released lease untouched | The epoch is live, so a newer grant and attempt follow through `--resume-client`. |
+| `retired` after promotion | The window, still attached under the session's new state | No newer native grant can follow for that operation, and `--resume-client` is refused after a rename. The record stays recoverable only by a newer attempt from another destination that can grant, and the released lease by a claimant within its grace, otherwise it retires as an orphan. |
+| macOS | Lease-free restart | The running image's identity is its path metadata, which is weaker than Linux's `/proc/self/exe`. |
+
+#### Native restart recovery
+
+After a native restart failed, the coordinator ends in RecoveryRequired with the
+original listed in its guidance. The failed window has reconnected itself as a
+participant: list the replacement's clients, then run
+`yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with that
+window as CURRENT. The coordinator prepares it with the journal's record, obtains a
+fresh grant for the original and launches it. The newer attempt fences any stale
+holder of the record, and the newer grant retires any stale provisional successor.
+Source updates are refused up front when a native window lacks source-update support.

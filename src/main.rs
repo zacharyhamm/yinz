@@ -101,7 +101,7 @@ fn main() {
         #[cfg(feature = "native-terminal")]
         let native = Some(yinz_client::update::resume::NativeCallbacks {
             reopen: Box::new(yinz_native_terminal::reopen_native),
-            admit: Box::new(yinz_native_terminal::refuse_bound_native_input),
+            admit: Box::new(yinz_native_terminal::admit_native_input),
         });
         #[cfg(not(feature = "native-terminal"))]
         let native = None;

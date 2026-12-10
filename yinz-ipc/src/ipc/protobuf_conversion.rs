@@ -86,6 +86,11 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
 
     fn try_from(msg: ClientToServerMsg) -> Result<Self> {
         let message = match msg {
+            ClientToServerMsg::NativeTransition(request) => {
+                client_to_server_msg::Message::NativeTransitionJson(
+                    serde_json::to_string(&request).context("encode native transition")?,
+                )
+            },
             ClientToServerMsg::NativeUpdateControl(control) => {
                 client_to_server_msg::Message::NativeUpdateControlJson(
                     serde_json::to_string(&control).context("encode provisional control")?,
@@ -341,6 +346,11 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
 
     fn try_from(msg: ProtoClientToServerMsg) -> Result<Self> {
         match msg.message {
+            Some(client_to_server_msg::Message::NativeTransitionJson(json)) => {
+                Ok(ClientToServerMsg::NativeTransition(
+                    serde_json::from_str(&json).context("decode native transition")?,
+                ))
+            },
             Some(client_to_server_msg::Message::NativeUpdateControlJson(json)) => {
                 Ok(ClientToServerMsg::NativeUpdateControl(
                     serde_json::from_str(&json).context("decode provisional control")?,
@@ -620,6 +630,11 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
 impl From<ServerToClientMsg> for ProtoServerToClientMsg {
     fn from(msg: ServerToClientMsg) -> Self {
         let message = match msg {
+            ServerToClientMsg::NativeTransitionDecision(decision) => {
+                server_to_client_msg::Message::NativeTransitionDecisionJson(
+                    serde_json::to_string(&decision).unwrap_or_default(),
+                )
+            },
             ServerToClientMsg::NativeUpdateGrant(grant) => {
                 server_to_client_msg::Message::NativeUpdateGrantJson(
                     serde_json::to_string(&grant).unwrap_or_default(),
@@ -876,6 +891,11 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
 
     fn try_from(msg: ProtoServerToClientMsg) -> Result<Self> {
         match msg.message {
+            Some(server_to_client_msg::Message::NativeTransitionDecisionJson(json)) => {
+                Ok(ServerToClientMsg::NativeTransitionDecision(
+                    serde_json::from_str(&json).context("decode native transition decision")?,
+                ))
+            },
             Some(server_to_client_msg::Message::NativeUpdateGrantJson(json)) => {
                 Ok(ServerToClientMsg::NativeUpdateGrant(
                     serde_json::from_str(&json).context("decode provisional grant")?,
@@ -1264,6 +1284,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             supports_in_place_update: cli_assets.supports_in_place_update,
             supports_source_update: cli_assets.supports_source_update,
             native_update: cli_assets.native_update,
+            native_participant: cli_assets.native_participant,
             native_resume_json: cli_assets.native_resume.map(|claim| {
                 serde_json::to_string(&claim).expect("native resume claim is serializable")
             }),
@@ -1317,6 +1338,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             supports_in_place_update: cli_assets.supports_in_place_update,
             supports_source_update: cli_assets.supports_source_update,
             native_update: cli_assets.native_update,
+            native_participant: cli_assets.native_participant,
             native_resume: cli_assets
                 .native_resume_json
                 .map(|claim| serde_json::from_str(&claim))

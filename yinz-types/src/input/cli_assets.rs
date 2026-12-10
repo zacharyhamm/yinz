@@ -39,6 +39,13 @@ pub struct CliAssets {
     /// Never combined with `native_update` or `native_resume`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_promotion: Option<crate::update_client::NativePromotion>,
+    /// A local graphical CLI window that participates in in-place update through the native
+    /// two-phase restart, at this revision
+    /// ([`crate::update_client::NATIVE_PARTICIPANT_REVISION`]). Never combined with
+    /// `native_update` or `native_resume`, so an ordinary participant opening is never mistaken
+    /// for an unadmitted native resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_participant: Option<u32>,
     /// The native client resolved its layout identity with checked reads.
     #[serde(default)]
     pub checked_native_layout: bool,

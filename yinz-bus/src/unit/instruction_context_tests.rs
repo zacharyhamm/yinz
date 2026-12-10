@@ -500,7 +500,7 @@ pin_context_to_instruction! {
     mod server;
     instruction: ServerInstruction;
     context: ServerContext;
-    special: ["NativeRenderRequest", "NativeRenderResult", "NativeWriterSealed", "NativeFrameAck", "StructuredRenderSupport", "RenderFrames", "OpeningLayoutFailed", "UpdateClientReady", "StartSessionUpdate", "StartPrereleaseSessionUpdate", "StartSourceSessionUpdate", "SessionUpdateStatus", "UpdateRequest", "UpdateReply", "ClipboardUpdate", "DesktopNotification", "RepaintComplete", "ConfigurationEditor", "SavePaletteTheme", "FirstClientConnected", "AttachWatcherClient", "ResolveLockedEscape", "SetCommandPaletteOpen", "KillSessionWithCompletion", "CliPipeError", "SignalQuit", "ClientAttachFailed"];
+    special: ["NativeRenderRequest", "NativeRenderResult", "NativeWriterSealed", "NativeFrameAck", "StructuredRenderSupport", "RenderFrames", "OpeningLayoutFailed", "UpdateClientReady", "StartSessionUpdate", "StartPrereleaseSessionUpdate", "StartSourceSessionUpdate", "SessionUpdateStatus", "UpdateRequest", "UpdateReply", "NativeTransition", "ClipboardUpdate", "DesktopNotification", "RepaintComplete", "ConfigurationEditor", "SavePaletteTheme", "FirstClientConnected", "AttachWatcherClient", "ResolveLockedEscape", "SetCommandPaletteOpen", "KillSessionWithCompletion", "CliPipeError", "SignalQuit", "ClientAttachFailed"];
     only_special: ["NewClient", "AttachClient"];
     targets: [
         ("NativeRenderRequest", ServerInstruction::NativeRenderRequest(ClientId::new(1), yinz_types::render_negotiation::Request::Withdraw), "Render"),
@@ -517,6 +517,7 @@ pin_context_to_instruction! {
         ("SessionUpdateStatus", ServerInstruction::SessionUpdateStatus(ClientId::new(1)), "ConnStatus"),
         ("UpdateRequest", ServerInstruction::UpdateRequest { client: ClientId::new(1), request: yinz_types::update_client::Request { token: "request".into(), request: yinz_types::update_client::ClientRequest::Participant(yinz_types::update_client::ParticipantRequest::Inventory) }, reply: std::sync::mpsc::channel().0 }, "ConnStatus"),
         ("UpdateReply", ServerInstruction::UpdateReply(ClientId::new(1), yinz_types::update_client::Reply { token: "request".into(), result: Ok(yinz_types::update_client::ClientReply::Pending) }), "ConnStatus"),
+        ("NativeTransition", ServerInstruction::NativeTransition { client: ClientId::new(1), request: yinz_types::update_client::NativeTransitionRequest { grant: yinz_types::update_client::NativeGrant { revision: yinz_types::update_client::NATIVE_RESUME_REVISION, operation: "operation".into(), source_client: ClientId::new(1), claim: yinz_types::update_client::NativeClaim { attempt: uuid::Uuid::from_u128(1), generation: 1, destination: yinz_types::session_update::ServerIdentity { server_pid: 1, server_instance: "server".into() } } }, transition: yinz_types::update_client::NativeTransition::Consume } }, "ConnStatus"),
         ("ClipboardUpdate", ServerInstruction::ClipboardUpdate(Default::default()), "Render"),
         ("DesktopNotification", ServerInstruction::DesktopNotification(Default::default()), "Render"),
         ("RepaintComplete", ServerInstruction::RepaintComplete(ClientId::new(1)), "Render"),

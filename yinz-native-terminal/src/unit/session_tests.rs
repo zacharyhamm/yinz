@@ -1273,6 +1273,10 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
     };
     assert!(forwarded.native_update.is_none() && forwarded.native_resume.is_none());
     assert!(!forwarded.supports_in_place_update && !forwarded.supports_source_update);
+    assert!(
+        forwarded.native_participant.is_none(),
+        "a forwarded window never participates in in-place update"
+    );
     for new in [false, true] {
         let opening = yinz_client::native_first_message(
             &crate::testing::paths(),
@@ -1285,6 +1289,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
             args.opening_size(),
             new,
             true,
+            false,
             None,
         );
         let assets = match opening {
@@ -1370,9 +1375,18 @@ fn native_resurrection_locked_recheck_decides_from_the_current_endpoint() {
                 create: true,
                 ..Default::default()
             };
-            let error = connect_named(&paths, &args, &CliArgs::default(), SIZE, name, None, before)
-                .err()
-                .unwrap();
+            let error = connect_named(
+                &paths,
+                &args,
+                &CliArgs::default(),
+                SIZE,
+                name,
+                None,
+                before,
+                Participation::Declined,
+            )
+            .err()
+            .unwrap();
             let detail = format!("{error:#}");
             assert!(
                 detail.contains(if timely {
@@ -1519,4 +1533,79 @@ layout { pane; }"#
         assert_eq!(&client.plugins.aliases[name].location, location);
         assert_eq!(&server.plugins.aliases[name].location, location);
     }
+}
+
+#[test]
+fn native_participant_marks_local_first_and_switched_openings_only() {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let switch = SessionConnection {
+        name: Some("destination".into()),
+        ..Default::default()
+    };
+    let named = TerminalArgs {
+        session_name: Some("destination".into()),
+        ..Default::default()
+    };
+    let available = sessions(&["source", "destination"]);
+    for (args, target) in [(&named, None), (&TerminalArgs::default(), Some(&switch))] {
+        for (participation, expected) in [
+            (
+                Participation::Participant,
+                Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
+            ),
+            (Participation::Declined, None),
+        ] {
+            let prepared = prepare_participant_connection(
+                &paths,
+                args,
+                &CliArgs::default(),
+                SIZE,
+                target,
+                &available,
+                participation,
+            )
+            .unwrap();
+            let ClientToServerMsg::AttachClient { cli_assets, .. } = prepared.opening else {
+                panic!("expected an attachment to the existing session");
+            };
+            assert_eq!(cli_assets.native_participant, expected);
+            // Participation is its own revision: never ANSI exec, source updates or a resume.
+            assert!(!cli_assets.supports_in_place_update && !cli_assets.supports_source_update);
+            assert!(cli_assets.native_update.is_none() && cli_assets.native_resume.is_none());
+        }
+    }
+    let headless = TerminalArgs {
+        session_name: Some("destination".into()),
+        headless: true,
+        ..Default::default()
+    };
+    let prepared = prepare_participant_connection(
+        &paths,
+        &headless,
+        &CliArgs::default(),
+        SIZE,
+        None,
+        &available,
+        Participation::Participant,
+    )
+    .unwrap();
+    let ClientToServerMsg::AttachClient { cli_assets, .. } = prepared.opening else {
+        panic!("expected a headless attachment");
+    };
+    assert!(
+        cli_assets.native_participant.is_none(),
+        "a headless capture never participates"
+    );
+    assert_eq!(
+        Participation::of(&Handshake::Opening),
+        Participation::Declined,
+        "forwarded, embedded, recording and remote openings use the plain handshake"
+    );
+    assert_eq!(
+        Participation::of(&Handshake::CaptureOpening),
+        Participation::Participant
+    );
 }

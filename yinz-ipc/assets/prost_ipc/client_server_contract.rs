@@ -1607,6 +1607,9 @@ pub struct CliAssets {
     /// Promotes an acknowledged provisional attachment. Never sent with 25 or 26.
     #[prost(string, optional, tag="27")]
     pub native_promotion_json: ::core::option::Option<::prost::alloc::string::String>,
+    /// A local graphical CLI window participating in in-place update. Never sent with 25 or 26.
+    #[prost(uint32, optional, tag="28")]
+    pub native_participant: ::core::option::Option<u32>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3845,7 +3848,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3853,6 +3856,8 @@ pub mod client_to_server_msg {
     #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Message {
+        #[prost(string, tag="48")]
+        NativeTransitionJson(::prost::alloc::string::String),
         #[prost(string, tag="47")]
         NativeUpdateControlJson(::prost::alloc::string::String),
         #[prost(message, tag="45")]
@@ -4241,7 +4246,7 @@ impl HostTerminalThemeIndication {
 pub struct ServerToClientMsg {
     #[prost(bytes="vec", optional, tag="38")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="server_to_client_msg::Message", tags="39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
+    #[prost(oneof="server_to_client_msg::Message", tags="42, 39, 40, 41, 36, 35, 34, 32, 33, 31, 30, 29, 28, 23, 24, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 26, 14, 15, 16, 18, 20, 21, 22, 27, 37")]
     pub message: ::core::option::Option<server_to_client_msg::Message>,
 }
 /// Nested message and enum types in `ServerToClientMsg`.
@@ -4249,6 +4254,8 @@ pub mod server_to_client_msg {
     #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Message {
+        #[prost(string, tag="42")]
+        NativeTransitionDecisionJson(::prost::alloc::string::String),
         #[prost(string, tag="39")]
         NativeUpdateGrantJson(::prost::alloc::string::String),
         #[prost(message, tag="40")]

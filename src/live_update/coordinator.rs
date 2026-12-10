@@ -162,26 +162,41 @@ pub(super) fn resume_client(
                 store.journal.restart_required.push(original);
             }
             store.save()?;
-            let acknowledgement: ClientReply = serde_json::from_value(replacement.request(
-                operation,
-                Command::Client {
-                    client: current,
-                    request: Request {
-                        token: uuid::Uuid::new_v4().to_string(),
-                        request: ClientRequest::Restart {
-                            operation: operation.into(),
-                            source_client: original,
-                            executable: expected.executable,
-                            target,
+            if attached.native_update {
+                // The current window prepares (reusing the journal's record), then launches
+                // with a fresh grant for the original from this replacement.
+                restart_native(
+                    &mut store,
+                    &mut replacement,
+                    None,
+                    current,
+                    original,
+                    expected.executable,
+                    target,
+                )?;
+            } else {
+                let acknowledgement: ClientReply = serde_json::from_value(replacement.request(
+                    operation,
+                    Command::Client {
+                        client: current,
+                        request: Request {
+                            token: uuid::Uuid::new_v4().to_string(),
+                            request: ClientRequest::Restart {
+                                native: None,
+                                operation: operation.into(),
+                                source_client: original,
+                                executable: expected.executable,
+                                target,
+                            },
                         },
                     },
-                },
-            )?)
-            .context("decode explicit client replacement acknowledgement")?;
-            anyhow::ensure!(
-                matches!(acknowledgement, ClientReply::Restarting),
-                "selected client did not acknowledge restart"
-            );
+                )?)
+                .context("decode explicit client replacement acknowledgement")?;
+                anyhow::ensure!(
+                    matches!(acknowledgement, ClientReply::Restarting),
+                    "selected client did not acknowledge restart"
+                );
+            }
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let inventory: Inventory =
@@ -1567,20 +1582,24 @@ fn reconnect_clients(
         .source
         .clone()
         .context("missing source inventory")?;
+    // Owned, so a native restart can record its prepared record while the loop runs.
     let migration = store
         .journal
         .migration
-        .as_ref()
+        .clone()
         .context("missing migration inventory")?;
     let mapping = store
         .journal
         .mapping
-        .as_ref()
+        .clone()
         .context("missing adoption mapping")?;
     let current: Inventory =
         serde_json::from_value(replacement.request(&operation, Command::Inventory)?)
             .context("read replacement clients")?;
     let mut expected = Vec::new();
+    // Native windows that refused while still attached; each reconnects itself to the
+    // replacement as a participant, a valid CURRENT for `--resume-client`.
+    let mut refused = Vec::new();
     for client in &inventory.clients {
         if current.clients.iter().any(|c| {
             c.resumed
@@ -1664,6 +1683,34 @@ fn reconnect_clients(
         // Persist uncertainty before sending the request: a lost reply must
         // never turn this client into an ordinary disconnected participant.
         store.save()?;
+        if client.native_update {
+            let restarted = restart_native(
+                store,
+                source,
+                Some(&mut *replacement),
+                client.id,
+                client.id,
+                executable,
+                target,
+            );
+            if let Err(error) = restarted {
+                let still_attached: Inventory =
+                    serde_json::from_value(source.request(&operation, Command::Inventory)?)
+                        .context("check failed native restart client")?;
+                if still_attached.clients.iter().any(|c| c.id == client.id) {
+                    log::warn!("native client {} refused restart: {error:#}", client.id);
+                    store.journal.errors.push(format!(
+                        "Native client {} refused restart: {error:#}",
+                        client.id
+                    ));
+                    refused.push(client.id);
+                    store.save()?;
+                    continue;
+                }
+            }
+            expected.push(client.id);
+            continue;
+        }
         let result = source.request(
             &operation,
             Command::Client {
@@ -1671,6 +1718,7 @@ fn reconnect_clients(
                 request: Request {
                     token: uuid::Uuid::new_v4().to_string(),
                     request: ClientRequest::Restart {
+                        native: None,
                         operation: operation.clone(),
                         source_client: client.id,
                         executable,
@@ -1733,16 +1781,88 @@ fn reconnect_clients(
         });
         store.save()?;
         if Instant::now() >= deadline {
-            for id in &expected {
-                if !store.journal.restart_required.contains(id) {
-                    store.journal.restart_required.push(*id);
-                }
-            }
-            store.save()?;
-            bail!("{} capable clients did not acknowledge replacement readiness (original IDs: {:?}); repair/reconnect those clients, then use `yinz update --resume-client ORIGINAL_ID --client CURRENT_ID --session SESSION` on the server host with its original --data-dir; backups retained",expected.len(),expected.iter().map(|id| id.get()).collect::<Vec<_>>());
+            break;
         }
         std::thread::park_timeout(Duration::from_millis(50));
     }
+    expected.extend(refused);
+    if !expected.is_empty() {
+        for id in &expected {
+            if !store.journal.restart_required.contains(id) {
+                store.journal.restart_required.push(*id);
+            }
+        }
+        store.save()?;
+        bail!("{} capable clients did not acknowledge replacement readiness (original IDs: {:?}); repair/reconnect those clients, then use `yinz update --resume-client ORIGINAL_ID --client CURRENT_ID --session SESSION` on the server host with its original --data-dir; backups retained",expected.len(),expected.iter().map(|id| id.get()).collect::<Vec<_>>());
+    }
+    Ok(())
+}
+
+/// Restart a native participant window in two phases (#257): it prepares its bound record
+/// before any grant exists, so the destination's attempt lifetime starts only after the slow
+/// source work. `client` is the attachment `via` serves; `original` is the source client the
+/// replacement restores. The grant comes from `issuer`, or from `via` when it is the
+/// replacement itself.
+fn restart_native(
+    store: &mut Store,
+    via: &mut Connection,
+    issuer: Option<&mut Connection>,
+    client: ClientId,
+    original: ClientId,
+    executable: PathBuf,
+    target: SessionConnection,
+) -> Result<()> {
+    let operation = store.journal.operation.clone();
+    let record = store.journal.native_record(original);
+    let prepared: ClientReply = serde_json::from_value(via.request(
+        &operation,
+        Command::Client {
+            client,
+            request: Request {
+                token: uuid::Uuid::new_v4().to_string(),
+                request: ClientRequest::Restart {
+                    native: Some(yinz_types::update_client::NativeRestart { record }),
+                    operation: operation.clone(),
+                    source_client: original,
+                    executable,
+                    target,
+                },
+            },
+        },
+    )?)
+    .context("decode native restart preparation")?;
+    let ClientReply::NativePrepared { record } = prepared else {
+        bail!("unexpected native restart preparation reply");
+    };
+    store.journal.record_native(original, record);
+    store.save()?;
+    let grant = Command::NativeGrant { client: original };
+    let grant = match issuer {
+        Some(issuer) => issuer.request(&operation, grant),
+        None => via.request(&operation, grant),
+    }
+    .context("obtain a native grant from the replacement")?;
+    let grant: yinz_types::update_client::NativeGrant =
+        serde_json::from_value(grant).context("decode native grant")?;
+    let launched: ClientReply = serde_json::from_value(via.request(
+        &operation,
+        Command::Client {
+            client,
+            request: Request {
+                token: uuid::Uuid::new_v4().to_string(),
+                request: ClientRequest::NativeLaunch {
+                    operation: operation.clone(),
+                    source_client: original,
+                    grant,
+                },
+            },
+        },
+    )?)
+    .context("decode native launch acknowledgement")?;
+    anyhow::ensure!(
+        matches!(launched, ClientReply::Restarting),
+        "unexpected native launch acknowledgement"
+    );
     Ok(())
 }
 

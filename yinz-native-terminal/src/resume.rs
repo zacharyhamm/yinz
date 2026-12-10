@@ -15,8 +15,12 @@ use yinz_types::{
 pub(crate) struct NativeResume {
     pub operation: uuid::Uuid,
     pub source_client: ClientId,
-    /// The destination-issued claim for this window's single reopening attempt.
-    pub grant: NativeGrant,
+    /// The destination-issued claim for this window's single reopening attempt. Required in
+    /// #256's unleased v3 record. #361's bound v4 state leaves it out: the source writes the
+    /// record before any grant exists (#257), and every attempt's grant lives in the private
+    /// attempt entry instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<NativeGrant>,
     pub target: SessionConnection,
     pub settings: TerminalConfig,
     pub paints: Paints,
@@ -48,14 +52,16 @@ impl NativeResume {
             "invalid native resume operation or original client"
         );
         // Parse equality: the server's verbatim string is what gets presented.
-        anyhow::ensure!(
-            self.grant.revision == NATIVE_RESUME_REVISION
-                && uuid::Uuid::parse_str(&self.grant.operation).ok() == Some(self.operation)
-                && self.grant.source_client == self.source_client
-                && self.grant.claim.generation > 0
-                && !self.grant.claim.attempt.is_nil(),
-            "invalid native resume grant"
-        );
+        if let Some(grant) = &self.grant {
+            anyhow::ensure!(
+                grant.revision == NATIVE_RESUME_REVISION
+                    && uuid::Uuid::parse_str(&grant.operation).ok() == Some(self.operation)
+                    && grant.source_client == self.source_client
+                    && grant.claim.generation > 0
+                    && !grant.claim.attempt.is_nil(),
+                "invalid native resume grant"
+            );
+        }
         let target = self
             .target
             .name
@@ -118,6 +124,7 @@ impl NativeResume {
     pub fn decode(claim: &yinz_client::update::resume::NativeClaim) -> Result<Self> {
         let state: Self = claim.decode()?;
         state.validate()?;
+        anyhow::ensure!(state.grant.is_some(), "invalid native resume grant");
         anyhow::ensure!(
             state.clipboard_lease.is_none(),
             "an unleased native resume record carries a clipboard publisher lease"
@@ -139,11 +146,21 @@ impl NativeResume {
         Ok(state)
     }
 
+    /// Write #256's single-use v3 record. Production restarts write #361's bound record
+    /// ([`Self::write_bound_in`]) since #257; v3 records remain readable for reopening.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests write v3 records since the bound restart"
+        )
+    )]
     pub fn write(
         mut self,
         paths: &yinz_runtime::RuntimePaths,
     ) -> Result<yinz_client::update::resume::NativeRecord> {
         self.validate()?;
+        anyhow::ensure!(self.grant.is_some(), "invalid native resume grant");
         let mut record = yinz_client::update::resume::NativeRecord::create(paths)?;
         self.write_with(|state| record.write(state))?;
         Ok(record)
@@ -153,10 +170,6 @@ impl NativeResume {
     /// shedding optional state as [`Self::write`] does. A desktop observation that would
     /// exceed the record limit is reduced to Indeterminate instead of failing the record, so
     /// it can never veto a publisher lease.
-    #[cfg_attr(
-        not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "bound writer for the #257 restart coordinator")
-    )]
     pub fn write_bound_in(
         mut self,
         root: &std::path::Path,

@@ -368,6 +368,7 @@ fn native_headless_creates_and_reattaches_with_structured_content() {
                         },
                         true,
                         false,
+                        false,
                         None,
                     );
                     let yinz_ipc::ipc::ClientToServerMsg::FirstClientConnected { cli_assets } =

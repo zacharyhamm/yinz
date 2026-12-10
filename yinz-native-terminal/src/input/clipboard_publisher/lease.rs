@@ -66,11 +66,14 @@ impl ProcessIdentity {
         Self::of(std::process::id())
     }
 
+    /// Whether this process still runs (a zombie still counts).
     #[cfg_attr(
         not(any(test, feature = "attachment-test-support")),
-        expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
+        expect(
+            dead_code,
+            reason = "liveness checks serve the lease tests and fixtures"
+        )
     )]
-    /// Whether this process still runs (a zombie still counts).
     pub fn alive(&self) -> bool {
         Self::of(self.pid).is_ok_and(|now| now == *self)
     }
@@ -172,10 +175,6 @@ pub(crate) fn valid_nonce(nonce: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// A fresh random nonce for a lease.
 pub(crate) fn new_nonce() -> Result<String> {
     let mut bytes = [0u8; NONCE_BYTES];
@@ -296,10 +295,6 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// The typed refusal anywhere in `error`'s chain.
 pub fn refusal(error: &anyhow::Error) -> Option<&Refusal> {
     error
@@ -493,10 +488,6 @@ pub(crate) fn peer_pidfd(fd: BorrowedFd<'_>) -> Result<OwnedFd> {
 // ---------------------------------------------------------------------------------------
 // Claimant
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// Connect to the lease endpoint after verifying the directory and socket identities, and
 /// check that the peer is the leased publisher process.
 fn connect(lease: &PublisherLease) -> Result<(UnixStream, OwnedFd)> {
@@ -551,10 +542,6 @@ fn connect(lease: &PublisherLease) -> Result<(UnixStream, OwnedFd)> {
     Ok((stream, pidfd))
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// Send `frame` and read one reply within the frame deadline.
 fn exchange(stream: &mut UnixStream, reader: &mut FrameReader, frame: &Frame) -> Result<Frame> {
     let until = Instant::now() + protocol::FRAME_DEADLINE;
@@ -562,12 +549,12 @@ fn exchange(stream: &mut UnixStream, reader: &mut FrameReader, frame: &Frame) ->
     protocol::read_frame(stream, reader, until).map_err(|_| anyhow!(Refusal::Unavailable))
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// The lease's state as the publisher reports it. A source that lost the reply to
 /// `ReleaseForExec` resolves it here, while the endpoint exists.
+#[cfg_attr(
+    not(any(test, feature = "attachment-test-support")),
+    expect(dead_code, reason = "lease status serves the lease tests and fixtures")
+)]
 pub fn status(lease: &PublisherLease) -> Result<LeaseStatus> {
     let (mut stream, _) = connect(lease)?;
     let mut reader = FrameReader::with_limit(LEASE_FRAME_LIMIT);
@@ -589,10 +576,6 @@ pub fn status(lease: &PublisherLease) -> Result<LeaseStatus> {
     }
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// A claimant that holds the lease provisionally. It may only activate or drop, and must drop
 /// (and relinquish its #361 input or admission) once fenced or once its attempt is no longer
 /// current.
@@ -604,10 +587,6 @@ pub struct Provisional {
     pidfd: OwnedFd,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// Claim `lease` for #361's current attempt `ticket` from a window connected to `desktop`.
 /// Runs a bounded exchange: call it from a controller worker thread, never the event loop.
 pub fn claim(
@@ -648,10 +627,6 @@ pub fn claim(
     }
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 impl Provisional {
     pub fn pid(&self) -> u32 {
         self.pid
@@ -702,10 +677,6 @@ impl Provisional {
     }
 }
 
-#[cfg_attr(
-    not(any(test, feature = "attachment-test-support")),
-    expect(dead_code, reason = "claimant seam for the #257 restart coordinator")
-)]
 /// Seconds-resolution grace for a lease, clamped to [`MAX_GRACE`].
 pub(crate) fn grace_ms(grace: Duration) -> u64 {
     u64::try_from(grace.min(MAX_GRACE).as_millis())

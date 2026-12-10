@@ -136,7 +136,7 @@ fn with_reopened(
     let (wake, wakes) = mpsc::channel();
     dispatch_resume(paths.clone(), &path, |paths, claim| {
         let state = NativeResume::decode(&claim)?;
-        let grant = state.grant.clone();
+        let grant = state.grant.clone().unwrap();
         let config = Config {
             terminal: state.settings.clone(),
             ..Default::default()
@@ -150,7 +150,13 @@ fn with_reopened(
             Clipboard::in_memory,
         )?;
         let (local, remote) = UnixStream::pair().unwrap();
-        app.install_reopen(state, claim, UdsStream::from(local).into(), socket.clone());
+        app.install_reopen(
+            state,
+            grant.clone(),
+            super::Record::Claim(claim),
+            UdsStream::from(local).into(),
+            socket.clone(),
+        );
         app.last_measured_geometry = Some(Geometry {
             cell: SizeInPixels {
                 width: 8,
@@ -363,3 +369,7 @@ fn native_resume_window_closed_after_presenting_cancels_and_consumes() {
         assert!(!record.exists());
     });
 }
+
+/// Bound successors (#257) reuse this module's provisional-server harness.
+#[path = "successor.rs"]
+mod successor;

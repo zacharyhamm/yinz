@@ -111,21 +111,46 @@ pub(crate) fn mark_send_failure(error: anyhow::Error) -> anyhow::Error {
         error.context("send native client message")
     }
 }
+/// Whether a local opening takes part in in-place update (#257). Only a local interactive
+/// opening of an update-enabled CLI window participates; forwarded, embedded, provisional,
+/// headless, recording and remote openings decline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Participation {
+    #[default]
+    Declined,
+    Participant,
+}
+
+impl Participation {
+    pub(crate) fn of(handshake: &Handshake) -> Self {
+        if matches!(handshake, Handshake::CaptureOpening) {
+            Self::Participant
+        } else {
+            Self::Declined
+        }
+    }
+
+    fn participant(self) -> bool {
+        self == Self::Participant
+    }
+}
+
 pub fn connect(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
     opts: &CliArgs,
     size: Size,
 ) -> Result<Connection> {
-    connect_to(paths, args, opts, size, None, None)
+    connect_to(paths, args, opts, size, None, None, Participation::Declined)
 }
-pub fn connect_to(
+pub(crate) fn connect_to(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
     original_opts: &CliArgs,
     size: Size,
     target: Option<&yinz_types::data::SessionConnection>,
     deadline: Option<Instant>,
+    participation: Participation,
 ) -> Result<Connection> {
     use yinz_session::sessions::{get_responding_sessions_in_index_order, get_sessions};
     let indexed = startup_index(args, target).is_some();
@@ -137,7 +162,16 @@ pub fn connect_to(
         && let Some(name) = local_startup_name(paths, args, original_opts)?
     {
         let status = probe_named(paths, name, deadline)?;
-        return connect_named(paths, args, original_opts, size, name, deadline, status);
+        return connect_named(
+            paths,
+            args,
+            original_opts,
+            size,
+            name,
+            deadline,
+            status,
+            participation,
+        );
     }
     let sessions = if indexed {
         get_responding_sessions_in_index_order(paths)
@@ -156,7 +190,16 @@ pub fn connect_to(
         env,
         opening,
         ..
-    } = prepare_connection(paths, args, original_opts, size, target, &sessions)?;
+    } = prepare_selected(
+        paths,
+        args,
+        original_opts,
+        size,
+        target,
+        &sessions,
+        None,
+        participation,
+    )?;
     let attach = || {
         ensure!(
             deadline.is_none_or(|deadline| Instant::now() < deadline),
@@ -268,6 +311,10 @@ fn probe_named(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the named opening's resolved inputs, passed through once"
+)]
 fn connect_named(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
@@ -276,6 +323,7 @@ fn connect_named(
     name: &str,
     deadline: Option<Instant>,
     mut status: NamedEndpoint,
+    participation: Participation,
 ) -> Result<Connection> {
     let path = paths.socket_dir().join(name);
     let mut guard = None;
@@ -322,7 +370,7 @@ fn connect_named(
         status = probe_named(paths, name, limit)?;
     }
     let new = status != NamedEndpoint::Live;
-    let prepared = prepare_selected(paths, args, opts, size, None, &[], Some(new))?;
+    let prepared = prepare_selected(paths, args, opts, size, None, &[], Some(new), participation)?;
     let stream = if new {
         let end = limit.context("missing native startup deadline")?;
         ensure!(
@@ -798,6 +846,7 @@ pub(crate) struct PreparedConnection {
 }
 
 // Resolve and validate the handshake before spawning a server for a new or resurrected session.
+#[cfg(test)]
 pub(crate) fn prepare_connection(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
@@ -806,9 +855,45 @@ pub(crate) fn prepare_connection(
     target: Option<&yinz_types::data::SessionConnection>,
     sessions: &[(SessionName, Duration)],
 ) -> Result<PreparedConnection> {
-    prepare_selected(paths, args, original_opts, size, target, sessions, None)
+    prepare_selected(
+        paths,
+        args,
+        original_opts,
+        size,
+        target,
+        sessions,
+        None,
+        Participation::Declined,
+    )
 }
 
+/// [`prepare_connection`] for an opening that may take part in in-place update.
+#[cfg(test)]
+pub(crate) fn prepare_participant_connection(
+    paths: &yinz_runtime::RuntimePaths,
+    args: &TerminalArgs,
+    original_opts: &CliArgs,
+    size: Size,
+    target: Option<&yinz_types::data::SessionConnection>,
+    sessions: &[(SessionName, Duration)],
+    participation: Participation,
+) -> Result<PreparedConnection> {
+    prepare_selected(
+        paths,
+        args,
+        original_opts,
+        size,
+        target,
+        sessions,
+        None,
+        participation,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the opening's resolved inputs, passed through once"
+)]
 fn prepare_selected(
     paths: &yinz_runtime::RuntimePaths,
     args: &TerminalArgs,
@@ -817,6 +902,7 @@ fn prepare_selected(
     target: Option<&yinz_types::data::SessionConnection>,
     sessions: &[(SessionName, Duration)],
     observed_new: Option<bool>,
+    participation: Participation,
 ) -> Result<PreparedConnection> {
     let mut opts = original_opts.clone();
     if let Some(target) = target {
@@ -924,6 +1010,7 @@ fn prepare_selected(
         size,
         new,
         !args.headless,
+        participation.participant() && !args.headless,
         cwd,
     );
     if let (

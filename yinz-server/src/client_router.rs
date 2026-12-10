@@ -715,6 +715,9 @@ pub(crate) fn route_thread_main(
                         ClientToServerMsg::UpdateReply(reply) => {
                             to_server.send(ServerInstruction::UpdateReply(client_id, reply)).context("route client update reply")?;
                         },
+                        ClientToServerMsg::NativeTransition(request) => {
+                            to_server.send(ServerInstruction::NativeTransition { client: client_id, request }).context("route native transition request")?;
+                        },
                         ClientToServerMsg::SessionUpdate(request) => {
                             if senders.is_none() && !matches!(request.command, yinz_types::session_update::Command::Identity) { wait_for_session_to_be_ready(&session_data); }
                             let reply = crate::update::handle(request, client_id, &session_state, &session_data);

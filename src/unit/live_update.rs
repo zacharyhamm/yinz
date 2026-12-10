@@ -246,6 +246,7 @@ fn manual_source_commit_requires_pinned_digest_and_source_identity_capability() 
     );
     attached.target = expected.target.clone();
     let client = |id: u32| yinz_types::session_update::Client {
+        native_update: false,
         id: id.into(),
         supports_update: true,
         supports_source_update: true,

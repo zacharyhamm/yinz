@@ -29,24 +29,39 @@ fn native_resume_requires_a_grant_correlated_with_its_operation() {
     state.validate().unwrap();
     // The verbatim server string is kept; only its parsed value must match.
     let mut upper = fixture();
-    upper.grant.operation = upper.operation.to_string().to_uppercase();
+    upper.grant.as_mut().unwrap().operation = upper.operation.to_string().to_uppercase();
     upper.validate().unwrap();
     let cases: [fn(&mut NativeResume); 6] = [
-        |state| state.grant.revision += 1,
-        |state| state.grant.operation = uuid::Uuid::new_v4().to_string(),
-        |state| state.grant.operation = "not-a-uuid".into(),
-        |state| state.grant.source_client = ClientId::new(state.source_client.get() + 1),
-        |state| state.grant.claim.generation = 0,
-        |state| state.grant.claim.attempt = uuid::Uuid::nil(),
+        |state| state.grant.as_mut().unwrap().revision += 1,
+        |state| state.grant.as_mut().unwrap().operation = uuid::Uuid::new_v4().to_string(),
+        |state| state.grant.as_mut().unwrap().operation = "not-a-uuid".into(),
+        |state| {
+            let other = ClientId::new(state.source_client.get() + 1);
+            state.grant.as_mut().unwrap().source_client = other
+        },
+        |state| state.grant.as_mut().unwrap().claim.generation = 0,
+        |state| state.grant.as_mut().unwrap().claim.attempt = uuid::Uuid::nil(),
     ];
     for broken in cases {
         let mut state = fixture();
         broken(&mut state);
         assert!(state.validate().is_err());
     }
+    // A grantless state is a bound v4 state only (#257): #256's v3 decode and write refuse it.
     let mut missing = serde_json::to_value(fixture()).unwrap();
     missing.as_object_mut().unwrap().remove("grant");
-    assert!(serde_json::from_value::<NativeResume>(missing).is_err());
+    let grantless = serde_json::from_value::<NativeResume>(missing).unwrap();
+    grantless.validate().unwrap();
+    assert!(grantless.grant.is_none());
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = yinz_runtime::RuntimePaths::resolve(&yinz_runtime::paths::PathInputs::for_root(
+        root.path(),
+    ))
+    .unwrap();
+    assert!(
+        grantless.write(&paths).is_err(),
+        "a v3 record requires its grant"
+    );
 }
 
 #[test]
@@ -398,27 +413,34 @@ fn native_input_bound_state_must_name_the_binding_operation_and_client() {
     }
 }
 
+/// The production callback admits bound inputs (#257), but refuses an invalid state before it
+/// opens a window, probes a session or consumes anything.
 #[test]
-fn native_input_production_callback_refuses_reopen_and_leaves_every_entry() {
+fn native_input_production_admission_refuses_invalid_state_and_leaves_every_entry() {
     use yinz_runtime::{paths::PathInputs, RuntimePaths};
     let root = tempfile::tempdir().unwrap();
     let paths =
         std::sync::Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
     let expected = fixture();
     let records = tempfile::tempdir().unwrap();
-    let (record, input) = bound_input(records.path(), expected.operation, expected.source_client);
+    // The binding names another operation than the state does.
+    let (record, input) = bound_input(
+        records.path(),
+        uuid::Uuid::from_u128(77),
+        expected.source_client,
+    );
     let before = record_entries(&record);
     assert_eq!(before.len(), 3, "original, backup and attempt entry");
-    let error = crate::refuse_bound_native_input(paths, input).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "this build does not admit bound native resume inputs"
-    );
-    assert_eq!(
-        yinz_client::update::resume::input_error(&error).map(|error| error.code()),
-        Some("unsupported-record")
-    );
+    let error = crate::admit_native_input(paths.clone(), input).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("another operation or original client"));
     assert_eq!(record_entries(&record), before);
+    let name = expected.target.name.unwrap();
+    assert!(
+        !paths.socket_path(&name).unwrap().exists(),
+        "admission never creates a session"
+    );
 }
 
 /// The leased bound state (#333): a separate fixture, so v2 and v3 stay historical.

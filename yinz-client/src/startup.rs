@@ -141,6 +141,7 @@ impl<'a> StartupContext<'a> {
             ),
         };
         CliAssets {
+            native_participant: None,
             config_file_path,
             config_dir,
             should_ignore_config: self.cli_args.is_setup_clean(),
@@ -338,6 +339,7 @@ pub fn native_first_message(
     size: Size,
     new_session: bool,
     graphical: bool,
+    participant: bool,
     cwd: Option<PathBuf>,
 ) -> ClientToServerMsg {
     let mut context = StartupContext::detached(paths, args, options, env);
@@ -351,10 +353,14 @@ pub fn native_first_message(
         cwd,
         named_config,
     );
-    // Native windows do not participate in replacement of a terminal-attached process.
+    // Native windows do not participate in replacement of a terminal-attached process. A local
+    // graphical CLI window takes part through its own native revision instead (#257); it never
+    // advertises source updates.
     cli_assets.supports_in_place_update = false;
     cli_assets.supports_source_update = false;
     cli_assets.supports_session_requests = false;
+    cli_assets.native_participant =
+        participant.then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION);
     cli_assets.checked_native_layout = checked_native_layout;
     cli_assets.retains_source_on_switch = graphical;
     if new_session {

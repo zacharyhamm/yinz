@@ -269,6 +269,8 @@ impl ProvisionalAttachment {
             native_resume: None,
             update_resume: Some((self.grant.operation.clone(), self.grant.source_client)),
             native_promotion: Some(ticket),
+            // A promoted successor answers Ready and is a later recovery target (#257).
+            native_participant: Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
             ..assets
         })
     }

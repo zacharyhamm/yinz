@@ -1,0 +1,524 @@
+//! The source window's two-phase native restart at App level, against a fake server peer and
+//! a warm-script stand-in for the prepared installation (#257).
+use super::*;
+use interprocess::os::unix::uds_local_socket::Stream as UdsStream;
+use std::os::unix::net::UnixStream;
+use yinz_client::update::resume::NativeInputError;
+use yinz_ipc::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
+use yinz_types::update_client::{NativeClaim, ParticipantRequest, Reply};
+
+const ORIGINAL: ClientId = ClientId::new(7);
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    executable: PathBuf,
+    operation: String,
+    app: App,
+    peer: IpcReceiverWithContext<ClientToServerMsg>,
+}
+
+/// A prepared installation that answers the native support probe and participant helpers.
+fn installation(dir: &Path) -> PathBuf {
+    let path = dir.join("yinz");
+    let report = yinz_client::update::resume::support_report(true).unwrap();
+    yinz_test_support::write_warm_script(
+        &path,
+        &format!(
+            r#"
+if [ "$1" = "{arg}" ]; then printf '%s\n' '{report}'; exit 0; fi
+input=$(cat)
+case "$input" in
+    *'"Publish"'*) printf '{{"Ok":"publish"}}\n' ;;
+    *) exit 2 ;;
+esac
+"#,
+            arg = yinz_types::update_client::NATIVE_INPUT_SUPPORT_ARG,
+        ),
+    );
+    path
+}
+
+fn window() -> App {
+    let mut config = Config::default();
+    config.terminal.system_fonts = Some(false);
+    let mut app = App::new(
+        crate::testing::paths(),
+        TerminalArgs {
+            session_name: Some("local".into()),
+            rows: Some(2),
+            cols: Some(18),
+            ..Default::default()
+        },
+        CliArgs::default(),
+        (config, Options::default()),
+        Arc::new(|_| true),
+        Clipboard::in_memory,
+    )
+    .unwrap();
+    app.splash = None;
+    app.last_measured_geometry = Some(Geometry {
+        cell: SizeInPixels {
+            width: 8,
+            height: 18,
+        },
+        grid: Size { cols: 18, rows: 2 },
+    });
+    app
+}
+
+/// Attach `app` locally as a CLI window and apply a first frame.
+fn attach(app: &mut App, executable: &Path) -> IpcReceiverWithContext<ClientToServerMsg> {
+    let (local, remote) = UnixStream::pair().unwrap();
+    let sender = IpcSenderWithContext::new(UdsStream::from(local).into());
+    let peer = IpcReceiverWithContext::new(UdsStream::from(remote).into());
+    peer.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
+    app.open_connection(
+        Some(session::Connection {
+            receiver: sender.get_receiver().unwrap(),
+            sender: Arc::new(Mutex::new(sender)),
+            endpoint: session::Endpoint::Local,
+            name: "local".into(),
+            write_timeout: None,
+            indexed: false,
+            named_startup: false,
+        }),
+        Host::YinzCli,
+    )
+    .unwrap();
+    app.updates
+        .as_mut()
+        .unwrap()
+        .set_test_executable(executable.to_owned());
+    // The session already answered the capture opening's selection.
+    app.handshake = session::Handshake::Selected(Default::default(), None);
+    let mut frame = yinz_types::structured_render::FrameBuilder::new(18, 2, 1);
+    frame.set_full_repaint(true);
+    app.handle_message(
+        ServerToClientMsg::RenderFrame {
+            frame: frame.finish(),
+        },
+        || panic!("unexpected exit"),
+    )
+    .unwrap();
+    app.connection_geometry
+        .received_frame
+        .then_some(())
+        .expect("the first frame was applied");
+    peer
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let executable = installation(dir.path());
+    let mut app = window();
+    let peer = attach(&mut app, &executable);
+    let mut fixture = Fixture {
+        _dir: dir,
+        executable,
+        operation: uuid::Uuid::new_v4().to_string(),
+        app,
+        peer,
+    };
+    fixture.publish();
+    fixture
+}
+
+impl Fixture {
+    fn send(&mut self, token: &str, request: ClientRequest) {
+        self.app
+            .handle_message(
+                ServerToClientMsg::UpdateRequest(update_client::Request {
+                    token: token.into(),
+                    request,
+                }),
+                || panic!("unexpected exit"),
+            )
+            .unwrap();
+    }
+
+    /// The next update reply, skipping acknowledgements and focus reports.
+    fn reply(&mut self) -> Reply {
+        loop {
+            match self
+                .peer
+                .recv_client_msg()
+                .msg()
+                .expect("native IPC reply")
+                .0
+            {
+                ClientToServerMsg::UpdateReply(reply) => return reply,
+                ClientToServerMsg::RenderFrameAck { .. }
+                | ClientToServerMsg::HostTerminalFocusChanged { .. } => {},
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+    }
+
+    fn request(&mut self, token: &str, request: ClientRequest) -> Reply {
+        self.send(token, request);
+        self.reply()
+    }
+
+    fn publish(&mut self) {
+        let publish = ParticipantRequest::Publish {
+            operation: self.operation.clone(),
+        };
+        let first = self.request("publish", ClientRequest::Participant(publish));
+        assert_eq!(first.result, Ok(ClientReply::Pending));
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let polled = self.request(
+                "publish-poll",
+                ClientRequest::Poll {
+                    token: "publish".into(),
+                },
+            );
+            if polled.result != Ok(ClientReply::Pending) {
+                assert!(polled.result.is_ok(), "{polled:?}");
+                return;
+            }
+            assert!(Instant::now() < end, "publication never finished");
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+    }
+
+    fn restart(&self, record: Option<PathBuf>) -> ClientRequest {
+        ClientRequest::Restart {
+            native: Some(update_client::NativeRestart { record }),
+            operation: self.operation.clone(),
+            source_client: ORIGINAL,
+            executable: self.executable.clone(),
+            target: SessionConnection {
+                name: Some("local".into()),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Phase 1: drive the restart until the window answers it.
+    fn prepare(&mut self, record: Option<PathBuf>) -> std::result::Result<ClientReply, String> {
+        self.send("restart", self.restart(record));
+        let end = Instant::now() + PREPARE_LIMIT + Duration::from_secs(5);
+        while self
+            .app
+            .restart
+            .as_ref()
+            .is_some_and(|restart| !restart.held())
+        {
+            assert!(Instant::now() < end, "the restart never prepared");
+            self.app.restart_tick(Instant::now());
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        let reply = self.reply();
+        assert_eq!(reply.token, "restart");
+        reply.result
+    }
+
+    fn prepared_record(&mut self) -> PathBuf {
+        match self.prepare(None) {
+            Ok(ClientReply::NativePrepared { record }) => record,
+            other => panic!("expected NativePrepared, got {other:?}"),
+        }
+    }
+
+    fn grant(&self, generation: u32) -> NativeGrant {
+        NativeGrant {
+            revision: NATIVE_RESUME_REVISION,
+            operation: self.operation.clone(),
+            source_client: ORIGINAL,
+            claim: NativeClaim {
+                attempt: uuid::Uuid::new_v4(),
+                generation,
+                destination: yinz_types::session_update::ServerIdentity {
+                    server_pid: 1,
+                    server_instance: "restart-test-destination".into(),
+                },
+            },
+        }
+    }
+
+    fn launch(&mut self, grant: NativeGrant) -> std::result::Result<ClientReply, String> {
+        let launch = ClientRequest::NativeLaunch {
+            operation: self.operation.clone(),
+            source_client: ORIGINAL,
+            grant,
+        };
+        self.request("launch", launch).result
+    }
+
+    /// The window detached from the retired source.
+    fn detached(&mut self) {
+        loop {
+            match self.peer.recv_client_msg().msg() {
+                Some((ClientToServerMsg::ClientExited, _)) => break,
+                Some(_) => {},
+                None => panic!("the window never detached"),
+            }
+        }
+        assert!(self.app.sender.is_none() && self.app.messages.is_none());
+    }
+
+    /// Every failure reconnects to the restart target as a participant, never staying on
+    /// the retired source.
+    fn reconnecting(&self) {
+        assert!(self.app.restart.is_none());
+        let staged = self
+            .app
+            .pending_switch
+            .as_ref()
+            .map(|pending| pending.destination.clone());
+        assert!(
+            staged.as_deref() == Some("local")
+                || self
+                    .app
+                    .switch_notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("local")),
+            "the window must switch to the restart target: {staged:?} {:?}",
+            self.app.switch_notice
+        );
+        assert_eq!(
+            session::Participation::of(&self.app.opening_handshake()),
+            session::Participation::Participant,
+            "the reconnect opening advertises native participation"
+        );
+    }
+}
+
+fn refuse_exec(_: &BoundRecord, _: &PinnedExecutable, _: &AttemptTicket) -> anyhow::Error {
+    anyhow::Error::new(NativeInputError::ExecFailed(nix::libc::ENOEXEC))
+        .context("exec pinned native resume executable")
+}
+
+fn mismatch_exec(_: &BoundRecord, _: &PinnedExecutable, _: &AttemptTicket) -> anyhow::Error {
+    anyhow::Error::new(NativeInputError::IdentityMismatch).context("refuse native resume exec")
+}
+
+fn attempt_exists(record: &Path) -> bool {
+    std::fs::read_dir(record.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().contains("attempt"))
+}
+
+#[test]
+fn native_restart_failed_exec_keeps_record_and_reconnects_as_participant() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    assert!(record.exists(), "phase 1 writes the bound record");
+    assert!(!attempt_exists(&record), "no attempt exists before a grant");
+    fixture.app.exec = refuse_exec;
+    assert_eq!(
+        fixture.launch(fixture.grant(1)),
+        Ok(ClientReply::Restarting)
+    );
+    fixture.detached();
+    assert!(
+        attempt_exists(&record),
+        "the launch authorized a forward attempt"
+    );
+    assert_eq!(
+        fixture.app.native_record.as_ref().map(BoundRecord::path),
+        Some(record.clone()),
+        "exec-failed keeps the record for a newer attempt"
+    );
+    assert!(record.exists());
+    fixture.reconnecting();
+}
+
+#[test]
+fn native_restart_non_retryable_exec_failure_discards_record() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    fixture.app.exec = mismatch_exec;
+    assert_eq!(
+        fixture.launch(fixture.grant(1)),
+        Ok(ClientReply::Restarting)
+    );
+    fixture.detached();
+    assert!(fixture.app.native_record.is_none());
+    assert!(!record.exists(), "identity-mismatch discards the record");
+    fixture.reconnecting();
+}
+
+#[test]
+fn native_restart_retry_reuses_the_kept_record_with_a_newer_attempt() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    fixture.app.exec = refuse_exec;
+    assert_eq!(
+        fixture.launch(fixture.grant(1)),
+        Ok(ClientReply::Restarting)
+    );
+    fixture.detached();
+    // The reconnected window: a fresh local attachment of the same session.
+    fixture.app.pending_switch = None;
+    fixture.app.switch_notice = None;
+    let executable = fixture.executable.clone();
+    fixture.peer = attach(&mut fixture.app, &executable);
+    fixture.publish();
+    assert_eq!(
+        fixture.prepare(Some(record.clone())),
+        Ok(ClientReply::NativePrepared {
+            record: record.clone()
+        }),
+        "a retry names the journal's record and reuses it"
+    );
+    assert_eq!(
+        fixture.launch(fixture.grant(2)),
+        Ok(ClientReply::Restarting)
+    );
+    fixture.detached();
+    assert_eq!(
+        fixture.app.native_record.as_ref().map(BoundRecord::path),
+        Some(record)
+    );
+}
+
+#[test]
+fn native_restart_hold_limit_cancels_keeps_record_and_reconnects() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    fixture.app.restart.as_mut().unwrap().expire();
+    fixture.app.restart_tick(Instant::now());
+    assert_eq!(
+        fixture.app.native_record.as_ref().map(BoundRecord::path),
+        Some(record.clone()),
+        "a launch that never came keeps the record for a retry"
+    );
+    assert!(record.exists() && !attempt_exists(&record));
+    fixture.reconnecting();
+    // A late launch is refused: nothing is prepared any more.
+    assert!(fixture.launch(fixture.grant(1)).is_err());
+}
+
+#[test]
+fn native_restart_mismatched_launch_keeps_the_prepared_state() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    let mut other = fixture.grant(1);
+    other.source_client = ClientId::new(ORIGINAL.get() + 1);
+    assert!(fixture
+        .launch(other)
+        .unwrap_err()
+        .contains("does not match"));
+    let mut stale = fixture.grant(1);
+    stale.operation = uuid::Uuid::new_v4().to_string();
+    assert!(fixture
+        .launch(stale)
+        .unwrap_err()
+        .contains("does not match"));
+    assert!(fixture.app.restart.as_ref().is_some_and(Restart::held));
+    assert!(
+        !attempt_exists(&record),
+        "a refused launch authorizes nothing"
+    );
+    assert!(fixture.app.sender.is_some(), "the window stays attached");
+}
+
+#[test]
+fn native_restart_launch_limit_refuses_before_replying() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    // A superseded holder that never releases its claim outlasts the launch's unclaimed wait.
+    let _holder = nix::fcntl::Flock::lock(
+        std::fs::File::open(&record).unwrap(),
+        nix::fcntl::FlockArg::LockExclusive,
+    )
+    .unwrap();
+    let refused = fixture.launch(fixture.grant(2)).unwrap_err();
+    assert!(refused.starts_with("busy"), "{refused}");
+    assert_eq!(
+        fixture.app.native_record.as_ref().map(BoundRecord::path),
+        Some(record),
+        "busy keeps the record"
+    );
+    fixture.reconnecting();
+}
+
+#[test]
+fn native_restart_refuses_invalid_requests_up_front() {
+    let mut fixture = fixture();
+    let refused = |fixture: &mut Fixture, request: ClientRequest, expected: &str| {
+        let reply = fixture.request("invalid", request);
+        let error = reply.result.unwrap_err();
+        assert!(error.contains(expected), "{error:?} lacks {expected:?}");
+        assert!(fixture.app.restart.is_none() && fixture.app.capture_pending.is_none());
+    };
+    let mut request = fixture.restart(None);
+    if let ClientRequest::Restart { operation, .. } = &mut request {
+        *operation = uuid::Uuid::new_v4().to_string();
+    }
+    refused(&mut fixture, request, "acknowledged publication");
+    let mut request = fixture.restart(None);
+    if let ClientRequest::Restart { target, .. } = &mut request {
+        target.name = Some("elsewhere".into());
+    }
+    refused(&mut fixture, request, "not this window's session");
+    let mut request = fixture.restart(None);
+    if let ClientRequest::Restart { executable, .. } = &mut request {
+        *executable = "/usr/bin/true".into();
+    }
+    refused(&mut fixture, request, "prepared installation");
+    // An ANSI restart keeps its old refusal.
+    let mut request = fixture.restart(None);
+    if let ClientRequest::Restart { native, .. } = &mut request {
+        *native = None;
+    }
+    refused(&mut fixture, request, "restart readiness");
+    // A launch without a prepared restart.
+    let launch = ClientRequest::NativeLaunch {
+        operation: fixture.operation.clone(),
+        source_client: ORIGINAL,
+        grant: fixture.grant(1),
+    };
+    refused(&mut fixture, launch, "no prepared native restart");
+    // Readiness belongs to a promoted successor only.
+    let ready = ClientRequest::Ready {
+        operation: fixture.operation.clone(),
+        source_client: ORIGINAL,
+    };
+    refused(&mut fixture, ready, "restart readiness");
+    // One restart at a time.
+    fixture.send("first", fixture.restart(None));
+    assert!(fixture.app.restart.is_some());
+    let second = fixture.restart(None);
+    let error = fixture.request("second", second).result.unwrap_err();
+    assert!(error.contains("already in progress"), "{error}");
+    assert!(
+        fixture.app.sender.is_some(),
+        "refusals keep the window attached"
+    );
+}
+
+#[test]
+fn native_restart_updates_disabled_windows_refuse_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let executable = installation(dir.path());
+    let mut app = window();
+    let peer = attach(&mut app, &executable);
+    app.updates = None;
+    let mut fixture = Fixture {
+        _dir: dir,
+        executable,
+        operation: uuid::Uuid::new_v4().to_string(),
+        app,
+        peer,
+    };
+    let request = fixture.restart(None);
+    let reply = fixture.request("disabled", request);
+    assert_eq!(
+        reply.result.unwrap_err(),
+        "update participation is disabled for this attachment"
+    );
+    assert!(fixture.app.restart.is_none());
+}
+
+#[test]
+fn native_restart_closing_the_window_discards_an_unclaimed_record() {
+    let mut fixture = fixture();
+    let record = fixture.prepared_record();
+    fixture.app.discard_native_record();
+    assert!(fixture.app.restart.is_none());
+    assert!(!record.exists(), "closing discards the held record");
+}

@@ -118,6 +118,14 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) + test(=live_update::tests::client_update_real::cold::cold_update_recovers_released_source_after_process_death) + test(=native_update_tests::native_update_provisional_destination_ipc)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# The native coordinator fixtures (#257) each stage several copies of the debug executable
+# under the temporary root; cap them so concurrent runs cannot exhaust a tmpfs. A failed
+# exec is noticed only at the worker's readiness deadline, so allow reaping after it.
+[[profile.unit.overrides]]
+filter = 'binary(yinz) & test(/^live_update::tests::client_update_real::native::/)'
+test-group = 'native-coordinator'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # The real listener/host regression crosses the production 60-second unpublished deadline
 # before the first backoff and replacement. Its condition wait is explicitly 90 seconds.
 [[profile.default.overrides]]
@@ -135,3 +143,6 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 [[profile.unit.overrides]]
 filter = '(binary(yinz) & (test(=live_update::tests::client_update_real::same_version_source_update_streams_to_client_and_preserves_processes) | test(=live_update::tests::client_update_real::retry::coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery) | test(=live_update::tests::client_update_real::coordinator_reconciles_client_missing_from_initial_inventory) | test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) | test(=live_update::tests::client_update_real::plugin_recovery::plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry) | test(=live_update::tests::client_update_real::cold::cold_update_refuses_unacknowledged_adoption_without_deleting_backups) | test(=live_update::tests::client_update_real::cold::cold_update_recovers_released_source_after_process_death))) | (package(yinz-server) & (test(=native_update_tests::native_update_provisional_destination_ipc))) | (binary(native_terminal) & (test(=negotiation::render_negotiation_headless_distinguishes_missing_unsupported_and_unanswered) | test(=resurrection::daemon_rechecks_input_under_reader_guard_before_recovery_or_commands) | test(=index::ansi_index_create_fallback_preserves_responders_and_creates_one_session) | test(=index::native_headless_index_uses_the_default_list_and_ansi_attachment_order))) | (binary(session_recreation) & (test(=remote_startup::remote_creation_and_resurrection_preserve_or_default_term) | test(=force_delete_waits_for_completion_and_preserves_checkpoint_on_failure))) | (binary(portable_cli) & (test(=remote_git_plugin_cli_install_update_reload_pins_and_offline) | test(=plugin_check_targets_have_text_json_parity))) | (package(yinz-plugin-host) & (test(=testing::steel::tests::scheme_builtin_agent_exit_integration) | test(=testing::steel::tests::scheme_builtin_agent_exit_unit) | test(=plugin_tests::status_bar::status_bar_wasm_deno_classic_one_line_visual_parity) | test(=plugin_tests::status_bar::status_bar_wasm_deno_narrow_width_transitions) | test(=plugin_tests::status_bar::status_bar_wasm_deno_one_line_visual_parity) | test(=plugin_tests::compact_bar::compact_bar_wasm_deno_tooltip_modes_and_dimensions))) | (package(yinz-native-terminal) & (test(=emulation::kitty::tests::osc_limits_reject_overflow_and_recover_at_the_terminator))) | (package(yinz-screen) & (test(=screen::screen_tests::command_palette::agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polling) | test(=screen::screen_tests::command_palette::history_poll_generations_reject_ticks_after_search_refresh_and_event_return))) | (package(yinz-codex) & (test(=tests::reconnects_replace_only_after_handshake_and_cancel_owned_children) | test(=tests::launcher_forwards_its_directory_unless_overridden_or_bypassed)))'
 priority = 50
+
+[test-groups]
+native-coordinator = { max-threads = 2 }

@@ -11,13 +11,19 @@
 //! The claim is single use. Until the opening that presents it is written, a failure
 //! keeps the record for another attempt. After that, every failure consumes it, because
 //! the destination never admits the same claim twice.
+//!
+//! A successor admitted from #361's bound record (#257) follows the same opening under its
+//! own budget, but never removes its record on failure. Before promotion it falls back to an
+//! ordinary participant attachment of the recorded session and keeps launcher ownership of
+//! the record. After promotion [`super::successor`] consumes the record and activates the
+//! lease only on the destination's authorized decisions.
 use super::*;
 use crate::emulation::selection::SourceSelection;
 use crate::resume::{NativeResume, WindowState};
 use interprocess::local_socket::Stream;
 use std::path::PathBuf;
 use yinz_client::update::native_attach::{Failure, Progress, ProvisionalAttachment};
-use yinz_client::update::resume::NativeClaim;
+use yinz_client::update::resume::{NativeClaim, NativeInput};
 use yinz_types::update_client::NativeGrant;
 
 /// The reader wake of the provisional socket; connection ids never reach it, and it
@@ -26,10 +32,42 @@ pub(super) const REOPEN_WAKE: u64 = u64::MAX - 3;
 /// The destination's attempt lifetime counts from issuance, so waiting longer than it
 /// can only end in a refusal.
 const REOPEN_LIMIT: Duration = Duration::from_secs(30);
+/// A bound successor's budget from its start: process and window start, provisional open,
+/// measure, baseline, ack and promotion, within the at least 25 s its launcher leaves of the
+/// destination's attempt.
+pub(super) const BOUND_ADMIT_LIMIT: Duration = Duration::from_secs(24);
+/// How long promotion waits for a successor's lease claim, matching the publisher's
+/// first-frame bound.
+#[cfg(target_os = "linux")]
+const CLAIM_LIMIT: Duration = Duration::from_secs(2);
+
+/// What a reopening presents and finally consumes.
+pub(crate) enum Record {
+    /// #256's single-use v3 record.
+    Claim(NativeClaim),
+    /// #361's verified bound input (#257).
+    Bound(NativeInput),
+}
+
+/// A bound successor's Linux publisher lease (#333): the claim runs alongside measure and
+/// baseline, and promotion waits for it.
+#[derive(Default)]
+pub(super) struct LeaseAdmission {
+    #[cfg(target_os = "linux")]
+    pub(super) lease: Option<crate::input::clipboard_publisher::lease::PublisherLease>,
+    #[cfg(target_os = "linux")]
+    claim: Option<(
+        mpsc::Receiver<Result<crate::input::clipboard_publisher::lease::Provisional>>,
+        Instant,
+    )>,
+    #[cfg(target_os = "linux")]
+    pub(super) provisional: Option<crate::input::clipboard_publisher::lease::Provisional>,
+}
 
 pub(super) struct Reopen {
-    claim: Option<NativeClaim>,
+    record: Option<Record>,
     grant: NativeGrant,
+    lease: LeaseAdmission,
     pub(super) window: WindowState,
     selection: Option<SourceSelection>,
     stream: Option<Stream>,
@@ -51,13 +89,54 @@ impl Reopen {
         (!self.promoted).then_some(self.deadline)
     }
 
-    /// End the attempt: withdraw an unfinished provisional attachment, and consume the
-    /// record once its claim was presented, since no later attempt can be admitted.
-    fn abandon(mut self) {
+    fn bound(&self) -> bool {
+        matches!(self.record, Some(Record::Bound(_)))
+    }
+
+    /// A bound input's original path, operation and original client.
+    pub(super) fn bound_identity(
+        &self,
+    ) -> Option<(PathBuf, uuid::Uuid, yinz_types::data::ClientId)> {
+        match &self.record {
+            Some(Record::Bound(input)) => Some((
+                input.path(),
+                input.binding().operation,
+                input.binding().source_client,
+            )),
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// End the attempt: withdraw an unfinished provisional attachment, and consume a v3
+    /// record once its claim was presented, since no later attempt can be admitted. A bound
+    /// input is relinquished untouched and any provisional lease claim dropped, so the lease
+    /// returns to released.
+    pub(super) fn abandon(mut self) {
         if let Some(mut driver) = self.driver.take() {
             driver.cancel();
         }
-        if let Some(claim) = self.claim.take() {
+        #[cfg(target_os = "linux")]
+        {
+            self.lease.claim = None;
+            self.lease.provisional = None;
+        }
+        let claim = match self.record.take() {
+            Some(Record::Claim(claim)) => Some(claim),
+            Some(Record::Bound(input)) => {
+                log::info!(
+                    "relinquishing native resume input {} for another attempt",
+                    input.binding().operation
+                );
+                input.relinquish();
+                None
+            },
+            None => None,
+        };
+        if let Some(claim) = claim {
             if self.presented {
                 claim
                     .consume()
@@ -88,10 +167,25 @@ impl App {
     pub(super) fn install_reopen(
         &mut self,
         state: NativeResume,
-        claim: NativeClaim,
+        grant: NativeGrant,
+        record: Record,
         stream: Stream,
         socket: PathBuf,
     ) {
+        let limit = match record {
+            Record::Claim(_) => REOPEN_LIMIT,
+            Record::Bound(_) => BOUND_ADMIT_LIMIT,
+        };
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "Linux leases"))]
+        let mut lease = LeaseAdmission::default();
+        #[cfg(target_os = "linux")]
+        if matches!(record, Record::Bound(_)) && state.clipboard_lease.is_some() {
+            lease.lease = state.clipboard_lease.clone();
+            // Copies are held until the leased publisher is adopted or the lease abandoned.
+            if let Ok(mut clipboard) = self.clipboard.lock() {
+                clipboard.await_adoption();
+            }
+        }
         let name = state
             .target
             .name
@@ -116,12 +210,13 @@ impl App {
             log::info!("the reopened window has a system clipboard; its content is kept");
         }
         self.args.session_name = Some(name.clone());
-        let deadline = Instant::now() + REOPEN_LIMIT;
+        let deadline = Instant::now() + limit;
         // The ordinary first-frame deadline starts once the promotion opens.
         self.connection_geometry.first_frame_deadline = deadline + FIRST_FRAME_TIMEOUT;
         self.reopen = Some(Reopen {
-            claim: Some(claim),
-            grant: state.grant,
+            record: Some(record),
+            grant,
+            lease,
             window: state.window,
             selection: state.selection,
             stream: Some(stream),
@@ -175,8 +270,82 @@ impl App {
             .context("spawn native reopen reader")?;
         reopen.driver = Some(driver);
         reopen.messages = Some(rx);
+        self.start_lease_claim();
         Ok(())
     }
+
+    /// Claim a bound successor's lease off the window thread, alongside measure and baseline.
+    #[cfg(target_os = "linux")]
+    fn start_lease_claim(&mut self) {
+        let desktop = self
+            .clipboard
+            .lock()
+            .ok()
+            .and_then(|clipboard| clipboard.desktop_identity());
+        let Some(reopen) = self.reopen.as_mut() else {
+            return;
+        };
+        let (Some(lease), Some(Record::Bound(input))) = (&reopen.lease.lease, &reopen.record)
+        else {
+            return;
+        };
+        let (lease, ticket) = (lease.clone(), input.attempt().clone());
+        let (send, receive) = mpsc::channel();
+        let claimed = std::thread::Builder::new()
+            .name("native-lease-claim".into())
+            .spawn(move || {
+                let claim = desktop
+                    .context("the window has no desktop identity for a lease claim")
+                    .and_then(|desktop| {
+                        crate::input::clipboard_publisher::lease::claim(&lease, &ticket, &desktop)
+                    });
+                let _ = send.send(claim);
+            });
+        match claimed {
+            Ok(_) => reopen.lease.claim = Some((receive, Instant::now() + CLAIM_LIMIT)),
+            Err(error) => log::warn!("continuing without the clipboard lease: {error:#}"),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_lease_claim(&mut self) {}
+
+    /// Promotion waits for the lease claim. A refused or late claim abandons adoption, and
+    /// the successor continues lease-free.
+    #[cfg(target_os = "linux")]
+    fn settle_lease_claim(&mut self) {
+        let Some(reopen) = self.reopen.as_mut() else {
+            return;
+        };
+        let leased = reopen.lease.lease.is_some();
+        let claimed = reopen.lease.claim.take().and_then(|(claim, deadline)| {
+            claim
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| anyhow!("the clipboard lease claim did not answer in time"))
+                .and_then(|claim| claim)
+                .context("claim the clipboard publisher lease")
+                .to_log()
+                .ok()
+        });
+        if let Some(claim) = &claimed {
+            log::info!(
+                "claimed the clipboard lease of publisher {} owning {:?}",
+                claim.pid(),
+                claim.owned()
+            );
+        }
+        let adopting = claimed.is_some();
+        reopen.lease.provisional = claimed;
+        if leased && !adopting {
+            log::info!("continuing the native successor without its clipboard lease");
+            if let Ok(mut clipboard) = self.clipboard.lock() {
+                clipboard.abandon_adoption();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn settle_lease_claim(&mut self) {}
 
     pub(super) fn reopen_wake(&mut self, exit: impl FnOnce()) {
         let Some(reopen) = &mut self.reopen else {
@@ -270,6 +439,7 @@ impl App {
         let size = Size { cols, rows };
         let socket = reopen.socket.clone();
         let name = reopen.name.clone();
+        self.settle_lease_claim();
         let assets = self.reopen_assets(size);
         let reopen = self.reopen.as_mut().context("no native reopening")?;
         let assets = reopen
@@ -309,11 +479,16 @@ impl App {
         {
             log::info!("not restoring the recorded selection: {reason}");
         }
-        if let Some(claim) = reopen.claim.take() {
-            claim
+        match reopen.record.take() {
+            Some(Record::Claim(claim)) => claim
                 .consume()
                 .context("remove consumed native resume record")
-                .non_fatal();
+                .non_fatal(),
+            Some(Record::Bound(input)) => {
+                let grant = reopen.grant.clone();
+                self.start_successor(input, grant, std::mem::take(&mut reopen.lease));
+            },
+            None => {},
         }
     }
 
@@ -347,6 +522,10 @@ impl App {
             self.fail_with(error, exit);
             return;
         };
+        if reopen.bound() && !reopen.promoted {
+            self.successor_fallback(reopen, error, exit);
+            return;
+        }
         let guidance = format!(
             "could not reopen the native window on session {:?}. {}",
             reopen.name,
@@ -386,7 +565,8 @@ impl App {
 pub(crate) fn run_resume(
     paths: Arc<yinz_runtime::RuntimePaths>,
     state: NativeResume,
-    claim: NativeClaim,
+    grant: NativeGrant,
+    record: Record,
     stream: Stream,
     socket: PathBuf,
 ) -> Result<i32> {
@@ -420,7 +600,7 @@ pub(crate) fn run_resume(
         Clipboard::open,
     )?;
     app.show_errors = show_errors;
-    app.install_reopen(state, claim, stream, socket);
+    app.install_reopen(state, grant, record, stream, socket);
     let ran = event_loop
         .run_app(&mut app)
         .context("run native event loop");
