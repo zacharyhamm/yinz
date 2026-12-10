@@ -4,7 +4,10 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use yinz_types::data::Event;
 use yinz_types::{
     agent::{AgentInfo, AgentSource, AgentState},
-    data::{CopyDestination, InputMode, ModeInfo, Mouse, PaneInfo, PaneManifest, TabInfo},
+    data::{
+        CopyDestination, InputMode, ModeInfo, Mouse, PaneInfo, PaneInfoProcess, PaneManifest,
+        TabInfo,
+    },
     input::actions::Action,
     keys::KeyModifier,
 };
@@ -163,18 +166,21 @@ fn status_bar_wasm_plugin_events_and_timing_parity() {
         AgentState::Exited,
     ] {
         let pane = PaneInfo {
-            agent: Some(AgentInfo {
-                state,
-                wait_reason: None,
-                wait_needs_a_person: true,
-                kind: "codex".into(),
-                source: AgentSource::Reported,
-                detail: None,
-                waiting_on: None,
-                cwd: None,
-                session_id: None,
-                run_id: None,
-            }),
+            process: PaneInfoProcess {
+                agent: Some(AgentInfo {
+                    state,
+                    wait_reason: None,
+                    wait_needs_a_person: true,
+                    kind: "codex".into(),
+                    source: AgentSource::Reported,
+                    detail: None,
+                    waiting_on: None,
+                    cwd: None,
+                    session_id: None,
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         };
         pair.event(Event::PaneUpdate(PaneManifest {
@@ -459,18 +465,21 @@ fn status_bar_mixed_agents_remain_static() {
     );
     let mut pair = Pair::new(false);
     let agent = |state, wait_needs_a_person| PaneInfo {
-        agent: Some(AgentInfo {
-            state,
-            wait_reason: None,
-            wait_needs_a_person,
-            kind: "codex".into(),
-            source: AgentSource::Reported,
-            detail: None,
-            waiting_on: None,
-            cwd: None,
-            session_id: None,
-            run_id: None,
-        }),
+        process: PaneInfoProcess {
+            agent: Some(AgentInfo {
+                state,
+                wait_reason: None,
+                wait_needs_a_person,
+                kind: "codex".into(),
+                source: AgentSource::Reported,
+                detail: None,
+                waiting_on: None,
+                cwd: None,
+                session_id: None,
+                run_id: None,
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     };
     for simple in [false, true] {
@@ -523,18 +532,21 @@ fn status_bar_wasm_deno_theme_colors_follow_mode_updates() {
             [AgentState::Waiting, AgentState::Busy, AgentState::Idle]
                 .into_iter()
                 .map(|state| PaneInfo {
-                    agent: Some(AgentInfo {
-                        state,
-                        wait_reason: None,
-                        wait_needs_a_person: true,
-                        kind: "codex".into(),
-                        source: AgentSource::Reported,
-                        detail: None,
-                        waiting_on: None,
-                        cwd: None,
-                        session_id: None,
-                        run_id: None,
-                    }),
+                    process: PaneInfoProcess {
+                        agent: Some(AgentInfo {
+                            state,
+                            wait_reason: None,
+                            wait_needs_a_person: true,
+                            kind: "codex".into(),
+                            source: AgentSource::Reported,
+                            detail: None,
+                            waiting_on: None,
+                            cwd: None,
+                            session_id: None,
+                            run_id: None,
+                        }),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 })
                 .collect(),

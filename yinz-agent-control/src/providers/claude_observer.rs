@@ -27,6 +27,7 @@ impl RestoredObservers {
             return;
         };
         let Some(expected) = info
+            .process
             .agent
             .filter(|agent| agent.kind == "claude" && agent.source == AgentSource::Reported)
         else {
@@ -35,7 +36,7 @@ impl RestoredObservers {
         let Some(conversation) = expected.session_id.clone().filter(|id| !id.is_empty()) else {
             return;
         };
-        if info.host.is_some() || info.is_held || info.exited {
+        if info.process.host.is_some() || info.process.is_held || info.process.exited {
             return;
         }
         let Some((observe, sender)) = host.restored_observer() else {
@@ -56,7 +57,7 @@ impl RestoredObservers {
                             generation,
                             expected: expected.clone(),
                             input_revision,
-                            last_hook: info.last_hook_at_ms,
+                            last_hook: info.process.last_hook_at_ms,
                             state,
                             reply,
                         },
@@ -93,14 +94,14 @@ impl RestoredObservers {
         let current = host
             .pane_info(pane)
             .filter(|info| {
-                !info.is_held
-                    && !info.exited
-                    && info.host.is_none()
-                    && info.last_hook_at_ms == last_hook
+                !info.process.is_held
+                    && !info.process.exited
+                    && info.process.host.is_none()
+                    && info.process.last_hook_at_ms == last_hook
                     && host.agent_input_revision(pane) == input_revision
                     && orphan
             })
-            .and_then(|info| info.agent)
+            .and_then(|info| info.process.agent)
             .filter(|agent| {
                 agent.kind == expected.kind
                         && agent.session_id == expected.session_id

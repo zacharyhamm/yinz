@@ -73,19 +73,20 @@ pub(super) fn project_pane(pane: &mut PaneInfo) -> bool {
     for index in pane.index_in_pane_group.values_mut() {
         *index = *index as u32 as usize;
     }
-    if let yinz_types::command::PaneTarget::Bubblewrap { root } = &mut pane.target {
+    if let yinz_types::command::PaneTarget::Bubblewrap { root } = &mut pane.process.target {
         *root = root.display().to_string().into();
     }
-    u32::try_from(pane.pane_x).is_ok()
-        && u32::try_from(pane.pane_y).is_ok()
-        && u32::try_from(pane.pane_content_x).is_ok()
-        && u32::try_from(pane.pane_content_y).is_ok()
-        && u32::try_from(pane.pane_columns).is_ok()
-        && u32::try_from(pane.pane_rows).is_ok()
-        && u32::try_from(pane.pane_content_columns).is_ok()
-        && u32::try_from(pane.pane_content_rows).is_ok()
+    u32::try_from(pane.geometry.outer.x).is_ok()
+        && u32::try_from(pane.geometry.outer.y).is_ok()
+        && u32::try_from(pane.geometry.content.x).is_ok()
+        && u32::try_from(pane.geometry.content.y).is_ok()
+        && u32::try_from(pane.geometry.outer.columns).is_ok()
+        && u32::try_from(pane.geometry.outer.rows).is_ok()
+        && u32::try_from(pane.geometry.content.columns).is_ok()
+        && u32::try_from(pane.geometry.content.rows).is_ok()
         && pane
-            .cursor_coordinates_in_pane
+            .geometry
+            .cursor
             .is_none_or(|cursor| i64::try_from(cursor.x).is_ok() && i64::try_from(cursor.y).is_ok())
         && pane
             .pane_tabs

@@ -1,5 +1,5 @@
 use super::*;
-use yinz_tile::prelude::PaneInfo;
+use yinz_tile::prelude::{PaneInfo, PaneInfoFocus, PaneInfoProcess};
 
 #[test]
 fn terminal_discovery_includes_hidden_list_members_only() {
@@ -9,20 +9,32 @@ fn terminal_discovery_includes_hidden_list_members_only() {
         vec![
             PaneInfo {
                 id: yinz_tile::prelude::PaneId::from_legacy(1, false),
-                is_suppressed: true,
-                is_stack_list_member: true,
+                focus: PaneInfoFocus {
+                    is_suppressed: true,
+                    is_stack_list_member: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             PaneInfo {
                 id: yinz_tile::prelude::PaneId::from_legacy(2, false),
-                is_suppressed: true,
-                cwd: Some("/work/hidden".to_owned()),
-                exited: true,
+                focus: PaneInfoFocus {
+                    is_suppressed: true,
+                    ..Default::default()
+                },
+                process: PaneInfoProcess {
+                    cwd: Some("/work/hidden".to_owned()),
+                    exited: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             PaneInfo {
                 id: yinz_tile::prelude::PaneId::from_legacy(3, true),
-                is_suppressed: true,
+                focus: PaneInfoFocus {
+                    is_suppressed: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         ],
@@ -48,7 +60,10 @@ fn agent_panes_omit_the_planners_hook_wiring() {
         &PaneInfo {
             id: yinz_tile::prelude::PaneId::from_legacy(4, false),
             title: raw.clone(),
-            terminal_command: Some(raw.clone()),
+            process: PaneInfoProcess {
+                terminal_command: Some(raw.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
         None,
@@ -64,7 +79,10 @@ fn agent_panes_omit_the_planners_hook_wiring() {
     let titled = displayed(agent_pane(
         &PaneInfo {
             title: "claude (haiku)".to_owned(),
-            terminal_command: Some(format!("claude --settings {hooks}")),
+            process: PaneInfoProcess {
+                terminal_command: Some(format!("claude --settings {hooks}")),
+                ..Default::default()
+            },
             ..Default::default()
         },
         None,
@@ -97,7 +115,10 @@ fn manifest_pane_ids_include_a_suppressed_pane() {
             },
             PaneInfo {
                 id: yinz_tile::prelude::PaneId::from_legacy(4, false),
-                is_suppressed: true,
+                focus: PaneInfoFocus {
+                    is_suppressed: true,
+                    ..Default::default()
+                },
                 ..PaneInfo::default()
             },
             PaneInfo {
@@ -132,7 +153,10 @@ fn tab(position: usize, active: bool, floating_visible: bool) -> TabInfo {
 fn focused(id: u32) -> PaneInfo {
     PaneInfo {
         id: yinz_tile::prelude::PaneId::from_legacy(id, false),
-        is_focused: true,
+        focus: PaneInfoFocus {
+            is_focused: true,
+            ..Default::default()
+        },
         ..PaneInfo::default()
     }
 }
@@ -165,7 +189,10 @@ fn the_visible_layer_decides_between_two_focused_panes() {
         vec![
             focused(3),
             PaneInfo {
-                is_floating: true,
+                focus: PaneInfoFocus {
+                    is_floating: true,
+                    ..focused(4).focus
+                },
                 ..focused(4)
             },
         ],
@@ -193,7 +220,10 @@ fn a_plugin_pane_is_never_the_focused_pane() {
 #[test]
 fn pane_hook_recency_comes_from_the_host_manifest() {
     let pane = PaneInfo {
-        last_hook_at_ms: Some(123),
+        process: PaneInfoProcess {
+            last_hook_at_ms: Some(123),
+            ..Default::default()
+        },
         ..Default::default()
     };
     assert_eq!(
@@ -224,13 +254,16 @@ fn osc_display_keeps_provider_record_unchanged() {
         ProgramState::Blocked,
     ] {
         let mut pane = PaneInfo {
-            agent: Some(provider.clone()),
-            program_status: ProgramStatusView {
-                current: Some(ProgramStatusRecord {
-                    state: Some(state),
-                    msg: Some("OSC detail".into()),
+            process: PaneInfoProcess {
+                agent: Some(provider.clone()),
+                program_status: ProgramStatusView {
+                    current: Some(ProgramStatusRecord {
+                        state: Some(state),
+                        msg: Some("OSC detail".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
+                },
                 ..Default::default()
             },
             ..Default::default()
@@ -243,9 +276,9 @@ fn osc_display_keeps_provider_record_unchanged() {
         );
         assert_eq!(
             converted.agent.as_ref().unwrap().state,
-            pane.program_status.agent_state(provider.state)
+            pane.process.program_status.agent_state(provider.state)
         );
-        pane.program_status = ProgramStatusView::default();
+        pane.process.program_status = ProgramStatusView::default();
         let cleared = agent_pane(&pane, None);
         assert_eq!(cleared.agent, cleared.provider_agent);
         let mut legacy = serde_json::to_value(cleared).unwrap();
@@ -267,18 +300,21 @@ fn osc_display_preserves_native_list_provider_feeds() {
         AgentSource::Reported,
     ] {
         let mut pane = PaneInfo {
-            agent: Some(AgentInfo {
-                kind: "claude".into(),
-                state: AgentState::Idle,
-                source,
-                detail: Some("provider detail".into()),
-                waiting_on: None,
-                wait_reason: None,
-                wait_needs_a_person: false,
-                cwd: None,
-                session_id: Some("conversation".into()),
-                run_id: None,
-            }),
+            process: PaneInfoProcess {
+                agent: Some(AgentInfo {
+                    kind: "claude".into(),
+                    state: AgentState::Idle,
+                    source,
+                    detail: Some("provider detail".into()),
+                    waiting_on: None,
+                    wait_reason: None,
+                    wait_needs_a_person: false,
+                    cwd: None,
+                    session_id: Some("conversation".into()),
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let list = |pane: &PaneInfo| {
@@ -296,13 +332,13 @@ fn osc_display_preserves_native_list_provider_feeds() {
         };
         let baseline = list(&pane);
         for state in [ProgramState::Blocked, ProgramState::Working] {
-            pane.program_status.current = Some(ProgramStatusRecord {
+            pane.process.program_status.current = Some(ProgramStatusRecord {
                 state: Some(state),
                 msg: Some("OSC detail".into()),
                 ..Default::default()
             });
             assert_eq!(list(&pane)["hooks"], true);
-            pane.program_status = Default::default();
+            pane.process.program_status = Default::default();
             assert_eq!(list(&pane), baseline);
         }
     }

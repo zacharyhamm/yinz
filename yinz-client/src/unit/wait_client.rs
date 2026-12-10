@@ -1,6 +1,6 @@
 use super::*;
 use yinz_types::{
-    data::{PaneInfo, PaneManifest},
+    data::{PaneInfo, PaneInfoProcess, PaneManifest},
     internal_ids::{TabPosition, TerminalId},
 };
 
@@ -61,8 +61,11 @@ fn waits_check_initial_and_later_observations_and_do_not_confuse_disappearance_w
         pane_id,
         update(vec![PaneInfo {
             id: pane_id,
-            exited: true,
-            exit_status: Some(17),
+            process: PaneInfoProcess {
+                exited: true,
+                exit_status: Some(17),
+                ..Default::default()
+            },
             ..Default::default()
         }]),
     )

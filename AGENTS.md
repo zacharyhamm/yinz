@@ -252,7 +252,7 @@ One SQLite `plugin-data.db` serves all local servers using the same data directo
   [the graphics instructions](yinz-terminal-graphics/src/kitty_graphics/CLAUDE.md).
 - For render benchmarks, use [the bench skill](.agents/skills/bench/SKILL.md).
 - `yinz hooks install` connects Claude/Codex state hooks to
-  `yinz action agent-report`, updating `PaneInfo.agent` and notifying plugins.
+  `yinz action agent-report`, updating `PaneInfo.process.agent` and notifying plugins.
   This differs from the session `hooks { … }` config in `yinz-types/src/input/hooks.rs`.
 - `yinz skills list/show/install` manages portable skills for external coding agents.
   Implementation: `src/portable_skills.rs`.

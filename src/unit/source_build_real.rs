@@ -246,7 +246,7 @@ fn build_in_real_pane(mode: &str) {
         if mode == "killed" {
             assert!(!directory.join("result.json").exists());
             assert!(directory.join("build.log").is_file());
-            assert!(panes.iter().any(|pane| pane.exited));
+            assert!(panes.iter().any(|pane| pane.process.exited));
         }
         let compiler: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("process.json")).unwrap()).unwrap();

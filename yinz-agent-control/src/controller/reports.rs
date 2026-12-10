@@ -143,17 +143,18 @@ impl super::AgentController {
         pane: &yinz_types::data::PaneInfo,
         now: Instant,
     ) -> bool {
-        !pane.exited
+        !pane.process.exited
             && self.agent_hook_flashes.get(&pane.id).is_some_and(|flash| {
                 now < flash.deadline
-                    && match pane.agent.as_ref() {
+                    && match pane.process.agent.as_ref() {
                         Some(agent) => flash.matches(agent),
                         None => flash.cleared,
                     }
             })
     }
     pub fn agent_hook_is_flashing(&self, pane: &yinz_types::data::PaneInfo, now: Instant) -> bool {
-        pane.agent
+        pane.process
+            .agent
             .as_ref()
             .is_some_and(|agent| agent.state == AgentState::Busy)
             && self
@@ -177,9 +178,9 @@ impl super::AgentController {
         let Some(info) = host.pane_info(pane) else {
             return;
         };
-        let cleared = info.agent.is_none();
-        let Some(agent) = info.agent.or(cleared_agent).filter(|agent| {
-            !info.exited
+        let cleared = info.process.agent.is_none();
+        let Some(agent) = info.process.agent.or(cleared_agent).filter(|agent| {
+            !info.process.exited
                 && agent.kind == kind
                 && agent.session_id.as_deref().unwrap_or_default() == hook.session_id
         }) else {
@@ -258,7 +259,7 @@ impl super::AgentController {
                 && host.agent_process_matches(pane, &report.kind)
                 && host
                     .pane_info(pane)
-                    .is_some_and(|info| !info.is_held && !info.exited)
+                    .is_some_and(|info| !info.process.is_held && !info.process.exited)
                 && self.agent_clear_inputs.get(&pane).is_some_and(|input| {
                     input.kind == report.kind
                         && Instant::now() < input.deadline

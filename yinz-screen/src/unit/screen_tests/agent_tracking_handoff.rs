@@ -40,7 +40,7 @@ fn adopt_with_observer(
         .unwrap()
         .held_for_warp();
     let payload = WarpedPane {
-        agent: source.get_pane_info(PANE).unwrap().agent,
+        agent: source.get_pane_info(PANE).unwrap().process.agent,
         agent_tracking: include_tracking
             .then(|| source.capture_agent_tracking(PANE))
             .flatten(),
@@ -292,12 +292,15 @@ fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
             report(&mut source, hook("SessionEnd"));
             let tab = source.tab_containing_pane_mut(PANE).unwrap();
             tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
-            assert!(source.get_pane_info(PANE).unwrap().agent.is_none());
+            assert!(source.get_pane_info(PANE).unwrap().process.agent.is_none());
             assert!(source.capture_agent_tracking(PANE).is_none());
             let (destination, plugins) = adopt_tracking(&mut source, path, fail_layout, true);
             let info = destination.get_pane_info(PANE).unwrap();
-            assert!(info.is_held);
-            assert!(info.agent.is_none(), "{path}, recovery={fail_layout}");
+            assert!(info.process.is_held);
+            assert!(
+                info.process.agent.is_none(),
+                "{path}, recovery={fail_layout}"
+            );
             assert!(arrival_hooks(&plugins).is_empty());
         }
     }
@@ -318,7 +321,12 @@ fn warp_tracking_arrival_hooks_fire_once_after_restoring_waiting_identity() {
                 let (mut destination, plugins) =
                     adopt_tracking(&mut source, path, fail_layout, include_tracking);
                 assert_eq!(
-                    destination.get_pane_info(PANE).unwrap().agent.as_ref(),
+                    destination
+                        .get_pane_info(PANE)
+                        .unwrap()
+                        .process
+                        .agent
+                        .as_ref(),
                     Some(&expected.agent)
                 );
                 if include_tracking {
@@ -354,11 +362,14 @@ fn warp_tracking_explicit_held_agent_records_survive_all_adoption_paths() {
             tab.hold_pane(PANE, Some(3), false, tab.pane_run_command(PANE).unwrap());
             // An explicit record can accompany a held snapshot; restoring it isn't a new exit.
             report(&mut source, permission_wait("codex"));
-            let expected = source.get_pane_info(PANE).unwrap().agent;
+            let expected = source.get_pane_info(PANE).unwrap().process.agent;
             let (destination, plugins) = adopt_tracking(&mut source, path, fail_layout, true);
             let info = destination.get_pane_info(PANE).unwrap();
-            assert!(info.is_held);
-            assert_eq!(info.agent, expected, "{path}, recovery={fail_layout}");
+            assert!(info.process.is_held);
+            assert_eq!(
+                info.process.agent, expected,
+                "{path}, recovery={fail_layout}"
+            );
             assert_eq!(
                 arrival_hooks(&plugins),
                 vec![HookPoint::AgentStart, HookPoint::AgentWaiting]
@@ -433,7 +444,7 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
                 b"\x1b]7501;state=blocked:app=codex:kind=permission\x07".to_vec(),
             )
             .unwrap();
-        let expected = source.get_pane_info(PANE).unwrap().program_status;
+        let expected = source.get_pane_info(PANE).unwrap().process.program_status;
         assert_eq!(
             expected.current.as_ref().unwrap().state(),
             ProgramState::Blocked
@@ -450,7 +461,12 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
         let mut tracking = source.capture_agent_tracking(PANE).unwrap();
         assert_eq!(tracking.agent.session_id.as_deref(), Some("conversation"));
         let (mut destination, _, _) = setup_tracking("codex");
-        let spawned = destination.get_pane_info(PANE).unwrap().agent.unwrap();
+        let spawned = destination
+            .get_pane_info(PANE)
+            .unwrap()
+            .process
+            .agent
+            .unwrap();
         assert_eq!(spawned.source, AgentSource::Spawned);
         assert!(spawned.session_id.is_none());
         let agent = tracking.agent.clone();
@@ -472,9 +488,9 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
             mode != "no identity"
         );
         let restored = destination.get_pane_info(PANE).unwrap();
-        assert_eq!(restored.program_status, expected, "{mode}");
+        assert_eq!(restored.process.program_status, expected, "{mode}");
         if matches!(mode, "tracking" | "identity only" | "invalid tracking") {
-            assert_eq!(restored.agent, Some(agent));
+            assert_eq!(restored.process.agent, Some(agent));
         }
         assert_eq!(
             reported_lifecycle(&destination, "codex", "conversation"),
@@ -483,7 +499,11 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
         assert!(!destination.agents.has_staged_terminal(PANE));
         assert!(!destination.restore_staged_transfer_state(PANE));
         assert_eq!(
-            destination.get_pane_info(PANE).unwrap().program_status,
+            destination
+                .get_pane_info(PANE)
+                .unwrap()
+                .process
+                .program_status,
             expected
         );
     }
@@ -1557,7 +1577,7 @@ fn restored_claude_registry_reconciles_orphan_without_completing_a_turn() {
         assert_eq!(run.command, std::path::PathBuf::from("env"));
         assert_eq!(run.args.last().map(String::as_str), Some(command));
         let info = screen.get_pane_info(PANE).unwrap();
-        let expected = info.agent.unwrap();
+        let expected = info.process.agent.unwrap();
         let revision = screen.core.tabs[&TabId::new(0)].agent_input_revision(PANE);
         let generation = enroll_restored_claude(&mut screen);
         screen
@@ -1574,12 +1594,18 @@ fn restored_claude_registry_reconciles_orphan_without_completing_a_turn() {
                 generation,
                 &expected,
                 revision,
-                info.last_hook_at_ms,
+                info.process.last_hook_at_ms,
                 None
             )
             .unwrap());
         assert_eq!(
-            screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+            screen
+                .get_pane_info(PANE)
+                .unwrap()
+                .process
+                .agent
+                .unwrap()
+                .state,
             AgentState::Busy
         );
         assert!(screen
@@ -1588,14 +1614,14 @@ fn restored_claude_registry_reconciles_orphan_without_completing_a_turn() {
                 generation,
                 &expected,
                 revision,
-                info.last_hook_at_ms,
+                info.process.last_hook_at_ms,
                 Some(state)
             )
             .unwrap());
         let current = screen.get_pane_info(PANE).unwrap();
-        assert_eq!(current.agent.unwrap().state, state);
+        assert_eq!(current.process.agent.unwrap().state, state);
         assert_eq!(
-            current.program_status.current.unwrap().state(),
+            current.process.program_status.current.unwrap().state(),
             yinz_types::program_status::ProgramState::Blocked
         );
         for sample in [AgentState::Busy, AgentState::Waiting, AgentState::Idle] {
@@ -1605,7 +1631,7 @@ fn restored_claude_registry_reconciles_orphan_without_completing_a_turn() {
                     generation,
                     &expected,
                     revision,
-                    info.last_hook_at_ms,
+                    info.process.last_hook_at_ms,
                     Some(sample)
                 )
                 .unwrap());
@@ -1615,11 +1641,11 @@ fn restored_claude_registry_reconciles_orphan_without_completing_a_turn() {
                     generation,
                     &expected,
                     revision,
-                    info.last_hook_at_ms,
+                    info.process.last_hook_at_ms,
                     None
                 )
                 .unwrap());
-            let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             assert_eq!(agent.state, sample);
             assert_eq!(agent.wait_needs_a_person, sample == AgentState::Waiting);
         }
@@ -1647,11 +1673,11 @@ fn restored_claude_registry_rejects_superseded_observations() {
             .agents
             .invalidate_agent_lifecycle(&screen.core, PANE, "test orphan");
         let info = screen.get_pane_info(PANE).unwrap();
-        let expected = info.agent.unwrap();
+        let expected = info.process.agent.unwrap();
         let revision = screen.core.tabs[&TabId::new(0)].agent_input_revision(PANE);
         let generation = enroll_restored_claude(&mut screen);
         let mut sent_revision = revision;
-        let mut sent_hook = info.last_hook_at_ms;
+        let mut sent_hook = info.process.last_hook_at_ms;
         match supersede {
             "generation" => {
                 assert_ne!(enroll_restored_claude(&mut screen), generation);
@@ -1665,7 +1691,7 @@ fn restored_claude_registry_rejects_superseded_observations() {
                     .unwrap()
                     .terminal_mut()
                     .unwrap()
-                    .set_last_hook_at_ms(info.last_hook_at_ms.unwrap() + 1);
+                    .set_last_hook_at_ms(info.process.last_hook_at_ms.unwrap() + 1);
             },
             "conversation" => {
                 let mut replacement = expected.clone();
@@ -1678,7 +1704,7 @@ fn restored_claude_registry_rejects_superseded_observations() {
             "lifecycle" => {
                 let hook = hook("UserPromptSubmit");
                 report_kind(&mut screen, "claude", hook.clone());
-                sent_hook = screen.get_pane_info(PANE).unwrap().last_hook_at_ms;
+                sent_hook = screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms;
                 assert!(reported_lifecycle(&screen, "claude", &hook.session_id));
             },
             "closed" => {
@@ -1699,7 +1725,7 @@ fn restored_claude_registry_rejects_superseded_observations() {
                 .unwrap(),
             "{supersede}"
         );
-        if let Some(agent) = screen.get_pane_info(PANE).and_then(|p| p.agent) {
+        if let Some(agent) = screen.get_pane_info(PANE).and_then(|p| p.process.agent) {
             assert_eq!(agent.state, AgentState::Busy, "{supersede}");
         }
     }
@@ -1713,12 +1739,12 @@ fn restored_claude_observer_retires_after_authoritative_report() {
         screen
             .agents
             .invalidate_agent_lifecycle(&screen.core, PANE, "test orphan");
-        let mut initial = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut initial = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         initial.run_id = Some("restored-run".into());
         initial.detail = Some("original activity".into());
         crate::screen::apply_pane_agent_report(&mut screen, PANE, Some(initial)).unwrap();
         let info = screen.get_pane_info(PANE).unwrap();
-        let expected = info.agent.unwrap();
+        let expected = info.process.agent.unwrap();
         let revision = screen.core.tabs[&TabId::new(0)].agent_input_revision(PANE);
         let generation = enroll_restored_claude(&mut screen);
         let agent = match report {
@@ -1735,7 +1761,11 @@ fn restored_claude_observer_retires_after_authoritative_report() {
             _ => unreachable!(),
         };
         assert!(crate::screen::apply_pane_agent_report(&mut screen, PANE, agent.clone()).unwrap());
-        assert_eq!(screen.get_pane_info(PANE).unwrap().agent, agent, "{report}");
+        assert_eq!(
+            screen.get_pane_info(PANE).unwrap().process.agent,
+            agent,
+            "{report}"
+        );
 
         assert!(
             !screen
@@ -1744,13 +1774,17 @@ fn restored_claude_observer_retires_after_authoritative_report() {
                     generation,
                     &expected,
                     revision,
-                    info.last_hook_at_ms,
+                    info.process.last_hook_at_ms,
                     Some(AgentState::Idle)
                 )
                 .unwrap(),
             "{report}"
         );
-        assert_eq!(screen.get_pane_info(PANE).unwrap().agent, agent, "{report}");
+        assert_eq!(
+            screen.get_pane_info(PANE).unwrap().process.agent,
+            agent,
+            "{report}"
+        );
     }
 }
 
@@ -1772,14 +1806,20 @@ fn restored_claude_observer_survives_report_deferred_for_absent_pane() {
         .reconcile_restored_claude(
             PANE,
             generation,
-            &info.agent.unwrap(),
+            &info.process.agent.unwrap(),
             revision,
-            info.last_hook_at_ms,
+            info.process.last_hook_at_ms,
             Some(AgentState::Idle)
         )
         .unwrap());
     assert_eq!(
-        screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+        screen
+            .get_pane_info(PANE)
+            .unwrap()
+            .process
+            .agent
+            .unwrap()
+            .state,
         AgentState::Idle
     );
 }
@@ -1801,6 +1841,7 @@ fn restored_claude_observation_starts_for_pane_and_tab_adoption_without_tracking
         let expected_session = source
             .get_pane_info(PANE)
             .unwrap()
+            .process
             .agent
             .unwrap()
             .session_id

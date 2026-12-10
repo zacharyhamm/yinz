@@ -9,7 +9,7 @@ impl super::AgentController {
         status: AgentStatus,
     ) {
         let outcome = if status.agent.state == AgentState::Exited
-            && host.pane_info(pane).is_some_and(|info| info.exited)
+            && host.pane_info(pane).is_some_and(|info| info.process.exited)
         {
             AgentOutcome::TargetExited
         } else if status.status_available {

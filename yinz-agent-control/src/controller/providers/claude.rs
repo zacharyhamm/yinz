@@ -294,7 +294,7 @@ impl super::super::AgentController {
             }
             return;
         }
-        let Some(mut visible) = host.pane_info(pane).and_then(|p| p.agent) else {
+        let Some(mut visible) = host.pane_info(pane).and_then(|p| p.process.agent) else {
             return;
         };
         let Some(lifecycle) = self
@@ -512,7 +512,7 @@ impl AgentController {
             .filter(|hook| {
                 hook.claude_recovered_after.is_some() && hook.hook_event_name == "UserPromptSubmit"
             })
-            .and_then(|_| host.pane_info(pane_id).and_then(|info| info.agent))
+            .and_then(|_| host.pane_info(pane_id).and_then(|info| info.process.agent))
             .filter(|agent| agent.state == AgentState::Waiting);
         if let Some(waiting) = recovered_wait {
             report.state = yinz_types::agent::report::AgentReportState::Set(waiting);
@@ -899,7 +899,7 @@ impl AgentController {
                 && hook.hook_event_name == "UserPromptSubmit"
                 && host
                     .pane_info(pane)
-                    .and_then(|info| info.agent)
+                    .and_then(|info| info.process.agent)
                     .is_some_and(|agent| {
                         agent.kind == "claude"
                             && agent.session_id.as_deref() == Some(&hook.session_id)

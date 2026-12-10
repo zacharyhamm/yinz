@@ -777,26 +777,29 @@ fn folded_reader_reuses_parsing_and_wrapping_and_keeps_hit_targets() {
 #[test]
 fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
-    use yinz_types::data::PaneInfo;
+    use yinz_types::data::{PaneInfo, PaneInfoProcess};
     for state in [AgentState::Busy, AgentState::Waiting, AgentState::Idle] {
         let mut view = view(30);
         view.header.project = "project".into();
         view.header.branch = "branch".into();
         view.header.live = Some(PaneInfo {
             title: "task".into(),
-            target: yinz_types::command::PaneTarget::ssh("user@host").unwrap(),
-            agent: Some(AgentInfo {
-                kind: "codex".into(),
-                state,
-                source: AgentSource::Reported,
-                detail: Some("doing work".into()),
-                waiting_on: Some("permission".into()),
-                wait_reason: None,
-                wait_needs_a_person: true,
-                cwd: None,
-                session_id: None,
-                run_id: None,
-            }),
+            process: PaneInfoProcess {
+                target: yinz_types::command::PaneTarget::ssh("user@host").unwrap(),
+                agent: Some(AgentInfo {
+                    kind: "codex".into(),
+                    state,
+                    source: AgentSource::Reported,
+                    detail: Some("doing work".into()),
+                    waiting_on: Some("permission".into()),
+                    wait_reason: None,
+                    wait_needs_a_person: true,
+                    cwd: None,
+                    session_id: None,
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         });
         view.header.status = format!(
@@ -861,7 +864,7 @@ fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
 fn constrained_live_header_keeps_provider_state_and_pane_id() {
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
     use yinz_types::command::PaneTarget;
-    use yinz_types::data::{PaneId, PaneInfo};
+    use yinz_types::data::{PaneId, PaneInfo, PaneInfoProcess};
     use yinz_types::internal_ids::TerminalId;
 
     for (state, status) in [
@@ -877,18 +880,21 @@ fn constrained_live_header_keeps_provider_state_and_pane_id() {
                 live: Some(PaneInfo {
                     id: PaneId::Terminal(TerminalId::new(42)),
                     title: "agent activity".into(),
-                    agent: Some(AgentInfo {
-                        kind: "codex".into(),
-                        state,
-                        source: AgentSource::Reported,
-                        detail: None,
-                        waiting_on: None,
-                        wait_reason: None,
-                        wait_needs_a_person: false,
-                        cwd: None,
-                        session_id: None,
-                        run_id: None,
-                    }),
+                    process: PaneInfoProcess {
+                        agent: Some(AgentInfo {
+                            kind: "codex".into(),
+                            state,
+                            source: AgentSource::Reported,
+                            detail: None,
+                            waiting_on: None,
+                            wait_reason: None,
+                            wait_needs_a_person: false,
+                            cwd: None,
+                            session_id: None,
+                            run_id: None,
+                        }),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -909,8 +915,8 @@ fn constrained_live_header_keeps_provider_state_and_pane_id() {
         for host in [None, Some("user@雪-very-long-ssh-host.example.com")] {
             let view = palette.agent.as_mut().unwrap().get_mut();
             let pane = view.header.live.as_mut().unwrap();
-            pane.agent.as_mut().unwrap().kind = "claude".into();
-            pane.target = host
+            pane.process.agent.as_mut().unwrap().kind = "claude".into();
+            pane.process.target = host
                 .map(|host| PaneTarget::ssh(host).unwrap())
                 .unwrap_or(PaneTarget::Local);
             let layout = palette.layout(Viewport {
@@ -1635,18 +1641,21 @@ fn input_cursors_and_wrapped_buttons_stay_inside_constrained_windows() {
             palette.agent.as_mut().unwrap().get_mut().header.live =
                 Some(yinz_types::data::PaneInfo {
                     title: "task".into(),
-                    agent: Some(yinz_types::agent::AgentInfo {
-                        kind: "codex".into(),
-                        state: yinz_types::agent::AgentState::Idle,
-                        source: yinz_types::agent::AgentSource::Reported,
-                        detail: None,
-                        waiting_on: None,
-                        wait_reason: None,
-                        wait_needs_a_person: false,
-                        cwd: None,
-                        session_id: None,
-                        run_id: None,
-                    }),
+                    process: yinz_types::data::PaneInfoProcess {
+                        agent: Some(yinz_types::agent::AgentInfo {
+                            kind: "codex".into(),
+                            state: yinz_types::agent::AgentState::Idle,
+                            source: yinz_types::agent::AgentSource::Reported,
+                            detail: None,
+                            waiting_on: None,
+                            wait_reason: None,
+                            wait_needs_a_person: false,
+                            cwd: None,
+                            session_id: None,
+                            run_id: None,
+                        }),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 });
             let surface = Viewport {

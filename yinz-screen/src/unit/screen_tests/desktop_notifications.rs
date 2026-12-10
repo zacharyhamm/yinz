@@ -459,7 +459,12 @@ fn codex_plan_notifications_preserve_metadata_and_report_once() {
         // Repeated prompts still forward, but only the first changes Idle to Waiting.
         screen.forward_desktop_notifications(notifications.clone(), terminal);
         screen.forward_desktop_notifications(notifications, terminal);
-        let agent = screen.get_pane_info(pane_id).unwrap().agent.unwrap();
+        let agent = screen
+            .get_pane_info(pane_id)
+            .unwrap()
+            .process
+            .agent
+            .unwrap();
         assert!(agent.is_waiting_on_a_person());
         assert_eq!(agent.waiting_on.as_deref(), Some("approve the plan"));
         assert_eq!(agent.session_id.as_deref(), Some("conversation"));
@@ -513,7 +518,10 @@ fn codex_plan_notifications_ignore_unrelated_or_incomplete_text() {
         let (sender, receiver) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
         screen.forward_desktop_notifications(vec![notification], TerminalId::new(1));
-        assert_eq!(screen.get_pane_info(pane).unwrap().agent, Some(agent));
+        assert_eq!(
+            screen.get_pane_info(pane).unwrap().process.agent,
+            Some(agent)
+        );
         assert!(agent_events(&receiver).is_empty());
     }
 }
@@ -565,7 +573,11 @@ fn codex_plan_notifications_require_an_idle_reported_conversation() {
             }],
             TerminalId::new(1),
         );
-        assert_eq!(screen.get_pane_info(pane).unwrap().agent, agent, "{case}");
+        assert_eq!(
+            screen.get_pane_info(pane).unwrap().process.agent,
+            agent,
+            "{case}"
+        );
         assert!(agent_events(&receiver).is_empty(), "{case}");
     }
 }

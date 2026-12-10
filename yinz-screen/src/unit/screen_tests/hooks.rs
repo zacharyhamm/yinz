@@ -197,7 +197,7 @@ fn agent_exit_fires_again_while_its_hook_pane_is_still_loaded() {
         screen
             .restart_agent_pane(pane_id, None, AgentRestartSession::Fresh, None)
             .unwrap();
-        assert!(screen.get_pane_info(pane_id).unwrap().is_suppressed);
+        assert!(screen.get_pane_info(pane_id).unwrap().focus.is_suppressed);
         super::super::replay_pending_plugin_events(
             &mut screen,
             vec![ScreenInstruction::HoldPane(
@@ -347,7 +347,7 @@ fn a_changed_agent_record_reports_pane_and_session_state() {
         .expect("current session stays cached");
     assert!(cached.panes.panes.values().flatten().any(|pane| {
         pane.id == PaneId::Terminal(crate::TerminalId::new(1))
-            && pane.agent.as_ref() == Some(&waiting)
+            && pane.process.agent.as_ref() == Some(&waiting)
     }));
     let (_, reported) = match background_jobs.try_recv().expect("session info reported").0 {
         BackgroundJob::ReportSessionInfo(name, session_info) => (name, session_info),
@@ -1382,10 +1382,10 @@ fn assert_hook_report_order(kind: &str) {
                         for session in sessions {
                             for pane in session.panes.panes.values().flatten() {
                                 if pane.id == PaneId::Terminal(crate::TerminalId::new(2)) {
-                                    if let Some(agent) = &pane.agent {
+                                    if let Some(agent) = &pane.process.agent {
                                         assert_eq!(agent.kind, kind);
                                     }
-                                    state = pane.agent.as_ref().map(|a| a.state);
+                                    state = pane.process.agent.as_ref().map(|a| a.state);
                                 }
                             }
                         }
@@ -1651,6 +1651,7 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
             screen
                 .get_pane_info(pane_id)
                 .unwrap()
+                .process
                 .last_agent_session_id
                 .as_deref(),
             Some("sid")
@@ -1709,12 +1710,12 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
         assert_eq!(command.originating_plugin, Some(origin));
         assert_eq!(restarted.command[1..], command.args);
         let info = screen.get_pane_info(pane_id).unwrap();
-        assert!(info.is_suppressed && !info.is_held && !info.exited);
-        let agent = info.agent.unwrap();
+        assert!(info.focus.is_suppressed && !info.process.is_held && !info.process.exited);
+        let agent = info.process.agent.unwrap();
         assert_eq!(agent.state, AgentState::Busy);
         assert_eq!(agent.cwd.as_deref(), Some("/tmp/worktree"));
         assert_eq!(
-            info.last_agent_session_id.as_deref(),
+            info.process.last_agent_session_id.as_deref(),
             resumed.then_some("sid")
         );
         // CloseSelf uses the ordinary close path, revealing the suppressed pane.
@@ -1723,7 +1724,7 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
             false,
             None,
         );
-        assert!(!screen.get_pane_info(pane_id).unwrap().is_suppressed);
+        assert!(!screen.get_pane_info(pane_id).unwrap().focus.is_suppressed);
         let new_session = if resumed { "sid" } else { "new-session" };
         apply_pane_agent_report(
             &mut screen,
@@ -1805,7 +1806,7 @@ fn agent_restart_rejects_missing_sessions_live_panes_and_unsafe_commands() {
     let response = receive.recv().unwrap();
     assert_eq!(response.outcome, AgentOutcome::Rejected);
     assert!(response.message.unwrap().contains("no remembered session"));
-    assert!(screen.get_pane_info(pane).unwrap().is_held);
+    assert!(screen.get_pane_info(pane).unwrap().process.is_held);
     let unsafe_command = RunCommand {
         args: vec!["--unknown".into()],
         ..command
@@ -1820,7 +1821,12 @@ fn agent_restart_rejects_missing_sessions_live_panes_and_unsafe_commands() {
         screen
             .restart_agent_pane(pane, None, AgentRestartSession::Fresh, None)
             .unwrap_err(),
-        screen.get_pane_info(pane).unwrap().restart_error.unwrap()
+        screen
+            .get_pane_info(pane)
+            .unwrap()
+            .process
+            .restart_error
+            .unwrap()
     );
 }
 
@@ -1867,13 +1873,17 @@ fn agent_control_fresh_restart_without_a_prompt_forgets_the_previous_session() {
     assert_eq!(restarted.session_id, None);
     assert!(pty.try_iter().any(|(instruction, _)| matches!(instruction, PtyInstruction::ReRunCommandInPane(id, _, _) if id == pane)));
     let info = screen.get_pane_info(pane).unwrap();
-    assert_eq!(info.last_agent_session_id, None);
-    assert_eq!(info.agent.unwrap().session_id, None);
-    assert!(!info.is_held);
+    assert_eq!(info.process.last_agent_session_id, None);
+    assert_eq!(info.process.agent.unwrap().session_id, None);
+    assert!(!info.process.is_held);
     // A process that exits before its first hook must not report the old session.
     super::super::replay_pending_plugin_events(&mut screen, vec![hold(2, command)]).unwrap();
     assert_eq!(
-        screen.get_pane_info(pane).unwrap().last_agent_session_id,
+        screen
+            .get_pane_info(pane)
+            .unwrap()
+            .process
+            .last_agent_session_id,
         None
     );
 }
@@ -1942,8 +1952,11 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
                 if transition == "clear" {
                     deliver(&mut screen, "SessionEnd", "old-session", None);
                     let info = screen.get_pane_info(pane).unwrap();
-                    assert!(info.agent.is_none());
-                    assert_eq!(info.last_agent_session_id.as_deref(), Some("old-session"));
+                    assert!(info.process.agent.is_none());
+                    assert_eq!(
+                        info.process.last_agent_session_id.as_deref(),
+                        Some("old-session")
+                    );
                 }
                 if transition == "fresh" {
                     super::super::replay_pending_plugin_events(
@@ -1955,7 +1968,11 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
                         .restart_agent_pane(pane, None, AgentRestartSession::Fresh, None)
                         .unwrap();
                     assert_eq!(
-                        screen.get_pane_info(pane).unwrap().last_agent_session_id,
+                        screen
+                            .get_pane_info(pane)
+                            .unwrap()
+                            .process
+                            .last_agent_session_id,
                         None
                     );
                 }
@@ -1972,7 +1989,7 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
                 deliver(&mut screen, "UserPromptSubmit", "", None);
                 if session_end {
                     deliver(&mut screen, "SessionEnd", session, None);
-                    assert!(screen.get_pane_info(pane).unwrap().agent.is_none());
+                    assert!(screen.get_pane_info(pane).unwrap().process.agent.is_none());
                 }
                 super::super::replay_pending_plugin_events(
                     &mut screen,
@@ -1981,7 +1998,7 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
                 .unwrap();
                 let info = screen.get_pane_info(pane).unwrap();
                 assert_eq!(
-                    info.last_agent_session_id.as_deref(),
+                    info.process.last_agent_session_id.as_deref(),
                     Some(session),
                     "{kind}/{transition}/{status:?}"
                 );

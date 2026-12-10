@@ -3,7 +3,7 @@ use std::thread;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_types::{
     agent::{AgentInfo, AgentSource, AgentState},
-    data::PaneInfo,
+    data::{PaneInfo, PaneInfoProcess},
     internal_ids::TerminalId,
     pane_id::PaneId,
 };
@@ -421,7 +421,7 @@ fn web_agents_source_launch_revalidates_the_transport_and_replays_the_change() {
         let host = Host::new(false, true, false);
         host.senders.session.set("source-session".into());
         let mut source = live("source-session", AgentState::Idle, true);
-        source.pane.cwd = Some(dir.path().to_str().unwrap().into());
+        source.pane.process.cwd = Some(dir.path().to_str().unwrap().into());
         let PaneId::Terminal(terminal_id) = source.pane.id else {
             panic!("expected a terminal source");
         };
@@ -536,18 +536,21 @@ pub(crate) fn live(session: &str, state: AgentState, current_session: bool) -> W
     let pane = PaneInfo {
         id: PaneId::Terminal(TerminalId::new(7)),
         title: "task".into(),
-        agent: Some(AgentInfo {
-            kind: "codex".into(),
-            state,
-            source: AgentSource::Reported,
-            detail: None,
-            waiting_on: Some("approve".into()),
-            wait_reason: None,
-            wait_needs_a_person: true,
-            cwd: None,
-            session_id: Some("conversation".into()),
-            run_id: Some("run".into()),
-        }),
+        process: PaneInfoProcess {
+            agent: Some(AgentInfo {
+                kind: "codex".into(),
+                state,
+                source: AgentSource::Reported,
+                detail: None,
+                waiting_on: Some("approve".into()),
+                wait_reason: None,
+                wait_needs_a_person: true,
+                cwd: None,
+                session_id: Some("conversation".into()),
+                run_id: Some("run".into()),
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     };
     WebLiveAgent {
@@ -1110,7 +1113,7 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
             .is_some_and(|group| group["permission"].is_object());
         let kind = if permission { "claude" } else { "codex" };
         let mut agent = live("local", AgentState::Waiting, true);
-        agent.pane.agent.as_mut().unwrap().kind = kind.into();
+        agent.pane.process.agent.as_mut().unwrap().kind = kind.into();
         let request = json!({"op":"history","agent":agent.id,"run":"run"});
         let (tx, rx) = channels::unbounded();
         let senders = ThreadSenders {
@@ -1222,7 +1225,7 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
 fn web_agents_permission_reply_requires_the_current_run() {
     let (_dir, data) = history_navigation_data();
     let mut agent = live("local", AgentState::Waiting, true);
-    agent.pane.agent.as_mut().unwrap().kind = "claude".into();
+    agent.pane.process.agent.as_mut().unwrap().kind = "claude".into();
     let request = json!({
         "op":"answer_question","agent":{"id":agent.id,"kind":"claude","session_id":"conversation"},
         "run":"old-run","submission":{"token":"old-token","decision":"allow"}
@@ -1569,7 +1572,7 @@ fn web_agents_peer_detail_selector_keeps_aliased_rows_and_history_separate() {
     let mut renamed = live("old-name", AgentState::Waiting, false);
     renamed.tab_group_session = "new-name".into();
     let mut replacement = live("old-name", AgentState::Waiting, false);
-    replacement.pane.agent.as_mut().unwrap().session_id = Some("other-conversation".into());
+    replacement.pane.process.agent.as_mut().unwrap().session_id = Some("other-conversation".into());
     replacement.run = Some("replacement".into());
     assert_eq!(renamed.id, replacement.id);
     let original_id = renamed.peer_detail_id().unwrap();
@@ -1681,7 +1684,7 @@ fn web_agents_peer_detail_selector_keeps_aliased_rows_and_history_separate() {
     assert_eq!(after["live"]["ref"]["id"], original_id);
     assert_eq!(after["live"]["ref"]["session_id"], "conversation");
     assert!(after["events"].to_string().contains("needle replacement 1"));
-    renamed.pane.agent.as_mut().unwrap().session_id = None;
+    renamed.pane.process.agent.as_mut().unwrap().session_id = None;
     let runless_id = renamed.peer_detail_id().unwrap();
     assert_ne!(runless_id, original_id);
     let page = history_navigation_page(
@@ -2541,7 +2544,8 @@ fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history(
     let mut peer = live("alias", AgentState::Idle, false);
     peer.tab_group_session = "renamed".into();
     let mut replacement = live("alias", AgentState::Idle, false);
-    replacement.pane.agent.as_mut().unwrap().session_id = Some("replacement-conversation".into());
+    replacement.pane.process.agent.as_mut().unwrap().session_id =
+        Some("replacement-conversation".into());
     replacement.run = Some("replacement".into());
     for (a, marker) in [
         (&mut local, "local"),
@@ -2557,7 +2561,7 @@ fn web_agents_annotations_projection_uses_the_resolved_row_for_list_and_history(
             .insert("other.private".into(), json!("unrequested"));
     }
     for a in [&mut local, &mut peer] {
-        a.pane.agent.as_mut().unwrap().session_id = None;
+        a.pane.process.agent.as_mut().unwrap().session_id = None;
         a.run = None;
     }
     let mut legacy = peer.clone();

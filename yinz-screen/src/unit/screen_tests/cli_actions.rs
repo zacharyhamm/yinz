@@ -399,7 +399,7 @@ fn focus_next_pane_reports_pane_and_session_focus() {
                 .panes
                 .values()
                 .flatten()
-                .map(|pane| (pane.id, pane.is_focused))
+                .map(|pane| (pane.id, pane.focus.is_focused))
                 .collect();
             focus
                 == BTreeMap::from([

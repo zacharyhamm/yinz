@@ -341,9 +341,9 @@ impl super::AgentController {
             || (!startup && !launch)
             || !host.agent_process_matches(pane, "claude")
             || !host.pane_info(pane).is_some_and(|info| {
-                !info.is_held
-                    && !info.exited
-                    && info.target == yinz_types::command::PaneTarget::Local
+                !info.process.is_held
+                    && !info.process.exited
+                    && info.process.target == yinz_types::command::PaneTarget::Local
             })
         {
             return false;

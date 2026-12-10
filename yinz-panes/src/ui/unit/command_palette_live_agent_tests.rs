@@ -3,7 +3,7 @@ use unicode_width::UnicodeWidthStr;
 use yinz_types::{
     agent::{AgentInfo, AgentSource, AgentState},
     command::PaneTarget,
-    data::{PaneId, PaneInfo},
+    data::{PaneId, PaneInfo, PaneInfoProcess},
     internal_ids::TerminalId,
 };
 
@@ -11,19 +11,22 @@ fn pane(state: AgentState) -> PaneInfo {
     PaneInfo {
         id: PaneId::Terminal(TerminalId::new(42)),
         title: "**task**_[title] 日本語".into(),
-        target: PaneTarget::ssh("user@雪").unwrap(),
-        agent: Some(AgentInfo {
-            kind: "co*dex◆".into(),
-            state,
-            source: AgentSource::Reported,
-            detail: Some("`tool` [arg] **literal**".into()),
-            waiting_on: Some("Which **option**_ [a]?".into()),
-            wait_reason: None,
-            wait_needs_a_person: true,
-            cwd: None,
-            session_id: None,
-            run_id: None,
-        }),
+        process: PaneInfoProcess {
+            target: PaneTarget::ssh("user@雪").unwrap(),
+            agent: Some(AgentInfo {
+                kind: "co*dex◆".into(),
+                state,
+                source: AgentSource::Reported,
+                detail: Some("`tool` [arg] **literal**".into()),
+                waiting_on: Some("Which **option**_ [a]?".into()),
+                wait_reason: None,
+                wait_needs_a_person: true,
+                cwd: None,
+                session_id: None,
+                run_id: None,
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -388,16 +391,16 @@ fn live_agent_activity_follows_state_and_falls_back_to_literal_title() {
         assert_eq!(presentation.provider, "co*dex");
         assert_eq!(presentation.host.as_deref(), Some("user@雪"));
         assert_eq!(presentation.pane_id, "42");
-        let agent = pane.agent.as_mut().unwrap();
+        let agent = pane.process.agent.as_mut().unwrap();
         agent.detail = Some(" \r\n\t ".into());
         agent.waiting_on = None;
         assert_eq!(
             AgentPresentation::from_pane(&pane).unwrap().activity,
             pane.title
         );
-        pane.target = PaneTarget::Local;
+        pane.process.target = PaneTarget::Local;
         assert_eq!(AgentPresentation::from_pane(&pane).unwrap().host, None);
-        pane.target = PaneTarget::Bubblewrap {
+        pane.process.target = PaneTarget::Bubblewrap {
             root: "/work/isolated".into(),
         };
         assert_eq!(
@@ -407,7 +410,7 @@ fn live_agent_activity_follows_state_and_falls_back_to_literal_title() {
                 .as_deref(),
             Some("/work/isolated")
         );
-        pane.agent = None;
+        pane.process.agent = None;
         assert!(AgentPresentation::from_pane(&pane).is_none());
     }
 }

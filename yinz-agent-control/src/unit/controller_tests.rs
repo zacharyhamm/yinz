@@ -6,7 +6,7 @@ use yinz_types::{
         control::{AgentOutcome, AgentRequest, AgentResponse, AgentRestartSession, RestartedAgent},
         AgentInfo, AgentSource, AgentState,
     },
-    data::{OriginatingPlugin, PaneContents, PaneInfo},
+    data::{OriginatingPlugin, PaneContents, PaneInfo, PaneInfoProcess},
     input::command::RunCommand,
     internal_ids::{ClientId, TabId, TerminalId},
     pane_id::PaneId,
@@ -114,7 +114,10 @@ impl AgentHost for RecordingHost {
     fn pane_info(&self, pane: PaneId) -> Option<PaneInfo> {
         (pane == self.pane).then(|| PaneInfo {
             id: pane,
-            agent: Some(self.current.clone()),
+            process: PaneInfoProcess {
+                agent: Some(self.current.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         })
     }

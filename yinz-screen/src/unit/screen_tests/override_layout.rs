@@ -1025,9 +1025,9 @@ fn failed_new_layout_reports_error_preserves_focus_and_keeps_adopted_terminals()
                     .find(|p| p.id == pane_id)
                     .unwrap();
                 if id == transferred {
-                    assert_eq!(info.agent.as_ref(), Some(&identity));
+                    assert_eq!(info.process.agent.as_ref(), Some(&identity));
                 }
-                assert_eq!(info.is_suppressed, id == transferred_floating);
+                assert_eq!(info.focus.is_suppressed, id == transferred_floating);
             }
         }
         let closed: HashSet<_> = pty_rx

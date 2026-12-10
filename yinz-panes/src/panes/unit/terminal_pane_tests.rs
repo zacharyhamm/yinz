@@ -1735,8 +1735,8 @@ fn dropping_a_held_agent_to_shell_clears_agent_identity_and_command() {
         ));
 
         let info = crate::pane::pane_info_for_pane(&pane.pid(), &pane, &HashMap::new());
-        assert!(info.agent.is_none());
-        assert!(info.last_agent_session_id.is_none());
+        assert!(info.process.agent.is_none());
+        assert!(info.process.last_agent_session_id.is_none());
         assert!(!pane.was_an_agent());
         assert!(!pane.is_detected_agent());
         assert!(pane.last_agent_kind().is_none());
@@ -3261,13 +3261,18 @@ fn restart_refusal_keeps_held_state_and_explicit_replacements_work() {
     let held = pane.is_held.clone();
     let agent = pane.agent.clone();
     let info = crate::pane::pane_info_for_pane(&pane.pid(), &pane, &HashMap::new());
-    assert!(info.restart_error.as_deref().unwrap().contains("--unknown"));
+    assert!(info
+        .process
+        .restart_error
+        .as_deref()
+        .unwrap()
+        .contains("--unknown"));
     assert_eq!(pane.is_held, held);
     assert_eq!(pane.agent, agent);
     assert!(pane.rerun().is_none());
     assert_eq!(pane.agent_input_revision(), 1);
     assert_eq!(pane.agent, agent);
-    assert_eq!(pane.restart_error(), info.restart_error);
+    assert_eq!(pane.restart_error(), info.process.restart_error);
     assert_eq!(pane.is_held, held);
     assert_eq!(pane.exit_status(), Some(7));
     assert!(pane.pane_frame_color_override.is_some());
@@ -3627,8 +3632,8 @@ fn reusing_an_agent_pane_for_a_non_agent_clears_its_session_memory() {
     )
     .unwrap();
     let info = crate::pane::pane_info_for_pane(&pane.pid(), &pane, &HashMap::new());
-    assert!(info.agent.is_none());
-    assert!(info.last_agent_session_id.is_none());
+    assert!(info.process.agent.is_none());
+    assert!(info.process.last_agent_session_id.is_none());
     assert!(!pane.was_an_agent());
 }
 

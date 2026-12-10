@@ -502,7 +502,7 @@ impl Screen {
                 if !supports_tracking
                     && terminal_ids.iter().any(|id| {
                         self.get_pane_info(PaneId::Terminal(*id))
-                            .is_some_and(|info| info.agent.is_some())
+                            .is_some_and(|info| info.process.agent.is_some())
                     })
                 {
                     let _ = response_channel.send(Err(
@@ -698,7 +698,7 @@ impl Screen {
                 if !supports_tracking
                     && terminal_ids.iter().any(|id| {
                         self.get_pane_info(PaneId::Terminal(*id))
-                            .is_some_and(|info| info.agent.is_some())
+                            .is_some_and(|info| info.process.agent.is_some())
                     })
                 {
                     let _ = response_channel.answer(Err(
@@ -758,7 +758,7 @@ impl Screen {
                 if !supports_tracking
                     && self
                         .get_pane_info(PaneId::Terminal(terminal_id))
-                        .is_some_and(|info| info.agent.is_some())
+                        .is_some_and(|info| info.process.agent.is_some())
                 {
                     let _ = response_channel.answer(Err(
                         "destination does not support agent tracking transfers".into(),

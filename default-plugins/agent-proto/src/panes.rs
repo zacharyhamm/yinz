@@ -45,7 +45,8 @@ fn terminal_panes_by_visibility(
         .iter()
         .flat_map(|(position, panes)| panes.iter().map(move |pane| (Some(*position), pane)))
         .filter(|(_, pane)| {
-            !pane.is_plugin() && (pane.is_suppressed && !pane.is_stack_list_member) == suppressed
+            !pane.is_plugin()
+                && (pane.focus.is_suppressed && !pane.focus.is_stack_list_member) == suppressed
         })
         .map(|(position, pane)| {
             agent_pane(
@@ -81,21 +82,22 @@ pub fn agent_pane(pane: &PaneInfo, tab: Option<(TabId, String)>) -> agents::Agen
     agents::AgentPane {
         pane_id: pane.id.legacy_parts().0,
         title: pane.title.clone(),
-        command: pane.terminal_command.clone(),
+        command: pane.process.terminal_command.clone(),
         // The manifest carries the folder now. It used to say nothing, so
         // the only word on where a pane was came from `CwdChanged` — heard
         // once, and never again by anyone who missed it.
-        cwd: pane.cwd.clone(),
-        host: pane.host.clone(),
+        cwd: pane.process.cwd.clone(),
+        host: pane.process.host.clone(),
         bubblewrap: pane
+            .process
             .target
             .bubblewrap_root()
             .map(|path| path.display().to_string()),
         // Order matters: a held pane has also exited, and "waiting to be re-run"
         // is the more useful of the two things to say.
-        status: if pane.is_held {
+        status: if pane.process.is_held {
             agents::AgentStatus::Held
-        } else if pane.exited {
+        } else if pane.process.exited {
             agents::AgentStatus::Exited
         } else {
             agents::AgentStatus::Running
@@ -104,14 +106,14 @@ pub fn agent_pane(pane: &PaneInfo, tab: Option<(TabId, String)>) -> agents::Agen
         // A manifest says nothing about what a pane was running a moment ago.
         // Only the daemon knows that, and it writes it back on afterwards.
         detected: None,
-        provider_agent: pane.agent.clone(),
-        agent: pane.agent.clone().map(|mut agent| {
-            agent.state = pane.program_status.agent_state(agent.state);
+        provider_agent: pane.process.agent.clone(),
+        agent: pane.process.agent.clone().map(|mut agent| {
+            agent.state = pane.process.program_status.agent_state(agent.state);
             // This model is a presentation copy, never the host identity/control record.
-            if pane.program_status.current.is_some() {
+            if pane.process.program_status.current.is_some() {
                 agent.source = yinz_types::agent::AgentSource::Reported;
             }
-            if let Some(record) = &pane.program_status.current
+            if let Some(record) = &pane.process.program_status.current
                 && let Some(msg) = &record.msg
             {
                 agent.detail = Some(msg.clone());
@@ -121,7 +123,7 @@ pub fn agent_pane(pane: &PaneInfo, tab: Option<(TabId, String)>) -> agents::Agen
             }
             agent
         }),
-        last_hook_at_ms: pane.last_hook_at_ms,
+        last_hook_at_ms: pane.process.last_hook_at_ms,
     }
 }
 
@@ -145,7 +147,7 @@ pub fn manifest_pane_ids(manifest: &PaneManifest) -> BTreeSet<u32> {
 
 /// The terminal pane the user is looking at, if it is one.
 ///
-/// `PaneInfo::is_focused` is "focused in its layer", so a manifest flags one pane per
+/// `PaneInfoFocus::is_focused` is "focused in its layer", so a manifest flags one pane per
 /// tab per layer — the answer is only the user's pane once the tab is the active one
 /// and the layer is the one on top. A plugin pane is not an answer at all: agent
 /// itself is one, and focusing the sidebar returns no focused terminal.
@@ -156,11 +158,13 @@ pub fn focused_pane(manifest: &PaneManifest, tabs: &[TabInfo]) -> Option<u32> {
         .iter()
         .filter(|(position, _)| active.map(|tab| tab.position) == Some(**position))
         .flat_map(|(_, panes)| panes.iter())
-        .filter(|pane| active.map(|tab| tab.are_floating_panes_visible) == Some(pane.is_floating))
+        .filter(|pane| {
+            active.map(|tab| tab.are_floating_panes_visible) == Some(pane.focus.is_floating)
+        })
         .find(|pane| {
-            pane.is_focused
+            pane.focus.is_focused
                 && !pane.is_plugin()
-                && (!pane.is_suppressed || pane.is_stack_list_member)
+                && (!pane.focus.is_suppressed || pane.focus.is_stack_list_member)
         })
         .map(|pane| pane.id.legacy_parts().0)
 }

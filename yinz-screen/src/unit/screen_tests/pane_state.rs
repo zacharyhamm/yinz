@@ -71,7 +71,7 @@ fn a_pane_manifest_carries_the_pane_cwd() {
         .flatten()
         .find(|pane| pane.id == PaneId::Terminal(crate::TerminalId::new(1)))
         .expect("the terminal pane is in the manifest");
-    assert_eq!(pane.cwd.as_deref(), Some("/work/agent"));
+    assert_eq!(pane.process.cwd.as_deref(), Some("/work/agent"));
 }
 
 /// A plugin is not a process in a folder, and a plugin id shares its number
@@ -93,7 +93,7 @@ fn a_plugin_pane_has_no_cwd() {
             .values()
             .flatten()
             .filter(|pane| pane.is_plugin())
-            .all(|pane| pane.cwd.is_none()),
+            .all(|pane| pane.process.cwd.is_none()),
         "no plugin pane was given a folder"
     );
 }

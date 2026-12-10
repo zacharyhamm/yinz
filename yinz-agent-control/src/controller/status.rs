@@ -8,14 +8,20 @@ impl super::AgentController {
         pending_claim: Option<NotReadyReason>,
     ) -> Option<AgentStatus> {
         let info = host.pane_info(pane_id)?;
-        let mut agent = info.agent?;
+        let mut agent = info.process.agent?;
         self.aggregate_claude_state(pane_id, &mut agent);
         // The Muse bootstrap proves hook capability before the provider speaks.
         // Only its visible composer can establish readiness before the first turn.
         let provisional_muse = agent.kind == "muse"
             && agent.session_id.is_none()
             && self.has_provisional_muse_lifecycle(pane_id);
-        let readiness = self.agent_readiness(host, pane_id, &agent, info.is_held, info.exited)?;
+        let readiness = self.agent_readiness(
+            host,
+            pane_id,
+            &agent,
+            info.process.is_held,
+            info.process.exited,
+        )?;
         let status_available = readiness.status_available();
         let prompt_supported = readiness.prompt_supported();
         let cwd = agent.cwd.clone().or_else(|| host.terminal_cwd(pane_id));
@@ -77,9 +83,9 @@ impl super::AgentController {
                 .to_log()
                 .ok()?,
             tab_id: host.tab_for_pane(pane_id),
-            is_suppressed: info.is_suppressed,
-            program_status: info.program_status.clone(),
-            target: info.target,
+            is_suppressed: info.focus.is_suppressed,
+            program_status: info.process.program_status.clone(),
+            target: info.process.target,
             cwd,
             branch: self
                 .agent_launches
@@ -149,7 +155,7 @@ impl super::AgentController {
             return None;
         };
         let info = host.pane_info(pane_id)?;
-        if info.agent.is_some() || info.is_held || info.exited {
+        if info.process.agent.is_some() || info.process.is_held || info.process.exited {
             return None;
         }
         let (program, args) = host.foreground_command(id)?.split_first()?;
@@ -177,9 +183,9 @@ impl super::AgentController {
                 .to_log()
                 .ok()?,
             tab_id: host.tab_for_pane(pane_id),
-            is_suppressed: info.is_suppressed,
-            program_status: info.program_status.clone(),
-            target: info.target,
+            is_suppressed: info.focus.is_suppressed,
+            program_status: info.process.program_status.clone(),
+            target: info.process.target,
             cwd: cwd.clone(),
             branch: None,
             ready: false,
@@ -190,7 +196,13 @@ impl super::AgentController {
             clear_draft_supported: false,
             background: false,
             background_tasks: Vec::new(),
-            readiness: self.agent_readiness(host, pane_id, &agent, info.is_held, info.exited),
+            readiness: self.agent_readiness(
+                host,
+                pane_id,
+                &agent,
+                info.process.is_held,
+                info.process.exited,
+            ),
             agent,
         })
     }

@@ -125,7 +125,7 @@ pub enum AgentWaitReason {
 
 /// The agent running in a pane: what it is, what it is doing, and who said so.
 ///
-/// Carried on `PaneInfo::agent`, so every reader of the pane manifest — plugins, `yinz
+/// Carried on `PaneInfoProcess::agent`, so every reader of the pane manifest — plugins, `yinz
 /// events`, `list-panes --json` — sees the same answer to "is this an agent, and is it waiting
 /// on me". Written by the spawn path, by `PluginCommand::SetPaneAgent`, and by `yinz action
 /// agent-report`, which is what coding-agent hooks call. A record is complete every time it is

@@ -1,4 +1,5 @@
 use super::*;
+use yinz_types::data::{PaneInfoFocus, PaneInfoGeometry, PaneInfoProcess, PaneInfoRect};
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabPosition;
 
@@ -51,80 +52,100 @@ fn serialize_and_deserialize_session_info_with_data() {
         PaneInfo {
             multipane: None,
             pane_tabs: None,
-            host: None,
-            target: Default::default(),
-            agent: None,
-            program_status: Default::default(),
             id: yinz_types::pane_id::PaneId::from_legacy(1, false),
-            is_focused: true,
-            is_fullscreen: true,
-            is_floating: false,
-            is_suppressed: false,
-            is_stack_list_member: true,
             title: "pane 1".to_owned(),
             display_title: None,
-            exited: false,
-            exit_status: None,
-            restart_error: None,
-            last_agent_session_id: None,
-            last_hook_at_ms: None,
-            is_held: false,
-            pane_x: yinz_types::position::Column::new(0),
-            pane_content_x: yinz_types::position::Column::new(1),
-            pane_y: yinz_types::position::Row::new(0),
-            pane_content_y: yinz_types::position::Row::new(1),
-            pane_rows: yinz_types::position::RowCount::new(5),
-            pane_content_rows: yinz_types::position::RowCount::new(4),
-            pane_columns: yinz_types::position::ColumnCount::new(22),
-            pane_content_columns: yinz_types::position::ColumnCount::new(21),
-            cursor_coordinates_in_pane: Some((0, 0).into()),
-            terminal_command: Some("foo".to_owned()),
-            plugin_url: None,
-            is_selectable: true,
             index_in_pane_group: Default::default(), // we don't serialize this
             metadata: Default::default(),
             default_fg: None,
             default_bg: None,
-            cwd: Some("/work/agent".to_owned()),
+            geometry: PaneInfoGeometry {
+                outer: PaneInfoRect {
+                    x: yinz_types::position::Column::new(0),
+                    y: yinz_types::position::Row::new(0),
+                    rows: yinz_types::position::RowCount::new(5),
+                    columns: yinz_types::position::ColumnCount::new(22),
+                },
+                content: PaneInfoRect {
+                    x: yinz_types::position::Column::new(1),
+                    y: yinz_types::position::Row::new(1),
+                    rows: yinz_types::position::RowCount::new(4),
+                    columns: yinz_types::position::ColumnCount::new(21),
+                },
+                cursor: Some((0, 0).into()),
+            },
+            focus: PaneInfoFocus {
+                is_focused: true,
+                is_fullscreen: true,
+                is_floating: false,
+                is_suppressed: false,
+                is_stack_list_member: true,
+                is_selectable: true,
+            },
+            process: PaneInfoProcess {
+                host: None,
+                target: Default::default(),
+                agent: None,
+                program_status: Default::default(),
+                exited: false,
+                exit_status: None,
+                restart_error: None,
+                last_agent_session_id: None,
+                last_hook_at_ms: None,
+                is_held: false,
+                terminal_command: Some("foo".to_owned()),
+                plugin_url: None,
+                cwd: Some("/work/agent".to_owned()),
+            },
         },
         PaneInfo {
             multipane: None,
             pane_tabs: None,
-            host: None,
-            target: Default::default(),
-            agent: None,
-            program_status: Default::default(),
             id: yinz_types::pane_id::PaneId::from_legacy(1, true),
-            is_focused: true,
-            is_fullscreen: true,
-            is_floating: false,
-            is_suppressed: false,
-            is_stack_list_member: false,
             title: "pane 1".to_owned(),
             display_title: None,
-            exited: false,
-            exit_status: None,
-            restart_error: None,
-            last_agent_session_id: None,
-            last_hook_at_ms: None,
-            is_held: false,
-            pane_x: yinz_types::position::Column::new(0),
-            pane_content_x: yinz_types::position::Column::new(1),
-            pane_y: yinz_types::position::Row::new(0),
-            pane_content_y: yinz_types::position::Row::new(1),
-            pane_rows: yinz_types::position::RowCount::new(5),
-            pane_content_rows: yinz_types::position::RowCount::new(4),
-            pane_columns: yinz_types::position::ColumnCount::new(22),
-            pane_content_columns: yinz_types::position::ColumnCount::new(21),
-            cursor_coordinates_in_pane: Some((0, 0).into()),
-            terminal_command: None,
-            plugin_url: Some("i_am_a_fake_plugin".to_owned()),
-            is_selectable: true,
             index_in_pane_group: Default::default(), // we don't serialize this
             metadata: Default::default(),
             default_fg: None,
             default_bg: None,
-            cwd: None,
+            geometry: PaneInfoGeometry {
+                outer: PaneInfoRect {
+                    x: yinz_types::position::Column::new(0),
+                    y: yinz_types::position::Row::new(0),
+                    rows: yinz_types::position::RowCount::new(5),
+                    columns: yinz_types::position::ColumnCount::new(22),
+                },
+                content: PaneInfoRect {
+                    x: yinz_types::position::Column::new(1),
+                    y: yinz_types::position::Row::new(1),
+                    rows: yinz_types::position::RowCount::new(4),
+                    columns: yinz_types::position::ColumnCount::new(21),
+                },
+                cursor: Some((0, 0).into()),
+            },
+            focus: PaneInfoFocus {
+                is_focused: true,
+                is_fullscreen: true,
+                is_floating: false,
+                is_suppressed: false,
+                is_stack_list_member: false,
+                is_selectable: true,
+            },
+            process: PaneInfoProcess {
+                host: None,
+                target: Default::default(),
+                agent: None,
+                program_status: Default::default(),
+                exited: false,
+                exit_status: None,
+                restart_error: None,
+                last_agent_session_id: None,
+                last_hook_at_ms: None,
+                is_held: false,
+                terminal_command: None,
+                plugin_url: Some("i_am_a_fake_plugin".to_owned()),
+                cwd: None,
+            },
         },
     ];
     let mut panes = HashMap::new();
@@ -286,19 +307,22 @@ fn tab_identity_checks_kdl_range() {
 fn manifest_coordinates_preserve_kdl_and_reject_out_of_range_values() {
     use yinz_types::position::{CellCoordinates, Column, ColumnCount, Row};
     let pane = PaneInfo {
-        pane_x: Column::new(7),
-        cursor_coordinates_in_pane: Some(CellCoordinates::new(Column::new(5), Row::new(3))),
+        geometry: PaneInfoGeometry {
+            outer: PaneInfoRect {
+                x: Column::new(7),
+                ..Default::default()
+            },
+            cursor: Some(CellCoordinates::new(Column::new(5), Row::new(3))),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let encoded = pane_info::encode_to_kdl(&pane).unwrap().to_string();
     assert!(encoded.contains("pane_x 7"));
     assert!(encoded.contains("cursor_coordinates_in_pane 5 3"));
     let (_, decoded) = pane_info::decode_from_kdl(&encoded.parse().unwrap()).unwrap();
-    assert_eq!(decoded.pane_x, pane.pane_x);
-    assert_eq!(
-        decoded.cursor_coordinates_in_pane,
-        pane.cursor_coordinates_in_pane
-    );
+    assert_eq!(decoded.geometry.outer.x, pane.geometry.outer.x);
+    assert_eq!(decoded.geometry.cursor, pane.geometry.cursor);
     for invalid in [
         encoded.replace("pane_x 7", "pane_x -1"),
         encoded.replace(
@@ -310,7 +334,13 @@ fn manifest_coordinates_preserve_kdl_and_reject_out_of_range_values() {
     }
     if usize::BITS == 64 {
         let pane = PaneInfo {
-            pane_columns: ColumnCount::new(usize::MAX),
+            geometry: PaneInfoGeometry {
+                outer: PaneInfoRect {
+                    columns: ColumnCount::new(usize::MAX),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(pane_info::encode_to_kdl(&pane).is_err());
@@ -380,7 +410,10 @@ mother_supervision "{{\"state\":\"watching\",\"pending\":2,\"blockers\":1}}"
 fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
     for stamp in [None, Some(123)] {
         let pane = PaneInfo {
-            last_hook_at_ms: stamp,
+            process: PaneInfoProcess {
+                last_hook_at_ms: stamp,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut session = SessionInfo::new("peer".into());
@@ -401,20 +434,23 @@ fn live_peer_question_owner_survives_checkpoint() {
     use yinz_types::program_status::{ProgramState, ProgramStatusRecord, ProgramStatusView};
 
     let pane = PaneInfo {
-        program_status: ProgramStatusView {
-            current: Some(ProgramStatusRecord {
-                state: Some(ProgramState::Blocked),
+        process: PaneInfoProcess {
+            program_status: ProgramStatusView {
+                current: Some(ProgramStatusRecord {
+                    state: Some(ProgramState::Blocked),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
+            },
+            agent: Some(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "claude", "state": "Busy", "session_id": "conversation",
+                    "run_id": "archived-run", "wait_needs_a_person": true
+                }))
+                .unwrap(),
+            ),
             ..Default::default()
         },
-        agent: Some(
-            serde_json::from_value(serde_json::json!({
-                "kind": "claude", "state": "Busy", "session_id": "conversation",
-                "run_id": "archived-run", "wait_needs_a_person": true
-            }))
-            .unwrap(),
-        ),
         ..Default::default()
     };
     let mut session = SessionInfo::new("peer".into());
@@ -424,13 +460,19 @@ fn live_peer_question_owner_survives_checkpoint() {
         vec![
             pane.clone(),
             PaneInfo {
-                target: PaneTarget::ssh("user@build-box").unwrap(),
-                host: Some("build-box".into()),
+                process: PaneInfoProcess {
+                    target: PaneTarget::ssh("user@build-box").unwrap(),
+                    host: Some("build-box".into()),
+                    ..pane.clone().process
+                },
                 ..pane.clone()
             },
             PaneInfo {
-                target: PaneTarget::Bubblewrap {
-                    root: "/workspace/primary checkout".into(),
+                process: PaneInfoProcess {
+                    target: PaneTarget::Bubblewrap {
+                        root: "/workspace/primary checkout".into(),
+                    },
+                    ..pane.process
                 },
                 ..pane
             },
@@ -441,10 +483,10 @@ fn live_peer_question_owner_survives_checkpoint() {
     assert_eq!(decoded.panes, session.panes);
     assert_eq!(decoded.host_id, session.host_id);
     let peer = &decoded.panes.panes[&TabPosition::new(0)][0];
-    let hook_state = peer.agent.as_ref().unwrap().state;
+    let hook_state = peer.process.agent.as_ref().unwrap().state;
     assert_eq!(hook_state, yinz_types::agent::AgentState::Busy);
     assert_eq!(
-        peer.program_status.agent_state(hook_state),
+        peer.process.program_status.agent_state(hook_state),
         yinz_types::agent::AgentState::Waiting
     );
     let legacy = encoded
@@ -461,8 +503,10 @@ fn live_peer_question_owner_survives_checkpoint() {
     assert!(decoded.host_id.is_none());
     let panes = &decoded.panes.panes[&TabPosition::new(0)];
     assert_eq!(panes.len(), 3);
-    assert!(panes.iter().all(|pane| pane.program_status.is_empty()));
     assert!(panes
         .iter()
-        .all(|pane| pane.host.is_none() && pane.target.is_local()));
+        .all(|pane| pane.process.program_status.is_empty()));
+    assert!(panes
+        .iter()
+        .all(|pane| pane.process.host.is_none() && pane.process.target.is_local()));
 }

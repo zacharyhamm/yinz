@@ -730,7 +730,13 @@ fn permission_keys_preserve_the_accepted_prompt_until_progress_and_completion() 
                 screen.agent_control(wait(AgentState::Idle), CLIENT);
                 assert!(replies(&messages, CLIENT).is_empty());
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                    screen
+                        .get_pane_info(PANE)
+                        .unwrap()
+                        .process
+                        .agent
+                        .unwrap()
+                        .state,
                     AgentState::Waiting
                 );
                 if progress {
@@ -1740,7 +1746,7 @@ fn a_session_scoped_muse_approval_ends_a_waited_prompt() {
     assert_eq!(needs_input.outcome, AgentOutcome::NeedsInput);
     assert!(needs_input.acknowledged);
     assert_eq!(needs_input.turn_id.as_deref(), Some("turn"));
-    let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     assert_eq!(agent.state, AgentState::Waiting);
     assert!(agent.wait_needs_a_person);
     assert_eq!(agent.waiting_on.as_deref(), Some("Allow `cargo build`?"));
@@ -1754,7 +1760,13 @@ fn a_session_scoped_muse_approval_ends_a_waited_prompt() {
     report_kind(&mut screen, "muse", hook("Stop"));
     assert!(replies(&messages, CLIENT).is_empty());
     assert_eq!(
-        screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+        screen
+            .get_pane_info(PANE)
+            .unwrap()
+            .process
+            .agent
+            .unwrap()
+            .state,
         AgentState::Idle
     );
 }
@@ -2014,7 +2026,7 @@ fn worker_reports_preserve_parent_identity_claims_and_plugin_broadcasts() {
                 report(&mut screen, hook("UserPromptSubmit"));
             }
             writes.try_iter().for_each(drop);
-            let parent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let parent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             let (to_plugin, plugins) = channels::unbounded();
             screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
             let mut worker = hook(name);
@@ -2037,7 +2049,7 @@ fn worker_reports_preserve_parent_identity_claims_and_plugin_broadcasts() {
                 "{name}, {acknowledged}"
             );
             assert_eq!(
-                screen.get_pane_info(PANE).unwrap().agent.as_ref(),
+                screen.get_pane_info(PANE).unwrap().process.agent.as_ref(),
                 Some(&parent)
             );
             screen.agent_control_with_clear(unheld_prompt(true), ClientId::new(2), &writes);
@@ -2283,7 +2295,7 @@ fn claude_compaction_preserves_reported_state_without_a_lifecycle() {
         screen
             .agents
             .invalidate_agent_lifecycle(&screen.core, PANE, "lost test lifecycle");
-        let before = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let before = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         assert_eq!(before.state, expected);
         for name in ["PreCompact", "PostCompact", "SessionStart"] {
             let compact: HookEvent = serde_json::from_value(serde_json::json!({
@@ -2295,7 +2307,7 @@ fn claude_compaction_preserves_reported_state_without_a_lifecycle() {
             .unwrap();
             report_kind(&mut screen, "claude", compact);
             assert_eq!(
-                screen.get_pane_info(PANE).unwrap().agent,
+                screen.get_pane_info(PANE).unwrap().process.agent,
                 Some(before.clone())
             );
             assert!(!reported_lifecycle(&screen, "claude", "conversation"));
@@ -2316,7 +2328,13 @@ fn claude_active_turn_compaction_does_not_finish_a_pending_prompt() {
         report_kind(&mut screen, "claude", compact);
         assert!(replies(&messages, CLIENT).is_empty());
         assert_eq!(
-            screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+            screen
+                .get_pane_info(PANE)
+                .unwrap()
+                .process
+                .agent
+                .unwrap()
+                .state,
             AgentState::Busy
         );
     }
@@ -2436,8 +2454,8 @@ fn exit_wait_survives_session_end_until_exit_timeout_replacement_or_closure() {
         report(&mut screen, hook("SessionEnd"));
         assert!(replies(&messages, CLIENT).is_empty());
         let info = screen.get_pane_info(PANE).unwrap();
-        assert!(info.agent.is_none());
-        assert!(!info.exited);
+        assert!(info.process.agent.is_none());
+        assert!(!info.process.exited);
         assert!(screen
             .agents
             .agent_control_deadline_at(std::time::Instant::now())
@@ -2455,8 +2473,8 @@ fn exit_wait_survives_session_end_until_exit_timeout_replacement_or_closure() {
                     },
                 );
                 let info = screen.get_pane_info(PANE).unwrap();
-                assert!(info.exited);
-                assert!(info.agent.is_none());
+                assert!(info.process.exited);
+                assert!(info.process.agent.is_none());
             },
             AgentOutcome::TimedOut => {
                 screen.refresh_agent_controls_at(due);
@@ -2527,6 +2545,7 @@ fn exit_wait_ignores_worker_clear_reports_but_not_unrelated_parent_clears() {
                 screen
                     .get_pane_info(PANE)
                     .unwrap()
+                    .process
                     .agent
                     .unwrap()
                     .session_id
@@ -2540,7 +2559,7 @@ fn exit_wait_ignores_worker_clear_reports_but_not_unrelated_parent_clears() {
             AgentOutcome::TargetChanged,
             "{unrelated}"
         );
-        assert!(screen.get_pane_info(PANE).unwrap().agent.is_none());
+        assert!(screen.get_pane_info(PANE).unwrap().process.agent.is_none());
     }
 }
 
@@ -3017,7 +3036,7 @@ fn cli_clear_restores_readiness_and_allows_the_next_prompt() {
             replies(&messages, CLIENT)[0].outcome,
             AgentOutcome::TargetChanged
         );
-        assert!(screen.get_pane_info(PANE).unwrap().agent.is_none());
+        assert!(screen.get_pane_info(PANE).unwrap().process.agent.is_none());
         assert!(screen
             .agents
             .agent_control_deadline_at(std::time::Instant::now())
@@ -3632,7 +3651,13 @@ fn claude_permission_notification_waits_even_in_auto_mode() {
                     },
                 );
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                    screen
+                        .get_pane_info(PANE)
+                        .unwrap()
+                        .process
+                        .agent
+                        .unwrap()
+                        .state,
                     AgentState::Busy
                 );
             }
@@ -3647,13 +3672,13 @@ fn claude_permission_notification_waits_even_in_auto_mode() {
                         ..hook("Notification")
                     },
                 );
-                let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+                let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(agent.state, AgentState::Waiting);
                 assert_eq!(agent.waiting_on.as_deref(), Some("Allow Bash?"));
                 assert!(agent.wait_needs_a_person);
             }
             report_kind(&mut screen, "claude", hook("PostToolUse"));
-            let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             assert_eq!(agent.state, AgentState::Busy);
             assert_eq!(agent.waiting_on, None);
         }
@@ -3721,7 +3746,7 @@ fn claude_permission_enter_clears_wait_before_tool_completion_in_every_placement
             );
             for _ in 0..2 {
                 report_kind(&mut screen, "claude", claude_permission_prompt());
-                let waiting = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+                let waiting = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(
                     waiting.state,
                     AgentState::Waiting,
@@ -3736,7 +3761,7 @@ fn claude_permission_enter_clears_wait_before_tool_completion_in_every_placement
                 ] {
                     permission_key(&mut screen, key, cli);
                     assert_eq!(
-                        screen.get_pane_info(PANE).unwrap().agent,
+                        screen.get_pane_info(PANE).unwrap().process.agent,
                         Some(waiting.clone())
                     );
                 }
@@ -3746,12 +3771,15 @@ fn claude_permission_enter_clears_wait_before_tool_completion_in_every_placement
                     .paste_to_pane_id(b"yes\r\n".to_vec(), PANE, None, None)
                     .unwrap();
                 screen.refresh_agent_controls();
-                assert_eq!(screen.get_pane_info(PANE).unwrap().agent, Some(waiting));
+                assert_eq!(
+                    screen.get_pane_info(PANE).unwrap().process.agent,
+                    Some(waiting)
+                );
                 plugins.try_iter().for_each(drop);
                 finish_paste(&writes);
                 permission_key(&mut screen, KeyWithModifier::new(BareKey::Enter), cli);
                 assert_eq!(finish_paste(&writes), b"\r");
-                let busy = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+                let busy = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(busy.state, AgentState::Busy);
                 assert_eq!(busy.waiting_on, None);
                 assert_eq!(busy.detail, None);
@@ -3760,18 +3788,30 @@ fn claude_permission_enter_clears_wait_before_tool_completion_in_every_placement
                     let PluginInstruction::Update(updates) = instruction else { return false };
                     updates.into_iter().any(|(_, _, event)| {
                         matches!(event, Event::PaneUpdate(manifest) if manifest.panes.values().flatten()
-                            .any(|pane| pane.id == PANE && pane.agent.as_ref() == Some(&busy)))
+                            .any(|pane| pane.id == PANE && pane.process.agent.as_ref() == Some(&busy)))
                     })
                 }));
                 report_kind(&mut screen, "claude", hook("PostToolUse"));
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                    screen
+                        .get_pane_info(PANE)
+                        .unwrap()
+                        .process
+                        .agent
+                        .unwrap()
+                        .state,
                     AgentState::Busy
                 );
             }
             report_kind(&mut screen, "claude", hook("Stop"));
             assert_eq!(
-                screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                screen
+                    .get_pane_info(PANE)
+                    .unwrap()
+                    .process
+                    .agent
+                    .unwrap()
+                    .state,
                 AgentState::Idle
             );
             assert!(replies(&messages, CLIENT)
@@ -3811,16 +3851,16 @@ fn claude_permission_enter_ignores_other_waits_and_replaced_conversations() {
             replacement.session_id = "new-conversation".into();
         }
         if case == "direct" {
-            let agent = screen.get_pane_info(PANE).unwrap().agent;
+            let agent = screen.get_pane_info(PANE).unwrap().process.agent;
             crate::screen::apply_pane_agent_report(&mut screen, PANE, agent).unwrap();
         } else {
             report_kind(&mut screen, kind, replacement);
         }
-        let waiting = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let waiting = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         assert_eq!(waiting.state, AgentState::Waiting, "{case}");
         permission_key(&mut screen, KeyWithModifier::new(BareKey::Enter), true);
         assert_eq!(
-            screen.get_pane_info(PANE).unwrap().agent,
+            screen.get_pane_info(PANE).unwrap().process.agent,
             Some(waiting),
             "{case}"
         );
@@ -3845,9 +3885,9 @@ fn claude_permission_enter_preserves_unrelated_worker_waits() {
         if !worker_first {
             report_kind(&mut screen, "claude", worker.clone());
         }
-        let waiting = screen.get_pane_info(PANE).unwrap().agent;
+        let waiting = screen.get_pane_info(PANE).unwrap().process.agent;
         permission_key(&mut screen, KeyWithModifier::new(BareKey::Enter), true);
-        assert_eq!(screen.get_pane_info(PANE).unwrap().agent, waiting);
+        assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
         report_kind(
             &mut screen,
             "claude",
@@ -3856,7 +3896,7 @@ fn claude_permission_enter_preserves_unrelated_worker_waits() {
                 ..worker
             },
         );
-        let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         assert_eq!(agent.state, AgentState::Busy);
         assert_eq!(agent.waiting_on, None);
         assert!(!agent.wait_needs_a_person);
@@ -3868,7 +3908,7 @@ fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
     let (mut screen, _, writes) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", claude_permission_prompt());
-    let waiting = screen.get_pane_info(PANE).unwrap().agent;
+    let waiting = screen.get_pane_info(PANE).unwrap().process.agent;
     screen
         .tab_containing_pane_mut(PANE)
         .unwrap()
@@ -3880,7 +3920,7 @@ fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
     finish_paste(&writes);
     permission_key(&mut screen, KeyWithModifier::new(BareKey::Enter), false);
     assert!(finish_paste(&writes).is_empty());
-    assert_eq!(screen.get_pane_info(PANE).unwrap().agent, waiting);
+    assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
     screen
         .tab_containing_pane_mut(PANE)
         .unwrap()
@@ -3904,20 +3944,26 @@ fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
         )
         .unwrap();
     screen.refresh_agent_controls();
-    assert_eq!(screen.get_pane_info(PANE).unwrap().agent, waiting);
+    assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
     let moved = screen
         .break_multiple_panes_to_tab_with_id(vec![PANE], TabId::new(1), false, CLIENT)
         .unwrap();
     assert!(moved.succeeded());
     screen.refresh_agent_controls();
-    assert_eq!(screen.get_pane_info(PANE).unwrap().agent, waiting);
+    assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
     permission_key(&mut screen, KeyWithModifier::new(BareKey::Enter), true);
     assert_eq!(
-        screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+        screen
+            .get_pane_info(PANE)
+            .unwrap()
+            .process
+            .agent
+            .unwrap()
+            .state,
         AgentState::Busy
     );
     report_kind(&mut screen, "claude", claude_permission_prompt());
-    let waiting = screen.get_pane_info(PANE).unwrap().agent;
+    let waiting = screen.get_pane_info(PANE).unwrap().process.agent;
     drop(writes);
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
     tab.senders.should_silently_fail = false;
@@ -3926,7 +3972,7 @@ fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
         .is_err());
     tab.senders.should_silently_fail = true;
     screen.refresh_agent_controls();
-    assert_eq!(screen.get_pane_info(PANE).unwrap().agent, waiting);
+    assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
     screen.close_pane_explicitly(PANE, None);
 }
 
@@ -3973,7 +4019,7 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
             if parent_state == AgentState::Busy {
                 report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
             }
-            let parent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let parent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             let reminder = HookEvent {
                 notification_type: Some("worker_permission_prompt".into()),
                 message: Some("A teammate needs permission".into()),
@@ -3983,7 +4029,7 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
             for _ in 0..2 {
                 report_kind(&mut screen, "claude", reminder.clone());
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent,
+                    screen.get_pane_info(PANE).unwrap().process.agent,
                     Some(parent.clone())
                 );
             }
@@ -3994,7 +4040,7 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
             };
             report_kind(&mut screen, "claude", worker.clone());
             assert_eq!(
-                screen.get_pane_info(PANE).unwrap().agent,
+                screen.get_pane_info(PANE).unwrap().process.agent,
                 Some(parent.clone())
             );
 
@@ -4005,7 +4051,7 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                 worker.permission_mode = Some(mode.into());
                 report_kind(&mut screen, "claude", worker.clone());
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent,
+                    screen.get_pane_info(PANE).unwrap().process.agent,
                     Some(parent.clone())
                 );
             }
@@ -4016,14 +4062,17 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
                 report_kind(&mut screen, "claude", worker.clone());
                 worker.hook_event_name = "PermissionRequest".into();
                 report_kind(&mut screen, "claude", worker.clone());
-                let waiting = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+                let waiting = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(waiting.state, AgentState::Waiting);
                 report_kind(&mut screen, "claude", reminder.clone());
-                assert_eq!(screen.get_pane_info(PANE).unwrap().agent, Some(waiting));
+                assert_eq!(
+                    screen.get_pane_info(PANE).unwrap().process.agent,
+                    Some(waiting)
+                );
                 worker.hook_event_name = "PostToolUse".into();
                 report_kind(&mut screen, "claude", worker.clone());
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent,
+                    screen.get_pane_info(PANE).unwrap().process.agent,
                     Some(parent.clone())
                 );
             }
@@ -4032,12 +4081,21 @@ fn claude_worker_permission_reminders_preserve_parent_state_and_worker_waits() {
             report_kind(&mut screen, "claude", worker.clone());
             report_kind(&mut screen, "claude", reminder);
             assert_eq!(
-                screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                screen
+                    .get_pane_info(PANE)
+                    .unwrap()
+                    .process
+                    .agent
+                    .unwrap()
+                    .state,
                 AgentState::Waiting
             );
             worker.hook_event_name = "ElicitationResult".into();
             report_kind(&mut screen, "claude", worker);
-            assert_eq!(screen.get_pane_info(PANE).unwrap().agent, Some(parent));
+            assert_eq!(
+                screen.get_pane_info(PANE).unwrap().process.agent,
+                Some(parent)
+            );
             assert!(replies(&messages, CLIENT).is_empty());
         }
     }
@@ -4060,7 +4118,7 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
                 worker.tool_name = Some("AskUserQuestion".into());
                 worker.cwd = Some("/worker".into());
                 report(&mut screen, worker);
-                let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+                let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 assert_eq!(agent.state, AgentState::Waiting);
                 assert_eq!(agent.session_id.as_deref(), Some("conversation"));
                 assert_ne!(agent.cwd.as_deref(), Some("/worker"));
@@ -4090,7 +4148,13 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
                 worker.agent_id = Some(id.into());
                 report(&mut screen, worker);
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                    screen
+                        .get_pane_info(PANE)
+                        .unwrap()
+                        .process
+                        .agent
+                        .unwrap()
+                        .state,
                     expected
                 );
             }
@@ -4107,7 +4171,13 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
             automatic.approvals_reviewer = Some("auto_review".into());
             report(&mut screen, automatic);
             assert_eq!(
-                screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+                screen
+                    .get_pane_info(PANE)
+                    .unwrap()
+                    .process
+                    .agent
+                    .unwrap()
+                    .state,
                 AgentState::Idle
             );
         }
@@ -4459,7 +4529,13 @@ fn interrupted_recovery_of_a_waiting_agent_requires_input_after_its_last_report(
     let mut permission = permission_wait("claude");
     permission.tool_name = Some("Bash".into());
     report_kind(&mut screen, "claude", permission);
-    let state = screen.get_pane_info(PANE).unwrap().agent.unwrap().state;
+    let state = screen
+        .get_pane_info(PANE)
+        .unwrap()
+        .process
+        .agent
+        .unwrap()
+        .state;
     assert_eq!(state, AgentState::Waiting);
     // A dialog nobody acted on is quiet, however long it waits.
     recover_after_quiet(&mut screen, interrupted_recover());
@@ -4791,7 +4867,7 @@ fn duplicate_bootstrap_cannot_overwrite_provider_state_or_an_acknowledged_prompt
             report(&mut screen, permission);
             replies(&messages, CLIENT);
         }
-        let parent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let parent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         assert_eq!(
             parent.state,
             if waiting {
@@ -4805,7 +4881,10 @@ fn duplicate_bootstrap_cannot_overwrite_provider_state_or_an_acknowledged_prompt
         let mut bootstrap = hook("SessionStart");
         bootstrap.codex_hooks_ready = Some(true);
         report(&mut screen, bootstrap);
-        assert_eq!(screen.get_pane_info(PANE).unwrap().agent.unwrap(), parent);
+        assert_eq!(
+            screen.get_pane_info(PANE).unwrap().process.agent.unwrap(),
+            parent
+        );
         assert!(replies(&messages, CLIENT).is_empty());
         assert!(plugins
             .try_iter()
@@ -5072,7 +5151,7 @@ fn claude_blocking_stop_and_stale_confirmations_cannot_finish_a_prompt() {
         stop.prompt_id = None;
         stop.last_assistant_message = Some("FIRST. BLOCKME".into());
         // Replay an old installed reporter's Idle state.
-        let mut old_idle = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut old_idle = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         old_idle.state = AgentState::Idle;
         report_state(
             &mut screen,
@@ -5544,7 +5623,7 @@ fn background_work_is_reported_and_an_idle_wait_returns_its_final_answer() {
             ("second", "agent", "SUB=sub", false),
         ] {
             report_kind(&mut screen, "claude", task_notification(prompt_id, &[task]));
-            let busy = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let busy = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             assert_eq!(busy.state, AgentState::Busy);
             // Claude's own Stop is not the transcript confirmation.
             report_kind(
@@ -5580,7 +5659,13 @@ fn background_work_is_reported_and_an_idle_wait_returns_its_final_answer() {
             task_notification("second", &["agent"]),
         );
         assert_eq!(
-            screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+            screen
+                .get_pane_info(PANE)
+                .unwrap()
+                .process
+                .agent
+                .unwrap()
+                .state,
             AgentState::Idle
         );
         screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
@@ -6169,12 +6254,15 @@ fn muse_bootstrap_cannot_overwrite_provider_state() {
     report_kind(&mut screen, "muse", hook("SessionStart"));
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     report_kind(&mut screen, "muse", hook("UserPromptSubmit"));
-    let parent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    let parent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     assert_eq!(parent.state, AgentState::Busy);
     let (to_plugin, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
     report_kind(&mut screen, "muse", muse_bootstrap(true));
-    assert_eq!(screen.get_pane_info(PANE).unwrap().agent.unwrap(), parent);
+    assert_eq!(
+        screen.get_pane_info(PANE).unwrap().process.agent.unwrap(),
+        parent
+    );
     assert!(replies(&messages, CLIENT).is_empty());
     assert!(plugins
         .try_iter()
@@ -6328,7 +6416,7 @@ fn agy_blocking_stop_and_continuation_cannot_finish_a_prompt() {
         stop.prompt_id = None;
         stop.last_assistant_message = Some("FIRST. BLOCKME".into());
         // Replay an old installed reporter's Idle state.
-        let mut old_idle = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut old_idle = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         old_idle.state = AgentState::Idle;
         report_state(
             &mut screen,
@@ -6997,6 +7085,7 @@ fn a_codex_plan_prompt_keeps_the_turn_complete_and_the_next_hook_clears_waiting(
     assert!(screen
         .get_pane_info(PANE)
         .unwrap()
+        .process
         .agent
         .unwrap()
         .is_waiting_on_a_person());
@@ -7008,7 +7097,7 @@ fn a_codex_plan_prompt_keeps_the_turn_complete_and_the_next_hook_clears_waiting(
             ..hook("UserPromptSubmit")
         },
     );
-    let agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    let agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     assert_eq!(agent.state, AgentState::Busy);
     assert_eq!(agent.waiting_on, None);
     assert!(replies(&messages, CLIENT).is_empty());
@@ -8811,7 +8900,7 @@ fn first_derived_run_id_binding_before_or_during_prompt_preparation_delivers() {
         for binding in ["before", "marker", "clearing"] {
             let (mut screen, messages, writes) = setup(kind);
             report_kind(&mut screen, kind, hook("SessionStart"));
-            let original = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let original = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             assert_eq!(original.run_id, None);
             let mut bound = original.clone();
             bound.run_id = Some(format!("{kind}:conversation"));
@@ -8897,7 +8986,7 @@ fn prompt_preparation_pins_identity_and_retains_unsent_failures() {
             ] {
                 let (mut screen, messages, writes) = setup(kind);
                 report_kind(&mut screen, kind, hook("SessionStart"));
-                let mut original = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+                let mut original = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
                 if matches!(change, "replacement" | "removal") {
                     original.run_id = Some(format!("{kind}:conversation"));
                 }
@@ -8989,7 +9078,7 @@ fn accepted_derived_run_id_is_pinned_for_later_stages() {
         for change in ["replacement", "removal"] {
             let (mut screen, messages, writes) = setup(kind);
             report_kind(&mut screen, kind, hook("SessionStart"));
-            let original = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+            let original = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             assert_eq!(original.run_id, None);
             let now = Instant::now();
             screen.agent_control_at(
@@ -9455,7 +9544,7 @@ fn agent_hide_rejects_the_last_selectable_pane_before_settlement() {
                     }
                     screen.settle_tabs().unwrap();
                     let info = screen.get_pane_info(PANE).unwrap();
-                    assert!(!info.is_suppressed && !info.exited);
+                    assert!(!info.focus.is_suppressed && !info.process.exited);
                     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(0));
                     assert_eq!(
                         screen.core.tabs[&TabId::new(0)].get_active_pane_id(CLIENT),
@@ -9539,8 +9628,8 @@ fn agent_hide_with_another_selectable_pane_survives_settlement() {
                 );
                 screen.settle_tabs().unwrap();
                 let info = screen.get_pane_info(PANE).unwrap();
-                assert!(info.is_suppressed && !info.exited);
-                assert!(info.agent.is_some());
+                assert!(info.focus.is_suppressed && !info.process.exited);
+                assert!(info.process.agent.is_some());
                 assert_eq!(screen.tab_id_containing_pane(PANE), Some(TabId::new(0)));
                 assert_eq!(screen.core.active_tab_ids[&CLIENT], destination_tab);
                 assert_eq!(
@@ -9614,7 +9703,7 @@ fn agent_show_restores_an_overlay_hidden_through_the_screen_instruction() {
         None,
     ));
     let before = pane_info();
-    assert!(!before.is_suppressed);
+    assert!(!before.focus.is_suppressed);
     let focus = focused_pane();
     assert_eq!(
         focus,
@@ -9624,7 +9713,7 @@ fn agent_show_restores_an_overlay_hidden_through_the_screen_instruction() {
         }
     );
     send(ScreenInstruction::SuppressPane(PANE, CLIENT));
-    assert!(pane_info().is_suppressed);
+    assert!(pane_info().focus.is_suppressed);
 
     let (tx, rx) = std::sync::mpsc::channel();
     send(ScreenInstruction::AgentControlReply(
@@ -9709,7 +9798,7 @@ fn agent_show_rejects_hidden_modals_without_changing_client_focus_or_tabs() {
                 assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
             }
             let before = screen.get_pane_info(PANE).unwrap();
-            assert_eq!(before.is_suppressed, hidden);
+            assert_eq!(before.focus.is_suppressed, hidden);
             let placement = screen
                 .tab_containing_pane(PANE)
                 .unwrap()
@@ -9853,8 +9942,8 @@ fn agent_hide_retained_multipane_requires_a_destination_outside_its_container() 
             assert_eq!(tab.multipane_info(PANE), Some(container.clone()));
             for child in children {
                 let info = tab.get_pane_info(child).unwrap();
-                assert_eq!(info.is_suppressed, hidden, "{destination}: {child}");
-                assert!(!info.exited);
+                assert_eq!(info.focus.is_suppressed, hidden, "{destination}: {child}");
+                assert!(!info.process.exited);
                 assert_eq!(tab.overlay_placement_for(child), Some(placement.clone()));
             }
             assert_eq!(screen.core.active_tab_ids[&CLIENT], destination_tab);
@@ -9932,9 +10021,12 @@ fn agent_hide_checks_the_stack_sibling_that_suppression_will_promote() {
                 );
                 screen.settle_tabs().unwrap();
                 let tab = screen.tab_containing_pane(PANE).unwrap();
-                assert_eq!(tab.get_pane_info(PANE).unwrap().is_suppressed, selectable);
                 assert_eq!(
-                    tab.get_pane_info(promoted).unwrap().is_suppressed,
+                    tab.get_pane_info(PANE).unwrap().focus.is_suppressed,
+                    selectable
+                );
+                assert_eq!(
+                    tab.get_pane_info(promoted).unwrap().focus.is_suppressed,
                     !selectable
                 );
                 assert_eq!(
@@ -9966,7 +10058,7 @@ fn agent_hide_already_suppressed_without_a_selectable_destination_is_idempotent(
     ] {
         screen.agent_control(visibility(true, Some(conversation)), CLIENT);
         assert_eq!(replies(&messages, CLIENT)[0].outcome, outcome);
-        assert!(screen.get_pane_info(PANE).unwrap().is_suppressed);
+        assert!(screen.get_pane_info(PANE).unwrap().focus.is_suppressed);
     }
 }
 
@@ -9986,20 +10078,23 @@ fn agent_show_hide_preserve_focus_and_validate_live_and_held_conversations() {
             new_tab(&mut screen, 9, TabId::new(1));
             let active_tabs = screen.core.active_tab_ids.clone();
             for suppressed in [true, true, false, false, true] {
-                let before = screen.get_pane_info(PANE).unwrap().is_suppressed;
+                let before = screen.get_pane_info(PANE).unwrap().focus.is_suppressed;
                 screen.agent_control(visibility(suppressed, Some("other")), CLIENT);
                 assert_eq!(
                     replies(&messages, CLIENT)[0].outcome,
                     AgentOutcome::TargetChanged
                 );
-                assert_eq!(screen.get_pane_info(PANE).unwrap().is_suppressed, before);
+                assert_eq!(
+                    screen.get_pane_info(PANE).unwrap().focus.is_suppressed,
+                    before
+                );
                 let focus = screen.core.tabs[&TabId::new(1)].get_active_pane_id(CLIENT);
                 screen.agent_control(visibility(suppressed, Some("conversation")), CLIENT);
                 let response = replies(&messages, CLIENT).pop().unwrap();
                 assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
                 let info = screen.get_pane_info(PANE).unwrap();
-                assert_eq!(info.is_suppressed, suppressed);
-                assert!(!info.is_floating);
+                assert_eq!(info.focus.is_suppressed, suppressed);
+                assert!(!info.focus.is_floating);
                 assert_eq!(screen.tab_id_containing_pane(PANE), Some(TabId::new(0)));
                 assert_eq!(screen.core.active_tab_ids, active_tabs);
                 assert_eq!(
@@ -10062,7 +10157,7 @@ fn agent_show_rejects_suppressed_pane_tabs_without_changing_ownership() {
             tab.select_pane_tab(info.id, 0, CLIENT).unwrap();
             tab.suppress_pane(PANE, None);
         }
-        assert!(tab.get_pane_info(PANE).unwrap().is_suppressed);
+        assert!(tab.get_pane_info(PANE).unwrap().focus.is_suppressed);
         let before = tab.pane_tabs_info(info.id).unwrap();
         let focus = tab.get_active_pane_id(CLIENT);
         let active_tabs = screen.core.active_tab_ids.clone();
@@ -10090,7 +10185,7 @@ fn agent_show_rejects_suppressed_pane_tabs_without_changing_ownership() {
         tab.select_pane_tab(info.id, 0, CLIENT).unwrap();
         assert_eq!(tab.pane_tabs_info(info.id).unwrap().pane_id, PANE);
         if !hide_group {
-            assert!(!tab.get_pane_info(PANE).unwrap().is_suppressed);
+            assert!(!tab.get_pane_info(PANE).unwrap().focus.is_suppressed);
             for _ in 0..2 {
                 screen.agent_control(visibility(false, None), CLIENT);
                 assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
@@ -10131,7 +10226,7 @@ fn agent_show_rejects_hidden_stack_members_without_changing_client_focus() {
             .unwrap();
     }
     assert!(tab.pane_is_hidden_stack_list_member(&PANE));
-    assert!(tab.get_pane_info(PANE).unwrap().is_suppressed);
+    assert!(tab.get_pane_info(PANE).unwrap().focus.is_suppressed);
 
     screen.agent_control(visibility(false, Some("conversation")), CLIENT);
     let response = replies(&messages, CLIENT).pop().unwrap();
@@ -10142,7 +10237,7 @@ fn agent_show_rejects_hidden_stack_members_without_changing_client_focus() {
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
     assert!(tab.pane_is_hidden_stack_list_member(&PANE));
     assert!(tab.pane_is_stack_list_member(&visible));
-    assert!(!tab.get_pane_info(visible).unwrap().is_suppressed);
+    assert!(!tab.get_pane_info(visible).unwrap().focus.is_suppressed);
     for client in [CLIENT, other] {
         assert_eq!(tab.get_active_pane_id(client), Some(visible));
     }
@@ -10190,13 +10285,13 @@ fn agent_show_without_room_keeps_the_running_pane_suppressed() {
     assert!(response.message.unwrap().contains("no room"));
     assert!(response.agents[0].is_suppressed);
     assert!(response.agents[0].ready);
-    assert!(!screen.get_pane_info(PANE).unwrap().exited);
+    assert!(!screen.get_pane_info(PANE).unwrap().process.exited);
     screen
         .resize_to_screen(Size { cols: 80, rows: 24 })
         .unwrap();
     screen.agent_control(visibility(false, None), CLIENT);
     assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Ok);
-    assert!(!screen.get_pane_info(PANE).unwrap().is_suppressed);
+    assert!(!screen.get_pane_info(PANE).unwrap().focus.is_suppressed);
 }
 
 #[test]
@@ -10276,7 +10371,7 @@ fn suppressed_agents_support_status_list_prompts_reads_keys_recovery_and_restart
         let response = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(response.outcome, AgentOutcome::Ok, "{response:?}");
         assert_eq!(response.restarted.unwrap().pane_id, PANE);
-        assert!(screen.get_pane_info(PANE).unwrap().is_suppressed);
+        assert!(screen.get_pane_info(PANE).unwrap().focus.is_suppressed);
     }
 }
 
@@ -10284,7 +10379,12 @@ fn suppressed_agents_support_status_list_prompts_reads_keys_recovery_and_restart
 fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates() {
     let (mut screen, _, _) = setup("codex");
     report(&mut screen, hook("SessionStart"));
-    let first = screen.get_pane_info(PANE).unwrap().last_hook_at_ms.unwrap();
+    let first = screen
+        .get_pane_info(PANE)
+        .unwrap()
+        .process
+        .last_hook_at_ms
+        .unwrap();
     for name in [
         "UserPromptSubmit",
         "UserPromptSubmit",
@@ -10297,7 +10397,7 @@ fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates(
         });
         report(&mut screen, hook(name));
         let info = screen.get_pane_info(PANE).unwrap();
-        let at = info.last_hook_at_ms.unwrap();
+        let at = info.process.last_hook_at_ms.unwrap();
         assert!(at >= first);
         let cached = screen.core.peer_sessions_cache[&screen.core.session_name]
             .panes
@@ -10306,9 +10406,9 @@ fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates(
             .flatten()
             .find(|pane| pane.id == PANE)
             .unwrap();
-        assert_eq!(cached.last_hook_at_ms, Some(at));
+        assert_eq!(cached.process.last_hook_at_ms, Some(at));
     }
-    let at = screen.get_pane_info(PANE).unwrap().last_hook_at_ms;
+    let at = screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms;
     report(
         &mut screen,
         HookEvent {
@@ -10325,19 +10425,29 @@ fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates(
         .handle_pty_bytes(TerminalId::new(7), b"ordinary output".to_vec())
         .unwrap();
     screen.render().unwrap();
-    assert_eq!(screen.get_pane_info(PANE).unwrap().last_hook_at_ms, at);
-    let mut replacement = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    assert_eq!(
+        screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms,
+        at
+    );
+    let mut replacement = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     replacement.session_id = Some("replacement".into());
     crate::screen::apply_pane_agent_report(&mut screen, PANE, Some(replacement)).unwrap();
-    assert_eq!(screen.get_pane_info(PANE).unwrap().last_hook_at_ms, None);
+    assert_eq!(
+        screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms,
+        None
+    );
     report(&mut screen, hook("PreCompact"));
     assert!(screen
         .get_pane_info(PANE)
         .unwrap()
+        .process
         .last_hook_at_ms
         .is_some());
     crate::screen::apply_pane_agent_report(&mut screen, PANE, None).unwrap();
-    assert_eq!(screen.get_pane_info(PANE).unwrap().last_hook_at_ms, None);
+    assert_eq!(
+        screen.get_pane_info(PANE).unwrap().process.last_hook_at_ms,
+        None
+    );
 }
 
 #[test]
@@ -10375,7 +10485,7 @@ fn hook_flash_includes_all_title_states_but_excludes_replay_ignored_and_mismatch
     for state in [AgentState::Idle, AgentState::Waiting, AgentState::Exited] {
         let (mut screen, _, _) = setup("codex");
         report(&mut screen, hook("UserPromptSubmit"));
-        let mut agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         agent.state = state;
         report_state(
             &mut screen,
@@ -10431,7 +10541,7 @@ fn hook_flash_is_cleared_on_replacement_clear_and_pane_removal() {
         screen.core.pinned_now = Some(Instant::now());
         report(&mut screen, hook("UserPromptSubmit"));
         assert!(screen.agents.flash_panes().next().is_some());
-        let mut agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         match change {
             "kind" => agent.kind = "claude".into(),
             "session" => agent.session_id = Some("replacement".into()),
@@ -10463,7 +10573,7 @@ fn hook_flash_clearing_hook_flashes_only_remaining_title_and_expires() {
     report(&mut screen, hook("UserPromptSubmit"));
     report(&mut screen, hook("SessionEnd"));
     let pane = screen.get_pane_info(PANE).unwrap();
-    assert!(pane.agent.is_none());
+    assert!(pane.process.agent.is_none());
     assert!(screen.agents.pane_title_hook_is_flashing(&pane, start));
     assert!(!screen.agents.agent_hook_is_flashing(&pane, start));
     assert!(screen.pane_title_hook_flashes_are_visible(start));
@@ -10685,7 +10795,7 @@ fn hook_flash_idle_hooks_restart_title_deadline_without_arming_palette() {
             AgentReportState::Unchanged,
         );
         let pane = screen.get_pane_info(PANE).unwrap();
-        assert_eq!(pane.agent.as_ref().unwrap().state, AgentState::Idle);
+        assert_eq!(pane.process.agent.as_ref().unwrap().state, AgentState::Idle);
         assert!(screen
             .agents
             .pane_title_hook_is_flashing(&pane, now + Duration::from_millis(149)));
@@ -10694,7 +10804,7 @@ fn hook_flash_idle_hooks_restart_title_deadline_without_arming_palette() {
             .pane_title_hook_is_flashing(&pane, now + Duration::from_millis(150)));
         assert!(!screen.agents.agent_hook_is_flashing(&pane, now));
     }
-    let mut agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    let mut agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     agent.state = AgentState::Busy;
     crate::screen::apply_pane_agent_report(&mut screen, PANE, Some(agent)).unwrap();
     let pane = screen.get_pane_info(PANE).unwrap();
@@ -10714,7 +10824,7 @@ fn hook_flash_idle_hooks_restart_title_deadline_without_arming_palette() {
         .agents
         .agent_hook_is_flashing(&screen.get_pane_info(PANE).unwrap(), screen.frame_now()));
     for state in [AgentState::Idle, AgentState::Busy] {
-        let mut agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         agent.state = state;
         crate::screen::apply_pane_agent_report(&mut screen, PANE, Some(agent)).unwrap();
         let pane = screen.get_pane_info(PANE).unwrap();
@@ -11029,7 +11139,7 @@ fn claude_background_and_notifications_publish_aggregate_activity_without_idle_e
             let PluginInstruction::Update(updates) = instruction else { return true };
             updates.into_iter().all(|(_, _, event)| {
                 !matches!(event, Event::PaneUpdate(manifest) if manifest.panes.values().flatten()
-                    .any(|pane| pane.id == PANE && pane.agent.as_ref().is_some_and(|a| a.state == AgentState::Idle)))
+                    .any(|pane| pane.id == PANE && pane.process.agent.as_ref().is_some_and(|a| a.state == AgentState::Idle)))
             })
         }), "parent completion must never publish an idle pane while work remains");
         screen.agent_control(wait(AgentState::Idle), CLIENT);
@@ -12003,7 +12113,7 @@ fn claude_background_permission_approval_restores_completed_parent_and_finishes_
                             .values()
                             .flatten()
                             .find(|pane| pane.id == PANE)
-                            .and_then(|pane| pane.agent.as_ref().map(|agent| agent.state))
+                            .and_then(|pane| pane.process.agent.as_ref().map(|agent| agent.state))
                     })
                     .collect();
                 assert!(published.contains(&AgentState::Waiting));
@@ -12033,7 +12143,7 @@ fn claude_background_permission_approval_restores_completed_parent_and_finishes_
                     let PluginInstruction::Update(updates) = instruction else { return false };
                     updates.into_iter().any(|(_, _, event)| {
                         matches!(event, Event::PaneUpdate(manifest) if manifest.panes.values().flatten()
-                            .any(|pane| pane.id == PANE && pane.agent.as_ref().is_some_and(|a| a.state == AgentState::Idle)))
+                            .any(|pane| pane.id == PANE && pane.process.agent.as_ref().is_some_and(|a| a.state == AgentState::Idle)))
                     })
                 }));
             }
@@ -12658,7 +12768,7 @@ fn canonical_binding_during_preparation_is_pinned_for_later_checks() {
             now,
         );
         finish_paste(&writes);
-        let mut agent = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         agent.run_id = Some("codex:conversation".into());
         screen
             .tab_containing_pane_mut(PANE)
@@ -13341,7 +13451,7 @@ fn controller_worker_stack_preserves_focused_member() {
                 screen.core.tabs[&tab_id].get_active_pane_id(CLIENT),
                 Some(expected)
             );
-            assert!(!screen.get_pane_info(expected).unwrap().is_suppressed);
+            assert!(!screen.get_pane_info(expected).unwrap().focus.is_suppressed);
             if list_mode {
                 assert!(!screen.core.tabs[&tab_id]
                     .get_pane_with_id(expected)
@@ -13688,12 +13798,15 @@ fn claude_queued_prompt_recovery_preserves_permission_wait_and_event_state() {
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     report_kind(&mut screen, "claude", claude_stop("prompt", "first", false));
     report_kind(&mut screen, "claude", claude_permission_prompt());
-    let before = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    let before = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     let revision = screen.core.tabs[&TabId::new(0)].agent_input_revision(PANE);
     let (sender, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
     report_kind(&mut screen, "claude", recovered_prompt("queued", "prompt"));
-    assert_eq!(screen.get_pane_info(PANE).unwrap().agent.unwrap(), before);
+    assert_eq!(
+        screen.get_pane_info(PANE).unwrap().process.agent.unwrap(),
+        before
+    );
     let tracking = screen.capture_agent_tracking(PANE).unwrap();
     let permission = tracking.permission_wait.unwrap();
     assert_eq!(permission.input_revision, revision);
@@ -15898,7 +16011,7 @@ fn claude_permission_overlay_keeps_the_bound_run_id() {
     for status in [Status::Inactive, Status::Active] {
         let mut screen = permission_setup();
         // The parent snapshot was captured from hook reports, which never carry a run id.
-        let mut bound = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+        let mut bound = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         bound.run_id = Some("claude:conversation".into());
         screen
             .tab_containing_pane_mut(PANE)
@@ -15912,6 +16025,7 @@ fn claude_permission_overlay_keeps_the_bound_run_id() {
             screen
                 .get_pane_info(PANE)
                 .unwrap()
+                .process
                 .agent
                 .unwrap()
                 .run_id
@@ -16210,7 +16324,7 @@ fn claude_permission_registry_preserves_native_enter_release_ownership() {
                     let PluginInstruction::Update(updates) = instruction else { return false };
                     updates.into_iter().any(|(_, _, event)| {
                         matches!(event, Event::PaneUpdate(manifest) if manifest.panes.values().flatten()
-                            .any(|pane| pane.id == PANE && pane.agent.as_ref() == Some(&released)))
+                            .any(|pane| pane.id == PANE && pane.process.agent.as_ref() == Some(&released)))
                     })
                 }));
                 // Presentation preservation must not retain ownership across replacement.
@@ -16484,7 +16598,7 @@ fn claude_permission_registry_recovery_passive_reports_preserve_cancellation() {
                 .iter()
                 .any(|event| matches!(event, Event::PaneUpdate(manifest)
                 if manifest.panes.values().flatten().any(|pane| pane.id == PANE
-                    && pane.agent.as_ref().is_some_and(|agent| agent.state == AgentState::Idle)))));
+                    && pane.process.agent.as_ref().is_some_and(|agent| agent.state == AgentState::Idle)))));
             assert_abandoned_permission_submission(&mut screen, &messages);
             assert!(
                 finish_paste(&writes).is_empty(),
@@ -16942,7 +17056,7 @@ pub(super) fn web_agents_snapshot(screen: &mut Screen) -> Vec<yinz_bus::web::Web
 pub(super) fn web_agents_reference(
     live: &yinz_bus::web::WebLiveAgent,
 ) -> yinz_bus::web::WebAgentRef {
-    let agent = live.pane.agent.as_ref().unwrap();
+    let agent = live.pane.process.agent.as_ref().unwrap();
     yinz_bus::web::WebAgentRef {
         id: live.peer_detail_id().unwrap_or_else(|| live.id.clone()),
         kind: agent.kind.clone(),
@@ -17076,7 +17190,7 @@ fn web_agents_close_checks_for_hidden_terminals_during_settlement() {
         );
         screen.settle_tabs().unwrap();
         assert!(screen.tab_containing_pane(PANE).is_some());
-        assert!(screen.get_pane_info(hidden).unwrap().is_suppressed);
+        assert!(screen.get_pane_info(hidden).unwrap().focus.is_suppressed);
         assert!(!pty.try_iter().any(|(instruction, _)| matches!(
             instruction,
             PtyInstruction::ClosePane(..) | PtyInstruction::CloseTab(..)
@@ -17086,7 +17200,7 @@ fn web_agents_close_checks_for_hidden_terminals_during_settlement() {
         manage_web_agent(&mut screen, &agent, WebManageAction::Close).unwrap();
         screen.settle_tabs().unwrap();
         assert!(screen.tab_containing_pane(PANE).is_none());
-        assert!(screen.get_pane_info(hidden).unwrap().is_suppressed);
+        assert!(screen.get_pane_info(hidden).unwrap().focus.is_suppressed);
     }
 }
 
@@ -17162,16 +17276,16 @@ fn web_agents_close_protects_plugin_panes_that_teardown_would_close() {
         assert_no_plugin_closes(&plugins, &[plugin]);
     };
 
-    assert!(screen.get_pane_info(plugin).unwrap().is_suppressed);
+    assert!(screen.get_pane_info(plugin).unwrap().focus.is_suppressed);
     assert_close_rejected(&mut screen);
-    assert!(screen.get_pane_info(plugin).unwrap().is_suppressed);
+    assert!(screen.get_pane_info(plugin).unwrap().focus.is_suppressed);
 
     let destination = TabId::new(1);
     new_tab(&mut screen, 8, destination);
     let tab = screen.tab_containing_pane_mut(plugin).unwrap();
     tab.unsuppress_pane(plugin, false);
     tab.set_pane_selectable(plugin, false);
-    assert!(!screen.get_pane_info(plugin).unwrap().is_suppressed);
+    assert!(!screen.get_pane_info(plugin).unwrap().focus.is_suppressed);
     assert_close_rejected(&mut screen);
     for target in [
         web_tab_destination(&screen, destination),
@@ -17200,7 +17314,7 @@ fn web_agents_close_protects_plugin_panes_that_teardown_would_close() {
     screen.settle_tabs().unwrap();
     assert!(screen.tab_containing_pane(PANE).is_none());
     assert_eq!(screen.tab_containing_pane(plugin).unwrap().id, destination);
-    assert!(screen.get_pane_info(plugin).unwrap().is_suppressed);
+    assert!(screen.get_pane_info(plugin).unwrap().focus.is_suppressed);
     assert!(!pty.try_iter().any(|(instruction, _)| match instruction {
         PtyInstruction::CloseTab(panes) => panes.contains(&plugin),
         PtyInstruction::ClosePane(pane, _) => pane == plugin,
@@ -17299,8 +17413,8 @@ fn web_agents_close_respects_overlay_lenders_and_their_restoration_chains() {
                 matches!(outcome, Err(WebFocusError::Unavailable(message)) if message.contains("other panes"))
             );
             assert_eq!(screen.tab_containing_pane(PANE).unwrap().id, source);
-            assert!(screen.get_pane_info(lender).unwrap().is_suppressed);
-            assert!(screen.get_pane_info(subject).unwrap().is_suppressed);
+            assert!(screen.get_pane_info(lender).unwrap().focus.is_suppressed);
+            assert!(screen.get_pane_info(subject).unwrap().focus.is_suppressed);
         } else {
             outcome.unwrap();
             screen.settle_tabs().unwrap();
@@ -17642,7 +17756,7 @@ fn web_agents_move_restores_the_pane_replaced_by_an_in_place_agent() {
             .get_pane_with_id(PANE)
             .unwrap()
             .current_geom();
-        assert!(screen.get_pane_info(original).unwrap().is_suppressed);
+        assert!(screen.get_pane_info(original).unwrap().focus.is_suppressed);
         let editor = PaneId::Terminal(TerminalId::new(99));
         if with_editor {
             screen
@@ -17762,7 +17876,7 @@ fn web_agents_move_inactive_floating_pane_tab_with_its_owner() {
         let tab = screen.tab_containing_pane(PANE).unwrap();
         assert!(tab.pane_id_is_floating(&owner));
         assert_eq!(tab.pane_tabs_info(container.id).unwrap(), container);
-        assert!(tab.get_pane_info(PANE).unwrap().is_suppressed);
+        assert!(tab.get_pane_info(PANE).unwrap().focus.is_suppressed);
     }
     let new_tab = screen.tab_id_containing_pane(PANE).unwrap();
     assert_ne!(new_tab, target);
@@ -17840,6 +17954,7 @@ fn web_agents_move_carries_the_inactive_terminals_queued_respawn() {
             screen.core.tabs[&landed]
                 .get_pane_info(PANE)
                 .unwrap()
+                .focus
                 .is_suppressed
         );
         assert!(!pty
@@ -17929,7 +18044,7 @@ fn web_agents_move_excludes_deferred_tab_closes() {
     screen.settle_tabs().unwrap();
     assert!(!screen.core.tabs.contains_key(&target));
     assert_eq!(screen.tab_id_containing_pane(PANE), Some(source));
-    assert!(screen.get_pane_info(PANE).unwrap().is_suppressed);
+    assert!(screen.get_pane_info(PANE).unwrap().focus.is_suppressed);
 }
 
 #[test]
@@ -18144,9 +18259,9 @@ fn web_agents_snapshot_uses_checkpoint_owner_and_checkout_host_independently() {
         .flatten()
         .find(|p| p.id == PANE)
         .unwrap();
-    pane.target = PaneTarget::ssh("builder").unwrap();
-    pane.host = Some("builder".into());
-    pane.agent.as_mut().unwrap().cwd = Some("/work/project".into());
+    pane.process.target = PaneTarget::ssh("builder").unwrap();
+    pane.process.host = Some("builder".into());
+    pane.process.agent.as_mut().unwrap().cwd = Some("/work/project".into());
 
     for host_id in [Some("publisher".into()), None] {
         peer.host_id = host_id.clone();
@@ -18504,6 +18619,7 @@ fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() 
             .flatten()
             .find(|pane| pane.id == PANE)
             .unwrap()
+            .process
             .agent
             .as_ref()
             .unwrap(),
@@ -18558,8 +18674,8 @@ fn web_agents_snapshot_includes_terminal_cwd_when_agent_omits_it() {
         .insert(TerminalId::new(7), "/work/source".into());
 
     let live = web_agents_snapshot(&mut screen).pop().unwrap();
-    assert_eq!(live.pane.agent.unwrap().cwd, None);
-    assert_eq!(live.pane.cwd.as_deref(), Some("/work/source"));
+    assert_eq!(live.pane.process.agent.unwrap().cwd, None);
+    assert_eq!(live.pane.process.cwd.as_deref(), Some("/work/source"));
 }
 
 #[test]
@@ -18572,7 +18688,7 @@ fn web_agents_snapshot_includes_floating_and_suppressed_panes() {
     );
     report(&mut screen, hook("SessionStart"));
     let floating = web_agents_snapshot(&mut screen).pop().unwrap();
-    assert!(floating.pane.is_floating);
+    assert!(floating.pane.focus.is_floating);
     assert_eq!(floating.tab_group.as_ref().unwrap().name, "Default");
     screen
         .tab_containing_pane_mut(PANE)
@@ -18849,7 +18965,7 @@ fn web_agents_focus_refuses_expired_peer_dispatch() {
         .flatten()
         .any(|message| matches!(message, ServerToClientMsg::SwitchSession { .. })));
     for pane in peer.panes.panes.values_mut().flatten() {
-        pane.is_selectable = false;
+        pane.focus.is_selectable = false;
     }
     screen
         .core
@@ -19376,7 +19492,7 @@ fn web_agents_guarded_read_keys_and_prompt_retry_use_existing_control_state_mach
     // original identity permits retrieving that retained failure, never a second preparation.
     let (mut screen, messages, writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
-    let original = screen.get_pane_info(PANE).unwrap().agent.unwrap();
+    let original = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
     let prompt = guarded(WebAgentAction::Prompt {
         text: "continue".into(),
         submission_id: "web-retry".into(),
@@ -19716,7 +19832,7 @@ fn issue85_session_end_freezes_completion_before_clearing_identity() {
         }
         replies(&messages, CLIENT);
         report_kind(&mut screen, "claude", issue85_sourced(hook("SessionEnd")));
-        assert!(screen.get_pane_info(PANE).unwrap().agent.is_none());
+        assert!(screen.get_pane_info(PANE).unwrap().process.agent.is_none());
         let eligible = matches!(case, "closed" | "held" | "tab");
         for stage in 0..3 {
             if stage == 1 {
@@ -19772,8 +19888,8 @@ fn issue85_hold_without_session_end_preserves_completion_through_pane_and_tab_cl
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
         let info = screen.get_pane_info(PANE).unwrap();
-        assert!(info.is_held && info.exited);
-        assert_eq!(info.agent.unwrap().state, AgentState::Exited);
+        assert!(info.process.is_held && info.process.exited);
+        assert_eq!(info.process.agent.unwrap().state, AgentState::Exited);
 
         for closed in [false, true] {
             if closed {
@@ -19855,7 +19971,13 @@ fn issue85_hold_without_session_end_preserves_completion_guards() {
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
         assert_eq!(
-            screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+            screen
+                .get_pane_info(PANE)
+                .unwrap()
+                .process
+                .agent
+                .unwrap()
+                .state,
             AgentState::Exited
         );
         if case == "replaced" {
@@ -20251,7 +20373,7 @@ fn issue85_indirect_explicit_close_retains_each_qualified_worker() {
         report_kind(&mut screen, "claude", issue85_answer(false));
         let original = replies(&messages, CLIENT).pop().unwrap();
         assert_eq!(original.outcome, AgentOutcome::Completed, "{composition}");
-        assert!(screen.get_pane_info(PANE).unwrap().agent.is_some());
+        assert!(screen.get_pane_info(PANE).unwrap().process.agent.is_some());
         if composition == "multipane" {
             screen
                 .tab_containing_pane_mut(target)
@@ -20719,7 +20841,7 @@ fn issue85_plugin_pane_tabs_close_case(selected: &str, state: &str) {
         ),
         _ => {},
     }
-    assert!(screen.get_pane_info(PANE).unwrap().agent.is_some());
+    assert!(screen.get_pane_info(PANE).unwrap().process.agent.is_some());
     if state == "qualified" {
         assert_eq!(original.as_ref().unwrap().outcome, AgentOutcome::Completed);
     }
@@ -20900,6 +21022,7 @@ fn osc7501_correlated_completion_retires_status_after_removing_pending_control()
                 assert!(screen
                     .get_pane_info(PANE)
                     .unwrap()
+                    .process
                     .program_status
                     .current
                     .is_some());
@@ -20908,11 +21031,11 @@ fn osc7501_correlated_completion_retires_status_after_removing_pending_control()
 
                 let pane = screen.get_pane_info(PANE).unwrap();
                 assert!(
-                    pane.program_status.current.is_none(),
+                    pane.process.program_status.current.is_none(),
                     "{kind}, {state}, wait={wait}"
                 );
-                assert_eq!(pane.program_status.records.len(), 1);
-                assert_eq!(pane.agent.unwrap().state, AgentState::Idle);
+                assert_eq!(pane.process.program_status.records.len(), 1);
+                assert_eq!(pane.process.agent.unwrap().state, AgentState::Idle);
                 if wait {
                     assert_eq!(
                         replies(&messages, CLIENT).pop().unwrap().outcome,
@@ -20952,7 +21075,7 @@ fn osc7501_unaccepted_stops_preserve_status() {
                     .handle_pty_bytes(
                         format!("\x1b]7501;state={state}:app={kind}\x07").into_bytes(),
                     );
-                let status = screen.get_pane_info(PANE).unwrap().program_status;
+                let status = screen.get_pane_info(PANE).unwrap().process.program_status;
                 let mut stop = hook("Stop");
                 match case {
                     "uncorrelated" => {
@@ -20972,7 +21095,7 @@ fn osc7501_unaccepted_stops_preserve_status() {
                 }
                 report_kind(&mut screen, kind, stop);
                 assert_eq!(
-                    screen.get_pane_info(PANE).unwrap().program_status,
+                    screen.get_pane_info(PANE).unwrap().process.program_status,
                     status,
                     "{kind}, {case}, {state}"
                 );
@@ -20996,7 +21119,7 @@ fn osc7501_correlated_prompt_submission_retires_status() {
             .terminal_mut()
             .unwrap()
             .handle_pty_bytes(format!("\x1b]7501;state=blocked:app={kind}\x07").into_bytes());
-        let status = screen.get_pane_info(PANE).unwrap().program_status;
+        let status = screen.get_pane_info(PANE).unwrap().process.program_status;
         report_kind(
             &mut screen,
             kind,
@@ -21005,11 +21128,14 @@ fn osc7501_correlated_prompt_submission_retires_status() {
                 ..hook("UserPromptSubmit")
             },
         );
-        assert_eq!(screen.get_pane_info(PANE).unwrap().program_status, status);
+        assert_eq!(
+            screen.get_pane_info(PANE).unwrap().process.program_status,
+            status
+        );
         report_kind(&mut screen, kind, hook("UserPromptSubmit"));
         let pane = screen.get_pane_info(PANE).unwrap();
-        assert!(pane.program_status.current.is_none(), "{kind}");
-        assert_eq!(pane.program_status.records.len(), 1);
+        assert!(pane.process.program_status.current.is_none(), "{kind}");
+        assert_eq!(pane.process.program_status.records.len(), 1);
     }
 }
 
@@ -21054,10 +21180,18 @@ fn osc7501_enter_publishes_retirement_without_pty_output() {
                 })
                 .collect::<Vec<_>>()
         };
-        assert!(published(&plugins)
-            .iter()
-            .any(|pane| pane.program_status.current.is_some()));
-        let fallback = screen.get_pane_info(PANE).unwrap().agent.unwrap().state;
+        assert!(published(&plugins).iter().any(|pane| pane
+            .process
+            .program_status
+            .current
+            .is_some()));
+        let fallback = screen
+            .get_pane_info(PANE)
+            .unwrap()
+            .process
+            .agent
+            .unwrap()
+            .state;
         for (key, bytes, changed) in [
             (BareKey::Char('a'), b"a".to_vec(), false),
             (BareKey::Enter, b"\r".to_vec(), true),
@@ -21077,9 +21211,9 @@ fn osc7501_enter_publishes_retirement_without_pty_output() {
             if changed {
                 assert!(updates
                     .iter()
-                    .any(|pane| pane.program_status.current.is_none()
-                        && pane.program_status.records.len() == 1
-                        && pane.agent.as_ref().unwrap().state == fallback));
+                    .any(|pane| pane.process.program_status.current.is_none()
+                        && pane.process.program_status.records.len() == 1
+                        && pane.process.agent.as_ref().unwrap().state == fallback));
             } else {
                 assert!(updates.is_empty());
             }
@@ -21154,7 +21288,7 @@ fn osc_status_replay_requests_a_manifest_with_the_parsed_status() {
                     .panes
                     .values()
                     .flatten()
-                    .any(|pane| pane.id == PANE && pane.program_status.current.is_some())
+                    .any(|pane| pane.id == PANE && pane.process.program_status.current.is_some())
             })
         }));
     }
@@ -21223,6 +21357,7 @@ fn osc7501_programmatic_enter_publishes_retirement_without_pty_output() {
             assert!(screen
                 .get_pane_info(PANE)
                 .unwrap()
+                .process
                 .program_status
                 .current
                 .is_some());
@@ -21253,8 +21388,8 @@ fn osc7501_programmatic_enter_publishes_retirement_without_pty_output() {
                 };
                 manifest.panes.values().flatten().any(|pane| {
                     pane.id == PANE
-                        && pane.program_status.current.is_none()
-                        && pane.program_status.records.len() == 1
+                        && pane.process.program_status.current.is_none()
+                        && pane.process.program_status.records.len() == 1
                 })
             })
         }));
@@ -21905,8 +22040,15 @@ fn web_agents_snapshot_annotation_pane_lifetime() {
     *command.args.last_mut().unwrap() = "claude".into();
     screen.run_command_in_pane_with_id(TerminalId::new(7), command.clone(), false);
     let spawned = snapshot(&mut screen).unwrap();
-    assert_eq!(spawned.pane.agent.as_ref().unwrap().kind, "claude");
-    assert!(spawned.pane.agent.as_ref().unwrap().session_id.is_none());
+    assert_eq!(spawned.pane.process.agent.as_ref().unwrap().kind, "claude");
+    assert!(spawned
+        .pane
+        .process
+        .agent
+        .as_ref()
+        .unwrap()
+        .session_id
+        .is_none());
     assert_eq!(spawned.pane.metadata["swamp.issue"], "first");
     report_kind(
         &mut screen,
@@ -21919,7 +22061,14 @@ fn web_agents_snapshot_annotation_pane_lifetime() {
     let reported = snapshot(&mut screen).unwrap();
     assert_ne!(reported.run, original.run);
     assert_eq!(
-        reported.pane.agent.as_ref().unwrap().session_id.as_deref(),
+        reported
+            .pane
+            .process
+            .agent
+            .as_ref()
+            .unwrap()
+            .session_id
+            .as_deref(),
         Some("second")
     );
     assert_eq!(reported.pane.metadata, original.pane.metadata);
@@ -22633,7 +22782,13 @@ fn a_dialog_before_the_blockers_acknowledgement_keeps_the_held_prompt() {
         },
     );
     assert_eq!(
-        screen.get_pane_info(PANE).unwrap().agent.unwrap().state,
+        screen
+            .get_pane_info(PANE)
+            .unwrap()
+            .process
+            .agent
+            .unwrap()
+            .state,
         AgentState::Waiting
     );
     screen.refresh_agent_controls();

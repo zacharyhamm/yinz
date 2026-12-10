@@ -98,7 +98,10 @@ impl super::AgentController {
                     Some(AgentOutcome::TargetClosed)
                 },
                 None if !pending.session_ended => Some(AgentOutcome::TargetChanged),
-                None if host.pane_info(pending.pane).is_some_and(|info| info.exited) => {
+                None if host
+                    .pane_info(pending.pane)
+                    .is_some_and(|info| info.process.exited) =>
+                {
                     Some(AgentOutcome::Ok)
                 },
                 Some(status)

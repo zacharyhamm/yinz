@@ -111,7 +111,7 @@ impl AgentHost for ScreenCore {
         if suppress
             && self
                 .get_pane_info(pane)
-                .is_some_and(|info| !info.is_suppressed)
+                .is_some_and(|info| !info.focus.is_suppressed)
             && !self.tabs.values().any(|tab| {
                 !tab.is_pending()
                     && !self.deferred_tab_closes.contains(&tab.id)
@@ -123,7 +123,7 @@ impl AgentHost for ScreenCore {
         if let Some(tab) = self.tab_containing_pane_mut(pane)
             && tab
                 .get_pane_info(pane)
-                .is_some_and(|info| info.is_suppressed != suppress)
+                .is_some_and(|info| info.focus.is_suppressed != suppress)
         {
             if !suppress
                 && (tab.pane_tabs_of(pane).is_some() || tab.pane_is_hidden_stack_list_member(&pane))
@@ -151,7 +151,7 @@ impl AgentHost for ScreenCore {
         }
         if !self
             .get_pane_info(pane)
-            .is_some_and(|info| info.is_suppressed == suppress)
+            .is_some_and(|info| info.focus.is_suppressed == suppress)
         {
             return Err(if suppress {
                 "agent pane could not be hidden"

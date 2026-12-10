@@ -277,8 +277,11 @@ fn assert_centered_wizard(yinz: &TestSession, size: yinz_types::pane_size::Size)
         .find(|pane| pane.pane_info.title.starts_with("First Run Setup Wizard"))
         .unwrap()
         .pane_info;
-    let (x, y) = (pane.pane_x.get(), pane.pane_y.get());
-    let (cols, rows) = (pane.pane_columns.get(), pane.pane_rows.get());
+    let (x, y) = (pane.geometry.outer.x.get(), pane.geometry.outer.y.get());
+    let (cols, rows) = (
+        pane.geometry.outer.columns.get(),
+        pane.geometry.outer.rows.get(),
+    );
     assert_eq!(cols, 96.min(size.cols - 2), "{pane:#?}");
     assert_eq!(rows, 32.min(size.rows - 2), "{pane:#?}");
     assert!(x.abs_diff(size.cols - x - cols) <= 1, "{pane:#?}");

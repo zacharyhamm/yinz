@@ -1,4 +1,5 @@
 use super::*;
+use yinz_types::data::{PaneInfoFocus, PaneInfoGeometry, PaneInfoProcess, PaneInfoRect};
 use yinz_types::internal_ids::TabPosition;
 use yinz_types::position::{CellCoordinates, Column, ColumnCount, Row, RowCount};
 
@@ -115,51 +116,61 @@ pub fn decode_from_kdl(
             .unwrap_or_default(),
         pane_tabs: None,
         multipane: None,
-        host: optional_string_node!("host"),
-        target: optional_string_node!("target")
-            .map(|encoded| serde_json::from_str(&encoded))
-            .transpose()
-            .map_err(|error| format!("Failed to parse pane target: {error}"))?
-            .unwrap_or_default(),
-        agent: optional_string_node!("agent")
-            .and_then(|encoded| serde_json::from_str(&encoded).ok()),
-        program_status: optional_string_node!("program_status")
-            .and_then(|encoded| serde_json::from_str(&encoded).ok())
-            .unwrap_or_default(),
         id: yinz_types::pane_id::PaneId::from_legacy(id, is_plugin),
-        is_focused,
-        is_fullscreen,
-        is_floating,
-        is_suppressed,
-        is_stack_list_member: kdl_document
-            .get("is_stack_list_member")
-            .and_then(|node| node.entries().first())
-            .and_then(|entry| entry.value().as_bool())
-            .unwrap_or(false),
         title,
         display_title: optional_string_node!("display_title"),
-        exited,
-        exit_status,
-        is_held,
-        restart_error: None,
-        last_agent_session_id: None,
-        last_hook_at_ms: optional_int_node!("last_hook_at_ms", i64),
-        pane_x,
-        pane_content_x,
-        pane_y,
-        pane_content_y,
-        pane_rows,
-        pane_content_rows,
-        pane_columns,
-        pane_content_columns,
-        cursor_coordinates_in_pane,
-        terminal_command,
-        plugin_url,
-        is_selectable,
         index_in_pane_group: Default::default(), // we don't serialize this
         default_fg: None,
         default_bg: None,
-        cwd,
+        geometry: PaneInfoGeometry {
+            outer: PaneInfoRect {
+                x: pane_x,
+                y: pane_y,
+                rows: pane_rows,
+                columns: pane_columns,
+            },
+            content: PaneInfoRect {
+                x: pane_content_x,
+                y: pane_content_y,
+                rows: pane_content_rows,
+                columns: pane_content_columns,
+            },
+            cursor: cursor_coordinates_in_pane,
+        },
+        focus: PaneInfoFocus {
+            is_focused,
+            is_fullscreen,
+            is_floating,
+            is_suppressed,
+            is_stack_list_member: kdl_document
+                .get("is_stack_list_member")
+                .and_then(|node| node.entries().first())
+                .and_then(|entry| entry.value().as_bool())
+                .unwrap_or(false),
+            is_selectable,
+        },
+        process: PaneInfoProcess {
+            host: optional_string_node!("host"),
+            target: optional_string_node!("target")
+                .map(|encoded| serde_json::from_str(&encoded))
+                .transpose()
+                .map_err(|error| format!("Failed to parse pane target: {error}"))?
+                .unwrap_or_default(),
+            agent: optional_string_node!("agent")
+                .and_then(|encoded| serde_json::from_str(&encoded).ok()),
+            program_status: optional_string_node!("program_status")
+                .and_then(|encoded| serde_json::from_str(&encoded).ok())
+                .unwrap_or_default(),
+            exited,
+            exit_status,
+            is_held,
+            restart_error: None,
+            last_agent_session_id: None,
+            last_hook_at_ms: optional_int_node!("last_hook_at_ms", i64),
+            terminal_command,
+            plugin_url,
+            cwd,
+        },
     };
     Ok((tab_position, pane_info))
 }
@@ -192,63 +203,63 @@ pub fn encode_to_kdl(value: &PaneInfo) -> anyhow::Result<KdlDocument> {
     }
     int_node!("id", value.id.legacy_parts().0);
     bool_node!("is_plugin", value.is_plugin());
-    bool_node!("is_focused", value.is_focused);
-    bool_node!("is_fullscreen", value.is_fullscreen);
-    bool_node!("is_floating", value.is_floating);
-    bool_node!("is_suppressed", value.is_suppressed);
-    if value.is_stack_list_member {
+    bool_node!("is_focused", value.focus.is_focused);
+    bool_node!("is_fullscreen", value.focus.is_fullscreen);
+    bool_node!("is_floating", value.focus.is_floating);
+    bool_node!("is_suppressed", value.focus.is_suppressed);
+    if value.focus.is_stack_list_member {
         bool_node!("is_stack_list_member", true);
     }
     string_node!("title", value.title.to_string());
     if let Some(display_title) = &value.display_title {
         string_node!("display_title", display_title.to_string());
     }
-    bool_node!("exited", value.exited);
-    if let Some(exit_status) = value.exit_status {
+    bool_node!("exited", value.process.exited);
+    if let Some(exit_status) = value.process.exit_status {
         int_node!("exit_status", exit_status);
     }
-    bool_node!("is_held", value.is_held);
-    if let Some(host) = &value.host {
+    bool_node!("is_held", value.process.is_held);
+    if let Some(host) = &value.process.host {
         string_node!("host", host.as_str());
     }
-    if !value.target.is_local() {
-        string_node!("target", serde_json::to_string(&value.target)?);
+    if !value.process.target.is_local() {
+        string_node!("target", serde_json::to_string(&value.process.target)?);
     }
-    if let Some(agent) = &value.agent {
+    if let Some(agent) = &value.process.agent {
         string_node!("agent", serde_json::to_string(agent)?);
     }
-    if !value.program_status.is_empty() {
+    if !value.process.program_status.is_empty() {
         string_node!(
             "program_status",
-            serde_json::to_string(&value.program_status)?
+            serde_json::to_string(&value.process.program_status)?
         );
     }
-    if let Some(at) = value.last_hook_at_ms {
+    if let Some(at) = value.process.last_hook_at_ms {
         int_node!("last_hook_at_ms", at);
     }
-    int_node!("pane_x", value.pane_x);
-    int_node!("pane_content_x", value.pane_content_x);
-    int_node!("pane_y", value.pane_y);
-    int_node!("pane_content_y", value.pane_content_y);
-    int_node!("pane_rows", value.pane_rows);
-    int_node!("pane_content_rows", value.pane_content_rows);
-    int_node!("pane_columns", value.pane_columns);
-    int_node!("pane_content_columns", value.pane_content_columns);
-    if let Some(cursor) = value.cursor_coordinates_in_pane {
+    int_node!("pane_x", value.geometry.outer.x);
+    int_node!("pane_content_x", value.geometry.content.x);
+    int_node!("pane_y", value.geometry.outer.y);
+    int_node!("pane_content_y", value.geometry.content.y);
+    int_node!("pane_rows", value.geometry.outer.rows);
+    int_node!("pane_content_rows", value.geometry.content.rows);
+    int_node!("pane_columns", value.geometry.outer.columns);
+    int_node!("pane_content_columns", value.geometry.content.columns);
+    if let Some(cursor) = value.geometry.cursor {
         let mut cursor_coordinates_in_pane = KdlNode::new("cursor_coordinates_in_pane");
         cursor_coordinates_in_pane.push(i64::try_from(cursor.x)?);
         cursor_coordinates_in_pane.push(i64::try_from(cursor.y)?);
         kdl_doucment.nodes_mut().push(cursor_coordinates_in_pane);
     }
-    if let Some(terminal_command) = &value.terminal_command {
+    if let Some(terminal_command) = &value.process.terminal_command {
         string_node!("terminal_command", terminal_command.to_string());
     }
-    if let Some(cwd) = &value.cwd {
+    if let Some(cwd) = &value.process.cwd {
         string_node!("cwd", cwd.to_string());
     }
-    if let Some(plugin_url) = &value.plugin_url {
+    if let Some(plugin_url) = &value.process.plugin_url {
         string_node!("plugin_url", plugin_url.to_string());
     }
-    bool_node!("is_selectable", value.is_selectable);
+    bool_node!("is_selectable", value.focus.is_selectable);
     Ok(kdl_doucment)
 }

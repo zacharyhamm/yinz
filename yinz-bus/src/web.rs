@@ -235,12 +235,12 @@ impl WebAgentRef {
 impl WebLiveAgent {
     pub fn peer_detail_id(&self) -> Option<String> {
         let instance = self.peer_instance.as_deref()?;
-        let agent = self.pane.agent.as_ref()?;
+        let agent = self.pane.process.agent.as_ref()?;
         Some(peer_web_detail_id(instance, self.pane.id, agent))
     }
 
     pub fn matches(&self, reference: &WebAgentRef) -> bool {
-        let Some(agent) = self.pane.agent.as_ref() else {
+        let Some(agent) = self.pane.process.agent.as_ref() else {
             return false;
         };
         if self.current_session {

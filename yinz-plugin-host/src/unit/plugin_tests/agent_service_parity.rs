@@ -95,8 +95,11 @@ fn session(populated: bool) -> SessionInfo {
             vec![PaneInfo {
                 id: PaneId::Terminal(TerminalId::new(10)),
                 title: "claude".into(),
-                terminal_command: Some("claude".into()),
-                cwd: Some("/work/topic".into()),
+                process: PaneInfoProcess {
+                    terminal_command: Some("claude".into()),
+                    cwd: Some("/work/topic".into()),
+                    ..Default::default()
+                },
                 ..Default::default()
             }],
         );
@@ -168,9 +171,9 @@ fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state(
     let clock = Arc::new(AtomicU64::new(90_000));
     let mut session = session(true);
     let mut pane = session.panes.panes[&TabPosition::new(0)][0].clone();
-    pane.agent = Some(agent_proto::agents::registered_agent(
+    pane.process.agent = Some(agent_proto::agents::registered_agent(
         "codex",
-        pane.cwd.clone(),
+        pane.process.cwd.clone(),
     ));
     session
         .panes
@@ -216,7 +219,7 @@ fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state(
             .unwrap();
         assert_eq!(
             update["expected"],
-            serde_json::to_value(pane.agent.as_ref().unwrap()).unwrap()
+            serde_json::to_value(pane.process.agent.as_ref().unwrap()).unwrap()
         );
         assert_eq!(update["state"], serde_json::to_value(state).unwrap());
         // Until the host accepts the guarded update, the bar keeps the same
@@ -224,13 +227,13 @@ fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state(
         let before = counts(&mut service);
         assert_eq!(before["busy"], idle);
         assert_eq!(before["idle"], busy);
-        pane.agent.as_mut().unwrap().state = state;
+        pane.process.agent.as_mut().unwrap().state = state;
         service.update(&manifest(&pane));
         let after = counts(&mut service);
         assert_eq!(after["busy"], busy);
         assert_eq!(after["idle"], idle);
     }
-    let agent = pane.agent.as_mut().unwrap();
+    let agent = pane.process.agent.as_mut().unwrap();
     agent.source = AgentSource::Reported;
     agent.state = AgentState::Busy;
     agent.session_id = Some("conversation-1".into());
@@ -249,7 +252,7 @@ fn agent_service_publishes_inferred_activity_and_counts_the_accepted_pane_state(
     event.kind = "codex".into();
     service.update(&Event::AgentEvent(event));
     assert_eq!(counts(&mut service)["busy"], 1);
-    pane.agent.as_mut().unwrap().state = AgentState::Idle;
+    pane.process.agent.as_mut().unwrap().state = AgentState::Idle;
     service.update(&manifest(&pane));
     assert_eq!(counts(&mut service)["idle"], 1);
 }
@@ -1129,7 +1132,9 @@ fn agent_service_remembers_last_focused_agent_until_its_pane_closes() {
 
     let clock = Arc::new(AtomicU64::new(90_000));
     let mut session = session(true);
-    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0].is_focused = true;
+    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .focus
+        .is_focused = true;
     let agent = session.panes.panes[&TabPosition::new(0)][0].clone();
     let (_, responder) = host(clock.clone(), session, false);
     let mut service = SteelReference::with_clock(
@@ -1158,11 +1163,17 @@ fn agent_service_remembers_last_focused_agent_until_its_pane_closes() {
     };
     assert_eq!(snapshot(&mut service)["last_focused_agent"], 10);
     let mut panes = vec![agent];
-    panes[0].is_focused = false;
+    panes[0].focus.is_focused = false;
     panes.push(PaneInfo {
         id: PaneId::Terminal(TerminalId::new(11)),
-        is_focused: true,
-        terminal_command: Some("/bin/sh".into()),
+        focus: PaneInfoFocus {
+            is_focused: true,
+            ..Default::default()
+        },
+        process: PaneInfoProcess {
+            terminal_command: Some("/bin/sh".into()),
+            ..Default::default()
+        },
         ..Default::default()
     });
     service.update(&Event::PaneUpdate(PaneManifest {
@@ -1218,16 +1229,16 @@ fn agent_service_rebuild_preserves_hidden_runs_and_detects_reruns_and_closures()
     service.update(&hook("SessionStart", json!({})));
     assert_eq!(stored().len(), 1);
     for stack_member in [false, true] {
-        pane.is_suppressed = true;
-        pane.is_stack_list_member = stack_member;
+        pane.focus.is_suppressed = true;
+        pane.focus.is_stack_list_member = stack_member;
         service.update(&manifest(pane.clone()));
         assert!(stored()[0].ended_at_ms.is_none());
     }
-    pane.is_suppressed = false;
-    pane.is_stack_list_member = false;
-    pane.is_held = true;
+    pane.focus.is_suppressed = false;
+    pane.focus.is_stack_list_member = false;
+    pane.process.is_held = true;
     service.update(&manifest(pane.clone()));
-    pane.is_held = false;
+    pane.process.is_held = false;
     service.update(&manifest(pane.clone()));
     assert_eq!(stored()[0].outcome, RunOutcome::Replaced);
 
@@ -1335,16 +1346,16 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         .unwrap()
         .first_mut()
         .unwrap();
-    first.is_selectable = true;
-    first.pane_columns = yinz_types::position::ColumnCount::new(20);
-    first.pane_rows = yinz_types::position::RowCount::new(10);
-    first.is_held = true;
+    first.focus.is_selectable = true;
+    first.geometry.outer.columns = yinz_types::position::ColumnCount::new(20);
+    first.geometry.outer.rows = yinz_types::position::RowCount::new(10);
+    first.process.is_held = true;
     let mut second = first.clone();
     second.id = PaneId::Terminal(TerminalId::new(11));
-    second.pane_x = yinz_types::position::Column::new(20);
+    second.geometry.outer.x = yinz_types::position::Column::new(20);
     let mut floating = first.clone();
     floating.id = PaneId::Terminal(TerminalId::new(12));
-    floating.is_floating = true;
+    floating.focus.is_floating = true;
     session
         .panes
         .panes
@@ -1396,7 +1407,9 @@ fn agent_service_actual_runtimes_match_remote_repository_refresh() {
         "agent_service_actual_runtimes_match_remote_repository_refresh",
     );
     let mut session = session(true);
-    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0].host = Some("builder".into());
+    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
+        .host = Some("builder".into());
     let (mut pair, _, _, _) = pair_with_session(session);
     pair.pipe(message(
         "agent_subscribe",
@@ -1457,7 +1470,9 @@ fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
     let clock = Arc::new(AtomicU64::new(90_000));
     let mut session = session(true);
-    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0].agent = Some(AgentInfo {
+    session.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
+        .agent = Some(AgentInfo {
         kind: "claude".into(),
         state: AgentState::Busy,
         source: AgentSource::Reported,
@@ -1501,6 +1516,7 @@ fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_
     ));
     assert_eq!(snapshot(&mut service)["hooks"]["10"]["phase"], "Busy");
     panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
         .agent
         .as_mut()
         .unwrap()
@@ -1512,6 +1528,7 @@ fn agent_service_claude_activity_uses_the_host_manifest_after_parent_and_worker_
     ));
     assert_eq!(snapshot(&mut service)["hooks"]["10"]["phase"], "Waiting");
     panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+        .process
         .agent
         .as_mut()
         .unwrap()
@@ -1618,9 +1635,12 @@ fn ordinary_remote_probe_batches_retry_and_publish_locations() {
     let panes = (10..17)
         .map(|id| PaneInfo {
             id: PaneId::Terminal(TerminalId::new(id)),
-            host: Some(format!("builder-{id}")),
-            cwd: Some(pane_cwd(id)),
-            terminal_command: Some("claude".into()),
+            process: PaneInfoProcess {
+                host: Some(format!("builder-{id}")),
+                cwd: Some(pane_cwd(id)),
+                terminal_command: Some("claude".into()),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .collect();

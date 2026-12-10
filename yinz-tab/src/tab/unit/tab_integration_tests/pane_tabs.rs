@@ -69,7 +69,7 @@ fn reloading_a_blank_pane_tab_restores_its_original_slot_while_a_sibling_loads()
         tab.pane_tabs_info(info.id).unwrap().pane_id,
         PaneId::Plugin(sibling)
     );
-    assert!(tab.get_pane_info(pane).unwrap().is_suppressed);
+    assert!(tab.get_pane_info(pane).unwrap().focus.is_suppressed);
     assert!(tab.detach_pane_tab_plugin(plugin));
     assert!(
         !tab.restore_pane_tab_plugin(plugin).unwrap(),
@@ -235,7 +235,7 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
                 .get_content_rows(),
             before - 1
         );
-        assert!(tab.get_pane_info(first).unwrap().is_suppressed);
+        assert!(tab.get_pane_info(first).unwrap().focus.is_suppressed);
         assert_eq!(
             tab.pane_tabs_info(info.id).unwrap().pane_id,
             PaneId::Plugin(second)
@@ -286,7 +286,7 @@ fn pane_tabs_retain_children_share_selection_and_isolate_input() {
             2
         );
         let sibling = destination.get_pane_info(first).unwrap();
-        assert!(sibling.is_suppressed);
+        assert!(sibling.focus.is_suppressed);
         assert!(sibling.pane_tabs.unwrap().tabs[2]
             .descriptor
             .metadata
@@ -1472,7 +1472,7 @@ fn terminal_and_panel_tabs_retain_terminal_through_switch_transfer_and_close() {
     .unwrap();
     tab.pane_tab_loaded(info.id, 1, generation, Ok((panel, run)))
         .unwrap();
-    assert!(tab.get_pane_info(terminal).unwrap().is_suppressed);
+    assert!(tab.get_pane_info(terminal).unwrap().focus.is_suppressed);
     assert!(
         !tab.pane_tabs_input(terminal, &None, None).unwrap(),
         "host delivery reaches inactive terminal"

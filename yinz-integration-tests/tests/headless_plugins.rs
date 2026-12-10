@@ -278,7 +278,7 @@ fn a_cold_pipe_to_an_undeclared_plugin_delivers_without_a_pane() {
     // Exactly the layout's terminal: no floating pane was opened for the recipient either.
     let all = panes(&yinz);
     assert_eq!(all.len(), 1, "{all:#?}");
-    assert!(!all[0].pane_info.is_floating);
+    assert!(!all[0].pane_info.focus.is_floating);
     yinz.quit();
 }
 
@@ -363,7 +363,7 @@ fn a_startup_layout_slot_of_an_undeclared_plugin_is_removed_with_a_toast() {
         panes.len() == 1 && !panes[0].pane_info.is_plugin()
     });
     // The remaining terminal takes the whole tab.
-    assert!(!panes[0].pane_info.is_floating);
+    assert!(!panes[0].pane_info.focus.is_floating);
     assert!(
         plugin_request(&yinz, PluginOperation::Inspect, &path)
             .plugins
@@ -504,8 +504,8 @@ fn a_reload_flips_between_a_pane_and_headless_both_ways() {
         .iter()
         .find(|pane| pane.pane_info.is_plugin())
         .unwrap();
-    assert!(returned.pane_info.is_floating, "{returned:#?}");
-    assert!(!returned.pane_info.is_focused, "{returned:#?}");
+    assert!(returned.pane_info.focus.is_floating, "{returned:#?}");
+    assert!(!returned.pane_info.focus.is_focused, "{returned:#?}");
     assert_eq!(
         panes
             .iter()
@@ -560,7 +560,7 @@ fn start_or_reload_headless_plugin_restores_its_requested_tab_without_a_client_i
         .collect();
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].tab_id, destination);
-    assert!(restored[0].pane_info.is_floating);
+    assert!(restored[0].pane_info.focus.is_floating);
     assert_eq!(pipe(&yinz, &url, "restored"), (id, "v2".into()));
     yinz.quit();
 }
@@ -597,10 +597,11 @@ fn plugins_list_reports_each_instances_pane_declaration() {
     // The declared background start is parked as a suppressed pane; the undeclared one has none.
     let plugin_panes = plugin_panes(&yinz);
     assert_eq!(plugin_panes.len(), 1, "{plugin_panes:#?}");
-    assert!(plugin_panes[0].pane_info.is_suppressed);
+    assert!(plugin_panes[0].pane_info.focus.is_suppressed);
     assert!(
         plugin_panes[0]
             .pane_info
+            .process
             .plugin_url
             .as_deref()
             .is_some_and(|url| url.ends_with(&declared.display().to_string())),

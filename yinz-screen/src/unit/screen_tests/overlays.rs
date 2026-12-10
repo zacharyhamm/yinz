@@ -392,8 +392,8 @@ fn self_sizing_modals_never_paint_the_default_outline() {
                 }
                 let (info, frames) = render_step();
                 let info = info.unwrap();
-                assert_eq!(info.pane_columns.get(), width);
-                assert_eq!(info.pane_rows.get(), 8);
+                assert_eq!(info.geometry.outer.columns.get(), width);
+                assert_eq!(info.geometry.outer.rows.get(), 8);
                 assert!(
                     frames.iter().any(|frame| frame.contains("MODAL")),
                     "{frames:?}"
@@ -546,8 +546,8 @@ fn initially_suppressed_modals_accept_geometry_before_or_after_reveal() {
             let info = screen.core.tabs[&TabId::new(0)]
                 .get_pane_info(pane_id)
                 .unwrap();
-            assert!(info.is_suppressed);
-            assert!(!info.is_focused);
+            assert!(info.focus.is_suppressed);
+            assert!(!info.focus.is_focused);
             assert_ne!(screen.active_pane_id(CLIENT_1), Some(pane_id));
             let frame = render_frame_into(&mut screen, &server_rx, CLIENT_1, &mut grid);
             assert!(!frame.contains("MODAL"), "{frame}");
@@ -556,7 +556,7 @@ fn initially_suppressed_modals_accept_geometry_before_or_after_reveal() {
                 screen.change_overlay_coordinates(vec![(pane_id, popup_coordinates())], false);
                 let tab = &screen.core.tabs[&TabId::new(0)];
                 let info = tab.get_pane_info(pane_id).unwrap();
-                assert!(info.is_suppressed);
+                assert!(info.focus.is_suppressed);
                 assert_ne!(screen.active_pane_id(CLIENT_1), Some(pane_id));
                 assert!(!tab.overlay_carry_for(pane_id).awaiting_placement);
                 let frame = render_frame_into(&mut screen, &server_rx, CLIENT_1, &mut grid);
@@ -581,7 +581,7 @@ fn initially_suppressed_modals_accept_geometry_before_or_after_reveal() {
             assert_eq!(screen.active_pane_id(CLIENT_1), Some(pane_id));
             let tab = &screen.core.tabs[&destination];
             let info = tab.get_pane_info(pane_id).unwrap();
-            assert!(!info.is_suppressed);
+            assert!(!info.focus.is_suppressed);
             assert_eq!(
                 tab.overlay_carry_for(pane_id).awaiting_placement,
                 reveal_before_placement
@@ -1044,14 +1044,14 @@ fn an_overlay_answers_the_singular_pane_info_lookup() {
     assert_eq!(pane_info.id, modal_id);
     assert!(pane_info.is_plugin());
     assert!(
-        pane_info.is_floating,
+        pane_info.focus.is_floating,
         "every consumer reads `is_floating` as `not tiled`, which an overlay is"
     );
     assert!(
-        !pane_info.is_fullscreen,
+        !pane_info.focus.is_fullscreen,
         "a modal cannot be expanded over the screen"
     );
-    assert!(!pane_info.is_suppressed);
+    assert!(!pane_info.focus.is_suppressed);
 
     assert!(
         tab.pane_infos()
@@ -2589,7 +2589,7 @@ fn an_overlay_cannot_be_the_root_of_a_stack_and_no_pane_is_lost_refusing() {
     let tiled: Vec<PaneId> = screen.core.tabs[&TabId::new(0)]
         .pane_infos()
         .into_iter()
-        .filter(|info| !info.is_floating && !info.is_suppressed)
+        .filter(|info| !info.focus.is_floating && !info.focus.is_suppressed)
         .map(|info| info.id)
         .collect();
     for pane_id in [
@@ -2887,6 +2887,7 @@ fn a_fullscreen_keystroke_expands_the_overlay_that_has_the_keyboard() {
     assert!(
         tab.get_pane_info(PaneId::Terminal(crate::TerminalId::new(2)))
             .expect("TEST")
+            .focus
             .is_fullscreen,
         "the overlay is the pane the keystroke was about"
     );
@@ -3115,6 +3116,7 @@ fn a_fullscreen_keystroke_on_an_overlay_leaves_a_fullscreen_floating_pane_alone(
         screen.core.tabs[&TabId::new(0)]
             .get_pane_info(PaneId::Terminal(crate::TerminalId::new(3)))
             .expect("TEST")
+            .focus
             .is_fullscreen,
         "the overlay is what the keystroke expanded"
     );
@@ -3122,6 +3124,7 @@ fn a_fullscreen_keystroke_on_an_overlay_leaves_a_fullscreen_floating_pane_alone(
         screen.core.tabs[&TabId::new(0)]
             .get_pane_info(PaneId::Terminal(crate::TerminalId::new(2)))
             .expect("TEST")
+            .focus
             .is_fullscreen,
         "and the floating pane is still the floating layer's fullscreen"
     );
@@ -6682,6 +6685,7 @@ fn a_client_that_is_not_on_an_overlay_may_only_put_the_expansion_back() {
         screen.core.tabs[&TabId::new(0)]
             .get_pane_info(PaneId::Terminal(crate::TerminalId::new(3)))
             .expect("TEST")
+            .focus
             .is_fullscreen,
         "the client that is on the overlay expanded it"
     );
@@ -6694,6 +6698,7 @@ fn a_client_that_is_not_on_an_overlay_may_only_put_the_expansion_back() {
         !screen.core.tabs[&TabId::new(0)]
             .get_pane_info(PaneId::Terminal(crate::TerminalId::new(3)))
             .expect("TEST")
+            .focus
             .is_fullscreen,
         "the other client's press put it back"
     );
@@ -8112,7 +8117,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
     let info = tab.pane_tabs_info(id).unwrap();
     assert_eq!(info.active, 0);
     assert_eq!(info.tabs[0].descriptor.label, "First");
-    assert!(!tab.get_pane_info(info.pane_id).unwrap().is_suppressed);
+    assert!(!tab.get_pane_info(info.pane_id).unwrap().focus.is_suppressed);
     assert_eq!(tab.pane_tabs_infos().count(), 1);
     assert!(!events
         .try_iter()

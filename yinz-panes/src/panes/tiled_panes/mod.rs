@@ -3365,10 +3365,10 @@ impl TiledPanes {
             let mut pane_info_for_pane =
                 pane_info_for_pane(pane_id, pane.as_ref(), current_pane_group);
             let is_focused = self.active_panes.pane_id_is_focused(pane_id);
-            pane_info_for_pane.is_floating = false;
-            pane_info_for_pane.is_suppressed = false;
-            pane_info_for_pane.is_focused = is_focused;
-            pane_info_for_pane.is_fullscreen = is_focused && self.fullscreen_is_active();
+            pane_info_for_pane.focus.is_floating = false;
+            pane_info_for_pane.focus.is_suppressed = false;
+            pane_info_for_pane.focus.is_focused = is_focused;
+            pane_info_for_pane.focus.is_fullscreen = is_focused && self.fullscreen_is_active();
             pane_infos.push(pane_info_for_pane);
         }
         pane_infos

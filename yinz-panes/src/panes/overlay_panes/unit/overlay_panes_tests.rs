@@ -2034,7 +2034,7 @@ fn a_hidden_overlay_reports_itself_suppressed_and_unfocused() {
         crate::ClientId::new(1),
     );
     let visible = panes.pane_info(&HashMap::new());
-    assert!(!visible[0].is_suppressed);
+    assert!(!visible[0].focus.is_suppressed);
 
     panes.hide_pane(PaneId::Terminal(crate::TerminalId::new(1)));
     let hidden = panes.pane_info(&HashMap::new());
@@ -2044,10 +2044,10 @@ fn a_hidden_overlay_reports_itself_suppressed_and_unfocused() {
         "still reported, so a plugin can see the state"
     );
     assert!(
-        hidden[0].is_suppressed,
+        hidden[0].focus.is_suppressed,
         "the one bit a plugin can read to tell it was hidden - agent keys its reveal off this"
     );
-    assert!(!hidden[0].is_focused);
+    assert!(!hidden[0].focus.is_focused);
 }
 
 #[test]
@@ -2438,7 +2438,7 @@ fn an_overlay_awaiting_placement_does_not_report_itself_hidden() {
     assert!(!panes.is_hidden(&PaneId::Terminal(crate::TerminalId::new(1))));
     let info = panes.pane_info(&HashMap::new());
     assert_eq!(info.len(), 1);
-    assert!(!info[0].is_suppressed);
+    assert!(!info[0].focus.is_suppressed);
 }
 
 #[test]
@@ -2793,23 +2793,23 @@ fn an_expanded_overlay_reports_the_rectangle_underneath_it() {
     panes.toggle_pane_fullscreen(PaneId::Terminal(crate::TerminalId::new(1)));
 
     let info = panes.pane_info(&group).into_iter().next().unwrap();
-    assert!(info.is_fullscreen, "it says that it is expanded");
+    assert!(info.focus.is_fullscreen, "it says that it is expanded");
     assert_eq!(
         (
-            info.pane_x.get(),
-            info.pane_y.get(),
-            info.pane_columns.get(),
-            info.pane_rows.get()
+            info.geometry.outer.x.get(),
+            info.geometry.outer.y.get(),
+            info.geometry.outer.columns.get(),
+            info.geometry.outer.rows.get()
         ),
         (2, 2, 30, 10),
         "and reports the rectangle it will come back to, not the one it is drawn with"
     );
     assert_eq!(
         (
-            info.pane_content_x.get(),
-            info.pane_content_y.get(),
-            info.pane_content_columns.get(),
-            info.pane_content_rows.get()
+            info.geometry.content.x.get(),
+            info.geometry.content.y.get(),
+            info.geometry.content.columns.get(),
+            info.geometry.content.rows.get()
         ),
         (3, 3, 28, 8),
         "content area included - the frame it would wear there, not the one it wears now"

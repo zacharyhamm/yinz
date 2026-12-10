@@ -50,10 +50,11 @@ impl LiveAgent {
         let labels = labels.get(&self.id());
         yinz_types::agent::LiveAgentOrder::new(
             self.pane
+                .process
                 .agent
                 .as_ref()
-                .map(|agent| self.pane.program_status.agent_state(agent.state)),
-            self.pane.last_hook_at_ms,
+                .map(|agent| self.pane.process.program_status.agent_state(agent.state)),
+            self.pane.process.last_hook_at_ms,
             labels.map(|labels| labels.project.as_str()),
             labels.map(|labels| labels.branch.as_str()),
             self.pane.id,
@@ -63,14 +64,15 @@ impl LiveAgent {
     pub(in crate::screen) fn label_source(&self) -> yinz_bus::command_palette::AgentLabelSource {
         yinz_bus::command_palette::AgentLabelSource {
             id: self.id(),
-            host: self.pane.host.clone(),
+            host: self.pane.process.host.clone(),
             cwd: self
                 .pane
+                .process
                 .agent
                 .as_ref()
                 .and_then(|a| a.cwd.as_ref())
                 .filter(|cwd| !cwd.is_empty())
-                .or(self.pane.cwd.as_ref())
+                .or(self.pane.process.cwd.as_ref())
                 .cloned(),
             run: self.run().zip(self.host_id.clone()).map(|(id, host_id)| {
                 yinz_bus::command_palette::AgentRunSource {
@@ -90,7 +92,7 @@ impl LiveAgent {
     }
 
     pub(in crate::screen) fn usage_unavailable(&self) -> Option<&'static str> {
-        match &self.pane.target {
+        match &self.pane.process.target {
             _ if !self.current_session => Some("Quota unavailable for peer-session agents"),
             yinz_types::command::PaneTarget::Ssh { .. } => Some("Quota unavailable for SSH agents"),
             yinz_types::command::PaneTarget::Bubblewrap { .. } => {
@@ -131,7 +133,7 @@ impl LiveAgent {
             .get("agent-session")
             .map(|id| format!("session {id}"))
             .unwrap_or_else(|| header.session_id.clone());
-        if let Some(agent) = &self.pane.agent {
+        if let Some(agent) = &self.pane.process.agent {
             header.status = format!(
                 "[{}] · {} · {}",
                 self.pane.id.legacy_parts().0,
@@ -160,12 +162,13 @@ impl LiveAgent {
     }
     fn same(&self, other: &Self) -> bool {
         self.id() == other.id()
-            && self.pane.target == other.pane.target
+            && self.pane.process.target == other.pane.process.target
             && self
                 .pane
+                .process
                 .agent
                 .as_ref()
-                .zip(other.pane.agent.as_ref())
+                .zip(other.pane.process.agent.as_ref())
                 .is_some_and(|(a, b)| {
                     a.kind == b.kind
                         && a.session_id == b.session_id
@@ -175,7 +178,7 @@ impl LiveAgent {
                 })
     }
     pub(in crate::screen) fn run(&self) -> Option<String> {
-        self.pane.agent.as_ref()?.history_run()
+        self.pane.process.agent.as_ref()?.history_run()
     }
     pub(in crate::screen) fn text(&self) -> String {
         let mut text = LIVE_FIELDS
@@ -191,7 +194,7 @@ impl LiveAgent {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if let Some(a) = &self.pane.agent {
+        if let Some(a) = &self.pane.process.agent {
             text.push_str(&format!("\nWait needs a person: {}", a.wait_needs_a_person));
         }
         text
@@ -254,7 +257,12 @@ impl Browser {
         }
         let action = AgentAction::Prompt {
             pane_id: live.pane.id,
-            session_id: live.pane.agent.as_ref().and_then(|a| a.session_id.clone()),
+            session_id: live
+                .pane
+                .process
+                .agent
+                .as_ref()
+                .and_then(|a| a.session_id.clone()),
             target_session: (live.session != *session).then(|| live.session.clone()),
             submission_id: uuid::Uuid::new_v4().to_string(),
         };
@@ -331,10 +339,10 @@ impl Screen {
             },
         };
         let mut add = |session: &SessionName, pane: PaneInfo, tab: LiveAgentTab<'a>| {
-            let Some(a) = &pane.agent else {
+            let Some(a) = &pane.process.agent else {
                 return;
             };
-            if pane.exited || a.state == yinz_types::agent::AgentState::Exited {
+            if pane.process.exited || a.state == yinz_types::agent::AgentState::Exited {
                 return;
             }
             let host_id = match &tab {
@@ -346,7 +354,8 @@ impl Screen {
                 ("provider".into(), a.kind.clone()),
                 (
                     "state".into(),
-                    pane.program_status
+                    pane.process
+                        .program_status
                         .agent_state(a.state)
                         .to_string()
                         .to_lowercase(),
@@ -355,7 +364,7 @@ impl Screen {
                 ("session".into(), session.to_string()),
                 (
                     "target".into(),
-                    match &pane.target {
+                    match &pane.process.target {
                         yinz_types::command::PaneTarget::Local => "local".into(),
                         yinz_types::command::PaneTarget::Ssh { host } => host.clone(),
                         yinz_types::command::PaneTarget::Bubblewrap { root } => {
@@ -369,7 +378,7 @@ impl Screen {
                 metadata.insert("host".into(), host_id.to_string());
             }
             for (k, v) in [
-                ("directory", a.cwd.as_ref().or(pane.cwd.as_ref())),
+                ("directory", a.cwd.as_ref().or(pane.process.cwd.as_ref())),
                 ("agent-session", a.session_id.as_ref()),
                 ("run", a.run_id.as_ref()),
                 ("detail", a.detail.as_ref()),
@@ -835,7 +844,7 @@ impl Screen {
             return;
         }
         browser.usage_checked = Some(std::time::Instant::now());
-        let Some(agent) = &live.pane.agent else {
+        let Some(agent) = &live.pane.process.agent else {
             return;
         };
         let provider = agent.kind.replace('◆', "");
@@ -1051,7 +1060,7 @@ impl Screen {
         if !self
             .live_palette_agents()
             .iter()
-            .any(|a| target.same(a) && a.pane.is_selectable && !a.pane.is_suppressed)
+            .any(|a| target.same(a) && a.pane.focus.is_selectable && !a.pane.focus.is_suppressed)
         {
             return Err("Agent disappeared or changed identity; Focus is unavailable");
         }

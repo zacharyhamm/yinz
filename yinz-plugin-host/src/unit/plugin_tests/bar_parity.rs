@@ -279,7 +279,7 @@ impl Pair {
                 .panes
                 .values()
                 .flatten()
-                .filter_map(|pane| pane.agent.as_ref())
+                .filter_map(|pane| pane.process.agent.as_ref())
             {
                 use yinz_types::agent::AgentState;
                 match agent.state {

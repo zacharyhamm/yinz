@@ -1846,6 +1846,7 @@ fn palette_moves_reveal_and_focus_tiled_and_floating_panes_in_both_directions() 
                         .iter()
                         .find(|pane| pane.id == origin)
                         .unwrap()
+                        .focus
                         .is_focused
                 );
                 assert!(
@@ -1853,6 +1854,7 @@ fn palette_moves_reveal_and_focus_tiled_and_floating_panes_in_both_directions() 
                         .iter()
                         .find(|pane| pane.id == previous)
                         .unwrap()
+                        .focus
                         .is_focused
                 );
             }
@@ -3730,9 +3732,9 @@ fn warp_palette_filters_peers_and_panes_and_revalidates_stale_selections() {
         let pane = peer.panes.panes.values_mut().flatten().next().unwrap();
         pane.title = "Candidate".into();
         pane.display_title = None;
-        pane.is_suppressed = suppressed;
-        pane.is_selectable = selectable;
-        pane.is_held = held;
+        pane.focus.is_suppressed = suppressed;
+        pane.focus.is_selectable = selectable;
+        pane.process.is_held = held;
         pane.id = if plugin {
             PaneId::Plugin(PluginId::new(9))
         } else {
@@ -3755,6 +3757,7 @@ fn warp_palette_filters_peers_and_panes_and_revalidates_stale_selections() {
             .flatten()
             .next()
             .unwrap()
+            .focus
             .is_selectable = false;
         palette_key(&mut screen, BareKey::Enter);
         assert!(screen.palette.command_palettes.contains_key(&CLIENT));
@@ -4785,11 +4788,11 @@ fn agent_activity_updates_info_and_preserves_registration_and_run_metadata() {
         (AgentState::Busy, "● codex  working"),
         (AgentState::Idle, "○ codex  idle"),
     ] {
-        let expected = screen.get_pane_info(pane).unwrap().agent.unwrap();
+        let expected = screen.get_pane_info(pane).unwrap().process.agent.unwrap();
         screen
             .set_pane_agent_activity(pane, expected.clone(), state)
             .unwrap();
-        let current = screen.get_pane_info(pane).unwrap().agent.unwrap();
+        let current = screen.get_pane_info(pane).unwrap().process.agent.unwrap();
         assert_eq!(current.state, state);
         assert_eq!(current.source, AgentSource::Registered);
         assert_eq!(current.cwd, expected.cwd);
@@ -4800,7 +4803,10 @@ fn agent_activity_updates_info_and_preserves_registration_and_run_metadata() {
         screen
             .set_pane_agent_activity(pane, expected.clone(), expected.state)
             .unwrap();
-        assert_eq!(screen.get_pane_info(pane).unwrap().agent, Some(current));
+        assert_eq!(
+            screen.get_pane_info(pane).unwrap().process.agent,
+            Some(current)
+        );
     }
 }
 
@@ -4833,14 +4839,17 @@ fn agent_activity_cannot_overwrite_reports_restarts_or_exits() {
             .set_pane_agent_activity(pane, expected.clone(), AgentState::Busy)
             .unwrap();
         assert_eq!(
-            screen.get_pane_info(pane).unwrap().agent,
+            screen.get_pane_info(pane).unwrap().process.agent,
             Some(current.clone())
         );
         if source == AgentSource::Reported || state == AgentState::Exited {
             screen
                 .set_pane_agent_activity(pane, current.clone(), AgentState::Busy)
                 .unwrap();
-            assert_eq!(screen.get_pane_info(pane).unwrap().agent, Some(current));
+            assert_eq!(
+                screen.get_pane_info(pane).unwrap().process.agent,
+                Some(current)
+            );
         }
     }
 }
@@ -9063,8 +9072,8 @@ fn live_agent_palette_resolves_osc_status_for_presentation_filtering_and_order()
             .values_mut()
             .flatten()
         {
-            pane.last_hook_at_ms = Some(stamp);
-            let agent = pane.agent.as_mut().unwrap();
+            pane.process.last_hook_at_ms = Some(stamp);
+            let agent = pane.process.agent.as_mut().unwrap();
             agent.state = state;
             agent.detail = Some(format!("{name} task"));
             agent.waiting_on = agent.detail.clone();
@@ -9094,7 +9103,7 @@ fn live_agent_palette_resolves_osc_status_for_presentation_filtering_and_order()
             )
             .unwrap();
         assert_eq!(
-            screen.get_pane_info(pane_id).unwrap().agent,
+            screen.get_pane_info(pane_id).unwrap().process.agent,
             Some(agent.clone())
         );
         let local = screen
@@ -9102,7 +9111,7 @@ fn live_agent_palette_resolves_osc_status_for_presentation_filtering_and_order()
             .into_iter()
             .find(|live| live.session == screen.core.session_name)
             .unwrap();
-        assert_eq!(local.pane.agent, Some(agent.clone()));
+        assert_eq!(local.pane.process.agent, Some(agent.clone()));
         assert_eq!(local.presentation().unwrap().state, state);
         assert_eq!(local.metadata["state"], state.to_string().to_lowercase());
 
@@ -9168,8 +9177,8 @@ fn live_agent_order_uses_peer_timestamps_and_refreshes_root_and_picker() {
                 .values_mut()
                 .flatten()
             {
-                pane.last_hook_at_ms = stamp;
-                pane.agent.as_mut().unwrap().detail = Some(format!("{name} task"));
+                pane.process.last_hook_at_ms = stamp;
+                pane.process.agent.as_mut().unwrap().detail = Some(format!("{name} task"));
             }
         }
         let receiver = screen_wired_to_server(&mut screen);
@@ -9211,8 +9220,8 @@ fn live_agent_order_uses_peer_timestamps_and_refreshes_root_and_picker() {
                 .values_mut()
                 .flatten()
             {
-                pane.last_hook_at_ms = None;
-                let agent = pane.agent.as_mut().unwrap();
+                pane.process.last_hook_at_ms = None;
+                let agent = pane.process.agent.as_mut().unwrap();
                 agent.state = AgentState::Waiting;
                 agent.waiting_on = agent.detail.clone();
             }

@@ -819,7 +819,7 @@ fn pipe_panes(yinz: &yinz_integration_tests::TestSession) -> Vec<yinz_types::dat
     serde_json::from_str::<Vec<yinz_types::data::PaneListEntry>>(&json)
         .unwrap()
         .into_iter()
-        .filter(|pane| !pane.pane_info.is_suppressed)
+        .filter(|pane| !pane.pane_info.focus.is_suppressed)
         .collect()
 }
 
@@ -857,7 +857,7 @@ fn pipe_focus_only_reveals_and_selects_new_panes() {
             panes.len() == 2
                 && panes
                     .iter()
-                    .any(|p| p.pane_info.is_plugin() && p.pane_info.is_focused == focus)
+                    .any(|p| p.pane_info.is_plugin() && p.pane_info.focus.is_focused == focus)
         });
         assert_eq!(visible(), focus);
         let panes = pipe_panes(&yinz);
@@ -867,11 +867,11 @@ fn pipe_focus_only_reveals_and_selects_new_panes() {
             .unwrap()
             .pane_info;
         let id = pane.id.to_string();
-        assert!(pane.is_floating && !pane.is_suppressed);
+        assert!(pane.focus.is_floating && !pane.focus.is_suppressed);
         if !focus {
             assert!(panes
                 .iter()
-                .any(|p| !p.pane_info.is_plugin() && p.pane_info.is_focused));
+                .any(|p| !p.pane_info.is_plugin() && p.pane_info.focus.is_focused));
             assert!(!yinz.snapshot().contains("PIPE PAYLOAD: cold"));
             assert_eq!(
                 yinz.run_cli_action(CliAction::ShowFloatingPanes { tab_id }),
@@ -899,7 +899,7 @@ fn pipe_focus_only_reveals_and_selects_new_panes() {
             assert_eq!(panes.len(), 2);
             assert!(panes
                 .iter()
-                .any(|p| !p.pane_info.is_plugin() && p.pane_info.is_focused));
+                .any(|p| !p.pane_info.is_plugin() && p.pane_info.focus.is_focused));
             assert_eq!(
                 yinz.run_cli_action(CliAction::ShowFloatingPanes { tab_id }),
                 0
@@ -915,7 +915,7 @@ fn pipe_focus_only_reveals_and_selects_new_panes() {
             panes.len() == 3
                 && panes
                     .iter()
-                    .any(|p| p.pane_info.id.to_string() == id && p.pane_info.is_focused)
+                    .any(|p| p.pane_info.id.to_string() == id && p.pane_info.focus.is_focused)
         });
         assert!(visible());
         send("recipient", "forced-focus", true, true);
@@ -926,7 +926,7 @@ fn pipe_focus_only_reveals_and_selects_new_panes() {
         assert_eq!(panes.len(), 4);
         assert!(panes.iter().any(|p| p.pane_info.is_plugin()
             && p.pane_info.id.to_string() != id
-            && p.pane_info.is_focused));
+            && p.pane_info.focus.is_focused));
         yinz.quit();
     }
 }

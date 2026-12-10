@@ -429,7 +429,12 @@ impl CommandPalette {
                     }
                 );
             }
-            if let Some(session) = pane.agent.as_ref().and_then(|a| a.session_id.as_ref()) {
+            if let Some(session) = pane
+                .process
+                .agent
+                .as_ref()
+                .and_then(|a| a.session_id.as_ref())
+            {
                 header.session_id = format!("session {session}");
             }
             header.live = Some(pane);

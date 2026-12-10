@@ -2301,6 +2301,7 @@ fn navigation_recovers_parked_work_after_visible_pane_closes() {
             screen.core.tabs[&source]
                 .get_pane_info(hidden)
                 .unwrap()
+                .focus
                 .is_suppressed
         );
         screen
@@ -2345,6 +2346,7 @@ fn navigation_with_no_floating_room_preserves_hidden_terminal_for_retry() {
         screen.core.tabs[&source]
             .get_pane_info(hidden)
             .unwrap()
+            .focus
             .is_suppressed
     );
     screen
@@ -2453,6 +2455,7 @@ fn explicit_pane_focus_does_not_recover_an_unrequested_terminal() {
         screen.core.tabs[&source]
             .get_pane_info(other)
             .unwrap()
+            .focus
             .is_suppressed
     );
 }
@@ -2483,6 +2486,7 @@ fn moving_a_pane_to_a_hidden_only_tab_does_not_recover_parked_work() {
         screen.core.tabs[&destination]
             .get_pane_info(hidden)
             .unwrap()
+            .focus
             .is_suppressed
     );
     assert!(screen.core.tabs[&destination]

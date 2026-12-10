@@ -173,12 +173,12 @@ impl Screen {
             let PaneId::Terminal(terminal_id) = pane_info.id else {
                 continue;
             };
-            pane_info.cwd = self
+            pane_info.process.cwd = self
                 .core
                 .terminal_cwds
                 .get(&terminal_id)
                 .map(|cwd| cwd.to_string_lossy().into_owned());
-            pane_info.host = self.core.terminal_hosts.get(&terminal_id).cloned();
+            pane_info.process.host = self.core.terminal_hosts.get(&terminal_id).cloned();
         }
         panes
     }
@@ -238,7 +238,7 @@ impl Screen {
 
     pub(super) fn collect_pane_list(&self, show_all: bool) -> Result<ListPanesResponse> {
         fn should_include_pane(pane_info: &PaneInfo, show_all: bool) -> bool {
-            pane_info.is_selectable || show_all
+            pane_info.focus.is_selectable || show_all
         }
 
         fn create_pane_list_entry(

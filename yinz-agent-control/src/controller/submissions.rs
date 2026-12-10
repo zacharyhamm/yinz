@@ -115,7 +115,8 @@ impl super::AgentController {
         }
         // A pre-removal sample may already be frozen by the closing operation.
         if host.pane_info(pane).is_none_or(|info| {
-            info.agent
+            info.process
+                .agent
                 .is_none_or(|agent| agent.state == AgentState::Exited)
         }) {
             // SessionEnd or HoldPane may already have frozen the original identity.

@@ -21,9 +21,12 @@ fn selectable_panes_except_target_matches_stack_list_promotion() {
                 assert_eq!(tab.has_selectable_panes_except(target), selectable);
             }
             tab.suppress_pane(target, None);
-            assert!(tab.get_pane_info(target).unwrap().is_suppressed);
-            assert!(!tab.get_pane_info(promoted).unwrap().is_suppressed);
-            assert_eq!(tab.get_pane_info(promoted).unwrap().is_floating, floating);
+            assert!(tab.get_pane_info(target).unwrap().focus.is_suppressed);
+            assert!(!tab.get_pane_info(promoted).unwrap().focus.is_suppressed);
+            assert_eq!(
+                tab.get_pane_info(promoted).unwrap().focus.is_floating,
+                floating
+            );
             assert!(tab.has_selectable_panes());
             assert_eq!(tab.get_all_pane_ids().len(), members.len());
             tab.assert_invariants();

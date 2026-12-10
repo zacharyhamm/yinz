@@ -292,7 +292,7 @@ impl super::AgentController {
                             && status.agent.history_run().as_ref() == Some(&run)
                             && host
                                 .pane_info(pane_id)
-                                .is_some_and(|pane| !pane.exited && !pane.is_held)
+                                .is_some_and(|pane| !pane.process.exited && !pane.process.is_held)
                         {
                             response.outcome = AgentOutcome::Ok;
                             response.output = host.question_supervisor(pane_id);
@@ -668,7 +668,8 @@ impl super::AgentController {
                 }
             }
             let info = host.pane_info(pane);
-            let exited = info.as_ref().is_some_and(|info| info.exited) && host.pane_is_agent(pane);
+            let exited =
+                info.as_ref().is_some_and(|info| info.process.exited) && host.pane_is_agent(pane);
             let (outcome, message) = if info.is_none() {
                 (AgentOutcome::TargetNotFound, "target pane does not exist")
             } else if exited {
@@ -940,16 +941,16 @@ impl super::AgentController {
         let Some(pane) = host.pane_info(pane_id) else {
             return AgentOutcome::TargetNotFound;
         };
-        let Some(agent) = pane.agent else {
+        let Some(agent) = pane.process.agent else {
             return AgentOutcome::TargetChanged;
         };
         if agent.kind != kind || agent.session_id.as_deref() != Some(conversation) {
             return AgentOutcome::TargetChanged;
         }
-        if pane.exited || agent.state == AgentState::Exited {
+        if pane.process.exited || agent.state == AgentState::Exited {
             return AgentOutcome::TargetExited;
         }
-        if !pane.is_selectable || pane.is_suppressed {
+        if !pane.focus.is_selectable || pane.focus.is_suppressed {
             return AgentOutcome::Rejected;
         }
         AgentOutcome::Ok

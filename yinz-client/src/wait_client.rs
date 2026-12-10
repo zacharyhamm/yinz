@@ -84,7 +84,7 @@ fn observe(
                         return Some(closed());
                     };
                     let satisfied = match request {
-                        Wait::PaneWait { exited: true, .. } => pane.exited,
+                        Wait::PaneWait { exited: true, .. } => pane.process.exited,
                         _ => false,
                     };
                     if satisfied {

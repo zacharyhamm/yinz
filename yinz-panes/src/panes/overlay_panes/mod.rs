@@ -733,30 +733,30 @@ impl OverlayPanes {
         let overlay = self.overlay(id)?;
         let pane = self.get(id)?;
         let mut info = pane_info_for_pane(id, pane.as_ref(), group);
-        info.is_floating = true;
-        info.is_suppressed = overlay.carry.hidden;
-        info.is_focused = !overlay.carry.hidden && self.active_panes.pane_id_is_focused(id);
-        info.is_fullscreen = overlay.fullscreen.is_some();
+        info.focus.is_floating = true;
+        info.focus.is_suppressed = overlay.carry.hidden;
+        info.focus.is_focused = !overlay.carry.hidden && self.active_panes.pane_id_is_focused(id);
+        info.focus.is_fullscreen = overlay.fullscreen.is_some();
         info.multipane = self.multipane_info(id);
-        if info.is_fullscreen {
+        if info.focus.is_fullscreen {
             let geom = pane.position_and_size();
             let offset = if matches!(overlay.children, Children::Single(_)) && !pane.borderless() {
                 Offset::frame(1)
             } else {
                 Offset::default()
             };
-            info.pane_x = Column::new(geom.x);
-            info.pane_y = Row::new(geom.y);
-            info.pane_columns = ColumnCount::new(geom.cols.as_usize());
-            info.pane_rows = RowCount::new(geom.rows.as_usize());
-            info.pane_content_x = Column::new(geom.x + offset.left);
-            info.pane_content_y = Row::new(geom.y + offset.top);
-            info.pane_content_columns = ColumnCount::new(
+            info.geometry.outer.x = Column::new(geom.x);
+            info.geometry.outer.y = Row::new(geom.y);
+            info.geometry.outer.columns = ColumnCount::new(geom.cols.as_usize());
+            info.geometry.outer.rows = RowCount::new(geom.rows.as_usize());
+            info.geometry.content.x = Column::new(geom.x + offset.left);
+            info.geometry.content.y = Row::new(geom.y + offset.top);
+            info.geometry.content.columns = ColumnCount::new(
                 geom.cols
                     .as_usize()
                     .saturating_sub(offset.left + offset.right),
             );
-            info.pane_content_rows = RowCount::new(
+            info.geometry.content.rows = RowCount::new(
                 geom.rows
                     .as_usize()
                     .saturating_sub(offset.top + offset.bottom),

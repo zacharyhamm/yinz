@@ -64,10 +64,10 @@ impl super::AgentController {
             && sample.source.started != 0
             && host.agent_process_matches(pane, "claude")
             && host.pane_info(pane).is_some_and(|info| {
-                !info.is_held
-                    && !info.exited
-                    && info.target == yinz_types::command::PaneTarget::Local
-                    && info.agent.as_ref().is_some_and(|agent| {
+                !info.process.is_held
+                    && !info.process.exited
+                    && info.process.target == yinz_types::command::PaneTarget::Local
+                    && info.process.agent.as_ref().is_some_and(|agent| {
                         agent.kind == "claude"
                             && agent.session_id.as_ref() == Some(&hook.session_id)
                     })
@@ -138,7 +138,7 @@ impl super::AgentController {
             .parent
             .clone()
             .or_else(|| self.agent_worker_waits.get(&pane).map(|w| w.parent.clone()))
-            .or_else(|| host.pane_info(pane).and_then(|p| p.agent))?;
+            .or_else(|| host.pane_info(pane).and_then(|p| p.process.agent))?;
         // Parent snapshots supply presentation only. A snapshot taken from a hook report has
         // no run id, and one taken earlier can predate a plugin's rebinding: keep the current
         // record's run and checkout metadata, or overlaying them would unbind or rebind the run.
@@ -199,9 +199,9 @@ impl super::AgentController {
         let info = host.pane_info(pane)?;
         let enter_revision = host.agent_enter_revision(pane);
         let lifecycle = self.agent_lifecycle.get_mut(&pane)?;
-        let valid = !info.is_held
-            && !info.exited
-            && info.agent.as_ref().is_some_and(|agent| {
+        let valid = !info.process.is_held
+            && !info.process.exited
+            && info.process.agent.as_ref().is_some_and(|agent| {
                 agent.kind == "claude" && agent.session_id.as_ref() == Some(&lifecycle.conversation)
             });
         let mut changed = false;
@@ -236,7 +236,7 @@ impl super::AgentController {
         wait: PermissionWait,
     ) -> Option<AgentInfo> {
         let info = host.pane_info(pane)?;
-        let mut agent = info.agent?;
+        let mut agent = info.process.agent?;
         if let Some(parent) = self
             .agent_lifecycle
             .get(&pane)
@@ -246,8 +246,8 @@ impl super::AgentController {
         } else if let Some(workers) = self.agent_worker_waits.get(&pane) {
             agent = workers.parent.clone();
         }
-        if info.is_held
-            || info.exited
+        if info.process.is_held
+            || info.process.exited
             || agent.kind != "claude"
             || agent.session_id.as_deref() != Some(wait.conversation.as_str())
             || agent.state != AgentState::Waiting

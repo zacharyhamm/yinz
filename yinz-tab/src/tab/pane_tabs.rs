@@ -693,7 +693,7 @@ impl Tab {
                 || self.floating_panes.panes_are_visible())
             && self
                 .get_pane_info(pane_id)
-                .is_some_and(|pane| !pane.is_suppressed);
+                .is_some_and(|pane| !pane.focus.is_suppressed);
         Some((pane.current_geom(), pane.get_content_offset(), visible))
     }
 

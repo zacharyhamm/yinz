@@ -807,15 +807,24 @@ fn assert_deferred_reload_preserves_initialization_and_errors(
     mock.teardown(vec![screen_thread, logger]);
 
     assert!(
-        !info.is_selectable,
+        !info.focus.is_selectable,
         "initialization must reach the eventual pane"
     );
-    assert!(info.is_floating);
-    assert!(!info.is_suppressed);
-    assert!(!info.is_focused);
+    assert!(info.focus.is_floating);
+    assert!(!info.focus.is_suppressed);
+    assert!(!info.focus.is_focused);
     assert_eq!(info.title, "Deferred reload");
-    assert_eq!((info.pane_x.get(), info.pane_y.get()), (3, 4));
-    assert_eq!((info.pane_columns.get(), info.pane_rows.get()), (60, 15));
+    assert_eq!(
+        (info.geometry.outer.x.get(), info.geometry.outer.y.get()),
+        (3, 4)
+    );
+    assert_eq!(
+        (
+            info.geometry.outer.columns.get(),
+            info.geometry.outer.rows.get()
+        ),
+        (60, 15)
+    );
     let result = answer(rx);
     assert_eq!(result.affected_pane_id, Some(pane_id));
     assert_eq!(result.error_message, None);

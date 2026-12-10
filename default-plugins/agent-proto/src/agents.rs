@@ -387,7 +387,7 @@ impl HookPhase {
 /// trusted for is the idle clock; this is the agent saying so. Where the two disagree,
 /// this wins.
 ///
-/// The session carries the record itself (`PaneInfo::agent`), whichever road a report took;
+/// The session carries the record itself (`PaneInfoProcess::agent`), whichever road a report took;
 /// a feed is that provider record read back off the manifest. OSC display overrides
 /// are applied separately and never change this notification feed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

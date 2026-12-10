@@ -2293,8 +2293,8 @@ fn recompute_tab_size_instruction_survives_resize_failure_and_schedules_recovery
         .recv_timeout(yinz_test_support::default_timeout())
         .unwrap()
         .unwrap();
-    assert!(pane.pane_x.get() + pane.pane_columns.get() <= small.cols);
-    assert!(pane.pane_y.get() + pane.pane_rows.get() <= small.rows);
+    assert!(pane.geometry.outer.x.get() + pane.geometry.outer.columns.get() <= small.cols);
+    assert!(pane.geometry.outer.y.get() + pane.geometry.outer.rows.get() <= small.rows);
     mock.teardown(vec![thread, server_thread]);
 }
 

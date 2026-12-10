@@ -1252,25 +1252,65 @@ pub fn pane_metadata_bytes(map: &PaneMetadataMap) -> Result<usize, &'static str>
 
 /// Contains all the information for a currently open pane
 ///
-/// # Difference between coordinates/size and content coordinates/size
-///
-/// The pane basic coordinates and size (eg. `pane_x` or `pane_columns`) are the entire space taken
-/// up by this pane - including its frame and title if it has a border.
-///
-/// The pane content coordinates and size (eg. `pane_content_x` or `pane_content_columns`)
-/// represent the area taken by the pane's content, excluding its frame and title if it has a
-/// border.
+/// Fields are grouped by meaning: [`PaneInfoGeometry`] for where the pane is drawn,
+/// [`PaneInfoFocus`] for focus and visibility, and [`PaneInfoProcess`] for the process or agent
+/// running in it. The grouping is Rust-only: the serialized form stays the flat object it has
+/// always been, with the same keys, defaults, omissions and key order (see `PaneInfoWire`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(from = "PaneInfoWire", into = "PaneInfoWire")]
 pub struct PaneInfo {
-    #[serde(default)]
     pub metadata: PaneMetadataMap,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_tabs: Option<crate::pane_tabs::PaneTabsInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multipane: Option<crate::multipane::MultipaneInfo>,
     /// The pane identity, including whether it is a terminal or a plugin.
-    #[serde(flatten, with = "crate::pane_id::legacy_fields")]
     pub id: PaneId,
+    pub geometry: PaneInfoGeometry,
+    pub focus: PaneInfoFocus,
+    pub process: PaneInfoProcess,
+    /// The raw title, used for renaming and saved layouts.
+    pub title: String,
+    /// The full display title, without the pane ID or transient frame indicators.
+    pub display_title: Option<String>,
+    /// Grouped panes (usually through an explicit user action) that are staged for a bulk action
+    /// the index is kept track of in order to preserve the pane group order
+    pub index_in_pane_group: BTreeMap<ClientId, usize>,
+    /// The default foreground color of this pane, if set (e.g. "#00e000")
+    pub default_fg: Option<String>,
+    /// The default background color of this pane, if set (e.g. "#001a3a")
+    pub default_bg: Option<String>,
+}
+
+/// A rectangle of terminal cells, in session coordinates.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaneInfoRect {
+    pub x: Column,
+    pub y: Row,
+    pub columns: ColumnCount,
+    pub rows: RowCount,
+}
+
+/// Where a pane is drawn.
+///
+/// # Difference between the outer and content rectangles
+///
+/// The outer rectangle (serialized as `pane_x`, `pane_columns`, ...) is the entire space taken
+/// up by this pane - including its frame and title if it has a border.
+///
+/// The content rectangle (serialized as `pane_content_x`, `pane_content_columns`, ...)
+/// represents the area taken by the pane's content, excluding its frame and title if it has a
+/// border.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaneInfoGeometry {
+    pub outer: PaneInfoRect,
+    pub content: PaneInfoRect,
+    /// The coordinates of the cursor - if this pane is focused - relative to the pane's
+    /// coordinates
+    pub cursor: Option<CellCoordinates>, // x, y if cursor is visible
+}
+
+/// A pane's focus and visibility.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaneInfoFocus {
     /// Whether the pane is focused in its layer (tiled or floating)
     pub is_focused: bool,
     pub is_fullscreen: bool,
@@ -1280,13 +1320,15 @@ pub struct PaneInfo {
     /// in the background
     pub is_suppressed: bool,
     /// Membership reported by the owning tab, including hidden list entries.
-    #[serde(default)]
     pub is_stack_list_member: bool,
-    /// The raw title, used for renaming and saved layouts.
-    pub title: String,
-    /// The full display title, without the pane ID or transient frame indicators.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_title: Option<String>,
+    /// Unselectable panes are often used for UI elements that do not have direct user interaction
+    /// (eg. the default `status-bar` or `tab-bar`).
+    pub is_selectable: bool,
+}
+
+/// The process or plugin running in a pane, and the agent the session knows of in it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct PaneInfoProcess {
     /// Whether a pane exited or not, note that most panes close themselves before setting this
     /// flag, so this is only relevant to command panes
     pub exited: bool,
@@ -1296,39 +1338,13 @@ pub struct PaneInfo {
     /// exited and is waiting to be re-run or closed)
     pub is_held: bool,
     /// Why this held agent command cannot safely restart, if applicable.
-    #[serde(default)]
     pub restart_error: Option<String>,
-    /// Last reported conversation, retained after SessionEnd until a fresh restart,
-    /// command replacement, or provider change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_agent_session_id: Option<String>,
-    pub pane_x: Column,
-    pub pane_content_x: Column,
-    pub pane_y: Row,
-    pub pane_content_y: Row,
-    pub pane_rows: RowCount,
-    pub pane_content_rows: RowCount,
-    pub pane_columns: ColumnCount,
-    pub pane_content_columns: ColumnCount,
-    /// The coordinates of the cursor - if this pane is focused - relative to the pane's
-    /// coordinates
-    pub cursor_coordinates_in_pane: Option<CellCoordinates>, // x, y if cursor is visible
     /// If this is a command pane, this will show the stringified version of the command and its
     /// arguments
     pub terminal_command: Option<String>,
     /// The URL from which this plugin was loaded (eg. `yinz:strider` for the built-in `strider`
     /// plugin or `file:/path/to/my/plugin.scm` for a local plugin)
     pub plugin_url: Option<String>,
-    /// Unselectable panes are often used for UI elements that do not have direct user interaction
-    /// (eg. the default `status-bar` or `tab-bar`).
-    pub is_selectable: bool,
-    /// Grouped panes (usually through an explicit user action) that are staged for a bulk action
-    /// the index is kept track of in order to preserve the pane group order
-    pub index_in_pane_group: BTreeMap<ClientId, usize>,
-    /// The default foreground color of this pane, if set (e.g. "#00e000")
-    pub default_fg: Option<String>,
-    /// The default background color of this pane, if set (e.g. "#001a3a")
-    pub default_bg: Option<String>,
     /// The folder this pane's process is in right now, for a terminal pane.
     ///
     /// Carried on every manifest rather than only announced by `CwdChanged`: an
@@ -1336,7 +1352,6 @@ pub struct PaneInfo {
     /// it — had no second way to find out and stayed wrong about the pane for as
     /// long as it lived. `None` for a plugin pane, which is not a process in a
     /// folder.
-    #[serde(default)]
     pub cwd: Option<String>,
     /// The machine this pane's process runs on, if it is not this one.
     ///
@@ -1344,22 +1359,280 @@ pub struct PaneInfo {
     /// `--remote-host`. It is here so a pane's *identity* is complete: two panes
     /// sitting in `/home/me/work` on different machines are in different folders,
     /// and anything keying on the path alone would quietly merge them.
-    #[serde(default)]
     pub host: Option<String>,
-    #[serde(default)]
     pub target: PaneTarget,
     /// The agent running in this pane, if the session knows of one. See [`AgentInfo`].
-    #[serde(default)]
     pub agent: Option<AgentInfo>,
     /// OSC presentation only; never a correlated completion or identity proof.
+    pub program_status: crate::program_status::ProgramStatusView,
+    /// Last reported conversation, retained after SessionEnd until a fresh restart,
+    /// command replacement, or provider change.
+    pub last_agent_session_id: Option<String>,
+    /// Receipt time of the last accepted live hook. Replay and display updates do not change it.
+    pub last_hook_at_ms: Option<i64>,
+}
+
+/// `PaneInfo`'s serialized form: the flat field list it had before its fields were grouped,
+/// kept field for field so every key, default, omission and the key order stay byte-identical.
+///
+/// Serializer inventory: serde_json is the only serde format that carries `PaneInfo`. Plugin
+/// events go through `serde_json::to_value` (`yinz-plugin-host` `event.rs`, `response.rs`) and
+/// then the Steel bridge (`yinz-steel` `bridge.rs`, `Value` to a Steel hash map); `yinz action
+/// list-panes --json` pretty-prints `PaneListEntry`, which flattens `PaneInfo`
+/// (`yinz-routing` `queries.rs`); web payloads embed it (`yinz-bus` `web.rs`). Session metadata
+/// uses a hand-written KDL codec, not serde. No protobuf, bincode or other non-self-describing
+/// format carries `PaneInfo`. The one `flatten` below (the identity) is the same as before the
+/// grouping, so self-describing requirements and `Content` buffering are unchanged.
+///
+/// Both conversions destructure exhaustively, so a field added on either side fails to compile
+/// until the other side has it too.
+#[derive(Deserialize, Serialize)]
+struct PaneInfoWire {
+    #[serde(default)]
+    metadata: PaneMetadataMap,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pane_tabs: Option<crate::pane_tabs::PaneTabsInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    multipane: Option<crate::multipane::MultipaneInfo>,
+    #[serde(flatten, with = "crate::pane_id::legacy_fields")]
+    id: PaneId,
+    is_focused: bool,
+    is_fullscreen: bool,
+    is_floating: bool,
+    is_suppressed: bool,
+    #[serde(default)]
+    is_stack_list_member: bool,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_title: Option<String>,
+    exited: bool,
+    exit_status: Option<i32>,
+    is_held: bool,
+    #[serde(default)]
+    restart_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_agent_session_id: Option<String>,
+    pane_x: Column,
+    pane_content_x: Column,
+    pane_y: Row,
+    pane_content_y: Row,
+    pane_rows: RowCount,
+    pane_content_rows: RowCount,
+    pane_columns: ColumnCount,
+    pane_content_columns: ColumnCount,
+    cursor_coordinates_in_pane: Option<CellCoordinates>,
+    terminal_command: Option<String>,
+    plugin_url: Option<String>,
+    is_selectable: bool,
+    index_in_pane_group: BTreeMap<ClientId, usize>,
+    default_fg: Option<String>,
+    default_bg: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    target: PaneTarget,
+    #[serde(default)]
+    agent: Option<AgentInfo>,
     #[serde(
         default,
         skip_serializing_if = "crate::program_status::ProgramStatusView::is_empty"
     )]
-    pub program_status: crate::program_status::ProgramStatusView,
-    /// Receipt time of the last accepted live hook. Replay and display updates do not change it.
+    program_status: crate::program_status::ProgramStatusView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_hook_at_ms: Option<i64>,
+    last_hook_at_ms: Option<i64>,
+}
+
+impl From<PaneInfoWire> for PaneInfo {
+    fn from(wire: PaneInfoWire) -> Self {
+        let PaneInfoWire {
+            metadata,
+            pane_tabs,
+            multipane,
+            id,
+            is_focused,
+            is_fullscreen,
+            is_floating,
+            is_suppressed,
+            is_stack_list_member,
+            title,
+            display_title,
+            exited,
+            exit_status,
+            is_held,
+            restart_error,
+            last_agent_session_id,
+            pane_x,
+            pane_content_x,
+            pane_y,
+            pane_content_y,
+            pane_rows,
+            pane_content_rows,
+            pane_columns,
+            pane_content_columns,
+            cursor_coordinates_in_pane,
+            terminal_command,
+            plugin_url,
+            is_selectable,
+            index_in_pane_group,
+            default_fg,
+            default_bg,
+            cwd,
+            host,
+            target,
+            agent,
+            program_status,
+            last_hook_at_ms,
+        } = wire;
+        PaneInfo {
+            metadata,
+            pane_tabs,
+            multipane,
+            id,
+            geometry: PaneInfoGeometry {
+                outer: PaneInfoRect {
+                    x: pane_x,
+                    y: pane_y,
+                    columns: pane_columns,
+                    rows: pane_rows,
+                },
+                content: PaneInfoRect {
+                    x: pane_content_x,
+                    y: pane_content_y,
+                    columns: pane_content_columns,
+                    rows: pane_content_rows,
+                },
+                cursor: cursor_coordinates_in_pane,
+            },
+            focus: PaneInfoFocus {
+                is_focused,
+                is_fullscreen,
+                is_floating,
+                is_suppressed,
+                is_stack_list_member,
+                is_selectable,
+            },
+            process: PaneInfoProcess {
+                exited,
+                exit_status,
+                is_held,
+                restart_error,
+                terminal_command,
+                plugin_url,
+                cwd,
+                host,
+                target,
+                agent,
+                program_status,
+                last_agent_session_id,
+                last_hook_at_ms,
+            },
+            title,
+            display_title,
+            index_in_pane_group,
+            default_fg,
+            default_bg,
+        }
+    }
+}
+
+impl From<PaneInfo> for PaneInfoWire {
+    fn from(pane: PaneInfo) -> Self {
+        let PaneInfo {
+            metadata,
+            pane_tabs,
+            multipane,
+            id,
+            geometry:
+                PaneInfoGeometry {
+                    outer:
+                        PaneInfoRect {
+                            x: pane_x,
+                            y: pane_y,
+                            columns: pane_columns,
+                            rows: pane_rows,
+                        },
+                    content:
+                        PaneInfoRect {
+                            x: pane_content_x,
+                            y: pane_content_y,
+                            columns: pane_content_columns,
+                            rows: pane_content_rows,
+                        },
+                    cursor: cursor_coordinates_in_pane,
+                },
+            focus:
+                PaneInfoFocus {
+                    is_focused,
+                    is_fullscreen,
+                    is_floating,
+                    is_suppressed,
+                    is_stack_list_member,
+                    is_selectable,
+                },
+            process:
+                PaneInfoProcess {
+                    exited,
+                    exit_status,
+                    is_held,
+                    restart_error,
+                    terminal_command,
+                    plugin_url,
+                    cwd,
+                    host,
+                    target,
+                    agent,
+                    program_status,
+                    last_agent_session_id,
+                    last_hook_at_ms,
+                },
+            title,
+            display_title,
+            index_in_pane_group,
+            default_fg,
+            default_bg,
+        } = pane;
+        PaneInfoWire {
+            metadata,
+            pane_tabs,
+            multipane,
+            id,
+            is_focused,
+            is_fullscreen,
+            is_floating,
+            is_suppressed,
+            is_stack_list_member,
+            title,
+            display_title,
+            exited,
+            exit_status,
+            is_held,
+            restart_error,
+            last_agent_session_id,
+            pane_x,
+            pane_content_x,
+            pane_y,
+            pane_content_y,
+            pane_rows,
+            pane_content_rows,
+            pane_columns,
+            pane_content_columns,
+            cursor_coordinates_in_pane,
+            terminal_command,
+            plugin_url,
+            is_selectable,
+            index_in_pane_group,
+            default_fg,
+            default_bg,
+            cwd,
+            host,
+            target,
+            agent,
+            program_status,
+            last_hook_at_ms,
+        }
+    }
 }
 
 impl PaneInfo {
@@ -1723,7 +1996,7 @@ pub struct PaneGitProbe {
 ///
 /// A local pane is an `Err`: nothing on this machine has a cached probe to give,
 /// and a plugin wanting one runs Git itself. That is not a failure worth
-/// special-casing — callers branch on `PaneInfo::host` before asking — but it is
+/// special-casing — callers branch on `PaneInfoProcess::host` before asking — but it is
 /// worth saying rather than returning an empty answer that reads as "not a
 /// repository".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

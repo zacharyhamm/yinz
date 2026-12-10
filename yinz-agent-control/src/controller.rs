@@ -641,7 +641,7 @@ impl AgentController {
         // submission or parseable composer to attest to its consumption.
         let agent = host
             .pane_info(pane)
-            .and_then(|info| info.agent)
+            .and_then(|info| info.process.agent)
             .ok_or("Controller identity unavailable")?;
         let lifecycle = self
             .agent_lifecycle

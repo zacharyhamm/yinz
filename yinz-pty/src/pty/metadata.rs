@@ -910,7 +910,7 @@ impl Pty {
     /// which every pane in the session is waiting on. A local pane is an `Err`
     /// for the same reason — there is nothing cached to give, and spawning two
     /// `git` processes to make one would block that thread. Plugins branch on
-    /// `PaneInfo::host` and run Git themselves for a local pane.
+    /// `PaneInfoProcess::host` and run Git themselves for a local pane.
     pub(crate) fn get_pane_git_probe(
         &self,
         pane_id: PaneId,

@@ -89,7 +89,7 @@ pub(super) fn late_bootstrap(
             && hook.session_id.is_empty()
     }) && host
         .pane_info(pane_id)
-        .and_then(|info| info.agent)
+        .and_then(|info| info.process.agent)
         .is_some_and(|agent| {
             agent.kind == "muse"
                 && agent.source == yinz_types::agent::AgentSource::Reported

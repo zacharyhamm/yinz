@@ -168,7 +168,7 @@ fn opening_a_scrollback_editor_by_pane_id_publishes_its_membership() {
                         let has_pane = |id, suppressed| {
                             manifest.panes.values().flatten().any(|pane| {
                                 pane.id == PaneId::Terminal(TerminalId::new(id))
-                                    && pane.is_suppressed == suppressed
+                                    && pane.focus.is_suppressed == suppressed
                             })
                         };
                         has_pane(9, false) && has_pane(0, true)

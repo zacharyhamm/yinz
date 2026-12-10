@@ -20,10 +20,11 @@ pub struct AgentPresentation {
 
 impl AgentPresentation {
     pub fn from_pane(pane: &PaneInfo) -> Option<Self> {
-        let agent = pane.agent.as_ref()?;
+        let agent = pane.process.agent.as_ref()?;
         let provider = one_line(&agent.kind.replace('◆', ""));
-        let state = pane.program_status.agent_state(agent.state);
+        let state = pane.process.program_status.agent_state(agent.state);
         let activity = pane
+            .process
             .program_status
             .current
             .as_ref()
@@ -45,8 +46,9 @@ impl AgentPresentation {
                 provider
             },
             state,
-            host: pane.target.display().map(|host| one_line(&host)),
+            host: pane.process.target.display().map(|host| one_line(&host)),
             bubblewrap: pane
+                .process
                 .target
                 .bubblewrap_root()
                 .map(|root| one_line(&root.to_string_lossy())),

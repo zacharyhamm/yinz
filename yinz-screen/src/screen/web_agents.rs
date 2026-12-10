@@ -82,8 +82,8 @@ impl Screen {
                             && self.core.active_tab_ids.keys().any(|client| {
                                 self.get_active_pane_id(client) == Some(live.pane.id)
                             }),
-                        selectable: live.pane.is_selectable,
-                        suppressed: live.pane.is_suppressed,
+                        selectable: live.pane.focus.is_selectable,
+                        suppressed: live.pane.focus.is_suppressed,
                         usage_unavailable: live.usage_unavailable(),
                         details: live.text(),
                         header: WebLiveHeader {
@@ -143,7 +143,7 @@ impl Screen {
                     return None;
                 };
                 agent
-                    .matches_agent(&live.id(), live.pane.agent.as_ref()?)
+                    .matches_agent(&live.id(), live.pane.process.agent.as_ref()?)
                     .then_some((live.pane.id, source))
             });
         let (pane, source) = matches.next().ok_or(WebFocusError::TargetChanged)?;
@@ -423,7 +423,7 @@ impl Screen {
                 .live_agents_with_tabs()
                 .into_iter()
                 .filter(|(live, tab)| {
-                    let Some(info) = live.pane.agent.as_ref() else {
+                    let Some(info) = live.pane.process.agent.as_ref() else {
                         return false;
                     };
                     live.presentation().is_some()
@@ -458,7 +458,8 @@ impl Screen {
                     "Focus is temporarily unavailable while the peer publishes its renamed session. Refresh Agents and reopen the card.".into(),
                 ));
             }
-            if expected_instance.is_some() && (!live.pane.is_selectable || live.pane.is_suppressed)
+            if expected_instance.is_some()
+                && (!live.pane.focus.is_selectable || live.pane.focus.is_suppressed)
             {
                 return Err(WebFocusError::Unavailable(
                     "The peer pane cannot be focused. Refresh Agents and try again.".into(),

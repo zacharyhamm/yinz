@@ -389,7 +389,10 @@ fn new_agent_actual_runtimes_hide_agents_panel_and_focus_created_pane() {
                 },
                 PaneInfo {
                     id: PaneId::Plugin(PluginId::new(20)),
-                    plugin_url: Some("yinz:agents".into()),
+                    process: PaneInfoProcess {
+                        plugin_url: Some("yinz:agents".into()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             ],
@@ -399,7 +402,7 @@ fn new_agent_actual_runtimes_hide_agents_panel_and_focus_created_pane() {
     // The recorded panel used Agents identity; the current host supplies container identity.
     if let Event::PaneUpdate(manifest) = &mut event {
         let pane = &mut manifest.panes.get_mut(&TabPosition::new(0)).unwrap()[1];
-        pane.plugin_url = Some("file:/custom.scm".into());
+        pane.process.plugin_url = Some("file:/custom.scm".into());
         pane.pane_tabs = Some(serde_json::from_value(json!({
             "id":7, "pane_id":{"Plugin":20}, "active":0, "bar_focused":[], "overlay_group":true,
             "tabs":[{"descriptor":{"label":"Custom","location":"file:/custom.scm"},"plugin_id":20,"state":"Ready"}]
@@ -425,13 +428,19 @@ fn new_agent_actual_runtimes_duplicate_explicit_hidden_sandbox_source() {
             if matches!(command, PluginCommand::GetPaneInfo(..)) {
                 Some(json_reply(PaneInfo {
                     id: PaneId::Terminal(TerminalId::new(7)),
-                    terminal_command: Some("codex".into()),
-                    cwd: Some("/sandbox/work".into()),
-                    is_suppressed: true,
-                    target: yinz_types::command::PaneTarget::bubblewrap(std::path::Path::new(
-                        "/sandbox",
-                    ))
-                    .unwrap(),
+                    focus: PaneInfoFocus {
+                        is_suppressed: true,
+                        ..Default::default()
+                    },
+                    process: PaneInfoProcess {
+                        terminal_command: Some("codex".into()),
+                        cwd: Some("/sandbox/work".into()),
+                        target: yinz_types::command::PaneTarget::bubblewrap(std::path::Path::new(
+                            "/sandbox",
+                        ))
+                        .unwrap(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }))
             } else {

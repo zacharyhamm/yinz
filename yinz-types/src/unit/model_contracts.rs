@@ -378,12 +378,13 @@ fn pane_hook_recency_is_optional_and_roundtrips() {
     assert_eq!(
         serde_json::from_value::<PaneInfo>(value.clone())
             .unwrap()
+            .process
             .last_hook_at_ms,
         None
     );
     value["last_hook_at_ms"] = serde_json::json!(123);
     let pane: PaneInfo = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(pane.last_hook_at_ms, Some(123));
+    assert_eq!(pane.process.last_hook_at_ms, Some(123));
     assert_eq!(serde_json::to_value(pane).unwrap(), value);
 }
 
@@ -404,14 +405,14 @@ mod pane_info_fixtures {
     use crate::program_status::{ProgramState, ProgramStatusRecord, ProgramStatusView};
 
     fn rects(pane: &mut PaneInfo, outer: [usize; 4], content: [usize; 4]) {
-        pane.pane_x = Column::new(outer[0]);
-        pane.pane_y = Row::new(outer[1]);
-        pane.pane_columns = ColumnCount::new(outer[2]);
-        pane.pane_rows = RowCount::new(outer[3]);
-        pane.pane_content_x = Column::new(content[0]);
-        pane.pane_content_y = Row::new(content[1]);
-        pane.pane_content_columns = ColumnCount::new(content[2]);
-        pane.pane_content_rows = RowCount::new(content[3]);
+        pane.geometry.outer.x = Column::new(outer[0]);
+        pane.geometry.outer.y = Row::new(outer[1]);
+        pane.geometry.outer.columns = ColumnCount::new(outer[2]);
+        pane.geometry.outer.rows = RowCount::new(outer[3]);
+        pane.geometry.content.x = Column::new(content[0]);
+        pane.geometry.content.y = Row::new(content[1]);
+        pane.geometry.content.columns = ColumnCount::new(content[2]);
+        pane.geometry.content.rows = RowCount::new(content[3]);
     }
 
     /// A focused, framed terminal pane running a shell.
@@ -420,12 +421,12 @@ mod pane_info_fixtures {
             id: PaneId::from_legacy(3, false),
             ..Default::default()
         };
-        pane.is_focused = true;
-        pane.is_selectable = true;
+        pane.focus.is_focused = true;
+        pane.focus.is_selectable = true;
         pane.title = "zsh".to_owned();
         rects(&mut pane, [0, 0, 80, 24], [1, 1, 78, 22]);
-        pane.cursor_coordinates_in_pane = Some(CellCoordinates::new(Column::new(4), Row::new(2)));
-        pane.cwd = Some("/home/me/work".to_owned());
+        pane.geometry.cursor = Some(CellCoordinates::new(Column::new(4), Row::new(2)));
+        pane.process.cwd = Some("/home/me/work".to_owned());
         pane
     }
 
@@ -437,7 +438,7 @@ mod pane_info_fixtures {
         };
         pane.title = "compact-bar".to_owned();
         rects(&mut pane, [0, 24, 80, 1], [0, 24, 80, 1]);
-        pane.plugin_url = Some("yinz:compact-bar".to_owned());
+        pane.process.plugin_url = Some("yinz:compact-bar".to_owned());
         pane
     }
 
@@ -478,37 +479,37 @@ mod pane_info_fixtures {
                 ratio: 2500,
             },
         });
-        pane.is_focused = true;
-        pane.is_fullscreen = true;
-        pane.is_floating = true;
-        pane.is_suppressed = true;
-        pane.is_stack_list_member = true;
+        pane.focus.is_focused = true;
+        pane.focus.is_fullscreen = true;
+        pane.focus.is_floating = true;
+        pane.focus.is_suppressed = true;
+        pane.focus.is_stack_list_member = true;
         pane.title = "claude \"q\"".to_owned();
         pane.display_title = Some("Claude – ünïcode".to_owned());
-        pane.exited = true;
-        pane.exit_status = Some(-9);
-        pane.is_held = true;
-        pane.restart_error = Some("no restart".to_owned());
-        pane.last_agent_session_id = Some("session-1".to_owned());
+        pane.process.exited = true;
+        pane.process.exit_status = Some(-9);
+        pane.process.is_held = true;
+        pane.process.restart_error = Some("no restart".to_owned());
+        pane.process.last_agent_session_id = Some("session-1".to_owned());
         rects(&mut pane, [10, 5, 60, 20], [11, 6, 58, 18]);
-        pane.cursor_coordinates_in_pane = Some(CellCoordinates::new(Column::new(57), Row::new(17)));
-        pane.terminal_command = Some("claude --resume".to_owned());
-        pane.plugin_url = Some("file:/tmp/p.scm".to_owned());
-        pane.is_selectable = true;
+        pane.geometry.cursor = Some(CellCoordinates::new(Column::new(57), Row::new(17)));
+        pane.process.terminal_command = Some("claude --resume".to_owned());
+        pane.process.plugin_url = Some("file:/tmp/p.scm".to_owned());
+        pane.focus.is_selectable = true;
         pane.index_in_pane_group.insert(ClientId::new(1), 0);
         pane.index_in_pane_group.insert(ClientId::new(3), 2);
         pane.default_fg = Some("#00e000".to_owned());
         pane.default_bg = Some("#001a3a".to_owned());
-        pane.cwd = Some("/srv/x".to_owned());
-        pane.host = Some("build-box".to_owned());
-        pane.target = PaneTarget::Ssh {
+        pane.process.cwd = Some("/srv/x".to_owned());
+        pane.process.host = Some("build-box".to_owned());
+        pane.process.target = PaneTarget::Ssh {
             host: "me@build-box".to_owned(),
         };
         let mut agent: AgentInfo =
             serde_json::from_str(r#"{"kind":"claude","state":"Waiting"}"#).unwrap();
         agent.detail = Some("Bash".to_owned());
         agent.session_id = Some("session-1".to_owned());
-        pane.agent = Some(agent);
+        pane.process.agent = Some(agent);
         let record = ProgramStatusRecord {
             id: Some("job".to_owned()),
             state: Some(ProgramState::Blocked),
@@ -516,11 +517,11 @@ mod pane_info_fixtures {
             updated_ms: u64::MAX,
             ..Default::default()
         };
-        pane.program_status = ProgramStatusView {
+        pane.process.program_status = ProgramStatusView {
             records: vec![record.clone()],
             current: Some(record),
         };
-        pane.last_hook_at_ms = Some(-1);
+        pane.process.last_hook_at_ms = Some(-1);
         pane
     }
 
@@ -530,8 +531,8 @@ mod pane_info_fixtures {
             id: PaneId::from_legacy(12, false),
             ..Default::default()
         };
-        pane.is_floating = true;
-        pane.is_selectable = true;
+        pane.focus.is_floating = true;
+        pane.focus.is_selectable = true;
         pane.title = "floating".to_owned();
         rects(&mut pane, [20, 8, 40, 12], [21, 9, 38, 10]);
         pane
@@ -748,22 +749,22 @@ fn pane_info_without_defaulted_keys_reads_todays_defaults() {
         id: PaneId::from_legacy(5, true),
         ..Default::default()
     };
-    expected.is_focused = true;
-    expected.is_fullscreen = true;
-    expected.is_floating = true;
-    expected.is_suppressed = true;
+    expected.focus.is_focused = true;
+    expected.focus.is_fullscreen = true;
+    expected.focus.is_floating = true;
+    expected.focus.is_suppressed = true;
     expected.title = "t".to_owned();
-    expected.exited = true;
-    expected.is_held = true;
-    expected.pane_x = Column::new(1);
-    expected.pane_content_x = Column::new(2);
-    expected.pane_y = Row::new(3);
-    expected.pane_content_y = Row::new(4);
-    expected.pane_rows = RowCount::new(5);
-    expected.pane_content_rows = RowCount::new(6);
-    expected.pane_columns = ColumnCount::new(7);
-    expected.pane_content_columns = ColumnCount::new(8);
-    expected.is_selectable = true;
+    expected.process.exited = true;
+    expected.process.is_held = true;
+    expected.geometry.outer.x = Column::new(1);
+    expected.geometry.content.x = Column::new(2);
+    expected.geometry.outer.y = Row::new(3);
+    expected.geometry.content.y = Row::new(4);
+    expected.geometry.outer.rows = RowCount::new(5);
+    expected.geometry.content.rows = RowCount::new(6);
+    expected.geometry.outer.columns = ColumnCount::new(7);
+    expected.geometry.content.columns = ColumnCount::new(8);
+    expected.focus.is_selectable = true;
     expected
         .index_in_pane_group
         .insert(crate::internal_ids::ClientId::new(1), 0);
@@ -773,21 +774,21 @@ fn pane_info_without_defaulted_keys_reads_todays_defaults() {
     assert!(pane.metadata.is_empty());
     assert_eq!(pane.pane_tabs, None);
     assert_eq!(pane.multipane, None);
-    assert!(!pane.is_stack_list_member);
+    assert!(!pane.focus.is_stack_list_member);
     assert_eq!(pane.display_title, None);
-    assert_eq!(pane.restart_error, None);
-    assert_eq!(pane.last_agent_session_id, None);
-    assert_eq!(pane.cwd, None);
-    assert_eq!(pane.host, None);
-    assert_eq!(pane.target, PaneTarget::Local);
-    assert_eq!(pane.agent, None);
-    assert!(pane.program_status.is_empty());
-    assert_eq!(pane.last_hook_at_ms, None);
+    assert_eq!(pane.process.restart_error, None);
+    assert_eq!(pane.process.last_agent_session_id, None);
+    assert_eq!(pane.process.cwd, None);
+    assert_eq!(pane.process.host, None);
+    assert_eq!(pane.process.target, PaneTarget::Local);
+    assert_eq!(pane.process.agent, None);
+    assert!(pane.process.program_status.is_empty());
+    assert_eq!(pane.process.last_hook_at_ms, None);
     // `Option` keys without `#[serde(default)]` are accepted when missing, too.
-    assert_eq!(pane.exit_status, None);
-    assert_eq!(pane.cursor_coordinates_in_pane, None);
-    assert_eq!(pane.terminal_command, None);
-    assert_eq!(pane.plugin_url, None);
+    assert_eq!(pane.process.exit_status, None);
+    assert_eq!(pane.geometry.cursor, None);
+    assert_eq!(pane.process.terminal_command, None);
+    assert_eq!(pane.process.plugin_url, None);
     assert_eq!(pane.default_fg, None);
     assert_eq!(pane.default_bg, None);
 }

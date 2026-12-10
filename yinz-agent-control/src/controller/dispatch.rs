@@ -140,9 +140,9 @@ fn broadcast_interrupt(
 
 fn publish_observation(session: &mut impl AgentSession, pane: PaneId) {
     let (agents, host) = session.agents_and_host();
-    let previous = host.pane_info(pane).and_then(|p| p.agent);
+    let previous = host.pane_info(pane).and_then(|p| p.process.agent);
     agents.reconcile_claude_parent(host, pane);
-    let current = host.pane_info(pane).and_then(|p| p.agent);
+    let current = host.pane_info(pane).and_then(|p| p.process.agent);
     if previous != current
         && let (Some(previous), Some(current)) = (previous, current)
     {
@@ -300,9 +300,9 @@ pub fn apply_queued_agent_report(
         report.state,
         yinz_types::agent::report::AgentReportState::Clear
     )
-    .then(|| host.pane_info(pane_id).and_then(|pane| pane.agent))
+    .then(|| host.pane_info(pane_id).and_then(|pane| pane.process.agent))
     .flatten();
-    let previous = host.pane_info(pane_id).and_then(|pane| pane.agent);
+    let previous = host.pane_info(pane_id).and_then(|pane| pane.process.agent);
     if report.kind == "claude"
         && let Some(hook) = &hook
     {
@@ -321,7 +321,7 @@ pub fn apply_queued_agent_report(
         if trace.enabled {
             let lifecycle = host
                 .pane_info(pane_id)
-                .and_then(|info| info.agent)
+                .and_then(|info| info.process.agent)
                 .is_some_and(|agent| {
                     agent.source == AgentSource::Reported
                         && (agent.session_id.as_deref().is_some_and(|conversation| {
@@ -363,7 +363,7 @@ pub fn apply_queued_agent_report(
         }
     }
     let (_, host) = session.agents_and_host();
-    let current = host.pane_info(pane_id).and_then(|pane| pane.agent);
+    let current = host.pane_info(pane_id).and_then(|pane| pane.process.agent);
     if previous != current {
         host.state_hooks(pane_id, previous.as_ref(), current.as_ref());
         session.publish_if_tab_names_changed()?;

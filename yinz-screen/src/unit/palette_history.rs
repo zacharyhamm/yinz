@@ -1,5 +1,6 @@
 use super::*;
 use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
+use yinz_types::data::PaneInfoProcess;
 
 fn live_agent() -> LiveAgent {
     LiveAgent {
@@ -8,18 +9,21 @@ fn live_agent() -> LiveAgent {
         host_id: Some("host-a".into()),
         metadata: BTreeMap::new(),
         pane: PaneInfo {
-            agent: Some(AgentInfo {
-                kind: "codex".into(),
-                state: AgentState::Idle,
-                source: AgentSource::Reported,
-                detail: None,
-                waiting_on: None,
-                wait_reason: None,
-                wait_needs_a_person: false,
-                cwd: None,
-                session_id: Some("provider-session".into()),
-                run_id: None,
-            }),
+            process: PaneInfoProcess {
+                agent: Some(AgentInfo {
+                    kind: "codex".into(),
+                    state: AgentState::Idle,
+                    source: AgentSource::Reported,
+                    detail: None,
+                    waiting_on: None,
+                    wait_reason: None,
+                    wait_needs_a_person: false,
+                    cwd: None,
+                    session_id: Some("provider-session".into()),
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         },
     }
@@ -30,8 +34,8 @@ fn live_identity_qualifies_host_session_and_provider_session_but_allows_metadata
     let original = live_agent();
     assert_eq!(original.run().as_deref(), Some("codex:provider-session"));
     let mut refreshed = original.clone();
-    refreshed.pane.agent.as_mut().unwrap().state = AgentState::Busy;
-    refreshed.pane.agent.as_mut().unwrap().run_id = Some("recorded-run".into());
+    refreshed.pane.process.agent.as_mut().unwrap().state = AgentState::Busy;
+    refreshed.pane.process.agent.as_mut().unwrap().run_id = Some("recorded-run".into());
     assert!(original.same(&refreshed));
     assert_eq!(refreshed.run().as_deref(), Some("recorded-run"));
     let mut changed = refreshed.clone();
@@ -43,10 +47,10 @@ fn live_identity_qualifies_host_session_and_provider_session_but_allows_metadata
     assert_ne!(changed.id(), original.id());
     assert!(!original.same(&changed));
     changed = refreshed.clone();
-    changed.pane.agent.as_mut().unwrap().session_id = Some("replacement".into());
+    changed.pane.process.agent.as_mut().unwrap().session_id = Some("replacement".into());
     assert!(!original.same(&changed));
     changed = refreshed.clone();
-    changed.pane.agent.as_mut().unwrap().run_id = Some("replacement-run".into());
+    changed.pane.process.agent.as_mut().unwrap().run_id = Some("replacement-run".into());
     assert!(!refreshed.same(&changed));
     assert!(original.text().contains("directory: Unavailable"));
 }
@@ -81,7 +85,7 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
     };
     let original = id(browser.prompt_action(&session, &values).unwrap());
     let live = browser.live.as_mut().unwrap();
-    let agent = live.pane.agent.as_mut().unwrap();
+    let agent = live.pane.process.agent.as_mut().unwrap();
     agent.state = AgentState::Busy;
     agent.run_id = Some("recorded-run".into());
     assert_eq!(
@@ -93,8 +97,10 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         let live = browser.live.as_mut().unwrap();
         match target {
             "session" => live.session = "peer".into(),
-            "conversation" => live.pane.agent.as_mut().unwrap().session_id = Some("other".into()),
-            _ => live.pane.agent.as_mut().unwrap().kind = "claude".into(),
+            "conversation" => {
+                live.pane.process.agent.as_mut().unwrap().session_id = Some("other".into())
+            },
+            _ => live.pane.process.agent.as_mut().unwrap().kind = "claude".into(),
         }
         let changed = browser.prompt_action(&session, &values).unwrap();
         assert!(

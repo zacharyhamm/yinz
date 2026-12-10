@@ -11,7 +11,7 @@ impl super::AgentController {
     ) {
         let valid = host
             .pane_info(pane)
-            .is_some_and(|info| info.agent.as_ref() == Some(&tracking.agent))
+            .is_some_and(|info| info.process.agent.as_ref() == Some(&tracking.agent))
             && host.agent_process_matches(pane, &tracking.agent.kind)
             && tracking.lifecycle.as_ref().is_none_or(|l| {
                 l.kind == tracking.agent.kind
@@ -27,7 +27,9 @@ impl super::AgentController {
             return;
         }
         let live = host.pane_info(pane).is_some_and(|info| {
-            !info.is_held && !info.exited && tracking.agent.state != AgentState::Exited
+            !info.process.is_held
+                && !info.process.exited
+                && tracking.agent.state != AgentState::Exited
         });
         let destination = host.agent_input_revision(pane);
         crate::handoff::remap_input(&mut tracking, destination);
@@ -80,7 +82,7 @@ impl super::AgentController {
         host: &impl AgentHost,
         pane: PaneId,
     ) -> Option<AgentTrackingHandoff> {
-        host.pane_info(pane)?.agent?;
+        host.pane_info(pane)?.process.agent?;
         // Finish requests while the source pane still exists, so retained results and replies
         // describe the original target. A partially delivered prompt must remain unconsumed.
         let partial = self.partial_agent_input(pane);
@@ -162,7 +164,7 @@ impl super::AgentController {
         pane: PaneId,
         partial: bool,
     ) -> Option<AgentTrackingHandoff> {
-        let agent = host.pane_info(pane)?.agent?;
+        let agent = host.pane_info(pane)?.process.agent?;
         let mut lifecycle = self.agent_lifecycle.get(&pane).map(Lifecycle::handoff);
         if partial && let Some(lifecycle) = &mut lifecycle {
             lifecycle.input_revision = None;
@@ -210,10 +212,10 @@ impl super::AgentController {
         pane: PaneId,
     ) -> Option<yinz_types::data::WarpedAgentInput> {
         let info = host.pane_info(pane)?;
-        let agent = info.agent?;
+        let agent = info.process.agent?;
         let conversation = agent.session_id?;
-        if info.is_held
-            || info.exited
+        if info.process.is_held
+            || info.process.exited
             || agent.state == AgentState::Exited
             || agent.kind != "codex"
             || agent.source != AgentSource::Reported
@@ -254,9 +256,9 @@ impl super::AgentController {
     ) {
         if input.kind == "codex"
             && host.pane_info(pane).is_some_and(|info| {
-                !info.is_held
-                    && !info.exited
-                    && info.agent.is_some_and(|agent| {
+                !info.process.is_held
+                    && !info.process.exited
+                    && info.process.agent.is_some_and(|agent| {
                         agent.source == AgentSource::Reported
                             && agent.kind == input.kind
                             && agent.session_id.as_ref() == Some(&input.conversation)

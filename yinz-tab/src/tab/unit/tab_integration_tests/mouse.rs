@@ -3612,7 +3612,7 @@ fn reserving_a_suppressed_pane_does_not_evict_the_tabs_working_pane() {
         tab.new_pane(pid, None, None, true, false, placement, None, None)
             .unwrap();
         assert!(working.iter().all(|id| tab.has_pane_with_pid(id)));
-        assert!(tab.get_pane_info(pid).unwrap().is_suppressed);
+        assert!(tab.get_pane_info(pid).unwrap().focus.is_suppressed);
     }
 }
 

@@ -3081,22 +3081,22 @@ impl Tab {
             let mut info = pane_info_for_pane(&pane_id, pane.as_ref(), &current_pane_group);
             // Note: is_focused will be false since we don't have a specific client_id context
             // Plugins calling this API would need to compare the pane_id with their own focused pane
-            info.is_focused = false;
-            info.is_fullscreen = self.tiled_panes.fullscreen_is_active();
-            info.is_floating = false;
-            info.is_suppressed = false;
-            info.is_stack_list_member = self.pane_is_stack_list_member(&pane_id);
+            info.focus.is_focused = false;
+            info.focus.is_fullscreen = self.tiled_panes.fullscreen_is_active();
+            info.focus.is_floating = false;
+            info.focus.is_suppressed = false;
+            info.focus.is_stack_list_member = self.pane_is_stack_list_member(&pane_id);
             return Some(info);
         }
 
         // Check floating panes
         if let Some(pane) = self.floating_panes.get_pane(pane_id) {
             let mut info = pane_info_for_pane(&pane_id, pane.as_ref(), &current_pane_group);
-            info.is_focused = false;
-            info.is_fullscreen = self.floating_panes.fullscreen_pane_id() == Some(pane_id);
-            info.is_floating = true;
-            info.is_suppressed = false;
-            info.is_stack_list_member = self.pane_is_stack_list_member(&pane_id);
+            info.focus.is_focused = false;
+            info.focus.is_fullscreen = self.floating_panes.fullscreen_pane_id() == Some(pane_id);
+            info.focus.is_floating = true;
+            info.focus.is_suppressed = false;
+            info.focus.is_stack_list_member = self.pane_is_stack_list_member(&pane_id);
             return Some(info);
         }
 
@@ -3107,7 +3107,7 @@ impl Tab {
             .overlay_panes
             .pane_info_of(&pane_id, &current_pane_group)
         {
-            info.is_focused = false;
+            info.focus.is_focused = false;
             return Some(info);
         }
 
@@ -3115,11 +3115,11 @@ impl Tab {
         if let Some(suppressed) = self.suppressed_panes.get(&pane_id) {
             let mut info =
                 pane_info_for_pane(&pane_id, suppressed.pane.as_ref(), &current_pane_group);
-            info.is_focused = false;
-            info.is_fullscreen = false;
-            info.is_floating = false;
-            info.is_suppressed = true;
-            info.is_stack_list_member = self.pane_is_stack_list_member(&pane_id);
+            info.focus.is_focused = false;
+            info.focus.is_fullscreen = false;
+            info.focus.is_floating = false;
+            info.focus.is_suppressed = true;
+            info.focus.is_stack_list_member = self.pane_is_stack_list_member(&pane_id);
             return Some(info);
         }
 
@@ -3806,14 +3806,14 @@ impl Tab {
         for SuppressedPane { pane, .. } in self.suppressed_panes.values() {
             let mut pane_info_for_suppressed_pane =
                 pane_info_for_pane(&pane.pid(), pane.as_ref(), &current_pane_group);
-            pane_info_for_suppressed_pane.is_floating = false;
-            pane_info_for_suppressed_pane.is_suppressed = true;
-            pane_info_for_suppressed_pane.is_focused = false;
-            pane_info_for_suppressed_pane.is_fullscreen = false;
+            pane_info_for_suppressed_pane.focus.is_floating = false;
+            pane_info_for_suppressed_pane.focus.is_suppressed = true;
+            pane_info_for_suppressed_pane.focus.is_focused = false;
+            pane_info_for_suppressed_pane.focus.is_fullscreen = false;
             pane_info.push(pane_info_for_suppressed_pane);
         }
         for info in &mut pane_info {
-            info.is_stack_list_member = self.pane_is_stack_list_member(&info.id);
+            info.focus.is_stack_list_member = self.pane_is_stack_list_member(&info.id);
         }
         pane_info
     }

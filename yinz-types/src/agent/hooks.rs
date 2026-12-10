@@ -1,10 +1,10 @@
 //! What an agent pane says about itself.
 //!
-//! A pane's agent record (`PaneInfo::agent`) is written by three roads: the spawn path, for a
-//! pane a plugin opened as an agent pane; a plugin, through `PluginCommand::SetPaneAgent`; and
-//! the agent's own hooks, through `yinz action agent-report --hook-json`. This module reads
-//! the common Claude Code/Codex hook shape so the binary and the plugins that draw the result
-//! cannot drift apart.
+//! A pane's agent record (`PaneInfoProcess::agent`) is written by three roads: the spawn path,
+//! for a pane a plugin opened as an agent pane; a plugin, through
+//! `PluginCommand::SetPaneAgent`; and the agent's own hooks, through `yinz action agent-report
+//! --hook-json`. This module reads the common Claude Code/Codex hook shape so the binary and the
+//! plugins that draw the result cannot drift apart.
 
 use super::{AgentInfo, AgentSource, AgentState, AgentWaitReason};
 use serde::{Deserialize, Serialize};

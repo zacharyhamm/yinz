@@ -21,7 +21,7 @@ pub fn plan_prompt(
     let pane_id = PaneId::Terminal(terminal_id);
     let Some(agent) = host
         .pane_info(pane_id)
-        .and_then(|info| info.agent)
+        .and_then(|info| info.process.agent)
         .filter(|agent| {
             agent.kind == "codex"
                 && agent.source == AgentSource::Reported

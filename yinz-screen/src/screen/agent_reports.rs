@@ -19,7 +19,9 @@ impl Screen {
         if expected.source == AgentSource::Reported
             || !matches!(state, AgentState::Busy | AgentState::Idle)
             || !self.get_pane_info(pane).is_some_and(|info| {
-                !info.is_held && !info.exited && info.agent.as_ref() == Some(&expected)
+                !info.process.is_held
+                    && !info.process.exited
+                    && info.process.agent.as_ref() == Some(&expected)
             })
             || expected.state == AgentState::Exited
             || expected.state == state

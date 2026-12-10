@@ -710,7 +710,7 @@ impl Screen {
                     info.overlay_group
                         && tab
                             .get_pane_info(info.pane_id)
-                            .is_some_and(|pane| !pane.is_suppressed)
+                            .is_some_and(|pane| !pane.focus.is_suppressed)
                 })
             });
         if let Some(info) = overlay

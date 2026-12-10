@@ -352,16 +352,16 @@ fn build_table_row(
     }
 
     if show_state {
-        row.push(entry.pane_info.is_focused.to_string());
-        row.push(entry.pane_info.is_floating.to_string());
-        row.push(entry.pane_info.exited.to_string());
+        row.push(entry.pane_info.focus.is_focused.to_string());
+        row.push(entry.pane_info.focus.is_floating.to_string());
+        row.push(entry.pane_info.process.exited.to_string());
     }
 
     if show_geometry {
-        row.push(entry.pane_info.pane_x.to_string());
-        row.push(entry.pane_info.pane_y.to_string());
-        row.push(entry.pane_info.pane_rows.to_string());
-        row.push(entry.pane_info.pane_columns.to_string());
+        row.push(entry.pane_info.geometry.outer.x.to_string());
+        row.push(entry.pane_info.geometry.outer.y.to_string());
+        row.push(entry.pane_info.geometry.outer.rows.to_string());
+        row.push(entry.pane_info.geometry.outer.columns.to_string());
     }
 
     row.join("  ")
@@ -383,8 +383,8 @@ fn extract_command(entry: &PaneListEntry) -> String {
     entry
         .pane_command
         .as_ref()
-        .or(entry.pane_info.terminal_command.as_ref())
-        .or(entry.pane_info.plugin_url.as_ref())
+        .or(entry.pane_info.process.terminal_command.as_ref())
+        .or(entry.pane_info.process.plugin_url.as_ref())
         .map(|s| s.as_str())
         .unwrap_or("-")
         .to_string()

@@ -6,6 +6,7 @@ use std::{fs, process, thread};
 use yinz_bus::pty::ClientTabIndexOrPaneId;
 use yinz_runtime::channels::{unbounded, SenderWithContext};
 use yinz_types::agent::control::AgentOutcome;
+use yinz_types::data::PaneInfoProcess;
 use yinz_types::input::command::{RunCommand, TerminalAction};
 use yinz_types::internal_ids::DataRevision;
 use yinz_types::internal_ids::{ClientId, HostId, TabId};
@@ -155,7 +156,10 @@ fn request(root: &Path, action: AgentAction) -> AgentRequest {
         step: 1,
         source: PaneInfo {
             id: PaneId::Terminal(TerminalId::new(1)),
-            cwd: Some(root.to_string_lossy().into_owned()),
+            process: PaneInfoProcess {
+                cwd: Some(root.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
             ..Default::default()
         },
         terminal_source: Some(yinz_bus::os_input_output::TerminalSource {
@@ -885,10 +889,10 @@ fn palette_current_directory_and_fresh_duplicate_targets() {
                 kind: Some("claude".into()),
             },
         );
-        duplicate.source.target = target.clone();
-        duplicate.source.agent = Some(
+        duplicate.source.process.target = target.clone();
+        duplicate.source.process.agent = Some(
             serde_json::from_value(
-                serde_json::json!({"kind": "codex", "state": "Idle", "cwd": duplicate.source.cwd}),
+                serde_json::json!({"kind": "codex", "state": "Idle", "cwd": duplicate.source.process.cwd}),
             )
             .unwrap(),
         );
@@ -911,7 +915,7 @@ fn palette_current_directory_and_fresh_duplicate_targets() {
         );
     }
     let mut fork = request(repo.path(), AgentAction::Fork);
-    fork.source.agent = Some(
+    fork.source.process.agent = Some(
         serde_json::from_value(serde_json::json!({"kind": "codex", "state": "Idle"})).unwrap(),
     );
     let (reply, commands) = run(&fork, &data);

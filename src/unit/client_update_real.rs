@@ -1155,7 +1155,14 @@ fn native_resume_server_rejects_unissued_claims_before_attach() {
         let geometry = |panes: &[PaneInfo]| {
             panes
                 .iter()
-                .map(|pane| (pane.id, pane.pane_rows, pane.pane_columns, pane.is_focused))
+                .map(|pane| {
+                    (
+                        pane.id,
+                        pane.geometry.outer.rows,
+                        pane.geometry.outer.columns,
+                        pane.focus.is_focused,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(geometry(&pane_layout()), geometry(&panes_before));

@@ -705,7 +705,7 @@ fn suppressed_agent_launch_completes_in_the_reserved_tab_without_layout_or_focus
         assert_eq!(screen.core.tabs.len(), 2);
         assert_eq!(screen.core.active_tab_ids, active_tabs);
         let tab = &screen.core.tabs[&tab_id];
-        assert!(tab.get_pane_info(pane).unwrap().is_suppressed);
+        assert!(tab.get_pane_info(pane).unwrap().focus.is_suppressed);
         assert_eq!(tab.get_active_pane_id(CLIENT), focus);
         for (id, geom) in geometry {
             assert_eq!(tab.get_pane_with_id(id).unwrap().current_geom(), geom);

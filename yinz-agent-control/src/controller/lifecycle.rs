@@ -16,7 +16,7 @@ impl super::AgentController {
         self.observe_agy_confirmation(pane, event, hook, parent);
         let mut clear_revision = None;
         let clear_started = host.pane_info(pane).is_some_and(|info| {
-            info.agent.is_some_and(|agent| {
+            info.process.agent.is_some_and(|agent| {
                 agent.source == AgentSource::Reported
                     && agent.kind == event.kind
                     && agent.session_id == event.session_id

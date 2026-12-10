@@ -217,6 +217,7 @@ fn background_permission_survives_initial_layout() {
         assert!(
             pane_info(&mock, PaneId::Plugin(PLUGIN))
                 .unwrap()
+                .focus
                 .is_suppressed,
             "permission presentation keeps the pane suppressed"
         );
@@ -259,6 +260,7 @@ fn background_permission_schedules_render_when_idle() {
     assert!(
         pane_info(&mock, PaneId::Plugin(PLUGIN))
             .unwrap()
+            .focus
             .is_suppressed
     );
     // Fence the background queue, then the screen queue. All preceding render jobs have
@@ -357,6 +359,7 @@ fn background_permission_restores_placement() {
         assert!(
             pane_info(&mock, PaneId::Plugin(PLUGIN))
                 .unwrap()
+                .focus
                 .is_suppressed
         );
         assert_eq!(

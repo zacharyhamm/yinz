@@ -1283,7 +1283,7 @@ impl Screen {
                     .get(&tab.position)
                     .into_iter()
                     .flatten()
-                    .filter(|pane| pane.is_selectable && !pane.is_suppressed)
+                    .filter(|pane| pane.focus.is_selectable && !pane.focus.is_suppressed)
                 {
                     add(
                         format!("warp-pane:pane:{}:{}", session.name, pane.id),
@@ -1338,7 +1338,9 @@ impl Screen {
                     .get(&tab.position)
                     .into_iter()
                     .flatten()
-                    .any(|pane| pane.id == id && pane.is_selectable && !pane.is_suppressed)
+                    .any(|pane| {
+                        pane.id == id && pane.focus.is_selectable && !pane.focus.is_suppressed
+                    })
             }),
         };
         if !valid {

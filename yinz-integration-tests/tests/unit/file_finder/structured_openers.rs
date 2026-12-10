@@ -26,8 +26,8 @@ fn is_reader(pane: &PaneListEntry, url: &str) -> bool {
             .unwrap()
             .display()
     );
-    matches!(pane.pane_info.plugin_url.as_deref(), Some("reader"))
-        || pane.pane_info.plugin_url.as_deref() == Some(display.as_str())
+    matches!(pane.pane_info.process.plugin_url.as_deref(), Some("reader"))
+        || pane.pane_info.process.plugin_url.as_deref() == Some(display.as_str())
 }
 
 fn receiver(root: &Path) -> String {
@@ -83,7 +83,7 @@ fn assert_retired(yinz: &TestSession, finder: &FakePtyHandle, selection: &Path) 
         !selection.exists()
             && panes(yinz).iter().all(|p| {
                 p.pane_info.id != PaneId::Terminal(finder.terminal_id())
-                    && p.pane_info.plugin_url.as_deref() != Some("file-finder")
+                    && p.pane_info.process.plugin_url.as_deref() != Some("file-finder")
             })
     });
 }
@@ -101,7 +101,7 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
     // The driver declares no pane and runs headless; its plugin id names its selection file.
     assert!(!panes(&yinz)
         .iter()
-        .any(|p| p.pane_info.plugin_url.as_deref() == Some("file-finder")));
+        .any(|p| p.pane_info.process.plugin_url.as_deref() == Some("file-finder")));
     let driver = selection
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -123,9 +123,9 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         .find(|p| is_reader(p, &url))
         .unwrap();
     assert!(
-        reader.pane_info.is_focused
-            && reader.pane_info.is_floating
-            && !reader.pane_info.is_suppressed
+        reader.pane_info.focus.is_focused
+            && reader.pane_info.focus.is_floating
+            && !reader.pane_info.focus.is_suppressed
     );
     assert!(yinz
         .snapshot()
@@ -155,12 +155,12 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         .collect();
     assert_eq!(readers.len(), 1);
     assert_eq!(readers[0].pane_info.id, reader.pane_info.id);
-    assert!(readers[0].pane_info.is_focused);
+    assert!(readers[0].pane_info.focus.is_focused);
     yinz.send_stdin(b"h");
     yinz.wait_until("reader suppresses itself", |_| {
         panes(&yinz)
             .iter()
-            .any(|p| p.pane_info.id == reader.pane_info.id && p.pane_info.is_suppressed)
+            .any(|p| p.pane_info.id == reader.pane_info.id && p.pane_info.focus.is_suppressed)
     });
     let (finder, selection) = open_finder(&yinz);
     choose(&finder, &selection, "/tmp/suppressed.pdf");
@@ -198,7 +198,7 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         .iter()
         .any(|p| p.pane_info.id == reader.pane_info.id
             && p.tab_id == reader.tab_id
-            && p.pane_info.is_focused));
+            && p.pane_info.focus.is_focused));
     assert_eq!(
         yinz.run_cli_action(CliAction::ClosePane {
             pane_ref: None,
@@ -292,6 +292,7 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
     });
     assert!(!panes(&yinz).iter().any(|pane| pane
         .pane_info
+        .process
         .plugin_url
         .as_deref()
         .is_some_and(|url| url.ends_with("missing.scm"))));
@@ -361,7 +362,7 @@ fn alias_settings_narrow_reuse_and_lowest_matching_id_wins() {
         assert_eq!(matching.len(), 3);
         assert!(matching
             .iter()
-            .any(|p| p.pane_info.id == expected && p.pane_info.is_focused));
+            .any(|p| p.pane_info.id == expected && p.pane_info.focus.is_focused));
     }
     yinz.quit();
 }

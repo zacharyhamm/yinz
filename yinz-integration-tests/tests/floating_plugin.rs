@@ -162,7 +162,13 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
     let plugin_urls: Vec<_> = panes
         .iter()
         .filter(|pane| pane.pane_info.is_plugin())
-        .map(|pane| pane.pane_info.plugin_url.clone().unwrap_or_default())
+        .map(|pane| {
+            pane.pane_info
+                .process
+                .plugin_url
+                .clone()
+                .unwrap_or_default()
+        })
         .collect();
     let mut bars = plugin_urls.clone();
     bars.sort();
@@ -174,6 +180,6 @@ fn default_background_plugins_add_no_pane_beside_the_layout_bars() {
     assert!(panes
         .iter()
         .filter(|pane| pane.pane_info.is_plugin())
-        .all(|pane| !pane.pane_info.is_floating && !pane.pane_info.is_suppressed));
+        .all(|pane| !pane.pane_info.focus.is_floating && !pane.pane_info.focus.is_suppressed));
     yinz.quit();
 }

@@ -560,10 +560,31 @@ fn weekly_usage_renders_between_counts_and_clock_and_clears() {
     status.tab();
     let panes = |focused| {
         json!({"PaneUpdate":{"panes":{"0":[
-            yinz_types::data::PaneInfo { id: yinz_types::pane_id::PaneId::from_legacy(1, false), is_focused: focused == 1, ..Default::default() },
-            yinz_types::data::PaneInfo { id: yinz_types::pane_id::PaneId::from_legacy(2, false), is_focused: focused == 2, ..Default::default() },
-            yinz_types::data::PaneInfo { id: yinz_types::pane_id::PaneId::from_legacy(3, false), is_focused: focused == 3, ..Default::default() }
-        ]}}})
+                    yinz_types::data::PaneInfo {
+        id: yinz_types::pane_id::PaneId::from_legacy(1, false),
+        focus: yinz_types::data::PaneInfoFocus {
+        is_focused: focused == 1,
+        ..Default::default()
+        },
+        ..Default::default()
+        },
+                    yinz_types::data::PaneInfo {
+        id: yinz_types::pane_id::PaneId::from_legacy(2, false),
+        focus: yinz_types::data::PaneInfoFocus {
+        is_focused: focused == 2,
+        ..Default::default()
+        },
+        ..Default::default()
+        },
+                    yinz_types::data::PaneInfo {
+        id: yinz_types::pane_id::PaneId::from_legacy(3, false),
+        focus: yinz_types::data::PaneInfoFocus {
+        is_focused: focused == 3,
+        ..Default::default()
+        },
+        ..Default::default()
+        }
+                ]}}})
     };
     status.event(panes(1));
     let payload = json!({"total":1,"busy":1,"waiting":0,"idle":0,"held":0,"exited":0,"unknown":0,"weekly_remaining_by_pane":{"1":72,"2":41}});
@@ -605,11 +626,15 @@ fn weekly_usage_shows_unknown_and_stale_then_recovers_without_changing_percentag
     let mut status = Status::new(false);
     status.tab();
     status.event(json!({"PaneUpdate":{"panes":{"0":[
-        yinz_types::data::PaneInfo {
-            id: yinz_types::pane_id::PaneId::from_legacy(1, false),
-            is_focused:true, ..Default::default()
-        }
-    ]}}}));
+            yinz_types::data::PaneInfo {
+    id: yinz_types::pane_id::PaneId::from_legacy(1, false),
+    focus: yinz_types::data::PaneInfoFocus {
+    is_focused: true,
+    ..Default::default()
+    },
+    ..Default::default()
+    }
+        ]}}}));
     let mut payload = json!({"total":1,"busy":1,"waiting":0,"idle":0,"held":0,"exited":0,"unknown":0,
         "weekly_remaining_by_pane":{"1":null},"weekly_stale_by_pane":{"1":true}});
     assert!(status.count_message(42, 1, payload.clone()));

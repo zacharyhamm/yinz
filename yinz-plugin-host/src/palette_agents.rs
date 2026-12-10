@@ -127,7 +127,7 @@ pub(crate) fn handle(mut request: AgentRequest, senders: &ThreadSenders, data: &
     }
     // A newly opened shell can precede the first cwd broadcast. Query the captured
     // pane, never whichever pane happens to be focused when this worker runs.
-    if request.source.cwd.is_none()
+    if request.source.process.cwd.is_none()
         && !matches!(
             request.action,
             AgentAction::History(_) | AgentAction::Prompt { .. }
@@ -142,7 +142,7 @@ pub(crate) fn handle(mut request: AgentRequest, senders: &ThreadSenders, data: &
             .is_ok()
             && let Ok(GetPaneCwdResponse::Ok(cwd)) = rx.recv_timeout(Duration::from_secs(5))
         {
-            request.source.cwd = Some(cwd.to_string_lossy().into_owned());
+            request.source.process.cwd = Some(cwd.to_string_lossy().into_owned());
         }
     }
     let reply = execute(&request, senders, data);
@@ -178,16 +178,21 @@ fn current_source(request: &AgentRequest, senders: &ThreadSenders) -> Result<Pan
         .recv_timeout(Duration::from_secs(5))
         .map_err(|e| format!("cannot inspect source pane: {e}"))?
         .ok_or("Source pane no longer exists")?;
-    if pane.target != request.source.target {
+    if pane.process.target != request.source.process.target {
         return Err("Source pane location changed; reopen the palette".into());
     }
     if matches!(
         request.action,
         AgentAction::Duplicate { .. } | AgentAction::Fork
-    ) && (pane.agent.is_none()
-        || pane.agent.as_ref().map(|a| (&a.kind, &a.session_id))
+    ) && (pane.process.agent.is_none()
+        || pane
+            .process
+            .agent
+            .as_ref()
+            .map(|a| (&a.kind, &a.session_id))
             != request
                 .source
+                .process
                 .agent
                 .as_ref()
                 .map(|a| (&a.kind, &a.session_id)))
@@ -399,8 +404,8 @@ pub(crate) fn execute(
                     },
                 )
             }));
-            if !request.source.target.is_remote()
-                && let Some(cwd) = request.source.cwd.as_deref()
+            if !request.source.process.target.is_remote()
+                && let Some(cwd) = request.source.process.cwd.as_deref()
                 && let Ok(root) = primary_worktree(Path::new(cwd))
             {
                 entries.push(choice(
@@ -509,10 +514,11 @@ pub(crate) fn execute(
         Current { kind } => {
             let cwd = request
                 .source
+                .process
                 .cwd
                 .as_ref()
                 .ok_or("Opening pane has no working directory")?;
-            let target = request.source.target.clone();
+            let target = request.source.process.target.clone();
             let spec = AgentSpawnSpec {
                 kind: Some(kind.clone()),
                 allow_outside_worktree: Some(true),
@@ -531,11 +537,12 @@ pub(crate) fn execute(
         ),
         Duplicate { kind } => {
             let agent = source
+                .process
                 .agent
                 .as_ref()
                 .ok_or("Focused pane is not an agent")?;
             let kind = kind.as_ref().unwrap_or(&agent.kind);
-            let cwd = source_directory(agent, source.cwd.as_deref())?;
+            let cwd = source_directory(agent, source.process.cwd.as_deref())?;
             let spec = AgentSpawnSpec {
                 kind: Some(kind.clone()),
                 ..Default::default()
@@ -545,7 +552,7 @@ pub(crate) fn execute(
                     &*agent_control::session_paths(senders)?,
                     kind,
                     cwd,
-                    source.target.clone(),
+                    source.process.target.clone(),
                 )
             })
         },

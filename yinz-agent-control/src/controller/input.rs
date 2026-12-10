@@ -291,7 +291,7 @@ impl super::AgentController {
         if status.agent.state == AgentState::Exited
             || host
                 .pane_info(pane)
-                .is_none_or(|info| info.is_held || info.exited)
+                .is_none_or(|info| info.process.is_held || info.process.exited)
         {
             return Err((AgentOutcome::TargetChanged, "agent process has exited"));
         }

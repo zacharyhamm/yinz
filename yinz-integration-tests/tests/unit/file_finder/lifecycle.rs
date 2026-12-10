@@ -216,7 +216,7 @@ fn is_focused(yinz: &TestSession, pane: &FakePtyHandle) -> bool {
     serde_json::from_str::<Vec<yinz_types::data::PaneListEntry>>(&json)
         .unwrap()
         .into_iter()
-        .any(|entry| entry.pane_info.id == id && entry.pane_info.is_focused)
+        .any(|entry| entry.pane_info.id == id && entry.pane_info.focus.is_focused)
 }
 
 /// Focuses `shell`, which takes the keyboard from `away_from`.

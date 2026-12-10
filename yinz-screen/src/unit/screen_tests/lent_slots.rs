@@ -91,7 +91,9 @@ fn merge_queue_stack(screen: &mut Screen) {
 }
 
 fn suppressed(screen: &Screen, id: PaneId) -> Option<bool> {
-    screen.get_pane_info(id).map(|info| info.is_suppressed)
+    screen
+        .get_pane_info(id)
+        .map(|info| info.focus.is_suppressed)
 }
 
 fn closed_by_pty(captured: &Captured) -> Vec<PaneId> {

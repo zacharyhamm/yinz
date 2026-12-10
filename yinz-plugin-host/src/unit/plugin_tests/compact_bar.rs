@@ -3,8 +3,8 @@ use strum::IntoEnumIterator;
 use yinz_types::data::Event;
 use yinz_types::{
     data::{
-        ClientId, CopyDestination, InputMode, ModeInfo, Mouse, PaneId, PaneInfo, PaneManifest,
-        PipeMessage, PipeSource, TabInfo,
+        ClientId, CopyDestination, InputMode, ModeInfo, Mouse, PaneId, PaneInfo, PaneInfoGeometry,
+        PaneInfoProcess, PaneInfoRect, PaneManifest, PipeMessage, PipeSource, TabInfo,
     },
     geometry::Direction,
     input::{
@@ -58,13 +58,25 @@ fn manifest(own_tab: usize, tooltip: bool) -> PaneManifest {
             vec![
                 PaneInfo {
                     id: PaneId::Plugin(PluginId::new(0)),
-                    plugin_url: Some("yinz:compact-bar".into()),
+                    process: PaneInfoProcess {
+                        plugin_url: Some("yinz:compact-bar".into()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 PaneInfo {
                     id: PaneId::Plugin(PluginId::new(1)),
-                    plugin_url: Some("yinz:compact-bar".into()),
-                    pane_content_x: Column::new(usize::from(tooltip)),
+                    geometry: PaneInfoGeometry {
+                        content: PaneInfoRect {
+                            x: Column::new(usize::from(tooltip)),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    process: PaneInfoProcess {
+                        plugin_url: Some("yinz:compact-bar".into()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             ],

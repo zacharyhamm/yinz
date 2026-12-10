@@ -579,8 +579,8 @@ fn labels(
 }
 fn order<'a>(a: &'a WebLiveAgent, label: Option<&'a palette::AgentLabels>) -> LiveAgentOrder<'a> {
     LiveAgentOrder::new(
-        a.pane.agent.as_ref().map(|a| a.state),
-        a.pane.last_hook_at_ms,
+        a.pane.process.agent.as_ref().map(|a| a.state),
+        a.pane.process.last_hook_at_ms,
         label.map(|l| l.project.as_str()),
         label.map(|l| l.branch.as_str()),
         a.pane.id,
@@ -588,7 +588,7 @@ fn order<'a>(a: &'a WebLiveAgent, label: Option<&'a palette::AgentLabels>) -> Li
     )
 }
 fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
-    let agent = live.pane.agent.as_ref();
+    let agent = live.pane.process.agent.as_ref();
     let kind = agent.map(|a| a.kind.as_str()).unwrap_or_default();
     let session_id = agent
         .and_then(|a| a.session_id.as_deref())
@@ -609,7 +609,7 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
         "title":live.pane.title,"activity":live.activity,"project":label.map(|l| l.project.as_str()).unwrap_or_default(),
         "branch":label.map(|l| l.branch.as_str()).unwrap_or_default(),"last_reply":label.and_then(|l| l.last_reply.as_ref())
             .map(|r| json!({"text":r.text,"truncated":r.truncated})),
-        "last_hook_at_ms":live.pane.last_hook_at_ms,"focused":live.focused,"selectable":live.selectable,
+        "last_hook_at_ms":live.pane.process.last_hook_at_ms,"focused":live.focused,"selectable":live.selectable,
         "suppressed":live.suppressed,"directory":live.metadata.get("directory"),"run":live.run,
         "wait_needs_a_person":agent.is_some_and(|a| a.wait_needs_a_person),"source":live.metadata.get("source"),
         "can_prompt":live.matches(&identity),
@@ -621,7 +621,7 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
             None
         },
         "usage_unavailable":live.usage_unavailable});
-    if let Some(root) = live.pane.target.bubblewrap_root() {
+    if let Some(root) = live.pane.process.target.bubblewrap_root() {
         row["bubblewrap"] = json!(root.to_string_lossy());
     }
     if let Some(tab) = &live.local_tab {
@@ -1400,10 +1400,14 @@ fn launch_from_agent(
                 .with_reason(LaunchReason::SourceChanged)
         })?;
         let cwd = palette_agents::source_directory(
-            live.pane.agent.as_ref().ok_or("Source agent closed")?,
-            live.pane.cwd.as_deref(),
+            live.pane
+                .process
+                .agent
+                .as_ref()
+                .ok_or("Source agent closed")?,
+            live.pane.process.cwd.as_deref(),
         )?;
-        Ok((source, cwd.to_owned(), live.pane.target))
+        Ok((source, cwd.to_owned(), live.pane.process.target))
     };
     let response = super::launch_transaction::launch_with_preflight(
         id,
@@ -1727,6 +1731,7 @@ fn execute(
                 .ok_or_else(|| error("not_found", "Agent not found"))?;
             let provider = live
                 .pane
+                .process
                 .agent
                 .as_ref()
                 .map(|a| a.kind.replace('◆', ""))
@@ -1957,7 +1962,7 @@ fn execute(
             if query.is_empty()
                 && let Some(id) = agent
                 && let Some(live) = live
-                && let Some(info) = live.pane.agent.as_ref()
+                && let Some(info) = live.pane.process.agent.as_ref()
                 && matches!(info.kind.as_str(), "codex" | "claude")
                 && let Some(session_id) =
                     info.session_id.as_ref().filter(|id| valid_web_identity(id))

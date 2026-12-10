@@ -21,6 +21,6 @@ pub fn idle_reminder(
     (body.trim() == IDLE_REMINDER || (body.trim().is_empty() && title.trim() == IDLE_REMINDER))
         && host
             .pane_info(PaneId::Terminal(terminal_id))
-            .and_then(|info| info.agent)
+            .and_then(|info| info.process.agent)
             .is_some_and(|agent| agent.kind == "claude")
 }

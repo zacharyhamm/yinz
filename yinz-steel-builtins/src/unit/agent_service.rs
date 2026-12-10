@@ -33,7 +33,10 @@ fn host_hook_receipt_times_are_published_without_retimestamping() {
     let pane = |id| yinz_types::data::PaneInfo {
         id: yinz_types::pane_id::PaneId::from_legacy(id, false),
         title: "claude".to_owned(),
-        terminal_command: Some("claude".to_owned()),
+        process: yinz_types::data::PaneInfoProcess {
+            terminal_command: Some("claude".to_owned()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut manifest = json!({"panes":{"0":[pane(7), pane(8)]}});
@@ -1680,19 +1683,22 @@ fn osc_status_observer_samples_provider_activity() {
             let mut pane = yinz_types::data::PaneInfo {
                 id: yinz_types::pane_id::PaneId::from_legacy(7, false),
                 title: "claude".into(),
-                terminal_command: Some("claude".into()),
-                agent: Some(AgentInfo {
-                    kind: "claude".into(),
-                    state: AgentState::Idle,
-                    session_id: Some("conversation".into()),
-                    source,
-                    detail: Some("provider detail".into()),
-                    waiting_on: None,
-                    wait_reason: None,
-                    wait_needs_a_person: false,
-                    cwd: Some("/work".into()),
-                    run_id: Some("provider-run".into()),
-                }),
+                process: yinz_types::data::PaneInfoProcess {
+                    terminal_command: Some("claude".into()),
+                    agent: Some(AgentInfo {
+                        kind: "claude".into(),
+                        state: AgentState::Idle,
+                        session_id: Some("conversation".into()),
+                        source,
+                        detail: Some("provider detail".into()),
+                        waiting_on: None,
+                        wait_reason: None,
+                        wait_needs_a_person: false,
+                        cwd: Some("/work".into()),
+                        run_id: Some("provider-run".into()),
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let overlay = ProgramStatusRecord {
@@ -1703,18 +1709,18 @@ fn osc_status_observer_samples_provider_activity() {
             // The first sample is busy; an unchanged sample becomes idle. Both
             // transitions must reach the provider while OSC owns the display.
             for phase in [AgentState::Busy, AgentState::Idle, AgentState::Idle] {
-                pane.program_status.current = Some(overlay.clone());
+                pane.process.program_status.current = Some(overlay.clone());
                 runtime
                     .invoke("rebuild", vec![json!({"panes":{"0":[pane]}})])
                     .unwrap();
                 let view = runtime.invoke("view", vec![]).unwrap();
-                let provider = serde_json::to_value(pane.agent.as_ref().unwrap()).unwrap();
+                let provider = serde_json::to_value(pane.process.agent.as_ref().unwrap()).unwrap();
                 assert_eq!(view["provider_agent"], provider);
                 assert_eq!(view["agent"]["source"], "Reported");
                 assert_eq!(view["agent"]["detail"], "OSC detail");
                 assert_eq!(
                     view["agent"]["state"],
-                    json!(pane.program_status.agent_state(AgentState::Idle))
+                    json!(pane.process.program_status.agent_state(AgentState::Idle))
                 );
                 host.lock().unwrap().commands.clear();
 
@@ -1727,8 +1733,8 @@ fn osc_status_observer_samples_provider_activity() {
                     .iter()
                     .filter_map(|command| command.get("SetPaneAgentActivity").cloned())
                     .collect();
-                let changes =
-                    source != AgentSource::Reported && pane.agent.as_ref().unwrap().state != phase;
+                let changes = source != AgentSource::Reported
+                    && pane.process.agent.as_ref().unwrap().state != phase;
                 assert_eq!(
                     updates.len(),
                     usize::from(changes),
@@ -1741,21 +1747,21 @@ fn osc_status_observer_samples_provider_activity() {
                     );
                     // Apply the guarded update as the host would, then publish
                     // the new provider record under the same presentation status.
-                    pane.agent.as_mut().unwrap().state = phase;
+                    pane.process.agent.as_mut().unwrap().state = phase;
                 }
                 runtime
                     .invoke("rebuild", vec![json!({"panes":{"0":[pane]}})])
                     .unwrap();
                 let view = runtime.invoke("view", vec![]).unwrap();
                 assert_eq!(view["agent"]["detail"], "OSC detail");
-                assert_eq!(view["provider_agent"], json!(pane.agent));
+                assert_eq!(view["provider_agent"], json!(pane.process.agent));
 
-                pane.program_status.current = None;
+                pane.process.program_status.current = None;
                 runtime
                     .invoke("rebuild", vec![json!({"panes":{"0":[pane]}})])
                     .unwrap();
                 let view = runtime.invoke("view", vec![]).unwrap();
-                assert_eq!(view["agent"], json!(pane.agent));
+                assert_eq!(view["agent"], json!(pane.process.agent));
                 assert_eq!(view["agent"], view["provider_agent"]);
             }
         }
@@ -1796,26 +1802,29 @@ fn osc_status_preserves_provider_feeds_and_restores_display_when_cleared() {
             let mut pane = yinz_types::data::PaneInfo {
                 id: yinz_types::pane_id::PaneId::from_legacy(7, false),
                 title: "claude".into(),
-                terminal_command: Some("claude".into()),
-                agent: Some(AgentInfo {
-                    kind: "claude".into(),
-                    state: AgentState::Idle,
-                    session_id: Some("conversation".into()),
-                    source,
-                    detail: Some("provider detail".into()),
-                    waiting_on: None,
-                    wait_reason: None,
-                    wait_needs_a_person: false,
-                    cwd: None,
-                    run_id: None,
-                }),
+                process: yinz_types::data::PaneInfoProcess {
+                    terminal_command: Some("claude".into()),
+                    agent: Some(AgentInfo {
+                        kind: "claude".into(),
+                        state: AgentState::Idle,
+                        session_id: Some("conversation".into()),
+                        source,
+                        detail: Some("provider detail".into()),
+                        waiting_on: None,
+                        wait_reason: None,
+                        wait_needs_a_person: false,
+                        cwd: None,
+                        run_id: None,
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             runtime
                 .invoke("rebuild", vec![json!({"panes":{"0":[pane]}})])
                 .unwrap();
             let baseline = runtime.invoke("view", vec![]).unwrap();
-            pane.program_status.current = Some(ProgramStatusRecord {
+            pane.process.program_status.current = Some(ProgramStatusRecord {
                 state: Some(state),
                 msg: Some("OSC detail".into()),
                 ..Default::default()
@@ -1826,7 +1835,7 @@ fn osc_status_preserves_provider_feeds_and_restores_display_when_cleared() {
             let view = runtime.invoke("view", vec![]).unwrap();
             assert_eq!(
                 view["panes"][0]["provider_agent"],
-                serde_json::to_value(pane.agent.as_ref().unwrap()).unwrap()
+                serde_json::to_value(pane.process.agent.as_ref().unwrap()).unwrap()
             );
             assert_eq!(view["waiting"], json!({}));
             if source == AgentSource::Reported {
@@ -1836,7 +1845,7 @@ fn osc_status_preserves_provider_feeds_and_restores_display_when_cleared() {
                 assert_eq!(view["hooks"], json!({}));
             }
 
-            pane.program_status = ProgramStatusView::default();
+            pane.process.program_status = ProgramStatusView::default();
             for _ in 0..2 {
                 runtime
                     .invoke("rebuild", vec![json!({"panes":{"0":[pane]}})])
@@ -1852,7 +1861,7 @@ fn osc_status_preserves_provider_feeds_and_restores_display_when_cleared() {
             }
 
             // A hook delivered without a manifest agent still owns its feed.
-            pane.agent = None;
+            pane.process.agent = None;
             runtime
                 .invoke("rebuild", vec![json!({"panes":{"0":[pane]}})])
                 .unwrap();
@@ -1895,19 +1904,22 @@ fn waiting_manifest_preserves_one_permission_or_question_toast() {
         let pane = yinz_types::data::PaneInfo {
             id: yinz_types::pane_id::PaneId::from_legacy(7, false),
             title: "claude".into(),
-            terminal_command: Some("claude".into()),
-            agent: Some(yinz_types::agent::AgentInfo {
-                kind: "claude".into(),
-                state: yinz_types::agent::AgentState::Busy,
-                session_id: Some("conversation".into()),
-                source: yinz_types::agent::AgentSource::Reported,
-                detail: None,
-                waiting_on: None,
-                wait_reason: None,
-                wait_needs_a_person: false,
-                cwd: None,
-                run_id: None,
-            }),
+            process: yinz_types::data::PaneInfoProcess {
+                terminal_command: Some("claude".into()),
+                agent: Some(yinz_types::agent::AgentInfo {
+                    kind: "claude".into(),
+                    state: yinz_types::agent::AgentState::Busy,
+                    session_id: Some("conversation".into()),
+                    source: yinz_types::agent::AgentSource::Reported,
+                    detail: None,
+                    waiting_on: None,
+                    wait_reason: None,
+                    wait_needs_a_person: false,
+                    cwd: None,
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut manifest = json!({"panes":{"0":[pane]}});

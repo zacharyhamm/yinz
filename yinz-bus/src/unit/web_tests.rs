@@ -1,5 +1,6 @@
 use super::*;
 use yinz_types::agent::{AgentInfo, AgentState};
+use yinz_types::data::PaneInfoProcess;
 use yinz_types::web::WebResponse;
 
 fn response(status: u16) -> WebReply {
@@ -47,18 +48,21 @@ fn web_reply_slot_dropped_without_answer_closes_the_receiver() {
 
 fn live(kind: &str, session_id: Option<&str>) -> WebLiveAgent {
     let pane = PaneInfo {
-        agent: Some(AgentInfo {
-            kind: kind.into(),
-            state: AgentState::Idle,
-            source: yinz_types::agent::AgentSource::Reported,
-            detail: None,
-            waiting_on: None,
-            wait_reason: None,
-            wait_needs_a_person: false,
-            cwd: None,
-            session_id: session_id.map(str::to_owned),
-            run_id: None,
-        }),
+        process: PaneInfoProcess {
+            agent: Some(AgentInfo {
+                kind: kind.into(),
+                state: AgentState::Idle,
+                source: yinz_types::agent::AgentSource::Reported,
+                detail: None,
+                waiting_on: None,
+                wait_reason: None,
+                wait_needs_a_person: false,
+                cwd: None,
+                session_id: session_id.map(str::to_owned),
+                run_id: None,
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     };
     WebLiveAgent {

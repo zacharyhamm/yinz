@@ -514,11 +514,11 @@ pub fn pane_info_reports_floating_fullscreen() {
         .get_pane_info(active_pane_id)
         .expect("pane info for the fullscreen floating pane");
     assert!(
-        fullscreen_info.is_fullscreen,
+        fullscreen_info.focus.is_fullscreen,
         "The fullscreen floating pane reports is_fullscreen"
     );
     assert!(
-        fullscreen_info.is_floating,
+        fullscreen_info.focus.is_floating,
         "The fullscreen pane still reports is_floating"
     );
 
@@ -531,7 +531,7 @@ pub fn pane_info_reports_floating_fullscreen() {
         .get_pane_info(other_pane_id)
         .expect("pane info for the other floating pane");
     assert!(
-        !other_info.is_fullscreen,
+        !other_info.focus.is_fullscreen,
         "A non-fullscreen floating pane does not report is_fullscreen"
     );
 }

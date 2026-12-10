@@ -741,7 +741,7 @@ fn an_adopted_focused_tab_pane_gets_focus_and_leaves_scroll_mode() {
                                             && panes.iter().any(|pane| {
                                                 pane.id
                                                     == PaneId::Terminal(crate::TerminalId::new(50))
-                                                    && pane.is_focused
+                                                    && pane.focus.is_focused
                                             })
                                     },
                                 ) =>
@@ -3970,7 +3970,7 @@ fn companion_capability_refusal_and_expired_group_preserve_every_pane() {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap()
                 .expect("pane retained");
-            assert_eq!(pane.is_suppressed, hidden);
+            assert_eq!(pane.focus.is_suppressed, hidden);
         }
         assert!(
             pty.try_iter().all(|(instruction, _)| !matches!(
@@ -5039,14 +5039,14 @@ fn an_adopted_held_pane_restores_its_state_and_scrollback() {
             .recv_timeout(yinz_test_support::default_timeout())
             .unwrap();
         match info {
-            Some(info) if info.is_held => break info,
+            Some(info) if info.process.is_held => break info,
             _ => assert!(
                 std::time::Instant::now() < deadline,
                 "the adopted pane was never restored as held"
             ),
         }
     };
-    assert_eq!(info.exit_status, Some(17));
+    assert_eq!(info.process.exit_status, Some(17));
     let (reply, scrollback) = crossbeam::channel::unbounded();
     mock.to_screen
         .send(ScreenInstruction::GetPaneScrollback {

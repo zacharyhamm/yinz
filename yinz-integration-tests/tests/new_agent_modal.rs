@@ -242,11 +242,11 @@ fn agent_mode_n_opens_the_new_agent_modal_in_a_pane() {
         .collect();
     assert_eq!(modal.len(), 1, "{modal:#?}");
     assert_eq!(
-        modal[0].pane_info.plugin_url.as_deref(),
+        modal[0].pane_info.process.plugin_url.as_deref(),
         Some("new-agent"),
         "{modal:#?}"
     );
-    assert!(modal[0].pane_info.is_focused && !modal[0].pane_info.is_suppressed);
+    assert!(modal[0].pane_info.focus.is_focused && !modal[0].pane_info.focus.is_suppressed);
     yinz.quit();
 }
 

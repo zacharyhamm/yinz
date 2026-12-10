@@ -19,7 +19,10 @@ use std::time::Instant;
 use yinz_ipc::nested_session::NestedSessionMessage;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::AgentInfo;
-use yinz_types::data::{InputMode, PaletteColor, PaneContents, PaneInfo, RegexHighlight};
+use yinz_types::data::{
+    InputMode, PaletteColor, PaneContents, PaneInfo, PaneInfoFocus, PaneInfoGeometry, PaneInfoRect,
+    RegexHighlight,
+};
 use yinz_types::geometry::Direction;
 use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::{Run, RunPluginLocation};
@@ -953,50 +956,61 @@ pub fn pane_info_for_pane(
     let mut pane_info = PaneInfo {
         metadata: pane.metadata().clone(),
         pane_tabs: pane.pane_tabs().cloned(),
-        pane_x: yinz_types::position::Column::new(pane.render_geom().x),
-        pane_content_x: yinz_types::position::Column::new(pane.get_content_x()),
-        pane_y: yinz_types::position::Row::new(pane.y()),
-        pane_content_y: yinz_types::position::Row::new(pane.get_content_y()),
-        pane_rows: yinz_types::position::RowCount::new(pane.rows()),
-        pane_content_rows: yinz_types::position::RowCount::new(pane.get_content_rows()),
-        pane_columns: yinz_types::position::ColumnCount::new(pane.render_geom().cols.as_usize()),
-        pane_content_columns: yinz_types::position::ColumnCount::new(pane.get_content_columns()),
-        cursor_coordinates_in_pane: pane
-            .cursor_coordinates(None)
-            .and_then(|(x, y, is_visible)| if is_visible { Some((x, y)) } else { None })
-            .map(Into::into),
-        is_selectable: pane.selectable(),
         title: pane.current_title(),
         display_title: Some(pane.display_title()),
         index_in_pane_group,
+        geometry: PaneInfoGeometry {
+            outer: PaneInfoRect {
+                x: yinz_types::position::Column::new(pane.render_geom().x),
+                y: yinz_types::position::Row::new(pane.y()),
+                rows: yinz_types::position::RowCount::new(pane.rows()),
+                columns: yinz_types::position::ColumnCount::new(pane.render_geom().cols.as_usize()),
+            },
+            content: PaneInfoRect {
+                x: yinz_types::position::Column::new(pane.get_content_x()),
+                y: yinz_types::position::Row::new(pane.get_content_y()),
+                rows: yinz_types::position::RowCount::new(pane.get_content_rows()),
+                columns: yinz_types::position::ColumnCount::new(pane.get_content_columns()),
+            },
+            cursor: pane
+                .cursor_coordinates(None)
+                .and_then(|(x, y, is_visible)| if is_visible { Some((x, y)) } else { None })
+                .map(Into::into),
+        },
+        focus: PaneInfoFocus {
+            is_selectable: pane.selectable(),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
     if let Some(terminal) = pane.terminal() {
         (pane_info.default_fg, pane_info.default_bg) = terminal.get_pane_default_colors();
-        pane_info.exited = terminal.exited();
-        pane_info.exit_status = terminal.exit_status();
-        pane_info.is_held = terminal.is_held();
-        pane_info.restart_error = terminal.restart_error();
-        pane_info.last_agent_session_id = terminal.last_agent_session_id().map(str::to_owned);
-        pane_info.last_hook_at_ms = terminal.last_hook_at_ms();
-        pane_info.agent = terminal.agent_info().cloned();
-        pane_info.program_status = terminal.program_status();
+        pane_info.process.exited = terminal.exited();
+        pane_info.process.exit_status = terminal.exit_status();
+        pane_info.process.is_held = terminal.is_held();
+        pane_info.process.restart_error = terminal.restart_error();
+        pane_info.process.last_agent_session_id =
+            terminal.last_agent_session_id().map(str::to_owned);
+        pane_info.process.last_hook_at_ms = terminal.last_hook_at_ms();
+        pane_info.process.agent = terminal.agent_info().cloned();
+        pane_info.process.program_status = terminal.program_status();
     }
     match pane_id {
         PaneId::Terminal(terminal_id) => {
             pane_info.id = PaneId::Terminal(*terminal_id);
             if let Some(Run::Command(command)) = pane.invoked_with() {
-                pane_info.target = command.target.clone();
+                pane_info.process.target = command.target.clone();
             }
-            pane_info.terminal_command = pane.invoked_with().as_ref().and_then(|c| match c {
-                Run::Command(run_command) => Some(run_command.to_string()),
-                _ => None,
-            });
+            pane_info.process.terminal_command =
+                pane.invoked_with().as_ref().and_then(|c| match c {
+                    Run::Command(run_command) => Some(run_command.to_string()),
+                    _ => None,
+                });
         },
         PaneId::Plugin(plugin_id) => {
             pane_info.id = PaneId::Plugin(*plugin_id);
-            pane_info.plugin_url = pane.invoked_with().as_ref().and_then(|c| match c {
+            pane_info.process.plugin_url = pane.invoked_with().as_ref().and_then(|c| match c {
                 Run::Plugin(run_plugin_or_alias) => Some(run_plugin_or_alias.location_string()),
                 _ => None,
             });
