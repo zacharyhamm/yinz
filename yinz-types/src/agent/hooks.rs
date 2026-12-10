@@ -1579,3 +1579,7 @@ pub fn hook_outcome(kind: &str, event: &HookEvent) -> HookOutcome {
 #[cfg(test)]
 #[path = "unit/hooks_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit/hook_differential_tests.rs"]
+mod differential_tests;

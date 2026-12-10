@@ -1,0 +1,1586 @@
+[
+  {
+    "name": "interp-ask-header-equals-question",
+    "provider": "claude",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which database?",
+            "header": "Which database?",
+            "options": [
+              {
+                "label": "Postgres",
+                "description": "server"
+              },
+              {
+                "label": " SQLite "
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-ask-header-only-bare-options",
+    "provider": "claude",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "questions": [
+          {
+            "header": "Pick a branch",
+            "options": [
+              "main",
+              "  dev  ",
+              "",
+              7
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-ask-two-questions",
+    "provider": "claude",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Deploy now?\nReally deploy",
+            "header": "Deploy",
+            "options": [
+              {
+                "label": "Yes"
+              },
+              {
+                "label": "No"
+              }
+            ]
+          },
+          {
+            "question": "Notify the team?",
+            "options": [
+              {
+                "label": " "
+              },
+              {
+                "description": "no label"
+              },
+              "Later"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-codex-request-user-input",
+    "provider": "codex",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_question_reaches_the_history_whole_while_the_toast_keeps_its_line",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "tool_name": "request_user_input",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Proceed with the migration?",
+            "header": "Migrate"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-agy-ask-question-blank",
+    "provider": "agy",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::an_unreadable_question_falls_back_to_the_one_line_detail",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "ask_question",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "   ",
+            "header": "  "
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-ask-malformed-questions",
+    "provider": "claude",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::an_unreadable_question_falls_back_to_the_one_line_detail",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "questions": "not an array"
+      }
+    }
+  },
+  {
+    "name": "interp-ask-long-control-question",
+    "provider": "claude",
+    "kind": "questions",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Should\tthe\u0007 release\n\n go out now and now and now and now and now and now and now and now and now and now and now and now and now and now and ?",
+            "header": 3
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-exit-plan-mode-long-plan",
+    "provider": "claude",
+    "kind": "plan",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_prune_keeps_a_plan_at_length_and_still_cuts_an_argument",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "ExitPlanMode",
+      "tool_input": {
+        "plan": "1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. 1. Read the code. ",
+        "note": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        "steps": [
+          {
+            "step": "Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose Step prose ",
+            "status": "pending"
+          },
+          "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-permission-exit-plan-mode",
+    "provider": "claude",
+    "kind": "plan",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_evaluation_stays_busy_until_a_prompt_notification",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "ExitPlanMode",
+      "permission_mode": "plan",
+      "tool_input": {
+        "plan": "Ship it"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-read",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Read",
+      "tool_input": {
+        "file_path": "/work/src/main.rs"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-edit-long-name",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Edit",
+      "tool_input": {
+        "file_path": "/work/a/very_long_file_name_that_exceeds_the_hint_cap.rs",
+        "old_string": "a"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-write-relative",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Write",
+      "tool_input": {
+        "file_path": "relative.txt",
+        "content": "body"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-notebook-edit",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "NotebookEdit",
+      "tool_input": {
+        "file_path": "/nb/analysis.ipynb"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-read-root",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Read",
+      "tool_input": {
+        "file_path": "/"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-read-no-path",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Read",
+      "tool_input": {
+        "path": "/elsewhere"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-view-file",
+    "provider": "agy",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "view_file",
+      "tool_input": {
+        "AbsolutePath": "/work/README.md"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-write-to-file",
+    "provider": "agy",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "write_to_file",
+      "tool_input": {
+        "TargetFile": "/work/new.rs"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-replace-file-content-controls",
+    "provider": "agy",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "replace_file_content",
+      "tool_input": {
+        "TargetFile": "/w/bad\u0007name\t.rs"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-run-command",
+    "provider": "agy",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "run_command",
+      "tool_input": {
+        "CommandLine": "  cargo   test --all"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-bash-controls",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "\tgit\u0001 status"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-bash-blank-command",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "   "
+      }
+    }
+  },
+  {
+    "name": "interp-hint-bash-no-input",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Bash"
+    }
+  },
+  {
+    "name": "interp-hint-bash-long-program",
+    "provider": "codex",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "/opt/toolchains/bin/a-really-long-program-name --flag"
+      }
+    }
+  },
+  {
+    "name": "interp-hint-tool-name-whitespace",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "My Tool\n",
+      "tool_input": {
+        "x": 1
+      }
+    }
+  },
+  {
+    "name": "interp-hint-tool-name-empty",
+    "provider": "claude",
+    "kind": "hint",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_hint_is_one_printable_word_cut_to_size",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "tool_name": "",
+      "tool_input": {
+        "command": "ls"
+      }
+    }
+  },
+  {
+    "name": "interp-notification-elicitation-dialog",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "elicitation_dialog",
+      "message": "Notification elicitation_dialog"
+    }
+  },
+  {
+    "name": "interp-notification-elicitation-url-dialog",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "elicitation_url_dialog",
+      "message": "Notification elicitation_url_dialog"
+    }
+  },
+  {
+    "name": "interp-notification-idle-prompt",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "idle_prompt",
+      "message": "Notification idle_prompt"
+    }
+  },
+  {
+    "name": "interp-notification-agent-needs-input",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "agent_needs_input",
+      "message": "Notification agent_needs_input"
+    }
+  },
+  {
+    "name": "interp-notification-auth-success",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "auth_success",
+      "message": "Notification auth_success"
+    }
+  },
+  {
+    "name": "interp-notification-permission-active",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_watermark_fences_reordered_release_loss_and_cancel",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "permission_prompt",
+      "message": "Claude needs your permission to use Bash",
+      "_yinz_claude_permission": {
+        "source": {
+          "pid": 123,
+          "started": 456
+        },
+        "updated_ms": 500000,
+        "observed_ms": 500000,
+        "status": "Active"
+      }
+    }
+  },
+  {
+    "name": "interp-notification-permission-inactive",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_watermark_fences_reordered_release_loss_and_cancel",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "permission_prompt",
+      "message": "Claude needs your permission to use Bash",
+      "_yinz_claude_permission": {
+        "source": {
+          "pid": 123,
+          "started": 456
+        },
+        "updated_ms": 500000,
+        "observed_ms": 500000,
+        "status": "Inactive"
+      }
+    }
+  },
+  {
+    "name": "interp-permission-status-inactive",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::claude_permission_status_is_bounded_input_evidence_without_parent_state",
+    "flat": {
+      "hook_event_name": "ClaudePermissionStatus",
+      "session_id": "conversation",
+      "_yinz_claude_permission": {
+        "source": {
+          "pid": 123,
+          "started": 456
+        },
+        "updated_ms": 500000,
+        "observed_ms": 500000,
+        "status": "Inactive"
+      }
+    }
+  },
+  {
+    "name": "interp-notification-message-controls",
+    "provider": "claude",
+    "kind": "notification",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_names_what_it_is_waiting_for",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "elicitation_dialog",
+      "message": "  Please\u0007 pick\n\n\tone option option option option option option option option option option option option option option option option option option option option option option option option option option option option option option "
+    }
+  },
+  {
+    "name": "interp-permission-bypass-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "bypassPermissions"
+    }
+  },
+  {
+    "name": "interp-permission-bypass-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "bypassPermissions"
+    }
+  },
+  {
+    "name": "interp-permission-dont-ask-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "dontAsk"
+    }
+  },
+  {
+    "name": "interp-permission-dont-ask-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "dontAsk"
+    }
+  },
+  {
+    "name": "interp-permission-auto-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "auto"
+    }
+  },
+  {
+    "name": "interp-permission-auto-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "auto"
+    }
+  },
+  {
+    "name": "interp-permission-accept-edits-edit-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Edit",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "acceptEdits"
+    }
+  },
+  {
+    "name": "interp-permission-accept-edits-edit-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Edit",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "acceptEdits"
+    }
+  },
+  {
+    "name": "interp-permission-accept-edits-bash-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "acceptEdits"
+    }
+  },
+  {
+    "name": "interp-permission-accept-edits-bash-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "acceptEdits"
+    }
+  },
+  {
+    "name": "interp-permission-default-auto-review-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "default",
+      "approvals_reviewer": "auto_review"
+    }
+  },
+  {
+    "name": "interp-permission-default-auto-review-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "default",
+      "approvals_reviewer": "auto_review"
+    }
+  },
+  {
+    "name": "interp-permission-no-mode-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Read",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      }
+    }
+  },
+  {
+    "name": "interp-permission-no-mode-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Read",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      }
+    }
+  },
+  {
+    "name": "interp-permission-plan-write-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Write",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "plan"
+    }
+  },
+  {
+    "name": "interp-permission-plan-write-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "Write",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "plan"
+    }
+  },
+  {
+    "name": "interp-permission-ask-user-question-claude",
+    "provider": "claude",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "default"
+    }
+  },
+  {
+    "name": "interp-permission-ask-user-question-codex",
+    "provider": "codex",
+    "kind": "permission",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_wait_the_mode_answers_needs_nobody",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "command": "cargo build",
+        "file_path": "/w/lib.rs"
+      },
+      "permission_mode": "default"
+    }
+  },
+  {
+    "name": "interp-elicitation-permission-prompt",
+    "provider": "claude",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/hooks.rs hook_wait_reason",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "conversation",
+      "notification_type": "permission_prompt",
+      "message": "Allow the server to read files?"
+    }
+  },
+  {
+    "name": "interp-pi-elicitation-input",
+    "provider": "pi",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "conversation",
+      "pi_dialog_kind": "input",
+      "message": "Pi asks (input)"
+    }
+  },
+  {
+    "name": "interp-pi-elicitation-permission",
+    "provider": "pi",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "conversation",
+      "pi_dialog_kind": "permission",
+      "message": "Pi asks (permission)"
+    }
+  },
+  {
+    "name": "interp-pi-elicitation-confirm",
+    "provider": "pi",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_dialog_before_submit_needs_input_without_acknowledging",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "conversation",
+      "pi_dialog_kind": "confirm",
+      "message": "Pi asks (confirm)"
+    }
+  },
+  {
+    "name": "interp-pi-elicitation-with-turn",
+    "provider": "pi",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_requires_matching_prompt_conversation_and_turn",
+    "flat": {
+      "hook_event_name": "Elicitation",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "pi_dialog_kind": "select",
+      "message": "Pick one"
+    }
+  },
+  {
+    "name": "interp-pi-elicitation-result-idle",
+    "provider": "pi",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/hooks.rs hook_state_for",
+    "flat": {
+      "hook_event_name": "ElicitationResult",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "source": "idle"
+    }
+  },
+  {
+    "name": "interp-pi-post-compact-idle",
+    "provider": "pi",
+    "kind": "elicitation",
+    "origin": "yinz-types/src/agent/hooks.rs hook_state_for",
+    "flat": {
+      "hook_event_name": "PostCompact",
+      "session_id": "conversation",
+      "source": "idle"
+    }
+  },
+  {
+    "name": "interp-pi-submit",
+    "provider": "pi",
+    "kind": "event",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::pi_requires_matching_prompt_conversation_and_turn",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "prompt": "  review\tthis  "
+    }
+  },
+  {
+    "name": "interp-claude-stop-complete-answered",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": true,
+      "_yinz_claude_answered": true
+    }
+  },
+  {
+    "name": "interp-claude-stop-interrupted",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": false,
+      "_yinz_claude_interrupted": true
+    }
+  },
+  {
+    "name": "interp-claude-stop-interrupted-answered",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": false,
+      "_yinz_claude_interrupted": true,
+      "_yinz_claude_answered": true
+    }
+  },
+  {
+    "name": "interp-claude-stop-complete-interrupted",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": true,
+      "_yinz_claude_interrupted": true
+    }
+  },
+  {
+    "name": "interp-claude-stop-complete-background",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": true,
+      "_yinz_claude_background": true
+    }
+  },
+  {
+    "name": "interp-claude-stop-complete-foreground",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": true,
+      "_yinz_claude_background": false
+    }
+  },
+  {
+    "name": "interp-claude-stop-incomplete",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": false
+    }
+  },
+  {
+    "name": "interp-claude-stop-archive-only",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": true,
+      "archive_only": true
+    }
+  },
+  {
+    "name": "interp-claude-stop-worker-interrupted",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": false,
+      "_yinz_claude_interrupted": true,
+      "agent_id": "worker"
+    }
+  },
+  {
+    "name": "interp-claude-stop-other-prompt",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::issue85_interrupted_root_stop_is_idle_without_claiming_an_answer",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "other",
+      "last_assistant_message": "Done.",
+      "_yinz_claude_turn_complete": true
+    }
+  },
+  {
+    "name": "interp-agy-stop-complete",
+    "provider": "agy",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::agy_stop_confirmation_failure_returns_status_unavailable",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_agy_turn_complete": true
+    }
+  },
+  {
+    "name": "interp-agy-stop-incomplete",
+    "provider": "agy",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::agy_stop_confirmation_failure_returns_status_unavailable",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_agy_turn_complete": false
+    }
+  },
+  {
+    "name": "interp-agy-continuation-no-prompt-id",
+    "provider": "agy",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::agy_continuation_invocation_is_treated_as_progress_not_prompt_acceptance",
+    "flat": {
+      "hook_event_name": "PreInvocation",
+      "session_id": "conversation",
+      "_yinz_agy_turn_complete": false
+    }
+  },
+  {
+    "name": "interp-claude-stop-failure",
+    "provider": "claude",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::claude_failure_requires_the_acknowledged_prompt_identity",
+    "flat": {
+      "hook_event_name": "StopFailure",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "message": "API error"
+    }
+  },
+  {
+    "name": "interp-codex-interrupt",
+    "provider": "codex",
+    "kind": "turn-end",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::each_hook_event_names_the_state_it_means",
+    "flat": {
+      "hook_event_name": "Interrupt",
+      "session_id": "conversation",
+      "turn_id": "turn"
+    }
+  },
+  {
+    "name": "interp-worker-ask-user-question",
+    "provider": "claude",
+    "kind": "worker",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::worker_human_waits_match_the_parent_without_acknowledging_it",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "agent_id": "worker",
+      "agent_type": "general-purpose",
+      "tool_name": "AskUserQuestion",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Worker asks?"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "interp-worker-permission-request",
+    "provider": "codex",
+    "kind": "worker",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::worker_human_waits_match_the_parent_without_acknowledging_it",
+    "flat": {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "conversation",
+      "agent_id": "worker",
+      "tool_name": "Bash",
+      "permission_mode": "default",
+      "tool_input": {
+        "command": "rm -rf build"
+      }
+    }
+  },
+  {
+    "name": "interp-subagent-stop-no-agent-id",
+    "provider": "claude",
+    "kind": "worker",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::worker_hooks_only_broadcast_without_a_parent_state_change",
+    "flat": {
+      "hook_event_name": "SubagentStop",
+      "session_id": "conversation",
+      "agent_type": ""
+    }
+  },
+  {
+    "name": "interp-claude-submit-recovered",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "prompt": "review",
+      "_yinz_claude_recovered_after": "previous"
+    }
+  },
+  {
+    "name": "interp-claude-stop-recovered",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::recovered_claude_prompt_metadata_survives_serialization_and_pruning",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_claude_turn_complete": true,
+      "_yinz_claude_recovered_after": "previous"
+    }
+  },
+  {
+    "name": "interp-claude-submit-task-notification",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "prompt": "  \n<task-notification><task-id>t1</task-id></task-notification>"
+    }
+  },
+  {
+    "name": "interp-claude-submit-inner-task-notification",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::task_notifications_are_recognized_only_at_the_start_of_a_claude_prompt",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "prompt": "see <task-notification></task-notification>"
+    }
+  },
+  {
+    "name": "interp-submit-preset-fingerprint",
+    "provider": "codex",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::fingerprints_survive_pruning_and_preserve_failure_and_interrupt_outcomes",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "prompt": "cut",
+      "prompt_sha256": "c97ace4c8fef2cee8fa0f3c9f52aab18dbd4f42438afe362ffb8f75ce4c04b84"
+    }
+  },
+  {
+    "name": "interp-submit-empty-identity",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::codex_and_muse_require_turn_identity_while_claude_requires_prompt_identity",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "turn_id": "",
+      "prompt_id": "",
+      "prompt": "review"
+    }
+  },
+  {
+    "name": "interp-submit-no-session",
+    "provider": "codex",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::a_missing_conversation_is_unavailable_evidence_not_a_known_replacement",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "turn_id": "turn",
+      "prompt": "review"
+    }
+  },
+  {
+    "name": "interp-claude-submit-pasted",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::collapsed_pastes_unwrap_to_what_was_pasted",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "prompt": "Follow the instructions in the pasted text: \n\n<pasted_content id=\"8c9e\">\nbody\nline\n</pasted_content id=\"8c9e\">\n"
+    }
+  },
+  {
+    "name": "interp-claude-submit-unicode-controls",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::claude_unicode_acknowledgement_accepts_preserved_or_stripped_controls_only",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "prompt": "re​view‮"
+    }
+  },
+  {
+    "name": "interp-session-start-startup",
+    "provider": "codex",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::repeated_startup_does_not_retarget_a_prompt_to_the_same_conversation",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "session_id": "conversation",
+      "source": "startup"
+    }
+  },
+  {
+    "name": "interp-session-start-compact-turn",
+    "provider": "codex",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::repeated_startup_does_not_retarget_a_prompt_to_the_same_conversation",
+    "flat": {
+      "hook_event_name": "SessionStart",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "source": "compact"
+    }
+  },
+  {
+    "name": "interp-session-end",
+    "provider": "claude",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::an_unpinned_muse_prompt_rejects_conflicts_before_it_binds",
+    "flat": {
+      "hook_event_name": "SessionEnd",
+      "session_id": "conversation",
+      "prompt_id": "prompt"
+    }
+  },
+  {
+    "name": "interp-muse-submit-unpinned",
+    "provider": "muse",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::an_unpinned_muse_prompt_binds_on_its_first_submit",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "muse-session",
+      "turn_id": "turn",
+      "prompt": "review"
+    }
+  },
+  {
+    "name": "interp-muse-submit-no-turn",
+    "provider": "muse",
+    "kind": "observation",
+    "origin": "yinz-types/src/agent/unit/control_tests.rs::an_unpinned_muse_prompt_rejects_conflicts_before_it_binds",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "muse-session",
+      "prompt": "review"
+    }
+  },
+  {
+    "name": "interp-prose-prompt",
+    "provider": "claude",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
+    "flat": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "prompt": "雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t雪の日。\u0007\t"
+    }
+  },
+  {
+    "name": "interp-prose-message",
+    "provider": "claude",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
+    "flat": {
+      "hook_event_name": "Notification",
+      "session_id": "conversation",
+      "notification_type": "elicitation_url_dialog",
+      "message": "🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m 🧪 \u001b[31mred\u001b[0m "
+    }
+  },
+  {
+    "name": "interp-prose-last-assistant-message",
+    "provider": "claude",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_stop_event_carries_the_agents_last_words",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_claude_turn_complete": true,
+      "last_assistant_message": "Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. Готово.\nВсе тесты прошли. "
+    }
+  },
+  {
+    "name": "interp-prose-delta",
+    "provider": "codex",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_broadcast_is_bounded_whatever_alphabet_it_is_in",
+    "flat": {
+      "hook_event_name": "MessageDisplay",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "message_id": "m1",
+      "index": 4,
+      "final": false,
+      "delta": "Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον Λόγος\u0000 καὶ ἔργον "
+    }
+  },
+  {
+    "name": "interp-prose-assistant-messages",
+    "provider": "claude",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_typed_events_prose_is_bounded_like_its_raw_json",
+    "flat": {
+      "hook_event_name": "Stop",
+      "session_id": "conversation",
+      "prompt_id": "prompt",
+      "_yinz_claude_turn_complete": true,
+      "assistant_messages": [
+        {
+          "source_id": "s1",
+          "turn_id": "t1",
+          "text": "First short message."
+        },
+        {
+          "worker_id": "w1",
+          "created_at_ms": 1700000000000,
+          "source_id": "s2",
+          "turn_id": "t1",
+          "text": "Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. Ein längerer Absatz über das Ergebnis. ",
+          "incomplete": false
+        },
+        {
+          "source_id": "s3",
+          "turn_id": "t1",
+          "text": "末尾のメッセージ",
+          "incomplete": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "interp-wide-nested-tool-input",
+    "provider": "codex",
+    "kind": "prose",
+    "origin": "yinz-types/src/agent/unit/hooks_tests.rs::a_prune_bounds_an_object_no_string_cut_could",
+    "flat": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "conversation",
+      "turn_id": "turn",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cargo test",
+        "key00": "value-value-value-value-value-value-value-value-",
+        "key01": "value-value-value-value-value-value-value-value-",
+        "key02": "value-value-value-value-value-value-value-value-",
+        "key03": "value-value-value-value-value-value-value-value-",
+        "key04": "value-value-value-value-value-value-value-value-",
+        "key05": "value-value-value-value-value-value-value-value-",
+        "key06": "value-value-value-value-value-value-value-value-",
+        "key07": "value-value-value-value-value-value-value-value-",
+        "key08": "value-value-value-value-value-value-value-value-",
+        "key09": "value-value-value-value-value-value-value-value-",
+        "key10": "value-value-value-value-value-value-value-value-",
+        "key11": "value-value-value-value-value-value-value-value-",
+        "key12": "value-value-value-value-value-value-value-value-",
+        "key13": "value-value-value-value-value-value-value-value-",
+        "key14": "value-value-value-value-value-value-value-value-",
+        "key15": "value-value-value-value-value-value-value-value-",
+        "key16": "value-value-value-value-value-value-value-value-",
+        "key17": "value-value-value-value-value-value-value-value-",
+        "key18": "value-value-value-value-value-value-value-value-",
+        "key19": "value-value-value-value-value-value-value-value-",
+        "key20": "value-value-value-value-value-value-value-value-",
+        "key21": "value-value-value-value-value-value-value-value-",
+        "key22": "value-value-value-value-value-value-value-value-",
+        "key23": "value-value-value-value-value-value-value-value-",
+        "key24": "value-value-value-value-value-value-value-value-",
+        "key25": "value-value-value-value-value-value-value-value-",
+        "key26": "value-value-value-value-value-value-value-value-",
+        "key27": "value-value-value-value-value-value-value-value-",
+        "key28": "value-value-value-value-value-value-value-value-",
+        "key29": "value-value-value-value-value-value-value-value-",
+        "key30": "value-value-value-value-value-value-value-value-",
+        "key31": "value-value-value-value-value-value-value-value-",
+        "key32": "value-value-value-value-value-value-value-value-",
+        "key33": "value-value-value-value-value-value-value-value-",
+        "key34": "value-value-value-value-value-value-value-value-",
+        "key35": "value-value-value-value-value-value-value-value-",
+        "key36": "value-value-value-value-value-value-value-value-",
+        "key37": "value-value-value-value-value-value-value-value-",
+        "key38": "value-value-value-value-value-value-value-value-",
+        "key39": "value-value-value-value-value-value-value-value-",
+        "nested": {
+          "level29": {
+            "level28": {
+              "level27": {
+                "level26": {
+                  "level25": {
+                    "level24": {
+                      "level23": {
+                        "level22": {
+                          "level21": {
+                            "level20": {
+                              "level19": {
+                                "level18": {
+                                  "level17": {
+                                    "level16": {
+                                      "level15": {
+                                        "level14": {
+                                          "level13": {
+                                            "level12": {
+                                              "level11": {
+                                                "level10": {
+                                                  "level9": {
+                                                    "level8": {
+                                                      "level7": {
+                                                        "level6": {
+                                                          "level5": {
+                                                            "level4": {
+                                                              "level3": {
+                                                                "level2": {
+                                                                  "level1": {
+                                                                    "level0": "leaf",
+                                                                    "pad": "pppppppppppppppppppp"
+                                                                  },
+                                                                  "pad": "pppppppppppppppppppp"
+                                                                },
+                                                                "pad": "pppppppppppppppppppp"
+                                                              },
+                                                              "pad": "pppppppppppppppppppp"
+                                                            },
+                                                            "pad": "pppppppppppppppppppp"
+                                                          },
+                                                          "pad": "pppppppppppppppppppp"
+                                                        },
+                                                        "pad": "pppppppppppppppppppp"
+                                                      },
+                                                      "pad": "pppppppppppppppppppp"
+                                                    },
+                                                    "pad": "pppppppppppppppppppp"
+                                                  },
+                                                  "pad": "pppppppppppppppppppp"
+                                                },
+                                                "pad": "pppppppppppppppppppp"
+                                              },
+                                              "pad": "pppppppppppppppppppp"
+                                            },
+                                            "pad": "pppppppppppppppppppp"
+                                          },
+                                          "pad": "pppppppppppppppppppp"
+                                        },
+                                        "pad": "pppppppppppppppppppp"
+                                      },
+                                      "pad": "pppppppppppppppppppp"
+                                    },
+                                    "pad": "pppppppppppppppppppp"
+                                  },
+                                  "pad": "pppppppppppppppppppp"
+                                },
+                                "pad": "pppppppppppppppppppp"
+                              },
+                              "pad": "pppppppppppppppppppp"
+                            },
+                            "pad": "pppppppppppppppppppp"
+                          },
+                          "pad": "pppppppppppppppppppp"
+                        },
+                        "pad": "pppppppppppppppppppp"
+                      },
+                      "pad": "pppppppppppppppppppp"
+                    },
+                    "pad": "pppppppppppppppppppp"
+                  },
+                  "pad": "pppppppppppppppppppp"
+                },
+                "pad": "pppppppppppppppppppp"
+              },
+              "pad": "pppppppppppppppppppp"
+            },
+            "pad": "pppppppppppppppppppp"
+          },
+          "pad": "pppppppppppppppppppp"
+        }
+      }
+    }
+  }
+]
