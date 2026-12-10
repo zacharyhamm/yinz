@@ -21,7 +21,7 @@ import tty
 import zlib
 
 root = Path(__file__).parent
-TOP = 10  # Rows above this hold graphics; markers scroll below it.
+TOP = 10  # Input and size markers scroll below the fixed scene.
 resized = False
 pending = b""
 sequence = 0
@@ -35,10 +35,10 @@ def size():
     return struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8)))
 
 
-def mark(text):
+def mark(text, *, prefix="\r\n"):
     global sequence
     sequence += 1
-    out(f"\r\n{sequence:04}:{text}")
+    out(f"{prefix}{sequence:04}:{text}")
 
 
 def on_winch(*_):
@@ -47,7 +47,7 @@ def on_winch(*_):
 
 
 def park():
-    """Start markers again just below the graphics area, which a shrink then leaves alone."""
+    """Reset the scrolling markers below the scene."""
     rows = size()[0]
     out(f"\033[{TOP};{rows}r\033[{TOP};1H\033[J")
 
@@ -101,8 +101,10 @@ def run(n, command):
         # a few rows scrolled off the top by a shrink still leave them on screen.
         out("\0337\033[6;3H")
         transmit(1, 32, 32, "i=1,p=1,")
-        out("\033[6;30H\033P0;1q#1;2;100;0;0#1" + "-".join(["!32~"] * 6) + "\033\\\0338")
-        mark(f"SCENE-{n}")
+        out("\033[6;30H\033P0;1q#1;2;100;0;0#1" + "-".join(["!32~"] * 6) + "\033\\")
+        # Resize reports clear from TOP even when only the pixels change.
+        mark(f"SCENE-{n}", prefix=f"\033[{TOP - 1};1H")
+        out("\0338")
     elif command == "effects":
         out("\007")
         mark(f"BELL-{n}")

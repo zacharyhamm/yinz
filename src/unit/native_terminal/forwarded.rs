@@ -1377,29 +1377,53 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
         }
     }
 
-    // Kitty and Sixel through the forward, with markers parked below them first so the
-    // shrink below cannot scroll them away.
+    // Kitty and Sixel through the forward, with scrolling markers reset below the scene.
     let parked = next(&fixture, "park");
     until(&mut window, &relay, "the parked markers", |_, w| {
         w.shows(&format!("PARKED-{parked}"))
     });
     let scene = next(&fixture, "scene");
+    let scene_marker = format!("SCENE-{scene}");
     until(&mut window, &relay, "the scene", |_, w| {
-        w.shows(&format!("SCENE-{scene}"))
+        w.shows(&scene_marker)
             && w.state().graphics().placements().count() == 1
             && w.state().sixels().chunks().next().is_some()
     });
+
+    // Pixel dimensions can reach the PTY before the grid resize. Exercise that
+    // SIGWINCH at the old grid explicitly, while the scene is already visible.
+    let pixel_only_cell = (decoy_cell.0 + 1, decoy_cell.1 + 1);
+    decoy.report(pixel_only_cell, decoy_area);
+    let pixel_only_size = size_marker(opening, pixel_only_cell);
+    until(&mut window, &relay, "a pixel-only resize", |_, w| {
+        w.shows(&pixel_only_size)
+    });
+    let (scene_row, _) = window.find(&scene_marker).unwrap_or_else(|| {
+        panic!(
+            "{scene_marker} disappeared after {pixel_only_size}\n{}",
+            screen_text(window.state())
+        )
+    });
     let anchored = placed(window.state());
     assert_eq!(anchored.len(), 1, "{anchored:?}");
-    let scene_row = window.find(&format!("SCENE-{scene}")).unwrap().0;
 
     // A smaller surface: new geometry, then fresh content at the new grid.
     let resized = Size { rows: 20, cols: 70 };
     let from = relay.log.lock().events.len();
     window.resize(resized).unwrap();
-    until(&mut window, &relay, "the resized pane", |_, w| {
-        w.shows(&size_marker(resized, (cell_w, cell_h))) && w.state().size().cols == resized.cols
-    });
+    let resized_marker = size_marker(resized, (cell_w, cell_h));
+    until(
+        &mut window,
+        &relay,
+        "the scene in the resized pane",
+        |_, w| {
+            let grid = w.state().size();
+            grid.rows == resized.rows
+                && grid.cols == resized.cols
+                && w.shows(&resized_marker)
+                && w.shows(&scene_marker)
+        },
+    );
     {
         let log = relay.log.lock();
         let pixels = index(&log, from, "resized pixel dimensions", |e| {
@@ -1418,8 +1442,8 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
     // The pane grid moves the rows a shrink removes from the top into scrollback. The image
     // moves with the text beside it and stays owned by its pane, and frames after the resize
     // still apply.
-    let shift = scene_row - window.find(&format!("SCENE-{scene}")).unwrap().0;
-    assert_eq!(shift, opening.rows - resized.rows);
+    let shift = opening.rows - resized.rows;
+    assert_eq!(window.find(&scene_marker).unwrap().0 + shift, scene_row);
     let ((x, y), source, pane) = anchored[0];
     let anchored = vec![((x, y - shift as u16), source, pane)];
     assert_eq!(placed(window.state()), anchored);
