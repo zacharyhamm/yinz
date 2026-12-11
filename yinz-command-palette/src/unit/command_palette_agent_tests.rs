@@ -243,26 +243,23 @@ fn wheel_scrolls_history_and_readers_independently_of_focus() {
         ..Default::default()
     };
     palette.layout(surface);
-    palette.frame.agent.as_ref().unwrap().borrow_mut().focus = Focus::Search;
+    palette.frame.agent_mut().unwrap().focus = Focus::Search;
     palette.scroll(false);
-    let history_anchor = palette.frame.agent.as_ref().unwrap().borrow().anchor;
+    let history_anchor = palette.frame.agent().unwrap().anchor;
     assert!(!palette.agent_following());
     for title in ["Message", "tool_call", "tool_result", "Details"] {
         palette.open_agent_reader(title.into(), "line\n\n".repeat(100), String::new());
         palette.layout(surface);
         palette.scroll(true);
-        let agent = palette.frame.agent.as_ref().unwrap().borrow();
+        let agent = palette.frame.agent().unwrap();
         assert_eq!(agent.reader.as_ref().unwrap().offset, 3);
         assert_eq!(agent.anchor, history_anchor);
-        drop(agent);
         palette.scroll(false);
         assert_eq!(
             palette
                 .frame
-                .agent
-                .as_ref()
+                .agent()
                 .unwrap()
-                .borrow()
                 .reader
                 .as_ref()
                 .unwrap()
@@ -270,7 +267,7 @@ fn wheel_scrolls_history_and_readers_independently_of_focus() {
             0
         );
     }
-    palette.frame.agent.as_ref().unwrap().borrow_mut().reader = None;
+    palette.frame.agent_mut().unwrap().reader = None;
     palette.layout(surface);
     palette.scroll(true);
     assert!(palette.agent_following());
@@ -288,7 +285,7 @@ fn reader_back_restores_palette_timeline_and_render_is_bounded() {
     };
     palette.layout(surface);
     palette.scroll(false);
-    let before = palette.frame.agent.as_ref().unwrap().borrow().anchor;
+    let before = palette.frame.agent().unwrap().anchor;
     palette.push_view(43, "Event".into());
     palette.open_agent_reader("Message".into(), "paragraph\n\n".repeat(100), String::new());
     palette.layout(surface);
@@ -296,10 +293,8 @@ fn reader_back_restores_palette_timeline_and_render_is_bounded() {
     assert!(
         palette
             .frame
-            .agent
-            .as_ref()
+            .agent()
             .unwrap()
-            .borrow()
             .reader
             .as_ref()
             .unwrap()
@@ -308,16 +303,10 @@ fn reader_back_restores_palette_timeline_and_render_is_bounded() {
     );
     assert_eq!(palette.back(), Outcome::None);
     palette.layout(surface);
-    assert_eq!(
-        palette.frame.agent.as_ref().unwrap().borrow().anchor,
-        before
-    );
+    assert_eq!(palette.frame.agent().unwrap().anchor, before);
     palette.layout(Viewport::default());
     let restored = palette.layout(surface);
-    assert_eq!(
-        palette.frame.agent.as_ref().unwrap().borrow().anchor,
-        before
-    );
+    assert_eq!(palette.frame.agent().unwrap().anchor, before);
     assert!(palette
         .chunks(&restored, &Style::default())
         .iter()
@@ -921,7 +910,7 @@ fn constrained_live_header_keeps_provider_state_and_pane_id() {
             assert!(identity.text.contains(label), "{label}: {identity:?}");
         }
         for host in [None, Some("user@雪-very-long-ssh-host.example.com")] {
-            let view = palette.frame.agent.as_mut().unwrap().get_mut();
+            let view = palette.frame.agent_mut().unwrap();
             let pane = view.header.live.as_mut().unwrap();
             pane.process.agent.as_mut().unwrap().kind = "claude".into();
             pane.process.target = host
@@ -1205,7 +1194,7 @@ fn controls_palette(prompt: bool) -> CommandPalette {
 }
 
 fn focus(palette: &CommandPalette) -> Focus {
-    palette.frame.agent.as_ref().unwrap().borrow().focus
+    palette.frame.agent().unwrap().focus
 }
 
 #[test]
@@ -1300,15 +1289,7 @@ fn search_expands_by_keyboard_or_click_and_escape_clears_before_back() {
         palette.insert_text("ignored");
         assert_eq!(palette.query(), "");
         press(&mut palette, activation);
-        assert!(
-            palette
-                .frame
-                .agent
-                .as_ref()
-                .unwrap()
-                .borrow()
-                .search_expanded
-        );
+        assert!(palette.frame.agent().unwrap().search_expanded);
         for ch in "jk".chars() {
             press(&mut palette, BareKey::Char(ch));
         }
@@ -1331,15 +1312,7 @@ fn search_expands_by_keyboard_or_click_and_escape_clears_before_back() {
         assert_eq!(press(&mut palette, BareKey::Esc), Outcome::None);
         assert_eq!(palette.query(), "");
         assert_eq!(focus(&palette), Focus::Search);
-        assert!(
-            !palette
-                .frame
-                .agent
-                .as_ref()
-                .unwrap()
-                .borrow()
-                .search_expanded
-        );
+        assert!(!palette.frame.agent().unwrap().search_expanded);
         assert_eq!(press(&mut palette, BareKey::Esc), Outcome::None);
         assert!(palette.is_root());
     }
@@ -1357,22 +1330,13 @@ fn search_expands_by_keyboard_or_click_and_escape_clears_before_back() {
             as u16,
     );
     assert_eq!(palette.click(&layout, position), Outcome::None);
-    assert!(
-        palette
-            .frame
-            .agent
-            .as_ref()
-            .unwrap()
-            .borrow()
-            .search_expanded
-    );
-    assert!(palette
-        .cursor(&palette.layout(Viewport {
-            cols: 80,
-            rows: 28,
-            ..Default::default()
-        }))
-        .is_some());
+    assert!(palette.frame.agent().unwrap().search_expanded);
+    let layout = palette.layout(Viewport {
+        cols: 80,
+        rows: 28,
+        ..Default::default()
+    });
+    assert!(palette.cursor(&layout).is_some());
 }
 
 #[test]
@@ -1394,15 +1358,7 @@ fn automatic_run_retarget_preserves_search_and_focus() {
         );
         assert_eq!(focus(&palette), old_focus);
         assert_eq!(palette.query(), "needle");
-        assert!(
-            palette
-                .frame
-                .agent
-                .as_ref()
-                .unwrap()
-                .borrow()
-                .search_expanded
-        );
+        assert!(palette.frame.agent().unwrap().search_expanded);
         assert_eq!(press(&mut palette, BareKey::Esc), Outcome::None);
         assert_eq!(palette.query(), "");
         assert_eq!(palette.frame.view, 42);
@@ -1511,7 +1467,8 @@ fn horizontal_buttons_have_separate_hits_and_focus_styles() {
             palette.click(&layout, Position::new(y as i32, x as u16)),
             Outcome::Activate(["Focus", "Latest / Refresh"][index].into())
         );
-        let painted = palette.chunks(&palette.layout(surface), &Style::default());
+        let layout = palette.layout(surface);
+        let painted = palette.chunks(&layout, &Style::default());
         let row = painted.iter().find(|row| row.y == y).unwrap();
         assert_eq!(
             row.terminal_characters[x - layout.rect.x].styles.background,
@@ -1678,26 +1635,25 @@ fn input_cursors_and_wrapped_buttons_stay_inside_constrained_windows() {
     for cols in [1, 4, 8, 12, 20, 30, 50, 80] {
         for rows in [1, 4, 8, 12, 20] {
             let mut palette = controls_palette(true);
-            palette.frame.agent.as_mut().unwrap().get_mut().header.live =
-                Some(yinz_types::data::PaneInfo {
-                    title: "task".into(),
-                    process: yinz_types::data::PaneInfoProcess {
-                        agent: Some(yinz_types::agent::AgentInfo {
-                            kind: "codex".into(),
-                            state: yinz_types::agent::AgentState::Idle,
-                            source: yinz_types::agent::AgentSource::Reported,
-                            detail: None,
-                            waiting_on: None,
-                            wait_reason: None,
-                            wait_needs_a_person: false,
-                            cwd: None,
-                            session_id: None,
-                            run_id: None,
-                        }),
-                        ..Default::default()
-                    },
+            palette.frame.agent_mut().unwrap().header.live = Some(yinz_types::data::PaneInfo {
+                title: "task".into(),
+                process: yinz_types::data::PaneInfoProcess {
+                    agent: Some(yinz_types::agent::AgentInfo {
+                        kind: "codex".into(),
+                        state: yinz_types::agent::AgentState::Idle,
+                        source: yinz_types::agent::AgentSource::Reported,
+                        detail: None,
+                        waiting_on: None,
+                        wait_reason: None,
+                        wait_needs_a_person: false,
+                        cwd: None,
+                        session_id: None,
+                        run_id: None,
+                    }),
                     ..Default::default()
-                });
+                },
+                ..Default::default()
+            });
             let surface = Viewport {
                 x: 3,
                 y: 2,
@@ -1714,7 +1670,7 @@ fn input_cursors_and_wrapped_buttons_stay_inside_constrained_windows() {
                     "{cols}x{rows}"
                 );
                 if rows >= 8 {
-                    assert!(palette.frame.agent.as_ref().unwrap().borrow().page > 0);
+                    assert!(palette.frame.agent().unwrap().page > 0);
                 }
                 if let Some((x, y)) = palette.cursor(&layout) {
                     assert!(layout.rect.contains(x, y));
@@ -1855,7 +1811,7 @@ fn balanced_header_missing_fields_and_unicode_stay_bounded() {
 fn ribbon_buttons_follow_font_mode_and_theme_with_unicode_labels() {
     for arrow_fonts in [false, true] {
         let mut palette = controls_palette(true);
-        let view = palette.frame.agent.as_mut().unwrap().get_mut();
+        let view = palette.frame.agent_mut().unwrap();
         view.actions = vec![action("界 Focus"), action("Details")];
         view.focus = Focus::Action(0);
         let surface = Viewport {
@@ -2016,7 +1972,7 @@ fn ctrl_r_opens_past_prompts_only_from_an_available_focused_prompt() {
     assert_eq!(ctrl_r(&mut palette), Outcome::None, "action focus");
 
     let mut unavailable = controls_palette(false);
-    unavailable.frame.agent.as_mut().unwrap().get_mut().focus = Focus::Prompt;
+    unavailable.frame.agent_mut().unwrap().focus = Focus::Prompt;
     assert_eq!(ctrl_r(&mut unavailable), Outcome::None);
     assert_eq!(unavailable.agent_prompt_text(), None);
 
@@ -2055,11 +2011,10 @@ fn a_recalled_prompt_keeps_line_breaks_and_shows_them_as_one_cell() {
     palette.set_agent_prompt("one\ntwo");
     assert_eq!(palette.agent_prompt_text().as_deref(), Some("one\ntwo"));
 
-    let view = palette.frame.agent.as_ref().unwrap().borrow();
+    let view = palette.frame.agent().unwrap();
     let (line, cursor) = input_line("Prompt", &view.prompt, "", 40);
     assert!(line.text.starts_with("Prompt: [ one↵two"), "{}", line.text);
     assert_eq!(cursor, Some("Prompt: [ one↵two".width()));
-    drop(view);
 
     press(&mut palette, BareKey::Char('!'));
     assert_eq!(

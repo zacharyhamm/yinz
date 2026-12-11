@@ -291,8 +291,8 @@ fn agent_divider_is_never_selected_or_orphaned_in_short_and_scrolled_views() {
     for picker in [false, true] {
         let mut palette = grouped_palette(picker, &[Busy, Waiting, Idle, Idle, Exited]);
         // A one-row page lands on the divider in both directions.
-        palette.frame.page_rows.set(1);
-        palette.frame.result_width.set(80);
+        palette.frame.memo.page_rows = 1;
+        palette.frame.memo.result_width = 80;
         palette.select_id("agent:1");
         palette.handle_key(KeyWithModifier::new(BareKey::PageDown));
         assert_eq!(palette.selected_entry().unwrap().id, "agent:2");
@@ -685,7 +685,7 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
             rows: 24,
             ..Default::default()
         };
-        let render = |palette: &CommandPalette, surface| {
+        let render = |palette: &mut CommandPalette, surface| {
             let layout = palette.layout(surface);
             let lines = palette
                 .chunks(&layout, &Style::default())
@@ -703,13 +703,13 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
         };
         for selected in ["agent:0", "agent:1"] {
             palette.select_id(selected);
-            let (text, footer) = render(&palette, surface);
+            let (text, footer) = render(&mut palette, surface);
             assert!(text.contains("⌖ [42]"));
             assert!(footer.contains("⌖ focused pane"), "{footer}");
             assert_eq!(palette.selected_entry().unwrap().id, selected);
         }
         let (_, footer) = render(
-            &palette,
+            &mut palette,
             Viewport {
                 cols: 50,
                 ..surface
@@ -724,16 +724,16 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
             .unwrap()
             .focused = true;
         palette.select_id("agent:19");
-        let (text, footer) = render(&palette, surface);
+        let (text, footer) = render(&mut palette, surface);
         assert!(!text.contains("⌖ [42]"));
         assert!(!footer.contains("⌖ focused pane"));
         palette.set_query("no matching agents".into());
-        assert!(!render(&palette, surface).0.contains('⌖'));
+        assert!(!render(&mut palette, surface).0.contains('⌖'));
         palette.set_query("alias".into());
         palette.select_id("agent:0");
         palette.frame.error = Some("An error".into());
-        assert!(render(&palette, surface).1.contains("An error"));
-        assert!(!render(&palette, surface).1.contains("⌖ focused pane"));
+        assert!(render(&mut palette, surface).1.contains("An error"));
+        assert!(!render(&mut palette, surface).1.contains("⌖ focused pane"));
     }
 }
 

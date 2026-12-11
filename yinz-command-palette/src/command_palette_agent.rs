@@ -140,6 +140,21 @@ pub(super) struct AgentView {
     saved_position: Option<BrowsePosition>,
 }
 
+struct Plan {
+    height: usize,
+    width: usize,
+    padding: usize,
+    reader: bool,
+    footer: usize,
+    search_rows: usize,
+    prompt_rows: usize,
+    separator: usize,
+    buttons: Vec<ButtonRow>,
+    message_rows: usize,
+    action_rows: usize,
+    bottom_rows: usize,
+}
+
 pub(super) struct AgentLayout {
     pub(super) lines: Vec<MdLine>,
     hits: Vec<Option<Hit>>,
@@ -650,44 +665,12 @@ impl AgentView {
         }
         Outcome::None
     }
-    pub fn layout(
-        &mut self,
-        rect: CellRect,
-        border: usize,
-        input: &TextInput,
-        error: Option<&str>,
-        busy: bool,
-        arrow_fonts: bool,
-    ) -> AgentLayout {
+    /// Row budget shared by `layout` and the pure flash check, so both agree on the header.
+    fn plan(&self, rect: CellRect, border: usize, arrow_fonts: bool) -> Plan {
         let height = rect.rows.saturating_sub(border * 2);
         let inner = rect.cols.saturating_sub(border * 2);
         let padding = usize::from(inner >= 6);
         let width = inner.saturating_sub(padding * 2);
-        let mut layout = AgentLayout {
-            lines: vec![],
-            hits: vec![],
-            selected: vec![],
-            widgets: vec![],
-            arrow_fonts,
-            cursor: None,
-            padding,
-            quota: None,
-            graphical_header: None,
-            title: if self.reader.is_some() {
-                " Agent info · Reader "
-            } else {
-                " Agent info "
-            }
-            .into(),
-        };
-        if height == 0 || width == 0 {
-            return layout;
-        }
-        let add = |layout: &mut AgentLayout, line: MdLine, hit: Option<Hit>, selected: bool| {
-            layout.lines.push(line);
-            layout.hits.push(hit);
-            layout.selected.push(selected);
-        };
         let reader = self.reader.is_some();
         let footer = usize::from(height >= 5);
         let search_rows = usize::from(!reader && height >= 4);
@@ -704,7 +687,100 @@ impl AgentView {
             height
                 .saturating_sub(footer + search_rows + prompt_rows + separator + message_rows + 1),
         );
-        let bottom_rows = footer + prompt_rows + action_rows;
+        Plan {
+            height,
+            width,
+            padding,
+            reader,
+            footer,
+            search_rows,
+            prompt_rows,
+            separator,
+            buttons,
+            message_rows,
+            action_rows,
+            bottom_rows: footer + prompt_rows + action_rows,
+        }
+    }
+
+    fn header_layout(&self, plan: &Plan) -> HeaderLayout {
+        let available = plan
+            .height
+            .saturating_sub(plan.bottom_rows + plan.search_rows + plan.separator);
+        let full = plan.width >= 44 && available.saturating_sub(1) >= 10;
+        let budget = if full {
+            available.saturating_sub(3)
+        } else {
+            available
+                .saturating_sub(plan.message_rows)
+                .min(plan.height / 2)
+        };
+        agent_header(&self.header, plan.width, budget, full, self.hook_flash)
+    }
+
+    /// Whether the header row `layout` would draw first starts with the hook flash marker.
+    /// Only a one-row window has no header; its timeline row carries no marker.
+    pub(super) fn header_flashes(&self, rect: CellRect, border: usize, arrow_fonts: bool) -> bool {
+        let plan = self.plan(rect, border, arrow_fonts);
+        if plan.height == 0 || plan.width == 0 || plan.reader {
+            return false;
+        }
+        self.header_layout(&plan)
+            .lines
+            .first()
+            .is_some_and(|line| line.text.starts_with('●'))
+    }
+
+    pub fn layout(
+        &mut self,
+        rect: CellRect,
+        border: usize,
+        input: &TextInput,
+        error: Option<&str>,
+        busy: bool,
+        arrow_fonts: bool,
+    ) -> AgentLayout {
+        let plan = self.plan(rect, border, arrow_fonts);
+        let mut layout = AgentLayout {
+            lines: vec![],
+            hits: vec![],
+            selected: vec![],
+            widgets: vec![],
+            arrow_fonts,
+            cursor: None,
+            padding: plan.padding,
+            quota: None,
+            graphical_header: None,
+            title: if self.reader.is_some() {
+                " Agent info · Reader "
+            } else {
+                " Agent info "
+            }
+            .into(),
+        };
+        if plan.height == 0 || plan.width == 0 {
+            return layout;
+        }
+        let add = |layout: &mut AgentLayout, line: MdLine, hit: Option<Hit>, selected: bool| {
+            layout.lines.push(line);
+            layout.hits.push(hit);
+            layout.selected.push(selected);
+        };
+        let header = (!plan.reader).then(|| self.header_layout(&plan));
+        let Plan {
+            height,
+            width,
+            padding,
+            reader,
+            footer,
+            search_rows,
+            prompt_rows,
+            separator,
+            buttons,
+            action_rows,
+            bottom_rows,
+            ..
+        } = plan;
 
         if reader && height >= 3 {
             add(
@@ -718,15 +794,7 @@ impl AgentView {
                 None,
                 false,
             );
-        } else if !reader {
-            let available = height.saturating_sub(bottom_rows + search_rows + separator);
-            let full = width >= 44 && available.saturating_sub(1) >= 10;
-            let budget = if full {
-                available.saturating_sub(3)
-            } else {
-                available.saturating_sub(message_rows).min(height / 2)
-            };
-            let header = agent_header(&self.header, width, budget, full, self.hook_flash);
+        } else if let Some(header) = header {
             for line in header.lines {
                 add(&mut layout, line, None, false);
             }

@@ -39,9 +39,15 @@ fn selection_screen_with_keybinds(
     (screen, receiver)
 }
 
-fn palette_text_position(screen: &Screen, client: ClientId, text: &str) -> Position {
-    let widget = screen.palette.command_palettes[&client].widget();
-    let layout = widget.layout(screen.command_palette_surface(client).unwrap());
+fn palette_text_position(screen: &mut Screen, client: ClientId, text: &str) -> Position {
+    let surface = screen.command_palette_surface(client).unwrap();
+    let widget = screen
+        .palette
+        .command_palettes
+        .get_mut(&client)
+        .unwrap()
+        .widget_mut();
+    let layout = widget.layout(surface);
     widget
         .chunks(&layout, &screen.core.style)
         .iter()
@@ -88,7 +94,7 @@ fn palette_drag_uses_clipboard_setting_and_explicit_copy_including_busy_views() 
             let renders = screen_wired_to_server(&mut screen);
             let mut grid = grid_for_render_snapshot(SIZE);
             render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
-            let start = palette_text_position(&screen, CLIENT, "alpha");
+            let start = palette_text_position(&mut screen, CLIENT, "alpha");
             let end = Position::new(start.line() as i32, (start.column() + 5) as u16);
             let before_background = grid.as_character_lines()[start.line() as usize]
                 [start.column()]
@@ -132,7 +138,7 @@ fn palette_copy_respects_explicit_locked_bindings() {
             (InputMode::Locked, vec![(key.clone(), actions)]),
         ]);
         screen.core.copy_options.copy_on_select = false;
-        let start = palette_text_position(&screen, CLIENT, "alpha");
+        let start = palette_text_position(&mut screen, CLIENT, "alpha");
         let end = Position::new(start.line() as i32, (start.column() + 5) as u16);
         screen.handle_mouse_event(MouseEvent::new_left_press_event(start), CLIENT);
         screen.handle_mouse_event(MouseEvent::new_left_release_event(end), CLIENT);
@@ -149,7 +155,7 @@ fn palette_copy_respects_explicit_locked_bindings() {
 fn palette_drag_captures_outside_release_and_cancelled_gestures() {
     for cancel in ["outside", "text", "scroll", "key", "close", "suspend"] {
         let (mut screen, plugins) = selection_screen();
-        let start = palette_text_position(&screen, CLIENT, "alpha");
+        let start = palette_text_position(&mut screen, CLIENT, "alpha");
         let end = Position::new(start.line() as i32, (start.column() + 5) as u16);
         screen.handle_mouse_event(MouseEvent::new_left_press_event(start), CLIENT);
         screen.handle_mouse_event(MouseEvent::new_left_motion_event(end), CLIENT);
@@ -228,8 +234,14 @@ fn permission_modal_takes_palette_gesture_until_release() {
                 "control" => {
                     screen.close_command_palette(CLIENT);
                     screen.toggle_command_palette(CLIENT);
-                    let widget = screen.palette.command_palettes[&CLIENT].widget();
-                    let layout = widget.layout(screen.command_palette_surface(CLIENT).unwrap());
+                    let surface = screen.command_palette_surface(CLIENT).unwrap();
+                    let widget = screen
+                        .palette
+                        .command_palettes
+                        .get_mut(&CLIENT)
+                        .unwrap()
+                        .widget_mut();
+                    let layout = widget.layout(surface);
                     (0..SIZE.rows)
                         .flat_map(|row| {
                             (0..SIZE.cols).map(move |col| Position::new(row as i32, col as u16))
@@ -238,7 +250,7 @@ fn permission_modal_takes_palette_gesture_until_release() {
                         .expect("palette has an input control")
                 },
                 "outside" => Position::new(0, 0),
-                _ => palette_text_position(&screen, CLIENT, "alpha"),
+                _ => palette_text_position(&mut screen, CLIENT, "alpha"),
             };
             screen.handle_mouse_event(MouseEvent::new_left_press_event(start), CLIENT);
             if gesture == "drag" {
@@ -301,7 +313,7 @@ fn permission_modal_takes_palette_gesture_until_release() {
 fn palette_drag_on_a_picker_row_does_not_click_it() {
     let mut screen = theme_screen();
     open_themes(&mut screen);
-    let start = palette_text_position(&screen, CLIENT, "alpha");
+    let start = palette_text_position(&mut screen, CLIENT, "alpha");
     let end = Position::new(start.line() as i32, (start.column() + 5) as u16);
     screen.handle_mouse_event(MouseEvent::new_left_press_event(start), CLIENT);
     screen.handle_mouse_event(MouseEvent::new_left_motion_event(end), CLIENT);
@@ -326,7 +338,7 @@ fn palette_selections_belong_to_the_client_that_dragged() {
         .unwrap()
         .widget_mut()
         .open_text("second client".into());
-    let start = palette_text_position(&screen, CLIENT, "alpha");
+    let start = palette_text_position(&mut screen, CLIENT, "alpha");
     let end = Position::new(start.line() as i32, (start.column() + 5) as u16);
     screen.handle_mouse_event(MouseEvent::new_left_press_event(start), CLIENT);
     screen.handle_mouse_event(MouseEvent::new_left_release_event(end), CLIENT);
@@ -6080,7 +6092,7 @@ fn history_workers_refresh_retains_results_until_the_new_list_arrives() {
     screen.plugin_palette_instruction(reply(&next(), "alpha"));
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(frame.contains("Worker alpha"), "{frame}");
-    let position = palette_text_position(&screen, CLIENT, "Refresh");
+    let position = palette_text_position(&mut screen, CLIENT, "Refresh");
     screen.command_palette_handles_mouse(&MouseEvent::new_left_press_event(position), CLIENT);
     screen.command_palette_handles_mouse(&MouseEvent::new_left_release_event(position), CLIENT);
     palette_key(&mut screen, BareKey::Enter); // Picker clicks select; Enter activates.
@@ -6376,7 +6388,7 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
                 action: action.clone(),
             }]),
         ));
-        let position = palette_text_position(&screen, CLIENT, "Open history");
+        let position = palette_text_position(&mut screen, CLIENT, "Open history");
         screen.command_palette_handles_mouse(&MouseEvent::new_left_press_event(position), CLIENT);
         screen.command_palette_handles_mouse(&MouseEvent::new_left_release_event(position), CLIENT);
         let child = next();
@@ -6802,7 +6814,7 @@ fn history_latest_polling_case(tools: bool, worker: Option<&str>) {
     ] {
         // Consume the previous generation's timer before issuing a new request.
         let _obsolete = next_tick();
-        let position = palette_text_position(&screen, CLIENT, label);
+        let position = palette_text_position(&mut screen, CLIENT, label);
         screen.command_palette_handles_mouse(&MouseEvent::new_left_press_event(position), CLIENT);
         screen.command_palette_handles_mouse(&MouseEvent::new_left_release_event(position), CLIENT);
         let request = next();

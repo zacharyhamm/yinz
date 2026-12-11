@@ -1,6 +1,5 @@
 //! Native command palette. The screen owns its lifetime and input capture.
 
-use std::cell::{Cell, RefCell};
 pub use yinz_tile_markdown::escape_literal;
 use yinz_tile_markdown::{self as md, MdLine, MdStyle, Options};
 
@@ -197,30 +196,23 @@ struct PaletteFrame {
     view: u64,
     busy: bool,
     pending: bool,
-    result_width: Cell<usize>,
+    mode: PaletteMode,
+    /// Measurements from the last stored layout, which key handling pages by.
+    memo: LayoutMemo,
     agent_metadata: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     agent_presentations: std::collections::BTreeMap<String, AgentPresentation>,
     metadata: Option<String>,
     description: String,
     columns: Vec<yinz_types::command_palette::Column>,
     table_cells: std::collections::BTreeMap<String, Vec<String>>,
-    table_top_entry: RefCell<Option<String>>,
-    description_offset: Cell<usize>,
-    description_rows: Cell<usize>,
-    description_total: Cell<usize>,
-    agent: Option<RefCell<agent::AgentView>>,
+    /// The table entry the last layout drew at the top, so scrolling keeps its rows still.
+    table_top_entry: Option<String>,
+    description_offset: usize,
     metadata_offset: usize,
     metadata_focus: u8,
-    metadata_rows: Cell<usize>,
-    metadata_total: Cell<usize>,
     native_entries: Vec<Entry>,
     sections: Vec<PluginSection>,
-    worktree_creation: Option<(String, String, Vec<String>)>,
     title: Option<String>,
-    text: Option<String>,
-    text_offset: usize,
-    text_rows: Cell<usize>,
-    page_rows: Cell<usize>,
     input: TextInput,
     selected: usize,
     selected_status: Option<usize>,
@@ -231,9 +223,118 @@ struct PaletteFrame {
     matches: Vec<usize>,
     picker: Option<EntryKind>,
     saved_search: Vec<(Option<EntryKind>, TextInput, Option<String>)>,
-    form: Option<Form>,
     choice_input: TextInput,
     error: Option<String>,
+}
+
+/// What a view shows under its input line. A view shows one mode at a time: opening text or an
+/// agent replaces the current mode, and a form opens over a list, keeping its worktree creation,
+/// or replaces text or an agent.
+enum PaletteMode {
+    /// Entries to search and choose from, under a form while one is open.
+    List {
+        worktree: Option<WorktreeCreation>,
+        form: Option<Form>,
+    },
+    /// A read-only Markdown document.
+    Text(TextView),
+    /// An agent's header, timeline, prompt and actions.
+    Agent(Box<agent::AgentView>),
+}
+
+impl Default for PaletteMode {
+    fn default() -> Self {
+        Self::List {
+            worktree: None,
+            form: None,
+        }
+    }
+}
+
+struct TextView {
+    text: String,
+    offset: usize,
+}
+
+/// A worktree search's creation entry, offered for the query when no worktree matches it.
+struct WorktreeCreation {
+    id: String,
+    label: String,
+    /// Entries that navigate elsewhere rather than name a worktree.
+    navigation: Vec<String>,
+}
+
+/// What a layout measured, for paging keys and the next layout. Computing a layout never
+/// changes the palette; `layout` stores its memo.
+#[derive(Clone, Default)]
+struct LayoutMemo {
+    result_width: usize,
+    page_rows: usize,
+    text_rows: usize,
+    description_offset: usize,
+    description_rows: usize,
+    description_total: usize,
+    metadata_rows: usize,
+    metadata_total: usize,
+    table_top_entry: Option<String>,
+}
+
+impl PaletteFrame {
+    fn form(&self) -> Option<&Form> {
+        match &self.mode {
+            PaletteMode::List { form, .. } => form.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn form_mut(&mut self) -> Option<&mut Form> {
+        match &mut self.mode {
+            PaletteMode::List { form, .. } => form.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> Option<&TextView> {
+        match &self.mode {
+            PaletteMode::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn agent(&self) -> Option<&agent::AgentView> {
+        match &self.mode {
+            PaletteMode::Agent(agent) => Some(agent),
+            _ => None,
+        }
+    }
+
+    fn agent_mut(&mut self) -> Option<&mut agent::AgentView> {
+        match &mut self.mode {
+            PaletteMode::Agent(agent) => Some(agent),
+            _ => None,
+        }
+    }
+
+    fn worktree(&self) -> Option<&WorktreeCreation> {
+        match &self.mode {
+            PaletteMode::List { worktree, .. } => worktree.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Run `update` on the agent view, opening one for `header` unless this view shows one.
+    fn open_agent(
+        &mut self,
+        header: impl FnOnce() -> yinz_bus::command_palette::HistoryHeader,
+        update: impl FnOnce(&mut agent::AgentView),
+    ) {
+        if !matches!(self.mode, PaletteMode::Agent(_)) {
+            self.mode = PaletteMode::Agent(Box::new(agent::AgentView::new(header())));
+        }
+        if let PaletteMode::Agent(agent) = &mut self.mode {
+            update(agent);
+        }
+    }
 }
 
 /// An optional quota raster, in absolute terminal cells. Text remains the fallback.
@@ -259,6 +360,8 @@ pub struct CommandPaletteLayout {
     description_lines: Vec<MdLine>,
     description_y: usize,
     metadata_y: usize,
+    description_offset: usize,
+    description_total: usize,
     agent: Option<agent::AgentLayout>,
 }
 
@@ -309,7 +412,7 @@ impl CommandPalette {
                 .zip(y.checked_sub(origin_y))
                 .is_some_and(|(x, y)| agent.mouse_control(x, y));
         }
-        if let Some(form) = &self.frame.form {
+        if let Some(form) = self.frame.form() {
             if !(layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
                 return false;
             }
@@ -339,7 +442,7 @@ impl CommandPalette {
             };
             return (left..(left + inline(label).text.width()).min(right)).contains(&x);
         }
-        self.frame.text.is_none()
+        self.frame.text().is_none()
             && y == layout.input_y
             && (layout.rect.x + layout.border + 2
                 ..layout.rect.x + layout.rect.cols.saturating_sub(layout.border))
@@ -348,52 +451,48 @@ impl CommandPalette {
 
     /// Transient UI state, separate from the history reply and pane manifest.
     pub fn set_agent_header_flash(&mut self, live_id: Option<String>, flash: bool) {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().live_id = live_id;
-            agent.get_mut().hook_flash = flash;
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.live_id = live_id;
+            agent.hook_flash = flash;
         }
     }
 
+    /// Whether a flashing agent's marker is on screen. This measures a fresh layout for
+    /// `surface` without storing it, so asking never moves the palette's paging or anchors.
     pub fn has_visible_flashing_agent(
         &self,
         surface: Viewport,
         arrow_fonts: bool,
         flashing_ids: &std::collections::HashSet<String>,
     ) -> bool {
-        let layout = self.layout_with_arrow_fonts(surface, arrow_fonts);
-        if let Some(agent_layout) = &layout.agent {
-            return self.frame.agent.as_ref().is_some_and(|agent| {
-                let agent = agent.borrow();
+        let (layout, memo) = self.measure(surface);
+        match &self.frame.mode {
+            PaletteMode::Agent(agent) => {
                 agent.shows_header()
                     && agent
                         .live_id
                         .as_ref()
                         .is_some_and(|id| flashing_ids.contains(id))
-                    && agent_layout
-                        .lines
-                        .first()
-                        .is_some_and(|line| line.text.starts_with('●'))
-            });
+                    && agent.header_flashes(layout.rect, layout.border, arrow_fonts)
+            },
+            PaletteMode::Text(_) | PaletteMode::List { form: Some(_), .. } => false,
+            PaletteMode::List { form: None, .. } => layout.result_rows.iter().any(|row| {
+                let ResultRow::Entry(index, line) = row else {
+                    return false;
+                };
+                let entry = &self.frame.entries[self.frame.matches[*index]];
+                flashing_ids.contains(&entry.id)
+                    && self.agent_presentation(*index).is_some_and(|agent| {
+                        agent
+                            .lines(
+                                memo.result_width,
+                                self.entry_line_limit(*index, layout.options_rows),
+                            )
+                            .get(*line)
+                            .is_some_and(|line| line.text.starts_with('●'))
+                    })
+            }),
         }
-        if self.frame.form.is_some() || self.frame.text.is_some() {
-            return false;
-        }
-        layout.result_rows.iter().any(|row| {
-            let ResultRow::Entry(index, line) = row else {
-                return false;
-            };
-            let entry = &self.frame.entries[self.frame.matches[*index]];
-            flashing_ids.contains(&entry.id)
-                && self.agent_presentation(*index).is_some_and(|agent| {
-                    agent
-                        .lines(
-                            self.frame.result_width.get(),
-                            self.entry_line_limit(*index, layout.options_rows),
-                        )
-                        .get(*line)
-                        .is_some_and(|line| line.text.starts_with('●'))
-                })
-        })
     }
 
     pub fn set_agent_history(
@@ -404,16 +503,16 @@ impl CommandPalette {
         status: String,
     ) {
         self.frame.metadata = None;
-        let agent = self
-            .frame
-            .agent
-            .get_or_insert_with(|| RefCell::new(agent::AgentView::new(header.clone())));
-        agent
-            .get_mut()
-            .search_mode(!self.frame.input.get_text().is_empty());
-        agent.get_mut().newest = self.frame.input.get_text().is_empty()
-            && !actions.iter().any(|a| a.id.ends_with(":newer"));
-        agent.get_mut().update(header, events, actions, status);
+        let searching = !self.frame.input.get_text().is_empty();
+        let opening = header.clone();
+        self.frame.open_agent(
+            || opening,
+            |agent| {
+                agent.search_mode(searching);
+                agent.newest = !searching && !actions.iter().any(|a| a.id.ends_with(":newer"));
+                agent.update(header, events, actions, status);
+            },
+        );
     }
     pub fn refresh_agent_title(
         &mut self,
@@ -421,8 +520,8 @@ impl CommandPalette {
         project: String,
         branch: String,
     ) {
-        if let Some(agent) = &mut self.frame.agent {
-            let header = &mut agent.get_mut().header;
+        if let Some(agent) = self.frame.agent_mut() {
+            let header = &mut agent.header;
             header.task.clone_from(&pane.title);
             if let Some(presentation) = AgentPresentation::from_pane(&pane) {
                 header.status = format!(
@@ -451,45 +550,39 @@ impl CommandPalette {
         }
     }
     pub fn set_agent_usage(&mut self, usage: yinz_types::agent::control::ProviderUsage) {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().header.usage = Some(usage);
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.header.usage = Some(usage);
         }
     }
     pub fn open_agent_reader(&mut self, header: String, markdown: String, tool: String) {
-        let agent = self.frame.agent.get_or_insert_with(|| {
-            RefCell::new(agent::AgentView::new(
-                yinz_bus::command_palette::HistoryHeader {
-                    name: String::new(),
-                    status: String::new(),
-                    location: String::new(),
-                    started: String::new(),
-                    details: String::new(),
-                    ..Default::default()
-                },
-            ))
-        });
-        agent.get_mut().reader(header, markdown, tool);
+        self.frame.open_agent(
+            || yinz_bus::command_palette::HistoryHeader {
+                name: String::new(),
+                status: String::new(),
+                location: String::new(),
+                started: String::new(),
+                details: String::new(),
+                ..Default::default()
+            },
+            |agent| agent.reader(header, markdown, tool),
+        );
     }
     pub fn agent_following(&self) -> bool {
-        self.frame
-            .agent
-            .as_ref()
-            .is_some_and(|a| a.borrow().following)
+        self.frame.agent().is_some_and(|a| a.following)
     }
     pub fn agent_prompt_text(&self) -> Option<String> {
         self.frame
-            .agent
-            .as_ref()
-            .and_then(|agent| agent.borrow().prompt_text().map(str::to_owned))
+            .agent()
+            .and_then(|agent| agent.prompt_text().map(str::to_owned))
     }
     pub fn set_agent_prompt(&mut self, text: &str) {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().set_prompt(text);
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.set_prompt(text);
         }
     }
     pub fn agent_prompt_sent(&mut self) -> bool {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().prompt_sent();
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.prompt_sent();
             self.frame.error = None;
             true
         } else {
@@ -497,36 +590,33 @@ impl CommandPalette {
         }
     }
     pub fn agent_first_revision(&self) -> Option<u64> {
-        self.frame
-            .agent
-            .as_ref()
-            .and_then(|a| a.borrow().first_revision())
+        self.frame.agent().and_then(|a| a.first_revision())
     }
     pub fn agent_page_request(&mut self, following: bool) {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().page_request(following);
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.page_request(following);
         }
     }
     pub fn agent_retarget_run(&mut self) {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().retarget_run();
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.retarget_run();
         }
     }
     pub fn select_agent_revision(&mut self, revision: u64) {
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().select_revision(revision);
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.select_revision(revision);
         }
     }
     pub fn scroll(&mut self, down: bool) {
         if self.frame.busy {
             return;
         }
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().scroll(down, 3);
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.scroll(down, 3);
             return;
         }
         // Wheel input must not edit form fields or capture a key binding.
-        if self.frame.form.is_some() {
+        if self.frame.form().is_some() {
             return;
         }
         let key = KeyWithModifier::new(if down { BareKey::Down } else { BareKey::Up });
@@ -539,9 +629,8 @@ impl CommandPalette {
     /// Wrapped entries contribute only one ID; headings and status rows contribute none.
     pub fn visible_entry_ids(&self) -> Vec<&str> {
         let mut ids = Vec::new();
-        for row in
-            self.visible_result_rows(self.frame.page_rows.get(), self.frame.result_width.get())
-        {
+        let memo = &self.frame.memo;
+        for row in self.visible_result_rows(memo.page_rows, memo.result_width) {
             if let ResultRow::Entry(index, _) = row {
                 let id = self.frame.entries[self.frame.matches[index]].id.as_str();
                 if ids.last().copied() != Some(id) {
@@ -554,8 +643,7 @@ impl CommandPalette {
 
     pub fn action_label(&self, id: &str) -> String {
         self.frame
-            .form
-            .as_ref()
+            .form()
             .filter(|form| form.id == id)
             .map(|form| form.title.clone())
             .or_else(|| {
@@ -570,7 +658,7 @@ impl CommandPalette {
     }
 
     pub fn update_form_values(&mut self, values: &[String]) {
-        if let Some(form) = &mut self.frame.form {
+        if let Some(form) = self.frame.form_mut() {
             for (field, value) in form.fields.iter_mut().zip(values) {
                 if let FieldValue::Text(input) = &mut field.value {
                     *input = TextInput::new(value.clone());
@@ -580,7 +668,7 @@ impl CommandPalette {
     }
 
     pub fn form_values(&self) -> Option<(&str, Vec<String>)> {
-        self.frame.form.as_ref().map(|form| {
+        self.frame.form().map(|form| {
             (
                 form.id.as_str(),
                 form.fields.iter().map(Field::text_value).collect(),
@@ -593,7 +681,7 @@ impl CommandPalette {
     }
 
     pub fn is_root(&self) -> bool {
-        self.frame.view == 0 && self.frame.picker.is_none() && self.frame.form.is_none()
+        self.frame.view == 0 && self.frame.picker.is_none() && self.frame.form().is_none()
     }
 
     fn is_compact(&self) -> bool {
@@ -602,8 +690,8 @@ impl CommandPalette {
             && !self.frame.browsing
             && self.frame.metadata.is_none()
             && self.frame.description.is_empty()
-            && self.frame.text.is_none()
-            && self.frame.agent.is_none()
+            && self.frame.text().is_none()
+            && self.frame.agent().is_none()
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
@@ -624,7 +712,7 @@ impl CommandPalette {
 
     /// Show freshly ranked results from the top, whatever row the last ranking had selected.
     pub fn set_ranked_section(&mut self, section: PluginSection) {
-        self.frame.table_top_entry.get_mut().take();
+        self.frame.table_top_entry.take();
         self.frame.selection_explicit = false;
         self.frame.selected = 0;
         self.set_sections(vec![section]);
@@ -687,7 +775,11 @@ impl CommandPalette {
     }
 
     pub fn open_text(&mut self, text: String) {
-        self.frame.text = Some(text);
+        self.frame.mode = match std::mem::take(&mut self.frame.mode) {
+            // A refreshed document keeps the reader's place.
+            PaletteMode::Text(view) => PaletteMode::Text(TextView { text, ..view }),
+            _ => PaletteMode::Text(TextView { text, offset: 0 }),
+        };
     }
 
     pub fn reset_to_root(&mut self) {
@@ -863,17 +955,23 @@ impl CommandPalette {
     /// Configure the worktree view's creation row and navigation rows hidden during search.
     pub fn set_worktree_creation(&mut self, id: String, navigation: Vec<String>) {
         if let Some(entry) = self.frame.entries.iter().find(|entry| entry.id == id) {
-            self.frame.worktree_creation = Some((id, entry.label.clone(), navigation));
-            self.rematch();
+            // Only list views offer worktree creation.
+            if let PaletteMode::List { worktree, .. } = &mut self.frame.mode {
+                *worktree = Some(WorktreeCreation {
+                    id,
+                    label: entry.label.clone(),
+                    navigation,
+                });
+                self.rematch();
+            }
         }
     }
 
     pub fn worktree_creation_values(&self, id: &str) -> Vec<String> {
         if self
             .frame
-            .worktree_creation
-            .as_ref()
-            .is_some_and(|(create, _, _)| create == id)
+            .worktree()
+            .is_some_and(|creation| creation.id == id)
             && !self.query().trim().is_empty()
         {
             vec![self.query().to_owned()]
@@ -883,15 +981,15 @@ impl CommandPalette {
     }
 
     fn rematch(&mut self) {
-        let worktree_search =
-            self.frame.worktree_creation.is_some() && !self.query().trim().is_empty();
-        if let Some((id, label, _)) = &self.frame.worktree_creation {
+        let worktree_search = self.frame.worktree().is_some() && !self.query().trim().is_empty();
+        if let Some(WorktreeCreation { id, label, .. }) = self.frame.worktree() {
             let label = if worktree_search {
                 escape_literal(&format!("Create worktree ‘{}’", self.query()))
             } else {
                 label.clone()
             };
-            if let Some(entry) = self.frame.entries.iter_mut().find(|entry| entry.id == *id) {
+            let id = id.clone();
+            if let Some(entry) = self.frame.entries.iter_mut().find(|entry| entry.id == id) {
                 entry.label = label;
             }
         }
@@ -912,7 +1010,7 @@ impl CommandPalette {
             AtomKind::Fuzzy,
         );
         if (self.is_root() || self.agent_picker())
-            && self.frame.form.is_none()
+            && self.frame.form().is_none()
             && let Err(error) = &agent_query
         {
             self.frame.error = Some(error.clone());
@@ -945,7 +1043,12 @@ impl CommandPalette {
                 )
             })
             .filter_map(|(index, entry)| {
-                if let Some((create, _, navigation)) = &self.frame.worktree_creation {
+                if let Some(WorktreeCreation {
+                    id: create,
+                    navigation,
+                    ..
+                }) = self.frame.worktree()
+                {
                     if worktree_search {
                         if entry.id == *create {
                             return Some((index, 0));
@@ -1042,7 +1145,7 @@ impl CommandPalette {
             })
             .collect();
         if worktree_search
-            && let Some((create, _, _)) = &self.frame.worktree_creation
+            && let Some(WorktreeCreation { id: create, .. }) = self.frame.worktree()
             && let Some(position) = self
                 .frame
                 .matches
@@ -1120,7 +1223,15 @@ impl CommandPalette {
         if !help.trim().is_empty() {
             self.frame.metadata = Some(help);
         }
-        self.frame.form = Some(form);
+        match &mut self.frame.mode {
+            PaletteMode::List { form: open, .. } => *open = Some(form),
+            mode => {
+                *mode = PaletteMode::List {
+                    worktree: None,
+                    form: Some(form),
+                }
+            },
+        }
         self.frame.error = None;
     }
 
@@ -1134,17 +1245,15 @@ impl CommandPalette {
 
     pub fn back(&mut self) -> Outcome {
         self.frame.error = None;
-        if self.theme_picker() && self.frame.form.is_some() {
+        if self.theme_picker() && self.frame.form().is_some() {
             return Outcome::Cancel;
         }
         if self.frame.busy || (self.frame.pending && !self.is_root()) {
             return Outcome::Cancel;
         }
-        if self
-            .frame
-            .agent
-            .as_mut()
-            .is_some_and(|agent| agent.get_mut().back(&mut self.frame.input))
+        let PaletteFrame { mode, input, .. } = &mut self.frame;
+        if let PaletteMode::Agent(agent) = mode
+            && agent.back(input)
         {
             return Outcome::None;
         }
@@ -1152,7 +1261,9 @@ impl CommandPalette {
             self.frame = previous;
             return Outcome::None;
         }
-        if self.frame.form.take().is_some() {
+        if let PaletteMode::List { form, .. } = &mut self.frame.mode
+            && form.take().is_some()
+        {
             self.frame.metadata = None;
             return Outcome::None;
         }
@@ -1176,40 +1287,9 @@ impl CommandPalette {
 
     pub fn handle_key(&mut self, key: KeyWithModifier) -> Outcome {
         if !self.frame.busy
-            && let Some(field) = self
-                .frame
-                .form
-                .as_mut()
-                .and_then(|f| f.fields.get_mut(f.selected))
+            && let Some(outcome) = self.form_field_key(&key)
         {
-            if field.capturing {
-                if let FieldValue::Text(input) = &mut field.value {
-                    input.set_text(key.to_string());
-                }
-                field.capturing = false;
-                return Outcome::None;
-            }
-            if field
-                .input_options
-                .as_ref()
-                .is_some_and(|o| o.kind == "key")
-                && key.bare_key == BareKey::F(2)
-            {
-                field.capturing = true;
-                return Outcome::None;
-            }
-            if field
-                .input_options
-                .as_ref()
-                .is_some_and(|o| o.kind == "multiline")
-                && key.bare_key == BareKey::Enter
-                && key.has_only_modifiers(&[KeyModifier::Shift])
-            {
-                if let FieldValue::Text(input) = &mut field.value {
-                    insert_multiline(input, "\n");
-                }
-                return Outcome::None;
-            }
+            return outcome;
         }
         if key.bare_key == BareKey::Esc {
             return self.back();
@@ -1217,10 +1297,11 @@ impl CommandPalette {
         if self.frame.busy {
             return Outcome::None;
         }
-        if let Some(agent) = &mut self.frame.agent {
-            return agent
-                .get_mut()
-                .key(&key, self.frame.view, &mut self.frame.input);
+        let PaletteFrame {
+            mode, view, input, ..
+        } = &mut self.frame;
+        if let PaletteMode::Agent(agent) = mode {
+            return agent.key(&key, *view, input);
         }
         let key = match key.bare_key {
             BareKey::Char('n') if key.has_only_modifiers(&[KeyModifier::Ctrl]) => {
@@ -1231,124 +1312,11 @@ impl CommandPalette {
             },
             _ => key,
         };
-        if !self.frame.description.is_empty()
-            && key.has_only_modifiers(&[KeyModifier::Alt])
-            && matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown)
-        {
-            let page = self.frame.description_rows.get().max(1);
-            let end = self.frame.description_total.get().saturating_sub(page);
-            let offset = self.frame.description_offset.get().min(end);
-            self.frame
-                .description_offset
-                .set(if key.bare_key == BareKey::PageDown {
-                    offset.saturating_add(page).min(end)
-                } else {
-                    offset.saturating_sub(page)
-                });
+        if self.description_key(&key) || self.metadata_key(&key) {
             return Outcome::None;
         }
-        if self.frame.form.is_none()
-            && self.frame.metadata.is_some()
-            && key.bare_key == BareKey::Tab
-        {
-            self.frame.metadata_focus = (self.frame.metadata_focus
-                + if key.has_modifiers(&[KeyModifier::Shift]) {
-                    2
-                } else {
-                    1
-                })
-                % 3;
-            self.normalize_region_selection();
-            return Outcome::None;
-        }
-        if self.frame.form.is_none()
-            && self.frame.metadata.is_some()
-            && self.frame.metadata_focus == 0
-        {
-            let page = self.frame.metadata_rows.get().max(1);
-            self.frame.metadata_offset = self
-                .frame
-                .metadata_offset
-                .min(self.frame.metadata_total.get().saturating_sub(page));
-            match key.bare_key {
-                BareKey::Up => {
-                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_sub(1)
-                },
-                BareKey::Down => {
-                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_add(1)
-                },
-                BareKey::PageUp => {
-                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_sub(page)
-                },
-                BareKey::PageDown => {
-                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_add(page)
-                },
-                BareKey::Home => self.frame.metadata_offset = 0,
-                BareKey::End => self.frame.metadata_offset = usize::MAX,
-                _ => {},
-            }
-            return Outcome::None;
-        }
-        if self.frame.form.is_none()
-            && self.frame.metadata.is_some()
-            && matches!(
-                key.bare_key,
-                BareKey::Up
-                    | BareKey::Down
-                    | BareKey::PageUp
-                    | BareKey::PageDown
-                    | BareKey::Home
-                    | BareKey::End
-            )
-        {
-            self.normalize_region_selection();
-            if matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
-                self.page_selection(key.bare_key == BareKey::PageDown);
-                return Outcome::None;
-            }
-            let region: Vec<_> = self
-                .frame
-                .matches
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| self.in_focused_region(&self.frame.entries[**i]))
-                .map(|(position, _)| position)
-                .collect();
-            if !region.is_empty() {
-                let current = region
-                    .iter()
-                    .position(|i| *i == self.frame.selected)
-                    .unwrap_or(0);
-                let next = match key.bare_key {
-                    BareKey::Up => current.saturating_sub(1),
-                    BareKey::Down => current.saturating_add(1),
-                    BareKey::Home => 0,
-                    BareKey::End => region.len() - 1,
-                    _ => current,
-                };
-                self.frame.selection_explicit = true;
-                self.frame.selected = region[next.min(region.len() - 1)];
-                self.frame.selected_status = None;
-            }
-            return Outcome::None;
-        }
-        if self.frame.text.is_some() {
-            let page = self.frame.page_rows.get().max(1);
-            let end = self.frame.text_rows.get().saturating_sub(page);
-            self.frame.text_offset = self.frame.text_offset.min(end);
-            match key.bare_key {
-                BareKey::Up => self.frame.text_offset = self.frame.text_offset.saturating_sub(1),
-                BareKey::Down => self.frame.text_offset = (self.frame.text_offset + 1).min(end),
-                BareKey::PageUp => {
-                    self.frame.text_offset = self.frame.text_offset.saturating_sub(page)
-                },
-                BareKey::PageDown => {
-                    self.frame.text_offset = self.frame.text_offset.saturating_add(page).min(end)
-                },
-                BareKey::Home => self.frame.text_offset = 0,
-                BareKey::End => self.frame.text_offset = end,
-                _ => {},
-            }
+        if self.frame.text().is_some() {
+            self.text_key(&key);
             return Outcome::None;
         }
         // Leave Alt/Super character chords to palette shortcuts.
@@ -1357,120 +1325,287 @@ impl CommandPalette {
         {
             return Outcome::None;
         }
-        if let Some(form) = &mut self.frame.form {
-            if form.confirmation && matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
-                let page = self.frame.metadata_rows.get().max(1);
-                self.frame.metadata_offset = self
-                    .frame
-                    .metadata_offset
-                    .min(self.frame.metadata_total.get().saturating_sub(page));
-                self.frame.metadata_offset = if key.bare_key == BareKey::PageDown {
-                    self.frame.metadata_offset.saturating_add(page)
+        if self.frame.form().is_some() {
+            self.form_key(key)
+        } else {
+            self.list_key(key)
+        }
+    }
+
+    /// Keys a form field takes before Esc: key capture and multiline line breaks.
+    fn form_field_key(&mut self, key: &KeyWithModifier) -> Option<Outcome> {
+        let field = self
+            .frame
+            .form_mut()
+            .and_then(|f| f.fields.get_mut(f.selected))?;
+        if field.capturing {
+            if let FieldValue::Text(input) = &mut field.value {
+                input.set_text(key.to_string());
+            }
+            field.capturing = false;
+            return Some(Outcome::None);
+        }
+        if field
+            .input_options
+            .as_ref()
+            .is_some_and(|o| o.kind == "key")
+            && key.bare_key == BareKey::F(2)
+        {
+            field.capturing = true;
+            return Some(Outcome::None);
+        }
+        if field
+            .input_options
+            .as_ref()
+            .is_some_and(|o| o.kind == "multiline")
+            && key.bare_key == BareKey::Enter
+            && key.has_only_modifiers(&[KeyModifier::Shift])
+        {
+            if let FieldValue::Text(input) = &mut field.value {
+                insert_multiline(input, "\n");
+            }
+            return Some(Outcome::None);
+        }
+        None
+    }
+
+    /// Alt+PgUp/PgDn pages a long description in any non-agent mode.
+    fn description_key(&mut self, key: &KeyWithModifier) -> bool {
+        if self.frame.description.is_empty()
+            || !key.has_only_modifiers(&[KeyModifier::Alt])
+            || !matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown)
+        {
+            return false;
+        }
+        let page = self.frame.memo.description_rows.max(1);
+        let end = self.frame.memo.description_total.saturating_sub(page);
+        let offset = self.frame.description_offset.min(end);
+        self.frame.description_offset = if key.bare_key == BareKey::PageDown {
+            offset.saturating_add(page).min(end)
+        } else {
+            offset.saturating_sub(page)
+        };
+        true
+    }
+
+    /// Agent info's metadata, timeline and actions regions, outside a form.
+    fn metadata_key(&mut self, key: &KeyWithModifier) -> bool {
+        if self.frame.form().is_some() || self.frame.metadata.is_none() {
+            return false;
+        }
+        if key.bare_key == BareKey::Tab {
+            self.frame.metadata_focus = (self.frame.metadata_focus
+                + if key.has_modifiers(&[KeyModifier::Shift]) {
+                    2
                 } else {
-                    self.frame.metadata_offset.saturating_sub(page)
-                };
-                return Outcome::None;
-            }
-            if let Some(Field {
-                value: FieldValue::Choice { options, selected },
-                ..
-            }) = form.fields.get_mut(form.selected)
-                && matches!(key.bare_key, BareKey::Char(_) | BareKey::Backspace)
-            {
-                self.frame.choice_input.handle_key(key);
-                let pattern = Pattern::new(
-                    self.frame.choice_input.get_text(),
-                    CaseMatching::Ignore,
-                    Normalization::Smart,
-                    AtomKind::Fuzzy,
-                );
-                let mut buffer = Vec::new();
-                if let Some((index, _)) = options
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, value)| {
-                        pattern
-                            .score(Utf32Str::new(value, &mut buffer), &mut self.matcher)
-                            .map(|score| (i, score))
-                    })
-                    .max_by_key(|(_, score)| *score)
-                {
-                    *selected = index;
-                }
-                return Outcome::None;
-            }
-            if matches!(
-                key.bare_key,
-                BareKey::Up | BareKey::Down | BareKey::Tab | BareKey::Enter
-            ) {
-                self.frame.choice_input = TextInput::default();
-            }
+                    1
+                })
+                % 3;
+            self.normalize_region_selection();
+            return true;
+        }
+        if self.frame.metadata_focus == 0 {
+            let page = self.frame.memo.metadata_rows.max(1);
+            let offset = &mut self.frame.metadata_offset;
+            *offset = (*offset).min(self.frame.memo.metadata_total.saturating_sub(page));
             match key.bare_key {
-                BareKey::Up => form.selected = (form.selected + form.rows() - 1) % form.rows(),
-                BareKey::Tab if key.has_modifiers(&[KeyModifier::Shift]) => {
-                    form.selected = (form.selected + form.rows() - 1) % form.rows();
-                },
-                BareKey::Down | BareKey::Tab => form.selected = (form.selected + 1) % form.rows(),
-                BareKey::Enter => {
-                    if form.selected < form.fields.len() {
-                        form.selected += 1;
-                    } else if form.confirmation && form.selected == form.fields.len() {
-                        return self.back();
-                    } else {
-                        for (index, field) in form.fields.iter().enumerate() {
-                            if let Some(options) = &field.input_options
-                                && options.kind == "number"
-                                && field.text_value().parse::<i64>().ok().is_none_or(|v| {
-                                    options.minimum.is_some_and(|min| v < min)
-                                        || options.maximum.is_some_and(|max| v > max)
-                                })
-                            {
-                                self.frame.error = Some(format!(
-                                    "{}: enter a whole number within the displayed bounds",
-                                    field.label
-                                ));
-                                form.selected = index;
-                                return Outcome::None;
-                            }
-                        }
-                        return Outcome::Submit {
-                            id: form
-                                .actions
-                                .get(form.selected.saturating_sub(
-                                    form.fields.len() + 1 + usize::from(form.confirmation),
-                                ))
-                                .filter(|_| {
-                                    form.selected
-                                        > form.fields.len() + usize::from(form.confirmation)
-                                })
-                                .map(|a| a.0.clone())
-                                .unwrap_or_else(|| form.id.clone()),
-                            values: form.fields.iter().map(Field::text_value).collect(),
-                        };
-                    }
-                },
-                _ => {
-                    if let Some(field) = form.fields.get_mut(form.selected) {
-                        match &mut field.value {
-                            FieldValue::Text(input) => {
-                                input.handle_key(key);
-                            },
-                            FieldValue::Choice { options, selected } if !options.is_empty() => {
-                                match key.bare_key {
-                                    BareKey::Left => {
-                                        *selected = (*selected + options.len() - 1) % options.len()
-                                    },
-                                    BareKey::Right => *selected = (*selected + 1) % options.len(),
-                                    _ => {},
-                                }
-                            },
-                            _ => {},
-                        }
-                    }
-                },
+                BareKey::Up => *offset = offset.saturating_sub(1),
+                BareKey::Down => *offset = offset.saturating_add(1),
+                BareKey::PageUp => *offset = offset.saturating_sub(page),
+                BareKey::PageDown => *offset = offset.saturating_add(page),
+                BareKey::Home => *offset = 0,
+                BareKey::End => *offset = usize::MAX,
+                _ => {},
+            }
+            return true;
+        }
+        if !matches!(
+            key.bare_key,
+            BareKey::Up
+                | BareKey::Down
+                | BareKey::PageUp
+                | BareKey::PageDown
+                | BareKey::Home
+                | BareKey::End
+        ) {
+            return false;
+        }
+        self.normalize_region_selection();
+        if matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
+            self.page_selection(key.bare_key == BareKey::PageDown);
+            return true;
+        }
+        let region: Vec<_> = self
+            .frame
+            .matches
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| self.in_focused_region(&self.frame.entries[**i]))
+            .map(|(position, _)| position)
+            .collect();
+        if !region.is_empty() {
+            let current = region
+                .iter()
+                .position(|i| *i == self.frame.selected)
+                .unwrap_or(0);
+            let next = match key.bare_key {
+                BareKey::Up => current.saturating_sub(1),
+                BareKey::Down => current.saturating_add(1),
+                BareKey::Home => 0,
+                BareKey::End => region.len() - 1,
+                _ => current,
+            };
+            self.frame.selection_explicit = true;
+            self.frame.selected = region[next.min(region.len() - 1)];
+            self.frame.selected_status = None;
+        }
+        true
+    }
+
+    fn text_key(&mut self, key: &KeyWithModifier) {
+        let page = self.frame.memo.page_rows.max(1);
+        let end = self.frame.memo.text_rows.saturating_sub(page);
+        let PaletteMode::Text(text) = &mut self.frame.mode else {
+            return;
+        };
+        let offset = &mut text.offset;
+        *offset = (*offset).min(end);
+        match key.bare_key {
+            BareKey::Up => *offset = offset.saturating_sub(1),
+            BareKey::Down => *offset = (*offset + 1).min(end),
+            BareKey::PageUp => *offset = offset.saturating_sub(page),
+            BareKey::PageDown => *offset = offset.saturating_add(page).min(end),
+            BareKey::Home => *offset = 0,
+            BareKey::End => *offset = end,
+            _ => {},
+        }
+    }
+
+    fn form_key(&mut self, key: KeyWithModifier) -> Outcome {
+        let PaletteFrame {
+            mode: PaletteMode::List {
+                form: Some(form), ..
+            },
+            choice_input,
+            error,
+            metadata_offset,
+            memo,
+            ..
+        } = &mut self.frame
+        else {
+            return Outcome::None;
+        };
+        if form.confirmation && matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
+            let page = memo.metadata_rows.max(1);
+            *metadata_offset = (*metadata_offset).min(memo.metadata_total.saturating_sub(page));
+            *metadata_offset = if key.bare_key == BareKey::PageDown {
+                metadata_offset.saturating_add(page)
+            } else {
+                metadata_offset.saturating_sub(page)
+            };
+            return Outcome::None;
+        }
+        if let Some(Field {
+            value: FieldValue::Choice { options, selected },
+            ..
+        }) = form.fields.get_mut(form.selected)
+            && matches!(key.bare_key, BareKey::Char(_) | BareKey::Backspace)
+        {
+            choice_input.handle_key(key);
+            let pattern = Pattern::new(
+                choice_input.get_text(),
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+            );
+            let mut buffer = Vec::new();
+            if let Some((index, _)) = options
+                .iter()
+                .enumerate()
+                .filter_map(|(i, value)| {
+                    pattern
+                        .score(Utf32Str::new(value, &mut buffer), &mut self.matcher)
+                        .map(|score| (i, score))
+                })
+                .max_by_key(|(_, score)| *score)
+            {
+                *selected = index;
             }
             return Outcome::None;
         }
+        if matches!(
+            key.bare_key,
+            BareKey::Up | BareKey::Down | BareKey::Tab | BareKey::Enter
+        ) {
+            *choice_input = TextInput::default();
+        }
+        match key.bare_key {
+            BareKey::Up => form.selected = (form.selected + form.rows() - 1) % form.rows(),
+            BareKey::Tab if key.has_modifiers(&[KeyModifier::Shift]) => {
+                form.selected = (form.selected + form.rows() - 1) % form.rows();
+            },
+            BareKey::Down | BareKey::Tab => form.selected = (form.selected + 1) % form.rows(),
+            BareKey::Enter => {
+                if form.selected < form.fields.len() {
+                    form.selected += 1;
+                } else if form.confirmation && form.selected == form.fields.len() {
+                    return self.back();
+                } else {
+                    for (index, field) in form.fields.iter().enumerate() {
+                        if let Some(options) = &field.input_options
+                            && options.kind == "number"
+                            && field.text_value().parse::<i64>().ok().is_none_or(|v| {
+                                options.minimum.is_some_and(|min| v < min)
+                                    || options.maximum.is_some_and(|max| v > max)
+                            })
+                        {
+                            *error = Some(format!(
+                                "{}: enter a whole number within the displayed bounds",
+                                field.label
+                            ));
+                            form.selected = index;
+                            return Outcome::None;
+                        }
+                    }
+                    return Outcome::Submit {
+                        id: form
+                            .actions
+                            .get(form.selected.saturating_sub(
+                                form.fields.len() + 1 + usize::from(form.confirmation),
+                            ))
+                            .filter(|_| {
+                                form.selected > form.fields.len() + usize::from(form.confirmation)
+                            })
+                            .map(|a| a.0.clone())
+                            .unwrap_or_else(|| form.id.clone()),
+                        values: form.fields.iter().map(Field::text_value).collect(),
+                    };
+                }
+            },
+            _ => {
+                if let Some(field) = form.fields.get_mut(form.selected) {
+                    match &mut field.value {
+                        FieldValue::Text(input) => {
+                            input.handle_key(key);
+                        },
+                        FieldValue::Choice { options, selected } if !options.is_empty() => {
+                            match key.bare_key {
+                                BareKey::Left => {
+                                    *selected = (*selected + options.len() - 1) % options.len()
+                                },
+                                BareKey::Right => *selected = (*selected + 1) % options.len(),
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+        }
+        Outcome::None
+    }
+
+    fn list_key(&mut self, key: KeyWithModifier) -> Outcome {
         if self.is_compact() {
             match key.bare_key {
                 BareKey::Enter => return Outcome::None,
@@ -1536,23 +1671,19 @@ impl CommandPalette {
 
     pub fn insert_text(&mut self, text: &str) {
         if self.frame.busy
-            || self.frame.text.is_some()
-            || self
-                .frame
-                .agent
-                .as_ref()
-                .is_some_and(|a| a.borrow().is_reader())
+            || self.frame.text().is_some()
+            || self.frame.agent().is_some_and(|a| a.is_reader())
         {
             return;
         }
-        if let Some(agent) = &mut self.frame.agent {
-            agent.get_mut().insert_text(&mut self.frame.input, text);
+        let PaletteFrame { mode, input, .. } = &mut self.frame;
+        if let PaletteMode::Agent(agent) = mode {
+            agent.insert_text(input, text);
             return;
         }
         if let Some(field) = self
             .frame
-            .form
-            .as_mut()
+            .form_mut()
             .and_then(|f| f.fields.get_mut(f.selected))
             && field
                 .input_options
@@ -1568,7 +1699,7 @@ impl CommandPalette {
             .chars()
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        if let Some(form) = &mut self.frame.form {
+        if let Some(form) = self.frame.form_mut() {
             if let Some(Field {
                 value: FieldValue::Text(input),
                 ..
@@ -1583,7 +1714,7 @@ impl CommandPalette {
     }
 
     fn rematch_query(&mut self) {
-        self.frame.table_top_entry.get_mut().take();
+        self.frame.table_top_entry.take();
         if self.is_root() {
             self.frame.browsing = false;
         }
@@ -1596,8 +1727,7 @@ impl CommandPalette {
 
     fn selection(&self) -> usize {
         self.frame
-            .form
-            .as_ref()
+            .form()
             .map_or(self.frame.selected, |form| form.selected)
     }
 
@@ -1624,7 +1754,7 @@ impl CommandPalette {
     }
 
     fn result_rows(&self, capacity: usize) -> Vec<ResultRow> {
-        if capacity == 0 || self.frame.form.is_some() || self.frame.text.is_some() {
+        if capacity == 0 || self.frame.form().is_some() || self.frame.text().is_some() {
             return vec![];
         }
         let mut rows = Vec::new();
@@ -1865,7 +1995,10 @@ impl CommandPalette {
     }
 
     fn has_visible_focus_marker(&self, layout: &CommandPaletteLayout) -> bool {
-        if self.frame.form.is_some() || self.frame.text.is_some() || self.frame.metadata.is_some() {
+        if self.frame.form().is_some()
+            || self.frame.text().is_some()
+            || self.frame.metadata.is_some()
+        {
             return false;
         }
         layout.result_rows.iter().enumerate().any(|(row, result)| {
@@ -1945,11 +2078,11 @@ impl CommandPalette {
     fn page_selection(&mut self, down: bool) {
         let capacity = self
             .frame
+            .memo
             .page_rows
-            .get()
             .saturating_sub(usize::from(!self.frame.columns.is_empty()))
             .max(1);
-        let mut rows = self.wrapped_result_rows(capacity, self.frame.result_width.get());
+        let mut rows = self.wrapped_result_rows(capacity, self.frame.memo.result_width);
         if self.frame.metadata.is_some() {
             rows.retain(|row| {
                 matches!(row, ResultRow::Entry(index, _)
@@ -2021,21 +2154,20 @@ impl CommandPalette {
             .unwrap_or(0);
         let first_fitting = (selected + 1).saturating_sub(capacity);
         let mut start = first_fitting;
-        if !self.frame.columns.is_empty() && rows.len() > capacity {
-            let anchor = self.frame.table_top_entry.borrow();
-            if let Some(anchor) = anchor.as_deref()
-                && let Some(top) = rows.iter().position(|row| {
-                    matches!(row, ResultRow::Entry(index, 0)
-                        if self.frame.entries[self.frame.matches[*index]].id == anchor)
-                })
-            {
-                let selected_first = match rows[selected] {
-                    ResultRow::Entry(_, line) => selected - line,
-                    _ => selected,
-                };
-                // Keep the whole selection visible and fill the viewport near the end.
-                start = top.clamp(first_fitting, selected_first.min(rows.len() - capacity));
-            }
+        if !self.frame.columns.is_empty()
+            && rows.len() > capacity
+            && let Some(anchor) = self.frame.table_top_entry.as_deref()
+            && let Some(top) = rows.iter().position(|row| {
+                matches!(row, ResultRow::Entry(index, 0)
+                    if self.frame.entries[self.frame.matches[*index]].id == anchor)
+            })
+        {
+            let selected_first = match rows[selected] {
+                ResultRow::Entry(_, line) => selected - line,
+                _ => selected,
+            };
+            // Keep the whole selection visible and fill the viewport near the end.
+            start = top.clamp(first_fitting, selected_first.min(rows.len() - capacity));
         }
         let sticky_heading = |start: usize| {
             if !self.frame.columns.is_empty() {
@@ -2108,25 +2240,57 @@ impl CommandPalette {
         (above > 0 || below > 0).then_some((above, below))
     }
 
-    pub fn layout(&self, surface: Viewport) -> CommandPaletteLayout {
+    /// Lay the palette out for `surface` and keep what it measured, so paging keys and the
+    /// next layout use the rows on screen.
+    pub fn layout(&mut self, surface: Viewport) -> CommandPaletteLayout {
         self.layout_with_arrow_fonts(surface, true)
     }
 
     pub fn layout_with_arrow_fonts(
-        &self,
+        &mut self,
         surface: Viewport,
         arrow_fonts: bool,
     ) -> CommandPaletteLayout {
+        let (mut layout, memo) = self.measure(surface);
+        self.frame.description_offset = memo.description_offset;
+        if let Some(top) = &memo.table_top_entry {
+            self.frame.table_top_entry = Some(top.clone());
+        }
+        let PaletteFrame {
+            mode,
+            input,
+            error,
+            busy,
+            pending,
+            ..
+        } = &mut self.frame;
+        if let PaletteMode::Agent(agent) = mode {
+            layout.agent = Some(agent.layout(
+                layout.rect,
+                layout.border,
+                input,
+                error.as_deref(),
+                *busy || *pending,
+                arrow_fonts,
+            ));
+        }
+        self.frame.memo = memo;
+        layout
+    }
+
+    /// The layout for `surface` and what it measured, without changing the palette. `layout`
+    /// adds an agent view's own layout, which can move the agent's scroll position.
+    fn measure(&self, surface: Viewport) -> (CommandPaletteLayout, LayoutMemo) {
         let expanded = !self.frame.columns.is_empty()
             || self.frame.metadata.is_some()
             || !self.frame.description.is_empty()
-            || self.frame.text.is_some()
-            || self.frame.agent.is_some();
+            || self.frame.text().is_some()
+            || self.frame.agent().is_some();
         let cols = surface.cols.min(if expanded { 110 } else { 74 });
         let fit_results = !self.is_compact()
-            && self.frame.form.is_none()
-            && self.frame.text.is_none()
-            && self.frame.agent.is_none();
+            && self.frame.form().is_none()
+            && self.frame.text().is_none()
+            && self.frame.agent().is_none();
         let max_rows = if fit_results {
             (surface.rows * 3 / 5).max(1).min(surface.rows)
         } else {
@@ -2206,75 +2370,67 @@ impl CommandPalette {
         let input_y = rect.y + border;
         let footer_y = (rows >= 5).then_some(rect.y + rows.saturating_sub(border + 1));
         let description_y = input_y + 1 + usize::from(rows >= 6);
-        self.frame.description_total.set(description_lines.len());
-        self.frame.description_rows.set(description_height);
-        let offset = self
+        let description_total = description_lines.len();
+        let description_offset = self
             .frame
             .description_offset
-            .get()
             .min(description_lines.len().saturating_sub(description_height));
-        self.frame.description_offset.set(offset);
         let description_lines = description_lines
             .into_iter()
-            .skip(offset)
+            .skip(description_offset)
             .take(description_height)
             .collect::<Vec<_>>();
         let metadata_y = description_y + description_lines.len();
-        self.frame.metadata_total.set(metadata_lines.len());
+        let metadata_total = metadata_lines.len();
         let offset = self
             .frame
             .metadata_offset
             .min(metadata_lines.len().saturating_sub(metadata_height));
-        self.frame.metadata_rows.set(metadata_height);
         metadata_lines = metadata_lines
             .into_iter()
             .skip(offset)
             .take(metadata_height)
             .collect();
         let options_y = metadata_y + metadata_height;
-        let text_lines = self
-            .frame
-            .text
-            .as_ref()
-            .map(|text| md::render(text, cols.saturating_sub(2 * border), Options::compact()))
-            .unwrap_or_default();
-        self.frame.text_rows.set(text_lines.len());
-        self.frame.page_rows.set(options_rows);
-        self.frame.result_width.set(cols.saturating_sub(2 * border));
-        let offset = self
-            .frame
-            .text_offset
-            .min(text_lines.len().saturating_sub(options_rows));
-        let result_rows = self.visible_result_rows(options_rows, self.frame.result_width.get());
-        if !self.frame.columns.is_empty()
-            && let Some(id) = result_rows.iter().find_map(|row| match row {
+        let (text_lines, text_offset) = self.frame.text().map_or((vec![], 0), |view| {
+            let lines = md::render(
+                &view.text,
+                cols.saturating_sub(2 * border),
+                Options::compact(),
+            );
+            let offset = view.offset.min(lines.len().saturating_sub(options_rows));
+            (lines, offset)
+        });
+        let result_width = cols.saturating_sub(2 * border);
+        let result_rows = self.visible_result_rows(options_rows, result_width);
+        let table_top_entry = if self.frame.columns.is_empty() {
+            None
+        } else {
+            result_rows.iter().find_map(|row| match row {
                 ResultRow::Entry(index, 0) => {
-                    Some(&self.frame.entries[self.frame.matches[*index]].id)
+                    Some(self.frame.entries[self.frame.matches[*index]].id.clone())
                 },
                 _ => None,
             })
-        {
-            let mut anchor = self.frame.table_top_entry.borrow_mut();
-            if anchor.as_ref() != Some(id) {
-                *anchor = Some(id.clone());
-            }
-        }
-        let result_overflow = if footer_y.is_some() && self.frame.agent.is_none() {
+        };
+        let memo = LayoutMemo {
+            result_width,
+            page_rows: options_rows,
+            text_rows: text_lines.len(),
+            description_offset,
+            description_rows: description_height,
+            description_total,
+            metadata_rows: metadata_height,
+            metadata_total,
+            table_top_entry,
+        };
+        let result_overflow = if footer_y.is_some() && self.frame.agent().is_none() {
             self.result_overflow(&result_rows)
         } else {
             None
         };
-        CommandPaletteLayout {
-            agent: self.frame.agent.as_ref().map(|a| {
-                a.borrow_mut().layout(
-                    rect,
-                    border,
-                    &self.frame.input,
-                    self.frame.error.as_deref(),
-                    self.frame.busy || self.frame.pending,
-                    arrow_fonts,
-                )
-            }),
+        let layout = CommandPaletteLayout {
+            agent: None,
             rect,
             metadata_lines,
             metadata_y,
@@ -2287,17 +2443,20 @@ impl CommandPalette {
             first_option: (self.selection() + 1).saturating_sub(options_rows),
             footer_y,
             picker_heading_y: (self.frame.picker.is_some()
-                && self.frame.form.is_none()
+                && self.frame.form().is_none()
                 && rows >= 6)
                 .then_some(input_y + 1),
             result_rows,
             result_overflow,
             text_lines: text_lines
                 .into_iter()
-                .skip(offset)
+                .skip(text_offset)
                 .take(options_rows)
                 .collect(),
-        }
+            description_offset,
+            description_total,
+        };
+        (layout, memo)
     }
 
     pub fn click(&mut self, layout: &CommandPaletteLayout, position: Position) -> Outcome {
@@ -2307,7 +2466,8 @@ impl CommandPalette {
         if !layout.rect.contains(position.column(), y) {
             return Outcome::None;
         }
-        if let (Some(agent), Some(agent_layout)) = (&mut self.frame.agent, &layout.agent) {
+        let PaletteFrame { mode, input, .. } = &mut self.frame;
+        if let (PaletteMode::Agent(agent), Some(agent_layout)) = (mode, &layout.agent) {
             let content = CellRect {
                 x: layout.rect.x + layout.border + agent_layout.padding,
                 y: layout.rect.y + layout.border,
@@ -2320,16 +2480,16 @@ impl CommandPalette {
             if !content.contains(position.column(), y) {
                 return Outcome::None;
             }
-            return agent.get_mut().click(
+            return agent.click(
                 agent_layout,
                 position.column() - content.x,
                 y - content.y,
-                &mut self.frame.input,
+                input,
             );
         }
         if (layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
             let index = layout.first_option + y - layout.options_y;
-            if let Some(form) = &mut self.frame.form {
+            if let Some(form) = self.frame.form_mut() {
                 if index < form.rows() {
                     form.selected = index;
                 }
@@ -2365,15 +2525,15 @@ impl CommandPalette {
                 });
         }
         if layout.rect.is_empty()
-            || self.frame.text.is_some()
+            || self.frame.text().is_some()
             || self.frame.busy
-            || (self.frame.form.is_none()
+            || (self.frame.form().is_none()
                 && self.frame.metadata.is_some()
                 && self.frame.metadata_focus == 0)
         {
             return None;
         }
-        if let Some(form) = &self.frame.form {
+        if let Some(form) = self.frame.form() {
             let field = form.fields.get(form.selected)?;
             let FieldValue::Text(input) = &field.value else {
                 return None;
@@ -2401,6 +2561,212 @@ impl CommandPalette {
             self.frame.input.get_cursor_position(),
             layout.rect.cols.saturating_sub(2 * layout.border),
         )
+    }
+
+    /// The input row: the query, or a form's or text view's title.
+    fn input_text(&self, layout: &CommandPaletteLayout) -> String {
+        match &self.frame.mode {
+            PaletteMode::List {
+                form: Some(form), ..
+            } => form.title.clone(),
+            PaletteMode::Text(_) => self.frame.title.clone().unwrap_or_default(),
+            _ => self.input_line(layout).0,
+        }
+    }
+
+    fn footer_help(&self, layout: &CommandPaletteLayout, width: usize) -> String {
+        let form = self.frame.form();
+        let help = if self.frame.busy {
+            "Working…  Esc Cancel"
+        } else if form.is_some_and(|f| f.confirmation) {
+            "↑↓ Select  Enter Choose  PgUp/PgDn Details  Esc Back"
+        } else if self.frame.metadata.is_some() && form.is_none() {
+            "Tab Metadata/Timeline/Actions · ↑↓ PgUp/PgDn · Enter Open · Esc Back"
+        } else if self.frame.text().is_some() {
+            "↑↓ Scroll  PgUp/PgDn Page  Home/End  Esc Back"
+        } else if form.is_some() && self.frame.metadata.is_some() {
+            "Tab/↑↓ Fields  Enter Submit  PgUp/PgDn Details  Esc Back"
+        } else if form.is_some() {
+            "Tab/↑↓/Ctrl+n/p Fields  Enter Submit  Esc Back"
+        } else if self
+            .selected_entry()
+            .is_some_and(|entry| entry.kind == EntryKind::Agent)
+        {
+            "↑↓ Select · Enter Info · Ctrl+Enter Focus · Esc Back"
+        } else if self.theme_picker() {
+            "↑↓ Preview · Enter Save · Esc Back"
+        } else if self.frame.picker.is_some() || self.frame.view != 0 {
+            "↑↓/Ctrl+n/p Select  Enter Choose  Esc Back"
+        } else {
+            "↑↓/Ctrl+n/p Select  Enter Choose  Esc Close"
+        };
+        let help = if !self.frame.busy && layout.description_total > layout.description_lines.len()
+        {
+            format!(
+                "Alt+PgUp/Dn Desc {}–{}/{} · {help}",
+                layout.description_offset + 1,
+                layout.description_offset + layout.description_lines.len(),
+                layout.description_total
+            )
+        } else {
+            help.into()
+        };
+        let help = if !self.frame.busy
+            && let Some((above, below)) = layout.result_overflow
+        {
+            format!("↑ {above} above · ↓ {below} below · {help}")
+        } else {
+            help
+        };
+        let legend = " · ⌖ focused pane";
+        if !self.frame.busy
+            && self.has_visible_focus_marker(layout)
+            && terminal_width(&help) + terminal_width(legend) <= width
+        {
+            format!("{help}{legend}")
+        } else {
+            help
+        }
+    }
+
+    /// One row of an open form: a field, Cancel, the submit button or an extra action.
+    fn form_row(&self, form: &Form, index: usize, width: usize) -> RowContent {
+        let is_selected = index == form.selected;
+        let mut row = RowContent {
+            style: if is_selected {
+                RowStyle::Selected
+            } else {
+                RowStyle::Fill
+            },
+            ..RowContent::default()
+        };
+        row.text = if let Some(field) = form.fields.get(index) {
+            row.markdown = inline(&field.label);
+            match &field.value {
+                FieldValue::Text(input) => {
+                    viewport(
+                        &format!("{}: ", row.markdown.text),
+                        input.get_text(),
+                        input.get_cursor_position(),
+                        width,
+                    )
+                    .0
+                },
+                FieldValue::Choice { .. } => format!(
+                    "{}: ‹ {} ›{}",
+                    row.markdown.text,
+                    field.text_value(),
+                    if is_selected && !self.frame.choice_input.get_text().is_empty() {
+                        format!(" (search: {})", self.frame.choice_input.get_text())
+                    } else {
+                        String::new()
+                    }
+                ),
+            }
+        } else if form.confirmation && index == form.fields.len() {
+            "Cancel".into()
+        } else if index == form.fields.len() + usize::from(form.confirmation) {
+            row.markdown = inline(&form.submit);
+            row.markdown.text.clone()
+        } else {
+            row.markdown = inline(
+                form.actions
+                    .get(index - form.fields.len() - 1 - usize::from(form.confirmation))
+                    .map(|a| a.1.as_str())
+                    .unwrap_or_default(),
+            );
+            row.markdown.text.clone()
+        };
+        row
+    }
+
+    /// One row of the result list at terminal row `y`.
+    fn list_row(&self, layout: &CommandPaletteLayout, y: usize, width: usize) -> RowContent {
+        let row = layout.result_rows.get(y - layout.options_y);
+        let is_selected = row.is_some_and(|row| self.row_selected(row));
+        let mut content = RowContent {
+            style: if is_selected {
+                RowStyle::Selected
+            } else if matches!(
+                row,
+                Some(ResultRow::Heading(_) | ResultRow::Divider | ResultRow::Status(_, _))
+            ) {
+                RowStyle::Heading
+            } else {
+                RowStyle::Fill
+            },
+            ..RowContent::default()
+        };
+        content.text = match row {
+            Some(ResultRow::Heading(label) | ResultRow::Status(_, label)) => {
+                content.markdown = if !self.frame.columns.is_empty()
+                    && matches!(row, Some(ResultRow::Heading(_)))
+                {
+                    MdLine::plain(label)
+                } else {
+                    inline(label)
+                };
+                content.markdown.text.clone()
+            },
+            Some(ResultRow::Divider) => "─".repeat(width),
+            Some(ResultRow::Entry(index, line)) => {
+                use unicode_width::UnicodeWidthStr;
+                let entry = &self.frame.entries[self.frame.matches[*index]];
+                let shortcut = take_columns(&entry.shortcut, width.saturating_sub(3));
+                let label_width =
+                    width.saturating_sub(shortcut.width() + usize::from(!shortcut.is_empty()));
+                let remaining = layout.result_rows.len() - (y - layout.options_y);
+                let max_lines = self
+                    .entry_line_limit(*index, layout.options_rows)
+                    .min(line + remaining);
+                let lines = self.entry_lines(*index, width, max_lines);
+                content.selected_agent = is_selected && self.agent_presentation(*index).is_some();
+                let prefix = if is_selected && *line == 0 {
+                    "› "
+                } else {
+                    "  "
+                };
+                let prefix = take_columns(prefix, label_width.saturating_sub(1).min(2));
+                content.markdown = lines
+                    .get(*line)
+                    .cloned()
+                    .unwrap_or_default()
+                    .prepend(&prefix, MdStyle::default());
+                let label = take_columns(&content.markdown.text, label_width);
+                content.markdown.styles.truncate(label.chars().count());
+                let indent = if *line == 0 {
+                    prefix.chars().count()
+                } else {
+                    label.chars().take_while(|c| c.is_whitespace()).count()
+                };
+                content.label_span = indent..label.chars().count();
+                if *line == 0 && !shortcut.is_empty() {
+                    let label = fit(&label, label_width, ' ');
+                    content.shortcut_start = label.chars().count() + 1;
+                    format!("{label} {shortcut}")
+                } else {
+                    label
+                }
+            },
+            None if self.frame.matches.is_empty()
+                && y == layout.options_y
+                    + usize::from(!self.frame.columns.is_empty() && layout.options_rows >= 2) =>
+            {
+                if self.frame.picker == Some(EntryKind::Project)
+                    && !self
+                        .frame
+                        .entries
+                        .iter()
+                        .any(|e| e.kind == EntryKind::Project)
+                {
+                    "No projects".into()
+                } else {
+                    "No matches".into()
+                }
+            },
+            None => String::new(),
+        };
+        content
     }
 
     pub fn chunks(&self, layout: &CommandPaletteLayout, style: &Style) -> Vec<CharacterChunk> {
@@ -2439,12 +2805,21 @@ impl CommandPalette {
                         format!(
                             "╭{}╮",
                             fit(
-                                &if self.frame.form.as_ref().is_some_and(|f| f.confirmation) {
+                                &if self.frame.form().is_some_and(|f| f.confirmation) {
                                     " Confirm · PgUp/PgDn scroll details ".into()
-                                } else if self.frame.metadata.is_some() && self.frame.form.is_none() {
-                                    format!(" Agent info · {} ", ["Metadata", "Timeline", "Actions"][self.frame.metadata_focus as usize])
+                                } else if self.frame.metadata.is_some()
+                                    && self.frame.form().is_none()
+                                {
+                                    format!(
+                                        " Agent info · {} ",
+                                        ["Metadata", "Timeline", "Actions"]
+                                            [self.frame.metadata_focus as usize]
+                                    )
                                 } else {
-                                    format!(" Do · Project: {} ", self.current_project.as_deref().unwrap_or("None"))
+                                    format!(
+                                        " Do · Project: {} ",
+                                        self.current_project.as_deref().unwrap_or("None")
+                                    )
                                 },
                                 width,
                                 '─'
@@ -2456,22 +2831,11 @@ impl CommandPalette {
                     (format!("╰{}╯", "─".repeat(width)), border.clone())
                 } else {
                     let (text, styles) = if y == layout.input_y {
-                        (
-                            self.frame.form.as_ref().map_or_else(
-                                || {
-                                    if self.frame.text.is_some() {
-                                        self.frame.title.clone().unwrap_or_default()
-                                    } else {
-                                        self.input_line(layout).0
-                                    }
-                                },
-                                |form| form.title.clone(),
-                            ),
-                            fill.clone(),
-                        )
+                        (self.input_text(layout), fill.clone())
                     } else if Some(y) == layout.picker_heading_y {
                         (
-                            self.frame.picker
+                            self.frame
+                                .picker
                                 .and_then(EntryKind::parent_label)
                                 .unwrap_or_default()
                                 .into(),
@@ -2479,50 +2843,10 @@ impl CommandPalette {
                         )
                     } else if Some(y) == layout.footer_y {
                         (
-                            self.frame.error.clone().unwrap_or_else(|| {
-                                let help = if self.frame.busy {
-                                    "Working…  Esc Cancel"
-                                } else if self.frame.form.as_ref().is_some_and(|f| f.confirmation) {
-                                    "↑↓ Select  Enter Choose  PgUp/PgDn Details  Esc Back"
-                                } else if self.frame.metadata.is_some() && self.frame.form.is_none() {
-                                    "Tab Metadata/Timeline/Actions · ↑↓ PgUp/PgDn · Enter Open · Esc Back"
-                                } else if self.frame.text.is_some() {
-                                    "↑↓ Scroll  PgUp/PgDn Page  Home/End  Esc Back"
-                                } else if self.frame.form.is_some() && self.frame.metadata.is_some() {
-                                    "Tab/↑↓ Fields  Enter Submit  PgUp/PgDn Details  Esc Back"
-                                } else if self.frame.form.is_some() {
-                                    "Tab/↑↓/Ctrl+n/p Fields  Enter Submit  Esc Back"
-                                } else if self.selected_entry().is_some_and(|entry| entry.kind == EntryKind::Agent) {
-                                    "↑↓ Select · Enter Info · Ctrl+Enter Focus · Esc Back"
-                                } else if self.theme_picker() {
-                                    "↑↓ Preview · Enter Save · Esc Back"
-                                } else if self.frame.picker.is_some() || self.frame.view != 0 {
-                                    "↑↓/Ctrl+n/p Select  Enter Choose  Esc Back"
-                                } else {
-                                    "↑↓/Ctrl+n/p Select  Enter Choose  Esc Close"
-                                };
-                                let help = if !self.frame.busy && self.frame.description_total.get() > layout.description_lines.len() {
-                                    format!("Alt+PgUp/Dn Desc {}–{}/{} · {help}",
-                                        self.frame.description_offset.get() + 1,
-                                        self.frame.description_offset.get() + layout.description_lines.len(),
-                                        self.frame.description_total.get())
-                                } else {
-                                    help.into()
-                                };
-                                let help = if !self.frame.busy && let Some((above, below)) = layout.result_overflow {
-                                    format!("↑ {above} above · ↓ {below} below · {help}")
-                                } else {
-                                    help
-                                };
-                                let legend = " · ⌖ focused pane";
-                                if !self.frame.busy && self.has_visible_focus_marker(layout)
-                                    && terminal_width(&help) + terminal_width(legend) <= width
-                                {
-                                    format!("{help}{legend}")
-                                } else {
-                                    help
-                                }
-                            }),
+                            self.frame
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| self.footer_help(layout, width)),
                             if self.frame.error.is_some() {
                                 fill.clone()
                             } else {
@@ -2530,124 +2854,80 @@ impl CommandPalette {
                             },
                         )
                     } else if (layout.description_y..layout.metadata_y).contains(&y) {
-                        ({ markdown = layout.description_lines.get(y - layout.description_y).cloned().unwrap_or_default(); markdown.text.clone() }, heading.clone())
+                        (
+                            {
+                                markdown = layout
+                                    .description_lines
+                                    .get(y - layout.description_y)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                markdown.text.clone()
+                            },
+                            heading.clone(),
+                        )
                     } else if (layout.metadata_y..layout.options_y).contains(&y) {
-                        ({ markdown = layout.metadata_lines.get(y - layout.metadata_y).cloned().unwrap_or_default(); markdown.text.clone() }, if self.frame.metadata_focus == 0 { fill.clone() } else { heading.clone() })
+                        (
+                            {
+                                markdown = layout
+                                    .metadata_lines
+                                    .get(y - layout.metadata_y)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                markdown.text.clone()
+                            },
+                            if self.frame.metadata_focus == 0 {
+                                fill.clone()
+                            } else {
+                                heading.clone()
+                            },
+                        )
                     } else if (layout.options_y..layout.options_y + layout.options_rows)
                         .contains(&y)
                     {
-                        let row = layout.result_rows.get(y - layout.options_y);
-                        let index = if self.frame.form.is_some() {
-                            layout.first_option + y - layout.options_y
-                        } else if let Some(ResultRow::Entry(index, _)) = row {
-                            *index
-                        } else {
-                            usize::MAX
+                        let row = match &self.frame.mode {
+                            PaletteMode::Text(_) => RowContent::markdown(
+                                layout
+                                    .text_lines
+                                    .get(y - layout.options_y)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ),
+                            PaletteMode::List {
+                                form: Some(form), ..
+                            } => self.form_row(
+                                form,
+                                layout.first_option + y - layout.options_y,
+                                width,
+                            ),
+                            _ => self.list_row(layout, y, width),
                         };
-                        let is_selected = if self.frame.form.is_some() {
-                            index == self.selection()
-                        } else {
-                            row.is_some_and(|row| self.row_selected(row))
-                        };
-                        let text = if self.frame.text.is_some() {
-                            markdown = layout.text_lines.get(y - layout.options_y).cloned().unwrap_or_default();
-                            markdown.text.clone()
-                        } else if let Some(form) = &self.frame.form {
-                            if let Some(field) = form.fields.get(index) {
-                                match &field.value {
-                                    FieldValue::Text(input) => {
-                                        markdown = inline(&field.label);
-                                        viewport(
-                                            &format!("{}: ", markdown.text),
-                                            input.get_text(),
-                                            input.get_cursor_position(),
-                                            width,
-                                        )
-                                        .0
-                                    },
-                                    FieldValue::Choice { .. } => {
-                                        markdown = inline(&field.label);
-                                        format!("{}: ‹ {} ›{}", markdown.text, field.text_value(), if is_selected && !self.frame.choice_input.get_text().is_empty() { format!(" (search: {})", self.frame.choice_input.get_text()) } else { String::new() })
-                                    },
-                                }
-                            } else if form.confirmation && index == form.fields.len() {
-                                "Cancel".into()
-                            } else if index == form.fields.len() + usize::from(form.confirmation) {
-                                markdown = inline(&form.submit);
-                                markdown.text.clone()
-                            } else {
-                                markdown = inline(form.actions.get(index - form.fields.len() - 1 - usize::from(form.confirmation)).map(|a| a.1.as_str()).unwrap_or_default());
-                                markdown.text.clone()
-                            }
-                        } else if let Some(
-                            ResultRow::Heading(label) | ResultRow::Status(_, label),
-                        ) = row
-                        {
-                            markdown = if !self.frame.columns.is_empty() && matches!(row, Some(ResultRow::Heading(_))) { MdLine::plain(label) } else { inline(label) };
-                            markdown.text.clone()
-                        } else if let Some(ResultRow::Divider) = row {
-                            "─".repeat(width)
-                        } else if let Some(ResultRow::Entry(index, line)) = row {
-                            use unicode_width::UnicodeWidthStr;
-                            let entry = &self.frame.entries[self.frame.matches[*index]];
-                            let shortcut = take_columns(&entry.shortcut, width.saturating_sub(3));
-                            let label_width = width.saturating_sub(shortcut.width() + usize::from(!shortcut.is_empty()));
-                            let remaining = layout.result_rows.len() - (y - layout.options_y);
-                            let max_lines = self.entry_line_limit(*index, layout.options_rows).min(line + remaining);
-                            let lines = self.entry_lines(*index, width, max_lines);
-                            selected_agent = is_selected && self.agent_presentation(*index).is_some();
-                            let prefix = if is_selected && *line == 0 { "› " } else { "  " };
-                            let prefix = take_columns(prefix, label_width.saturating_sub(1).min(2));
-                            markdown = lines.get(*line).cloned().unwrap_or_default().prepend(&prefix, MdStyle::default());
-                            let label = markdown.text.clone();
-                            let label = take_columns(&label, label_width);
-                            markdown.styles.truncate(label.chars().count());
-                            let indent = if *line == 0 { prefix.chars().count() } else {
-                                label.chars().take_while(|c| c.is_whitespace()).count()
-                            };
-                            label_span = indent..label.chars().count();
-                            if *line == 0 && !shortcut.is_empty() {
-                                let label = fit(&label, label_width, ' ');
-                                shortcut_start = label.chars().count() + 1;
-                                format!("{label} {shortcut}")
-                            } else {
-                                label
-                            }
-                        } else if self.frame.matches.is_empty()
-                            && y == layout.options_y
-                                + usize::from(!self.frame.columns.is_empty() && layout.options_rows >= 2)
-                        {
-                            if self.frame.picker == Some(EntryKind::Project)
-                                && !self.frame.entries.iter().any(|e| e.kind == EntryKind::Project)
-                            {
-                                "No projects".into()
-                            } else {
-                                "No matches".into()
-                            }
-                        } else {
-                            String::new()
-                        };
+                        markdown = row.markdown;
+                        selected_agent = row.selected_agent;
+                        shortcut_start = row.shortcut_start;
+                        label_span = row.label_span;
                         (
-                            text,
-                            if is_selected {
-                                selected.clone()
-                            } else if matches!(
-                                row,
-                                Some(ResultRow::Heading(_) | ResultRow::Divider | ResultRow::Status(_, _))
-                            ) {
-                                heading.clone()
-                            } else {
-                                fill.clone()
+                            row.text,
+                            match row.style {
+                                RowStyle::Selected => selected.clone(),
+                                RowStyle::Heading => heading.clone(),
+                                RowStyle::Fill => fill.clone(),
                             },
                         )
                     } else {
                         (String::new(), fill.clone())
                     };
-                    let text = if (y == layout.input_y && (self.frame.form.is_some() || self.frame.text.is_some()))
-                        || (Some(y) == layout.footer_y && self.frame.error.is_some()) {
+                    let text = if (y == layout.input_y
+                        && matches!(
+                            self.frame.mode,
+                            PaletteMode::Text(_) | PaletteMode::List { form: Some(_), .. }
+                        ))
+                        || (Some(y) == layout.footer_y && self.frame.error.is_some())
+                    {
                         markdown = inline(&text);
                         markdown.text.clone()
-                    } else { text };
+                    } else {
+                        text
+                    };
                     let text_len = text.chars().count();
                     label_span.end = label_span.end.min(text_len);
                     let text = fit(
@@ -2661,7 +2941,9 @@ impl CommandPalette {
                     // Semantic spaces cover backing glyphs; alignment and fill stay translucent.
                     let text_styles: RcCharacterStyles = styles
                         .background(Some(match styles.background {
-                            None | Some(AnsiCode::Reset) => style.colors.text_unselected.background.into(),
+                            None | Some(AnsiCode::Reset) => {
+                                style.colors.text_unselected.background.into()
+                            },
                             Some(background) => background,
                         }))
                         .into();
@@ -2673,13 +2955,18 @@ impl CommandPalette {
                     characters.extend(text.chars().enumerate().map(|(index, c)| {
                         TerminalCharacter::new_styled(
                             c,
-                            paint_markdown_with_selection(if (shortcut_start..text_len).contains(&index) {
-                                subtle.clone()
-                            } else if label_span.contains(&index) {
-                                text_styles.clone()
-                            } else {
-                                styles.clone()
-                            }, markdown.styles.get(index).copied().unwrap_or_default(), style, selected_agent),
+                            paint_markdown_with_selection(
+                                if (shortcut_start..text_len).contains(&index) {
+                                    subtle.clone()
+                                } else if label_span.contains(&index) {
+                                    text_styles.clone()
+                                } else {
+                                    styles.clone()
+                                },
+                                markdown.styles.get(index).copied().unwrap_or_default(),
+                                style,
+                                selected_agent,
+                            ),
                         )
                     }));
                     if layout.border == 1 {
@@ -2697,6 +2984,45 @@ impl CommandPalette {
             })
             .collect()
     }
+}
+
+/// What one options row shows, before the palette frames and paints it.
+struct RowContent {
+    text: String,
+    markdown: MdLine,
+    style: RowStyle,
+    selected_agent: bool,
+    shortcut_start: usize,
+    label_span: std::ops::Range<usize>,
+}
+
+impl Default for RowContent {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            markdown: MdLine::blank(),
+            style: RowStyle::Fill,
+            selected_agent: false,
+            shortcut_start: usize::MAX,
+            label_span: 0..usize::MAX,
+        }
+    }
+}
+
+impl RowContent {
+    fn markdown(markdown: MdLine) -> Self {
+        Self {
+            text: markdown.text.clone(),
+            markdown,
+            ..Self::default()
+        }
+    }
+}
+
+enum RowStyle {
+    Selected,
+    Heading,
+    Fill,
 }
 
 /// Convert a Markdown palette label to the text shown in plain-text notifications.

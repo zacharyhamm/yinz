@@ -500,25 +500,21 @@ impl Screen {
         self.remove_unavailable_palette_providers();
         self.refresh_command_palettes();
         self.refresh_palette_history_titles();
-        let layouts: Vec<_> = self
+        // Surfaces come from the screen; laying a palette out then updates its paging memo.
+        let surfaces: Vec<_> = self
             .palette
             .command_palettes
-            .iter()
-            .filter_map(|(client, state)| {
-                let surface = self.command_palette_surface(*client)?;
-                Some((
-                    *client,
-                    state
-                        .widget
-                        .layout_with_arrow_fonts(surface, self.core.arrow_fonts)
-                        .rect,
-                ))
-            })
+            .keys()
+            .filter_map(|client| Some((*client, self.command_palette_surface(*client)?)))
             .collect();
-        for (client, rect) in layouts {
+        for (client, surface) in surfaces {
             let Some(state) = self.palette.command_palettes.get_mut(&client) else {
                 continue;
             };
+            let rect = state
+                .widget
+                .layout_with_arrow_fonts(surface, self.core.arrow_fonts)
+                .rect;
             let geometry_changed = state
                 .painted
                 .replace(rect)
