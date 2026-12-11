@@ -551,8 +551,23 @@ impl Row {
             .extend(std::iter::repeat_n(terminal_character, replacement_length));
         self.invalidate_width_cache();
     }
+    /// Moves `to_append`'s cells and marks onto the end of this row, and copies its palettes.
+    ///
+    /// Costs O(len(to_append)) when this row's width is cached: scrollback merges a long logical
+    /// line one wrapped row at a time, so re-measuring the receiver here made printing or
+    /// scrolling through such a line quadratic. The merged caches are derived from both sides'
+    /// instead of being invalidated, which keeps the next merge into this row O(1) too.
     pub fn append(&mut self, to_append: &mut Row) {
-        let column_offset = self.width();
+        let column_offset = self.width_cached();
+        let appended_width = to_append.width_cached();
+        // `None` means "unknown", never "false": a row may have its width cached without having
+        // scanned for wide characters (see `add_character_at`), so only a known `false` on
+        // either side, or a known `true` on both, settles the merged answer.
+        let all_single_width = match (self.all_single_width, to_append.all_single_width) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
         self.palettes.append(&to_append.palettes, column_offset);
         self.columns.append(&mut to_append.columns);
         self.osc133_markers
@@ -565,7 +580,10 @@ impl Row {
                 mark.column += column_offset;
                 mark
             }));
-        self.invalidate_width_cache();
+        self.width = Some(column_offset + appended_width);
+        self.all_single_width = all_single_width;
+        // The donor's cells are gone, so its caches would otherwise keep describing them.
+        to_append.invalidate_width_cache();
     }
     pub fn drain_until(&mut self, x: usize) -> VecDeque<TerminalCharacter> {
         let mut drained_part_len = 0;

@@ -3488,6 +3488,10 @@ impl Grid {
                 let mut columns_padding =
                     VecDeque::from(vec![EMPTY_TERMINAL_CHARACTER; padding_count]);
                 current_row.columns.append(&mut columns_padding);
+                // Defensive: the `push` below already resets the caches before anything can read
+                // them (CSI P always erases at least one cell), but `Row::append` trusts the
+                // cached width, so do not leave it describing the unpadded row even briefly.
+                current_row.invalidate_width_cache();
             }
             for _ in 0..count {
                 let deleted_character = current_row.delete_and_return_character(self.cursor.x);

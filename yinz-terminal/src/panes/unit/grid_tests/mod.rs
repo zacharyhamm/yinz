@@ -1342,6 +1342,7 @@ mod kitty_relative_placement;
 mod kitty_shared_memory;
 mod kitty_spec;
 mod kitty_unicode_placeholders;
+mod long_lines;
 mod notifications;
 mod osc133_navigation;
 mod osc133_selection;

@@ -412,6 +412,216 @@ fn empty_terminal_character_is_single_width() {
     assert_eq!(EMPTY_TERMINAL_CHARACTER.width(), 1);
 }
 
+// -- append derives the merged caches instead of re-measuring -------------------------------
+
+/// How much of a row's cached metrics is populated before it takes part in an append.
+#[derive(Clone, Copy, Debug)]
+enum Warmth {
+    Cold,
+    /// The width is known but the wide-character scan is not, as `add_character_at` leaves it.
+    WidthOnly,
+    Warm,
+}
+
+impl Warmth {
+    const ALL: [Warmth; 3] = [Warmth::Cold, Warmth::WidthOnly, Warmth::Warm];
+
+    fn apply(self, row: &mut Row) {
+        row.invalidate_width_cache();
+        match self {
+            Warmth::Cold => {},
+            Warmth::WidthOnly => row.width = Some(row.width()),
+            Warmth::Warm => {
+                row.width_cached();
+                row.all_single_width();
+            },
+        }
+    }
+}
+
+/// Neither populated cache may disagree with a fresh scan; a cold cache is left cold.
+fn assert_populated_caches_are_honest(row: &Row, context: &str) {
+    if let Some(cached_width) = row.width {
+        assert_eq!(cached_width, row.width(), "{context}: stale width cache");
+    }
+    if let Some(cached_all_single_width) = row.all_single_width {
+        assert_eq!(
+            cached_all_single_width,
+            row.columns.iter().all(|c| c.width() == 1),
+            "{context}: stale all_single_width cache"
+        );
+    }
+}
+
+#[test]
+fn append_keeps_both_caches_honest_for_every_warm_and_cold_combination() {
+    let texts = ["", "abc", "a你b", "a\u{0301}b", "📦x", "你"];
+    for receiver_text in texts {
+        for donor_text in texts {
+            for receiver_warmth in Warmth::ALL {
+                for donor_warmth in Warmth::ALL {
+                    let context = format!(
+                        "{receiver_text:?} ({receiver_warmth:?}) + {donor_text:?} ({donor_warmth:?})"
+                    );
+                    let mut receiver = row_of(receiver_text);
+                    let mut donor = row_of(donor_text);
+                    receiver_warmth.apply(&mut receiver);
+                    donor_warmth.apply(&mut donor);
+
+                    receiver.append(&mut donor);
+
+                    assert_eq!(
+                        text_of(&receiver),
+                        format!("{receiver_text}{donor_text}"),
+                        "{context}"
+                    );
+                    assert_populated_caches_are_honest(&receiver, &context);
+                    assert!(
+                        receiver.width.is_some(),
+                        "{context}: append should leave the merged width cached"
+                    );
+                    assert!(donor.columns.is_empty(), "{context}");
+                    assert_populated_caches_are_honest(&donor, &format!("{context} donor"));
+                    assert_caches_are_honest(&mut receiver, &context);
+                    assert_caches_are_honest(&mut donor, &format!("{context} donor"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn append_keeps_an_unknown_all_single_width_unknown() {
+    // Only the width is cached on the receiver, so whether it holds wide characters is unknown:
+    // a single-width donor must not turn that into a claim that the merged row has none.
+    let mut receiver = row_of("abc");
+    Warmth::WidthOnly.apply(&mut receiver);
+    let mut donor = warm_single_width_row("de");
+    receiver.append(&mut donor);
+    assert_eq!(receiver.width, Some(5));
+    assert_eq!(receiver.all_single_width, None);
+    assert_caches_are_honest(&mut receiver, "unknown + single width");
+
+    // A known wide character on either side settles it regardless.
+    for (receiver_text, donor_text) in [("abc", "你"), ("你", "abc")] {
+        let mut receiver = row_of(receiver_text);
+        let mut donor = row_of(donor_text);
+        if receiver_text == "abc" {
+            Warmth::WidthOnly.apply(&mut receiver);
+            Warmth::Warm.apply(&mut donor);
+        } else {
+            Warmth::Warm.apply(&mut receiver);
+            Warmth::WidthOnly.apply(&mut donor);
+        }
+        receiver.append(&mut donor);
+        assert_eq!(receiver.width, Some(5), "{receiver_text} + {donor_text}");
+        assert_eq!(
+            receiver.all_single_width,
+            Some(false),
+            "{receiver_text} + {donor_text}"
+        );
+    }
+}
+
+fn test_palette(provider: &str) -> std::rc::Rc<crate::agent_theme::SourcePalette> {
+    use yinz_types::agent::theme::{AgentThemeSnapshot, Availability, SNAPSHOT_VERSION};
+    std::rc::Rc::new(crate::agent_theme::SourcePalette::new(
+        Some(AgentThemeSnapshot {
+            version: SNAPSHOT_VERSION,
+            provider: provider.into(),
+            provider_version: "fixture".into(),
+            theme: "fixture".into(),
+            provenance: vec![],
+            availability: Availability::Available,
+            definitions: vec![],
+            collisions: vec![],
+        }),
+        yinz_types::style::Style::default(),
+    ))
+}
+
+/// Merging many rows gives the same cells, width, markers, placeholder marks and palette
+/// ownership as laying the rows end to end by their freshly measured widths.
+#[test]
+fn from_rows_matches_a_reference_built_from_measured_widths() {
+    let palettes = [test_palette("first"), test_palette("second")];
+    let pieces = ["abcd", "e你f", "📦", "g\u{0301}h", "", "ijklmnop", "你好"];
+    let mut rows = vec![];
+    for index in 0..200 {
+        let mut row = row_of(pieces[index % pieces.len()]);
+        let width = row.width();
+        if index >= 100 && width > 0 && index % 3 == 0 {
+            row.palettes
+                .set(0..width, Some(&palettes[index % palettes.len()]));
+        }
+        if index >= 50 && width > 0 && index % 7 == 0 {
+            row.add_osc133_marker(width - 1, Osc133MarkerKind::Prompt);
+        }
+        if index >= 60 && width > 0 && index % 11 == 0 {
+            row.begin_placeholder_marks(0);
+        }
+        if index % 4 == 0 {
+            row.is_canonical = true;
+        }
+        // Mix the cache states the merge starts from.
+        Warmth::ALL[index % Warmth::ALL.len()].apply(&mut row);
+        rows.push(row);
+    }
+
+    let mut expected_text = String::new();
+    let mut expected_markers = vec![];
+    let mut expected_marks = vec![];
+    let mut expected_palettes = vec![];
+    let mut offset = 0;
+    for row in &rows {
+        let width = row.width();
+        expected_text.push_str(&text_of(row));
+        expected_markers.extend(row.osc133_markers.iter().map(|marker| Osc133Marker {
+            column: marker.column + offset,
+            kind: marker.kind,
+        }));
+        expected_marks.extend(
+            row.placeholder_marks
+                .iter()
+                .map(|mark| mark.column + offset),
+        );
+        for column in 0..width {
+            expected_palettes.push(row.palettes.at(column).cloned());
+        }
+        offset += width;
+    }
+    let expected_width = offset;
+    let first_is_canonical = rows[0].is_canonical;
+
+    let mut merged = Row::from_rows(rows);
+
+    assert_eq!(text_of(&merged), expected_text);
+    assert_eq!(merged.width, Some(expected_width));
+    assert_eq!(merged.osc133_markers, expected_markers);
+    assert_eq!(
+        merged
+            .placeholder_marks
+            .iter()
+            .map(|mark| mark.column)
+            .collect::<Vec<_>>(),
+        expected_marks
+    );
+    for (column, expected) in expected_palettes.iter().enumerate() {
+        let actual = merged.palettes.at(column);
+        assert!(
+            match (actual, expected) {
+                (Some(actual), Some(expected)) => std::rc::Rc::ptr_eq(actual, expected),
+                (None, None) => true,
+                _ => false,
+            },
+            "palette ownership differs at column {column}"
+        );
+    }
+    assert!(merged.palettes.at(expected_width).is_none());
+    assert_eq!(merged.is_canonical, first_is_canonical);
+    assert_caches_are_honest(&mut merged, "from_rows");
+}
+
 // -- property tests --------------------------------------------------------------------------
 
 /// The alphabet the generated rows are drawn from: single-width ASCII, wide characters, and a
@@ -525,7 +735,12 @@ impl RowCacheModel {
     fn append(&mut self, tc: hegel::TestCase) {
         let characters: Vec<char> = tc.draw(generators::vecs(character_generator()).max_size(10));
         let mut to_append = Row::from_columns(characters.into_iter().map(character).collect());
+        // `append` derives the merged caches from both sides', so the donor must arrive in
+        // every cache state, not only cold.
+        let donor_warmth = tc.draw(generators::sampled_from(Warmth::ALL.to_vec()));
+        donor_warmth.apply(&mut to_append);
         self.row.append(&mut to_append);
+        assert_populated_caches_are_honest(&to_append, "append donor");
     }
 
     #[rule]
