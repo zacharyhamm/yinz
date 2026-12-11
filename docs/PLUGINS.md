@@ -206,12 +206,17 @@ delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane 
 A script that reads the ID a launch prints should take the last line: a headless launch
 prints its note first.
 
-A load failure before the declaration is known creates no pane. This covers unreadable
-source, an unresolved alias, a failed clone, and an invalid declaration. An ordinary
-foreground load reports the failure to the acting client and fails any pending
-launch completion. A fresh Git launch can already have returned a Plugin identity
-through `PluginResolving`. In that case, a later failure is reported separately.
-A layout slot shows the error.
+An unreadable source, unresolved alias, failed clone, or invalid declaration can stop
+a load before the declaration is known. A fresh foreground open that is still waiting
+for placement leaves no pane. It reports the error to the acting client and fails any
+pending launch completion. If a fresh Git launch already returned a Plugin ID through
+`PluginResolving`, the later failure is reported separately.
+
+A layout slot shows the error. A configured Git overlay can already have a pane when
+Git preparation fails. The pane can keep its Plugin ID and show the error even if the
+declaration is still unknown. Repeating the launch can select the same failed slot.
+To retry the load, focus the pane tab bar and press `r`.
+
 A multipane child's slot is removed instead, as for an undeclared child: the other child
 stays in the container's place as its only pane, and the multipane ends.
 A background start records it in runtime status and the log. A declared plugin shows later
@@ -221,10 +226,11 @@ load; one started in the background reports only through runtime status and the 
 Reload rereads the declaration. A plugin that drops it loses its pane quietly and keeps
 running headless; a layout slot is removed and the plugin unloaded instead. A plugin that
 gains a declaration gets a hidden record if it started in the background, otherwise an
-unfocused floating pane. The original in-place placement is not replayed. A foreground
-launch that failed before its declaration was known never placed anything, so a reload that
-finds a declaration opens its pane, unfocused, where the launch asked for it; one that asked
-to open in place of another pane opens floating instead.
+unfocused floating pane. If a foreground launch failed before learning the declaration
+and left no pane, a reload that finds a declaration opens its pane, unfocused, where
+the launch asked for it. If that launch asked for in-place placement, the pane opens
+floating on reload. If a configured overlay pane survived the failure, a reload that
+finds a declaration uses its existing slot.
 
 ## Manage a plugin
 

@@ -1541,10 +1541,12 @@ pub enum Sessions {
         tab_id: Option<TabId>,
     },
     /// Load a plugin
-    /// Returns: Created pane ID (format: plugin_<id>)
     ///
-    /// A plugin that declares no pane runs headless: a "runs headless" line comes first and the
-    /// ID, which then addresses the plugin, is the last line.
+    /// On success, the last line is the Plugin ID (format: plugin_<id>).
+    /// A configured overlay requires a pane declaration and can return an existing slot's ID.
+    /// A Git plugin's ID can arrive while it is still loading.
+    ///
+    /// An ordinary open that starts a headless plugin prints a "runs headless" line before the ID.
     #[clap(visible_alias = "p")]
     Plugin {
         /// Plugin URL, can either start with file: or yinz:
@@ -2505,10 +2507,13 @@ pub enum CliAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         configuration_json: Option<PluginUserConfiguration>,
     },
-    /// Returns: Plugin pane ID (format: plugin_<id>) when creating or focusing plugin
+    /// Launch a plugin or focus an existing instance
     ///
-    /// A plugin that declares no pane runs headless: a "runs headless" line comes first and the
-    /// ID, which then addresses the plugin, is the last line.
+    /// On success, the last line is the Plugin ID (format: plugin_<id>).
+    /// A configured overlay requires a pane declaration and can return an existing slot's ID.
+    /// A Git plugin's ID can arrive while it is still loading.
+    ///
+    /// An ordinary open that starts a headless plugin prints a "runs headless" line before the ID.
     LaunchOrFocusPlugin {
         #[clap(short, long, value_parser)]
         floating: bool,
@@ -2534,10 +2539,13 @@ pub enum CliAction {
         #[clap(long, value_parser, conflicts_with("in_place"))]
         tab_id: Option<TabId>,
     },
-    /// Returns: Plugin pane ID (format: plugin_<id>)
+    /// Launch a plugin
     ///
-    /// A plugin that declares no pane runs headless: a "runs headless" line comes first and the
-    /// ID, which then addresses the plugin, is the last line.
+    /// On success, the last line is the Plugin ID (format: plugin_<id>).
+    /// A configured overlay requires a pane declaration and can return an existing slot's ID.
+    /// A Git plugin's ID can arrive while it is still loading.
+    ///
+    /// An ordinary open that starts a headless plugin prints a "runs headless" line before the ID.
     LaunchPlugin {
         #[clap(short, long, value_parser)]
         floating: bool,

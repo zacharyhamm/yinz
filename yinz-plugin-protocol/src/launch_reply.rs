@@ -130,6 +130,7 @@ fn encode(kind: ReplyKind, reply: LaunchReply) -> Result<Value> {
 
 /// Decode the canonical success for a supported launch command. This validates
 /// the selected pane tag, nullability, and the exact keys of the agent records.
+/// Missing and unexpected agent fields are named in the error chain.
 pub fn decode_launch_reply(kind: &CommandType, value: Value) -> Result<LaunchReply> {
     decode(reply_kind(kind)?, value).with_context(|| format!("decoding {kind} launch reply"))
 }
@@ -144,27 +145,25 @@ fn decode(kind: ReplyKind, value: Value) -> Result<LaunchReply> {
             LaunchReply::NullablePlugin((!value.is_null()).then(|| plugin_id(value)).transpose()?)
         },
         ReplyKind::Plugin => LaunchReply::Plugin(plugin_id(value)?),
-        ReplyKind::SpawnAgent => {
-            let mut record = agent_record(value)?;
-            LaunchReply::SpawnAgent {
-                pane_id: terminal_id(take_field(&mut record, "pane_id")?).context("pane_id")?,
-                branch: take_field(&mut record, "branch")?,
-                cwd: take_field(&mut record, "cwd")?,
-            }
-        },
-        ReplyKind::RestartAgentPane => {
-            let mut record = agent_record(value)?;
-            let command: Vec<String> = take_field(&mut record, "command")?;
+        ReplyKind::SpawnAgent => decode_agent_record(value, |record| {
+            Ok(LaunchReply::SpawnAgent {
+                pane_id: terminal_id(take_field(record, "pane_id")?).context("pane_id")?,
+                branch: take_field(record, "branch")?,
+                cwd: take_field(record, "cwd")?,
+            })
+        })?,
+        ReplyKind::RestartAgentPane => decode_agent_record(value, |record| {
+            let command: Vec<String> = take_field(record, "command")?;
             ensure!(
                 !command.is_empty(),
                 "restart command requires an executable"
             );
-            LaunchReply::RestartAgentPane {
-                pane_id: terminal_id(take_field(&mut record, "pane_id")?).context("pane_id")?,
-                session_id: take_field(&mut record, "session_id")?,
+            Ok(LaunchReply::RestartAgentPane {
+                pane_id: terminal_id(take_field(record, "pane_id")?).context("pane_id")?,
+                session_id: take_field(record, "session_id")?,
                 command,
-            }
-        },
+            })
+        })?,
     })
 }
 
@@ -190,15 +189,18 @@ fn plugin_id(value: Value) -> Result<PluginId> {
     Ok(id)
 }
 
-fn agent_record(value: Value) -> Result<Map<String, Value>> {
-    let Value::Object(record) = value else {
+fn decode_agent_record(
+    value: Value,
+    read_fields: impl FnOnce(&mut Map<String, Value>) -> Result<LaunchReply>,
+) -> Result<LaunchReply> {
+    let Value::Object(mut record) = value else {
         bail!("expected an agent reply object");
     };
-    ensure!(
-        record.len() == 3,
-        "expected exactly three agent reply fields"
-    );
-    Ok(record)
+    let reply = read_fields(&mut record)?;
+    if let Some(field) = record.keys().next() {
+        bail!("unexpected field {field:?}");
+    }
+    Ok(reply)
 }
 
 fn take_field<T: DeserializeOwned>(record: &mut Map<String, Value>, key: &str) -> Result<T> {

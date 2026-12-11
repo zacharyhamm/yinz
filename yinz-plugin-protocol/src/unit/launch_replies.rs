@@ -61,13 +61,11 @@ fn assert_wire(kind: &CommandType, wire: Value, reply: LaunchReply) {
     );
 }
 
-fn rejects_wire(kind: &CommandType, wire: Value) {
-    let rejected = decode_launch_reply(kind, wire.clone());
-    assert!(rejected.is_err(), "{kind} reader accepted {wire}");
-    assert!(rejected
-        .unwrap_err()
-        .to_string()
-        .contains(&kind.to_string()));
+fn rejects_wire(kind: &CommandType, wire: Value) -> anyhow::Error {
+    let error = decode_launch_reply(kind, wire.clone())
+        .expect_err(&format!("{kind} reader accepted {wire}"));
+    assert!(error.to_string().contains(&kind.to_string()));
+    error
 }
 
 #[test]
@@ -97,7 +95,9 @@ fn bare_launches_pin_the_reply_for_each_selector() {
         match family {
             NullableTerminal => assert_wire(kind, json!(null), LaunchReply::NullableTerminal(None)),
             NullablePlugin => assert_wire(kind, json!(null), LaunchReply::NullablePlugin(None)),
-            Terminal | Plugin => rejects_wire(kind, json!(null)),
+            Terminal | Plugin => {
+                rejects_wire(kind, json!(null));
+            },
         }
     }
 }
@@ -239,11 +239,17 @@ fn agent_records_require_exact_keys_and_field_types() {
         for field in fields {
             let mut missing = valid.clone();
             missing.as_object_mut().unwrap().remove(field);
-            rejects_wire(&kind, missing);
+            assert_eq!(
+                rejects_wire(&kind, missing).root_cause().to_string(),
+                format!("missing {field} field"),
+            );
         }
         let mut surplus = valid.clone();
         surplus[extra] = json!(5);
-        rejects_wire(&kind, surplus);
+        assert_eq!(
+            rejects_wire(&kind, surplus).root_cause().to_string(),
+            format!("unexpected field {extra:?}"),
+        );
         let mut misplaced = valid.clone();
         let value = misplaced
             .as_object_mut()
@@ -251,7 +257,10 @@ fn agent_records_require_exact_keys_and_field_types() {
             .remove(fields[1])
             .unwrap();
         misplaced[extra] = value;
-        rejects_wire(&kind, misplaced);
+        assert_eq!(
+            rejects_wire(&kind, misplaced).root_cause().to_string(),
+            format!("missing {} field", fields[1]),
+        );
         for (field, value) in bad_fields {
             let mut malformed = valid.clone();
             malformed[field] = value;
