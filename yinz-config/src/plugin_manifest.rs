@@ -6,14 +6,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use yinz_types::data::PermissionType;
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "manifest document framing in #496 will consume the leaves"
-    )
-)]
 mod leaf;
+mod text;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
@@ -68,14 +62,16 @@ impl PaneDeclaration {
     }
 }
 
-/// A byte range from the caller's AST. Its accuracy depends on the input document.
+/// A half-open UTF-8 byte range. For text parsing it refers to the original source.
+/// For borrowed validation its accuracy depends on the caller's AST spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestSpan {
     pub byte_offset: usize,
     pub byte_len: usize,
 }
 
-/// An invalid live declaration, labeled with the source path supplied by the caller.
+/// A manifest diagnostic labeled with the caller's source path.
+/// Syntax diagnostics may refer to disabled declarations or trivia before AST construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestError {
     pub source_path: PathBuf,
@@ -101,6 +97,43 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
+/// An error parsing or validating the supplied manifest text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestTextError {
+    /// Invalid syntax or a parsing limit. Coordinates are one-based and columns count
+    /// Unicode scalar values. The diagnostic includes an original-source byte range.
+    Syntax {
+        diagnostic: ManifestError,
+        line: usize,
+        column: usize,
+    },
+    /// An invalid live declaration or a missing required declaration.
+    Validation(ManifestError),
+}
+
+impl fmt::Display for ManifestTextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax {
+                diagnostic,
+                line,
+                column,
+            } => {
+                write!(f, "{diagnostic} (line {line}, column {column})")
+            },
+            Self::Validation(diagnostic) => diagnostic.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ManifestTextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Syntax { diagnostic, .. } | Self::Validation(diagnostic) => Some(diagnostic),
+        }
+    }
+}
+
 const RUNNER: &str = r#"runner "<nonempty name>" ("exec" or a configured runner name)"#;
 const EXEC: &str = r#"command "<program>" "<arg>"... for runner "exec""#;
 const CONFIGURED: &str = r#"entrypoint "<relative file path>" for a configured runner"#;
@@ -108,8 +141,40 @@ const PANE: &str = r#"bare pane or pane unless="<key>" value="<value>""#;
 const WORKERS: &str = "workers followed by up to 16 unique string names of 1–128 UTF-8 bytes";
 const PERMISSIONS: &str = "permissions followed by canonical PermissionType string names";
 const BUILD: &str = r#"build "<program>" "<arg>"..."#;
+const FIELDS: &str = "one of runner, command, entrypoint, pane, workers, permissions, \
+                     agent-provider, build, name or version";
 const RELATIVE_FILE: &str =
     "path must be nonempty and relative, with no NUL, trailing slash or final dot or dot-dot component";
+
+fn expected_form(field: &str) -> &'static str {
+    match field {
+        "runner" => RUNNER,
+        "command" => EXEC,
+        "entrypoint" => CONFIGURED,
+        "pane" => PANE,
+        "workers" => WORKERS,
+        "permissions" => PERMISSIONS,
+        "agent-provider" => r#"agent-provider "<relative file path>""#,
+        "build" => BUILD,
+        "name" => r#"name "<string>""#,
+        "version" => r#"version "<string>""#,
+        _ => FIELDS,
+    }
+}
+
+/// Parse a flat `plugin.kdl` manifest from UTF-8 text and validate its live declarations.
+///
+/// The input may contain up to 65,536 bytes, 16 simultaneously pending slashdash
+/// targets and 16 simultaneously open block comments. Child blocks and type annotations
+/// are forbidden, including in disabled syntax. The caller supplies the source path
+/// for diagnostics. The returned manifest owns its declarations.
+pub fn parse_manifest(
+    source_path: &Path,
+    source: &str,
+) -> Result<PluginManifest, ManifestTextError> {
+    let document = text::parse_document(source_path, source)?;
+    validate_manifest(source_path, &document).map_err(ManifestTextError::Validation)
+}
 
 /// Validate the live top-level declarations of a parsed or constructed KDL document.
 ///
@@ -135,33 +200,24 @@ pub fn validate_manifest(
     for node in document.nodes() {
         let field = node.name().value();
         let duplicate = !seen.insert(field);
-        let declaration = |expected| Declaration {
+        let declaration = || Declaration {
             source_path,
             node,
-            expected,
+            expected: expected_form(field),
         };
-        let checked = |expected| declaration(expected).check(duplicate);
+        let checked = || declaration().check(duplicate);
         match field {
-            "runner" => runner = Some(checked(RUNNER)?.runner()?),
-            "command" => command = Some(checked(EXEC)?),
-            "entrypoint" => entrypoint = Some(checked(CONFIGURED)?),
-            "pane" => pane = checked(PANE)?.pane()?,
-            "workers" => workers = checked(WORKERS)?.workers()?,
-            "permissions" => permissions = checked(PERMISSIONS)?.permissions()?,
-            "agent-provider" => {
-                agent_provider =
-                    Some(checked(r#"agent-provider "<relative file path>""#)?.relative_path()?);
-            },
-            "build" => build = Some(checked(BUILD)?.command()?),
-            "name" => name = Some(checked(r#"name "<string>""#)?.one_string()?.to_owned()),
-            "version" => version = Some(checked(r#"version "<string>""#)?.one_string()?.to_owned()),
-            _ => {
-                return Err(declaration(
-                    "one of runner, command, entrypoint, pane, workers, permissions, \
-                     agent-provider, build, name or version",
-                )
-                .error(None, "unknown manifest field"));
-            },
+            "runner" => runner = Some(checked()?.runner()?),
+            "command" => command = Some(checked()?),
+            "entrypoint" => entrypoint = Some(checked()?),
+            "pane" => pane = checked()?.pane()?,
+            "workers" => workers = checked()?.workers()?,
+            "permissions" => permissions = checked()?.permissions()?,
+            "agent-provider" => agent_provider = Some(checked()?.relative_path()?),
+            "build" => build = Some(checked()?.command()?),
+            "name" => name = Some(checked()?.one_string()?.to_owned()),
+            "version" => version = Some(checked()?.one_string()?.to_owned()),
+            _ => return Err(declaration().error(None, "unknown manifest field")),
         }
     }
 
@@ -414,3 +470,7 @@ mod leaf_tests;
 #[cfg(test)]
 #[path = "unit/plugin_manifest.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit/plugin_manifest_text.rs"]
+mod text_tests;

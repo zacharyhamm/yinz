@@ -1,10 +1,41 @@
 use crate::session_serialization::serialize_session_layout;
+use std::path::Path;
+use yinz_config::plugin_manifest::{
+    parse_manifest, ManifestLaunch, ManifestProgram, ManifestTextError, PluginManifest,
+};
 use yinz_config::plugins::PluginConfig;
 use yinz_types::{
     input::layout::{PluginAlias, Run, RunPlugin, RunPluginLocation, RunPluginOrAlias},
     pane_size::{Dimension, PaneGeom},
     session_manifest::{GlobalLayoutManifest, PaneLayoutManifest, TabLayoutManifest},
 };
+
+#[test]
+fn parse_manifest_public_api() {
+    let path = Path::new("./fixtures/../plugin.kdl");
+    let manifest: PluginManifest =
+        parse_manifest(path, "runner \"exec\"\ncommand \"demo\" \"kept\"\n").unwrap();
+    let ManifestLaunch::Exec(command) = manifest.launch else {
+        panic!("expected an exec launch");
+    };
+    assert_eq!(command.program, ManifestProgram::Lookup("demo".into()));
+    assert_eq!(command.args, ["kept"]);
+
+    let syntax: ManifestTextError =
+        parse_manifest(path, "runner \"exec\"\ncommand \"demo\" /-\n").unwrap_err();
+    let ManifestTextError::Syntax { diagnostic, .. } = syntax else {
+        panic!("expected a syntax error, got {syntax:?}");
+    };
+    assert_eq!(diagnostic.source_path.as_os_str(), path.as_os_str());
+    assert_eq!(diagnostic.field, "command");
+
+    let validation: ManifestTextError = parse_manifest(path, "runner \"exec\"\n").unwrap_err();
+    let ManifestTextError::Validation(diagnostic) = validation else {
+        panic!("expected a validation error, got {validation:?}");
+    };
+    assert_eq!(diagnostic.source_path.as_os_str(), path.as_os_str());
+    assert_eq!(diagnostic.field, "command");
+}
 
 #[test]
 fn file_plugins_survive_saved_layouts_with_directory_fallback() {

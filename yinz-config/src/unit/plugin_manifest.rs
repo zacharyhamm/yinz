@@ -555,7 +555,7 @@ fn validates_programs_and_preserves_argv_for_command_and_build() {
     }
 }
 
-fn documentation_example(heading: &str) -> PluginManifest {
+pub(super) fn documentation_example(heading: &str) -> &'static str {
     let docs = include_str!("../../../docs/PLUGIN_RUNNERS.md");
     let heading = format!("\n### {heading}\n");
     let (_, after) = docs.split_once(&heading).unwrap();
@@ -567,12 +567,12 @@ fn documentation_example(heading: &str) -> PluginManifest {
         fences.next().is_none(),
         "duplicate KDL fence under {heading}"
     );
-    valid(fixture)
+    fixture
 }
 
 #[test]
 fn validates_the_documented_configured_runner_example() {
-    let manifest = documentation_example("Configured runner example");
+    let manifest = valid(documentation_example("Configured runner example"));
     assert_eq!(
         manifest.launch,
         ManifestLaunch::Configured {
@@ -585,7 +585,7 @@ fn validates_the_documented_configured_runner_example() {
 
 #[test]
 fn validates_the_documented_exec_with_build_example() {
-    let manifest = documentation_example("Exec with build example");
+    let manifest = valid(documentation_example("Exec with build example"));
     assert_eq!(
         manifest.launch,
         ManifestLaunch::Exec(ManifestCommand {

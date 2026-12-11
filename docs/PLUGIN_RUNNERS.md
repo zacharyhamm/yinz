@@ -702,12 +702,23 @@ original UTF-8 source and an absolute byte cursor. They return decoded scalars
 with half-open original byte ranges or diagnostics at original byte positions.
 The shared source limit is 65,536 bytes inclusive.
 
-#496 owns the public text parser, document framing and contextual diagnostics.
-It checks the shared byte limit before framing and tracks the proposed limits
-of 16 pending slashdash targets and 16 open block comments. For every live or
-disabled entry, first probe the identifier. An identifier error takes precedence
-over looking for equals. On a match with immediate `=`, commit to the
-property value at the very next byte, checking there for forbidden annotations.
+#496 provides the engine-free `yinz_config::plugin_manifest::parse_manifest` API.
+It takes the caller's source path and UTF-8 text and returns an owned typed
+manifest. `ManifestTextError::Syntax` identifies syntax and budget failures in
+the original text, including trivia and disabled syntax. It carries the caller's
+path, the decoded declaration name when available, the expected form, a byte
+range and a one-based line and Unicode scalar column. `ManifestTextError::Validation`
+carries the borrowed validator's diagnostic for the assembled live declarations.
+
+The parser checks the inclusive 65,536-byte limit before framing. It allows up
+to 16 pending slashdash targets across document and entry framing and up to
+16 open block comments independently. It rejects child blocks and node and
+value type annotations even in disabled syntax. A bare line comment ends a
+node. A backslash continuation can carry a pending target onto the next line.
+
+For every live or disabled entry, first probe the identifier. An identifier
+error takes precedence over looking for equals. On a match with immediate `=`,
+commit to the property value at the very next byte and check for annotations there.
 On a recoverable miss or a match without immediate `=`, try a positional
 value at the original cursor. A declaration name requires a match. Resume
 framing at the exact exclusive leaf endpoint and interpret the suffix there,
