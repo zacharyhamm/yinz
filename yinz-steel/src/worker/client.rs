@@ -264,6 +264,10 @@ impl WorkerRuntime {
             probe.exchange(deadline);
         }
         self.send_frame(&frame, deadline)?;
+        #[cfg(test)]
+        if let Some(probe) = &mut self.probe {
+            probe.call_sent = Some(probe.io);
+        }
         loop {
             match self.receive(deadline)? {
                 Response::Finished(result) => return Ok(result),
@@ -454,7 +458,7 @@ impl WorkerRuntime {
         Ok(())
     }
 
-    fn poll(&self, deadline: Instant, writing: bool) -> Result<()> {
+    fn poll(&mut self, deadline: Instant, writing: bool) -> Result<()> {
         let mut descriptors = [
             libc::pollfd {
                 fd: if writing { self.input.as_raw_fd() } else { -1 },
@@ -475,18 +479,23 @@ impl WorkerRuntime {
         let wait = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(10));
+        let timeout = wait.as_millis() as libc::c_int;
         let result = unsafe {
             libc::poll(
                 descriptors.as_mut_ptr(),
                 descriptors.len() as libc::nfds_t,
-                wait.as_millis() as libc::c_int,
+                timeout,
             )
         };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error).context("poll Steel worker pipes");
-            }
+        let error = (result < 0).then(io::Error::last_os_error);
+        #[cfg(test)]
+        if let Some(probe) = &mut self.probe {
+            probe.poll(&descriptors, timeout, result);
+        }
+        if let Some(error) = error
+            && error.kind() != io::ErrorKind::Interrupted
+        {
+            return Err(error).context("poll Steel worker pipes");
         }
         Ok(())
     }

@@ -38,7 +38,13 @@ pub(super) struct PipeActivity {
     stdout_reads: usize,
     stdout_would_block: usize,
     pub(super) stderr_reads: usize,
-    receive_polls: usize,
+    polls: usize,
+}
+
+struct PollObservation {
+    descriptors: [(libc::c_int, libc::c_short); 3],
+    timeout: libc::c_int,
+    result: libc::c_int,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,7 +71,9 @@ pub(super) struct Probe {
     written: Vec<u8>,
     clock: Option<CallClock>,
     stop_after_receive_poll: bool,
+    last_poll: Option<PollObservation>,
     pub(super) io: PipeActivity,
+    pub(super) call_sent: Option<PipeActivity>,
     pub(super) receive_size: Option<FrameSize>,
     pub(super) decodes: usize,
     pub(super) body_appends: usize,
@@ -189,9 +197,25 @@ impl Probe {
         }
     }
 
+    pub(super) fn poll(
+        &mut self,
+        descriptors: &[libc::pollfd; 3],
+        timeout: libc::c_int,
+        result: libc::c_int,
+    ) {
+        self.io.polls += 1;
+        self.last_poll = Some(PollObservation {
+            descriptors: descriptors.map(|descriptor| (descriptor.fd, descriptor.events)),
+            timeout,
+            result,
+        });
+    }
+
     pub(super) fn after_receive_poll(&mut self) -> Result<()> {
-        self.io.receive_polls += 1;
-        if std::mem::take(&mut self.stop_after_receive_poll) {
+        // An interrupted poll leaves the body pending. Observe the retry.
+        if self.last_poll.as_ref().is_none_or(|poll| poll.result >= 0)
+            && std::mem::take(&mut self.stop_after_receive_poll)
+        {
             bail!("receive poll checkpoint");
         }
         Ok(())
@@ -412,6 +436,7 @@ fn assert_reply_failure(worker: &mut WorkerRuntime, source: &str, phase: Stage) 
     let interrupt = worker.interruption_handle();
     worker.probe = Some(Probe {
         fault: Some(phase),
+        capture_wire: true,
         ..Probe::default()
     });
     let result = worker.eval(source);
@@ -419,16 +444,20 @@ fn assert_reply_failure(worker: &mut WorkerRuntime, source: &str, phase: Stage) 
     let error = result.unwrap_err();
     let probe = worker.probe.take().unwrap();
     assert_eq!(probe.exchanges, 1);
+    let call_sent = probe.call_sent.expect("the triggering Call was sent");
+    assert!(call_sent.writes > 0);
+    assert_eq!(probe.io.writes, call_sent.writes, "reply write attempts");
+    assert_eq!(
+        probe.io.bytes_written, call_sent.bytes_written,
+        "reply bytes written"
+    );
     let mut stages = probe.stages.into_iter();
     let call = stages.next().unwrap();
     assert_eq!(call.phase, Stage::Call);
     assert_eq!(call.failure, None);
+    assert_eq!(probe.written, call.frame.unwrap());
     let primary = stages.next().unwrap();
     assert_eq!(primary.reply_ok, Some(true));
-    assert!(primary.io.writes > 0);
-    assert!(primary.io.bytes_written > 0);
-    assert_eq!(probe.io.writes, primary.io.writes);
-    assert_eq!(probe.io.bytes_written, primary.io.bytes_written);
     let failed = if phase == Stage::HostFallback {
         assert_eq!(primary.phase, Stage::HostReply);
         assert_eq!(primary.failure, Some(StageFailure::Cap));
@@ -632,9 +661,24 @@ fn worker_admits_exact_cap_header_and_polls_for_body() {
     let size = probe.receive_size.unwrap();
     assert_eq!(size.payload_len(), PAYLOAD_CAP);
     assert_eq!(size.frame_len(), 100_663_300);
-    assert_eq!(probe.io.stdout_reads, 1);
-    assert_eq!(probe.io.stdout_would_block, 1);
-    assert_eq!(probe.io.receive_polls, 1);
+    assert!(probe.io.polls > 0);
+    assert_eq!(probe.io.stdout_would_block, probe.io.polls);
+    let poll = probe.last_poll.expect("expected a native poll");
+    let enabled_descriptors: Vec<_> = poll
+        .descriptors
+        .into_iter()
+        .filter(|(fd, _)| *fd >= 0)
+        .collect();
+    assert_eq!(
+        enabled_descriptors,
+        [
+            (worker.output.as_raw_fd(), libc::POLLIN),
+            (worker.errors.as_raw_fd(), libc::POLLIN),
+        ],
+        "pending body poll should only watch the worker's output pipes"
+    );
+    assert!(poll.timeout > 0, "pending body poll must allow a wait");
+    assert_eq!(poll.result, 0, "worker pipes should still be pending");
     assert_eq!(probe.decodes, 0);
     assert_eq!(probe.body_appends, 0);
     assert_eq!(worker.received, EXACT_HEADER);
