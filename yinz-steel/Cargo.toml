@@ -33,3 +33,4 @@ steel = { package = "steel-core", git = "https://github.com/zacharyhamm/steel", 
 [dev-dependencies]
 hegeltest = "0.29.3"
 tempfile = { workspace = true }
+yinz-plugin-protocol = { workspace = true, features = ["test-support"] }

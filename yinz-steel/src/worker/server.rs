@@ -1,44 +1,149 @@
 use anyhow::{anyhow, Context, Result};
-use std::io::{self, Write};
+use std::{
+    io::{self, Read, Write},
+    sync::{Arc, Mutex},
+};
+use yinz_plugin_protocol::frame::FrameError;
 
-use super::protocol::{self, Operation, Output, Request, Response};
+use super::protocol::{frame_error, FrameIo, Operation, Output, Phase, Request, Response};
 use crate::Runtime;
+
+struct Stdio;
+
+impl FrameIo for Stdio {
+    fn input(&self) -> impl Read + '_ {
+        io::stdin().lock()
+    }
+
+    fn output(&self) -> impl Write + '_ {
+        io::stdout().lock()
+    }
+}
 
 pub fn run_worker() -> Result<()> {
     confine_process().context("limit Steel worker resources")?;
-    let mut runtime = Runtime::new(|command| {
-        protocol::write(&mut io::stdout().lock(), &Response::HostCall(command))?;
-        match protocol::read(&mut io::stdin().lock())? {
+    run(Stdio)
+}
+
+const FINISHED_LIMIT_MESSAGE: &str =
+    "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+
+struct CallbackFailure {
+    phase: Phase,
+    error: FrameError,
+    message: &'static str,
+}
+
+struct Transport<T> {
+    io: T,
+    // The guest bridges turn callback errors into text. Keep the first reservation
+    // error for the loop, even if the guest catches its provisional diagnostic.
+    failure: Mutex<Option<CallbackFailure>>,
+}
+
+impl<T: FrameIo> Transport<T> {
+    fn exchange(&self, request: Response) -> Result<Request> {
+        let pending = self
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|failure| failure.message);
+        if let Some(message) = pending {
+            return Err(anyhow!(message));
+        }
+        self.io
+            .write_frame(Phase::CallbackRequest, &request)
+            .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
+        self.io
+            .read_frame(Phase::CallbackReply)
+            .map_err(|error| self.callback_error(error, Phase::CallbackReply))
+    }
+
+    fn callback_error(&self, error: FrameError, phase: Phase) -> anyhow::Error {
+        let message = match error {
+            FrameError::ReadReserve(_) => "reserve Steel worker frame payload buffer",
+            FrameError::EncodeReserve(_) => "reserve Steel worker frame encoding buffer",
+            error => {
+                let error = frame_error(error, phase);
+                #[cfg(test)]
+                self.io.callback_failed(&error);
+                return error;
+            },
+        };
+        let mut first = self
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let first_message = first
+            .get_or_insert(CallbackFailure {
+                phase,
+                error,
+                message,
+            })
+            .message;
+        drop(first);
+        anyhow!(first_message)
+    }
+}
+
+fn run(io: impl FrameIo) -> Result<()> {
+    let transport = Arc::new(Transport {
+        io,
+        failure: Mutex::new(None),
+    });
+    let mut runtime = Runtime::new({
+        let transport = Arc::clone(&transport);
+        move |command| match transport.exchange(Response::HostCall(command))? {
             Request::HostReply(reply) => reply.map_err(|error| anyhow!(error)),
             _ => Err(anyhow!("expected Steel host reply")),
         }
     })?;
-    runtime.set_plugin_resolver(|specifier| {
-        protocol::write(
-            &mut io::stdout().lock(),
-            &Response::ResolverRequest(specifier),
-        )?;
-        match protocol::read(&mut io::stdin().lock())? {
+    runtime.set_plugin_resolver({
+        let transport = Arc::clone(&transport);
+        move |specifier| match transport.exchange(Response::ResolverRequest(specifier))? {
             Request::ResolverReply(reply) => reply.map_err(|error| anyhow!(error)),
             _ => Err(anyhow!("expected Steel plugin location reply")),
         }
     })?;
-    protocol::write(
-        &mut io::stdout().lock(),
-        &Response::Finished(Ok(Output::Ready)),
-    )?;
+    transport
+        .io
+        .write_frame(Phase::Ready, &Response::Finished(Ok(Output::Ready)))
+        .map_err(|error| frame_error(error, Phase::Ready))?;
     loop {
-        let request = protocol::read(&mut io::stdin().lock())?;
+        let request = transport
+            .io
+            .read_frame(Phase::Call)
+            .map_err(|error| frame_error(error, Phase::Call))?;
         let Request::Call(operation) = request else {
             anyhow::bail!("unexpected Steel host reply")
         };
-        let result = execute(&mut runtime, operation).map_err(|error| format!("{error:#}"));
-        let frame = protocol::encode(&Response::Finished(result)).or_else(|error| {
-            protocol::encode(&Response::Finished(Err(format!(
-                "result exceeds worker transport limit: {error:#}"
-            ))))
-        })?;
-        let mut output = io::stdout().lock();
+        let result = execute(&mut runtime, operation, &transport);
+        #[cfg(test)]
+        transport.io.executed(&result);
+        let failure = transport
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(failure) = failure {
+            return Err(frame_error(failure.error, failure.phase));
+        }
+        let response = Response::Finished(result.map_err(|error| format!("{error:#}")));
+        let primary = transport.io.stage_frame(Phase::Finished, &response);
+        drop(response);
+        let frame = match primary {
+            Ok(frame) => frame,
+            Err(FrameError::PayloadTooLarge { .. }) => transport
+                .io
+                .stage_frame(
+                    Phase::Fallback,
+                    &Response::Finished(Err(FINISHED_LIMIT_MESSAGE.into())),
+                )
+                .map_err(|error| frame_error(error, Phase::Fallback))?,
+            Err(error) => return Err(frame_error(error, Phase::Finished)),
+        };
+        let mut output = transport.io.output();
         output
             .write_all(&frame)
             .context("write Steel worker response")?;
@@ -46,7 +151,11 @@ pub fn run_worker() -> Result<()> {
     }
 }
 
-fn execute(runtime: &mut Runtime, operation: Operation) -> Result<Output> {
+fn execute(
+    runtime: &mut Runtime,
+    operation: Operation,
+    transport: &Transport<impl FrameIo>,
+) -> Result<Output> {
     Ok(match operation {
         Operation::Eval {
             source,
@@ -54,23 +163,20 @@ fn execute(runtime: &mut Runtime, operation: Operation) -> Result<Output> {
             origin,
         } => {
             let diagnostic_path = path.or_else(|| origin.as_ref().map(std::path::PathBuf::from));
-            let source = if let Some(origin) = origin {
-                runtime.prepare_modules(&source, &origin, &mut |origin, specifier| {
-                    protocol::write(
-                        &mut io::stdout().lock(),
-                        &Response::SourceRequest {
+            let source =
+                if let Some(origin) = origin {
+                    runtime.prepare_modules(&source, &origin, &mut |origin, specifier| {
+                        match transport.exchange(Response::SourceRequest {
                             origin: origin.to_owned(),
                             specifier: specifier.to_owned(),
-                        },
-                    )?;
-                    match protocol::read(&mut io::stdin().lock())? {
-                        Request::SourceReply(reply) => reply.map_err(|error| anyhow!(error)),
-                        _ => Err(anyhow!("expected Steel module source reply")),
-                    }
-                })?
-            } else {
-                source
-            };
+                        })? {
+                            Request::SourceReply(reply) => reply.map_err(|error| anyhow!(error)),
+                            _ => Err(anyhow!("expected Steel module source reply")),
+                        }
+                    })?
+                } else {
+                    source
+                };
             Output::Eval(runtime.eval_with_path(&source, diagnostic_path.as_deref())?)
         },
         Operation::Metadata(metadata) => {
@@ -142,3 +248,7 @@ pub fn confine_process() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../unit/worker_server.rs"]
+pub(super) mod tests;

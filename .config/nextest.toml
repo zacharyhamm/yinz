@@ -82,10 +82,22 @@ priority = 50
 fail-fast = false
 slow-timeout = { period = "15s", terminate-after = 4 }
 
-# Full-size binary codec fixtures allocate large buffers. A 64 MiB numeric byte array
-# can occupy several GiB as an owned JSON Value.
+# Full-size binary codec and Steel worker fixtures allocate large buffers. A 64 MiB
+# numeric byte array can occupy several GiB as an owned JSON Value.
 [[profile.unit.overrides]]
-filter = '(package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)) | (package(yinz-steel) & test(=binary_tests::large_git_reply_inbound_aggregate_boundary))'
+filter = '''
+(package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)) | (package(yinz-steel) & test(=binary_tests::large_git_reply_inbound_aggregate_boundary)) |
+(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_command_helper_receives_eight_mib_in_each_output_stream)) |
+(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_data_blobs_preserve_eight_mib_through_apply_fetch_and_watch)) |
+(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_file_read_and_write_preserve_the_full_eight_mib_limit)) |
+(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_large_png_survives_repeated_navigation_and_open_in_the_same_instance)) |
+(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_web_helper_receives_the_full_sixty_four_mib_buffered_body)) |
+(package(=yinz-steel) & test(=worker::server::tests::finished_fallback_failures_exit_worker_loop)) |
+(package(=yinz-steel) & test(=worker::tests::history_worker_releases_transcripts_between_refreshes)) |
+(package(=yinz-steel) & test(=worker::tests::large_image_frames_fit_transport_and_keep_the_worker_healthy)) |
+(package(=yinz-steel) & test(=worker::tests::oversized_finished_render_falls_back_and_preserves_worker)) |
+(package(=yinz-steel) & test(=worker::tests::oversized_host_replies_and_requests_do_not_desynchronize_the_worker))
+'''
 threads-required = "num-test-threads"
 priority = 100
 

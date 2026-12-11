@@ -98,15 +98,23 @@ Applied in [Runners](#runners).
 
 The shared `yinz_plugin_protocol::frame` module provides checked header and
 total-size operations for incremental receivers, blocking byte and JSON I/O,
-and bounded JSON encoding. The process supervisor (#512) and Steel transport
-migration (#515) will consume this API.
+and bounded JSON encoding. The process supervisor (#512) will also use this API.
 
-Today the Steel worker exchanges JSON frames over stdin and stdout. Its
-message tags and private framing live in `yinz-steel/src/worker/protocol.rs`.
-The worker accepts up to 100,663,296 bytes (96 MiB) of encoded JSON payload.
-The separate 4-byte header brings the maximum complete frame to 100,663,300
-bytes. The worker keeps up to 64 KiB of stderr and uses a 30 s call deadline
-(`yinz-steel/src/worker/mod.rs`).
+The Steel child reads and writes compact tagged JSON frames over stdin and
+stdout using the shared codec in `yinz-plugin-protocol/src/frame.rs`. The
+Steel-only serde message definitions live in `yinz-steel/src/worker/protocol.rs`.
+Each frame starts with an unsigned four-byte big-endian payload length. The
+inclusive encoded JSON payload limit is 100,663,296 bytes (96 MiB). The maximum
+complete frame is 100,663,300 bytes including the prefix. The worker keeps up to
+64 KiB of stderr and uses a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
+
+When the Steel child’s serialized `Finished` exceeds the payload limit, it
+sends a small `Finished(Err)` and can serve another call after flushing that
+reply. When an operation returns, the child reports the earliest callback
+reservation failure with its original typed cause before staging any `Finished`.
+A failed reservation for a callback reply leaves the body unread, so the child
+retires before reading another `Call`. The parent transport migration is
+tracked in #526.
 
 | Rule | Status |
 |---|---|

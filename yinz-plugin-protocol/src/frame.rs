@@ -145,7 +145,15 @@ impl FrameCodec {
 
     /// Read one frame and decode its payload as JSON.
     pub fn read_json<T: DeserializeOwned>(&self, reader: &mut impl Read) -> Result<T, FrameError> {
-        let payload = self.read_payload(reader)?;
+        self.read_json_with(reader, Vec::try_reserve_exact)
+    }
+
+    fn read_json_with<T: DeserializeOwned>(
+        &self,
+        reader: &mut impl Read,
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+    ) -> Result<T, FrameError> {
+        let payload = self.read_payload_with(reader, reserve)?;
         serde_json::from_slice(&payload).map_err(FrameError::Decode)
     }
 
@@ -226,6 +234,40 @@ impl FrameCodec {
             .min(wire_payload_len)
             .min(storage_payload_len);
         Ok(self.checked_size(max_payload_len)?.frame_len)
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl FrameCodec {
+    /// Read JSON with a fixture-local reservation function.
+    #[doc(hidden)]
+    pub fn read_json_with_reserve<T: DeserializeOwned>(
+        &self,
+        reader: &mut impl Read,
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+    ) -> Result<T, FrameError> {
+        self.read_json_with(reader, reserve)
+    }
+
+    /// Stage JSON with a fixture-local reservation function.
+    #[doc(hidden)]
+    pub fn encode_json_with_reserve(
+        &self,
+        value: &(impl Serialize + ?Sized),
+        reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+    ) -> Result<Vec<u8>, FrameError> {
+        self.encode_json_with(value, reserve)
+    }
+
+    /// Write JSON with a fixture-local staging reservation function.
+    #[doc(hidden)]
+    pub fn write_json_with_reserve(
+        &self,
+        writer: &mut impl Write,
+        value: &(impl Serialize + ?Sized),
+        reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+    ) -> Result<(), FrameError> {
+        self.write_json_with(writer, value, reserve)
     }
 }
 

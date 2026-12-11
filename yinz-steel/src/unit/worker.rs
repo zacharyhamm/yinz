@@ -3,18 +3,25 @@ use std::io::Cursor;
 
 #[test]
 fn protocol_roundtrips_and_rejects_oversized_or_truncated_frames() {
+    protocol::tests::assert_legacy_wire();
     let request = Request::Call(Operation::Eval {
         source: "(+ 1 2)".into(),
         path: None,
         origin: None,
     });
     let encoded = protocol::encode(&request).unwrap();
-    let decoded: Request = protocol::read(&mut Cursor::new(&encoded)).unwrap();
+    let decoded: Request = protocol::CHILD_CODEC
+        .read_json(&mut Cursor::new(&encoded))
+        .unwrap();
     assert!(
         matches!(decoded, Request::Call(Operation::Eval { source, .. }) if source == "(+ 1 2)")
     );
-    assert!(protocol::read::<Request>(&mut Cursor::new(&encoded[..encoded.len() - 1])).is_err());
-    assert!(protocol::read::<Request>(&mut Cursor::new(u32::MAX.to_be_bytes())).is_err());
+    assert!(protocol::CHILD_CODEC
+        .read_json::<Request>(&mut Cursor::new(&encoded[..encoded.len() - 1]))
+        .is_err());
+    assert!(protocol::CHILD_CODEC
+        .read_json::<Request>(&mut Cursor::new(u32::MAX.to_be_bytes()))
+        .is_err());
 }
 
 pub(super) fn binary() -> std::path::PathBuf {
@@ -127,7 +134,9 @@ fn large_image_frames_fit_transport_and_keep_the_worker_healthy() {
         frame.len() < 64 * 1024 * 1024,
         "image fits application IPC too"
     );
-    let decoded: Response = protocol::read(&mut Cursor::new(frame)).unwrap();
+    let decoded: Response = protocol::CHILD_CODEC
+        .read_json(&mut Cursor::new(frame))
+        .unwrap();
     assert!(matches!(decoded, Response::Finished(Ok(Output::Text(text))) if text == expected));
 
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
@@ -183,6 +192,7 @@ fn worker_keeps_state_and_transports_host_commands_and_errors() {
         Ok(value)
     })
     .unwrap();
+    let pid = worker.process_id();
     worker
         .set_server_metadata(crate::ServerMetadata {
             binary: "/opt/yinz/bin/yinz".into(),
@@ -216,6 +226,15 @@ fn worker_keeps_state_and_transports_host_commands_and_errors() {
         .eval("(display \"before\") (yinz-command \"fail\")")
         .is_err());
     assert_eq!(worker.take_output().unwrap(), "before");
+    assert_eq!(
+        worker.eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "fail"))"#).unwrap().values,
+        [r#""permission denied""#]
+    );
+    assert_eq!(
+        worker.eval(r#"(yinz-command "echo")"#).unwrap().values,
+        [r#""echo""#]
+    );
+    assert_eq!(worker.process_id(), pid);
     worker.eval("(define (load config) (set! x (hash-ref config \"x\"))) (define (update event) #t) (define (render rows columns) (display x))").unwrap();
     worker.load(json!({"x": 12})).unwrap();
     assert!(worker.update(json!({})).unwrap());
@@ -418,6 +437,7 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
     let root = crate::modules::SourceRoot::file(&directory.path().join("main.scm"), None).unwrap();
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
     worker.set_source_root(root);
+    let pid = worker.process_id();
     assert_eq!(
         worker
             .eval("(require \"./helpers/value.scm\") answer")
@@ -458,6 +478,40 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
     assert!(worker
         .eval("(yinz-plugin-resolve \"../escape.scm\")")
         .is_err());
+    let diagnostic = "module path needs an explicit .scm, .ss or .sld extension";
+    assert_eq!(
+        worker.eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-plugin-resolve "./constant.txt"))"#).unwrap().values,
+        [format!(r#""{diagnostic}""#)]
+    );
+    assert_eq!(
+        worker
+            .eval(r#"(yinz-plugin-resolve "./constant.scm")"#)
+            .unwrap()
+            .values,
+        [format!(
+            r#""{}""#,
+            worker.value("sibling-location").unwrap().as_str().unwrap()
+        )]
+    );
+    assert_eq!(worker.process_id(), pid);
+
+    let error = worker
+        .eval(r#"(require "./constant.txt") (error "body ran")"#)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(r#"resolve "./constant.txt" from yinz-module:main.scm: {diagnostic}"#)
+    );
+    assert_eq!(
+        worker
+            .eval(r#"(require "./helpers/value.scm") answer"#)
+            .unwrap()
+            .values
+            .last()
+            .unwrap(),
+        "42"
+    );
+    assert_eq!(worker.process_id(), pid);
 }
 
 #[test]
@@ -528,20 +582,44 @@ fn oversized_host_replies_and_requests_do_not_desynchronize_the_worker() {
         Ok(serde_json::Value::String("\0".repeat(super::MAX_FRAME / 6)))
     })
     .unwrap();
-    let failure = worker
-        .eval("(yinz-command \"GetYinzVersion\")")
-        .unwrap_err();
-    assert!(
-        failure
-            .to_string()
-            .contains("host reply exceeds worker transport limit"),
-        "{failure:#}"
+    let pid = worker.process_id();
+    let result = worker
+        .eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "GetYinzVersion"))"#)
+        .unwrap();
+    assert_eq!(
+        result.values,
+        [
+            r#""host reply exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB""#
+        ]
     );
     assert_eq!(worker.eval("(+ 20 22)").unwrap().values, ["42"]);
-    assert!(worker
+    assert_eq!(worker.process_id(), pid);
+    let failure = worker
         .load(serde_json::Value::String("\0".repeat(super::MAX_FRAME / 6)))
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        format!("{failure:#}"),
+        "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
+    );
     assert_eq!(worker.eval("(+ 40 2)").unwrap().values, ["42"]);
+    assert_eq!(worker.process_id(), pid);
+}
+
+#[test]
+fn oversized_finished_render_falls_back_and_preserves_worker() {
+    let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
+    worker.eval(super::server::tests::RENDER_SETUP).unwrap();
+    let pid = worker.process_id();
+    // Each NUL takes six JSON bytes, so the render fits Steel's text bound
+    // while the 31-byte Finished/Ok/Text envelope puts it over the wire cap.
+    let failure = worker.render(24, 80).unwrap_err();
+    assert_eq!(failure.to_string(), "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB");
+    assert_eq!(worker.value("renders").unwrap(), 1);
+    worker
+        .eval(r#"(define (render rows columns) "small frame")"#)
+        .unwrap();
+    assert_eq!(worker.render(24, 80).unwrap(), "small frame");
+    assert_eq!(worker.process_id(), pid);
 }
 
 #[test]
