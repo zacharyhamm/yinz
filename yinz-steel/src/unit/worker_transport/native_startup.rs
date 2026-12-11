@@ -175,6 +175,8 @@ pub(super) fn entry_controls(good: &Inputs) {
     }
 }
 
+type Failure = Box<dyn std::any::Any + Send>;
+
 #[derive(Default)]
 pub(super) struct State {
     pub policy: bootstrap::Policy,
@@ -183,8 +185,8 @@ pub(super) struct State {
     pub receipts: Option<(Vec<bootstrap::Receipt>, Arc<File>, Arc<File>)>,
     pub grants: Vec<Value>,
     events: Vec<(&'static str, u64)>,
-    failure: Option<Box<dyn std::any::Any + Send>>,
-    secondary: usize,
+    failure: Option<Failure>,
+    secondary: Vec<Failure>,
     abort: bool,
     evaluator: bool,
     handoff: bool,
@@ -308,13 +310,13 @@ impl Run {
             s.events.push(("cancel", now() - self.origin));
         }
     }
-    fn fail(&self, payload: Box<dyn std::any::Any + Send>) {
+    fn fail(&self, payload: Failure) {
         let mut s = self.state.lock();
         if s.failure.is_none() {
             s.policy.cancelled = true;
             s.failure = Some(payload)
         } else {
-            s.secondary += 1;
+            s.secondary.push(payload);
         }
     }
     fn attempt(&self, action: impl FnOnce()) {
@@ -594,7 +596,7 @@ use yinz_plugin_protocol::frame::FrameCodec;
 
 enum Outcome {
     Error(anyhow::Error),
-    Panic(UnpublishedPanic),
+    Panic(Box<UnpublishedPanic>),
     Cancelled,
 }
 
@@ -638,7 +640,7 @@ impl Outcome {
 
 fn owner(
     run: &Run,
-    command: Command,
+    spawn: impl FnOnce(&mut Launch) -> Result<WorkerRuntime>,
     held: Vec<File>,
     control: File,
     ack: File,
@@ -656,22 +658,24 @@ fn owner(
     // Keep the diagnostic writer and the result channel alive until the
     // initiating failure is latched. EOF must not win that race.
     run.attempt(|| {
-        let outcome = construct(run, command, &mut launch);
+        let outcome = construct(run, spawn, &mut launch);
         if !run.kind.early_report() {
             tx.send(outcome).unwrap();
         }
     });
 }
 
-fn construct(run: &Run, command: Command, launch: &mut Launch) -> Outcome {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        WorkerRuntime::spawn(command, Box::new(Ok), true, Some(launch))
-    }));
+fn construct(
+    run: &Run,
+    spawn: impl FnOnce(&mut Launch) -> Result<WorkerRuntime>,
+    launch: &mut Launch,
+) -> Outcome {
+    let result = catch_unwind(AssertUnwindSafe(|| spawn(launch)));
     let outcome = match result {
         Ok(Ok(_)) => panic!("unexpected Ready"),
         Ok(Err(error)) => Outcome::Error(error),
         Err(payload) => match payload.downcast::<UnpublishedPanic>() {
-            Ok(p) => Outcome::Panic(*p),
+            Ok(p) => Outcome::Panic(p),
             Err(other) => resume_unwind(other),
         },
     };
@@ -681,16 +685,22 @@ fn construct(run: &Run, command: Command, launch: &mut Launch) -> Outcome {
     // A failed spawn can have no child and therefore no wait. Validate
     // the constructor first, retaining its full error chain even if the
     // expected errno matches but the independent wait evidence is absent.
+    let mut validated = false;
     let checked = catch_unwind(AssertUnwindSafe(|| {
         let result = outcome.check(run);
+        validated = true;
         verify_cleanup(run, launch);
         result
     }));
     let result = match checked {
         Ok(result) => result,
         Err(failure) => {
-            if let Outcome::Error(error) = outcome {
-                run.fail(Box::new(error));
+            // Latch the original before the owner's attempt records the
+            // cleanup panic. A failed token check must still surface itself.
+            match outcome {
+                Outcome::Error(error) => run.fail(Box::new(error)),
+                Outcome::Panic(payload) if validated => run.fail(payload),
+                _ => {},
             }
             resume_unwind(failure);
         },
@@ -715,7 +725,7 @@ fn verify_cleanup(run: &Run, launch: &mut Launch) {
             "selector":-pid,"group":0,"direct":if direct{"ok"}else{"ESRCH"},"cached":cached});
         run.mark("disposed");
     } else {
-        assert!(!run.kind.child());
+        assert!(!run.kind.child(), "missing startup guard");
         let pid = run.state.lock().pid;
         let at = launch.trace.refused(pid);
         launch.held.clear();
@@ -866,6 +876,7 @@ impl Helper {
 
 struct Setup {
     spawn_owner: SpawnHelper,
+    spawn_worker: fn(Command, &mut Launch) -> Result<WorkerRuntime>,
     command: Command,
     driver: bootstrap::Controller,
     finish: Arc<File>,
@@ -918,6 +929,9 @@ fn prepare(run: &Run, binary: &Path) -> Setup {
     held.extend([input, output, null, wire]);
     Setup {
         spawn_owner: spawn_helper,
+        spawn_worker: |command, launch| {
+            WorkerRuntime::spawn(command, Box::new(Ok), true, Some(launch))
+        },
         command,
         driver,
         finish,
@@ -930,6 +944,7 @@ fn prepare(run: &Run, binary: &Path) -> Setup {
 fn supervise(run: &Run, setup: Setup) {
     let Setup {
         spawn_owner,
+        spawn_worker,
         command,
         driver,
         finish,
@@ -957,7 +972,14 @@ fn supervise(run: &Run, setup: Setup) {
             |r, (driver, rx, tx)| controller(r, driver, rx, tx),
         );
         launch_thread.start(run, "owner_exit", spawn_owner, owner_tx, move |r, tx| {
-            owner(r, command, held, control, ack, tx);
+            owner(
+                r,
+                |launch| spawn_worker(command, launch),
+                held,
+                control,
+                ack,
+                tx,
+            );
         });
         run.event(
             "sent",
@@ -1063,7 +1085,7 @@ pub(super) fn run(input: &Inputs, kind: Kind) {
     temp.close().unwrap();
     assert!(run.pin.current());
     let s = run.state.lock();
-    assert_eq!(s.secondary, 0);
+    assert!(s.secondary.is_empty());
     assert!(s.sent.is_some() && s.consumed && s.policy.cancelled && !s.handoff);
     let events = s
         .events
@@ -1076,7 +1098,7 @@ pub(super) fn run(input: &Inputs, kind: Kind) {
         "origin":run.origin,"nonce":run.nonce,"pid":s.pid,"parent":run.parent,"inherited":run.group,
         "grants":s.grants,"challenge":s.challenge,"wait":s.wait,"events":events,
         "expected":expected_result(kind),"result":s.result,"report":[s.sent,s.delivered],
-        "unwind":if s.abort {json!([*run.observer,recovered,s.secondary])}else{Value::Null},
+        "unwind":if s.abort {json!([*run.observer,recovered,s.secondary.len()])}else{Value::Null},
         "launch_end":s.launch_end,"owner_thread":s.owner_thread,"evaluator":s.evaluator,"handoff":s.handoff,
         "limits":[run.pre()-run.origin,run.at(15)-run.origin,run.result_limit()-run.origin,run.cutoff()-run.origin,run.cleanup()-run.origin],
         "ns":now()-run.origin});
@@ -1127,7 +1149,7 @@ pub(super) fn controls() {
         Some(libc::EAGAIN)
     );
     let state = run.state.lock();
-    assert!(state.abort && state.policy.cancelled && state.secondary == 0);
+    assert!(state.abort && state.policy.cancelled && state.secondary.is_empty());
     assert!(state.reserved.is_none() && state.pid == 0 && state.wait.is_null());
     assert!(!state.has("spawn") && !state.has("owner_exit") && !state.has("owner_join"));
     for event in [
@@ -1140,6 +1162,40 @@ pub(super) fn controls() {
     ] {
         assert!(state.has(event), "missing {event}");
     }
+    drop(state);
+
+    // Inject the typed panic before spawn. Its token is valid, but there is
+    // deliberately no Process guard for the independent cleanup check.
+    let run = Run::new(now(), Unpublished, pin.clone());
+    let mut setup = prepare(&run, &run.pin.path);
+    setup.spawn_worker =
+        |_, launch| std::panic::panic_any(UnpublishedPanic(launch.run.token.clone()));
+    let failure = catch_unwind(AssertUnwindSafe(|| supervise(&run, setup))).unwrap_err();
+    let original = failure.downcast::<UnpublishedPanic>().unwrap();
+    assert!(Arc::ptr_eq(&original.0, &run.token));
+    let state = run.state.lock();
+    assert!(state.abort && state.policy.cancelled && state.reserved.is_none());
+    assert!(!state.has("spawn") && state.pid == 0 && state.wait.is_null());
+    assert!(state.result.is_none() && state.sent.is_none());
+    for event in ["controller_join", "owner_join", "caller_join"] {
+        assert!(state.has(event), "missing {event}");
+    }
+    // The observer's aborted wait for the final report and the owner's
+    // cleanup assertion can be recorded in either order.
+    let diagnostics = state
+        .secondary
+        .iter()
+        .map(|p| {
+            p.downcast_ref::<&str>()
+                .copied()
+                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                .expect("unexpected secondary panic")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(diagnostics.contains(&"missing startup guard"));
+    assert!(diagnostics.contains(&"failed or late sent"));
+    assert!(now() <= run.cleanup());
     drop(state);
 
     // An embedded NUL is rejected by std before a child can exist. Exercise
