@@ -723,13 +723,17 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
             }
         }
     }
-    ensure!(
-        one(text, "Starting ")?.starts_with("1 test across 1 binary")
-            && one(text, "Summary ")?
-                .split_once(']')
-                .is_some_and(|(_, s)| s.trim().split(',').next() == Some("1 test run: 1 passed")),
-        "expected one pass"
-    );
+    let start = one(text, "Starting ")?;
+    let summary = one(text, "Summary ")?;
+    if !startup {
+        ensure!(
+            start.starts_with("1 test across 1 binary")
+                && summary.split_once(']').is_some_and(
+                    |(_, s)| s.trim().split(',').next() == Some("1 test run: 1 passed")
+                ),
+            "expected one pass"
+        );
+    }
     ensure!(
         !text.lines().any(|l| {
             let l = l.trim_start();
@@ -738,11 +742,18 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
         "multiple attempts"
     );
     if startup {
-        let start = one(text, "Starting ")?;
-        let summary = one(text, "Summary [")?;
         let (seconds, counts) = summary
+            .strip_prefix('[')
+            .context("startup summary time")?
             .split_once("s] 1 test run: 1 passed")
             .context("startup summary")?;
+        // Nextest annotates the single pass after the 15 s slow period.
+        // Waiting for the real 30 s constructor deadline crosses it twice.
+        let counts = if case == "worker::client::tests::worker_startup_before_ready" {
+            counts.strip_prefix(" (1 slow)").unwrap_or(counts)
+        } else {
+            counts
+        };
         let skipped = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         let extra = start
             .strip_prefix("1 test across 1 binary")

@@ -600,6 +600,12 @@ fn steel_startup_verdict_checks_each_case_and_limits() {
         let time = format!("{seconds}.000");
         let good = log(&record, &time);
         check(&good).unwrap();
+        let slow=good.replace("1 binary","1 binary (346 tests skipped)")
+            .replace("PASS [",&format!("SLOW [> 15.000s] yinz-steel {case}\nSLOW [> 30.000s] yinz-steel {case}\nPASS ["))
+            .replace("Summary [ 1.000s] 1 test run: 1 passed","Summary [  31.013s] 1 test run: 1 passed (1 slow), 346 skipped");
+        assert_eq!(check(&slow).is_ok(), i == 12);
+        assert!(check(&slow.replace("(1 slow)", "(2 slow)")).is_err());
+        assert!(check(&slow.replace("346 skipped", "345 skipped")).is_err());
         check(&log(&record, &format!("{}.999", seconds - 1))).unwrap();
         check(&log(&record, &format!("{}.999", seconds + 5))).unwrap();
         for bad in [
