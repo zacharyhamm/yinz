@@ -516,10 +516,19 @@ enum SignalStep {
     FinalGroup,
 }
 
+#[cfg_attr(feature = "test-support", inline(never))]
 fn native_signal(selector: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // The caller holds wait authority for the positive Child PID and has
     // validated the selector. In unit tests the fixture also guards this call.
     syscall(unsafe { libc::kill(selector, signal) }).map(|_| ())
+}
+
+/// Verify executable-local signal interception through the retirement call path.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn probe_signal_binding() -> io::Result<()> {
+    // Signal zero only queries the calling process if there is no interposer.
+    native_signal(unsafe { libc::getpid() }, 0)
 }
 
 #[derive(Clone, Copy, Debug)]

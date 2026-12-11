@@ -38,3 +38,8 @@ path = "src/unit/reply_models_api.rs"
 name = "supervisor_api"
 path = "src/unit/supervisor_api.rs"
 required-features = ["process-supervisor"]
+
+[[test]]
+name = "supervisor_native"
+path = "src/unit/supervisor_native.rs"
+required-features = ["process-supervisor", "test-support"]
