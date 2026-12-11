@@ -296,11 +296,24 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     let _dir = sh.push_dir(crate::project_root());
     let cargo = crate::cargo().unwrap();
     let root = "yinz-plugin-protocol";
-    let tree = dependency_tree_command(&sh, &cargo, root, "normal,build,dev")
-        .read()
-        .context("Failed to resolve the yinz-plugin-protocol dependency graph")
+    for (mode, flags) in [
+        ("default features", &[][..]),
+        ("no default features", &["--no-default-features"][..]),
+    ] {
+        let tree = dependency_tree_command(&sh, &cargo, root, "normal,build,dev")
+            .arg("--offline")
+            .args(flags)
+            .read()
+            .with_context(|| format!("Failed to resolve the {root} dependency graph with {mode}"))
+            .unwrap();
+        validate_resolved_graph(
+            root,
+            &tree,
+            &format!("engine-free dependency graph with {mode}"),
+            ENGINES,
+        )
         .unwrap();
-    validate_resolved_graph(root, &tree, "engine-free dependency graph", ENGINES).unwrap();
+    }
 }
 
 #[test]

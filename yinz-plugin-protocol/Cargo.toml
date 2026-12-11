@@ -10,8 +10,13 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 yinz-types = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+
+[[test]]
+name = "frame_api"
+path = "src/unit/frame_api.rs"

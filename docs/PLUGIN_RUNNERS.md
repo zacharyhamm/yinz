@@ -96,17 +96,24 @@ Applied in [Runners](#runners).
 
 ## Wire format
 
-*Today* the Steel worker exchanges frames over stdin and stdout. A frame is a
-4-byte big-endian length followed by that many bytes of JSON
-(`yinz-steel/src/worker/protocol.rs`). The worker's limits are a 96 MiB frame,
-64 KiB of kept stderr and a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
+The shared `yinz_plugin_protocol::frame` module provides checked header and
+total-size operations for incremental receivers, blocking byte and JSON I/O,
+and bounded JSON encoding. The process supervisor (#512) and Steel transport
+migration (#515) will consume this API.
+
+Today the Steel worker exchanges JSON frames over stdin and stdout. Its
+message tags and private framing live in `yinz-steel/src/worker/protocol.rs`.
+The worker accepts up to 100,663,296 bytes (96 MiB) of encoded JSON payload.
+The separate 4-byte header brings the maximum complete frame to 100,663,300
+bytes. The worker keeps up to 64 KiB of stderr and uses a 30 s call deadline
+(`yinz-steel/src/worker/mod.rs`).
 
 | Rule | Status |
 |---|---|
 | A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. | **Decision** |
 | stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
 | Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
-| Limits are values the host advertises in `Hello`. v1 defaults are today's values: maximum frame 96 MiB, stderr bound 64 KiB, call deadline 30 s. A runner must not send a frame larger than the advertised maximum; the host treats one as a failed call. | **Decision** |
+| Limits are values the host advertises in `Hello`. The v1 defaults are a 96 MiB payload cap, 64 KiB stderr bound and 30 s call deadline. The host fails the call if a runner exceeds the advertised payload cap. | **Decision** |
 | Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
 | Exact JSON encoding of each frame (tagging, field case) comes from the typed schema. The field names in this document are normative. | **Open** (default: serde externally tagged enums, as today; settled by #399) |
 
@@ -227,8 +234,8 @@ actual arrays at wildcards.
 The bare codecs have an inclusive 64 MiB decoded byte budget per event or
 success reply, including legacy arrays. A Git reply has 64 MiB per field.
 Steel separately charges all incoming binary fields against one 64 MiB
-aggregate budget. `FsRead` produces at most 8 MiB, and the worker limits a
-frame to 96 MiB of encoded JSON.
+aggregate budget. `FsRead` produces at most 8 MiB, and the worker limits each
+frame payload to 96 MiB of encoded JSON.
 
 The host uses the event writer for parent updates, named workers and replies
 drained during unload. Steel retains its existing Scheme hashes, lists and

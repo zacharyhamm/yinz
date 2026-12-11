@@ -1,10 +1,11 @@
-//! Wire codecs and compact byte positions for bare Yinz plugin commands, events and replies.
+//! Runner framing, bare plugin message codecs and compact byte positions.
 
 mod binary_data;
 mod command;
 mod command_validation;
 mod encode;
 mod event;
+pub mod frame;
 mod positions;
 mod reply;
 
