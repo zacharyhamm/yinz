@@ -2584,13 +2584,23 @@ impl Drop for RestrictedMode {
     }
 }
 
-fn permission_scratch() -> TempDir {
-    // Permission fixtures must stay outside xtask's shared TMPDIR and test-run registry.
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
-    tempfile::Builder::new()
-        .prefix("manifest-path-permissions-")
-        .tempdir_in(target)
-        .unwrap()
+#[path = "plugin_manifest_permissions.rs"]
+mod permissions;
+use permissions::{permission_scratch, Kind, Owner, COMPONENT, DEPTH};
+
+#[test]
+fn permission_recovery() {
+    isolated("permission_recovery", permissions::recovery);
+}
+
+#[test]
+fn permission_refusal() {
+    isolated("permission_refusal", permissions::refusal);
+}
+
+#[test]
+fn permission_native_opens() {
+    isolated("permission_native_opens", permissions::native_opens);
 }
 
 fn read_denied(result: Result<OwnedFd, i32>) -> bool {
@@ -2602,14 +2612,13 @@ fn read_denied(result: Result<OwnedFd, i32>) -> bool {
 }
 
 fn denied_search() -> bool {
-    let dir = permission_scratch();
+    let dir = permission_scratch(Kind::Denied);
     let target = dir.path().join("denied");
-    fs::create_dir(&target).unwrap();
     let anchor = File::open(dir.path()).unwrap();
     let fd = anchor.as_raw_fd();
     let saved = fs::metadata(&target).unwrap().mode();
     let operand = c"./denied/missing";
-    let mut restriction = RestrictedMode::new(File::open(&target).unwrap(), 0o600);
+    let mut restriction = dir.restrict(File::open(&target).unwrap(), 0o600);
     let denied = match witness_stat(fd, Some(operand), 0) {
         Err(libc::EACCES) => {
             original_error(&anchor, Entrypoint, operand, libc::EACCES);
@@ -2627,15 +2636,13 @@ fn denied_search() -> bool {
 }
 
 fn search_only_forward(census: &Census) -> bool {
-    let dir = permission_scratch();
+    let dir = permission_scratch(Kind::Search);
     let target = dir.path().join("search-only");
-    fs::create_dir(&target).unwrap();
-    File::create(target.join("plugin.py")).unwrap();
     let anchor = File::open(dir.path()).unwrap();
     let fd = anchor.as_raw_fd();
     let base = held(fd);
     let saved = fs::metadata(&target).unwrap().mode();
-    let mut restriction = RestrictedMode::new(File::open(&target).unwrap(), 0o100);
+    let mut restriction = dir.restrict(File::open(&target).unwrap(), 0o100);
     let denied = read_denied(open_at(
         fd,
         c"search-only",
@@ -2681,20 +2688,25 @@ fn search_only_forward(census: &Census) -> bool {
 }
 
 fn unreadable_terminal(census: &Census) -> bool {
-    let component = c"ordinary-directory-with-a-long-name-0123456789abcdefgh";
-    let depth = libc::PATH_MAX as usize / (component.to_bytes().len() + 1) + 2;
-    let fixture = DeepFixture::build(permission_scratch(), depth, component);
-    let fd = fixture.leaf.as_raw_fd();
+    let fixture = permission_scratch(Kind::Deep);
+    let leaf = fixture.leaf();
+    let fd = leaf.as_raw_fd();
     let base = held(fd);
     let file = File::from(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW).unwrap());
     let saved = file.metadata().unwrap().mode();
-    let mut restriction = RestrictedMode::new(file, 0);
+    let mut restriction = fixture.restrict(file, 0);
     let expected = metadata(&restriction.file.metadata().unwrap());
-    let denied = read_denied(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW));
+    let witness = || {
+        assert_eq!(held(fd), base);
+        assert_eq!(restriction.file.metadata().unwrap().mode() & 0o7777, 0);
+        assert_eq!(witness_stat(fd, Some(c"plugin.py"), NOFOLLOW), Ok(expected));
+        read_denied(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW))
+    };
+    let denied = witness();
 
-    let mut absolute = fs::canonicalize(&fixture.root).unwrap();
-    for _ in 0..depth {
-        absolute.push(OsStr::from_bytes(component.to_bytes()));
+    let mut absolute = fs::canonicalize(fixture.path()).unwrap();
+    for _ in 0..DEPTH {
+        absolute.push(OsStr::from_bytes(COMPONENT.to_bytes()));
     }
     absolute.push("plugin.py");
     let absolute = cstr(absolute.as_os_str().as_bytes());
@@ -2706,8 +2718,9 @@ fn unreadable_terminal(census: &Census) -> bool {
     assert_eq!(witness_stat(fd, Some(c"./plugin.py"), 0), Ok(expected));
     assert_eq!(witness_stat(fd, Some(c"plugin.py"), NOFOLLOW), Ok(expected));
 
-    let mut trace = Trace::new(&fixture.leaf);
-    let outcome = trace.run(&fixture.leaf, Command, c"./plugin.py");
+    assert_eq!(witness(), denied);
+    let mut trace = Trace::new(&leaf);
+    let outcome = trace.run(&leaf, Command, c"./plugin.py");
     let parent = regular(outcome, expected, c"plugin.py", &[]);
     assert_eq!(parent.as_fd().as_raw_fd(), fd);
     trace.original(c"./plugin.py", Observation::Metadata(expected));
@@ -2715,10 +2728,23 @@ fn unreadable_terminal(census: &Census) -> bool {
     verify_terminal(&trace.attempts[2], fd, c"plugin.py", expected);
     drop(parent);
     assert_eq!(held(fd), base);
-    let confirmed = Case::new(census, &fixture.leaf, &fixture.leaf, "./plugin.py").control();
+    assert_eq!(witness(), denied);
+    let confirmed = Case::new(census, &leaf, &leaf, "./plugin.py").control();
     assert_eq!(confirmed.confirmed().original.named, expected);
     assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
+    for event in &confirmed.events {
+        if let Some(attempt) = &event.attempt {
+            assert!(
+                !matches!(&attempt.request.call, CallRecord::OpenAt(name, _) if name.as_c_str() == c"plugin.py" || name.as_c_str() == c"./plugin.py")
+            );
+            if event.site.operation == Op::TerminalNamedStat {
+                assert_eq!(event.site.name.as_deref(), Some(c"plugin.py"));
+                attempt.genuine(Observation::Metadata(expected));
+            }
+        }
+    }
     drop(confirmed);
+    assert_eq!(witness(), denied);
     restriction.restore().unwrap();
     assert_eq!(restriction.file.metadata().unwrap().mode(), saved);
     drop(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW).unwrap());
@@ -2727,12 +2753,13 @@ fn unreadable_terminal(census: &Census) -> bool {
         "overlong absolute fixture: {} bytes returned ENAMETOOLONG",
         absolute.to_bytes().len()
     );
-    drop(fixture);
+    drop(leaf);
+    fixture.close().unwrap();
     denied
 }
 
-fn leave_early(file: &File) -> io::Result<()> {
-    let _restriction = RestrictedMode::new(file.try_clone()?, 0);
+fn leave_early(owner: &Owner, file: &File) -> io::Result<()> {
+    let _restriction = owner.restrict(file.try_clone()?, 0);
     Err(io::Error::other("forced fixture exit"))
 }
 
@@ -2742,12 +2769,12 @@ fn portable_permissions() {
 }
 
 fn permission_controls(census: Census) {
-    let scratch = permission_scratch();
+    let scratch = permission_scratch(Kind::Early);
     let sample = scratch.path().join("restore-on-error");
-    let file = File::create(&sample).unwrap();
+    let file = File::open(&sample).unwrap();
     let saved = file.metadata().unwrap().mode();
     assert_eq!(
-        leave_early(&file).unwrap_err().to_string(),
+        leave_early(&scratch, &file).unwrap_err().to_string(),
         "forced fixture exit"
     );
     assert_eq!(fs::metadata(sample).unwrap().mode(), saved);
@@ -5464,17 +5491,14 @@ fn confirmation_native_readdir_errno() {
 }
 
 fn unreadable_ancestor(census: &Census) -> bool {
-    let scratch = permission_scratch();
+    let scratch = permission_scratch(Kind::Ancestor);
     let ancestor = scratch.path().join("repo/team");
     let nested = ancestor.join("nested");
     let outside = scratch.path().join("unrelated");
-    fs::create_dir_all(&nested).unwrap();
-    fs::create_dir(&outside).unwrap();
-    File::create(nested.join("plugin.py")).unwrap();
     let base = File::open(nested).unwrap();
     let git = File::open(scratch.path().join("repo")).unwrap();
     let other = File::open(outside).unwrap();
-    let mut guard = RestrictedMode::new(File::open(&ancestor).unwrap(), 0o100);
+    let mut guard = scratch.restrict(File::open(&ancestor).unwrap(), 0o100);
     let readable = || {
         open_at(
             guard.file.as_raw_fd(),
