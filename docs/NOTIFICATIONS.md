@@ -76,9 +76,11 @@ are null when unavailable. Notifications emitted by the policy itself bypass
 interception while remaining observable. Observers should use origin metadata
 to avoid reacting to their own notifications.
 
-`ListNotifications` retains its original `id`, `message`, and
-`received_at_unix_ms` fields and oldest-first ordering. Its additive `outcome`
-field carries the full resolution, including original metadata. History includes
+`ListNotifications` returns a bare list in oldest-first order. Current entries
+always include `id`, `message`, `received_at_unix_ms`, and `outcome`. The
+outcome is explicit null or the full resolution, including original metadata.
+The typed reader accepts historical three-key entries and defaults their
+outcome to none. History includes
 desktop and suppressed notifications; `message` joins final title and body with
 `": "`. Both notification browsers show the source and suppression status.
 History activation preserves the originating pane and plugin callback. Suppressed

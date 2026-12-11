@@ -16,14 +16,16 @@ The notation describes data, not executable plugin source:
 - `A | B` permits either shape. Quoted strings are literal enum values.
 - `CommandArgs` maps each command name to its payload. `undefined` means a unit
   command: pass the name as a string. Other commands use `(hash name payload)`.
-- `CommandReplies` lists synchronous query results. Other commands return
-  `json-null` or deliver a later event. Host errors raise Scheme errors.
+- `CommandReplies` lists synchronous success shapes. Commands outside the table
+  acknowledge with bare `json-null`. Some, including `ListClients` and
+  `TestPlugin`, deliver their data later by event. Host errors raise Scheme errors.
 - `EventPayloads` maps event names to payloads. Unit events are strings; other
   events are single-key hashes, such as `(hash "Timer" 0.0)`.
 
 These definitions retain the host field names and tuple positions. The Rust wire
-models in `yinz-plugin-types` (`data::PluginCommand` and `data::Event`) remain
-authoritative when adding or changing a command.
+models in `yinz-plugin-types` define commands and events. The exhaustive
+`yinz_plugin_protocol::reply_model` table selects the Rust success model for
+each `CommandType`.
 
 `GetCellPixelSize` reports the acting client's terminal cell width and height in
 pixels, or `null` until a valid report is available. It requires no permission.
@@ -244,12 +246,12 @@ interface CommandArgs {
 
 interface CommandReplies {
   CheckPlugin: PluginCheckReport;
-  GetPluginIds: PluginIds; GetCellPixelSize: { width: Integer; height: Integer } | null; GetClientTimezone: string | null; GetPluginIdsForUrl: number[]; GetPluginInfo: PluginInfo | null; Pick: { options: PickOptions; cwd: string } | null; GetPluginIdsForUrlWithConfiguration: number[]; GetYinzVersion: string; GetUserPluginDir: string | null; GetLayoutDir: string | null;
+  GetPluginIds: PluginIds; GetCellPixelSize: { width: Integer; height: Integer } | null; GetClientTimezone: string | null; GetPluginIdsForUrl: number[]; GetPluginInfo: PluginInfo | null; Pick: { options: PickOptions; cwd: string } | null; GetPluginIdsForUrlWithConfiguration: number[]; GetYinzVersion: string; GetUserPluginDir: string; GetLayoutDir: string;
   GetLocalUtcOffset: number | null; GetLocalTime: string; GetSessionEnvironmentVariables: StringMap; GetPluginAliasConfiguration: StringMap;
   SetPaneMetadata: boolean; RemovePaneMetadata: boolean;
   GetFocusedPaneInfo: {tab_id: number; pane_id: PaneId}; GetPaneInfo: PaneInfo | null; GetTabInfo: TabInfo | null;
-  GetPaneCwd: string | null; GetPanePid: number | null; GetPaneRunningCommand: string[] | null; GetPaneGitProbe: PaneGitProbe | null;
-  GetPaneScrollback: PaneContents; GetDisconnectTargets: number[]; GetSessionList: SessionListSnapshot; CurrentSessionLastSavedTime: Integer | null;
+  GetPaneCwd: string; GetPanePid: number; GetPaneRunningCommand: string[]; GetPaneGitProbe: PaneGitProbe | null;
+  GetPaneScrollback: PaneContents | null; GetDisconnectTargets: number[]; GetSessionList: SessionListSnapshot; CurrentSessionLastSavedTime: Integer | null;
   SaveSession: boolean; DumpLayout: string; DumpSessionLayout: {layout: string; metadata: LayoutMetadata | null};
   ParseLayout: LayoutMetadata; SaveLayout: boolean; DeleteLayout: boolean; RenameLayout: boolean; EditLayout: boolean;
   ShowFloatingPanes: boolean; HideFloatingPanes: boolean; DeleteDeadSessionAndReply: boolean; DeleteAllDeadSessionsAndReply: boolean; KillSessionsAndReply: boolean;
@@ -266,17 +268,18 @@ interface CommandReplies {
   OpenTerminalPaneInPlaceOfPaneId: TerminalPaneId | null; OpenEditPaneInPlaceOfPaneId: TerminalPaneId | null;
   OpenCommandPane: TerminalPaneId | null; OpenCommandPaneFloating: TerminalPaneId | null; OpenCommandPaneInPlace: TerminalPaneId | null; OpenCommandPaneBackground: TerminalPaneId | null;
   PaneTabs: PaneTabsInfo | null;
-  CreateMultipane: MultipaneInfo; UpdateMultipane: MultipaneInfo; ReplaceMultipaneChild: MultipaneInfo;
+  CreateMultipane: MultipaneInfo | null; UpdateMultipane: MultipaneInfo; ReplaceMultipaneChild: MultipaneInfo | null;
   OpenCommandPaneNearPlugin: TerminalPaneId | null; OpenCommandPaneOverlay: TerminalPaneId | null; OpenCommandPaneFloatingNearPlugin: TerminalPaneId | null;
   OpenCommandPaneInPlaceOfPlugin: TerminalPaneId | null; OpenCommandPaneInPlaceOfPaneId: TerminalPaneId | null; OpenPluginPaneFloating: PluginPaneId | null;
   OpenPluginPaneInPlaceOfPaneId: PluginPaneId;
   RegisterAgentProvider: AgentProvider[]; GetAgentProviders: AgentProvider[];
   OpenCommandPaneInGitCheckoutNearPlugin: TerminalPaneId; SpawnAgent: SpawnedAgent;
   RestartAgentPane: {pane_id: TerminalPaneId; session_id: string | null; command: [string, ...string[]]};
-  OpenCommandPaneInNewTab: PaneInNewTab; OpenPluginPaneInNewTab: PaneInNewTab; OpenEditorPaneInNewTab: PaneInNewTab;
+  OpenCommandPaneInNewTab: PaneInNewTab | null; OpenPluginPaneInNewTab: PaneInNewTab; OpenEditorPaneInNewTab: PaneInNewTab;
   InspectConfiguration: ConfigurationSnapshot; EditConfiguration: ConfigurationSnapshot;
   GetSessionInventory: SessionInventory; SwitchSessionDestination: SessionSwitchReply;
-  ResolveProject: ResolvedProject | null;
+  RegisterProjectProvider: ProjectProvider[]; GetProjectProviders: ProjectProvider[];
+  ResolveProject: ResolvedProject | null; ValidateProjectMatch: ValidatedProjectMatch; PublishProjectLocations: null;
   ReadPluginLog: string; ProjectConfigRead: ProjectConfigSnapshot; ProjectConfigWrite: ProjectConfigSnapshot;
   FsRead: Bytes; FsList: FsEntry[]; FsMetadata: FileMetadata | null;
   FsWrite: boolean; FsRemove: boolean; FsCreateDir: boolean; FsRename: boolean;
@@ -328,6 +331,8 @@ interface ConnectToSession {name: string | null; tab_position: number | null; pa
 type GitCheckout = 'Current' | {NewBranch: {branch: string; base: string}} | {NewWorktree: {branch: string; base: string; path: string}};
 
 interface ResolvedProject {identity: string; name: string; root: string;}
+interface ProjectProvider {id: string; priority: number; plugin_id: number; generation: Integer;}
+interface ValidatedProjectMatch {root: string; provider_identity: string; display_name: string; branch?: string;}
 
 type LayoutInfo = {BuiltIn: string} | {File: [string, LayoutMetadata]} | {Stringified: string};
 
@@ -349,7 +354,7 @@ interface FsEntry {path: string; metadata: FileMetadata | null;}
 
 interface Position {line: Integer; column: Integer;}
 
-interface CellCoordinates {x: Integer; y: Integer;}
+type CellCoordinates = [Integer, Integer];
 
 interface PaneContents {lines_above_viewport: string[]; lines_below_viewport: string[]; viewport: string[]; selected_text: {start: Position; end: Position} | null; cursor: CellCoordinates | null; last_output_ms_ago: Integer | null; is_scrolled: boolean;}
 
@@ -361,7 +366,7 @@ type PaneTabLoadState = "Unloaded" | "Loading" | "PermissionPending" | "Ready" |
 
 interface PaneTabInfo { descriptor: PaneTabDescriptor; plugin_id: number | null; terminal_id?: number | null; state: PaneTabLoadState; }
 
-interface PaneTabsInfo { id: PaneTabsId; pane_id: PaneId; tabs: PaneTabInfo[]; active: number; bar_focused: number[]; }
+interface PaneTabsInfo { overlay_group?: boolean; id: PaneTabsId; pane_id: PaneId; tabs: PaneTabInfo[]; active: number; bar_focused: number[]; }
 
 interface PaneTabsLayout { tabs: PaneTabDescriptor[]; active?: number; }
 
@@ -372,7 +377,7 @@ type PaneTabsCommand = { Mount: { pane_id: PaneId; layout: PaneTabsLayout; exist
 
 type MultipaneId = number;
 
-interface MultipaneSplit { direction: "LeftRight" | "TopBottom"; ratio: number; }
+interface MultipaneSplit { direction: "LeftRight" | "TopBottom"; ratio: number; /* 1–9999 basis points */ }
 
 type MultipaneChild = { Existing: PaneId } | { Terminal: CommandToRun } | { Plugin: { url: string; configuration: StringMap } };
 
@@ -392,11 +397,19 @@ interface PaneInfo {
   display_title?: string | null;
   title: string; exited: boolean; exit_status: number | null; is_held: boolean; restart_error: string | null;
   last_agent_session_id?: string | null;
+  program_status?: ProgramStatusView; last_hook_at_ms?: Integer | null;
   pane_x: Integer; pane_content_x: Integer; pane_y: Integer; pane_content_y: Integer;
   pane_rows: Integer; pane_content_rows: Integer; pane_columns: Integer; pane_content_columns: Integer;
   cursor_coordinates_in_pane: CellCoordinates | null; terminal_command: string | null; plugin_url: string | null;
   is_selectable: boolean; index_in_pane_group: Record<string, Integer>; default_fg: string | null; default_bg: string | null;
   cwd: string | null; host: string | null; target: PaneTarget; agent: AgentInfo | null;
+}
+
+interface ProgramStatusView {records: ProgramStatusRecord[]; current: ProgramStatusRecord | null;}
+interface ProgramStatusRecord {
+  id: string | null; state: "Idle" | "Working" | "Done" | "Blocked" | "Error";
+  kind: "Permission" | "Question" | "Auth" | null; progress: number | null;
+  app: string | null; title: string | null; msg: string | null; updated_ms: Integer;
 }
 
 interface TabGroupInfo {id: number; name: string;}
@@ -434,7 +447,7 @@ interface SessionInfo {
 
 interface SessionListSnapshot {live_sessions: SessionInfo[]; resurrectable_sessions: [string, Duration][];}
 
-interface PaneGitProbe {host: string; cwd: string; exit_code: number | null; metadata: number[]; config: number[];}
+interface PaneGitProbe {host: string; cwd: string; exit_code: number | null; metadata: Bytes; config: Bytes;}
 
 interface OrphanedPane {host_id: string; session_name: string | null; command: string; cwd: string | null; child_pid: number | null; started_at_unix: Integer; exit_status: number | null; buffered_bytes: Integer;}
 
@@ -450,7 +463,7 @@ type NotificationDecision = "Pass" | "Suppress" | {Replace: {title?: string | nu
 
 interface NotificationResolution {original: NotificationData; title: string; body: string; delivery: NotificationDelivery; suppressed: boolean; fallback_reason: string | null;}
 
-interface NotificationInfo {id: Integer; message: string; received_at_unix_ms: Integer; outcome?: NotificationResolution | null;}
+interface NotificationInfo {id: Integer; message: string; received_at_unix_ms: Integer; outcome: NotificationResolution | null;}
 
 interface PaneInNewTab {tab_id: number | null; pane_id: PaneId | null;}
 
@@ -728,11 +741,10 @@ interface PluginInfo { pluginId: number; background: boolean; pane: boolean | nu
 
 interface PickOptions {
   kind: "directory" | "file";
-  roots?: string[];
-  extensions?: string[];
-  hidden?: boolean;
-  recursive?: boolean;
-  timeoutMs?: number;
+  roots?: string[] | null;
+  extensions?: string[] | null;
+  hidden?: boolean | null;
+  timeoutMs?: number | null;
 }
 
 type PickCommand = { Start: { request_id: string; options: PickOptions } } | { Cancel: { request_id: string; timeout: boolean } } | "Request" | { Attach: { pane_id: number } } | { Complete: { result: { Ok: string | null } | { Err: string } } };
@@ -794,6 +806,178 @@ alias directory takes precedence. If `cwd` is omitted or null, relative file URL
 and foreground plugins use the calling plugin's directory; background plugins
 keep the session's default directory unless the alias specifies one.
 
+## Typed synchronous replies
+
+Pass the command and the bare success value to `decode_typed_reply`. Pass a
+matching `TypedReply` to `encode_typed_reply` to produce the bare value.
+`reply_model` exposes the selected schema, including nullability and launch
+tag restrictions. The command selects the model separately from the bare
+success value.
+
+```rust
+use yinz_plugin_protocol::{FocusedPaneInfo, TypedReply, decode_typed_reply, encode_typed_reply};
+use yinz_types::{data::{CommandType, PaneId}, internal_ids::TerminalId};
+
+let command = CommandType::GetFocusedPaneInfo;
+let reply = TypedReply::FocusedPaneInfo(FocusedPaneInfo {
+    tab_id: 42,
+    pane_id: PaneId::Terminal(TerminalId::new(17)),
+});
+let bare = serde_json::json!({"tab_id":42,"pane_id":{"Terminal":17}});
+assert_eq!(decode_typed_reply(&command, bare.clone()).unwrap(), reply);
+assert_eq!(encode_typed_reply(&command, reply).unwrap(), bare);
+```
+
+The typed decoder checks required keys, tags, arrays and tuples throughout the
+selected model. A required key with a nullable value still appears in the
+object. Open JSON leaves, such as Node arguments and properties or pane
+metadata map values, keep their supplied JSON values. The older
+`encode_reply` and `decode_reply` API still provides opaque JSON for ordinary
+replies. `has_typed_reply` continues to report only the five compact-byte
+commands listed in the [runner protocol](PLUGIN_RUNNERS.md#wire-format).
+
+### Selected reply shapes and ranges
+
+- `GetFocusedPaneInfo` uses a `u32` tab ID and a required tagged pane ID.
+  `GetPanePid` returns an `i32` using the signed representation of the
+  producer's PID bits. `GetPaneCwd` and `GetPaneRunningCommand` return a string
+  and list of strings, respectively. An unavailable layout or plugin
+  directory yields an empty string.
+- `GetLocalUtcOffset` returns signed `i32` seconds east of UTC or null.
+  `GetClientTimezone` returns the client report string or null.
+  `CurrentSessionLastSavedTime` returns elapsed milliseconds as a nullable
+  `u64`. `SaveSession` returns a boolean acknowledgment.
+- Both floating-visibility commands return true for a change and false when
+  the requested state already holds. Operation errors use the error channel.
+- `FsList` is an ordered list of named entries with a string `path` and a
+  required `metadata` key that can contain a metadata object or null.
+  `FsMetadata` returns the metadata object or bare null. `DataApply` includes
+  `per_mutation` even for an empty vector.
+- `CreateMultipane` and `ReplaceMultipaneChild` can return null on
+  post-launch readback. `UpdateMultipane` always returns the stored object on
+  success. A populated multipane uses a two-item tuple of tagged child IDs
+  and a split of `LeftRight` or `TopBottom` with an inclusive ratio of
+  1 through 9999 basis points. The same rule applies inside a pane snapshot.
+- A populated `GetCellPixelSize` requires nonzero `u32` width and height.
+  Tab IDs, tab positions, tab sizes, and projected pane counts in
+  `GetTabInfo` fit `u32`. Both rectangles in flat `GetPaneInfo` and each
+  pane-group index also fit `u32`. Visible cursors use `[x, y]` with
+  nonnegative `i64` components.
+- `GetPaneScrollback` can return bare null. An object includes
+  `last_output_ms_ago` as unsigned milliseconds or explicit null, and
+  `is_scrolled` as a boolean. Its cursor uses `[x, y]`. A populated selection
+  has named `start` and `end` objects with a signed `line` and nonnegative
+  `column`, both in `i64` range.
+- `GetSessionList` always returns an object. Its live entries use `u32`
+  client counts, the same pane and tab ranges as the direct queries, and
+  `u32` pane-map positions and tab-history IDs. A live `creation_time` and
+  the age in each `[name, age]` saved tuple use
+  `{"secs": <u64>, "nanos": 0}`. These bounds apply to the selected query.
+  The SDK writer rejects the entire pane or session snapshot if a supplied
+  pane-group index, tab history, or pane history contains two native client
+  keys with the same numeric ID. A single attachment generation projects
+  to its decimal numeric JSON object key.
+- `ListOrphanedPanes` entries include an integer `exit_status` for a known
+  exit code. Null means there is no available exit code. A running process
+  and a process killed by a signal both produce null.
+- The project-provider list commands return the registry list with
+  `id`, `priority`, and host-assigned `plugin_id` and `generation`
+  required on each entry. Registration inputs retain their existing
+  defaults. `ValidateProjectMatch` returns `root`, `provider_identity`,
+  `display_name`, and `branch` when available. `ResolveProject` returns
+  bare null for a miss, or `identity`, `name`, and a required string
+  `root` for a local match. `PublishProjectLocations` acknowledges with
+  bare null.
+
+### Compatibility on typed reads
+
+| Selected reply | Omitted key accepted by the typed reader | Current output |
+|---|---|---|
+| `GetPluginIds` | `max_session_name_bytes` defaults to none | Key with integer or null |
+| `GetPluginInfo` | `pane` defaults to none | Key with boolean or null |
+| `GetPaneInfo`, `GetSessionList.live_sessions[*].panes.panes[tab][*]` | `metadata` defaults to an empty map | Key with a map |
+| `ProjectConfigRead`, `ProjectConfigWrite` | `config.sections` defaults to an empty map | Key with a map |
+| `GetSessionInventory` | `current_server_only` defaults to false | Key with boolean |
+| `ListNotifications[*]` | `outcome` defaults to none | Key with null or named resolution |
+
+The bare inventory fallback for an unsupported client emits
+`current_server_only: true`. A successful switch returns `"Pending"`,
+`"Ready"`, `"Complete"`, or the forwarded `{"Inventory": ...}`. The tagged
+inventory includes an explicit boolean `current_server_only`.
+
+The two editor commands use `configuration::ConfigurationSnapshot`.
+Their `templates` map is required. A supplied override requires `path` and
+a nullable `node`. The reader defaults omitted `reset` to false, and the
+writer always emits its boolean. Typed Nodes in `saved`, `clients`, override
+nodes, `actions`, `action_children`, `templates`, and shared
+`project_config::Snapshot` sections can omit empty `arguments`, `properties`,
+and `children`. The writer includes all three collections, and the reader
+applies the same rule to typed children.
+
+The direct tab query and `GetSessionList` tab entries accept absent or null
+`group`, and absent or empty `other_focused_client_slots`. Each populated
+slot is null or an integer from 1 through 10. The direct and session pane
+paths accept absent or null `pane_tabs`, `multipane`, `display_title`,
+`last_agent_session_id`, and signed `last_hook_at_ms`. A populated pane-tabs
+group at either pane path or in the direct `PaneTabs` reply accepts absent or
+null slot `terminal_id` and descriptor `initial_cwd`. It also accepts absent
+or empty descriptor `metadata`, whose values are open JSON. The writer omits
+these empty collections and absent options. An omitted `overlay_group` or
+explicit false reads as false and is omitted on write. A configured group
+writes true. The pane-tabs cwd and a pane's Bubblewrap root are UTF-8 strings.
+The SDK rejects an unrepresentable native path in the entire supplied reply.
+
+A populated `agent` object on either pane path requires `kind` and `state`.
+Omitted `source` defaults to `Spawned`, omitted `wait_needs_a_person` defaults
+to false, and omitted `detail`, `waiting_on`, `cwd`, `session_id`, and
+`run_id` default to none. The writer includes these seven keys. It omits
+`wait_reason` when absent, and the reader also accepts explicit null there.
+
+A supplied pane `program_status` contains required `records` and nullable
+`current`. The empty object form `{"records":[],"current":null}` is accepted
+and omitted on write. A supplied view is an object. All eight record keys
+shown in `ProgramStatusRecord` are required. A concrete state is required for
+every record, and `updated_ms` is an unsigned `u64`. Progress is null or an
+integer from 0 through 100 on `Working` and `Blocked`. Only `Blocked` can
+carry a kind. These checks apply to current and retained records on both
+typed paths. The [OSC input](PROGRAM_STATUS.md) uses its own lowercase tags.
+
+Both agent-provider reply lists accept omitted `aliases`, `hooks`, and
+`launch` with empty collections and the default launch configuration.
+Omitted or null `restart` and `input` yield none. Within supplied objects,
+launch and restart vectors and maps default to empty, their flags to false,
+and restart `max_positionals` to zero. Input defaults to `Ctrl c`, `Enter`,
+100 milliseconds, an empty paste prefix, `["/"]`, and LF. The supported
+newline strings are LF, CR and CRLF. Hooks require `path`, `content`, and
+`marker`, and default `base` to `config` and `executable` to false. Provider
+`kind` and `executable` are required. The current writer emits the complete
+named entries, including defaults. `CheckPlugin` omits unavailable
+`formatted_source` and `pane` and writes strings when available.
+
+### Picker and binary replies
+
+For a granted `Pick`, a populated bare object is the `Pick(Request)` result
+and contains `options` and string `cwd`. The other successful Pick operations
+and a Request without an active pick use bare null. For example,
+`{"options":{"kind":"file","roots":["/work"],"extensions":null,"hidden":null,"timeoutMs":null},"cwd":"/work"}`
+is current output. The reader also accepts omission of the four nullable
+options. A supplied current root list contains exactly one nonempty,
+NUL-free path. Historical readers accept ordered nonempty multi-root lists,
+including repeats, and discard an old boolean or null `options.recursive`.
+The current writer omits that field, and `Pick(Start)` retains its strict
+input rules. `decode_pick_request_reply` and `encode_pick_request_reply` use
+the same rules as the common SDK Pick model.
+
+The five compact byte replies keep the [runner byte positions and budgets](PLUGIN_RUNNERS.md#wire-format).
+The Rust reader accepts compact markers and numeric arrays in the typed
+slots. It also accepts the documented positional envelope variants,
+including a positional Git response. Ordinary named fields remain required,
+including `next_cursor` in fetch rows and initial watch rows, `default` in
+catalog attributes, and `exit_code` in a populated Git probe. Typed data
+reply writers require finite real values. If the same payload violates an
+existing byte limit or slot rule, the byte diagnostic takes precedence.
+Steel's callback bridge converts bytes at canonical paths to bytevectors.
+
 ## Pane and agent launch replies
 
 File, terminal, and ordinary command launch replies carry a bare
@@ -839,9 +1023,18 @@ explicit nullable `session_id`. The nonempty `command` starts with the
 effective executable, followed by its arguments in order. The host reports
 launch and restart errors through the existing guest error channel.
 
-Rust consumers can project these successes with `yinz_plugin_protocol::LaunchReply`,
-`encode_launch_reply`, and `decode_launch_reply`, using the actual command
-selector. The generic reply codec continues to treat them as opaque JSON.
+Rust consumers can use `LaunchReply` with `encode_launch_reply` and
+`decode_launch_reply`, or use `TypedReply::Launch` with the command-selected
+SDK codec. Both paths select the same model. Pane tag objects contain exactly
+one entry, with a `u32` ID. For example, a fresh restart returns
+`{"pane_id":{"Terminal":7},"session_id":null,"command":["agent"]}` and a resumed
+restart returns `{"pane_id":{"Terminal":7},"session_id":"prior","command":["agent","resume","prior"]}`.
+An independent spawn can return `{"pane_id":{"Terminal":8},"branch":"topic","cwd":null}`.
+
+All three new-tab openers include both `tab_id` and `pane_id` in object replies.
+Each key can independently be null. A populated pane can be either a Terminal
+or Plugin, depending on the affected pane reported by the loaded layout.
+`OpenCommandPaneInNewTab` can also return bare null before routing.
 
 ## Headless plugins
 

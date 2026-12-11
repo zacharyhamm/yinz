@@ -370,3 +370,75 @@ fn legacy_launch_replies_remain_opaque_and_have_no_byte_positions() {
         );
     }
 }
+
+pub(super) fn check_shared_sdk_launch_replies() {
+    use yinz_plugin_protocol::{decode_typed_reply, encode_typed_reply, TypedReply};
+    for (kind, family) in BARE_CASES {
+        for number in [0, 17, u32::MAX] {
+            let term = TerminalId::new(number);
+            let plugin = PluginId::new(number);
+            let (tag, opposite, variant) = match family {
+                NullableTerminal => (
+                    "Terminal",
+                    "Plugin",
+                    LaunchReply::NullableTerminal(Some(term)),
+                ),
+                Terminal => ("Terminal", "Plugin", LaunchReply::Terminal(term)),
+                NullablePlugin => (
+                    "Plugin",
+                    "Terminal",
+                    LaunchReply::NullablePlugin(Some(plugin)),
+                ),
+                Plugin => ("Plugin", "Terminal", LaunchReply::Plugin(plugin)),
+            };
+            let wire = json!({tag:number});
+            assert_eq!(
+                decode_typed_reply(kind, wire.clone()).unwrap(),
+                TypedReply::Launch(variant.clone())
+            );
+            assert_eq!(
+                encode_typed_reply(kind, TypedReply::Launch(variant.clone())).unwrap(),
+                wire
+            );
+            assert!(
+                decode_typed_reply(kind, json!({opposite:number})).is_err(),
+                "{kind}"
+            );
+            assert!(
+                decode_typed_reply(kind, json!({tag:[number]})).is_err(),
+                "{kind}"
+            );
+            for wrong in [
+                LaunchReply::NullableTerminal(Some(term)),
+                LaunchReply::Terminal(term),
+                LaunchReply::NullablePlugin(Some(plugin)),
+                LaunchReply::Plugin(plugin),
+            ] {
+                if variant != wrong {
+                    assert!(
+                        encode_typed_reply(kind, TypedReply::Launch(wrong)).is_err(),
+                        "{kind}"
+                    );
+                }
+            }
+        }
+        match family {
+            NullableTerminal | NullablePlugin => {
+                let variant = if matches!(family, NullableTerminal) {
+                    LaunchReply::NullableTerminal(None)
+                } else {
+                    LaunchReply::NullablePlugin(None)
+                };
+                assert_eq!(
+                    decode_typed_reply(kind, Value::Null).unwrap(),
+                    TypedReply::Launch(variant.clone())
+                );
+                assert_eq!(
+                    encode_typed_reply(kind, TypedReply::Launch(variant)).unwrap(),
+                    Value::Null
+                );
+            },
+            Terminal | Plugin => assert!(decode_typed_reply(kind, Value::Null).is_err(), "{kind}"),
+        }
+    }
+}

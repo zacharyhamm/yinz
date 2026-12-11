@@ -315,12 +315,13 @@ const GIT_SLOTS: &[Descriptor] = &[
 const FILE_SLOTS: &[Descriptor] = &[at(Slot::FileContents, &[])];
 
 pub(crate) fn reply_slots(kind: &CommandType) -> &'static [Descriptor] {
-    match kind {
-        CommandType::FsRead => FILE_SLOTS,
-        CommandType::DataFetch => FETCH_SLOTS,
-        CommandType::DataWatch => WATCH_SLOTS,
-        CommandType::DataCatalog => CATALOG_SLOTS,
-        CommandType::GetPaneGitProbe => GIT_SLOTS,
+    use crate::ReplyModel;
+    match crate::reply_model(kind) {
+        ReplyModel::FsRead => FILE_SLOTS,
+        ReplyModel::DataFetch => FETCH_SLOTS,
+        ReplyModel::DataWatch => WATCH_SLOTS,
+        ReplyModel::DataCatalog => CATALOG_SLOTS,
+        ReplyModel::GitProbe => GIT_SLOTS,
         _ => &[],
     }
 }

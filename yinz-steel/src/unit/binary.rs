@@ -993,3 +993,65 @@ fn large_git_reply_inbound_aggregate_boundary() {
         }
     }
 }
+
+#[test]
+fn typed_reply_sdk_and_steel_bridge_share_bare_wire() {
+    use yinz_plugin_protocol::{
+        decode_typed_reply, encode_typed_reply, DumpSessionLayout, TypedReply,
+    };
+    use yinz_types::data::{CommandType, PaneGitProbe};
+    let git = CommandType::GetPaneGitProbe;
+    let expected = TypedReply::GitProbe(Some(PaneGitProbe {
+        host: "remote".into(),
+        cwd: "/src".into(),
+        exit_code: Some(128),
+        metadata: vec![0, 128, 255],
+        config: vec![255, 0],
+    }));
+    let literal = json!({"host":"remote","cwd":"/src","exit_code":128,"metadata":{"$yinz-bytes":"AID/"},"config":{"$yinz-bytes":"/wA="}});
+    assert_eq!(decode_typed_reply(&git, literal.clone()).unwrap(), expected);
+    let wire = encode_typed_reply(&git, expected).unwrap();
+    assert_eq!(wire, literal);
+    let pending = encode_typed_reply(&git, TypedReply::GitProbe(None)).unwrap();
+    assert_eq!(pending, Value::Null);
+    let layout = CommandType::DumpSessionLayout;
+    let dump = TypedReply::DumpSessionLayout(DumpSessionLayout {
+        layout: "layout {}".into(),
+        metadata: None,
+    });
+    let expected_wire = json!({"layout":"layout {}","metadata":null});
+    assert_eq!(
+        decode_typed_reply(&layout, expected_wire.clone()).unwrap(),
+        dump
+    );
+    let dump = encode_typed_reply(&layout, dump).unwrap();
+    assert_eq!(dump, expected_wire);
+    let mut probes = [wire, pending].into_iter();
+    let mut runtime = Runtime::new(move |command| {
+        if command.get("GetPaneGitProbe").is_some() {
+            Ok(probes.next().unwrap())
+        } else {
+            Ok(dump.clone())
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        runtime
+            .eval(
+                r#"
+        (define git (yinz-command (hash "GetPaneGitProbe" (hash))))
+        (define dump (yinz-command (hash "DumpSessionLayout" (hash))))
+        (list (hash-ref git "cwd")
+              (bytevector? (hash-ref git "metadata"))
+              (bytes->list (hash-ref git "metadata"))
+              (bytes->list (hash-ref git "config"))
+              (json-null? (yinz-command (hash "GetPaneGitProbe" (hash))))
+              (string=? (hash-ref dump "layout") "layout {}")
+              (json-null? (hash-ref dump "metadata")))
+    "#
+            )
+            .unwrap()
+            .values,
+        [r#"("/src" #true (0 128 255) (255 0) #true #true #true)"#]
+    );
+}

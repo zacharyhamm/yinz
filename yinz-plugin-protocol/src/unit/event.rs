@@ -191,7 +191,14 @@ fn large_event_aggregate_budgets_span_streams_and_rows() {
                 (changed(vec![128], vec![255; tail]), wire)
             };
             if extra == 0 {
-                assert_eq!(decode_event(encode_event(&event).unwrap()).unwrap(), event);
+                let canonical = encode_event(&event).unwrap();
+                if !command_streams {
+                    assert_eq!(
+                        canonical.pointer("/PluginDataChanged/rows/rows/0/0/Blob"),
+                        Some(&json!({"$yinz-bytes":"gA=="}))
+                    );
+                }
+                assert_eq!(decode_event(canonical).unwrap(), event);
                 assert_eq!(decode_event(wire).unwrap(), event);
             } else {
                 assert!(encode_event(&event).is_err());

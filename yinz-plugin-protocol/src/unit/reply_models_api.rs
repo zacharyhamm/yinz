@@ -952,3 +952,29 @@ fn inventory_replies_are_bare_and_default_the_older_flag() {
 }
 
 mod launch_replies;
+
+#[test]
+fn shared_sdk_selects_every_scoped_launch_reply() {
+    launch_replies::check_shared_sdk_launch_replies();
+}
+
+#[test]
+fn shared_sdk_exposes_protocol_owned_reply_record() {
+    use yinz_plugin_protocol::{
+        decode_typed_reply, encode_typed_reply, FocusedPaneInfo, TypedReply,
+    };
+    use yinz_types::{data::PaneId, internal_ids::TerminalId};
+    let expected = TypedReply::FocusedPaneInfo(FocusedPaneInfo {
+        tab_id: 42,
+        pane_id: PaneId::Terminal(TerminalId::new(17)),
+    });
+    let literal = json!({"tab_id":42,"pane_id":{"Terminal":17}});
+    assert_eq!(
+        decode_typed_reply(&CommandType::GetFocusedPaneInfo, literal.clone()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        encode_typed_reply(&CommandType::GetFocusedPaneInfo, expected).unwrap(),
+        literal
+    );
+}

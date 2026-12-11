@@ -14,6 +14,10 @@ pub fn encode_pick_request_reply(
         matches!(command, PickCommand::Request),
         "expected Pick(Request)"
     );
+    encode(request)
+}
+
+pub(crate) fn encode(request: Option<&PickRequest>) -> Result<Value> {
     if let Some(request) = request {
         request
             .options
@@ -32,12 +36,16 @@ pub fn encode_pick_request_reply(
 /// Other `Pick` selectors produce errors even for a null payload.
 pub fn decode_pick_request_reply(
     command: &PickCommand,
-    mut value: Value,
+    value: Value,
 ) -> Result<Option<PickRequest>> {
     ensure!(
         matches!(command, PickCommand::Request),
         "expected Pick(Request)"
     );
+    decode(value)
+}
+
+pub(crate) fn decode(mut value: Value) -> Result<Option<PickRequest>> {
     if value.is_null() {
         return Ok(None);
     }

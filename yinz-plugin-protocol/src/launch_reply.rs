@@ -9,9 +9,9 @@ use yinz_types::{
 /// The bare success of a granted pane or agent launch, selected by its command.
 ///
 /// Use [`encode_launch_reply`] and [`decode_launch_reply`] to project the
-/// canonical JSON. Transport and guest errors use the caller's existing error
-/// channel. The generic reply codec continues to handle these commands as
-/// [`crate::SuccessReply::Json`].
+/// canonical JSON, or select the same model with [`crate::decode_typed_reply`].
+/// Transport and guest errors use the caller's existing error channel.
+/// [`crate::decode_reply`] carries these successes as [`crate::SuccessReply::Json`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchReply {
     /// File, terminal, and ordinary command panes, including a new pane in an existing tab.
@@ -40,50 +40,26 @@ pub enum LaunchReply {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ReplyKind {
-    NullableTerminal,
-    Terminal,
-    NullablePlugin,
-    Plugin,
-    SpawnAgent,
-    RestartAgentPane,
+use crate::{reply_model, LaunchReplyModel, ReplyModel};
+
+impl LaunchReply {
+    pub(crate) fn model(&self) -> LaunchReplyModel {
+        match self {
+            Self::NullableTerminal(_) => LaunchReplyModel::NullableTerminal,
+            Self::Terminal(_) => LaunchReplyModel::Terminal,
+            Self::NullablePlugin(_) => LaunchReplyModel::NullablePlugin,
+            Self::Plugin(_) => LaunchReplyModel::Plugin,
+            Self::SpawnAgent { .. } => LaunchReplyModel::SpawnAgent,
+            Self::RestartAgentPane { .. } => LaunchReplyModel::RestartAgentPane,
+        }
+    }
 }
 
-fn reply_kind(kind: &CommandType) -> Result<ReplyKind> {
-    use CommandType::*;
-    Ok(match kind {
-        OpenFile
-        | OpenFileFloating
-        | OpenFileInPlace
-        | OpenFileNearPlugin
-        | OpenFileFloatingNearPlugin
-        | OpenFileInPlaceOfPlugin
-        | OpenTerminal
-        | OpenTerminalFloating
-        | OpenTerminalInPlace
-        | OpenTerminalNearPlugin
-        | OpenTerminalFloatingNearPlugin
-        | OpenTerminalInPlaceOfPlugin
-        | OpenTerminalPaneInPlaceOfPaneId
-        | OpenEditPaneInPlaceOfPaneId
-        | OpenCommandPane
-        | OpenCommandPaneFloating
-        | OpenCommandPaneOverlay
-        | OpenCommandPaneInPlace
-        | OpenCommandPaneNearPlugin
-        | OpenCommandPaneFloatingNearPlugin
-        | OpenCommandPaneInPlaceOfPlugin
-        | OpenCommandPaneBackground
-        | OpenCommandPaneInPlaceOfPaneId
-        | NewTiledPaneInTab => ReplyKind::NullableTerminal,
-        OpenCommandPaneInGitCheckoutNearPlugin => ReplyKind::Terminal,
-        OpenPluginPaneFloating => ReplyKind::NullablePlugin,
-        OpenPluginPaneInPlaceOfPaneId => ReplyKind::Plugin,
-        SpawnAgent => ReplyKind::SpawnAgent,
-        RestartAgentPane => ReplyKind::RestartAgentPane,
+fn reply_kind(kind: &CommandType) -> Result<LaunchReplyModel> {
+    match reply_model(kind) {
+        ReplyModel::Launch(model) => Ok(model),
         _ => bail!("{kind} has no scoped launch reply"),
-    })
+    }
 }
 
 /// Encode a launch success as bare JSON. The variant must match the command,
@@ -92,18 +68,18 @@ pub fn encode_launch_reply(kind: &CommandType, reply: LaunchReply) -> Result<Val
     encode(reply_kind(kind)?, reply).with_context(|| format!("encoding {kind} launch reply"))
 }
 
-fn encode(kind: ReplyKind, reply: LaunchReply) -> Result<Value> {
+pub(crate) fn encode(kind: LaunchReplyModel, reply: LaunchReply) -> Result<Value> {
     Ok(match (kind, reply) {
-        (ReplyKind::NullableTerminal, LaunchReply::NullableTerminal(id)) => {
+        (LaunchReplyModel::NullableTerminal, LaunchReply::NullableTerminal(id)) => {
             json!(id.map(PaneId::Terminal))
         },
-        (ReplyKind::Terminal, LaunchReply::Terminal(id)) => json!(PaneId::Terminal(id)),
-        (ReplyKind::NullablePlugin, LaunchReply::NullablePlugin(id)) => {
+        (LaunchReplyModel::Terminal, LaunchReply::Terminal(id)) => json!(PaneId::Terminal(id)),
+        (LaunchReplyModel::NullablePlugin, LaunchReply::NullablePlugin(id)) => {
             json!(id.map(PaneId::Plugin))
         },
-        (ReplyKind::Plugin, LaunchReply::Plugin(id)) => json!(PaneId::Plugin(id)),
+        (LaunchReplyModel::Plugin, LaunchReply::Plugin(id)) => json!(PaneId::Plugin(id)),
         (
-            ReplyKind::SpawnAgent,
+            LaunchReplyModel::SpawnAgent,
             LaunchReply::SpawnAgent {
                 pane_id,
                 branch,
@@ -111,7 +87,7 @@ fn encode(kind: ReplyKind, reply: LaunchReply) -> Result<Value> {
             },
         ) => json!({"pane_id": PaneId::Terminal(pane_id), "branch": branch, "cwd": cwd}),
         (
-            ReplyKind::RestartAgentPane,
+            LaunchReplyModel::RestartAgentPane,
             LaunchReply::RestartAgentPane {
                 pane_id,
                 session_id,
@@ -135,24 +111,24 @@ pub fn decode_launch_reply(kind: &CommandType, value: Value) -> Result<LaunchRep
     decode(reply_kind(kind)?, value).with_context(|| format!("decoding {kind} launch reply"))
 }
 
-fn decode(kind: ReplyKind, value: Value) -> Result<LaunchReply> {
+pub(crate) fn decode(kind: LaunchReplyModel, value: Value) -> Result<LaunchReply> {
     Ok(match kind {
-        ReplyKind::NullableTerminal => LaunchReply::NullableTerminal(
+        LaunchReplyModel::NullableTerminal => LaunchReply::NullableTerminal(
             (!value.is_null()).then(|| terminal_id(value)).transpose()?,
         ),
-        ReplyKind::Terminal => LaunchReply::Terminal(terminal_id(value)?),
-        ReplyKind::NullablePlugin => {
+        LaunchReplyModel::Terminal => LaunchReply::Terminal(terminal_id(value)?),
+        LaunchReplyModel::NullablePlugin => {
             LaunchReply::NullablePlugin((!value.is_null()).then(|| plugin_id(value)).transpose()?)
         },
-        ReplyKind::Plugin => LaunchReply::Plugin(plugin_id(value)?),
-        ReplyKind::SpawnAgent => decode_agent_record(value, |record| {
+        LaunchReplyModel::Plugin => LaunchReply::Plugin(plugin_id(value)?),
+        LaunchReplyModel::SpawnAgent => decode_agent_record(value, |record| {
             Ok(LaunchReply::SpawnAgent {
                 pane_id: terminal_id(take_field(record, "pane_id")?).context("pane_id")?,
                 branch: take_field(record, "branch")?,
                 cwd: take_field(record, "cwd")?,
             })
         })?,
-        ReplyKind::RestartAgentPane => decode_agent_record(value, |record| {
+        LaunchReplyModel::RestartAgentPane => decode_agent_record(value, |record| {
             let command: Vec<String> = take_field(record, "command")?;
             ensure!(
                 !command.is_empty(),

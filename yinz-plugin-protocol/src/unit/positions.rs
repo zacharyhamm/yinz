@@ -191,3 +191,20 @@ fn event_and_reply_paths_select_only_canonical_slots_for_steel() {
         );
     }
 }
+
+#[test]
+fn has_typed_reply_reports_only_byte_slot_commands() {
+    use yinz_types::data::CommandType::*;
+    for kind in [FsRead, DataFetch, DataWatch, DataCatalog, GetPaneGitProbe] {
+        assert!(crate::has_typed_reply(&kind), "{kind}");
+    }
+    for kind in [
+        GetPluginIds,
+        GetTabInfo,
+        GetSessionList,
+        OpenCommandPaneInNewTab,
+        ListClients,
+    ] {
+        assert!(!crate::has_typed_reply(&kind), "{kind}");
+    }
+}

@@ -1623,6 +1623,7 @@ pub struct NotificationInfo {
     pub message: String,
     pub received_at_unix_ms: UnixMillis,
     #[serde(default)]
+    /// Older replies may omit this field. Current replies include it, with null until resolved.
     pub outcome: Option<NotificationResolution>,
 }
 
@@ -1972,7 +1973,7 @@ pub enum WarpPaneResponse {
     Err(String),
 }
 
-/// A pane whose session died but whose process is still running.
+/// A detached pane supervisor whose session exited. The process may still be running.
 ///
 /// A projection of the server's own `HostStatus` rather than that type itself,
 /// which lives in `yinz-server` and carries a host pid and a socket path a plugin has no use for.
@@ -1988,7 +1989,11 @@ pub struct OrphanedPane {
     pub child_pid: Option<ProcessId>,
     pub started_at_unix: UnixSeconds,
     /// `None` while the child is still running; `Some(None)` once it has been
-    /// killed by a signal; `Some(Some(code))` once it has exited.
+    /// killed by a signal; `Some(Some(code))` once it exits with a code.
+    ///
+    /// The plugin reply always includes this key. A JSON integer is the exit
+    /// code. JSON null means no exit code is available, and decodes to outer
+    /// `None` for both running and signal-terminated processes.
     pub exit_status: Option<Option<i32>>,
     /// Output the supervisor caught while nobody was reading, which the adopting
     /// session will replay.
@@ -3692,7 +3697,7 @@ pub enum DataUnwatchResponse {
 }
 
 // Response type for plugin API methods that open a pane in a new tab
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPaneInNewTabResponse {
     pub tab_id: Option<TabId>,
     pub pane_id: Option<PaneId>,

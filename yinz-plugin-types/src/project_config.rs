@@ -21,7 +21,7 @@ impl Default for ProjectConfig {
 }
 
 /// Bare success reply for `ProjectConfigRead` and `ProjectConfigWrite`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub root: PathBuf,
     pub source: Option<String>,
