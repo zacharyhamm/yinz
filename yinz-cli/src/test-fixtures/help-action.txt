@@ -124,9 +124,8 @@ Commands:
   override-layout                   Override the layout of the active tab
   query-tab-names                   Query all tab names
   start-or-reload-plugin
-  launch-or-focus-plugin            Returns: Plugin pane ID (format: plugin_<id>) when creating or
-                                    focusing plugin
-  launch-plugin                     Returns: Plugin pane ID (format: plugin_<id>)
+  launch-or-focus-plugin            Launch a plugin or focus an existing instance
+  launch-plugin                     Launch a plugin
   rename-session
   reconfigure                       Apply a KDL config fragment to the running session (options,
                                     keybinds, hooks, plugins). Give it as --kdl, --file, or on

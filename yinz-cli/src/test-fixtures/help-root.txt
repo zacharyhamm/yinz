@@ -25,7 +25,7 @@ Commands:
   delete-all-sessions  Delete all sessions [alias: da]
   run                  Run a command in a new pane Returns: Created pane ID (format: terminal_<id>)
                        [alias: r]
-  plugin               Load a plugin Returns: Created pane ID (format: plugin_<id>) [alias: p]
+  plugin               Load a plugin [alias: p]
   edit                 Edit file with default $EDITOR / $VISUAL Returns: Created pane ID (format:
                        terminal_<id>) [alias: e]
   pipe                 Send data to one or more plugins, launch them if they are not running
