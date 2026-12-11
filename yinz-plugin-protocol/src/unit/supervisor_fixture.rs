@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const EXIT: i32 = 37;
 pub(super) const FALLBACK_EXIT: i32 = 93;
+const PROC_SELF_FD: &str = "/proc/self/fd";
 // Open the inherited pipe ends on single-digit descriptors in the shell.
 // Dash only accepts single-digit operands for <& and >&. This runs after
 // exec, when Rust's close-on-exec spawn descriptors are already gone.
@@ -512,6 +513,10 @@ struct Gates {
 
 impl Gates {
     fn arm(command: &mut Command, deadline: Instant) -> Self {
+        Self::arm_with_dev_fd(command, deadline, Path::new("/dev/fd"))
+    }
+
+    fn arm_with_dev_fd(command: &mut Command, deadline: Instant, dev_fd: &Path) -> Self {
         let (child_control, control) = io::pipe().unwrap();
         let (ready, child_ready) = io::pipe().unwrap();
         let child_fds = (
@@ -520,12 +525,22 @@ impl Gates {
         );
         let control_fd = child_fds.0.as_raw_fd();
         let ready_fd = child_fds.1.as_raw_fd();
+        // A Linux build namespace can mount procfs without the /dev/fd alias.
+        let proc_fd = Path::new(PROC_SELF_FD);
+        let fd_directory = if cfg!(target_os = "linux") && !dev_fd.is_dir() && proc_fd.is_dir() {
+            proc_fd
+        } else {
+            dev_fd
+        };
         command
             .env(
                 "YINZ_TEST_RUNNER_CONTROL_PATH",
-                format!("/dev/fd/{control_fd}"),
+                fd_directory.join(control_fd.to_string()),
             )
-            .env("YINZ_TEST_RUNNER_READY_PATH", format!("/dev/fd/{ready_fd}"));
+            .env(
+                "YINZ_TEST_RUNNER_READY_PATH",
+                fd_directory.join(ready_fd.to_string()),
+            );
         // Gates reserve both descriptors until spawn returns. Clearing
         // CLOEXEC in the child keeps their numbers and leaves Rust's own
         // spawn descriptors and the parent gate ends alone.
@@ -736,6 +751,14 @@ impl Independent {
     pub fn spawn(path: &Path, group: Option<libc::pid_t>, deadline: Instant) -> io::Result<Self> {
         let mut command = Command::new(path);
         let gates = Gates::arm(&mut command, deadline);
+        Self::spawn_armed(command, group, gates)
+    }
+
+    fn spawn_armed(
+        mut command: Command,
+        group: Option<libc::pid_t>,
+        gates: Gates,
+    ) -> io::Result<Self> {
         let child = command
             .process_group(group.unwrap_or(0))
             .stdin(Stdio::null())
@@ -785,4 +808,25 @@ impl Drop for Independent {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn gate_opens_inherited_pipe_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("runner fixture.sh");
+    yinz_test_support::write_warm_script(&script, &format!("{READY}\n{GATE_LOOP}"));
+    let mut command = Command::new(script);
+    // Force the fallback where procfs supplies it and exercise the preferred
+    // descriptor directory on other setups.
+    let dev_fd = if cfg!(target_os = "linux") && Path::new(PROC_SELF_FD).is_dir() {
+        directory.path().join("missing-fd")
+    } else {
+        Path::new("/dev/fd").to_path_buf()
+    };
+    let gates = Gates::arm_with_dev_fd(&mut command, deadline(), &dev_fd);
+    let mut fixture = Independent::spawn_armed(command, None, gates).unwrap();
+    fixture.ping();
+    fixture.request_exit();
+    assert_eq!(fixture.reap().code(), Some(EXIT));
+    assert_reaped(fixture.pid());
 }
