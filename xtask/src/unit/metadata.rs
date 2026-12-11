@@ -300,12 +300,17 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
         ("default features", &[][..]),
         ("no default features", &["--no-default-features"][..]),
     ] {
-        let tree = dependency_tree_command(&sh, &cargo, root, "normal,build,dev")
-            .arg("--offline")
-            .args(flags)
+        // Offline verification sets CARGO_NET_OFFLINE for the test invocation.
+        let query = dependency_tree_command(&sh, &cargo, root, "normal,build,dev").args(flags);
+        let tree = query
             .read()
             .with_context(|| format!("Failed to resolve the {root} dependency graph with {mode}"))
             .unwrap();
+        let command = std::process::Command::from(query);
+        assert!(
+            !command.get_args().any(|arg| arg == "--offline"),
+            "{mode} graph query must inherit the caller's Cargo network policy"
+        );
         validate_resolved_graph(
             root,
             &tree,
