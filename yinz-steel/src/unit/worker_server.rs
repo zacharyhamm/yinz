@@ -173,7 +173,7 @@ impl FrameIo for Fixture {
         if phase == Phase::CallbackRequest && std::mem::take(&mut script.cap_request) {
             return FrameCodec::new(1);
         }
-        super::super::protocol::CHILD_CODEC
+        super::super::protocol::STEEL_CODEC
     }
 
     fn reserve(
@@ -332,7 +332,7 @@ impl Write for &Fixture {
             return Err(StreamFault::Flush.error());
         }
         if matches!(phase, Phase::Finished | Phase::Fallback) {
-            let Response::Finished(result) = super::super::protocol::CHILD_CODEC
+            let Response::Finished(result) = super::super::protocol::STEEL_CODEC
                 .read_json(&mut received.as_slice())
                 .unwrap()
             else {

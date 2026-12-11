@@ -9,10 +9,11 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
+use yinz_plugin_protocol::frame::{FrameError, HEADER_LEN};
 
 use super::{
-    protocol::{self, Operation, Output, Request, Response},
-    ARG, DEADLINE, MAX_ERRORS, MAX_FRAME,
+    protocol::{frame_error, Operation, Output, Phase, Request, Response, STEEL_CODEC},
+    ARG, DEADLINE, MAX_ERRORS,
 };
 use crate::{EvalOutput, InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
@@ -57,6 +58,8 @@ pub struct WorkerRuntime {
     diagnostics: Vec<u8>,
     host: Host,
     sources: Option<crate::modules::SourceRoot>,
+    #[cfg(test)]
+    probe: Option<tests::Probe>,
 }
 
 impl WorkerRuntime {
@@ -101,6 +104,8 @@ impl WorkerRuntime {
             diagnostics: Vec::new(),
             host,
             sources: None,
+            #[cfg(test)]
+            probe: None,
         };
         match runtime.receive(Instant::now() + DEADLINE)? {
             Response::Finished(Ok(Output::Ready)) => Ok(runtime),
@@ -216,7 +221,19 @@ impl WorkerRuntime {
     }
 
     fn call(&mut self, operation: Operation) -> Result<Output> {
-        self.call_before(operation, Instant::now() + DEADLINE)
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self
+            .probe
+            .as_ref()
+            .and_then(tests::Probe::call_time)
+            .unwrap_or(now);
+        let deadline = now + DEADLINE;
+        #[cfg(test)]
+        if let Some(probe) = &mut self.probe {
+            probe.call_deadline(now, deadline);
+        }
+        self.call_before(operation, deadline)
     }
 
     pub(super) fn call_before(
@@ -225,7 +242,9 @@ impl WorkerRuntime {
         deadline: Instant,
     ) -> Result<Output> {
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
-        let frame = protocol::encode(&Request::Call(operation))?;
+        let frame = self
+            .stage(&Request::Call(operation))
+            .map_err(|error| frame_error(error, Phase::ParentRequest))?;
         match self.exchange(frame, deadline) {
             Ok(result) => result.map_err(|error| anyhow!(error)),
             Err(error) => {
@@ -240,6 +259,10 @@ impl WorkerRuntime {
         frame: Vec<u8>,
         mut deadline: Instant,
     ) -> Result<std::result::Result<Output, String>> {
+        #[cfg(test)]
+        if let Some(probe) = &mut self.probe {
+            probe.exchange(deadline);
+        }
         self.send_frame(&frame, deadline)?;
         loop {
             match self.receive(deadline)? {
@@ -249,11 +272,18 @@ impl WorkerRuntime {
                     let reply = (self.host)(command).map_err(|error| format!("{error:#}"));
                     // The worker is waiting on host I/O, not spending its execution budget.
                     deadline += started.elapsed();
-                    let frame = protocol::encode(&Request::HostReply(reply)).or_else(|error| {
-                        protocol::encode(&Request::HostReply(Err(format!(
-                            "host reply exceeds worker transport limit: {error:#}"
-                        ))))
-                    })?;
+                    // Drop the primary reply before encoding the small fallback.
+                    let primary = self.stage(&Request::HostReply(reply));
+                    let frame = match primary {
+                        Err(error @ FrameError::PayloadTooLarge { .. }) => {
+                            let error = frame_error(error, Phase::ParentRequest);
+                            self.stage(&Request::HostReply(Err(format!(
+                                "host reply exceeds worker transport limit: {error:#}"
+                            ))))
+                        },
+                        result => result,
+                    }
+                    .map_err(|error| frame_error(error, Phase::ParentRequest))?;
                     self.send_frame(&frame, deadline)?;
                 },
                 Response::SourceRequest { origin, specifier } => {
@@ -282,15 +312,34 @@ impl WorkerRuntime {
     }
 
     fn send(&mut self, request: &Request, deadline: Instant) -> Result<()> {
-        let frame = protocol::encode(request)?;
+        let frame = self
+            .stage(request)
+            .map_err(|error| frame_error(error, Phase::ParentRequest))?;
         self.send_frame(&frame, deadline)
+    }
+
+    fn stage(&mut self, request: &Request) -> std::result::Result<Vec<u8>, FrameError> {
+        #[cfg(test)]
+        if let Some(probe) = &mut self.probe {
+            return probe.stage(request);
+        }
+        STEEL_CODEC.encode_json(request)
     }
 
     fn send_frame(&mut self, frame: &[u8], deadline: Instant) -> Result<()> {
         let mut remaining = frame;
         while !remaining.is_empty() {
+            #[cfg(test)]
+            if let Some(probe) = &mut self.probe {
+                probe.send_check(deadline);
+            }
             self.check_alive(deadline)?;
-            match self.input.write(remaining) {
+            let written = self.input.write(remaining);
+            #[cfg(test)]
+            if let Some(probe) = &mut self.probe {
+                probe.write(remaining, &written);
+            }
+            match written {
                 Ok(0) => bail!("Steel worker closed input"),
                 Ok(count) => remaining = &remaining[count..],
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -306,33 +355,55 @@ impl WorkerRuntime {
 
     fn receive(&mut self, deadline: Instant) -> Result<Response> {
         loop {
-            if self.received.len() >= 4 {
-                let size = u32::from_be_bytes(
-                    self.received[..4]
-                        .try_into()
-                        .context("Steel frame prefix")?,
-                ) as usize;
-                if size > MAX_FRAME {
-                    self.process.terminate();
-                    bail!("Steel worker frame exceeds 96 MiB");
+            if let Some(&header) = self.received.first_chunk::<HEADER_LEN>() {
+                let size = match STEEL_CODEC.decode_header(header) {
+                    Ok(size) => size,
+                    Err(error) => {
+                        self.process.terminate();
+                        return Err(frame_error(error, Phase::ParentResponse));
+                    },
+                };
+                #[cfg(test)]
+                if let Some(probe) = &mut self.probe {
+                    probe.receive_size = Some(size);
                 }
-                if self.received.len() >= size + 4 {
-                    let response = serde_json::from_slice(&self.received[4..size + 4])
+                let frame_len = size.frame_len();
+                if self.received.len() >= frame_len {
+                    #[cfg(test)]
+                    if let Some(probe) = &mut self.probe {
+                        probe.decodes += 1;
+                    }
+                    let response = serde_json::from_slice(&self.received[HEADER_LEN..frame_len])
                         .context("decode Steel worker response");
-                    self.received.drain(..size + 4);
+                    self.received.drain(..frame_len);
                     return response;
                 }
             }
             let mut buffer = [0; 8192];
-            match self.output.read(&mut buffer) {
+            let read = self.output.read(&mut buffer);
+            #[cfg(test)]
+            if let Some(probe) = &mut self.probe {
+                probe.read(&read);
+            }
+            match read {
                 Ok(0) => {
                     self.drain_errors()?;
                     bail!("Steel worker exited: {}", self.diagnostic());
                 },
-                Ok(count) => self.received.extend_from_slice(&buffer[..count]),
+                Ok(count) => {
+                    #[cfg(test)]
+                    if let Some(probe) = &mut self.probe {
+                        probe.body_appends += 1;
+                    }
+                    self.received.extend_from_slice(&buffer[..count]);
+                },
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.check_alive(deadline)?;
                     self.poll(deadline, false)?;
+                    #[cfg(test)]
+                    if let Some(probe) = &mut self.probe {
+                        probe.after_receive_poll()?;
+                    }
                 },
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
                 Err(error) => return Err(error).context("read Steel worker response"),
@@ -365,6 +436,10 @@ impl WorkerRuntime {
         let mut buffer = [0; 4096];
         // A bounded drain prevents a noisy child from starving the deadline check.
         for _ in 0..16 {
+            #[cfg(test)]
+            if let Some(probe) = &mut self.probe {
+                probe.io.stderr_reads += 1;
+            }
             match self.errors.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{modules::ModuleSource, ServerMetadata};
+use anyhow::Result;
 use serde_json::json;
 use std::{
     collections::TryReserveError,
@@ -124,7 +125,7 @@ impl FrameIo for Probe {
     }
 
     fn codec(&self, _: Phase) -> FrameCodec {
-        self.codec.unwrap_or(CHILD_CODEC)
+        self.codec.unwrap_or(STEEL_CODEC)
     }
 
     fn reserve(
@@ -265,7 +266,11 @@ pub(in crate::worker) fn assert_legacy_wire() {
             serde_json::to_value(&expected).unwrap(),
             "{payload}"
         );
-        assert_eq!(encode(&expected).unwrap(), frame, "{payload}");
+        assert_eq!(
+            STEEL_CODEC.encode_json(&expected).unwrap(),
+            frame,
+            "{payload}"
+        );
     }
 
     use super::Output;
@@ -373,7 +378,7 @@ pub(in crate::worker) fn assert_legacy_wire() {
 
 #[test]
 fn steel_header_boundary_excludes_prefix_and_rejects_before_body() {
-    let size = CHILD_CODEC.decode_header([0x06, 0, 0, 0]).unwrap();
+    let size = STEEL_CODEC.decode_header([0x06, 0, 0, 0]).unwrap();
     assert_eq!(size.payload_len(), 100_663_296);
     assert_eq!(size.frame_len(), 100_663_300);
     let exact = Probe {

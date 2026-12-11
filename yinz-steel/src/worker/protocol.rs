@@ -4,7 +4,6 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use yinz_plugin_protocol::frame::{FrameCodec, FrameError};
@@ -60,28 +59,7 @@ pub(super) enum Output {
     Text(String),
 }
 
-pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-    struct Frame(Vec<u8>);
-    impl Write for Frame {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len().saturating_add(bytes.len()) > MAX_FRAME + 4 {
-                return Err(std::io::Error::other("Steel worker frame exceeds 96 MiB"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut frame = Frame(vec![0; 4]);
-    serde_json::to_writer(&mut frame, value).context("serialize Steel worker frame")?;
-    let length = (frame.0.len() - 4) as u32;
-    frame.0[..4].copy_from_slice(&length.to_be_bytes());
-    Ok(frame.0)
-}
-
-pub(super) const CHILD_CODEC: FrameCodec = FrameCodec::new(MAX_FRAME);
+pub(super) const STEEL_CODEC: FrameCodec = FrameCodec::new(MAX_FRAME);
 const LIMIT_MESSAGE: &str = "Steel worker frame exceeds 96 MiB";
 const SERIALIZE_CONTEXT: &str = "serialize Steel worker frame";
 
@@ -108,6 +86,8 @@ pub(super) enum Phase {
     CallbackReply,
     Finished,
     Fallback,
+    ParentRequest,
+    ParentResponse,
 }
 
 pub(super) fn frame_error(error: FrameError, phase: Phase) -> anyhow::Error {
@@ -115,7 +95,7 @@ pub(super) fn frame_error(error: FrameError, phase: Phase) -> anyhow::Error {
         FrameError::PayloadTooLarge { .. } => {
             let cause = anyhow::Error::new(SteelFrameLimit(error));
             match phase {
-                Phase::Call | Phase::CallbackReply => cause,
+                Phase::Call | Phase::CallbackReply | Phase::ParentResponse => cause,
                 _ => cause.context(SERIALIZE_CONTEXT),
             }
         },
@@ -139,7 +119,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
 
     fn read_frame<T: DeserializeOwned>(&self, _phase: Phase) -> std::result::Result<T, FrameError> {
         #[cfg(not(test))]
-        let result = CHILD_CODEC.read_json(&mut self.input());
+        let result = STEEL_CODEC.read_json(&mut self.input());
         #[cfg(test)]
         let result = self
             .codec(_phase)
@@ -157,7 +137,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
         value: &impl Serialize,
     ) -> std::result::Result<(), FrameError> {
         #[cfg(not(test))]
-        let result = CHILD_CODEC.write_json(&mut self.output(), value);
+        let result = STEEL_CODEC.write_json(&mut self.output(), value);
         #[cfg(test)]
         let result =
             self.codec(_phase)
@@ -177,7 +157,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
         #[cfg(test)]
         self.staging(_phase, value);
         #[cfg(not(test))]
-        let result = CHILD_CODEC.encode_json(value);
+        let result = STEEL_CODEC.encode_json(value);
         #[cfg(test)]
         let result = self
             .codec(_phase)
@@ -189,7 +169,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
 
     #[cfg(test)]
     fn codec(&self, _phase: Phase) -> FrameCodec {
-        CHILD_CODEC
+        STEEL_CODEC
     }
 
     #[cfg(test)]
@@ -219,7 +199,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn callback_failed(&self, _error: &anyhow::Error) {}
 
     #[cfg(test)]
-    fn executed(&self, _result: &Result<Output>) {}
+    fn executed(&self, _result: &anyhow::Result<Output>) {}
 }
 
 #[cfg(test)]

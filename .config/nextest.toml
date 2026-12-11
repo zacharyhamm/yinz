@@ -96,7 +96,12 @@ filter = '''
 (package(=yinz-steel) & test(=worker::tests::history_worker_releases_transcripts_between_refreshes)) |
 (package(=yinz-steel) & test(=worker::tests::large_image_frames_fit_transport_and_keep_the_worker_healthy)) |
 (package(=yinz-steel) & test(=worker::tests::oversized_finished_render_falls_back_and_preserves_worker)) |
-(package(=yinz-steel) & test(=worker::tests::oversized_host_replies_and_requests_do_not_desynchronize_the_worker))
+(package(=yinz-steel) & test(=worker::client::tests::worker_call_cap_rejection_is_unsent_and_preserves_pid)) |
+(package(=yinz-steel) & test(=worker::client::tests::worker_host_reply_cap_rejection_sends_only_small_fallback)) |
+(package(=yinz-steel) & test(=worker::client::tests::worker_host_reply_fallback_reserve_failure_retires_owned_child)) |
+(package(=yinz-steel) & test(=worker::client::tests::worker_transports_large_requests_and_host_replies_after_forced_backpressure)) |
+(package(=yinz-steel) & test(=worker::client::tests::worker_send_deadline_kills_a_child_with_a_full_input_pipe)) |
+(package(=yinz-steel) & test(=worker::client::tests::worker_send_cancellation_releases_a_full_input_pipe))
 '''
 threads-required = "num-test-threads"
 priority = 100

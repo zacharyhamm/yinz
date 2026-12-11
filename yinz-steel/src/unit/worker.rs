@@ -9,17 +9,17 @@ fn protocol_roundtrips_and_rejects_oversized_or_truncated_frames() {
         path: None,
         origin: None,
     });
-    let encoded = protocol::encode(&request).unwrap();
-    let decoded: Request = protocol::CHILD_CODEC
+    let encoded = protocol::STEEL_CODEC.encode_json(&request).unwrap();
+    let decoded: Request = protocol::STEEL_CODEC
         .read_json(&mut Cursor::new(&encoded))
         .unwrap();
     assert!(
         matches!(decoded, Request::Call(Operation::Eval { source, .. }) if source == "(+ 1 2)")
     );
-    assert!(protocol::CHILD_CODEC
+    assert!(protocol::STEEL_CODEC
         .read_json::<Request>(&mut Cursor::new(&encoded[..encoded.len() - 1]))
         .is_err());
-    assert!(protocol::CHILD_CODEC
+    assert!(protocol::STEEL_CODEC
         .read_json::<Request>(&mut Cursor::new(u32::MAX.to_be_bytes()))
         .is_err());
 }
@@ -128,13 +128,15 @@ fn large_image_frames_fit_transport_and_keep_the_worker_healthy() {
     use yinz_tile::ui_components::png_transmit_sequence;
     let png = vec![255; crate::MAX_PNG_BYTES];
     let expected = png_transmit_sequence(1, &png);
-    let frame = protocol::encode(&Response::Finished(Ok(Output::Text(expected.clone())))).unwrap();
+    let frame = protocol::STEEL_CODEC
+        .encode_json(&Response::Finished(Ok(Output::Text(expected.clone()))))
+        .unwrap();
     assert!(frame.len() < super::MAX_FRAME);
     assert!(
         frame.len() < 64 * 1024 * 1024,
         "image fits application IPC too"
     );
-    let decoded: Response = protocol::CHILD_CODEC
+    let decoded: Response = protocol::STEEL_CODEC
         .read_json(&mut Cursor::new(frame))
         .unwrap();
     assert!(matches!(decoded, Response::Finished(Ok(Output::Text(text))) if text == expected));
@@ -346,7 +348,9 @@ fn slow_host_callbacks_do_not_retire_a_waiting_worker() {
             return Ok(command);
         }
         // Timing is the behavior: finish the host call after the original guest deadline.
-        let deadline = deadlines.recv().unwrap();
+        let deadline = deadlines
+            .try_recv()
+            .expect("unexpected host callback without a queued deadline");
         std::thread::sleep(
             deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
         );
@@ -572,37 +576,6 @@ fn worker_collects_large_live_mutable_graphs_within_its_resource_budget() {
             .values,
         ["(12000 11999)"]
     );
-}
-
-#[test]
-fn oversized_host_replies_and_requests_do_not_desynchronize_the_worker() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_| {
-        // Escaping each NUL needs six JSON bytes: the text fits the logical value budget,
-        // but its encoded frame plus envelope exceeds the private transport limit.
-        Ok(serde_json::Value::String("\0".repeat(super::MAX_FRAME / 6)))
-    })
-    .unwrap();
-    let pid = worker.process_id();
-    let result = worker
-        .eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "GetYinzVersion"))"#)
-        .unwrap();
-    assert_eq!(
-        result.values,
-        [
-            r#""host reply exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB""#
-        ]
-    );
-    assert_eq!(worker.eval("(+ 20 22)").unwrap().values, ["42"]);
-    assert_eq!(worker.process_id(), pid);
-    let failure = worker
-        .load(serde_json::Value::String("\0".repeat(super::MAX_FRAME / 6)))
-        .unwrap_err();
-    assert_eq!(
-        format!("{failure:#}"),
-        "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
-    );
-    assert_eq!(worker.eval("(+ 40 2)").unwrap().values, ["42"]);
-    assert_eq!(worker.process_id(), pid);
 }
 
 #[test]

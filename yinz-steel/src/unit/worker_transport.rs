@@ -1,8 +1,684 @@
 use super::*;
+use crate::modules::SourceRoot;
+use crate::worker::protocol::tests::{capacity_overflow, legacy_frame};
 use serde_json::json;
+use std::{collections::TryReserveError, os::unix::ffi::OsStrExt};
+use yinz_plugin_protocol::frame::FrameSize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Call,
+    HostReply,
+    HostFallback,
+    SourceReply,
+    ResolverReply,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StageFailure {
+    Cap,
+    Reserve,
+    Serde,
+}
+
+#[derive(Debug)]
+struct Staging {
+    phase: Stage,
+    reply_ok: Option<bool>,
+    failure: Option<StageFailure>,
+    failed_reservation: Option<usize>,
+    io: PipeActivity,
+    frame: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PipeActivity {
+    writes: usize,
+    bytes_written: usize,
+    stdout_reads: usize,
+    stdout_would_block: usize,
+    pub(super) stderr_reads: usize,
+    receive_polls: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Timing {
+    Deadline { origin: Instant, deadline: Instant },
+    StageEntered,
+    ClockAdvanced(Instant),
+    StageCompleted,
+    Exchange(Instant),
+    SendCheck(Instant),
+}
+
+struct CallClock {
+    now: Instant,
+    events: Vec<Timing>,
+}
+
+#[derive(Default)]
+pub(super) struct Probe {
+    stages: Vec<Staging>,
+    fault: Option<Stage>,
+    exchanges: usize,
+    capture_wire: bool,
+    written: Vec<u8>,
+    clock: Option<CallClock>,
+    stop_after_receive_poll: bool,
+    pub(super) io: PipeActivity,
+    pub(super) receive_size: Option<FrameSize>,
+    pub(super) decodes: usize,
+    pub(super) body_appends: usize,
+}
+
+impl Probe {
+    pub(super) fn stage(&mut self, request: &Request) -> Result<Vec<u8>, FrameError> {
+        assert!(self.stages.len() < 3, "unexpected additional staged frame");
+        let (phase, reply_ok) = match request {
+            Request::Call(_) => (Stage::Call, None),
+            Request::HostReply(reply) => {
+                let after_cap = self.stages.last().is_some_and(|stage| {
+                    stage.phase == Stage::HostReply && stage.failure == Some(StageFailure::Cap)
+                });
+                let phase = if after_cap {
+                    Stage::HostFallback
+                } else {
+                    Stage::HostReply
+                };
+                (phase, Some(reply.is_ok()))
+            },
+            Request::SourceReply(reply) => (Stage::SourceReply, Some(reply.is_ok())),
+            Request::ResolverReply(reply) => (Stage::ResolverReply, Some(reply.is_ok())),
+        };
+        let mut failed_reservation = None;
+        let mut first_growth = true;
+        if let Some(clock) = &mut self.clock {
+            clock.events.push(Timing::StageEntered);
+        }
+        let result = STEEL_CODEC.encode_json_with_reserve(request, |bytes, additional| {
+            if !bytes.is_empty() && std::mem::take(&mut first_growth) {
+                if self.fault == Some(phase) {
+                    self.fault = None;
+                    failed_reservation = Some(additional);
+                    return Err(capacity_overflow());
+                }
+                if let Some(clock) = &mut self.clock {
+                    clock.now += Duration::from_secs(7);
+                    clock.events.push(Timing::ClockAdvanced(clock.now));
+                }
+            }
+            bytes.try_reserve_exact(additional)
+        });
+        if let Some(clock) = &mut self.clock {
+            assert!(result.is_ok());
+            clock.events.push(Timing::StageCompleted);
+        }
+        let failure = match &result {
+            Ok(_) => None,
+            Err(FrameError::PayloadTooLarge { .. }) => Some(StageFailure::Cap),
+            Err(FrameError::EncodeReserve(_)) => Some(StageFailure::Reserve),
+            Err(FrameError::Serialize(_)) => Some(StageFailure::Serde),
+            Err(error) => panic!("unexpected staging error: {error:?}"),
+        };
+        self.stages.push(Staging {
+            phase,
+            reply_ok,
+            failure,
+            failed_reservation,
+            io: self.io,
+            frame: result
+                .as_ref()
+                .ok()
+                .filter(|_| self.capture_wire)
+                .map(|frame| {
+                    assert!(frame.len() <= 1024, "only capture small frames");
+                    frame.clone()
+                }),
+        });
+        result
+    }
+
+    pub(super) fn call_time(&self) -> Option<Instant> {
+        self.clock.as_ref().map(|clock| clock.now)
+    }
+
+    pub(super) fn call_deadline(&mut self, origin: Instant, deadline: Instant) {
+        if let Some(clock) = &mut self.clock {
+            clock.events.push(Timing::Deadline { origin, deadline });
+        }
+    }
+
+    pub(super) fn exchange(&mut self, deadline: Instant) {
+        self.exchanges += 1;
+        if let Some(clock) = &mut self.clock {
+            clock.events.push(Timing::Exchange(deadline));
+        }
+    }
+
+    pub(super) fn send_check(&mut self, deadline: Instant) {
+        if let Some(clock) = &mut self.clock
+            && !clock
+                .events
+                .iter()
+                .any(|event| matches!(event, Timing::SendCheck(_)))
+        {
+            clock.events.push(Timing::SendCheck(deadline));
+        }
+    }
+
+    pub(super) fn write(&mut self, bytes: &[u8], result: &io::Result<usize>) {
+        self.io.writes += 1;
+        if let Ok(count) = *result {
+            self.io.bytes_written += count;
+            if self.capture_wire {
+                assert!(
+                    self.written.len() + count <= 2048,
+                    "only capture small writes"
+                );
+                self.written.extend_from_slice(&bytes[..count]);
+            }
+        }
+    }
+
+    pub(super) fn read(&mut self, result: &io::Result<usize>) {
+        self.io.stdout_reads += 1;
+        if let Err(error) = result
+            && error.kind() == io::ErrorKind::WouldBlock
+        {
+            self.io.stdout_would_block += 1;
+        }
+    }
+
+    pub(super) fn after_receive_poll(&mut self) -> Result<()> {
+        self.io.receive_polls += 1;
+        if std::mem::take(&mut self.stop_after_receive_poll) {
+            bail!("receive poll checkpoint");
+        }
+        Ok(())
+    }
+}
 
 fn worker() -> WorkerRuntime {
     WorkerRuntime::new(&super::super::tests::binary(), Ok).unwrap()
+}
+
+fn reaped(pid: u32) {
+    for _ in 0..4 {
+        // WNOWAIT leaves every wait status for the owned Child.
+        let mut info = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(result, -1, "worker {pid} is still waitable");
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD), "{error}");
+        return;
+    }
+    panic!("waitid repeatedly interrupted for worker {pid}");
+}
+
+fn assert_recovery(worker: &mut WorkerRuntime, pid: u32) {
+    assert_eq!(worker.eval("(+ 40 2)").unwrap().values, ["42"]);
+    assert_eq!(worker.process_id(), pid);
+}
+
+fn assert_unsent(worker: &mut WorkerRuntime, failure: StageFailure) -> Staging {
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.exchanges, 0);
+    assert_eq!(probe.io, PipeActivity::default());
+    let [stage]: [Staging; 1] = probe.stages.try_into().unwrap();
+    assert_eq!(stage.phase, Stage::Call);
+    assert_eq!(stage.failure, Some(failure));
+    stage
+}
+
+fn assert_reserve_error(error: &anyhow::Error, stage: &Staging) {
+    assert_eq!(error.to_string(), "serialize Steel worker frame");
+    assert!(stage
+        .failed_reservation
+        .is_some_and(|size| (1..=1024).contains(&size)));
+    let mut causes = error.chain().skip(1);
+    assert!(matches!(
+        causes
+            .next()
+            .and_then(|error| error.downcast_ref::<FrameError>()),
+        Some(FrameError::EncodeReserve(_))
+    ));
+    assert!(causes.next().unwrap().is::<TryReserveError>());
+    assert!(causes.next().is_none());
+}
+
+const PAYLOAD_CAP: usize = 100_663_296;
+const EXACT_HEADER: [u8; 4] = [0x06, 0, 0, 0];
+const FALLBACK: &str = "host reply exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+const CATCH_HOST_ERROR: &str = r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "GetYinzVersion"))"#;
+const MODULE: &str = "(provide answer) (define answer 42)";
+const IMPORT: &str = r#"(require "./constant.scm") answer"#;
+const RESOLVE: &str = r#"(yinz-plugin-resolve "./constant.scm")"#;
+
+fn escaped_value(payload_len: usize, empty_envelope: &str) -> Value {
+    let length = payload_len - empty_envelope.len();
+    let mut text = "\0".repeat(length / 6);
+    text.extend(std::iter::repeat_n('x', length % 6));
+    Value::String(text)
+}
+
+fn oversized_host_reply(_: Value) -> Result<Value> {
+    Ok(escaped_value(PAYLOAD_CAP + 1, r#"{"HostReply":{"Ok":""}}"#))
+}
+
+fn source_worker() -> (WorkerRuntime, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("constant.scm"), MODULE).unwrap();
+    let root = SourceRoot::file(&directory.path().join("main.scm"), None).unwrap();
+    let mut worker = worker();
+    worker.set_source_root(root);
+    (worker, directory)
+}
+
+#[test]
+fn worker_public_call_keeps_deadline_set_before_staging() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    let origin = Instant::now() - Duration::from_secs(1);
+    let deadline = origin + Duration::from_secs(30);
+    worker.probe = Some(Probe {
+        clock: Some(CallClock {
+            now: origin,
+            events: Vec::new(),
+        }),
+        ..Probe::default()
+    });
+    assert_recovery(&mut worker, pid);
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.stages.len(), 1);
+    assert_eq!(probe.stages[0].phase, Stage::Call);
+    assert_eq!(probe.exchanges, 1);
+    assert!(probe.io.bytes_written > 0);
+    assert_eq!(
+        probe.clock.unwrap().events,
+        [
+            Timing::Deadline { origin, deadline },
+            Timing::StageEntered,
+            Timing::ClockAdvanced(origin + Duration::from_secs(7)),
+            Timing::StageCompleted,
+            Timing::Exchange(deadline),
+            Timing::SendCheck(deadline),
+        ]
+    );
+}
+
+#[test]
+fn worker_call_cap_rejection_is_unsent_and_preserves_pid() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    let envelope = r#"{"Call":{"Load":""}}"#;
+    let frame = worker
+        .stage(&Request::Call(Operation::Load(escaped_value(
+            PAYLOAD_CAP,
+            envelope,
+        ))))
+        .unwrap();
+    assert_eq!(frame.len(), 100_663_300);
+    assert_eq!(frame[..HEADER_LEN], EXACT_HEADER);
+    assert!(frame[HEADER_LEN..].starts_with(br#"{"Call":{"Load":"\u0000"#));
+    drop(frame);
+
+    worker.probe = Some(Probe::default());
+    let error = worker
+        .load(escaped_value(PAYLOAD_CAP + 1, envelope))
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
+    );
+    assert_unsent(&mut worker, StageFailure::Cap);
+    assert_recovery(&mut worker, pid);
+}
+
+#[test]
+fn worker_call_reserve_failure_is_unsent_and_preserves_pid() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    worker.probe = Some(Probe {
+        fault: Some(Stage::Call),
+        ..Probe::default()
+    });
+    let error = worker.eval("(+ 40 2)").unwrap_err();
+    let stage = assert_unsent(&mut worker, StageFailure::Reserve);
+    assert_reserve_error(&error, &stage);
+    assert_recovery(&mut worker, pid);
+}
+
+#[test]
+fn worker_call_serialize_error_is_unsent_and_preserves_pid() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    worker.probe = Some(Probe::default());
+    let path = Path::new(std::ffi::OsStr::from_bytes(b"\xff.scm"));
+    let error = worker.eval_with_path("(+ 40 2)", Some(path)).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "serialize Steel worker frame: path contains invalid UTF-8 characters"
+    );
+    let mut causes = error.chain().skip(1);
+    assert!(causes.next().unwrap().is::<serde_json::Error>());
+    assert!(causes.next().is_none());
+    assert_unsent(&mut worker, StageFailure::Serde);
+    assert_recovery(&mut worker, pid);
+}
+
+#[test]
+fn worker_host_reply_cap_rejection_sends_only_small_fallback() {
+    let mut worker =
+        WorkerRuntime::new(&super::super::tests::binary(), oversized_host_reply).unwrap();
+    let pid = worker.process_id();
+    worker.probe = Some(Probe {
+        capture_wire: true,
+        ..Probe::default()
+    });
+    let result = worker.eval(CATCH_HOST_ERROR).unwrap();
+    assert_eq!(result.values, [format!("\"{FALLBACK}\"")]);
+    let probe = worker.probe.take().unwrap();
+    let [call, primary, fallback]: [Staging; 3] = probe.stages.try_into().unwrap();
+    assert_eq!(call.phase, Stage::Call);
+    assert_eq!(primary.phase, Stage::HostReply);
+    assert_eq!(primary.reply_ok, Some(true));
+    assert_eq!(primary.failure, Some(StageFailure::Cap));
+    assert_eq!(fallback.phase, Stage::HostFallback);
+    assert_eq!(fallback.reply_ok, Some(false));
+    assert_eq!(primary.io.writes, fallback.io.writes);
+    assert_eq!(primary.io.bytes_written, fallback.io.bytes_written);
+    let expected = legacy_frame(&format!(r#"{{"HostReply":{{"Err":"{FALLBACK}"}}}}"#));
+    assert_eq!(fallback.frame.unwrap(), expected);
+    assert_eq!(
+        probe.written[..primary.io.bytes_written],
+        call.frame.unwrap()
+    );
+    assert_eq!(probe.written[primary.io.bytes_written..], expected);
+    assert_recovery(&mut worker, pid);
+}
+
+fn assert_reply_failure(worker: &mut WorkerRuntime, source: &str, phase: Stage) {
+    let pid = worker.process_id();
+    let interrupt = worker.interruption_handle();
+    worker.probe = Some(Probe {
+        fault: Some(phase),
+        ..Probe::default()
+    });
+    let result = worker.eval(source);
+    reaped(pid);
+    let error = result.unwrap_err();
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.exchanges, 1);
+    let mut stages = probe.stages.into_iter();
+    let call = stages.next().unwrap();
+    assert_eq!(call.phase, Stage::Call);
+    assert_eq!(call.failure, None);
+    let primary = stages.next().unwrap();
+    assert_eq!(primary.reply_ok, Some(true));
+    assert!(primary.io.writes > 0);
+    assert!(primary.io.bytes_written > 0);
+    assert_eq!(probe.io.writes, primary.io.writes);
+    assert_eq!(probe.io.bytes_written, primary.io.bytes_written);
+    let failed = if phase == Stage::HostFallback {
+        assert_eq!(primary.phase, Stage::HostReply);
+        assert_eq!(primary.failure, Some(StageFailure::Cap));
+        assert_eq!(primary.failed_reservation, None);
+        let fallback = stages.next().unwrap();
+        assert_eq!(fallback.reply_ok, Some(false));
+        fallback
+    } else {
+        primary
+    };
+    assert_eq!(failed.phase, phase);
+    assert_eq!(failed.failure, Some(StageFailure::Reserve));
+    assert_reserve_error(&error, &failed);
+    assert!(stages.next().is_none());
+    drop(interrupt);
+}
+
+#[test]
+fn worker_host_reply_reserve_failure_retires_owned_child() {
+    assert_reply_failure(&mut worker(), CATCH_HOST_ERROR, Stage::HostReply);
+}
+
+#[test]
+fn worker_host_reply_fallback_reserve_failure_retires_owned_child() {
+    let mut worker =
+        WorkerRuntime::new(&super::super::tests::binary(), oversized_host_reply).unwrap();
+    assert_reply_failure(&mut worker, CATCH_HOST_ERROR, Stage::HostFallback);
+}
+
+#[test]
+fn worker_source_reply_reserve_failure_retires_owned_child() {
+    let (mut worker, _directory) = source_worker();
+    assert_reply_failure(&mut worker, IMPORT, Stage::SourceReply);
+}
+
+#[test]
+fn worker_resolver_reply_reserve_failure_retires_owned_child() {
+    let (mut worker, _directory) = source_worker();
+    assert_reply_failure(&mut worker, RESOLVE, Stage::ResolverReply);
+}
+
+fn eval_with_observed_wire(
+    worker: &mut WorkerRuntime,
+    source: &str,
+    reply: (Stage, &str),
+) -> Result<EvalOutput> {
+    worker.probe = Some(Probe {
+        capture_wire: true,
+        ..Probe::default()
+    });
+    let result = worker.eval(source);
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.exchanges, 1);
+    let [call, staged_reply]: [Staging; 2] = probe.stages.try_into().unwrap();
+    assert_eq!((call.phase, staged_reply.phase), (Stage::Call, reply.0));
+    let expected_call = legacy_frame(&format!(
+        r#"{{"Call":{{"Eval":{{"source":{},"path":null,"origin":"yinz-module:main.scm"}}}}}}"#,
+        json!(source)
+    ));
+    let expected_reply = legacy_frame(reply.1);
+    assert_eq!(call.frame.unwrap(), expected_call);
+    assert_eq!(staged_reply.frame.unwrap(), expected_reply);
+    assert_eq!(staged_reply.io.bytes_written, expected_call.len());
+    assert!(staged_reply.io.writes > 0);
+    assert!(probe.io.writes > staged_reply.io.writes);
+    assert_eq!(probe.written, [expected_call, expected_reply].concat());
+    result
+}
+
+#[test]
+fn worker_stages_legacy_call_and_callback_reply_wire() {
+    let (mut worker, directory) = source_worker();
+    let pid = worker.process_id();
+    worker.host = Box::new(|command| {
+        if command == "allow" {
+            Ok(json!(42))
+        } else {
+            bail!("permission denied");
+        }
+    });
+    let host_ok = (Stage::HostReply, r#"{"HostReply":{"Ok":42}}"#);
+    let host_err = (
+        Stage::HostReply,
+        r#"{"HostReply":{"Err":"permission denied"}}"#,
+    );
+    assert_eq!(
+        eval_with_observed_wire(&mut worker, r#"(yinz-command "allow")"#, host_ok)
+            .unwrap()
+            .values,
+        ["42"]
+    );
+    let error =
+        eval_with_observed_wire(&mut worker, r#"(yinz-command "deny")"#, host_err).unwrap_err();
+    assert!(error.to_string().contains("permission denied"), "{error:#}");
+
+    let source_payload = format!(
+        r#"{{"SourceReply":{{"Ok":{{"id":"yinz-module:constant.scm","source":"{MODULE}"}}}}}}"#
+    );
+    let imported =
+        eval_with_observed_wire(&mut worker, IMPORT, (Stage::SourceReply, &source_payload))
+            .unwrap();
+    assert_eq!(imported.values.last().unwrap(), "42");
+    let error = eval_with_observed_wire(
+        &mut worker,
+        r#"(require "../escape.scm")"#,
+        (
+            Stage::SourceReply,
+            r#"{"SourceReply":{"Err":"module path escapes source root"}}"#,
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("module path escapes source root"),
+        "{error:#}"
+    );
+
+    let location = url::Url::from_file_path(
+        directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("constant.scm"),
+    )
+    .unwrap();
+    let location = json!(location.as_str());
+    let resolver_payload = format!(r#"{{"ResolverReply":{{"Ok":{location}}}}}"#);
+    assert_eq!(
+        eval_with_observed_wire(
+            &mut worker,
+            RESOLVE,
+            (Stage::ResolverReply, &resolver_payload)
+        )
+        .unwrap()
+        .values,
+        [location.to_string()]
+    );
+    let error = eval_with_observed_wire(
+        &mut worker,
+        r#"(yinz-plugin-resolve "../escape.scm")"#,
+        (
+            Stage::ResolverReply,
+            r#"{"ResolverReply":{"Err":"module path escapes source root"}}"#,
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("module path escapes source root"),
+        "{error:#}"
+    );
+    assert_recovery(&mut worker, pid);
+}
+
+#[test]
+fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    let interrupt = worker.interruption_handle();
+    let header = [0x06, 0, 0, 1];
+    assert!(worker.received.is_empty());
+    worker.received.extend_from_slice(&header);
+    let capacity = worker.received.capacity();
+    worker.probe = Some(Probe::default());
+    let result = worker.receive(Instant::now() + DEADLINE);
+    reaped(pid);
+    let error = result.err().expect("cap plus one must be rejected");
+    assert_eq!(format!("{error:#}"), "Steel worker frame exceeds 96 MiB");
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.io, PipeActivity::default());
+    assert_eq!(probe.receive_size, None);
+    assert_eq!(probe.decodes, 0);
+    assert_eq!(probe.body_appends, 0);
+    assert_eq!(worker.received, header);
+    assert_eq!(worker.received.capacity(), capacity);
+    assert!(capacity <= 8192);
+    drop(interrupt);
+}
+
+#[test]
+fn worker_admits_exact_cap_header_and_polls_for_body() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    assert!(worker.received.is_empty());
+    worker.received.extend_from_slice(&EXACT_HEADER);
+    let capacity = worker.received.capacity();
+    worker.probe = Some(Probe {
+        stop_after_receive_poll: true,
+        ..Probe::default()
+    });
+    let deadline = Instant::now() + DEADLINE;
+    let error = worker
+        .receive(deadline)
+        .err()
+        .expect("expected poll checkpoint");
+    assert_eq!(error.to_string(), "receive poll checkpoint");
+    assert!(Instant::now() < deadline);
+    let probe = worker.probe.take().unwrap();
+    let size = probe.receive_size.unwrap();
+    assert_eq!(size.payload_len(), PAYLOAD_CAP);
+    assert_eq!(size.frame_len(), 100_663_300);
+    assert_eq!(probe.io.stdout_reads, 1);
+    assert_eq!(probe.io.stdout_would_block, 1);
+    assert_eq!(probe.io.receive_polls, 1);
+    assert_eq!(probe.decodes, 0);
+    assert_eq!(probe.body_appends, 0);
+    assert_eq!(worker.received, EXACT_HEADER);
+    assert_eq!(worker.received.capacity(), capacity);
+    assert!(capacity <= 8192);
+    worker.received.drain(..HEADER_LEN);
+    assert_recovery(&mut worker, pid);
+}
+
+#[test]
+fn worker_malformed_response_consumes_one_buffered_frame() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    assert!(worker.received.is_empty());
+    let following = legacy_frame(r#"{"Finished":{"Ok":{"Text":"following"}}}"#);
+    worker.received = legacy_frame("{");
+    worker.received.extend_from_slice(&following);
+    worker.probe = Some(Probe::default());
+    let deadline = Instant::now() + DEADLINE;
+    let error = worker
+        .receive(deadline)
+        .err()
+        .expect("malformed response must fail");
+    assert_eq!(error.to_string(), "decode Steel worker response");
+    let mut causes = error.chain().skip(1);
+    let cause = causes
+        .next()
+        .unwrap()
+        .downcast_ref::<serde_json::Error>()
+        .unwrap();
+    assert_eq!(cause.classify(), serde_json::error::Category::Eof);
+    assert_eq!((cause.line(), cause.column()), (1, 1));
+    assert!(causes.next().is_none());
+    assert_eq!(worker.received, following);
+    assert!(matches!(
+        worker.receive(deadline).unwrap(),
+        Response::Finished(Ok(Output::Text(text))) if text == "following"
+    ));
+    assert!(worker.received.is_empty());
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.decodes, 2);
+    assert_eq!(probe.body_appends, 0);
+    assert_eq!(probe.io, PipeActivity::default());
+    assert_recovery(&mut worker, pid);
 }
 
 fn stop(worker: &WorkerRuntime) {
@@ -37,11 +713,12 @@ fn worker_transports_large_requests_and_host_replies_after_forced_backpressure()
     let mut worker = worker();
     worker.eval("(define (echo value) value)").unwrap();
     let text = "界".repeat(3 * 1024 * 1024);
-    let frame = protocol::encode(&Request::Call(Operation::Invoke(
-        "echo".into(),
-        vec![json!(text)],
-    )))
-    .unwrap();
+    let frame = STEEL_CODEC
+        .encode_json(&Request::Call(Operation::Invoke(
+            "echo".into(),
+            vec![json!(text)],
+        )))
+        .unwrap();
     stop(&worker);
     let sent = fill_input(&mut worker, &frame);
     assert_eq!(
@@ -68,10 +745,11 @@ fn worker_transports_large_requests_and_host_replies_after_forced_backpressure()
 fn worker_send_deadline_kills_a_child_with_a_full_input_pipe() {
     let mut worker = worker();
     stop(&worker);
-    let frame = protocol::encode(&Request::Call(Operation::Load(json!(
-        "x".repeat(8 * 1024 * 1024)
-    ))))
-    .unwrap();
+    let frame = STEEL_CODEC
+        .encode_json(&Request::Call(Operation::Load(json!(
+            "x".repeat(8 * 1024 * 1024)
+        ))))
+        .unwrap();
     let sent = fill_input(&mut worker, &frame);
     let error = worker
         .send_frame(&frame[sent..], Instant::now() + Duration::from_millis(100))
@@ -84,10 +762,11 @@ fn worker_send_deadline_kills_a_child_with_a_full_input_pipe() {
 fn worker_send_cancellation_releases_a_full_input_pipe() {
     let mut worker = worker();
     stop(&worker);
-    let frame = protocol::encode(&Request::Call(Operation::Load(json!(
-        "x".repeat(8 * 1024 * 1024)
-    ))))
-    .unwrap();
+    let frame = STEEL_CODEC
+        .encode_json(&Request::Call(Operation::Load(json!(
+            "x".repeat(8 * 1024 * 1024)
+        ))))
+        .unwrap();
     let sent = fill_input(&mut worker, &frame);
     let interrupt = worker.interruption_handle();
     let thread = std::thread::spawn(move || {
