@@ -896,12 +896,16 @@ fn neutral_closure_empty_wait_rechecks_live_controls() {
         Err(ExchangeError::Interrupted)
     ));
     c.killed();
+    Due::Token.check(wait(&c));
     let t = c.trace();
     assert_eq!(t.polls.len(), 2);
     assert!(t
         .polls
         .iter()
         .all(|(streams, ms, r, _)| streams.is_empty() && *ms == 10 && *r == Ok(0)));
+    assert!(t.order.ends_with(&[
+        "poll", "polled", "status", "running", "poll", "polled", "status", "running", "retire"
+    ]));
     assert_eq!(t.results, [Ok(0)]);
     assert_eq!(t.diagnostics.len(), 1);
     assert_eq!(t.diagnostics[0].2, Ok(0));
@@ -995,6 +999,19 @@ fn backpressured_poll_close_reaches_native_epipe() {
                 w.running();
             },
             Closure => {
+                // Only the positive writer wake can precede this EPIPE.
+                assert_eq!(t.polls.len(), 2);
+                assert_eq!(t.written.last(), Some(&Err(libc::EPIPE)));
+                assert!(t.order.ends_with(&[
+                    "polled",
+                    "status",
+                    "running",
+                    "diagnostic",
+                    "diagnosed",
+                    "write",
+                    "written",
+                    "closure",
+                ]));
                 w.running();
                 w.out(&wire(NEXT));
                 w.err(LIVE);
@@ -1015,15 +1032,6 @@ fn backpressured_poll_close_reaches_native_epipe() {
     assert_eq!(t.polls.len(), 3);
     assert_eq!(t.polls[1].2, Ok(1));
     assert!(t.polls[1].3[0] & (libc::POLLERR | libc::POLLHUP) != 0);
-    assert!(t.order.windows(6).any(|seq| seq
-        == [
-            "polled",
-            "status",
-            "observed",
-            "diagnostic",
-            "diagnosed",
-            "write"
-        ]));
     assert_eq!(t.written.last(), Some(&Err(libc::EPIPE)));
     assert_eq!(t.written[t.written.len() - 2], Err(libc::EAGAIN));
     assert_eq!(t.writes.last().unwrap().0, t.accepted());

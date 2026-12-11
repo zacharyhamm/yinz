@@ -402,7 +402,7 @@ impl Trace {
             Instant::now() < w.bound && self.order.len() < 100_000,
             "fixture watchdog"
         );
-        self.native.extend(w.guard.context.take_trace());
+        let native = w.guard.context.take_trace();
         let tag = match e {
             Event::Read(n) => {
                 assert!(n > 0 && x.output.is_some());
@@ -491,13 +491,15 @@ impl Trace {
             },
             Event::Observed(result) => {
                 assert_eq!(
-                    self.native.last(),
+                    native.last(),
                     Some(&Operation::Observe(WaitStage::Status, w.pid, false))
                 );
                 if matches!(result, Ok(ProcessStatus::Running)) {
                     self.running += 1;
+                    "running"
+                } else {
+                    "observed"
                 }
-                "observed"
             },
             Event::Retire(_, decision) => {
                 assert!(!self.retired && x.input.is_none());
@@ -512,6 +514,7 @@ impl Trace {
                 "retry"
             },
         };
+        self.native.extend(native);
         self.order.push(tag);
     }
 }
@@ -589,7 +592,7 @@ impl Case {
                 expected.extend([
                     Operation::Signal(SignalStep::InitialGroup, -pid, libc::SIGKILL),
                     Operation::Signal(SignalStep::Direct, pid, libc::SIGKILL),
-                    Operation::Observe(WaitStage::Confirmation, pid, true),
+                    confirmation(pid, &self.terminal().retirement.direct),
                 ]);
             }
             expected.extend([
@@ -633,6 +636,25 @@ pub fn same(a: &ExchangeError, b: &ExchangeError) {
     }
 }
 
+fn confirmation(pid: libc::pid_t, direct: &SignalOutcome) -> Operation {
+    // The group signal alone can account for a SIGKILL exit.
+    Operation::Observe(
+        WaitStage::Confirmation,
+        pid,
+        matches!(direct, SignalOutcome::Sent),
+    )
+}
+
+fn signal_matches(errno: Option<i32>, outcome: &SignalOutcome) -> bool {
+    match (errno, outcome) {
+        (None, SignalOutcome::Sent) | (Some(libc::ESRCH), SignalOutcome::Missing) => true,
+        (Some(errno), SignalOutcome::Failed(error)) => {
+            errno != libc::ESRCH && error.raw_os_error() == Some(errno)
+        },
+        _ => false,
+    }
+}
+
 pub fn check_report(w: &Worker, r: &Retirement, exit: NativeExit) {
     let killed = exit == NativeExit::Signaled(libc::SIGKILL);
     let phase = if killed {
@@ -665,15 +687,38 @@ pub fn check_report(w: &Worker, r: &Retirement, exit: NativeExit) {
                 SignalStep::Direct => &r.direct,
                 SignalStep::FinalGroup => &r.final_group,
             };
-            match record.error {
-                None => assert!(matches!(actual, SignalOutcome::Sent)),
-                Some(libc::ESRCH) => assert!(matches!(actual, SignalOutcome::Missing)),
-                other => panic!("unexpected native signal result {other:?}"),
+            if step == SignalStep::FinalGroup && guard.live_member.is_some() {
+                assert_eq!(record.error, None);
             }
+            // Darwin can report EPERM for a group containing only a terminal child.
+            assert!(
+                signal_matches(record.error, actual),
+                "{step:?} outcome {actual:?} differs from native errno {:?}",
+                record.error
+            );
         }
     });
     if !killed {
         assert!(matches!(r.initial_group, SignalOutcome::Skipped));
         assert!(matches!(r.direct, SignalOutcome::Skipped));
     }
+}
+
+#[test]
+fn signal_outcomes_and_confirmation_follow_native_results() {
+    let failed = |errno| SignalOutcome::Failed(Arc::new(io::Error::from_raw_os_error(errno)));
+    for (errno, outcome, blocking) in [
+        (None, SignalOutcome::Sent, true),
+        (Some(libc::ESRCH), SignalOutcome::Missing, false),
+        (Some(libc::EPERM), failed(libc::EPERM), false),
+    ] {
+        assert!(signal_matches(errno, &outcome));
+        assert_eq!(
+            confirmation(42, &outcome),
+            Operation::Observe(WaitStage::Confirmation, 42, blocking)
+        );
+    }
+    assert!(!signal_matches(Some(libc::EPERM), &failed(libc::EIO)));
+    assert!(!signal_matches(Some(libc::ESRCH), &failed(libc::ESRCH)));
+    assert!(!signal_matches(None, &SignalOutcome::Skipped));
 }
