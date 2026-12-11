@@ -75,6 +75,8 @@ pub enum ValidationReason {
 pub enum ManifestJoinKind {
     OriginalParent,
     AncestryParent,
+    /// A recovery entry named a child with a recorded original '..' hop.
+    EntryParent,
     RecoveredParent,
     RootArrival,
     RecoveredRoot,
@@ -848,6 +850,20 @@ impl Proof<'_> {
             if let Some(expected) = probe.named {
                 probe.check(expected, found)?;
             }
+            // Even a sibling we would skip supplies a predecessor for the
+            // directory it names. Reconcile it before reading another entry.
+            if found.file_type == libc::S_IFDIR
+                && let Some((hop, saved_parent)) = records.parents.get(&found)
+            {
+                probe.related = probe.original.replace(hop.clone());
+                probe.named = Some(found);
+                self.join(
+                    probe,
+                    ManifestJoinKind::EntryParent,
+                    *saved_parent,
+                    relation.parent,
+                )?;
+            }
             if found != relation.child {
                 continue;
             }
@@ -1068,11 +1084,11 @@ impl Proof<'_> {
             },
             _ => unreachable!("component walk after regular selection"),
         };
-        let held = self.stat(
-            &Site::new(Initial, Rooted, Op::RootHeldStat, 0),
-            root,
-            Call::Stat,
-        )?;
+        let root_stat = Site::new(Initial, Rooted, Op::RootHeldStat, 0);
+        let held = self.stat(&root_stat, root, Call::Stat)?;
+        if base.as_raw_fd() == root.as_raw_fd() {
+            root_stat.check(original.base, held)?;
+        }
         let arrival = original.arrival(held);
         let mut route = ManifestPathProof {
             original,

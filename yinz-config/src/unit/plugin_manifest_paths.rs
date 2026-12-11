@@ -3009,7 +3009,7 @@ impl Observations for Monitor<'_> {
         if matches!(site.operation, Op::ForwardSearchOpen) {
             let events = self.events.borrow();
             let previous = events.last().unwrap();
-            // Recovered names may have a prepaid original comparison.
+            // A recovered name may also have binding and parent comparisons.
             let named = events
                 .iter()
                 .rev()
@@ -3102,6 +3102,9 @@ impl Observations for Monitor<'_> {
         match self.script.reads {
             Reads::Team if site.position == 0 => Some(Ok(Some(
                 [c"plugin.py", c"bin", c"nested"][site.entry.unwrap()].to_owned(),
+            ))),
+            Reads::Team if site.position == 1 => Some(Ok(Some(
+                [c"tools", c"team"][site.entry.unwrap()].to_owned(),
             ))),
             Reads::End => Some(Ok(None)),
             Reads::Error => Some(Err(libc::EIO)),
@@ -3888,7 +3891,19 @@ fn early_controls(census: &Census, anchor: &File) {
     assert_eq!(held(anchor.as_raw_fd()), directory);
 }
 
-fn local_contrasts(census: &Census) {
+fn local_contrasts(census: &Census, tree: &Layout) {
+    let local = Case::new(census, &tree.tools, &tree.tools, "./plugin.py");
+    let control = local.control();
+    assert_replay(&control);
+    let root = control.index(Initial, Rooted, Op::RootHeldStat, None);
+    let tools = tree.stat("repo/tools");
+    control.events[root]
+        .attempt()
+        .genuine(Observation::Metadata(tools));
+    let sibling = tree.stat("repo/team");
+    let d = local.fault(&control, root, Change::Replace(sibling), Stop::Changed);
+    assert_eq!((d.expected, d.observed), (Some(tools), Some(sibling)));
+
     let (dir, base) = forward_fixture();
     early_controls(census, &base);
     forward_disagreement(census, ForwardConflict::NamedType);
@@ -4149,6 +4164,68 @@ fn parent_contrasts(census: &Census, t: &Layout) {
     }
 }
 
+fn recovery_entry_parent(case: &Case<'_>, run: &Run<'_>, t: &Layout) {
+    let p = run.confirmed();
+    let nested = t.stat("repo/team/nested");
+    let team = t.stat("repo/team");
+    let found = run.index(Initial, Recovery, Op::EntryNamedStat, Some(c"nested"));
+    run.events[found]
+        .attempt()
+        .genuine(Observation::Metadata(nested));
+    let agreement = &run.events[found + 1];
+    assert!(agreement.comparison);
+    assert_eq!(agreement.site.comparison, Some(Join::EntryParent));
+    assert_eq!(position(&agreement.site), Some(0..2));
+    assert_eq!(agreement.site.named, Some(nested));
+    assert_eq!(agreement.site.expected, Some(team));
+    assert_eq!(agreement.site.observed, Some(team));
+    assert_eq!(
+        run.index(Initial, Recovery, Op::ForwardSearchOpen, Some(c"nested")),
+        found + 2
+    );
+    assert!(p.joins.iter().any(|j| j.kind == Join::EntryParent
+        && j.position == 0
+        && j.original_index == Some(0)
+        && j.expected == team
+        && j.observed == team));
+
+    // The second scan names team in repo. An unrelated name can
+    // still identify the child of the original '..' from nested.
+    let tools = run.index(Initial, Recovery, Op::EntryNamedStat, Some(c"tools"));
+    let entry = &run.events[tools];
+    let repo = t.stat("repo");
+    assert_eq!((entry.site.position, entry.site.entry), (1, Some(0)));
+    assert_eq!(entry.site.from, Some(repo));
+    assert_eq!(entry.site.original, None);
+    entry
+        .attempt()
+        .genuine(Observation::Metadata(t.stat("repo/tools")));
+    assert_eq!(run.events[tools + 1].site.operation, Op::Read);
+    assert_eq!(run.events[tools + 2].site.name.as_deref(), Some(c"team"));
+    let conflict = case.run(LIMIT, Some((tools, Change::Replace(nested))));
+    assert_eq!(conflict.changes, 1);
+    let d = conflict.stop(Stop::Changed, None);
+    let stat = conflict.events[tools].attempt();
+    assert_eq!(stat.request, entry.attempt().request);
+    assert_eq!(stat.native, entry.attempt().native);
+    assert_eq!(stat.returned, Some(Observation::Metadata(nested)));
+    assert_eq!(conflict.events.len(), tools + 2);
+    let comparison = &conflict.events[tools + 1];
+    assert!(comparison.comparison);
+    assert!(comparison.matches(Initial, Recovery, Op::EntryNamedStat));
+    check_site(d, &comparison.site);
+    assert_eq!(d.comparison, Some(Join::EntryParent));
+    assert_eq!((d.position, d.entry), (1, Some(0)));
+    assert_eq!(d.name.as_deref(), Some(c"tools"));
+    assert_eq!(d.recovering, Some(p.ancestry[1]));
+    assert_eq!((d.from, d.named), (Some(repo), Some(nested)));
+    let hop = d.original.as_ref().unwrap();
+    assert_eq!(hop.index, 0);
+    assert_eq!(hop.component.as_c_str(), c"..");
+    assert_eq!(position(d), Some(0..2));
+    assert_eq!((d.expected, d.observed), (Some(team), Some(repo)));
+}
+
 fn recovery_contrasts(census: &Census, t: &Layout) {
     let spare = t.stat("spare");
     let simple = Case::new(census, &t.tools, &t.repo, "./plugin.py");
@@ -4203,6 +4280,7 @@ fn recovery_contrasts(census: &Census, t: &Layout) {
         case.fault(&run, hit, Change::Fail(libc::ENOENT), Stop::LostBinding);
         case.fault(&run, hit, Change::Fail(libc::EACCES), Stop::Native);
         if forward {
+            recovery_entry_parent(&case, &run, t);
             assert_eq!(run.events[first].site.original, None);
             let skip = case.run(LIMIT, Some((first, Change::Fail(libc::ENOENT))));
             assert_eq!(skip.changes, 1);
@@ -4211,10 +4289,6 @@ fn recovery_contrasts(census: &Census, t: &Layout) {
             case.fault(&run, hit, Change::Replace(spare), Stop::Changed);
             let open = run.index(Initial, Recovery, Op::ForwardSearchOpen, Some(c"nested"));
             let held = open + 1;
-            assert_eq!(run.events[open - 1].site.operation, Op::EntryNamedStat);
-            run.events[open - 1]
-                .attempt()
-                .genuine(Observation::Metadata(nested));
             assert_eq!(run.events[held].site.operation, Op::ForwardHeldStat);
             let d = case.fault(&run, held, Change::Replace(spare), Stop::Changed);
             assert_eq!((d.entry, d.position, d.original), (Some(2), 0, None));
@@ -4261,8 +4335,8 @@ fn recovery_contrasts(census: &Census, t: &Layout) {
 #[test]
 fn confirmation_closing_observations() {
     isolated("confirmation_closing_observations", |census| {
-        local_contrasts(&census);
         let tree = Layout::new();
+        local_contrasts(&census, &tree);
         parent_contrasts(&census, &tree);
         recovery_contrasts(&census, &tree);
     });
@@ -4293,7 +4367,9 @@ fn check_cutoffs(
     let mut i = 0;
     while i < control.events.len() {
         let event = &control.events[i];
-        let hit = event.site.operation == Op::EntryNamedStat && event.site.original.is_some();
+        let hit = !event.comparison
+            && event.site.operation == Op::EntryNamedStat
+            && event.site.original.is_some();
         if hit {
             assert!(control.events[i + 1].comparison);
         }
@@ -4305,6 +4381,7 @@ fn check_cutoffs(
             check_site(d, &event.site);
             if event.comparison {
                 assert_eq!(d.comparison, event.site.comparison);
+                assert_eq!(d.named, event.site.named);
                 assert_eq!(d.expected, event.site.expected);
                 assert_eq!(d.observed, event.site.observed);
                 assert_eq!(d.related, event.site.related);
@@ -4331,6 +4408,7 @@ fn confirmation_resource_bounds() {
         let index = |op, name| run.index(Initial, Recovery, op, name);
         let first = index(Op::EntryNamedStat, Some(c"plugin.py"));
         let hit = index(Op::EntryNamedStat, Some(c"bin"));
+        let tools = index(Op::EntryNamedStat, Some(c"tools"));
         let open = index(Op::ForwardSearchOpen, Some(c"nested"));
         let held = index(Op::ForwardHeldStat, Some(c"nested"));
         let adopt = index(Op::Adopt, None);
@@ -4356,6 +4434,12 @@ fn confirmation_resource_bounds() {
                 Some(libc::ENOENT),
             ),
             (hit, Change::Replace(spare), Stop::Changed, None),
+            (
+                tools,
+                Change::Replace(tree.stat("repo/team/nested")),
+                Stop::Changed,
+                None,
+            ),
             (
                 open,
                 Change::Fail(libc::ENOTDIR),
@@ -4396,6 +4480,15 @@ fn confirmation_resource_bounds() {
             &terminal,
             Some((hit, Change::Fail(libc::ENOENT))),
             Some((Stop::LostBinding, Some(libc::ENOENT))),
+        );
+        let local = Case::new(&census, &tree.tools, &tree.tools, "./plugin.py");
+        let root = local
+            .control()
+            .index(Initial, Rooted, Op::RootHeldStat, None);
+        check_cutoffs(
+            &local,
+            Some((root, Change::Replace(tree.stat("repo/team")))),
+            Some((Stop::Changed, None)),
         );
         let returning = Case::new(&census, &tree.tools, &tree.repo, RETURN);
         check_cutoffs(&returning, None, None);
