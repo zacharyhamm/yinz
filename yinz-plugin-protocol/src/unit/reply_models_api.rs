@@ -1,11 +1,533 @@
 use serde_json::{json, Number, Value};
+use std::{ffi::OsStr, path::PathBuf};
+use yinz_plugin_protocol::{
+    decode_command, decode_pick_request_reply, decode_reply, encode_command,
+    encode_pick_request_reply, encode_reply, has_typed_reply, SuccessReply,
+};
 use yinz_types::{
     configuration::{
         ActionPropertyValue, ConfigurationSetting, ConfigurationSnapshot, Node, Patch,
     },
+    data::{CommandType, PaneId, PluginCommand},
+    pick::{PickCommand, PickKind, PickOptions, PickRequest},
     project_config::{ProjectConfig, Snapshot},
     session_destination::{ClientReply, Destination, Entry, Inventory},
 };
+
+const CURRENT_PICK_REPLY: &str = r#"{"options":{"kind":"file","roots":["/work/src"],"extensions":["rs","tar.gz"],"hidden":true,"timeoutMs":1500},"cwd":"/work"}"#;
+const DIRECTORY_PICK_REPLY: &str = r#"{"options":{"kind":"directory","roots":null,"extensions":null,"hidden":null,"timeoutMs":null},"cwd":"/work"}"#;
+const ZERO_TIMEOUT_PICK_REPLY: &str = r#"{"options":{"kind":"file","roots":["/work/src"],"extensions":[],"hidden":false,"timeoutMs":0},"cwd":"/work/./repo//"}"#;
+const INVALID_PICK_EXTENSIONS: [&str; 9] =
+    ["", ".rs", "r\0s", "r/s", "r\\s", "r*s", "r?s", "r[s", "r]s"];
+
+fn pick_request_selector() -> PickCommand {
+    let PluginCommand::Pick(request) = decode_command(json!({"Pick": "Request"})).unwrap() else {
+        panic!("expected a Pick command");
+    };
+    assert_eq!(request, PickCommand::Request);
+    request
+}
+
+fn assert_json_bytes(wire: &Value, expected: &str) {
+    assert_eq!(serde_json::to_vec(wire).unwrap(), expected.as_bytes());
+}
+
+#[test]
+fn scoped_pick_request_current_contract() {
+    let request = pick_request_selector();
+    assert_eq!(
+        decode_pick_request_reply(&request, Value::Null).unwrap(),
+        None
+    );
+    assert_json_bytes(&encode_pick_request_reply(&request, None).unwrap(), "null");
+
+    let wire = serde_json::from_str(CURRENT_PICK_REPLY).unwrap();
+    assert_eq!(
+        decode_pick_request_reply(&request, wire).unwrap(),
+        Some(PickRequest {
+            options: PickOptions {
+                kind: PickKind::File,
+                roots: Some(vec!["/work/src".into()]),
+                extensions: Some(vec!["rs".into(), "tar.gz".into()]),
+                hidden: Some(true),
+                timeout_ms: Some(1500),
+            },
+            cwd: PathBuf::from("/work"),
+        })
+    );
+    let file = PickRequest {
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(vec!["/work/src".into()]),
+            extensions: Some(vec!["rs".into(), "tar.gz".into()]),
+            hidden: Some(true),
+            timeout_ms: Some(1500),
+        },
+        cwd: PathBuf::from("/work"),
+    };
+    let encoded = encode_pick_request_reply(&request, Some(&file)).unwrap();
+    assert_json_bytes(&encoded, CURRENT_PICK_REPLY);
+    let shared = encode_reply(&CommandType::Pick, SuccessReply::Json(encoded.clone())).unwrap();
+    assert_json_bytes(&shared, CURRENT_PICK_REPLY);
+    assert_eq!(
+        decode_reply(&CommandType::Pick, shared).unwrap(),
+        SuccessReply::Json(encoded)
+    );
+
+    let maximum = PickRequest {
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(vec!["/work/src".into()]),
+            extensions: Some(vec!["rs".into(), "tar.gz".into()]),
+            hidden: Some(true),
+            timeout_ms: Some(u64::MAX),
+        },
+        cwd: PathBuf::from("/work"),
+    };
+    assert_json_bytes(
+        &encode_pick_request_reply(&request, Some(&maximum)).unwrap(),
+        r#"{"options":{"kind":"file","roots":["/work/src"],"extensions":["rs","tar.gz"],"hidden":true,"timeoutMs":18446744073709551615},"cwd":"/work"}"#,
+    );
+
+    let wire = serde_json::from_str(DIRECTORY_PICK_REPLY).unwrap();
+    assert_eq!(
+        decode_pick_request_reply(&request, wire).unwrap(),
+        Some(PickRequest {
+            options: PickOptions {
+                kind: PickKind::Directory,
+                roots: None,
+                extensions: None,
+                hidden: None,
+                timeout_ms: None,
+            },
+            cwd: PathBuf::from("/work"),
+        })
+    );
+    let mut directory = PickRequest {
+        options: PickOptions {
+            kind: PickKind::Directory,
+            roots: None,
+            extensions: None,
+            hidden: None,
+            timeout_ms: None,
+        },
+        cwd: PathBuf::from("/work"),
+    };
+    assert_json_bytes(
+        &encode_pick_request_reply(&request, Some(&directory)).unwrap(),
+        DIRECTORY_PICK_REPLY,
+    );
+
+    let wire = serde_json::from_str(ZERO_TIMEOUT_PICK_REPLY).unwrap();
+    let decoded = decode_pick_request_reply(&request, wire).unwrap().unwrap();
+    assert_eq!(
+        decoded,
+        PickRequest {
+            options: PickOptions {
+                kind: PickKind::File,
+                roots: Some(vec!["/work/src".into()]),
+                extensions: Some(Vec::new()),
+                hidden: Some(false),
+                timeout_ms: Some(0),
+            },
+            cwd: PathBuf::from("/work/./repo//"),
+        }
+    );
+    assert_eq!(decoded.cwd.as_os_str(), OsStr::new("/work/./repo//"));
+    for literal in [
+        r#"{"options":{"kind":"file","roots":["/work/src"]},"cwd":"/work/./repo//"}"#,
+        r#"{"options":{"kind":"file","roots":["/work/src"],"extensions":null,"hidden":null,"timeoutMs":null},"cwd":"/work/./repo//"}"#,
+    ] {
+        let wire = serde_json::from_str(literal).unwrap();
+        assert_eq!(
+            decode_pick_request_reply(&request, wire).unwrap(),
+            Some(PickRequest {
+                options: PickOptions {
+                    kind: PickKind::File,
+                    roots: Some(vec!["/work/src".into()]),
+                    extensions: None,
+                    hidden: None,
+                    timeout_ms: None,
+                },
+                cwd: PathBuf::from("/work/./repo//"),
+            })
+        );
+    }
+    let zero_timeout = PickRequest {
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(vec!["/work/src".into()]),
+            extensions: Some(Vec::new()),
+            hidden: Some(false),
+            timeout_ms: Some(0),
+        },
+        cwd: PathBuf::from("/work/./repo//"),
+    };
+    assert_json_bytes(
+        &encode_pick_request_reply(&request, Some(&zero_timeout)).unwrap(),
+        ZERO_TIMEOUT_PICK_REPLY,
+    );
+
+    for roots in [vec![], vec!["one", "two"], vec![""], vec!["/work/\0src"]] {
+        let mut invalid = file.clone();
+        invalid.options.roots = Some(roots.into_iter().map(str::to_owned).collect());
+        assert!(
+            encode_pick_request_reply(&request, Some(&invalid)).is_err(),
+            "{invalid:?}"
+        );
+    }
+    for extension in INVALID_PICK_EXTENSIONS {
+        let mut invalid = file.clone();
+        invalid.options.extensions = Some(vec![extension.into()]);
+        assert!(
+            encode_pick_request_reply(&request, Some(&invalid)).is_err(),
+            "{extension:?}"
+        );
+    }
+    for extensions in [vec![], vec!["rs".into()]] {
+        directory.options.extensions = Some(extensions);
+        assert!(
+            encode_pick_request_reply(&request, Some(&directory)).is_err(),
+            "{directory:?}"
+        );
+    }
+
+    for kind in [json!({"file": null}), json!({"directory": null})] {
+        let wire = json!({"options": {"kind": kind}, "cwd": "/work"});
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+        assert_eq!(
+            encode_reply(&CommandType::Pick, SuccessReply::Json(wire.clone())).unwrap(),
+            wire
+        );
+        assert_eq!(
+            decode_reply(&CommandType::Pick, wire.clone()).unwrap(),
+            SuccessReply::Json(wire)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let invalid_cwd = PickRequest {
+            cwd: OsString::from_vec(b"/work/\xff".to_vec()).into(),
+            ..file
+        };
+        let error = encode_pick_request_reply(&request, Some(&invalid_cwd)).unwrap_err();
+        assert_eq!(error.to_string(), "encoding Pick(Request) success reply");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "path contains invalid UTF-8 characters"
+        );
+    }
+}
+
+#[test]
+fn scoped_pick_request_legacy_contract() {
+    let request = pick_request_selector();
+    let expected = PickRequest {
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(
+                ["/legacy/src", "other", "/legacy/src", "./vendor"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            extensions: Some(vec!["rs".into(), "tar.gz".into()]),
+            hidden: Some(true),
+            timeout_ms: Some(u64::MAX),
+        },
+        cwd: PathBuf::from("/legacy"),
+    };
+    for literal in [
+        r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":true,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
+        r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":false,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
+        r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":null,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
+    ] {
+        let decoded =
+            decode_pick_request_reply(&request, serde_json::from_str(literal).unwrap()).unwrap();
+        assert_eq!(decoded.as_ref(), Some(&expected));
+        assert!(encode_pick_request_reply(&request, decoded.as_ref()).is_err());
+    }
+    assert!(encode_pick_request_reply(&request, Some(&expected)).is_err());
+
+    for literal in [
+        r#"{"options":{"kind":"file","recursive":true},"cwd":"/legacy"}"#,
+        r#"{"options":{"kind":"file","roots":null,"extensions":null,"hidden":null,"recursive":false,"timeoutMs":null},"cwd":"/legacy"}"#,
+    ] {
+        let wire = serde_json::from_str(literal).unwrap();
+        assert_eq!(
+            decode_pick_request_reply(&request, wire).unwrap(),
+            Some(PickRequest {
+                options: PickOptions {
+                    kind: PickKind::File,
+                    roots: None,
+                    extensions: None,
+                    hidden: None,
+                    timeout_ms: None,
+                },
+                cwd: PathBuf::from("/legacy"),
+            })
+        );
+    }
+
+    let single = json!({"options": {"kind": "file", "roots": ["/legacy/src"], "extensions": [],
+        "hidden": false, "recursive": true, "timeoutMs": 0}, "cwd": "/legacy"});
+    let decoded = decode_pick_request_reply(&request, single)
+        .unwrap()
+        .unwrap();
+    let expected = PickRequest {
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(vec!["/legacy/src".into()]),
+            extensions: Some(Vec::new()),
+            hidden: Some(false),
+            timeout_ms: Some(0),
+        },
+        cwd: PathBuf::from("/legacy"),
+    };
+    assert_eq!(decoded, expected);
+    let current_bytes = r#"{"options":{"kind":"file","roots":["/legacy/src"],"extensions":[],"hidden":false,"timeoutMs":0},"cwd":"/legacy"}"#;
+    assert_json_bytes(
+        &encode_pick_request_reply(&request, Some(&decoded)).unwrap(),
+        current_bytes,
+    );
+    assert_json_bytes(
+        &encode_pick_request_reply(&request, Some(&expected)).unwrap(),
+        current_bytes,
+    );
+
+    for roots in [
+        json!([]),
+        json!("path"),
+        json!({"0": "path"}),
+        json!(["valid", ""]),
+        json!(["valid", "invalid\0path"]),
+        json!(["valid", 7]),
+    ] {
+        let wire = json!({"options": {"kind": "file", "roots": roots, "recursive": true}, "cwd": "/legacy"});
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+    for extensions in [json!("rs"), json!([true])]
+        .into_iter()
+        .chain(INVALID_PICK_EXTENSIONS.map(|extension| json!([extension])))
+    {
+        let wire = json!({"options": {"kind": "file", "extensions": extensions, "recursive": true}, "cwd": "/legacy"});
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+    for extensions in [json!([]), json!(["rs"])] {
+        let wire = json!({"options": {"kind": "directory", "extensions": extensions, "recursive": true}, "cwd": "/legacy"});
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+    for timeout in [
+        "-1",
+        "1.5",
+        "1.0",
+        "18446744073709551616",
+        r#""2500""#,
+        "false",
+    ] {
+        let timeout: Value = serde_json::from_str(timeout).unwrap();
+        let wire = json!({"options": {"kind": "file", "timeoutMs": timeout, "recursive": true}, "cwd": "/legacy"});
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+    for wire in [
+        json!({"cwd": "/legacy"}),
+        json!({"options": {"kind": "file"}}),
+        json!({"options": {"kind": "file"}, "cwd": false}),
+        json!({"options": {"kind": "file"}, "cwd": "/legacy", "extra": null}),
+        json!({"options": {"kind": "file"}, "cwd": "/legacy", "recursive": null}),
+        json!({"options": {"kind": "file", "recursive": "true"}, "cwd": "/legacy"}),
+        json!({"options": {"kind": "file", "hidden": "true"}, "cwd": "/legacy"}),
+        json!({"options": {"kind": "file", "extra": null}, "cwd": "/legacy"}),
+        json!({"options": {"kind": "other"}, "cwd": "/legacy"}),
+        json!({"options": {}, "cwd": "/legacy"}),
+        json!({"options": null, "cwd": "/legacy"}),
+        json!({"options": ["file", null, null, null, null], "cwd": "/legacy"}),
+        json!([{"kind": "file"}, "/legacy"]),
+        json!({"Ok": {"options": {"kind": "file"}, "cwd": "/legacy"}}),
+        json!({"Err": "picker failed"}),
+        json!("/legacy"),
+        json!(false),
+        json!(1),
+    ] {
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+}
+
+#[test]
+fn shared_pick_legacy_request_is_opaque() {
+    let literal = r#"{"options":{"kind":"file","roots":["/legacy/src","other"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":true,"timeoutMs":2500},"cwd":"/legacy"}"#;
+    let expected: Value = serde_json::from_str(literal).unwrap();
+    let source: Value = serde_json::from_str(literal).unwrap();
+    let assert_unchanged = |wire: &Value| {
+        assert_eq!(wire, &expected);
+        assert_json_bytes(wire, literal);
+    };
+    let kind = CommandType::Pick;
+    assert!(!has_typed_reply(&kind));
+
+    let encoded = encode_reply(&kind, SuccessReply::Json(source.clone())).unwrap();
+    assert_unchanged(&encoded);
+    assert_unchanged(&source);
+
+    let SuccessReply::Json(direct) = decode_reply(&kind, source.clone()).unwrap() else {
+        panic!("expected an opaque Pick reply");
+    };
+    assert_unchanged(&direct);
+    assert_unchanged(&source);
+
+    let SuccessReply::Json(after_encode) = decode_reply(&kind, encoded).unwrap() else {
+        panic!("expected an opaque Pick reply");
+    };
+    assert_unchanged(&after_encode);
+    assert_unchanged(&source);
+}
+
+fn decode_pick_start(options: Value) -> anyhow::Result<PluginCommand> {
+    decode_command(json!({"Pick": {"Start": {"request_id": "check", "options": options}}}))
+}
+
+#[test]
+fn pick_start_input_contract() {
+    let start = PickCommand::Start {
+        request_id: "check".into(),
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(vec!["/work/src".into()]),
+            extensions: Some(vec!["rs".into(), "tar.gz".into()]),
+            hidden: Some(true),
+            timeout_ms: Some(1500),
+        },
+    };
+    let literal = r#"{"Pick":{"Start":{"request_id":"check","options":{"kind":"file","roots":["/work/src"],"extensions":["rs","tar.gz"],"hidden":true,"timeoutMs":1500}}}}"#;
+    let expected = PluginCommand::Pick(start.clone());
+    assert_eq!(
+        decode_command(serde_json::from_str(literal).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        decode_pick_start(json!({"kind": {"file": null}, "roots": ["/work/src"],
+            "extensions": ["rs", "tar.gz"], "hidden": true, "timeoutMs": 1500}))
+        .unwrap(),
+        expected,
+    );
+    assert_json_bytes(&encode_command(expected).unwrap(), literal);
+
+    let error =
+        decode_pick_start(json!({"kind": "file", "roots": ["/work/src"], "recursive": true}))
+            .unwrap_err();
+    assert!(
+        error
+            .root_cause()
+            .to_string()
+            .contains("unknown field `recursive`"),
+        "{error:#}"
+    );
+
+    const ROOT_ERROR: &str = "roots must contain exactly one nonempty starting path without NUL";
+    const DIRECTORY_ERROR: &str = "extensions are only supported for file picks";
+    const EXTENSION_ERROR: &str =
+        "extensions must be literal suffixes without leading dots or glob syntax";
+    for (options, expected) in [
+        (
+            json!({"kind": "file", "roots": ["/work/src"], "extensions": ["tar.gz"]}),
+            Ok(()),
+        ),
+        (json!({"kind": "directory"}), Ok(())),
+        (json!({"kind": "file", "roots": []}), Err(ROOT_ERROR)),
+        (
+            json!({"kind": "file", "roots": ["one", "two"]}),
+            Err(ROOT_ERROR),
+        ),
+        (json!({"kind": "file", "roots": [""]}), Err(ROOT_ERROR)),
+        (
+            json!({"kind": "file", "roots": ["bad\0root"]}),
+            Err(ROOT_ERROR),
+        ),
+        (
+            json!({"kind": "directory", "roots": ["one"], "extensions": []}),
+            Err(DIRECTORY_ERROR),
+        ),
+        (
+            json!({"kind": "file", "roots": ["one"], "extensions": [".rs"]}),
+            Err(EXTENSION_ERROR),
+        ),
+        (
+            json!({"kind": "directory", "roots": [], "extensions": []}),
+            Err(ROOT_ERROR),
+        ),
+        (
+            json!({"kind": "file", "roots": ["one", "two"], "extensions": [".rs"]}),
+            Err(ROOT_ERROR),
+        ),
+    ] {
+        let PluginCommand::Pick(PickCommand::Start {
+            options: decoded, ..
+        }) = decode_pick_start(options.clone()).unwrap()
+        else {
+            panic!("expected a Pick(Start) command");
+        };
+        assert_eq!(
+            decoded.validate(),
+            expected.map_err(str::to_owned),
+            "{options}"
+        );
+    }
+
+    let populated_wire: Value = serde_json::from_str(CURRENT_PICK_REPLY).unwrap();
+    let populated = PickRequest {
+        options: PickOptions {
+            kind: PickKind::File,
+            roots: Some(vec!["/work/src".into()]),
+            extensions: Some(vec!["rs".into(), "tar.gz".into()]),
+            hidden: Some(true),
+            timeout_ms: Some(1500),
+        },
+        cwd: PathBuf::from("/work"),
+    };
+    for wrong in [
+        start,
+        PickCommand::Cancel {
+            request_id: "check".into(),
+            timeout: false,
+        },
+        PickCommand::Attach {
+            pane_id: PaneId::from_legacy(1, false),
+        },
+        PickCommand::Complete { result: Ok(None) },
+    ] {
+        for wire in [Value::Null, populated_wire.clone()] {
+            assert!(
+                decode_pick_request_reply(&wrong, wire).is_err(),
+                "{wrong:?}"
+            );
+        }
+        for value in [None, Some(&populated)] {
+            assert!(
+                encode_pick_request_reply(&wrong, value).is_err(),
+                "{wrong:?}"
+            );
+        }
+    }
+}
 
 fn node(name: &str, arguments: Vec<Value>) -> Node {
     Node {

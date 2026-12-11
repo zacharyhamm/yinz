@@ -10,6 +10,7 @@ mod command_validation;
 mod encode;
 mod event;
 pub mod frame;
+mod pick_request_reply;
 mod positions;
 mod reply;
 #[cfg(all(
@@ -22,6 +23,7 @@ pub use command::decode_command;
 pub use command_validation::validate_command_native_metadata;
 pub use encode::encode_command;
 pub use event::{decode_event, encode_event};
+pub use pick_request_reply::{decode_pick_request_reply, encode_pick_request_reply};
 pub use positions::{
     has_typed_reply, is_compact_command_byte_path, is_event_byte_path, is_reply_byte_path,
 };

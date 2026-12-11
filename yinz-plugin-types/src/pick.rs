@@ -20,13 +20,29 @@ pub struct PickOptions {
 
 impl PickOptions {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_root_policy(false)
+    }
+
+    /// Validate a decoded `Pick(Request)` reply, allowing historical multi-root replies.
+    /// New requests and replies use [`Self::validate`].
+    pub fn validate_for_request_reply_read(&self) -> Result<(), String> {
+        self.validate_with_root_policy(true)
+    }
+
+    fn validate_with_root_policy(&self, allow_multiple_roots: bool) -> Result<(), String> {
         if self.roots.as_ref().is_some_and(|roots| {
-            roots.len() != 1
+            roots.is_empty()
+                || (!allow_multiple_roots && roots.len() > 1)
                 || roots
                     .iter()
                     .any(|root| root.is_empty() || root.contains('\0'))
         }) {
-            return Err("roots must contain exactly one nonempty starting path without NUL".into());
+            let message = if allow_multiple_roots {
+                "roots must contain at least one nonempty path without NUL"
+            } else {
+                "roots must contain exactly one nonempty starting path without NUL"
+            };
+            return Err(message.into());
         }
         if let Some(extensions) = &self.extensions {
             if self.kind == PickKind::Directory {
