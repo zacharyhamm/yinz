@@ -345,7 +345,7 @@ pub struct Tab {
     pub id: TabId,
     pub position: TabPosition,
     pub name: String,
-    pub prev_name: String,
+    prev_name: String,
     /// The "Tab #N" a user gets back by clearing the name they gave.
     default_name: String,
     /// Whether the user chose this tab's name. Only this keeps a project or a lent pane title
@@ -459,7 +459,7 @@ pub struct Tab {
     pub panes_with_pending_bell: HashSet<PaneId>,
     pub tab_has_pending_bell: bool,
     pub tab_bell_flash: bool, // currently in mid-notification-flash
-    pub tab_bell_ring: bool,  // need to send ANSI BEL to the controlling terminal
+    tab_bell_ring: bool,      // need to send ANSI BEL to the controlling terminal
     /// What `visible` last said about this tab; floating-surface toggles only report their own
     /// visibility to plugins while the tab itself is on screen.
     tab_visible: bool,
@@ -4320,6 +4320,10 @@ impl Tab {
 /// `unit/screen_tests/overlays.rs` drives a random sequence of operations and calls this after
 /// each one, and the characterization tests call it at their assertion points. Invariants that
 /// only become true once overlays have their own collection are noted and added there.
+///
+/// Compiled only for tests: yinz-tab's own, and yinz-screen's through the `test-support`
+/// feature its dev-dependencies enable. Production builds do not export it.
+#[cfg(any(test, feature = "test-support"))]
 impl Tab {
     pub fn assert_invariants(&self) {
         // 1. A pane lives in exactly one collection.

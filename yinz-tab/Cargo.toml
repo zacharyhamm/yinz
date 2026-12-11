@@ -8,6 +8,11 @@ description = "The yinz server's tab: pane composition, focus, swap layouts, mou
 [lints]
 workspace = true
 
+[features]
+# Test-only `Tab` API (`assert_invariants` and the accessors yinz-screen's tests read), enabled
+# only from yinz-screen's dev-dependencies so normal builds never export it.
+test-support = []
+
 [dependencies]
 yinz-bus = { path = "../yinz-bus", version = "0.1.2-alpha.40" }
 yinz-panes = { path = "../yinz-panes", version = "0.1.2-alpha.40" }
