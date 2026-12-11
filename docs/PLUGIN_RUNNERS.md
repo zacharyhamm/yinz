@@ -98,7 +98,8 @@ Applied in [Runners](#runners).
 
 The shared `yinz_plugin_protocol::frame` module provides checked header and
 total-size operations for incremental receivers, blocking byte and JSON I/O,
-and bounded JSON encoding. The process supervisor (#512) will also use this API.
+and bounded JSON encoding. The Steel child uses this API through #515, and
+the runner exchange tracked in #523 will use it too.
 
 The Steel child reads and writes compact tagged JSON frames over stdin and
 stdout using the shared codec in `yinz-plugin-protocol/src/frame.rs`. The
@@ -115,6 +116,14 @@ reservation failure with its original typed cause before staging any `Finished`.
 A failed reservation for a callback reply leaves the body unread, so the child
 retires before reading another `Call`. The parent transport migration is
 tracked in #526.
+
+The opt-in `yinz_plugin_protocol::supervisor` module (#512) owns the direct
+child and its original process group on Linux and macOS. It spawns a supplied
+command and hands three owned nonblocking pipes to the caller. It confirms exit
+without reaping, makes the final saved-group signal attempt while the child
+identity is still reserved, then reaps. Setup failures preserve the initiating
+error and provide a cleanup retry owner when needed. Steel adopts the owner in
+#391. The expanded native retirement matrix and target coverage belong to #527.
 
 | Rule | Status |
 |---|---|

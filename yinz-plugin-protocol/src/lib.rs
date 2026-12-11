@@ -8,6 +8,11 @@ mod event;
 pub mod frame;
 mod positions;
 mod reply;
+#[cfg(all(
+    feature = "process-supervisor",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub mod supervisor;
 
 pub use command::decode_command;
 pub use command_validation::validate_command_native_metadata;

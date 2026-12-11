@@ -202,7 +202,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-plugin-protocol",
         ],
     ),
-    ("yinz-plugin-protocol", &["yinz-types"]),
+    ("yinz-plugin-protocol", &["yinz-test-support", "yinz-types"]),
     (
         "yinz-plugin-authoring",
         &[
@@ -443,6 +443,7 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-project-config", &["yinz-test-support"]),
     ("yinz-config", &["yinz-test-support"]),
     ("yinz-plugin-authoring", &["yinz-test-support"]),
+    ("yinz-plugin-protocol", &["yinz-test-support"]),
     ("yinz-screen", &["yinz-cli", "yinz-test-support"]),
     ("yinz-agent-control", &["yinz-test-support"]),
     (

@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+process-supervisor = ["dep:libc"]
 test-support = []
 
 [dependencies]
@@ -17,8 +18,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 yinz-types = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true, optional = true }
+
 [dev-dependencies]
 base64 = { workspace = true }
+tempfile = { workspace = true }
+yinz-test-support = { path = "../yinz-test-support", default-features = false }
 
 [[test]]
 name = "frame_api"
@@ -27,3 +33,8 @@ path = "src/unit/frame_api.rs"
 [[test]]
 name = "reply_models_api"
 path = "src/unit/reply_models_api.rs"
+
+[[test]]
+name = "supervisor_api"
+path = "src/unit/supervisor_api.rs"
+required-features = ["process-supervisor"]

@@ -123,28 +123,36 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
         metadata["packages"][index]["dependencies"] = original;
     }
 
-    for (source, targets) in DEV_ONLY_DEPENDENCIES {
+    // Exercise this contract even if the protocol entry is removed from the table.
+    let dev_only_edges: BTreeSet<_> = DEV_ONLY_DEPENDENCIES
+        .iter()
+        .flat_map(|&(source, targets)| {
+            targets
+                .iter()
+                .map(move |&destination| (source, destination))
+        })
+        .chain([("yinz-plugin-protocol", "yinz-test-support")])
+        .collect();
+    for (source, destination) in dev_only_edges {
         let index = metadata["packages"]
             .as_array()
             .unwrap()
             .iter()
-            .position(|p| p["name"] == *source)
+            .position(|p| p["name"] == source)
             .unwrap();
         let original = metadata["packages"][index]["dependencies"].clone();
-        for destination in *targets {
+        metadata["packages"][index]["dependencies"] =
+            json!([{"name": destination, "kind": "dev", "target": null}]);
+        validate_dependency_boundaries(&metadata).unwrap();
+        for kind in [json!(null), json!("build")] {
             metadata["packages"][index]["dependencies"] =
-                json!([{"name": destination, "kind": "dev", "target": null}]);
-            validate_dependency_boundaries(&metadata).unwrap();
-            for kind in [json!(null), json!("build")] {
-                metadata["packages"][index]["dependencies"] =
-                    json!([{"name": destination, "kind": kind, "target": null}]);
-                assert!(validate_dependency_boundaries(&metadata)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(&format!(
-                        "{source} may depend on {destination} only as a dev-dependency"
-                    )));
-            }
+                json!([{"name": destination, "kind": kind, "target": null}]);
+            assert!(validate_dependency_boundaries(&metadata)
+                .unwrap_err()
+                .to_string()
+                .contains(&format!(
+                    "{source} may depend on {destination} only as a dev-dependency"
+                )));
         }
         metadata["packages"][index]["dependencies"] = original;
     }
@@ -296,9 +304,63 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     let _dir = sh.push_dir(crate::project_root());
     let cargo = crate::cargo().unwrap();
     let root = "yinz-plugin-protocol";
-    for (mode, flags) in [
-        ("default features", &[][..]),
-        ("no default features", &["--no-default-features"][..]),
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    let protocol = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == root)
+        .unwrap();
+    let declared = protocol["dependencies"].as_array().unwrap();
+    let libc: Vec<_> = declared
+        .iter()
+        .filter(|dep| dep["name"] == "libc")
+        .collect();
+    let [libc] = libc.as_slice() else {
+        panic!("expected exactly one declared libc dependency, got {libc:?}");
+    };
+    assert_eq!(libc["kind"], Value::Null);
+    assert_eq!(libc["optional"], true);
+    assert_eq!(libc["rename"], Value::Null);
+    assert_eq!(
+        libc["target"],
+        "cfg(any(target_os = \"linux\", target_os = \"macos\"))"
+    );
+    assert_eq!(
+        protocol["features"],
+        json!({"process-supervisor": ["dep:libc"], "test-support": []})
+    );
+    for name in ["tempfile", "yinz-test-support"] {
+        let deps: Vec<_> = declared.iter().filter(|dep| dep["name"] == name).collect();
+        let [dep] = deps.as_slice() else {
+            panic!("expected exactly one declared {name} dependency, got {deps:?}");
+        };
+        assert_eq!(dep["kind"], "dev");
+        assert_eq!(dep["uses_default_features"], false);
+    }
+
+    for (mode, flags, expected_features) in [
+        ("default features", &[][..], ""),
+        ("no default features", &["--no-default-features"][..], ""),
+        (
+            "test support",
+            &["--no-default-features", "--features", "test-support"][..],
+            "test-support",
+        ),
+        (
+            "process supervisor",
+            &["--no-default-features", "--features", "process-supervisor"][..],
+            "process-supervisor",
+        ),
+        (
+            "process supervisor and test support",
+            &[
+                "--no-default-features",
+                "--features",
+                "process-supervisor,test-support",
+            ][..],
+            "process-supervisor,test-support",
+        ),
     ] {
         // Offline verification sets CARGO_NET_OFFLINE for the test invocation.
         let query = dependency_tree_command(&sh, &cargo, root, "normal,build,dev").args(flags);
@@ -318,6 +380,34 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
             ENGINES,
         )
         .unwrap();
+
+        let format = "{p}\t{f}";
+        let direct = cmd!(
+            sh,
+            "{cargo} tree --locked -p {root} --edges normal,build --depth 1 --prefix none --format {format} --color never"
+        )
+        .args(flags)
+        .read()
+        .with_context(|| format!("Failed to resolve direct {root} dependencies with {mode}"))
+        .unwrap();
+        let mut lines = direct.lines();
+        let root_line = lines.next().unwrap();
+        assert_eq!(root_line.split_whitespace().next(), Some(root));
+        assert_eq!(
+            root_line
+                .split_once('\t')
+                .map_or("", |(_, features)| features),
+            expected_features,
+            "{mode}"
+        );
+        let supervisor_enabled = expected_features.split(',').any(|f| f == "process-supervisor");
+        assert_eq!(
+            lines
+                .filter(|line| line.split_whitespace().next() == Some("libc"))
+                .count(),
+            usize::from(supervisor_enabled && cfg!(any(target_os = "linux", target_os = "macos"))),
+            "{mode}"
+        );
     }
 }
 
