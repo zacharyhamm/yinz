@@ -160,12 +160,13 @@ pub(super) struct Pipes {
     grants: [Pair; 2],
     finish: Pair,
 }
+#[derive(Clone)]
 pub(super) struct Controller {
-    diag: File,
-    publication: File,
-    witness: File,
-    gates: File,
-    grants: [Option<File>; 2],
+    diag: Arc<File>,
+    publication: Arc<File>,
+    witness: Option<Arc<File>>,
+    gates: Arc<File>,
+    grants: [Option<Arc<File>>; 2],
 }
 
 // Numeric copies are taken while all descriptors are reserved. Child-written
@@ -173,7 +174,7 @@ pub(super) struct Controller {
 // even a vanished observer cannot produce SIGPIPE. At most 12 small records
 // go to diag, two to publication and one to witness.
 impl Pipes {
-    pub fn prepare(run: &Run, command: &mut Command) -> (Controller, File, Vec<File>) {
+    pub fn prepare(run: &Run, command: &mut Command) -> (Controller, Arc<File>, Vec<File>) {
         let Self {
             diag,
             publication,
@@ -218,15 +219,20 @@ impl Pipes {
         unsafe {
             command.pre_exec(move || raw.launch().map_err(io::Error::from_raw_os_error));
         }
+        let controller = Controller {
+            diag: Arc::new(diag.read),
+            publication: Arc::new(publication.read),
+            witness: Some(Arc::new(witness.read)),
+            gates: Arc::new(gates.write),
+            grants: [Some(Arc::new(one.write)), Some(Arc::new(two.write))],
+        };
+        let completion = Arc::new(finish.write);
+        // A timeout can retire both helpers before fork. Keep the original
+        // numbers (dup would not suffice) until HELLO or launch teardown.
+        run.state.lock().reserved = Some((controller.clone(), completion.clone()));
         (
-            Controller {
-                diag: diag.read,
-                publication: publication.read,
-                witness: witness.read,
-                gates: gates.write,
-                grants: [Some(one.write), Some(two.write)],
-            },
-            finish.write,
+            controller,
+            completion,
             vec![
                 diag.write,
                 publication.write,
@@ -432,7 +438,7 @@ pub(super) struct Receipt {
     expired: bool,
 }
 impl Controller {
-    pub fn drive(mut self, run: &Run) {
+    pub fn drive(&mut self, run: &Run) {
         let end = run.pre();
         let hello = receive(&self.diag, end);
         let pid = i32::try_from(hello[1]).unwrap();
@@ -451,6 +457,9 @@ impl Controller {
             native_wait::direct(pid)
         ));
         run.pending(pid, run.group);
+        // The child has closed its inherited writers. Restore sole ownership
+        // before closing the witness or publishing any grant.
+        run.release_reservations();
         run.state.lock().pid = pid;
         run.mark("pending");
         let mut receipts = Vec::new();
@@ -460,7 +469,7 @@ impl Controller {
             assert!(msg[7] >= end && msg[7] <= clock());
             run.mark("expired");
         } else {
-            let witness = (run.kind != WitnessClosed).then_some(self.witness);
+            let witness = self.witness.take().filter(|_| run.kind != WitnessClosed);
             if witness.is_none() {
                 run.mark("reader_closed");
             }
@@ -493,7 +502,7 @@ impl Controller {
                     if short || matches!((run.kind, stage), (Revoked, 1) | (ExecRevoked, 2)) {
                         run.cancel();
                     }
-                    let writer = self.grants[stage as usize - 1].take().unwrap();
+                    let writer = self.grants[stage as usize - 1].as_ref().unwrap();
                     let prefix = matches!(
                         (run.kind, stage),
                         (ShortPromotionGrant, 1) | (ShortExecGrant, 2)
@@ -510,7 +519,7 @@ impl Controller {
                     if matches!((run.kind, stage), (PromotionQueued, 1) | (ExecQueued, 2)) {
                         run.cancel();
                     }
-                    drop(writer);
+                    drop(self.grants[stage as usize - 1].take());
                     run.mark(if first { "close1" } else { "close2" });
                 } else {
                     run.mark("withheld");
@@ -564,7 +573,7 @@ impl Controller {
                 }
             }
         }
-        run.state.lock().receipts = Some((receipts, self.diag, self.publication));
+        run.state.lock().receipts = Some((receipts, self.diag.clone(), self.publication.clone()));
     }
 }
 
@@ -602,6 +611,34 @@ pub(super) fn compare(run: &Run, pid: i32) {
     assert!(decisions[receipts.len()..].iter().all(Option::is_none));
     run.state.lock().grants = grants;
     run.mark("compared");
+}
+
+// Exercise both orders without forking, closing raw descriptors or relying
+// on the allocator to reuse a particular number.
+pub(super) fn reservation_control(run: &Run, started: bool) {
+    let mut command = Command::new("/usr/bin/true");
+    let (driver, finish, _held) = Pipes::prepare(run, &mut command);
+    let original = [
+        &driver.diag,
+        &driver.publication,
+        driver.witness.as_ref().unwrap(),
+        &driver.gates,
+        driver.grants[0].as_ref().unwrap(),
+        driver.grants[1].as_ref().unwrap(),
+        &finish,
+    ]
+    .map(Arc::downgrade);
+    if started {
+        assert!(run.begin_spawn());
+    }
+    run.cancel();
+    drop((driver, finish));
+    if !started {
+        assert!(!run.begin_spawn());
+    }
+    assert!(original.iter().all(|fd| fd.upgrade().is_some()));
+    run.release_reservations();
+    assert!(original.iter().all(|fd| fd.upgrade().is_none()));
 }
 
 pub(super) fn controls() {

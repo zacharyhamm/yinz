@@ -179,7 +179,8 @@ pub(super) fn entry_controls(good: &Inputs) {
 pub(super) struct State {
     pub policy: bootstrap::Policy,
     pub pid: i32,
-    pub receipts: Option<(Vec<bootstrap::Receipt>, File, File)>,
+    pub reserved: Option<(bootstrap::Controller, Arc<File>)>,
+    pub receipts: Option<(Vec<bootstrap::Receipt>, Arc<File>, Arc<File>)>,
     pub grants: Vec<Value>,
     events: Vec<(&'static str, u64)>,
     failure: Option<Box<dyn std::any::Any + Send>>,
@@ -228,6 +229,34 @@ pub(super) struct Run {
     observer: Arc<u64>,
 }
 impl Run {
+    fn new(origin: u64, kind: Kind, pin: Arc<Pin>) -> Self {
+        Self {
+            origin,
+            kind,
+            nonce: rand::random(),
+            group: unsafe { libc::getpgrp() },
+            parent: unsafe { libc::getpid() },
+            state: Watched::default(),
+            pin,
+            token: Arc::new(rand::random()),
+            observer: Arc::new(rand::random()),
+        }
+    }
+    pub(super) fn begin_spawn(&self) -> bool {
+        let thread = format!("{:?}", thread::current().id());
+        let mut state = self.state.lock();
+        let at = now();
+        if state.policy.cancelled || at >= self.pre() || state.reserved.is_none() {
+            return false;
+        }
+        state.owner_thread = thread;
+        state.events.push(("spawn", at - self.origin));
+        true
+    }
+    pub fn release_reservations(&self) {
+        let reserved = self.state.lock().reserved.take();
+        drop(reserved);
+    }
     pub fn at(&self, seconds: u64) -> u64 {
         self.origin + seconds * SECOND
     }
@@ -448,13 +477,13 @@ struct ObserverPanic(Arc<u64>);
 impl Launch {
     pub(in crate::worker::client) fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
         assert!(self.run.pin.current());
-        self.run.state.lock().owner_thread = format!("{:?}", thread::current().id());
-        self.run.mark("spawn");
+        if !self.run.begin_spawn() {
+            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+        }
         self.trace.spawn(command)
     }
     fn returned(&mut self) {
         self.run.state.lock().launch_end = now() - self.run.origin;
-        self.held.clear();
     }
     pub(in crate::worker::client) fn owned(&mut self, process: &Arc<Process>) -> Result<()> {
         let result = catch_unwind(AssertUnwindSafe(|| self.validate(process)));
@@ -491,6 +520,7 @@ impl Launch {
 
     fn validate(&mut self, process: &Arc<Process>) {
         self.returned();
+        self.held.clear();
         self.trace.returned();
         let run = &self.run;
         let guard = process.1.as_ref().unwrap();
@@ -591,11 +621,9 @@ impl Outcome {
                 assert_eq!(error.to_string(), "spawn Steel worker");
                 let errno = error
                     .downcast_ref::<io::Error>()
-                    .unwrap()
-                    .raw_os_error()
-                    .unwrap();
-                assert_eq!(errno, run.kind.error());
-                match errno {
+                    .and_then(io::Error::raw_os_error);
+                assert_eq!(errno, Some(run.kind.error()), "{error:#}");
+                match run.kind.error() {
                     libc::ENOENT => "ENOENT",
                     libc::ETIMEDOUT => "ETIMEDOUT",
                     libc::EPROTO => "EPROTO",
@@ -608,7 +636,14 @@ impl Outcome {
     }
 }
 
-fn owner(run: &Run, command: Command, held: Vec<File>, control: File, ack: File) -> Outcome {
+fn owner(
+    run: &Run,
+    command: Command,
+    held: Vec<File>,
+    control: File,
+    ack: File,
+    tx: &mpsc::Sender<Outcome>,
+) {
     let mut launch = Launch {
         run: run.clone(),
         trace: native_wait::LaunchTrace::new(),
@@ -618,8 +653,19 @@ fn owner(run: &Run, command: Command, held: Vec<File>, control: File, ack: File)
         guard: None,
         process: std::sync::Weak::new(),
     };
+    // Keep the diagnostic writer and the result channel alive until the
+    // initiating failure is latched. EOF must not win that race.
+    run.attempt(|| {
+        let outcome = construct(run, command, &mut launch);
+        if !run.kind.early_report() {
+            tx.send(outcome).unwrap();
+        }
+    });
+}
+
+fn construct(run: &Run, command: Command, launch: &mut Launch) -> Outcome {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        WorkerRuntime::spawn(command, Box::new(Ok), true, Some(&mut launch))
+        WorkerRuntime::spawn(command, Box::new(Ok), true, Some(launch))
     }));
     let outcome = match result {
         Ok(Ok(_)) => panic!("unexpected Ready"),
@@ -629,6 +675,32 @@ fn owner(run: &Run, command: Command, held: Vec<File>, control: File, ack: File)
             Err(other) => resume_unwind(other),
         },
     };
+    if launch.guard.is_none() {
+        launch.returned();
+    }
+    // A failed spawn can have no child and therefore no wait. Validate
+    // the constructor first, retaining its full error chain even if the
+    // expected errno matches but the independent wait evidence is absent.
+    let checked = catch_unwind(AssertUnwindSafe(|| {
+        let result = outcome.check(run);
+        verify_cleanup(run, launch);
+        result
+    }));
+    let result = match checked {
+        Ok(result) => result,
+        Err(failure) => {
+            if let Outcome::Error(error) = outcome {
+                run.fail(Box::new(error));
+            }
+            resume_unwind(failure);
+        },
+    };
+    run.state.lock().result = Some(result);
+    run.mark("result");
+    outcome
+}
+
+fn verify_cleanup(run: &Run, launch: &mut Launch) {
     if let Some(guard) = &launch.guard {
         assert!(launch.process.upgrade().is_none());
         let cause = match run.kind {
@@ -643,28 +715,24 @@ fn owner(run: &Run, command: Command, held: Vec<File>, control: File, ack: File)
             "selector":-pid,"group":0,"direct":if direct{"ok"}else{"ESRCH"},"cached":cached});
         run.mark("disposed");
     } else {
-        launch.returned();
         assert!(!run.kind.child());
         let pid = run.state.lock().pid;
         let at = launch.trace.refused(pid);
+        launch.held.clear();
         run.state.lock().wait = json!({"owner":"std","thread":format!("{:?}",thread::current().id()),"pid":pid,"flags":0,"result":pid,
             "status":256,"at":at-run.origin,"echild":true});
         bootstrap::compare(run, pid);
         run.mark("refusal");
     }
-    let result = outcome.check(run);
-    run.state.lock().result = Some(result);
-    run.mark("result");
-    outcome
 }
 
 struct Report(Arc<u64>, Outcome);
 
 fn controller(
     run: &Run,
-    driver: bootstrap::Controller,
-    rx: mpsc::Receiver<Outcome>,
-    tx: mpsc::Sender<Report>,
+    driver: &mut bootstrap::Controller,
+    rx: &mpsc::Receiver<Outcome>,
+    tx: &mut Option<mpsc::Sender<Report>>,
 ) {
     driver.drive(run);
     let outcome = if run.kind.early_report() {
@@ -680,13 +748,16 @@ fn controller(
     };
     let text = outcome.check(run);
     assert!(run.state.lock().result.is_none_or(|r| r == text));
-    tx.send(Report(run.token.clone(), outcome)).unwrap();
-    drop(tx);
+    tx.as_ref()
+        .unwrap()
+        .send(Report(run.token.clone(), outcome))
+        .unwrap();
+    drop(tx.take());
     let mut s = run.state.lock();
     s.sent = Some(*run.token);
     s.events.push(("sent", now() - run.origin));
 }
-fn caller(run: &Run, rx: mpsc::Receiver<Report>) {
+fn caller(run: &Run, rx: &mpsc::Receiver<Report>) {
     run.mark("caller_park");
     let abort = run
         .state
@@ -720,12 +791,20 @@ impl Helper {
             joined,
         }
     }
-    fn start(&mut self, run: &Run, exit: &'static str, body: impl FnOnce(&Run) + Send + 'static) {
+    // Borrow each helper's channels across the catch. Unwinding the body
+    // cannot disconnect a peer before attempt records the failure.
+    fn start<T: Send + 'static>(
+        &mut self,
+        run: &Run,
+        exit: &'static str,
+        mut channels: T,
+        body: impl FnOnce(&Run, &mut T) + Send + 'static,
+    ) {
         let run = run.clone();
         self.handle = Some(
             thread::Builder::new()
                 .spawn(move || {
-                    run.attempt(|| body(&run));
+                    run.attempt(|| body(&run, &mut channels));
                     run.mark(exit);
                 })
                 .unwrap(),
@@ -761,7 +840,7 @@ impl Helper {
 struct Setup {
     command: Command,
     driver: bootstrap::Controller,
-    finish: File,
+    finish: Arc<File>,
     held: Vec<File>,
     control: File,
     ack: File,
@@ -836,16 +915,16 @@ fn supervise(run: &Run, setup: Setup) {
     let mut finish = Some(finish);
     run.mark("armed");
     run.attempt(|| {
-        client.start(run, "caller_exit", move |r| caller(r, final_rx));
+        client.start(run, "caller_exit", final_rx, |r, rx| caller(r, rx));
         run.event("caller_park", run.at(10));
-        control_thread.start(run, "controller_exit", move |r| {
-            controller(r, driver, owner_rx, final_tx)
-        });
-        launch_thread.start(run, "owner_exit", move |r| {
-            let result = owner(r, command, held, control, ack);
-            if !r.kind.early_report() {
-                owner_tx.send(result).unwrap();
-            }
+        control_thread.start(
+            run,
+            "controller_exit",
+            (driver, owner_rx, Some(final_tx)),
+            |r, (driver, rx, tx)| controller(r, driver, rx, tx),
+        );
+        launch_thread.start(run, "owner_exit", owner_tx, move |r, tx| {
+            owner(r, command, held, control, ack, tx);
         });
         run.event(
             "sent",
@@ -894,24 +973,18 @@ fn supervise(run: &Run, setup: Setup) {
             run.attempt(|| helper.join(run));
         }
     }
+    run.release_reservations();
     let first = run.state.lock().failure.take();
     if let Some(payload) = first {
+        if let Some(error) = payload.downcast_ref::<anyhow::Error>() {
+            eprintln!("Steel constructor failed: {error:#}");
+        }
         resume_unwind(payload)
     }
 }
 
 pub(super) fn run(input: &Inputs, kind: Kind) {
-    let run = Run {
-        origin: input.origin,
-        kind,
-        nonce: rand::random(),
-        group: unsafe { libc::getpgrp() },
-        parent: unsafe { libc::getpid() },
-        state: Watched::default(),
-        pin: input.pin.clone(),
-        token: Arc::new(rand::random()),
-        observer: Arc::new(rand::random()),
-    };
+    let run = Run::new(input.origin, kind, input.pin.clone());
     assert!(run.parent > 1 && run.group > 0 && run.nonce != 0 && *run.token != 0);
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
@@ -999,6 +1072,32 @@ fn expected_result(kind: Kind) -> &'static str {
 }
 
 pub(super) fn controls() {
+    let pin = Arc::new(Pin::open());
+    for started in [false, true] {
+        let run = Run::new(now(), Pending, pin.clone());
+        bootstrap::reservation_control(&run, started);
+    }
+
+    // An embedded NUL is rejected by std before a child can exist. Exercise
+    // the real constructor and the same abort, disconnection and join paths.
+    let run = Run::new(now(), ExecEnoent, pin);
+    let mut setup = prepare(&run, &run.pin.path);
+    setup.command.arg("invalid\0argument");
+    let failure = catch_unwind(AssertUnwindSafe(|| supervise(&run, setup))).unwrap_err();
+    let error = failure.downcast::<anyhow::Error>().unwrap();
+    assert_eq!(error.to_string(), "spawn Steel worker");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let state = run.state.lock();
+    assert!(state.has("spawn") && state.abort && state.policy.cancelled);
+    assert!(state.reserved.is_none() && state.pid == 0 && state.wait.is_null());
+    for event in ["controller_join", "owner_join", "caller_join"] {
+        assert!(state.has(event));
+    }
+    drop(state);
+
     let id = [1, 2, 3, 4, 5, 6, 7, 42, 21, 42, 1, 556];
     assert!(valid_challenge(&id, &id));
     for i in 0..id.len() {

@@ -741,19 +741,17 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
         }),
         "multiple attempts"
     );
+    let mut slow = false;
     if startup {
         let (seconds, counts) = summary
             .strip_prefix('[')
             .context("startup summary time")?
             .split_once("s] 1 test run: 1 passed")
             .context("startup summary")?;
-        // Nextest annotates the single pass after the 15 s slow period.
-        // Waiting for the real 30 s constructor deadline crosses it twice.
-        let counts = if case == "worker::client::tests::worker_startup_before_ready" {
-            counts.strip_prefix(" (1 slow)").unwrap_or(counts)
-        } else {
-            counts
-        };
+        // Every startup case can cross the first slow period during cleanup.
+        let annotated = counts.strip_prefix(" (1 slow)");
+        slow = annotated.is_some();
+        let counts = annotated.unwrap_or(counts);
         let skipped = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         let extra = start
             .strip_prefix("1 test across 1 binary")
@@ -803,6 +801,7 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
     );
     let runner = secs.parse::<u64>().context("PASS seconds")? * SECOND
         + millis.parse::<u64>().context("PASS milliseconds")? * 1_000_000;
+    ensure!(!slow || runner >= 15 * SECOND, "premature slow annotation");
     // Charge the full printed millisecond against both ceilings.
     let upper = runner + 1_000_000;
     ensure!(

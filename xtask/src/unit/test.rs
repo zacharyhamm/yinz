@@ -600,11 +600,27 @@ fn steel_startup_verdict_checks_each_case_and_limits() {
         let time = format!("{seconds}.000");
         let good = log(&record, &time);
         check(&good).unwrap();
-        let slow=good.replace("1 binary","1 binary (346 tests skipped)")
-            .replace("PASS [",&format!("SLOW [> 15.000s] yinz-steel {case}\nSLOW [> 30.000s] yinz-steel {case}\nPASS ["))
-            .replace("Summary [ 1.000s] 1 test run: 1 passed","Summary [  31.013s] 1 test run: 1 passed (1 slow), 346 skipped");
-        assert_eq!(check(&slow).is_ok(), i == 12);
+        let mut delayed = record.clone();
+        let (elapsed, periods) = if i == 12 {
+            ("31.005", 2)
+        } else {
+            let events = delayed["events"].as_array_mut().unwrap();
+            events.last_mut().unwrap()[2] = json!(15_999_000_000u64);
+            delayed["ns"] = json!(16_000_000_000u64);
+            assert!(check(&format!("{good} (1 slow)")).is_err());
+            ("16.005", 1)
+        };
+        let notices = (1..=periods)
+            .map(|n| format!("SLOW [> {}.000s] yinz-steel {case}\n", 15 * n))
+            .collect::<String>();
+        let slow = log(&delayed, elapsed)
+            .replace("1 binary", "1 binary (346 tests skipped)")
+            .replace("PASS [", &format!("{notices}PASS ["))
+            .replace("Summary [ 1.000s]", &format!("Summary [ {elapsed}s]"))
+            + " (1 slow), 346 skipped";
+        check(&slow).unwrap();
         assert!(check(&slow.replace("(1 slow)", "(2 slow)")).is_err());
+        assert!(check(&slow.replace("(1 slow)", "(1 slow) (1 slow)")).is_err());
         assert!(check(&slow.replace("346 skipped", "345 skipped")).is_err());
         check(&log(&record, &format!("{}.999", seconds - 1))).unwrap();
         check(&log(&record, &format!("{}.999", seconds + 5))).unwrap();
@@ -624,6 +640,23 @@ fn steel_startup_verdict_checks_each_case_and_limits() {
             assert!(check(&bad).is_err(), "{case} {bad}");
         }
         let reject = |r: &serde_json::Value| assert!(check(&log(r, &time)).is_err(), "{case} {r}");
+        if matches!(i, 1 | 2) {
+            // Leave space between the denial and its log event. Moving
+            // cancellation alone must fail even with the same event order.
+            let mut denial = record.clone();
+            let events = denial["events"].as_array_mut().unwrap();
+            let cancel = events.iter().position(|e| e[1] == "cancel").unwrap();
+            for event in &mut events[cancel + 1..] {
+                event[2] = json!(2);
+            }
+            denial["grants"][i - 1]["read"][0] = json!(2);
+            check(&log(&denial, &time)).unwrap();
+            denial["events"][cancel][2] = json!(2);
+            reject(&denial);
+            // Even a denial that ends at cancellation started too soon.
+            denial["grants"][i - 1]["write"][1] = json!(2);
+            reject(&denial);
+        }
         for key in record.as_object().unwrap().keys() {
             let mut bad = record.clone();
             bad.as_object_mut().unwrap().remove(key);

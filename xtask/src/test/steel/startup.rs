@@ -452,6 +452,11 @@ pub(crate) fn validate(r: &Value, case: &str) -> Result<()> {
                 t(park) <= start && start <= stop && stop <= t(issue) && t(decision) < pre,
                 "grant write order"
             );
+            // The issue event follows the decision. Cancellation must already
+            // hold when the controller starts a zero-byte denial.
+            if bytes == 0 {
+                ensure!(t("cancel") <= start, "denial before cancellation");
+            }
             if accepted {
                 ensure!(t(action) < pre, "grant action");
             }
