@@ -24,6 +24,7 @@ const SAFE: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 const DIR: i32 = SAFE | libc::O_DIRECTORY;
 const CREATE: i32 = SAFE | libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
 const MAX: usize = 64;
+const CONTROL_SLOTS: usize = 8;
 const LIMIT: usize = 16 * 1024;
 const PREFIX: &str = "user.yinz547.";
 pub(super) const COMPONENT: &CStr = c"ordinary-directory-with-a-long-name-0123456789abcdefgh";
@@ -783,7 +784,7 @@ impl<'a> Record<'a> {
                 .position(|n| *n == guard.name)
                 .context("unknown restriction")?;
             self.check_level(&tree, &guard.parent, depth)?;
-            guard.set(0o700)?;
+            guard.restore()?;
             tree = self.preflight()?.context("lost payload")?;
             ensure!(tree.restricted.is_none());
         }
@@ -886,41 +887,44 @@ struct Restoration<'a> {
     active: bool,
 }
 impl Restoration<'_> {
-    fn set(&mut self, mode: u32) -> Result<()> {
-        self.verify()?;
-        self.ops.change(
-            if mode == 0o700 { "restore" } else { "rollback" },
-            self.name,
-        )?;
+    fn restore(&mut self) -> Result<()> {
+        self.slot
+            .verify(self.ops, &self.parent, self.name, &self.dir)?;
+        self.set("restore", self.mode, 0o700)?;
+        let readable = open(&self.parent, self.name, DIR)?;
+        self.slot
+            .verify(self.ops, &self.parent, self.name, &readable)
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        self.set("rollback", 0o700, self.mode)?;
+        self.slot
+            .verify(self.ops, &self.parent, self.name, &self.dir)
+    }
+
+    fn set(&mut self, op: &'static str, from: u32, to: u32) -> Result<()> {
+        // The original search handle pins the proven directory through rollback.
+        // Recheck its name and mode even if readable open or attribute proof failed.
+        let info = binding(&self.parent, self.name, &self.dir)?;
+        ensure!(info.directory()? == self.slot.id && info.perms() == from);
+        self.ops.change(op, self.name)?;
         ok(unsafe {
             libc::fchmodat(
                 self.parent.as_raw_fd(),
                 self.name.as_ptr(),
-                mode as _,
+                to as _,
                 NOFOLLOW,
             )
         })?;
-        self.active = mode == 0o700;
-        ensure!(binding(&self.parent, self.name, &self.dir)?.perms() == mode);
-        self.verify()
-    }
-    fn verify(&self) -> Result<()> {
-        let info = binding(&self.parent, self.name, &self.dir)?;
-        if info.perms() == 0o700 {
-            let readable = open(&self.parent, self.name, DIR)?;
-            self.slot
-                .verify(self.ops, &self.parent, self.name, &readable)
-        } else {
-            ensure!(info.perms() == self.mode);
-            self.slot
-                .verify(self.ops, &self.parent, self.name, &self.dir)
-        }
+        self.active = to == 0o700;
+        ensure!(binding(&self.parent, self.name, &self.dir)?.perms() == to);
+        Ok(())
     }
 }
 impl Drop for Restoration<'_> {
     fn drop(&mut self) {
         if self.active
-            && let Err(error) = self.set(self.mode)
+            && let Err(error) = self.rollback()
         {
             eprintln!("fixture rollback failed: {error:#}");
         }
@@ -1114,19 +1118,23 @@ impl Registry {
     }
 
     fn gate(&self, wait: Duration) -> Result<File> {
+        self.lock(c"gate", wait)
+    }
+
+    fn lock(&self, name: &CStr, wait: Duration) -> Result<File> {
         private(&self.target, &self.name, &self.parent)?;
-        let file = match open(&self.parent, c"gate", CREATE) {
+        let file = match open(&self.parent, name, CREATE) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                open(&self.parent, c"gate", SAFE | libc::O_RDWR)?
+                open(&self.parent, name, SAFE | libc::O_RDWR)?
             },
             result => result?,
         };
-        let id = binding(&self.parent, c"gate", &file)?.regular(0, 1)?;
+        let id = binding(&self.parent, name, &file)?.regular(0, 1)?;
         let start = Instant::now();
         for attempt in 0..=100 {
             match file.try_lock() {
                 Ok(()) => {
-                    ensure!(binding(&self.parent, c"gate", &file)?.regular(0, 1)? == id);
+                    ensure!(binding(&self.parent, name, &file)?.regular(0, 1)? == id);
                     private(&self.target, &self.name, &self.parent)?;
                     private(&self.parent, c"records", &self.records)?;
                     return Ok(file);
@@ -1281,17 +1289,75 @@ impl Drop for Owner {
     }
 }
 
-// Independent controls below operate only on the disposable registry's
-// known test data. No constructor receives a path from these observations.
-fn sandbox(census: Census, body: impl FnOnce(&Rc<Registry>)) {
+// A control deliberately releases leases between assertions. Serialize whole
+// runs of that case separately from the gate so another run cannot reclaim
+// those samples. Only the anchors persist after a successful run.
+struct Controls {
+    case: &'static str,
+    run: File,
+}
+
+impl Controls {
+    fn name(case: &str, slot: usize) -> String {
+        format!("permission-control-{case}-{slot}")
+    }
+
+    fn open(case: &'static str) -> Result<Self> {
+        let first = Registry::open(&Self::name(case, 0))?;
+        Ok(Self {
+            case,
+            run: first.lock(c"run", WAIT)?,
+        })
+    }
+
+    fn registry(&self, watch: &Watch<'_>) -> Result<Option<Rc<Registry>>> {
+        // Malformed controls, fillers and incomplete publications must survive
+        // a restart. Use only an empty slot for new controls, but revisit every
+        // existing slot even when an earlier one has become available again.
+        let mut ready: Option<Rc<Registry>> = None;
+        for slot in 0..CONTROL_SLOTS {
+            let name = Self::name(self.case, slot);
+            if let Some(clean) = &ready
+                && lookup(&clean.target, &cstr(&name))?.is_none()
+            {
+                continue;
+            }
+            let reg = Registry::open(&name)?;
+            if slot == 0 {
+                let run = stat(&self.run, None)?.regular(0, 1)?;
+                drop(lock_probe(&reg.path.join("run"), run, true));
+            }
+            // Only the ordinary constructor can reclaim a previous run. A
+            // full or overflowing slot cannot admit the probe or the test.
+            let Ok(probe) = reg.construct(Kind::Denied, watch, WAIT) else {
+                continue;
+            };
+            probe.close()?;
+            let _gate = reg.gate(WAIT)?;
+            if ready.is_none()
+                && entries(&reg.records, &[]).is_ok()
+                && entries(&reg.parent, &[c"records", c"gate", c"run"]).is_ok()
+            {
+                ready = Some(reg);
+            }
+        }
+        Ok(ready)
+    }
+}
+
+fn sandbox(census: Census, case: &'static str, body: impl FnOnce(&Rc<Registry>)) {
     let baseline = census.inventory();
-    let reg = Registry::open(&format!("permission-control-{}", Uuid::new_v4())).unwrap();
+    let controls = Controls::open(case).unwrap();
+    let reg = controls
+        .registry(&quiet)
+        .unwrap()
+        .expect("no clean permission control registry");
     body(&reg);
     assert_eq!(Rc::strong_count(&reg), 1);
-    fs::remove_dir(reg.path.join("records")).unwrap();
-    fs::remove_file(reg.path.join("gate")).unwrap();
-    fs::remove_dir(&reg.path).unwrap();
-    drop(reg);
+    entries(&reg.records, &[]).unwrap();
+    entries(&reg.parent, &[c"records", c"gate", c"run"]).unwrap();
+    restart(&controls, reg);
+    drop(controls);
     census.restored(&baseline, &[]);
 }
 
@@ -1662,9 +1728,54 @@ fn census_names(reg: &Registry) -> Vec<String> {
     names
 }
 
+fn restart(controls: &Controls, reg: Rc<Registry>) {
+    // Keep only the independent run lock. Reopen via the same bounded startup
+    // path with no registry, owner or payload handle carried across the break.
+    let owner = reg.new_owner(Kind::Search);
+    let sample = Sample::published(&owner);
+    let other = reg.new_owner(Kind::Denied);
+    let malformed = Sample::published(&other);
+    interrupt(other);
+    fs::write(malformed.root.join("marker"), b"incomplete").unwrap();
+    let keep = malformed.picture(&reg);
+    leave_restricted(&owner, Kind::Search, 0o100);
+    interrupt(owner);
+    let name = reg.name.clone();
+    drop(reg);
+    drop(sample.probe(false));
+    let locked = Cell::new(false);
+    let next = controls
+        .registry(&|point| {
+            if let Point::Locked(id, lease) = point
+                && id == sample.id
+            {
+                assert!(!locked.replace(true));
+                assert_eq!(stat(lease, None)?.id, sample.manifest.lease);
+                drop(sample.probe(true));
+                let dir = sample.root.join("payload/search-only");
+                assert_eq!(dir.symlink_metadata()?.mode() & 0o7777, 0o100);
+                let child = dir.join("plugin.py").symlink_metadata()?;
+                assert_eq!(
+                    Id(child.dev(), child.ino()),
+                    sample.manifest.terminal.unwrap().0
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(locked.get());
+    sample.absent();
+    assert!(next.is_none_or(|fresh| fresh.name != name));
+    let reg = Registry::open(name.to_str().unwrap()).unwrap();
+    assert_eq!(malformed.picture(&reg), keep);
+    malformed.discard(&reg);
+    entries(&reg.records, &[]).unwrap();
+}
+
 fn capacity(reg: &Rc<Registry>, refusal: bool) {
     use Phase::*;
     let live = reg.new_owner(Kind::Search);
+    let live_name = live.id.to_string();
     let live_sample = Sample::published(&live);
     leave_restricted(&live, Kind::Search, 0o100);
     let root = reg.path.join("records");
@@ -1681,15 +1792,11 @@ fn capacity(reg: &Rc<Registry>, refusal: bool) {
     let siblings = || {
         census_names(reg)
             .into_iter()
-            .filter(|n| {
-                n.starts_with("ordinary-")
-                    || root.join(n) == incomplete
-                    || *n == live.id.to_string()
-            })
+            .filter(|n| n.starts_with("ordinary-") || root.join(n) == incomplete || *n == live_name)
             .map(|n| (n.clone(), picture(reg, &n)))
             .collect::<BTreeMap<_, _>>()
     };
-    let saved = siblings();
+    let mut saved = siblings();
     assert_eq!(saved.len(), 63);
     let gate = reg.path.join("gate");
     let m = gate.symlink_metadata().unwrap();
@@ -1783,14 +1890,40 @@ fn capacity(reg: &Rc<Registry>, refusal: bool) {
         done(&[Start, Count(64), Recount, Retained(64)], 64);
         assert_eq!(sample.picture(reg), before);
         sample.discard(reg);
+    } else {
+        interrupt(last);
+        assert_eq!(sample.picture(reg), before);
+        let fresh = recover_sample(reg, &sample, &check);
+        done(
+            &[
+                Start,
+                Count(64),
+                Recount,
+                Retained(63),
+                Reserve,
+                Reserved,
+                Write,
+                Write,
+                Published,
+            ],
+            64,
+        );
+        usable(fresh);
+    }
+    assert_eq!(siblings(), saved);
+    // Never strand a valid publication beyond the restart scan bound.
+    // Exercise deliberate overflow only with unreclaimable controls.
+    live.close().unwrap();
+    if refusal {
         {
             let _gate = reg.gate(WAIT).unwrap();
             fs::write(filler(61), b"full").unwrap();
+            fs::write(filler(62), b"another").unwrap();
         }
         for n in [64, 65] {
             if n == 65 {
                 let _gate = reg.gate(WAIT).unwrap();
-                fs::write(filler(62), b"overflow").unwrap();
+                fs::write(filler(63), b"overflow").unwrap();
             }
             let names = census_names(reg);
             let full = reg.construct(
@@ -1814,30 +1947,12 @@ fn capacity(reg: &Rc<Registry>, refusal: bool) {
             assert_eq!(fs::read(filler(61)).unwrap(), b"full");
         }
         let _gate = reg.gate(WAIT).unwrap();
-        assert_eq!(fs::read(filler(62)).unwrap(), b"overflow");
-        for i in [61, 62] {
+        assert_eq!(fs::read(filler(63)).unwrap(), b"overflow");
+        for i in [61, 62, 63] {
             fs::remove_file(filler(i)).unwrap();
         }
-    } else {
-        interrupt(last);
-        assert_eq!(sample.picture(reg), before);
-        let fresh = recover_sample(reg, &sample, &check);
-        done(
-            &[
-                Start,
-                Count(64),
-                Recount,
-                Retained(63),
-                Reserve,
-                Reserved,
-                Write,
-                Write,
-                Published,
-            ],
-            64,
-        );
-        usable(fresh);
     }
+    saved.remove(&live_name).unwrap();
     assert_eq!(siblings(), saved);
     {
         let _gate = reg.gate(WAIT).unwrap();
@@ -1847,11 +1962,10 @@ fn capacity(reg: &Rc<Registry>, refusal: bool) {
         fs::remove_file(incomplete.join("marker")).unwrap();
         fs::remove_dir(incomplete).unwrap();
     }
-    live.close().unwrap();
 }
 
 pub(super) fn recovery(census: Census) {
-    sandbox(census, |reg| {
+    sandbox(census, "recovery", |reg| {
         for (kind, mode, partial) in [
             (Kind::Denied, 0o600, ""),
             (Kind::Search, 0o300, ""),
@@ -2038,6 +2152,41 @@ fn contrast(reg: &Rc<Registry>, kind: Kind, mode: u32, target: &CStr, absent: bo
     usable(recover_sample(reg, &sample, &quiet));
 }
 
+fn failed_readable_proof(reg: &Rc<Registry>, mode: u32) {
+    let owner = reg.new_owner(Kind::Search);
+    let sample = Sample::published(&owner);
+    leave_restricted(&owner, Kind::Search, mode);
+    interrupt(owner);
+    let target = sample.root.join("payload/search-only");
+    assert_eq!(target.symlink_metadata().unwrap().mode() & 0o7777, mode);
+    let failed = Cell::new(false);
+    refused(
+        reg,
+        &sample,
+        &|point| {
+            match point {
+                Point::Names(id, name, _) if id == sample.id && name == c"search-only" => {
+                    // Keep failing every readable observation, including any
+                    // repeated by the rollback guard during error handling.
+                    if target.symlink_metadata()?.mode() & 0o7777 == 0o700 {
+                        failed.set(true);
+                        bail!("readable directory attributes unavailable");
+                    }
+                },
+                Point::Change(id, "rollback", _) if id == sample.id => {
+                    assert!(failed.get());
+                    drop(sample.probe(true));
+                },
+                _ => (),
+            }
+            Ok(())
+        },
+        true,
+    );
+    assert!(failed.get());
+    usable(recover_sample(reg, &sample, &quiet));
+}
+
 fn replacement(reg: &Rc<Registry>, kind: Kind, mode: u32, file: bool, missing: bool) {
     let owner = reg.new_owner(kind);
     let sample = Sample::published(&owner);
@@ -2221,8 +2370,10 @@ fn broken_pins(reg: &Rc<Registry>) {
 }
 
 pub(super) fn refusal(census: Census) {
-    sandbox(census, |reg| {
+    sandbox(census, "refusal", |reg| {
         capacity(reg, true);
+        failed_readable_proof(reg, 0o100);
+        failed_readable_proof(reg, 0o300);
         let owner = reg.new_owner(Kind::Denied);
         let sample = Sample::published(&owner);
         leave_restricted(&owner, Kind::Denied, 0o600);
@@ -2287,7 +2438,7 @@ pub(super) fn refusal(census: Census) {
 }
 
 pub(super) fn native_opens(census: Census) {
-    sandbox(census, |reg| {
+    sandbox(census, "opens", |reg| {
         for name in [c"marker", c"lease", c"plugin.py"] {
             for directory in [true, false] {
                 let owner = reg.new_owner(Kind::Search);
