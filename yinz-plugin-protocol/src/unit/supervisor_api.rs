@@ -8,6 +8,10 @@ use yinz_plugin_protocol::supervisor::{
     Retirement, RetirementOutcome, RunnerPipes, SetupError, SignalOutcome, SpawnedRunner,
     WaitFailure, WaitStage,
 };
+use yinz_plugin_protocol::{
+    exchange::{FrameExchange, Interrupt},
+    frame::FrameCodec,
+};
 
 #[test]
 fn public_supervisor_api_is_accessible() {
@@ -96,12 +100,17 @@ fn public_supervisor_api_is_accessible() {
 
 #[test]
 fn public_exchange_round_trips() {
+    round_trip(FrameExchange::spawn);
+}
+
+#[test]
+fn public_steel_compatible_exchange_round_trips() {
+    round_trip(FrameExchange::spawn_steel_compatible);
+}
+
+fn round_trip(spawn: fn(Command, FrameCodec) -> Result<FrameExchange, SetupError>) {
     use std::os::unix::process::CommandExt;
     use std::time::{Duration, Instant};
-    use yinz_plugin_protocol::{
-        exchange::{FrameExchange, Interrupt},
-        frame::FrameCodec,
-    };
     let mut command = Command::new("/bin/cat");
     // Only async-signal-safe operations between fork and exec.
     unsafe {
@@ -118,10 +127,11 @@ fn public_exchange_round_trips() {
             Ok(())
         });
     }
-    let mut peer = FrameExchange::spawn(command, FrameCodec::new(16)).unwrap();
+    let mut peer = spawn(command, FrameCodec::new(16)).unwrap();
     let token = Interrupt::default();
     let deadline = Instant::now() + Duration::from_secs(10);
     peer.send(b"\xff\0", deadline, &token).unwrap();
     assert_eq!(peer.receive(deadline, &token).unwrap(), b"\xff\0");
     assert!(peer.terminal().is_none());
+    assert!(!peer.stdout_eof() && !peer.broken_input());
 }

@@ -2,25 +2,45 @@
 //!
 //! Enable `process-supervisor` on Linux or macOS. The caller must arrange
 //! nonterminating SIGPIPE handling, preserve private process group setup and
-//! give the supervisor exclusive wait authority (including SIGCHLD handling).
+//! give the supervisor exclusive wait authority. Avoid broad waiters and
+//! automatic SIGCHLD reaping.
 //! The absolute deadline bounds transport admission. Poll ticks are at most
 //! 10 ms, rounded up to whole milliseconds. Native retirement can still wait
 //! for the kernel to deliver an accepted direct SIGKILL.
 //!
-//! Completed transfers win over racing controls. During unfinished work an
-//! interrupt precedes expiry, then exit. At EOF or EPIPE input closes and
+//! [`FrameExchange::spawn`] selects the neutral policy. Completed transfers
+//! win over racing controls. During unfinished work an interrupt precedes
+//! expiry, then exit. At EOF or EPIPE input closes and
 //! observable exit precedes controls. The initiating EPIPE or truncation
 //! remains primary. A fatal diagnostic read otherwise ends live work but
-//! preserves aligned stdout. Live batches drain up to 16 times 4096 bytes.
+//! preserves aligned stdout.
+//!
+//! Both policies drain up to 16 times 4096 bytes per live batch.
 //! Final collection fills the remaining 64 KiB prefix through short reads,
 //! stopping on no progress or the sixteenth interruption.
+//!
+//! [`FrameExchange::spawn_steel_compatible`] selects Steel ordering for the
+//! lifetime of the exchange. Set the deadline before staging and adjust it
+//! only for host callbacks. Each write checks stderr, deadline, token and
+//! child status, then just the token again. Expiry during status cannot veto
+//! that write. Even the final write must pass a fresh stderr drain.
+//! A clear token admits the first live read even at expiry. Fatal I/O and
+//! actual EOF or EPIPE end live work immediately. EOF drains stderr first.
+//! Positive reads keep the bytes, drain stderr and check expiry before
+//! validating the header. Invalid headers and complete frames then precede
+//! interruption. Even a poll skipped for lack of time after a live status
+//! check must drain stderr before selecting expiry. Steel adapter adoption
+//! is separate (#391). Recovery here only serves raw output. Live transfers
+//! observe and retire a waitable child before returning a completed result.
 //!
 //! Process retirement leaves complete replies and unread stdout available.
 //! New receive controls bound unfinished reads only. A quiet Pending stream
 //! can resume. After reap or lost ownership the first quiet read permanently
 //! ends output, with a sticky truncation error for an incomplete frame.
 
-use crate::frame::{FrameCodec, FrameError, HEADER_LEN};
+mod steel;
+
+use crate::frame::{FrameCodec, FrameError, FrameSize, HEADER_LEN};
 use crate::supervisor::{
     NativeExit, PipeStream, ProcessStatus, ProcessSupervisor, Retirement, RetirementOutcome,
     SetupError, WaitFailure, WaitStage,
@@ -107,7 +127,7 @@ impl From<FrameError> for ExchangeError {
     }
 }
 
-/// The primary result and the independent outcome of any EOF/EPIPE wait.
+/// The primary result and the independent outcome of any neutral EOF/EPIPE wait.
 /// Only explicit cleanup retry can update the retirement report.
 #[derive(Debug)]
 pub struct Terminal {
@@ -163,8 +183,17 @@ enum Progress {
     Eof,
 }
 
+#[derive(PartialEq, Eq)]
+enum Policy {
+    Neutral,
+    Steel,
+}
+
 /// The pipes precede the supervisor so Drop closes them before cleanup.
 pub struct FrameExchange {
+    policy: Policy,
+    stdout_eof: bool,
+    broken_input: bool,
     codec: FrameCodec,
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
@@ -182,9 +211,23 @@ pub struct FrameExchange {
 }
 
 impl FrameExchange {
+    /// Start a runner with the neutral exchange policy.
     pub fn spawn(command: Command, codec: FrameCodec) -> Result<Self, SetupError> {
+        Self::spawn_with(command, codec, Policy::Neutral)
+    }
+
+    /// Start a runner with Steel-compatible admission and error ordering.
+    /// See the [module documentation](crate::exchange) for host and deadline requirements.
+    pub fn spawn_steel_compatible(command: Command, codec: FrameCodec) -> Result<Self, SetupError> {
+        Self::spawn_with(command, codec, Policy::Steel)
+    }
+
+    fn spawn_with(command: Command, codec: FrameCodec, policy: Policy) -> Result<Self, SetupError> {
         let runner = ProcessSupervisor::spawn(command)?;
         Ok(Self {
+            policy,
+            stdout_eof: false,
+            broken_input: false,
             codec,
             input: Some(runner.pipes.stdin),
             output: Some(runner.pipes.stdout),
@@ -200,6 +243,16 @@ impl FrameExchange {
             #[cfg(test)]
             hook: fixture::Hook::default(),
         })
+    }
+
+    /// True only after an actual zero-byte stdout read, including during recovery.
+    pub fn stdout_eof(&self) -> bool {
+        self.stdout_eof
+    }
+
+    /// True only after a write reported a broken pipe.
+    pub fn broken_input(&self) -> bool {
+        self.broken_input
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -251,6 +304,11 @@ impl FrameExchange {
             return Err(terminal.primary.clone());
         }
         let controls = Controls { deadline, token };
+        if self.policy == Policy::Steel {
+            return self
+                .steel_send(payload, size, controls)
+                .map_err(|error| self.stop(error, None));
+        }
         let header = size.header();
         let mut offset = 0;
         let mut blocked = false;
@@ -266,14 +324,7 @@ impl FrameExchange {
                 blocked = false;
                 continue;
             }
-            let bytes = if offset < HEADER_LEN {
-                &header[offset..]
-            } else {
-                &payload[offset - HEADER_LEN..]
-            };
-            let result = self.write(bytes, offset);
-            #[cfg(test)]
-            self.event(Event::Written(offset, fixture::outcome(&result)));
+            let result = self.write_part(&header, payload, offset);
             match result {
                 Ok(n) if n > 0 => offset += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
@@ -291,11 +342,32 @@ impl FrameExchange {
         }
     }
 
+    fn write_part(
+        &mut self,
+        header: &[u8; HEADER_LEN],
+        payload: &[u8],
+        offset: usize,
+    ) -> io::Result<usize> {
+        let bytes = if offset < HEADER_LEN {
+            &header[offset..]
+        } else {
+            &payload[offset - HEADER_LEN..]
+        };
+        let result = self.write(bytes, offset);
+        #[cfg(test)]
+        self.event(Event::Written(offset, fixture::outcome(&result)));
+        if matches!(&result, Err(error) if error.kind() == io::ErrorKind::BrokenPipe) {
+            self.broken_input = true;
+        }
+        result
+    }
+
     fn write(&mut self, bytes: &[u8], _offset: usize) -> io::Result<usize> {
         #[cfg(test)]
-        let bytes = &bytes[..self
-            .event(Event::Write(_offset, bytes))
-            .limit(bytes.len())?];
+        let bytes = match self.event(Event::Write(_offset, bytes)) {
+            Action::WriteZero => return Ok(0),
+            action => &bytes[..action.limit(bytes.len())?],
+        };
         self.input
             .as_mut()
             .ok_or(io::ErrorKind::BrokenPipe)?
@@ -310,6 +382,15 @@ impl FrameExchange {
         token: &Interrupt,
     ) -> Result<Vec<u8>, ExchangeError> {
         let controls = Controls { deadline, token };
+        if self.policy == Policy::Steel {
+            return self.steel_receive(controls).map_err(|error| {
+                if self.terminal.is_some() {
+                    error
+                } else {
+                    self.stop(error, None)
+                }
+            });
+        }
         let mut blocked = false;
         loop {
             let complete = self.cursor.ready();
@@ -401,12 +482,16 @@ impl FrameExchange {
         self.event(Event::ReadResult(fixture::outcome(&result)));
         match result {
             Ok(0) => {
+                self.stdout_eof = true;
                 self.exhaust();
                 Ok(Progress::Eof)
             },
             Ok(n) => {
-                self.commit(&bytes[..n])
-                    .map_err(|e| self.invalidate(e.into()))?;
+                self.retain(&bytes[..n]);
+                if self.policy == Policy::Neutral {
+                    self.decode_header()?;
+                    self.reserve_body()?;
+                }
                 #[cfg(test)]
                 self.event(Event::Committed(n));
                 Ok(Progress::Continue)
@@ -417,33 +502,50 @@ impl FrameExchange {
         }
     }
 
-    fn commit(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+    // A full header can survive a failed Steel checkpoint undecoded. Once
+    // checked, the body capacity separately records whether we reserved it.
+    fn retain(&mut self, bytes: &[u8]) {
         if self.cursor.length.is_some() {
+            debug_assert!(self.cursor.body.len() + bytes.len() <= self.cursor.body.capacity());
             self.cursor.body.extend_from_slice(bytes);
-            return Ok(());
+        } else {
+            let end = self.cursor.used + bytes.len();
+            self.cursor.header[self.cursor.used..end].copy_from_slice(bytes);
+            self.cursor.used = end;
         }
-        let end = self.cursor.used + bytes.len();
-        self.cursor.header[self.cursor.used..end].copy_from_slice(bytes);
-        self.cursor.used = end;
-        if end == HEADER_LEN {
+    }
+
+    fn decode_header(&mut self) -> Result<(), ExchangeError> {
+        if self.cursor.used == HEADER_LEN && self.cursor.length.is_none() {
             #[cfg(test)]
             self.event(Event::Decode);
-            let len = self.codec.decode_header(self.cursor.header)?.payload_len();
-            if len > 0 {
-                #[cfg(test)]
-                let len = if matches!(self.event(Event::Reserve(len)), Action::Overflow) {
-                    usize::MAX
-                } else {
-                    len
-                };
-                self.cursor
-                    .body
-                    .try_reserve_exact(len)
-                    .map_err(FrameError::ReadReserve)?;
-            }
-            self.cursor.length = Some(len);
+            let size = self
+                .codec
+                .decode_header(self.cursor.header)
+                .map_err(|error| self.invalidate(error.into()))?;
+            self.cursor.length = Some(size.payload_len());
         }
         Ok(())
+    }
+
+    // Return whether an allocation took place before the next read.
+    fn reserve_body(&mut self) -> Result<bool, ExchangeError> {
+        if let Some(len) = self.cursor.length
+            && self.cursor.body.capacity() < len
+        {
+            #[cfg(test)]
+            let len = if matches!(self.event(Event::Reserve(len)), Action::Overflow) {
+                usize::MAX
+            } else {
+                len
+            };
+            self.cursor
+                .body
+                .try_reserve_exact(len)
+                .map_err(|error| self.invalidate(FrameError::ReadReserve(error).into()))?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn status(&mut self) -> Option<ExchangeError> {
@@ -630,6 +732,25 @@ impl FrameExchange {
         }
     }
 
+    fn now(&self, _controls: Controls<'_>, _budget: bool) -> Instant {
+        #[cfg(test)]
+        if self.policy == Policy::Steel {
+            let now = self.hook.clock.get().unwrap_or_else(Instant::now);
+            self.event(Event::Time(_controls.deadline, now, _budget));
+            return now;
+        }
+        Instant::now()
+    }
+
+    fn interrupted(&self, controls: Controls<'_>) -> bool {
+        let set = controls.token.is_interrupted();
+        #[cfg(test)]
+        if self.policy == Policy::Steel {
+            self.event(Event::Token(controls.token, set));
+        }
+        set
+    }
+
     fn wait(&mut self, controls: Controls<'_>, writing: bool) -> Result<(), ExchangeError> {
         let mut fds = [libc::pollfd {
             fd: -1,
@@ -661,8 +782,10 @@ impl FrameExchange {
         }
         let fds = &mut fds[..count];
         let streams = &streams[..count];
-        let remaining = controls.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || controls.token.is_interrupted() {
+        let remaining = controls
+            .deadline
+            .saturating_duration_since(self.now(controls, true));
+        if remaining.is_zero() || self.interrupted(controls) {
             return Ok(());
         }
         let timeout = remaining.as_nanos().div_ceil(1_000_000).min(10) as i32;
@@ -717,3 +840,7 @@ impl FrameExchange {
 #[cfg(test)]
 #[path = "unit/exchange.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit/exchange_steel.rs"]
+mod steel_tests;

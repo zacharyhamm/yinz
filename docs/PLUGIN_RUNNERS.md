@@ -225,7 +225,9 @@ error and provide a cleanup retry owner when needed. Steel adopts the owner in
 #391.
 
 The same feature exposes `exchange::FrameExchange`. Pass a `Command` and
-`FrameCodec` to `spawn`. The caller must arrange nonterminating SIGPIPE
+`FrameCodec` to `spawn` for the neutral policy (#523) or to
+`spawn_steel_compatible` for Steel ordering (#548). The choice lasts for
+the lifetime of the exchange. The caller must arrange nonterminating SIGPIPE
 handling, allow private process-group setup and give the supervisor exclusive
 wait authority. Avoid broad waiters and automatic SIGCHLD reaping. The
 exchange owns the three pipes. Each `send` or `receive` takes an absolute
@@ -235,7 +237,11 @@ last at most 10 ms per tick, even with no descriptors. Native retirement
 can still wait for kernel termination after an accepted direct SIGKILL.
 
 A local size rejection leaves the stream usable. Send one frame at a time
-and arrange for the runner to consume input during a send. A complete
+and arrange for the runner to consume input during a send. The exchange
+writes the header and payload separately and reads only the current frame.
+Polls watch the active direction and any open stderr pipe.
+
+**Neutral policy.** A complete
 transfer wins over racing controls. For unfinished work, interruption takes
 priority over expiry, then child exit. At stdout EOF or EPIPE the exchange
 closes stdin, drains diagnostics and checks for exit before controls. EPIPE
@@ -243,7 +249,43 @@ can stage one checked reply. The initiating write or truncation error stays
 primary. At clean EOF the selected wait result is primary. A fatal stderr
 read otherwise ends live work while preserving aligned stdout.
 
-Inspect `terminal()` for the primary cause, closure decision, first native
+**Steel-compatible policy.** Establish the absolute deadline before staging.
+Only the caller adjusts it for time in host callbacks. The operation token
+is separate from Steel's process interrupt handle. Production adapter
+migration belongs to #391. Recovering raw output never makes a failed or
+interrupted Steel worker reusable.
+
+- Before each write, drain stderr, check the deadline, check the token,
+  then observe the child. After a running result, check only the token.
+  Expiry during that observation still permits this write. A fatal write,
+  including EPIPE, ends live work immediately with its original cause.
+  Would-block leads directly to a bounded wait. Progress, interrupted
+  syscalls and nonfatal waits each require a fresh stderr drain. Even the
+  last accepted byte can be followed by a fatal drain error. Otherwise
+  a finished send succeeds despite later expiry or interruption. Each
+  retry starts with its own full check against the original deadline.
+- Inspect buffered faults and replies first. A pre-tripped token prevents
+  the first live read. With a clear token and an empty parser, attempt
+  stdout even at expiry. Fatal reads keep their original cause. On EOF,
+  record any header or body truncation, drain stderr and stop. A drain
+  failure takes priority. Clean live EOF reports a header read ending
+  unexpectedly, without a sticky parser fault.
+- Keep each positive read, drain stderr and check expiry before validating
+  a newly complete header. Invalid lengths become sticky. A checked empty
+  frame or complete body wins over a racing interrupt. For unfinished work
+  check the token and child before reserving space or reading again.
+  Recovery validates a deferred header before further I/O.
+- On stdout would-block, check stderr, deadline, token and child before
+  waiting. Even if expiry during that observation leaves no time to poll,
+  drain live stderr again before selecting expiry. Readiness, timeout and
+  interrupted polls follow the same rule. Check controls and child status
+  before the next read. Completed live transfers also check status and
+  retire an exited child before returning, preserving the transfer result
+  and any queued replies.
+
+**Both policies.** Only actual I/O establishes `stdout_eof()` or
+`broken_input()`. A poll hangup alone leaves those facts unchanged.
+Inspect `terminal()` for the primary cause, neutral closure decision, first native
 observation and actual cleanup outcome. Only `retry_cleanup()` retries
 Pending cleanup. Lost means wait authority was lost. Terminal sends refuse
 further transfers. Receive still returns available frames in order. A

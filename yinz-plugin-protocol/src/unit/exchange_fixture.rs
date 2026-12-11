@@ -22,6 +22,9 @@ pub fn outcome(result: &io::Result<usize>) -> Outcome {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Event<'a> {
+    Time(Instant, Instant, bool),
+    Token(&'a Interrupt, bool),
+    Batch,
     Write(usize, &'a [u8]),
     Written(usize, Outcome),
     Read(usize),
@@ -46,6 +49,8 @@ pub enum Action {
     Limit(usize),
     Error(i32),
     Overflow,
+    WriteZero,
+    Expire(Instant),
     Invalid(PipeStream),
 }
 
@@ -84,12 +89,14 @@ type Callback = dyn FnMut(&FrameExchange, Event<'_>) -> Action;
 pub struct Hook {
     callback: RefCell<Box<Callback>>,
     pub final_chunk: Cell<usize>,
+    pub clock: Cell<Option<Instant>>,
 }
 impl Default for Hook {
     fn default() -> Self {
         Self {
             callback: RefCell::new(Box::new(|_, _| Action::Pass)),
             final_chunk: Cell::new(CHUNK),
+            clock: Cell::default(),
         }
     }
 }
@@ -229,6 +236,15 @@ pub fn spawn(
     cap: usize,
     seconds: u32,
 ) -> (Rc<Worker>, Result<FrameExchange, SetupError>) {
+    spawn_with(config, cap, seconds, FrameExchange::spawn)
+}
+
+fn spawn_with(
+    config: Config,
+    cap: usize,
+    seconds: u32,
+    constructor: fn(Command, FrameCodec) -> Result<FrameExchange, SetupError>,
+) -> (Rc<Worker>, Result<FrameExchange, SetupError>) {
     let (socket, child) = UnixDatagram::pair().unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(4)))
@@ -255,7 +271,7 @@ pub fn spawn(
         });
     }
     let registration = register(&guard.context);
-    let peer = FrameExchange::spawn(command, FrameCodec::new(cap));
+    let peer = constructor(command, FrameCodec::new(cap));
     drop(registration);
     let (control, ack) = guard.gates();
     let worker = Rc::new(Worker {
@@ -364,6 +380,8 @@ impl Worker {
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Trace {
+    pub deadlines: Vec<Instant>,
+    pub tokens: Vec<(usize, bool)>,
     pub reads: Vec<(usize, usize, usize)>,
     pub results: Vec<Outcome>,
     pub decodes: usize,
@@ -404,6 +422,28 @@ impl Trace {
         );
         let native = w.guard.context.take_trace();
         let tag = match e {
+            Event::Batch => {
+                assert!(x.terminal.is_none() && !self.retired);
+                self.batch = 0;
+                "batch"
+            },
+            Event::Time(deadline, now, budget) => {
+                self.deadlines.push(deadline);
+                match (budget, now >= deadline) {
+                    (true, true) => "skip",
+                    (true, false) => "budget",
+                    (false, true) => "due",
+                    (false, false) => "time",
+                }
+            },
+            Event::Token(token, set) => {
+                self.tokens.push((Arc::as_ptr(&token.0) as usize, set));
+                if set {
+                    "tripped"
+                } else {
+                    "clear"
+                }
+            },
             Event::Read(n) => {
                 assert!(n > 0 && x.output.is_some());
                 self.reads.push((x.cursor.used, x.cursor.body.len(), n));
@@ -452,6 +492,7 @@ impl Trace {
             },
             Event::Poll(streams, fds, ms, deadline) => {
                 assert!((1..=10).contains(&ms));
+                self.deadlines.push(deadline);
                 assert!(Instant::now() < deadline + Duration::from_secs(1));
                 assert_eq!(streams.contains(&PipeStream::Stderr), x.stderr.is_some());
                 for (s, fd) in streams.iter().zip(fds) {
@@ -531,7 +572,17 @@ impl Case {
         Self::cap(config, 64)
     }
     pub fn cap(config: Config, cap: usize) -> Self {
-        let (w, peer) = spawn(config, cap, 45);
+        Self::with_peer(spawn(config, cap, 45))
+    }
+    pub fn steel(config: Config, cap: usize) -> Self {
+        Self::with_peer(spawn_with(
+            config,
+            cap,
+            45,
+            FrameExchange::spawn_steel_compatible,
+        ))
+    }
+    fn with_peer((w, peer): (Rc<Worker>, Result<FrameExchange, SetupError>)) -> Self {
         let mut case = Self {
             x: peer.unwrap(),
             w,
@@ -550,6 +601,11 @@ impl Case {
             let mut log = trace.borrow_mut();
             log.record(x, &w, event);
             let action = gate(x, &w, &token, &log, event);
+            if let Action::Expire(deadline) = action {
+                assert_eq!(x.hook.clock.replace(Some(deadline)), None);
+                log.order.push("expire");
+                return Action::Pass;
+            }
             if !matches!(action, Action::Pass) {
                 log.injected += 1;
             }
