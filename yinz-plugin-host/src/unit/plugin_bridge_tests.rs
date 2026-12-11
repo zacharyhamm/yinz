@@ -357,7 +357,6 @@ impl TestBridge {
             session_ownership: None,
             session_update_quiesced: Default::default(),
             agent_reports_sealed: Default::default(),
-            should_silently_fail: false,
         };
         let data_dir = tempdir().unwrap();
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data_dir.path()).unwrap();
@@ -2959,7 +2958,6 @@ fn shutting_down_cancels_a_plugin_that_is_still_loading() {
 fn shutting_down_after_screen_exit_cancels_a_plugin_that_is_still_loading() {
     let mut test = TestBridge::new();
     drop(test._receivers.remove(1)); // Disconnect the screen channel.
-    test.bridge.senders.should_silently_fail = false;
     test.bridge
         .loading_plugins
         .insert((crate::PluginId::new(7), run_plugin()));

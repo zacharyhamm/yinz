@@ -122,7 +122,7 @@ fn migration_accepts_incomplete_terminal_parser_before_release() {
 
 #[test]
 fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
-    let (mut screen, _, server) =
+    let (mut screen, _held, server) =
         create_new_screen_with_capture(Size { cols: 80, rows: 24 }, false, false, true, true);
     new_tab(&mut screen, 1, TabId::new(0));
     let directory = tempfile::tempdir().unwrap();
@@ -974,7 +974,7 @@ fn migration_preparation_acknowledges_launch_completions_before_pty_handback() {
 #[test]
 fn migration_preparation_disconnects_watchers_via_server_cleanup() {
     use yinz_types::session_migration::{MigrationPreparation, PreparationWork};
-    let (mut screen, _, server) =
+    let (mut screen, _held, server) =
         create_new_screen_with_capture(Size { cols: 80, rows: 24 }, false, false, true, true);
     new_tab(&mut screen, 1, TabId::new(0));
     let watcher = ClientId::new(9);

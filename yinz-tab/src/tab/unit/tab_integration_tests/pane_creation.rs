@@ -334,7 +334,6 @@ fn pane_creation_failed_resize_does_not_park() {
             let (tx, rx) = channels::unbounded();
             tab.senders
                 .replace_to_pty_writer(SenderWithContext::new(tx));
-            tab.senders.should_silently_fail = false;
             drop(rx);
             drop(plugin_rx);
             let error = create(&mut tab, placement, pid, true, false, true).unwrap_err();

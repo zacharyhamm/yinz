@@ -468,7 +468,7 @@ fn paste_mode_only_gates_prompts_and_sync_exclusion_requires_active_sync() {
 #[test]
 fn hand_started_agent_width_tracks_foreground_command_without_lifecycle_changes() {
     use crate::screen::thread_main::apply_pane_foreground_command;
-    let (mut screen, _, _) = setup_with_size(
+    let (mut screen, _held1, _held2) = setup_with_size(
         "",
         PaneTarget::Local,
         Size {
@@ -3284,7 +3284,6 @@ fn failed_or_unsubmitted_clear_cannot_restore_readiness() {
                 let (sender, receiver) = channels::unbounded();
                 drop(receiver);
                 let senders = &mut screen.tab_containing_pane_mut(PANE).unwrap().senders_mut();
-                senders.should_silently_fail = false;
                 senders.to_pty_writer = Some(SenderWithContext::new(sender));
             }
             let delay = if reason == "timeout" {
@@ -3449,7 +3448,7 @@ fn screen_paste_sends_one_preprocessed_write_with_its_completion() {
             (b"".as_slice(), b"\x1b[200~\r\x1b[201~".as_slice()),
             (b"\x1b[20h".as_slice(), b"\x1b[200~\r\n\x1b[201~".as_slice()),
         ] {
-            let (mut screen, _, writes) = setup("codex");
+            let (mut screen, _held, writes) = setup("codex");
             screen
                 .tab_containing_pane_mut(PANE)
                 .unwrap()
@@ -3871,7 +3870,7 @@ fn claude_permission_enter_ignores_other_waits_and_replaced_conversations() {
         } else {
             "claude"
         };
-        let (mut screen, _, _writes) = setup(kind);
+        let (mut screen, _held, _writes) = setup(kind);
         report_kind(&mut screen, kind, hook("SessionStart"));
         if kind == "claude" {
             report_kind(&mut screen, kind, claude_permission_prompt());
@@ -3907,7 +3906,7 @@ fn claude_permission_enter_ignores_other_waits_and_replaced_conversations() {
 #[test]
 fn claude_permission_enter_preserves_unrelated_worker_waits() {
     for worker_first in [false, true] {
-        let (mut screen, _, _writes) = setup("claude");
+        let (mut screen, _held, _writes) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         let worker = with_fields(
             &(hook("PreToolUse")),
@@ -3946,7 +3945,7 @@ fn claude_permission_enter_preserves_unrelated_worker_waits() {
 
 #[test]
 fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
-    let (mut screen, _, writes) = setup("claude");
+    let (mut screen, _held, writes) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", claude_permission_prompt());
     let waiting = screen.get_pane_info(PANE).unwrap().process.agent;
@@ -4007,11 +4006,9 @@ fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
     let waiting = screen.get_pane_info(PANE).unwrap().process.agent;
     drop(writes);
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-    tab.senders_mut().should_silently_fail = false;
     assert!(tab
         .write_key_to_pane_id(PANE, KeyWithModifier::new(BareKey::Enter), None)
         .is_err());
-    tab.senders_mut().should_silently_fail = true;
     screen.refresh_agent_controls();
     assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
     screen.close_pane_explicitly(PANE, None);
@@ -4045,12 +4042,12 @@ fn claude_permission_tracking_requires_an_accepted_state_report() {
             }),
         ),
     ] {
-        let (mut screen, _, _writes) = setup("claude");
+        let (mut screen, _held, _writes) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", event);
         assert_enter_preserves_state(&mut screen);
     }
-    let (mut screen, _, _writes) = setup("claude");
+    let (mut screen, _held, _writes) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", hook("Interrupt"));
     report_kind(&mut screen, "claude", claude_permission_prompt());
@@ -4238,7 +4235,7 @@ fn concurrent_worker_waits_restore_latest_parent_and_keep_identity() {
 #[test]
 fn agent_spawn_placement_works_before_keyboard_input_and_without_clients() {
     for detached in [false, true] {
-        let (mut screen, _, _) = setup("codex");
+        let (mut screen, _held1, _held2) = setup("codex");
         if detached {
             screen.core.active_tab_ids.clear();
         }
@@ -4390,7 +4387,7 @@ fn synthesized_scroll_arrows_interrupt_agent_before_delayed_enter() {
 
 #[test]
 fn lifecycle_survives_moving_a_pane_and_is_cleared_on_closure() {
-    let (mut screen, messages, _) = setup("codex");
+    let (mut screen, messages, _held) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     screen
         .agents
@@ -7287,7 +7284,6 @@ fn web_terminal_dialog_answers_preserve_only_the_verified_submission() {
                     // A disconnected writer cannot answer the permission request.
                     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
                     let writer = tab.senders_mut().to_pty_writer.take();
-                    tab.senders_mut().should_silently_fail = false;
                     screen.agent_control(request.clone(), ClientId::new(2));
                     assert_eq!(
                         replies(&messages, ClientId::new(2))[0].outcome,
@@ -7295,7 +7291,6 @@ fn web_terminal_dialog_answers_preserve_only_the_verified_submission() {
                     );
                     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
                     tab.senders_mut().to_pty_writer = writer;
-                    tab.senders_mut().should_silently_fail = true;
                     screen.refresh_agent_controls();
                     screen.agent_control(wait_submission("work"), CLIENT);
                     assert_eq!(
@@ -8682,7 +8677,7 @@ fn warped_codex_consumption_handles_parent_reports_and_input_before_restoration(
     for consumed in [false, true] {
         for newer_input in [false, true] {
             for parent_hook in [None, Some("Stop"), Some("SessionStart")] {
-                let (mut destination, _, _) = setup("codex");
+                let (mut destination, _held1, _held2) = setup("codex");
                 let HookOutcome::Reported(agent) = hook_outcome("codex", &hook("UserPromptSubmit"))
                 else {
                     panic!("prompt submission reports a busy agent");
@@ -8733,7 +8728,7 @@ fn warped_codex_consumption_waits_for_parent_and_rejects_new_input() {
                     if case == "conversation" && parent_hook == "SessionStart" {
                         continue;
                     }
-                    let (mut source, _, source_writes) = setup("codex");
+                    let (mut source, _held, source_writes) = setup("codex");
                     report(&mut source, hook("SessionStart"));
                     source.agent_control_with_clear(prompt(false), CLIENT, &source_writes);
                     if case != "unfinished_write" {
@@ -8906,7 +8901,7 @@ fn warp_replay_restores_paste_mode_and_buffered_output_wins() {
     for enabled in [false, true] {
         for contents in [None, Some(String::new()), Some("screen\x1b[?2004h".into())] {
             for buffered in [None, Some(false), Some(true)] {
-                let (mut screen, _, _) = setup("codex");
+                let (mut screen, _held1, _held2) = setup("codex");
                 let bytes = crate::screen::warp_ops::warp_replay(
                     contents.clone(),
                     enabled,
@@ -10507,7 +10502,7 @@ fn suppressed_agents_support_status_list_prompts_reads_keys_recovery_and_restart
 
 #[test]
 fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates() {
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let first = screen
         .get_pane_info(PANE)
@@ -10584,7 +10579,7 @@ fn live_hook_recency_is_shared_repeated_and_excludes_replay_and_display_updates(
 
 #[test]
 fn hook_flash_restarts_for_identical_and_stateless_reports_and_expires_at_150_ms() {
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     let start = Instant::now();
     screen.core.pinned_now = Some(start);
     report(&mut screen, hook("SessionStart"));
@@ -10615,7 +10610,7 @@ fn hook_flash_restarts_for_identical_and_stateless_reports_and_expires_at_150_ms
 #[test]
 fn hook_flash_includes_all_title_states_but_excludes_replay_ignored_and_mismatched_reports() {
     for state in [AgentState::Idle, AgentState::Waiting, AgentState::Exited] {
-        let (mut screen, _, _) = setup("codex");
+        let (mut screen, _held1, _held2) = setup("codex");
         report(&mut screen, hook("UserPromptSubmit"));
         let mut agent = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
         agent.state = state;
@@ -10636,7 +10631,7 @@ fn hook_flash_includes_all_title_states_but_excludes_replay_ignored_and_mismatch
             "{state:?}"
         );
     }
-    let (mut screen, _, _) = setup("agy");
+    let (mut screen, _held1, _held2) = setup("agy");
     let start = Instant::now();
     screen.core.pinned_now = Some(start);
     report_kind(&mut screen, "agy", hook("UserPromptSubmit"));
@@ -10675,7 +10670,7 @@ fn hook_flash_includes_all_title_states_but_excludes_replay_ignored_and_mismatch
 #[test]
 fn hook_flash_is_cleared_on_replacement_clear_and_pane_removal() {
     for change in ["kind", "session", "run", "clear", "pane"] {
-        let (mut screen, _, _) = setup("codex");
+        let (mut screen, _held1, _held2) = setup("codex");
         screen.core.pinned_now = Some(Instant::now());
         report(&mut screen, hook("UserPromptSubmit"));
         assert!(screen.agents.flash_panes().next().is_some());
@@ -10701,7 +10696,7 @@ fn hook_flash_is_cleared_on_replacement_clear_and_pane_removal() {
 
 #[test]
 fn hook_flash_clearing_hook_flashes_only_remaining_title_and_expires() {
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     screen
         .tab_containing_pane_mut(PANE)
         .unwrap()
@@ -10752,7 +10747,7 @@ fn hook_flash_title_clock_with_palette_closed_and_animations_disabled() {
                     NewPanePlacement::default()
                 };
                 let size = Size { cols: 80, rows: 24 };
-                let (mut screen, _, _) =
+                let (mut screen, _held1, _held2) =
                     setup_with_placement("codex", PaneTarget::Local, size, placement);
                 let tab = screen.tab_containing_pane_mut(PANE).unwrap();
                 tab.set_pane_frames(PaneFrameStyle::Full);
@@ -10829,7 +10824,7 @@ fn hook_flash_pane_tab_repaints_when_terminal_is_hidden_behind_plugin_tab() {
     use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsLayout};
     for plugin_selected in [false, true] {
         let size = Size { cols: 80, rows: 24 };
-        let (mut screen, _, _) = setup("codex");
+        let (mut screen, _held1, _held2) = setup("codex");
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         tab.set_pane_frames(PaneFrameStyle::Full);
         let (sender, _plugins) = channels::unbounded();
@@ -10919,7 +10914,7 @@ fn hook_flash_pane_tab_repaints_when_terminal_is_hidden_behind_plugin_tab() {
 
 #[test]
 fn hook_flash_idle_hooks_restart_title_deadline_without_arming_palette() {
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     let start = Instant::now();
     screen.core.pinned_now = Some(start);
     report(&mut screen, hook("SessionStart"));
@@ -11001,7 +10996,7 @@ fn claude_worker_waits_release_only_the_matching_tool() {
         ("PreToolUse", "PostToolUse"),
         ("Elicitation", "ElicitationResult"),
     ] {
-        let (mut screen, messages, _) = setup("claude");
+        let (mut screen, messages, _held) = setup("claude");
         let task = "worker";
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", claude_worker("SubagentStart", task));
@@ -11068,7 +11063,7 @@ fn claude_worker_waits_release_only_the_matching_tool() {
 #[test]
 fn claude_late_wait_after_completion_can_release_but_missing_identity_stays_conservative() {
     for tool in [None, Some("late-question")] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(
             &mut screen,
@@ -11107,7 +11102,7 @@ fn claude_late_wait_after_completion_can_release_but_missing_identity_stays_cons
 
 #[test]
 fn background_completion_preserves_draft_revision_and_independent_readiness() {
-    let (mut screen, _, writes) = setup("claude");
+    let (mut screen, _held, writes) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     screen.agent_control_with_clear(prompt(true), CLIENT, &writes);
     finish_paste(&writes);
@@ -11153,7 +11148,7 @@ fn background_completion_preserves_draft_revision_and_independent_readiness() {
 
 #[test]
 fn claude_worker_stop_archives_without_publishing_idle_or_clearing_waits() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(
         &mut screen,
@@ -11320,7 +11315,7 @@ fn claude_background_and_notifications_publish_aggregate_activity_without_idle_e
 #[test]
 fn claude_worker_waits_and_foreign_events_preserve_the_underlying_parent() {
     for parent_done in [false, true] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -11914,7 +11909,7 @@ fn claude_uncorrelatable_failure_leaves_older_submissions_unresolved() {
 #[test]
 fn claude_resumed_workers_can_request_input_again() {
     for target in pane_targets() {
-        let (mut screen, messages, _) = setup_on_target("claude", target);
+        let (mut screen, messages, _held) = setup_on_target("claude", target);
         report_kind(&mut screen, "claude", hook("SessionStart"));
         let mut question = with_fields(
             &(claude_worker("PreToolUse", "worker")),
@@ -12412,7 +12407,7 @@ fn claude_background_permission_repeated_dialogs_require_new_enter_and_preserve_
 fn claude_background_permission_unconfirmed_callers_remain_busy_after_approval() {
     for confirmation in [None, Some(false)] {
         for cli in [false, true] {
-            let (mut screen, _, _) = setup("claude");
+            let (mut screen, _held1, _held2) = setup("claude");
             report_kind(&mut screen, "claude", hook("SessionStart"));
             report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
             if let Some(complete) = confirmation {
@@ -13018,7 +13013,6 @@ fn attempted_prompt_writes_never_gain_unsent_evidence() {
             let (sender, receiver) = channels::unbounded();
             drop(receiver);
             let senders = &mut screen.tab_containing_pane_mut(PANE).unwrap().senders_mut();
-            senders.should_silently_fail = false;
             senders.to_pty_writer = Some(SenderWithContext::new(sender));
         }
         screen.refresh_agent_controls_at(now + Duration::from_millis(252));
@@ -13053,7 +13047,7 @@ fn attempted_prompt_writes_never_gain_unsent_evidence() {
 #[test]
 fn controller_worker_stack_shares_region_and_survives_root_close() {
     use yinz_types::agent::control::AgentPlacement;
-    let (mut screen, _, _) = setup("bash");
+    let (mut screen, _held1, _held2) = setup("bash");
     let owner = PANE;
     let tab_id = screen.tab_id_containing_pane(owner).unwrap();
     let mut workers = vec![];
@@ -13287,7 +13281,7 @@ fn completed_worker_close_names_in_flight_control() {
 #[test]
 fn controller_worker_stack_avoids_unrelated_stack() {
     use yinz_types::agent::control::AgentPlacement;
-    let (mut screen, _, _) = setup("bash");
+    let (mut screen, _held1, _held2) = setup("bash");
     let owner = PANE;
     let tab_id = screen.tab_id_containing_pane(owner).unwrap();
     let unrelated = PaneId::Terminal(TerminalId::new(87));
@@ -13372,7 +13366,8 @@ fn controller_worker_stack_avoids_unrelated_stack() {
 #[test]
 fn controller_worker_stack_rejects_only_stack_space() {
     use yinz_types::agent::control::AgentPlacement;
-    let (mut screen, _, _) = setup_with_size("bash", PaneTarget::Local, Size { cols: 20, rows: 8 });
+    let (mut screen, _held1, _held2) =
+        setup_with_size("bash", PaneTarget::Local, Size { cols: 20, rows: 8 });
     let owner = PANE;
     let tab_id = screen.tab_id_containing_pane(owner).unwrap();
     let unrelated = PaneId::Terminal(TerminalId::new(87));
@@ -13508,7 +13503,7 @@ fn controller_worker_stack_skips_hidden_workers() {
 
     for remaining_worker in [false, true] {
         for list_mode in [false, true] {
-            let (mut screen, _, _) = setup("bash");
+            let (mut screen, _held1, _held2) = setup("bash");
             screen.core.stacked_pane_list.set(list_mode);
             let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
             let first = PaneId::Terminal(TerminalId::new(88));
@@ -13569,7 +13564,7 @@ fn worker_stack_anchor_requires_a_tiled_region() {
         } else {
             NewPanePlacement::default()
         };
-        let (mut screen, _, _) = setup_with_placement(
+        let (mut screen, _held1, _held2) = setup_with_placement(
             "bash",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -13597,7 +13592,7 @@ fn worker_stack_anchor_requires_a_tiled_region() {
             assert!(tab.pane_is_hidden_stack_list_member(&PANE));
         }
     }
-    let (mut screen, _, _) = setup("bash");
+    let (mut screen, _held1, _held2) = setup("bash");
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
     tab.replace_pane_with_editor_pane(PaneId::Terminal(TerminalId::new(99)), PANE)
         .unwrap();
@@ -13610,7 +13605,7 @@ fn controller_worker_stack_preserves_focused_member() {
 
     for list_mode in [false, true] {
         for focus_worker in [false, true] {
-            let (mut screen, _, _) = setup("bash");
+            let (mut screen, _held1, _held2) = setup("bash");
             screen.core.stacked_pane_list.set(list_mode);
             let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
             let focused = PaneId::Terminal(TerminalId::new(89));
@@ -13670,7 +13665,7 @@ fn controller_worker_stack_respects_first_worker_pane_limit() {
     use yinz_types::agent::control::AgentPlacement;
 
     for limit in [1, 2] {
-        let (mut screen, _, _) = setup_with_pane_limit(
+        let (mut screen, _held1, _held2) = setup_with_pane_limit(
             "bash",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -13720,7 +13715,7 @@ fn controller_worker_stack_respects_subsequent_worker_pane_limit() {
     use yinz_types::agent::control::AgentPlacement;
 
     for limit in [2, 3] {
-        let (mut screen, _, _) = setup_with_pane_limit(
+        let (mut screen, _held1, _held2) = setup_with_pane_limit(
             "bash",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -13804,7 +13799,7 @@ fn claude_queued_prompt_recovery_finishes_the_missed_hook_fixture() {
     ))
     .unwrap();
     for background in [false, true] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         for (index, raw) in fixture["reports"].as_array().unwrap().iter().enumerate() {
             let mut hook: AgentHook = serde_json::from_value(raw.clone()).unwrap();
             if background && index == 5 {
@@ -13851,7 +13846,7 @@ fn claude_queued_prompt_recovery_finishes_the_missed_hook_fixture() {
 #[test]
 fn claude_queued_prompt_recovery_deduplicates_native_hook_races_and_late_replay() {
     for native_first in [false, true] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(&mut screen, "claude", claude_stop("prompt", "first", false));
         let native = steering_ack("queued");
@@ -13887,7 +13882,7 @@ fn claude_queued_prompt_recovery_rejects_stale_conversations_predecessors_and_id
         "predecessor",
         "worker",
     ] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(
             &mut screen,
@@ -14003,7 +13998,7 @@ fn claude_queued_prompt_recovery_cannot_acknowledge_pending_input_or_consume_a_d
 
 #[test]
 fn claude_queued_prompt_recovery_preserves_permission_wait_and_event_state() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     report_kind(&mut screen, "claude", claude_stop("prompt", "first", false));
     report_kind(&mut screen, "claude", claude_permission_prompt());
@@ -14225,7 +14220,7 @@ fn launch_transaction_writes_pane_metadata_on_placement() {
         [("yinz.lifecycle.worker".to_owned(), marker.clone())].into();
     let worker = PaneId::Terminal(TerminalId::new(88));
 
-    let (mut screen, _, _) = setup_with_size(
+    let (mut screen, _held1, _held2) = setup_with_size(
         "bash",
         PaneTarget::Local,
         Size {
@@ -14242,7 +14237,7 @@ fn launch_transaction_writes_pane_metadata_on_placement() {
 
     // A launch that would overflow the session budget is refused before it is placed, rather
     // than leaving an untagged worker behind.
-    let (mut screen, _, _) = setup_with_size(
+    let (mut screen, _held1, _held2) = setup_with_size(
         "bash",
         PaneTarget::Local,
         Size {
@@ -14281,7 +14276,7 @@ fn launch_transaction_destination_rejection_has_typed_reason_and_no_side_effects
             LaunchReason::DestinationClosed,
         ),
     ] {
-        let (mut screen, _, _) = setup("bash");
+        let (mut screen, _held1, _held2) = setup("bash");
         let before = screen.core.tabs.keys().copied().collect::<Vec<_>>();
         let focus = screen.core.active_tab_ids.clone();
         let gate = yinz_bus::agent_launch::LaunchGate::new("test.destination".into(), false);
@@ -14298,7 +14293,7 @@ fn launch_transaction_destination_rejection_has_typed_reason_and_no_side_effects
 #[test]
 fn launch_transaction_controller_move_follows_before_admission_and_revokes_after_it() {
     for move_before_admission in [false, true] {
-        let (mut screen, _, _) = setup("bash");
+        let (mut screen, _held1, _held2) = setup("bash");
         new_tab(&mut screen, 2, TabId::new(1));
         let move_controller = |screen: &mut Screen| {
             let moved = screen
@@ -14339,7 +14334,7 @@ fn launch_transaction_controller_move_follows_before_admission_and_revokes_after
 #[test]
 fn launch_transaction_floating_controller_admits_first_worker_in_empty_tiled_layer() {
     for list_mode in [false, true] {
-        let (mut screen, _, _) = setup_with_placement(
+        let (mut screen, _held1, _held2) = setup_with_placement(
             "bash",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -14405,7 +14400,7 @@ fn launch_transaction_empty_tiled_worker_checks_capacity_and_size() {
             LaunchReason::InsufficientRoom,
         ),
     ] {
-        let (mut screen, _, _) = setup_with_pane_limit(
+        let (mut screen, _held1, _held2) = setup_with_pane_limit(
             "bash",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -14437,7 +14432,7 @@ fn launch_transaction_floating_and_overlay_controllers_keep_both_clients_focus()
         NewPanePlacement::Floating(None),
         NewPanePlacement::Overlay(OverlayPlacement::dismissible(None)),
     ] {
-        let (mut screen, _, _) = setup_with_placement(
+        let (mut screen, _held1, _held2) = setup_with_placement(
             "bash",
             PaneTarget::Local,
             Size {
@@ -14490,7 +14485,7 @@ fn launch_transaction_floating_and_overlay_controllers_keep_both_clients_focus()
 #[test]
 fn launch_transaction_splits_only_controller_stack_in_incident_geometry() {
     for list_mode in [false, true] {
-        let (mut screen, _, _) = setup_with_size(
+        let (mut screen, _held1, _held2) = setup_with_size(
             "bash",
             PaneTarget::Local,
             Size {
@@ -14567,7 +14562,7 @@ fn launch_transaction_splits_only_controller_stack_in_incident_geometry() {
 #[test]
 fn launch_transaction_rejected_admission_keeps_layout_and_has_no_hidden_orphan() {
     for (limit, fullscreen) in [(None, false), (Some(1), false), (None, true)] {
-        let (mut screen, _, _) = setup_with_pane_limit(
+        let (mut screen, _held1, _held2) = setup_with_pane_limit(
             "bash",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -14625,9 +14620,9 @@ fn launch_transaction_rejected_admission_keeps_layout_and_has_no_hidden_orphan()
 #[test]
 fn launch_transaction_region_survives_root_close_and_hidden_list_members() {
     for list_mode in [false, true] {
-        let (mut screen, _, _) = setup("bash");
+        let (mut screen, _held1, _held2) = setup("bash");
         screen.core.stacked_pane_list.set(list_mode);
-        let (first, _) = launch_transaction_worker(&mut screen, 88);
+        let (first, _held) = launch_transaction_worker(&mut screen, 88);
         let (second, result) = launch_transaction_worker(&mut screen, 89);
         assert!(result.error_message.is_none(), "{result:?}");
         let region = second.snapshot().slot.unwrap().worker_region;
@@ -14647,8 +14642,8 @@ fn launch_transaction_region_survives_root_close_and_hidden_list_members() {
 
 #[test]
 fn launch_transaction_dissolved_group_cannot_revive_completed_region_ownership() {
-    let (mut screen, _, _) = setup("bash");
-    let (first, _) = launch_transaction_worker(&mut screen, 88);
+    let (mut screen, _held1, _held2) = setup("bash");
+    let (first, _held) = launch_transaction_worker(&mut screen, 88);
     let (second, result) = launch_transaction_worker(&mut screen, 89);
     assert!(result.error_message.is_none());
     for gate in [&first, &second] {
@@ -14702,7 +14697,7 @@ fn launch_transaction_dissolved_group_cannot_revive_completed_region_ownership()
 #[test]
 fn launch_transaction_only_confirmed_warp_departure_retires_worker_ownership() {
     for whole_tab in [false, true] {
-        let (mut screen, _, _) = setup("bash");
+        let (mut screen, _held1, _held2) = setup("bash");
         let terminal = TerminalId::new(88);
         let pane = PaneId::Terminal(terminal);
         let (gate, result) = launch_transaction_worker(&mut screen, terminal.get());
@@ -14759,10 +14754,10 @@ fn launch_transaction_only_confirmed_warp_departure_retires_worker_ownership() {
 
 #[test]
 fn controller_close_releases_workers_in_the_previous_tab() {
-    let (mut screen, _, _) = setup("bash");
+    let (mut screen, _held1, _held2) = setup("bash");
     let source = TabId::new(0);
     let destination = TabId::new(1);
-    let (_, result) = launch_transaction_worker(&mut screen, 88);
+    let (_held, result) = launch_transaction_worker(&mut screen, 88);
     assert!(result.error_message.is_none());
     new_tab(&mut screen, 2, destination);
     assert!(screen
@@ -14777,7 +14772,7 @@ fn controller_close_releases_workers_in_the_previous_tab() {
 #[test]
 fn launch_transaction_controller_close_revokes_pending_but_preserves_committed_workers() {
     for committed in [false, true] {
-        let (mut screen, _, _) = setup("bash");
+        let (mut screen, _held1, _held2) = setup("bash");
         let (gate, result) = launch_transaction_worker(&mut screen, 88);
         assert!(result.error_message.is_none());
         if committed {
@@ -14802,7 +14797,7 @@ fn launch_transaction_controller_close_revokes_pending_but_preserves_committed_w
 #[test]
 fn launch_transaction_pending_placeholders_serialize_capacity_and_first_region_creation() {
     for limit in [2, 3] {
-        let (mut screen, _, _) = setup_with_pane_limit(
+        let (mut screen, _held1, _held2) = setup_with_pane_limit(
             "bash",
             PaneTarget::Local,
             Size {
@@ -14843,7 +14838,7 @@ fn launch_transaction_sweep_refreshes_one_tab_once_for_two_controllers() {
     use crate::screen::launch_transaction::OWNERSHIP_REFRESHES;
     use yinz_types::agent::launch::LaunchReason;
 
-    let (mut screen, _, _) = setup("bash");
+    let (mut screen, _held1, _held2) = setup("bash");
     let (first, result) = launch_transaction_worker(&mut screen, 88);
     assert!(result.error_message.is_none(), "{result:?}");
     let other_controller = PaneId::Terminal(TerminalId::new(1));
@@ -14894,7 +14889,7 @@ fn launch_transaction_sweep_refreshes_one_tab_once_for_two_controllers() {
 #[test]
 fn launch_transaction_changed_group_or_tab_incarnation_cannot_authorize_start() {
     for reused_tab in [false, true] {
-        let (mut screen, _, _) = setup("bash");
+        let (mut screen, _held1, _held2) = setup("bash");
         let (gate, result) = launch_transaction_worker(&mut screen, 88);
         assert!(result.error_message.is_none());
         let slot = gate.snapshot().slot.unwrap();
@@ -15085,7 +15080,7 @@ fn unavailable_notification_observation_preserves_explicit_wait_until_native_rel
 #[test]
 fn unavailable_notification_observation_preserves_worker_tool_wait_ownership() {
     for loss in ["notice", "launch", "source", "budget", "capacity"] {
-        let (mut screen, _, _writes) = setup("claude");
+        let (mut screen, _held, _writes) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -15171,7 +15166,7 @@ fn unavailable_identified_notification_releases_only_its_processing_lifetime() {
                 // then has a full lease when the first expires.
                 let lease = Duration::from_millis(yinz_types::agent::control::MAX_TIMEOUT_MS);
                 screen.refresh_agent_controls_at(Instant::now() + (lease - remaining));
-                let (mut destination, destination_messages, _) = setup("claude");
+                let (mut destination, destination_messages, _held) = setup("claude");
                 tracking_handoff::transfer_into(&mut screen, &mut destination);
                 screen = destination;
                 messages = destination_messages;
@@ -15403,7 +15398,7 @@ fn ordinary_answer_history_cannot_disable_later_notification_tracking() {
 
 #[test]
 fn unrelated_answer_pruning_preserves_reordered_cancellation_and_run_guards() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     report_kind(
@@ -15467,7 +15462,7 @@ fn unrelated_answer_pruning_preserves_reordered_cancellation_and_run_guards() {
 
 #[test]
 fn identified_capacity_loss_does_not_orphan_an_accepted_notification() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     for i in 0..yinz_types::agent::claude_notifications::MAX_FACTS {
@@ -15691,7 +15686,7 @@ fn exact_local_cancellation_waits_for_cancelling_answer_and_budget_loss_is_not_s
 
 #[test]
 fn unrelated_scope_old_runs_and_reused_tasks_cannot_settle_new_launches() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     report_kind(
@@ -15761,7 +15756,7 @@ fn unrelated_scope_old_runs_and_reused_tasks_cannot_settle_new_launches() {
 #[test]
 fn unsupported_cancellation_degrades_only_unbound_observation_without_settling() {
     for bound in [false, true] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -15899,7 +15894,7 @@ fn claude_provider_resume_retires_old_observation_and_preserves_completed_submis
 
 #[test]
 fn claude_provider_source_adoption_rejects_unrelated_callbacks_and_old_replay() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     report_kind(
@@ -16013,7 +16008,7 @@ fn claude_provider_source_adoption_rejects_unrelated_callbacks_and_old_replay() 
 #[test]
 fn claude_same_source_resume_preserves_available_work_and_native_waits() {
     for worker in [false, true] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -16138,7 +16133,7 @@ fn claude_provider_adoption_requires_live_local_native_authority() {
         } else {
             PaneTarget::Local
         };
-        let (mut screen, _, _) = setup_on_target("claude", target);
+        let (mut screen, _held1, _held2) = setup_on_target("claude", target);
         report_kind(&mut screen, "claude", hook("SessionStart"));
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -16184,7 +16179,7 @@ fn claude_provider_adoption_requires_live_local_native_authority() {
 #[test]
 fn claude_same_source_resume_does_not_answer_the_current_parent_turn_or_permission() {
     for permission in [false, true] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(
             &mut screen,
             "claude",
@@ -16234,7 +16229,9 @@ fn permission_sample(
 }
 
 fn permission_setup() -> Screen {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _messages, writes) = setup("claude");
+    // The screen outlives this function and still writes the keys a test sends to the pane.
+    keep_draining(writes);
     report_kind(
         &mut screen,
         "claude",
@@ -16518,7 +16515,7 @@ fn claude_permission_registry_preserves_native_enter_release_ownership() {
     for status in [Status::Unavailable, Status::Inactive, Status::Active] {
         for confirmed in [false, true] {
             for cli in [false, true] {
-                let (mut screen, _, writes) = setup("claude");
+                let (mut screen, _held, writes) = setup("claude");
                 for event in ["SessionStart", "UserPromptSubmit"] {
                     report_kind(
                         &mut screen,
@@ -17446,7 +17443,7 @@ fn web_agents_close_checks_for_hidden_terminals_during_settlement() {
     use yinz_bus::web::{WebFocusError, WebManageAction};
 
     for hidden_in_source in [true, false] {
-        let (mut screen, _, _writes) = setup("codex");
+        let (mut screen, _held, _writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
         let original = PaneId::Terminal(TerminalId::new(1));
@@ -17530,7 +17527,7 @@ fn assert_no_plugin_closes(
 fn web_agents_close_protects_plugin_panes_that_teardown_would_close() {
     use yinz_bus::web::{WebFocusError, WebManageAction};
 
-    let (mut screen, _, _writes) = setup("codex");
+    let (mut screen, _held, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
     screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
@@ -17617,7 +17614,7 @@ fn web_agents_close_allows_a_lone_agent_to_end_the_session() {
         Some("yinz:status-bar"),
         Some("yinz:compact-bar"),
     ] {
-        let (mut screen, _, _writes) = setup("codex");
+        let (mut screen, _held, _writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
         screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
@@ -17656,7 +17653,7 @@ fn web_agents_close_respects_overlay_lenders_and_their_restoration_chains() {
     use yinz_types::data::OverlayKind;
 
     for kind in [OverlayKind::Dismissible, OverlayKind::Modal] {
-        let (mut screen, _, _) = setup("codex");
+        let (mut screen, _held1, _held2) = setup("codex");
         let source = screen.tab_containing_pane(PANE).unwrap().id();
         screen.close_pane_explicitly(PANE, None);
         let plugins = super::agent_placement::plugin_capture(&mut screen);
@@ -17727,7 +17724,7 @@ fn web_agents_new_tab_keeps_a_shell_under_an_overlay() {
             tab_name: None,
         },
     ] {
-        let (mut screen, _, _) = setup_with_placement(
+        let (mut screen, _held1, _held2) = setup_with_placement(
             "codex",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -17765,7 +17762,7 @@ fn web_agents_background_move_layout_preserves_client_membership() {
         },
     ] {
         for detach in [Some("before request"), Some("before layout"), None] {
-            let (mut screen, _, _writes) = setup("codex");
+            let (mut screen, _held, _writes) = setup("codex");
             report(&mut screen, hook("SessionStart"));
             let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
             let shell = PaneId::Terminal(TerminalId::new(1));
@@ -17812,7 +17809,7 @@ fn web_agents_background_move_layout_preserves_client_membership() {
 fn web_agents_move_and_close_preserve_manual_scroll_mode_for_an_unaffected_client() {
     use yinz_bus::web::{MoveDestination, WebFocusError, WebManageAction};
 
-    let (mut screen, _, _writes) = setup("codex");
+    let (mut screen, _held, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
     let target = TabId::new(1);
@@ -17866,7 +17863,7 @@ fn web_agents_move_and_close_restore_nested_key_routing_for_the_affected_client(
     use yinz_bus::web::WebManageAction;
 
     for (close, empty_source) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (mut screen, _, _writes) = setup("codex");
+        let (mut screen, _held, _writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
         // The stationary client once descended into the agent. Closing that guest must
@@ -17941,7 +17938,7 @@ fn web_agents_move_and_close_restore_nested_key_routing_for_the_affected_client(
 #[test]
 fn web_agents_close_waits_for_the_viewers_destination_or_detach() {
     for detach in [false, true] {
-        let (mut screen, _, _writes) = setup("codex");
+        let (mut screen, _held, _writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
         screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
@@ -18024,7 +18021,7 @@ fn web_agents_move_restores_the_pane_replaced_by_an_in_place_agent() {
 
     for with_editor in [true, false] {
         let original = PaneId::Terminal(TerminalId::new(1));
-        let (mut screen, _, _writes) = setup_with_placement(
+        let (mut screen, _held, _writes) = setup_with_placement(
             "codex",
             PaneTarget::Local,
             Size { cols: 80, rows: 24 },
@@ -18130,7 +18127,7 @@ fn web_agents_move_inactive_floating_pane_tab_with_its_owner() {
     use crate::tab::ExtractedPanePlacement;
     use yinz_bus::web::{MoveDestination, WebManageAction};
 
-    let (mut screen, _, _writes) = setup_with_placement(
+    let (mut screen, _held, _writes) = setup_with_placement(
         "codex",
         PaneTarget::Local,
         Size { cols: 80, rows: 24 },
@@ -18178,7 +18175,7 @@ fn web_agents_move_carries_the_inactive_terminals_queued_respawn() {
     use yinz_bus::web::{MoveDestination, WebManageAction};
 
     for (create, refuse) in [(false, false), (true, false), (false, true)] {
-        let (mut screen, _, _writes) = setup("codex");
+        let (mut screen, _held, _writes) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
         let source = screen.tab_id_containing_pane(PANE).unwrap();
@@ -18273,7 +18270,7 @@ fn web_agents_move_carries_the_inactive_terminals_queued_respawn() {
 fn web_agents_move_excludes_deferred_tab_closes() {
     use yinz_bus::web::{MoveDestination, WebManageAction, WebManageResult};
 
-    let (mut screen, _, _writes) = setup("codex");
+    let (mut screen, _held, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
     let source = TabId::new(0);
@@ -18337,7 +18334,7 @@ fn web_agents_move_excludes_deferred_tab_closes() {
 fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale_targets() {
     use yinz_bus::web::{MoveDestination, WebFocusError, WebManageAction, WebManageResult};
 
-    let (mut screen, _, _writes) = setup("codex");
+    let (mut screen, _held, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
     let original = TabId::new(0);
@@ -18482,7 +18479,7 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
 #[test]
 fn web_agents_refused_move_removes_only_the_unused_new_group() {
     use yinz_bus::web::{MoveDestination, WebManageAction};
-    let (mut screen, _, _writes) = setup_with_placement(
+    let (mut screen, _held, _writes) = setup_with_placement(
         "codex",
         PaneTarget::Local,
         Size { cols: 80, rows: 24 },
@@ -18522,7 +18519,7 @@ fn web_agents_refused_move_removes_only_the_unused_new_group() {
 fn web_agents_snapshot_uses_checkpoint_owner_and_checkout_host_independently() {
     use yinz_session::metadata::session_info;
 
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     screen.log_and_report_session_state().unwrap();
     let current = screen.core.session_name.clone();
@@ -18592,7 +18589,7 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
         tab_bar::TabGroupInfo,
     };
 
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     screen
         .update_pane_metadata(PANE, "swamp.issue".into(), Some("local".into()))
@@ -18881,7 +18878,7 @@ fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() 
     use yinz_ipc::session_ownership::SessionOwnership;
     use yinz_types::internal_ids::SessionName;
 
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     report(&mut screen, permission_wait("codex"));
     screen.log_and_report_session_state().unwrap();
@@ -18955,7 +18952,7 @@ fn web_agents_snapshot_excludes_the_serving_sessions_former_self_after_rename() 
 
 #[test]
 fn web_agents_snapshot_includes_terminal_cwd_when_agent_omits_it() {
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     screen
         .core
@@ -18969,7 +18966,7 @@ fn web_agents_snapshot_includes_terminal_cwd_when_agent_omits_it() {
 
 #[test]
 fn web_agents_snapshot_includes_floating_and_suppressed_panes() {
-    let (mut screen, _, _) = setup_with_placement(
+    let (mut screen, _held1, _held2) = setup_with_placement(
         "codex",
         PaneTarget::Local,
         Size { cols: 80, rows: 24 },
@@ -18992,7 +18989,7 @@ fn web_agents_snapshot_includes_floating_and_suppressed_panes() {
 fn web_agents_focus_revalidates_provider_conversation_selectability_and_peer_membership() {
     use yinz_bus::web::WebFocusError;
     for change in ["provider", "conversation", "suppressed", "peer-gone"] {
-        let (mut screen, _, _) = setup("codex");
+        let (mut screen, _held1, _held2) = setup("codex");
         report(&mut screen, hook("SessionStart"));
         let mut reference = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
         match change {
@@ -19224,7 +19221,7 @@ fn web_agents_peer_focus_verification_checks_live_identity_without_terminal_acti
 
 #[test]
 fn web_agents_focus_refuses_expired_peer_dispatch() {
-    let (mut screen, messages, _) = setup("codex");
+    let (mut screen, messages, _held) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     screen.log_and_report_session_state().unwrap();
     let mut peer = screen.core.peer_sessions_cache[&screen.core.session_name].clone();
@@ -19285,7 +19282,7 @@ fn guarded_codex_terminal(action: yinz_types::agent::control::WebAgentAction) ->
 #[test]
 fn web_terminal_guarded_cursor_limit_precedes_snapshot_and_follows_identity_checks() {
     use yinz_types::agent::control::WebAgentAction;
-    let (mut screen, messages, _) = setup("codex");
+    let (mut screen, messages, _held) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let instance = screen.core.instance_id.to_string();
     for peer in [false, true] {
@@ -19331,7 +19328,7 @@ fn web_terminal_expires_idle_snapshot_even_if_the_pane_produces_no_output() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_agent_control::host::AgentHost;
     use yinz_types::agent::control::WebAgentAction;
-    let (mut screen, messages, _) = setup("codex");
+    let (mut screen, messages, _held) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     screen
         .tab_containing_pane_mut(PANE)
@@ -19395,7 +19392,7 @@ fn web_terminal_wait_answers_after_pty_output_for_local_and_peer_readers() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_agent_control::host::AgentHost;
     use yinz_types::agent::control::WebAgentAction;
-    let (mut screen, messages, _) = setup("codex");
+    let (mut screen, messages, _held) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let instance = screen.core.instance_id.to_string();
     let first = screen.core.web_terminal_frame(PANE, None).unwrap();
@@ -19820,7 +19817,7 @@ fn web_agents_guarded_read_keys_and_prompt_retry_use_existing_control_state_mach
 
 #[test]
 fn web_agents_local_focus_finishes_before_reply_in_the_validated_screen_turn() {
-    let (mut screen, _, _) = setup("codex");
+    let (mut screen, _held1, _held2) = setup("codex");
     report(&mut screen, hook("SessionStart"));
     let (tx, _rx) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
@@ -19915,7 +19912,7 @@ fn web_agents_guarded_prompt_delivers_once_and_preserves_submission_identity() {
 
 #[test]
 fn issue85_early_wait_rejections_echo_the_requested_submission() {
-    let (mut screen, messages, _) = setup("bash");
+    let (mut screen, messages, _held) = setup("bash");
     for timeout in [0, 30_000] {
         screen.agent_control(
             AgentRequest::WaitTurn {
@@ -21640,12 +21637,10 @@ fn osc7501_programmatic_enter_publishes_retirement_without_pty_output() {
         if let Some(request) = &enter {
             let tab = screen.tab_containing_pane_mut(PANE).unwrap();
             let writer = tab.senders_mut().to_pty_writer.take();
-            tab.senders_mut().should_silently_fail = false;
             screen.agent_control(request.clone(), CLIENT);
             assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Failed);
             let tab = screen.tab_containing_pane_mut(PANE).unwrap();
             tab.senders_mut().to_pty_writer = writer;
-            tab.senders_mut().should_silently_fail = true;
             assert!(tab
                 .get_pane_with_id(PANE)
                 .unwrap()
@@ -22320,7 +22315,7 @@ fn web_agents_unsupported_slash_commands_fail_without_writing_input() {
 
 #[test]
 fn web_agents_snapshot_annotation_pane_lifetime() {
-    let (mut screen, _, _writes) = setup("codex");
+    let (mut screen, _held, _writes) = setup("codex");
     let set = |screen: &mut Screen, value: Option<&str>| {
         screen
             .update_pane_metadata(PANE, "swamp.issue".into(), value.map(Into::into))

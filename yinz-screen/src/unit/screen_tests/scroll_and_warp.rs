@@ -23,7 +23,7 @@ fn warp_deadline() -> std::time::Instant {
 #[test]
 fn clearing_targeted_scroll_flushes_output_and_syncs_only_target_viewers() {
     for target_has_viewers in [false, true] {
-        let (mut screen, _, server) =
+        let (mut screen, _held, server) =
             create_new_screen_with_capture(Size { cols: 80, rows: 10 }, false, false, true, false);
         let target_tab = TabId::new(0);
         let other_tab = TabId::new(1);
@@ -941,7 +941,7 @@ fn an_adopted_agent_pane_lands_in_the_focused_tab_however_crowded_it_is() {
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
 
-    let (_, _, target) = adopted_pane_new_pane(
+    let (_held1, _held2, target) = adopted_pane_new_pane(
         &mut screen,
         yinz_types::data::WarpPlacement::FocusedTab,
         client_id,

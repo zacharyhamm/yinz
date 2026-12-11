@@ -535,6 +535,7 @@ fn adopt_grouped_tab(screen: &mut Screen, payload: yinz_types::data::WarpedTab) 
             _ => None,
         })
         .unwrap();
+    keep_draining(receiver);
     screen
         .apply_layout(
             layout,

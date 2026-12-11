@@ -17,11 +17,17 @@ fn layout_at(position: usize, panes: usize) -> TabLayoutInfo {
     }
 }
 
+/// Also hands back the plugin receiver the screen now sends to, which the test must hold for as
+/// long as it drives the screen.
 fn dispatch_override(
     screen: &mut Screen,
     layouts: Vec<TabLayoutInfo>,
     focused_only: bool,
-) -> (Vec<(TabId, TabLayoutInfo)>, OverrideTabCleanup) {
+) -> (
+    Vec<(TabId, TabLayoutInfo)>,
+    OverrideTabCleanup,
+    PluginReceiver,
+) {
     let (tx, rx) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
     screen
@@ -36,14 +42,16 @@ fn dispatch_override(
             None,
         )
         .unwrap();
-    rx.try_iter()
+    let (layouts, cleanup) = rx
+        .try_iter()
         .find_map(|(instruction, _)| match instruction {
             PluginInstruction::OverrideLayout(_, _, cleanup, layouts, true, true, _, _) => {
                 Some((layouts, cleanup))
             },
             _ => None,
         })
-        .expect("override was dispatched to plugins")
+        .expect("override was dispatched to plugins");
+    (layouts, cleanup, rx)
 }
 
 fn grouped_layout_at(position: usize, group: u32, focused: bool) -> TabLayoutInfo {
@@ -88,7 +96,7 @@ fn override_layout_restores_groups_on_existing_and_reserved_tabs() {
         for index in 0..existing_tabs {
             new_tab(&mut screen, index as u32 + 1, TabId::new(index));
         }
-        let (layouts, cleanup) = dispatch_override(
+        let (layouts, cleanup, _plugins) = dispatch_override(
             &mut screen,
             vec![
                 grouped_layout_at(0, 7, true),
@@ -141,7 +149,7 @@ fn override_layout_restores_groups_on_existing_and_reserved_tabs() {
         );
 
         let mut expected = screen.core.tab_group_ids.clone();
-        let (layouts, cleanup) = dispatch_override(
+        let (layouts, cleanup, _plugins) = dispatch_override(
             &mut screen,
             (0..5).map(|position| layout_at(position, 1)).collect(),
             false,
@@ -178,7 +186,7 @@ fn focused_override_applies_explicit_groups_and_preserves_omitted_groups() {
         } else {
             layout_at(0, 1)
         };
-        let (layouts, cleanup) = dispatch_override(&mut screen, vec![layout], true);
+        let (layouts, cleanup, _plugins) = dispatch_override(&mut screen, vec![layout], true);
         let results = override_results(&screen, layouts);
         screen
             .complete_override_layout(
@@ -213,7 +221,7 @@ fn failed_override_does_not_apply_group_metadata() {
         let before = screen.core.tab_group_ids.clone();
         let original_name = screen.core.tab_groups[&0].name.clone();
         let original_preferred = screen.core.tab_groups[&0].preferred;
-        let (layouts, cleanup) = dispatch_override(
+        let (layouts, cleanup, _plugins) = dispatch_override(
             &mut screen,
             vec![grouped_layout_at(0, 0, true), grouped_layout_at(1, 8, true)],
             false,
@@ -264,7 +272,7 @@ fn override_layout_uses_reordered_positions_and_closes_only_surplus_tabs() {
     first_layout
         .floating_layouts
         .push(FloatingPaneLayout::default());
-    let (layouts, cleanup) =
+    let (layouts, cleanup, _plugins) =
         dispatch_override(&mut screen, vec![first_layout, layout_at(1, 2)], false);
 
     assert_eq!(
@@ -332,7 +340,7 @@ fn override_layout_uses_reordered_positions_and_closes_only_surplus_tabs() {
 #[test]
 fn override_layout_reserves_distinct_ids_for_multiple_new_tabs() {
     let mut screen = screen_with_diverged_tab_ids();
-    let (layouts, cleanup) = dispatch_override(
+    let (layouts, cleanup, _plugins) = dispatch_override(
         &mut screen,
         (0..4).map(|p| layout_at(p, 1)).collect(),
         false,
@@ -368,7 +376,7 @@ fn override_layout_focused_only_targets_active_id_and_keeps_other_tabs() {
         TabId::new(3)
     );
     let other_name = screen.core.tabs[&TabId::new(2)].name().to_owned();
-    let (layouts, cleanup) =
+    let (layouts, cleanup, _plugins) =
         dispatch_override(&mut screen, vec![layout_at(0, 1), layout_at(1, 2)], true);
     assert_eq!(layouts.len(), 1);
     assert_eq!(layouts[0].0, TabId::new(3));
@@ -616,7 +624,7 @@ fn rejected_layout_preserves_panes_moved_into_a_pending_tab() {
         let terminal = TerminalId::new(50);
         let pane_id = PaneId::Terminal(terminal);
         let pending_tab = if placement == "adopted" {
-            let (_, _, target) = adopted_pane_new_pane(
+            let (_held1, _held2, target) = adopted_pane_new_pane(
                 &mut screen,
                 yinz_types::data::WarpPlacement::NewTab,
                 client,
@@ -703,7 +711,7 @@ fn failed_override_preserves_all_existing_tabs_and_closes_only_spawned_panes() {
         .iter()
         .map(|(id, tab)| (*id, tab.name().to_owned(), tab.get_all_pane_ids()))
         .collect();
-    let (layouts, cleanup) =
+    let (layouts, cleanup, _plugins) =
         dispatch_override(&mut screen, vec![layout_at(0, 1), layout_at(1, 2)], false);
     let (pty_tx, pty_rx) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
@@ -1064,13 +1072,6 @@ fn failed_hidden_warp_companion_keeps_source_focus_and_adopted_terminals() {
     screen
         .new_tab(pending_tab, (vec![], vec![]), None, None)
         .unwrap();
-    screen
-        .core
-        .tabs
-        .get_mut(&pending_tab)
-        .unwrap()
-        .senders_mut()
-        .should_silently_fail = false;
     screen.warp.pending_warp_relationships.insert(
         pending_tab,
         WarpRelationships {
@@ -1139,7 +1140,6 @@ fn reporting_failure_after_layout_commit_keeps_the_new_panes() {
     let (server_tx, server_rx) = channels::unbounded();
     drop(server_rx);
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(server_tx));
-    screen.core.bus.senders.should_silently_fail = false;
     let (pty_tx, pty_rx) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
     let terminal_id = TerminalId::new(100);
@@ -1506,7 +1506,7 @@ fn rejected_override_preserves_another_opening_tabs_reservation() {
 
     let mut extra = layout_at(2, 1);
     extra.tiled_layout = incoming;
-    let (layouts, cleanup) = dispatch_override(
+    let (layouts, cleanup, _plugins) = dispatch_override(
         &mut screen,
         vec![layout_at(0, 1), layout_at(1, 1), extra],
         false,

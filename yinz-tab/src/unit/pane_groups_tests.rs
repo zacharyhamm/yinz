@@ -3,9 +3,9 @@ use std::collections::HashMap;
 
 fn create_mock_senders() -> ThreadSenders {
     ThreadSenders {
-        should_silently_fail: true,
         ..Default::default()
     }
+    .or_sink()
 }
 
 fn create_test_pane_groups() -> PaneGroups {

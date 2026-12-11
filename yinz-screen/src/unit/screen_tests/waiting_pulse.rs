@@ -844,7 +844,7 @@ fn waiting_pulse_clock_stops_for_hidden_borders_and_disabled_animations() {
     );
     assert_eq!(waiting_since(&screen), Some(start));
 
-    let (mut screen, _) = pair(true, false, false, PaneFrameStyle::Full);
+    let (mut screen, _held) = pair(true, false, false, PaneFrameStyle::Full);
     apply_pane_agent_report(&mut screen, WAITING, Some(waiting())).unwrap();
     screen.render_to_clients().unwrap();
     assert_eq!(screen.animation_clock_period(start), Some(PERIOD));
@@ -1174,7 +1174,7 @@ fn waiting_pulse_counts_only_the_hidden_stack_members_header() {
 
 #[test]
 fn waiting_pulse_survives_floating_focus_and_watchers() {
-    let (mut screen, _) = pair(false, false, false, PaneFrameStyle::Full);
+    let (mut screen, _held) = pair(false, false, false, PaneFrameStyle::Full);
     let tab = screen.core.tabs.get_mut(&TAB).unwrap();
     tab.focus_pane_with_id(WAITING, false, false, CLIENT)
         .unwrap();

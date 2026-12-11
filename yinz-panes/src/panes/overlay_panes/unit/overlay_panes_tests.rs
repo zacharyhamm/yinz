@@ -202,7 +202,7 @@ fn overlay_panes_with(
             default_mode_info: ModeInfo::default(),
             style: Style::default(),
             session_is_mirrored: false,
-            senders: ThreadSenders::default().silently_fail_on_send(),
+            senders: ThreadSenders::sink(),
             dimmed_clients: HashSet::new(),
         },
         Box::new(FakeInputOutput {}),

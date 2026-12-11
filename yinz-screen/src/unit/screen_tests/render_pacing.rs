@@ -18,7 +18,8 @@ struct PacedScreen {
 }
 
 fn screen_with_backlog() -> PacedScreen {
-    let (mut screen, _, to_server) = create_new_screen_with_capture(SIZE, true, true, true, false);
+    let (mut screen, _held, to_server) =
+        create_new_screen_with_capture(SIZE, true, true, true, false);
     let fake_os_input = FakeInputOutput::default();
     let backlog = fake_os_input.render_backlog.clone();
     let ready = fake_os_input.render_ready.clone();
@@ -1877,7 +1878,6 @@ fn restored_client_render_enqueue_failure_propagates_without_completing_readines
     paced.screen.add_client(OTHER_CLIENT).unwrap();
     restore_update_client(&mut paced, CLIENT, "operation");
     drop(paced.to_server);
-    paced.screen.core.bus.senders.should_silently_fail = false;
     let error = paced.screen.render_to_clients().unwrap_err();
     assert!(
         format!("{error:#}").contains("failed to send message to server"),

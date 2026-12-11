@@ -335,10 +335,7 @@ fn create_new_tab_with_swap_layouts(
     stacked_resize: bool,
 ) -> Tab {
     let client_id = TEST_TAB_CLIENT;
-    let mut senders = test_tab_senders();
-    let (mock_plugin_sender, _mock_plugin_receiver): ChannelWithContext<PluginInstruction> =
-        channels::unbounded();
-    senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
+    let senders = test_tab_senders();
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode

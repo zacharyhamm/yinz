@@ -176,7 +176,7 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
         .send(BackgroundJob::Exit)
         .unwrap();
     yinz_bus::background_jobs::background_jobs_main(
-        Bus::new(vec![rx], None, None, None, None, None, None, None).should_silently_fail(),
+        Bus::new(vec![rx], None, None, None, None, None, None, None).or_sink(),
         None,
         true,
     )

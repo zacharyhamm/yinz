@@ -329,7 +329,9 @@ impl TiledPanes {
         self.add_pane(pane_id, pane, should_relayout, client_id)
     }
     /// Run insertion against empty pane contents and private geometry/focus state. The supplied
-    /// panes have no terminal output or focus reports, and all thread sends stay disconnected.
+    /// panes have no terminal output or focus reports, and all thread sends stay disconnected:
+    /// the scratch grid's [`ThreadSenders::detached`] discards the resizes its relayout sends, so
+    /// live ptys and plugins never see scratch geometry and nothing is logged as a failure.
     pub(crate) fn prepare_insertions(
         &self,
         panes: BTreeMap<PaneId, Box<dyn Pane>>,
@@ -373,7 +375,7 @@ impl TiledPanes {
             default_mode_info: self.context.default_mode_info.clone(),
             style: self.context.style,
             session_is_mirrored: self.context.session_is_mirrored,
-            senders: ThreadSenders::default().silently_fail_on_send(),
+            senders: ThreadSenders::detached(),
             dimmed_clients: HashSet::new(),
         };
         let mut scratch = Self::new(

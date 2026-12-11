@@ -1198,7 +1198,7 @@ fn pane_tabs_mouse_uses_render_geometry_and_overflow_does_not_activate() {
 fn pane_tabs_render_active_inactive_and_independent_keyboard_highlight() {
     use yinz_panes::panes::terminal_character::AnsiCode;
     use yinz_types::colors::PaletteColor;
-    let (mut tab, _) =
+    let (mut tab, _plugin_receiver) =
         create_new_tab_with_plugin_receiver(Size { cols: 80, rows: 24 }, ModeInfo::default());
     let client = ClientId::new(1);
     let plugin = PluginId::new(100);

@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 yinz-terminal = { path = "../yinz-terminal", version = "0.1.2-alpha.40" }
 yinz-ipc = { workspace = true }
 yinz-test-support = { path = "../yinz-test-support" }

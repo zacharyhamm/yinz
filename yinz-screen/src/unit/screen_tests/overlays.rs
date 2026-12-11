@@ -416,7 +416,7 @@ fn waiting_modals_recover_on_error_or_resize_and_ordinary_modals_open_immediatel
     use crate::ui::loading_indication::LoadingIndication;
     for recovery in ["placed", "error", "resize", "ordinary"] {
         let size = Size { cols: 80, rows: 24 };
-        let (mut screen, _, server_rx) =
+        let (mut screen, _held, server_rx) =
             create_new_screen_with_capture(size, false, false, true, true);
         let (plugin_tx, _plugin_rx) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
@@ -511,7 +511,7 @@ fn initially_suppressed_modals_accept_geometry_before_or_after_reveal() {
     for reveal_before_placement in [false, true] {
         for move_to_another_tab in [false, true] {
             let size = Size { cols: 80, rows: 24 };
-            let (mut screen, _, server_rx) =
+            let (mut screen, _held, server_rx) =
                 create_new_screen_with_capture(size, false, false, true, true);
             let (plugin_tx, _plugin_rx) = channels::unbounded();
             screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
@@ -8091,7 +8091,7 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
         .close_pane_tab_child(id, 0)
         .unwrap();
     launch_configured_overlay(&mut screen, &absolute_custom, CLIENT_1);
-    let (retry_id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (retry_id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     assert_eq!((retry_id, index), (id, 0));
     screen
         .pane_tab_loaded(
@@ -8152,13 +8152,13 @@ fn configured_overlay_load_failure_releases_pending_launch_and_retry_reuses_slot
     let (mut screen, events, ptys) = configured_overlay_screen();
     new_tab(&mut screen, 1, TabId::new(0));
     launch_configured_overlay(&mut screen, "yinz:strider", CLIENT_1);
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     screen
         .pane_tab_loaded(id, index, generation, Err("load failed".into()))
         .unwrap();
     assert!(screen.core.pending_overlay_tabs.is_none());
     launch_configured_overlay(&mut screen, "yinz:strider", CLIENT_1);
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     screen
         .pane_tab_loaded(
             id,
@@ -8168,7 +8168,7 @@ fn configured_overlay_load_failure_releases_pending_launch_and_retry_reuses_slot
         )
         .unwrap();
     launch_configured_overlay(&mut screen, "yinz:configuration", CLIENT_1);
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     screen
         .pane_tab_loaded(id, index, generation, Err("permission denied".into()))
         .unwrap();
@@ -8181,7 +8181,7 @@ fn configured_overlay_load_failure_releases_pending_launch_and_retry_reuses_slot
         yinz_types::pane_tabs::PaneTabLoadState::Failed(_)
     ));
     launch_configured_overlay(&mut screen, "yinz:configuration", CLIENT_1);
-    let (retry_id, retry_index, retry_generation, _) =
+    let (retry_id, retry_index, retry_generation, _held) =
         next_overlay_load(&mut screen, &ptys, &events);
     assert_eq!((retry_id, retry_index), (id, index));
     assert!(retry_generation > generation);
@@ -8212,7 +8212,7 @@ fn configured_overlay_follows_tabs_without_agents_and_preserves_geometry() {
                 .resolved_overlay_tab_plugins()
                 .unwrap();
         launch_configured_overlay(&mut screen, "file:/custom.scm", CLIENT_1);
-        let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+        let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
         screen
             .pane_tab_loaded(
                 id,
@@ -8266,7 +8266,7 @@ fn configured_overlay_stays_with_remaining_viewer_until_the_last_client_leaves()
             let other = ClientId::new(2);
             screen.add_client(other).unwrap();
             launch_configured_overlay(&mut screen, "yinz:strider", CLIENT_1);
-            let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+            let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
             screen
                 .pane_tab_loaded(
                     id,
@@ -8393,7 +8393,7 @@ fn configured_overlay_plugin_launch_uses_acting_clients_tab_and_new_groups_use_r
         )
         .unwrap();
     launch_configured_overlay(&mut screen, "yinz:strider", other);
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     screen
         .pane_tab_loaded(
             id,
@@ -8521,7 +8521,7 @@ fn configured_overlay_lazy_launch_completion_follows_requested_slot() {
     let (mut screen, events, ptys) = configured_overlay_screen();
     new_tab(&mut screen, 1, TabId::new(0));
     let mut first = launch_overlay_with_completion(&mut screen, "yinz:configuration");
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     assert!(first.try_recv().is_err());
     screen
         .pane_tab_loaded(
@@ -8556,7 +8556,7 @@ fn configured_overlay_lazy_launch_completion_follows_requested_slot() {
             None,
         )
         .unwrap();
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     assert!(second.try_recv().is_err());
     let mut duplicate = launch_overlay_with_completion(&mut screen, "yinz:strider");
     let mut loaded = launch_overlay_with_completion(&mut screen, "yinz:configuration");
@@ -8609,7 +8609,7 @@ fn configured_overlay_coalesced_completions_load_each_requested_slot() {
             initial_cwd: None,
         });
     let mut first = launch_overlay_with_completion(&mut screen, "yinz:configuration");
-    let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+    let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
     let mut second = launch_overlay_with_completion(&mut screen, "yinz:strider");
     let mut third = launch_overlay_with_completion(&mut screen, "yinz:about");
     screen
@@ -8683,7 +8683,7 @@ fn configured_overlay_launch_completion_reports_failure_and_closure() {
         let (mut screen, events, ptys) = configured_overlay_screen();
         new_tab(&mut screen, 1, TabId::new(0));
         launch_configured_overlay(&mut screen, "yinz:configuration", CLIENT_1);
-        let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+        let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
         screen
             .pane_tab_loaded(
                 id,
@@ -8696,7 +8696,7 @@ fn configured_overlay_launch_completion_reports_failure_and_closure() {
             )
             .unwrap();
         let mut completion = launch_overlay_with_completion(&mut screen, "yinz:strider");
-        let (id, index, generation, _) = next_overlay_load(&mut screen, &ptys, &events);
+        let (id, index, generation, _held) = next_overlay_load(&mut screen, &ptys, &events);
         if close {
             screen
                 .core
@@ -8776,7 +8776,7 @@ fn configured_overlay_initial_configuration_and_caller_metadata_survive_loading(
             descriptor
         );
         launch_configured_overlay(&mut screen, "yinz:strider", CLIENT_1);
-        let (_, _, _, companion) = next_overlay_load(&mut screen, &ptys, &events);
+        let (_held1, _held2, _held3, companion) = next_overlay_load(&mut screen, &ptys, &events);
         assert_eq!(companion.configuration["caller_cwd"], "/focused");
         assert_eq!(companion.configuration["caller_terminal_pane_id"], "7");
         assert_eq!(
@@ -8835,7 +8835,7 @@ fn configured_overlay_explicit_cwd_overrides_alias_default() {
                 .pane_tab_loaded(id, index, generation, Ok((PluginId::new(100), request)))
                 .unwrap();
             launch_configured_overlay(&mut screen, "yinz:strider", CLIENT_1);
-            let (_, _, _, sibling) = next_overlay_load(&mut screen, &ptys, &events);
+            let (_held1, _held2, _held3, sibling) = next_overlay_load(&mut screen, &ptys, &events);
             assert_eq!(sibling.initial_cwd, Some("/focused".into()));
         }
     }

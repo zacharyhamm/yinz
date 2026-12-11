@@ -178,7 +178,7 @@ fn create_new_tab(size: Size, stacked_resize: bool) -> Tab {
             context: Some(crate::test_context()),
             ..Default::default()
         }
-        .silently_fail_on_send(),
+        .or_sink(),
     )
 }
 
@@ -299,7 +299,6 @@ fn floating_pane_geom(tab: &Tab, pane_id: PaneId) -> PaneGeom {
 /// `check` runs after both attempts: a failure must leave the tab as a success would.
 fn resize_whole_tab_failing_once(tab: &mut Tab, new_size: Size, check: impl Fn(&Tab)) {
     let senders = tab.senders.clone();
-    tab.senders.should_silently_fail = false;
     tab.senders.to_pty_writer = None;
     assert!(tab.resize_whole_tab(new_size).is_err());
     tab.senders = senders;

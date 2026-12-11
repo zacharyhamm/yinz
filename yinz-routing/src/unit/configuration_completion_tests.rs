@@ -20,9 +20,9 @@ fn reconfiguration_waits_for_server_completion_past_the_action_timeout() {
                 None,
                 ThreadSenders {
                     to_server: Some(SenderWithContext::new(server_tx)),
-                    should_silently_fail: true,
                     ..Default::default()
-                },
+                }
+                .or_sink(),
                 None,
                 None,
                 InputMode::Normal,

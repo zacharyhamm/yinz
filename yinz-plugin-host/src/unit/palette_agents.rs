@@ -2524,9 +2524,9 @@ fn palette_prompt_library_replies_with_described_prompts_from_a_real_store() {
     let senders = ThreadSenders {
         context: Some(crate::test_env::test_context()),
         to_screen: Some(SenderWithContext::new(tx)),
-        should_silently_fail: true,
         ..Default::default()
-    };
+    }
+    .or_sink();
     let mut request = request(temp.path(), AgentAction::PromptLibrary);
     request.step = 77;
 

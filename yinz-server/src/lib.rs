@@ -3810,7 +3810,6 @@ fn init_session(
             session_checkpoint: session_checkpoint.clone(),
             session_ownership: Some(Arc::downgrade(&ownership)),
             context: Some(context.clone()),
-            should_silently_fail: false,
         },
         default_shell: default_shell.clone(),
         session_configuration: Default::default(),

@@ -58,9 +58,9 @@ fn only_client_writes_require_an_input_barrier() {
             let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
             let senders = ThreadSenders {
                 to_screen: Some(SenderWithContext::new(screen_tx)),
-                should_silently_fail: true,
                 ..Default::default()
-            };
+            }
+            .or_sink();
             let screen = std::thread::spawn(move || {
                 if clears_scroll {
                     let (instruction, _) = screen_rx.recv_timeout(Duration::from_secs(5)).unwrap();

@@ -11,9 +11,9 @@ fn start_or_reload_plugin_preserves_the_requesting_client() {
     let (screen_tx, screen_rx) = unbounded();
     let senders = ThreadSenders {
         to_screen: Some(SenderWithContext::new(screen_tx)),
-        should_silently_fail: true,
         ..Default::default()
-    };
+    }
+    .or_sink();
     let screen = std::thread::spawn(move || {
         let (instruction, _) = screen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let ScreenInstruction::StartOrReloadPluginPane(_, _, requested_client, Some(completion)) =
@@ -166,9 +166,9 @@ fn pane_creation_waits_for_placement_past_the_action_timeout() {
                 ThreadSenders {
                     to_pty: Some(SenderWithContext::new(pty_tx)),
                     to_screen: Some(SenderWithContext::new(screen_tx)),
-                    should_silently_fail: true,
                     ..Default::default()
-                },
+                }
+                .or_sink(),
             );
             result_tx.send(result).unwrap();
         });
@@ -234,9 +234,9 @@ fn pane_creation_rejects_empty_and_cancelled_completion() {
             action,
             None,
             ThreadSenders {
-                should_silently_fail: true,
                 ..Default::default()
-            },
+            }
+            .or_sink(),
         );
         assert!(
             result

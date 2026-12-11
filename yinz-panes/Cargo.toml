@@ -26,6 +26,7 @@ unicode-width = { workspace = true }
 vte = { workspace = true }
 
 [dev-dependencies]
+yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 yinz-config = { workspace = true }
 interprocess = { workspace = true }
 kdl = { workspace = true }

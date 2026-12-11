@@ -114,12 +114,114 @@ pub struct ThreadSenders {
     /// default `ThreadSenders` has none, and a reader then fails rather than falling back to
     /// some other installation's paths or id.
     pub context: Option<std::sync::Arc<yinz_runtime::RuntimeContext>>,
-    // this is a convenience for the unit tests
-    // it's not advisable to set it to true in production code
-    pub should_silently_fail: bool,
 }
 
 impl ThreadSenders {
+    /// Senders for work that must reach no thread, such as a pane grid laid out only to measure
+    /// where panes would go. Every channel is already closed and its session is already shutting
+    /// down, so a best-effort send is discarded and reports success, exactly as a late send does
+    /// during a real teardown. A required send still returns its undelivered instruction.
+    pub fn detached() -> Self {
+        fn closed<T>(shutdown: &channels::Shutdown) -> Option<SenderWithContext<T>> {
+            let (sender, _receiver) = channels::unbounded();
+            Some(shutdown.sender(sender))
+        }
+        let shutdown = channels::Shutdown::default();
+        shutdown.begin();
+        ThreadSenders {
+            to_screen: closed(&shutdown),
+            to_pty: closed(&shutdown),
+            to_plugin: closed(&shutdown),
+            to_server: closed(&shutdown),
+            to_pty_writer: closed(&shutdown),
+            to_background_jobs: closed(&shutdown),
+            ..Default::default()
+        }
+    }
+
+    /// Senders whose every channel is open and drained by one thread that discards what it
+    /// receives. Sends follow production semantics: nothing is swallowed, a required send is
+    /// required, and a channel replaced by a test's own reports a closed receiver as an error.
+    /// The drain thread exits once every sender, including clones, has dropped.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sink() -> Self {
+        Self::sink_with_exit_signal().0
+    }
+
+    /// [`ThreadSenders::sink`], with a receiver that disconnects when the drain thread exits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sink_with_exit_signal() -> (Self, channels::Receiver<()>) {
+        let (to_screen, screen) = channels::unbounded();
+        let (to_pty, pty) = channels::unbounded();
+        let (to_plugin, plugin) = channels::unbounded();
+        let (to_server, server) = channels::unbounded();
+        let (to_pty_writer, pty_writer) = channels::unbounded();
+        let (to_background_jobs, background_jobs) = channels::unbounded();
+        let (exited, exit_signal) = channels::bounded::<()>(0);
+        std::thread::Builder::new()
+            .name("thread-senders-sink".into())
+            .spawn(move || {
+                let _exited = exited;
+                let mut select = channels::Select::new();
+                let indices = [
+                    select.recv(&screen),
+                    select.recv(&pty),
+                    select.recv(&plugin),
+                    select.recv(&server),
+                    select.recv(&pty_writer),
+                    select.recv(&background_jobs),
+                ];
+                let mut open = indices.len();
+                while open > 0 {
+                    let operation = select.select();
+                    let index = operation.index();
+                    let disconnected = match indices.iter().position(|i| *i == index) {
+                        Some(0) => operation.recv(&screen).is_err(),
+                        Some(1) => operation.recv(&pty).is_err(),
+                        Some(2) => operation.recv(&plugin).is_err(),
+                        Some(3) => operation.recv(&server).is_err(),
+                        Some(4) => operation.recv(&pty_writer).is_err(),
+                        _ => operation.recv(&background_jobs).is_err(),
+                    };
+                    if disconnected {
+                        select.remove(index);
+                        open -= 1;
+                    }
+                }
+            })
+            .expect("spawning the thread-senders sink");
+        let senders = ThreadSenders {
+            to_screen: Some(SenderWithContext::new(to_screen)),
+            to_pty: Some(SenderWithContext::new(to_pty)),
+            to_plugin: Some(SenderWithContext::new(to_plugin)),
+            to_server: Some(SenderWithContext::new(to_server)),
+            to_pty_writer: Some(SenderWithContext::new(to_pty_writer)),
+            to_background_jobs: Some(SenderWithContext::new(to_background_jobs)),
+            ..Default::default()
+        };
+        (senders, exit_signal)
+    }
+
+    /// These senders, with each channel they lack routed to a [`ThreadSenders::sink`]. A test
+    /// keeps the receivers it asserts on and lets every other thread's messages drain.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn or_sink(mut self) -> Self {
+        self.sink_missing();
+        self
+    }
+
+    /// Route each channel these senders lack to a [`ThreadSenders::sink`], in place.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sink_missing(&mut self) {
+        let sink = Self::sink();
+        self.to_screen = self.to_screen.take().or(sink.to_screen);
+        self.to_pty = self.to_pty.take().or(sink.to_pty);
+        self.to_plugin = self.to_plugin.take().or(sink.to_plugin);
+        self.to_server = self.to_server.take().or(sink.to_server);
+        self.to_pty_writer = self.to_pty_writer.take().or(sink.to_pty_writer);
+        self.to_background_jobs = self.to_background_jobs.take().or(sink.to_background_jobs);
+    }
+
     /// The session's runtime context, or an error when these senders carry none.
     pub fn context(&self) -> Result<&std::sync::Arc<yinz_runtime::RuntimeContext>> {
         self.context
@@ -133,53 +235,35 @@ impl ThreadSenders {
             self,
             native_update_test_observer::Sent::Screen(&instruction),
         );
-        if self.should_silently_fail {
-            let _ = self
-                .to_screen
-                .as_ref()
-                .map(|sender| sender.send(instruction))
-                .unwrap_or_else(|| Ok(()));
-            Ok(())
-        } else {
-            let sender = self
-                .to_screen
-                .as_ref()
-                .context("failed to get screen sender")?;
-            match instruction {
-                // Layout handoffs need failure cleanup; save requests must not acknowledge
-                // success when the screen never received them.
-                ScreenInstruction::SessionMigration(..)
-                | ScreenInstruction::ConfirmTerminalPlacement(..)
-                | ScreenInstruction::ApplyLayout(..)
-                | ScreenInstruction::OverrideLayoutComplete(..)
-                | ScreenInstruction::SaveSession(..) => sender.send_required(instruction),
-                _ => sender.send(instruction),
-            }
-            .to_anyhow()
-            .context("failed to send message to screen")
+        let sender = self
+            .to_screen
+            .as_ref()
+            .context("failed to get screen sender")?;
+        match instruction {
+            // Layout handoffs need failure cleanup; save requests must not acknowledge
+            // success when the screen never received them.
+            ScreenInstruction::SessionMigration(..)
+            | ScreenInstruction::ConfirmTerminalPlacement(..)
+            | ScreenInstruction::ApplyLayout(..)
+            | ScreenInstruction::OverrideLayoutComplete(..)
+            | ScreenInstruction::SaveSession(..) => sender.send_required(instruction),
+            _ => sender.send(instruction),
         }
+        .to_anyhow()
+        .context("failed to send message to screen")
     }
 
     pub fn send_to_pty(&self, instruction: PtyInstruction) -> Result<()> {
-        if self.should_silently_fail {
-            let _ = self
-                .to_pty
-                .as_ref()
-                .map(|sender| sender.send(instruction))
-                .unwrap_or_else(|| Ok(()));
-            Ok(())
-        } else {
-            let sender = self.to_pty.as_ref().context("failed to get pty sender")?;
-            match instruction {
-                // A failed handoff must let the spawn worker tear down its terminals.
-                PtyInstruction::SessionMigration(_) | PtyInstruction::SpawnResolved(_) => {
-                    sender.send_required(instruction)
-                },
-                _ => sender.send(instruction),
-            }
-            .to_anyhow()
-            .context("failed to send message to pty")
+        let sender = self.to_pty.as_ref().context("failed to get pty sender")?;
+        match instruction {
+            // A failed handoff must let the spawn worker tear down its terminals.
+            PtyInstruction::SessionMigration(_) | PtyInstruction::SpawnResolved(_) => {
+                sender.send_required(instruction)
+            },
+            _ => sender.send(instruction),
         }
+        .to_anyhow()
+        .context("failed to send message to pty")
     }
 
     pub fn send_to_plugin(&self, instruction: PluginInstruction) -> Result<()> {
@@ -219,39 +303,21 @@ impl ThreadSenders {
     }
 
     fn send_plugin_notification(&self, instruction: PluginInstruction) -> Result<()> {
-        if self.should_silently_fail {
-            let _ = self
-                .to_plugin
-                .as_ref()
-                .map(|sender| sender.send(instruction))
-                .unwrap_or_else(|| Ok(()));
-            Ok(())
-        } else {
-            self.to_plugin
-                .as_ref()
-                .context("failed to get plugin sender")?
-                .send(instruction)
-                .to_anyhow()
-                .context("failed to send message to plugin")
-        }
+        self.to_plugin
+            .as_ref()
+            .context("failed to get plugin sender")?
+            .send(instruction)
+            .to_anyhow()
+            .context("failed to send message to plugin")
     }
 
     pub fn send_to_server(&self, instruction: ServerInstruction) -> Result<()> {
-        if self.should_silently_fail {
-            let _ = self
-                .to_server
-                .as_ref()
-                .map(|sender| sender.send(instruction))
-                .unwrap_or_else(|| Ok(()));
-            Ok(())
-        } else {
-            self.to_server
-                .as_ref()
-                .context("failed to get server sender")?
-                .send(instruction)
-                .to_anyhow()
-                .context("failed to send message to server")
-        }
+        self.to_server
+            .as_ref()
+            .context("failed to get server sender")?
+            .send(instruction)
+            .to_anyhow()
+            .context("failed to send message to server")
     }
     pub fn send_to_pty_writer(&self, instruction: PtyWriteInstruction) -> Result<()> {
         if crate::os_input_output::ResizeCache::prepare(self, &instruction)? {
@@ -264,38 +330,20 @@ impl ThreadSenders {
         &self,
         instruction: PtyWriteInstruction,
     ) -> Result<()> {
-        if self.should_silently_fail {
-            let _ = self
-                .to_pty_writer
-                .as_ref()
-                .map(|sender| sender.send(instruction))
-                .unwrap_or_else(|| Ok(()));
-            Ok(())
-        } else {
-            self.to_pty_writer
-                .as_ref()
-                .context("failed to get pty writer sender")?
-                .send(instruction)
-                .to_anyhow()
-                .context("failed to send message to pty writer")
-        }
+        self.to_pty_writer
+            .as_ref()
+            .context("failed to get pty writer sender")?
+            .send(instruction)
+            .to_anyhow()
+            .context("failed to send message to pty writer")
     }
     pub fn send_to_background_jobs(&self, background_job: BackgroundJob) -> Result<()> {
-        if self.should_silently_fail {
-            let _ = self
-                .to_background_jobs
-                .as_ref()
-                .map(|sender| sender.send(background_job))
-                .unwrap_or_else(|| Ok(()));
-            Ok(())
-        } else {
-            self.to_background_jobs
-                .as_ref()
-                .context("failed to get background jobs sender")?
-                .send(background_job)
-                .to_anyhow()
-                .context("failed to send message to background jobs")
-        }
+        self.to_background_jobs
+            .as_ref()
+            .context("failed to get background jobs sender")?
+            .send(background_job)
+            .to_anyhow()
+            .context("failed to send message to background jobs")
     }
 
     /// Hand each client's new configuration to every thread that holds a part of it: the screen,
@@ -404,30 +452,37 @@ impl ThreadSenders {
         let _ = self.send_to_background_jobs(BackgroundJob::Exit);
     }
 
-    #[allow(unused)]
-    pub fn silently_fail_on_send(mut self) -> Self {
-        // this is mostly used for the tests, see struct
-        self.should_silently_fail = true;
-        self
-    }
-    #[allow(unused)]
     pub fn replace_to_pty_writer(
         &mut self,
         new_pty_writer: SenderWithContext<PtyWriteInstruction>,
     ) {
-        // this is mostly used for the tests, see struct
         self.to_pty_writer.replace(new_pty_writer);
     }
-    #[allow(unused)]
+
     pub fn replace_to_pty(&mut self, new_pty: SenderWithContext<PtyInstruction>) {
-        // this is mostly used for the tests, see struct
         self.to_pty.replace(new_pty);
     }
 
-    #[allow(unused)]
     pub fn replace_to_plugin(&mut self, new_to_plugin: SenderWithContext<PluginInstruction>) {
-        // this is mostly used for the tests, see struct
         self.to_plugin.replace(new_to_plugin);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_to_screen(&mut self, new_to_screen: SenderWithContext<ScreenInstruction>) {
+        self.to_screen.replace(new_to_screen);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_to_server(&mut self, new_to_server: SenderWithContext<ServerInstruction>) {
+        self.to_server.replace(new_to_server);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_to_background_jobs(
+        &mut self,
+        new_to_background_jobs: SenderWithContext<BackgroundJob>,
+    ) {
+        self.to_background_jobs.replace(new_to_background_jobs);
     }
 }
 
@@ -479,38 +534,24 @@ impl<T> Bus<T> {
                 session_checkpoint: Default::default(),
                 context: None,
                 session_ownership: None,
-                should_silently_fail: false,
             },
             os_input: os_input.clone(),
         }
     }
-    #[allow(unused)]
-    pub fn should_silently_fail(mut self) -> Self {
-        // this is mostly used for the tests
-        self.senders.should_silently_fail = true;
+
+    /// This bus, with each channel its senders lack routed to a [`ThreadSenders::sink`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn or_sink(mut self) -> Self {
+        self.senders.sink_missing();
         self
     }
-    #[allow(unused)]
+
+    /// A bus with no receivers whose senders all go to a [`ThreadSenders::sink`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn empty() -> Self {
-        // this is mostly used for the tests
         Bus {
             receivers: vec![],
-            senders: ThreadSenders {
-                launches: Default::default(),
-                session: Default::default(),
-                session_update_quiesced: Default::default(),
-                agent_reports_sealed: Default::default(),
-                to_screen: None,
-                to_pty: None,
-                to_plugin: None,
-                to_server: None,
-                to_pty_writer: None,
-                to_background_jobs: None,
-                session_checkpoint: Default::default(),
-                context: None,
-                session_ownership: None,
-                should_silently_fail: true,
-            },
+            senders: ThreadSenders::sink(),
             os_input: None,
         }
     }

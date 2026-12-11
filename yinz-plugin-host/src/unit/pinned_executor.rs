@@ -45,7 +45,6 @@ fn create_test_dependencies() -> JobDependencies {
         session_ownership: None,
         session_update_quiesced: Default::default(),
         agent_reports_sealed: Default::default(),
-        should_silently_fail: false,
     };
 
     let plugin_map = Arc::new(Mutex::new(PluginMap::default()));

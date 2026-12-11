@@ -636,7 +636,7 @@ fn test_context() -> std::sync::Arc<yinz_runtime::RuntimeContext> {
 fn make_pty_with_plugin_receiver(mock: MockOsApi) -> (Pty, PluginReceiver) {
     let (plugin_tx, plugin_rx) = channels::unbounded();
     let plugin_sender = SenderWithContext::new(plugin_tx);
-    let mut bus: Bus<PtyInstruction> = Bus::empty().should_silently_fail();
+    let mut bus: Bus<PtyInstruction> = Bus::empty();
     bus.senders.context = Some(test_context());
     bus.os_input = Some(Box::new(mock));
     bus.senders.to_plugin = Some(plugin_sender);
@@ -649,7 +649,7 @@ fn make_pty_with_plugin_receiver(mock: MockOsApi) -> (Pty, PluginReceiver) {
 fn make_pty_with_screen_receiver(mock: MockOsApi) -> (Pty, PluginReceiver, ScreenReceiver) {
     let (plugin_tx, plugin_rx) = channels::unbounded();
     let (screen_tx, screen_rx) = channels::unbounded();
-    let mut bus: Bus<PtyInstruction> = Bus::empty().should_silently_fail();
+    let mut bus: Bus<PtyInstruction> = Bus::empty();
     bus.senders.context = Some(test_context());
     bus.os_input = Some(Box::new(mock));
     bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
@@ -1692,7 +1692,6 @@ fn layout_handoffs_after_screen_shutdown_close_panes_without_starting_remote_com
         let (pty_tx, _pty_rx) = channels::unbounded();
         pty.bus.senders.to_screen = Some(shutdown.sender(screen_tx));
         pty.bus.senders.to_pty = Some(shutdown.sender(pty_tx));
-        pty.bus.senders.should_silently_fail = false;
         shutdown.begin();
         drop(screen_rx);
 
@@ -4343,7 +4342,7 @@ fn warp_held_release_drains_final_output_before_acknowledging() {
 fn warp_held_reader_joins_remove_completed_handles_and_refuse_failed_tasks() {
     for failure in ["none", "cancelled", "panicked"] {
         let mock = MockOsApi::new();
-        let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+        let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
         let held_id = TerminalId::new(8);
         let reader = async_runtime().spawn(async move {
             match failure {
@@ -4375,7 +4374,7 @@ fn warp_held_reader_joins_remove_completed_handles_and_refuse_failed_tasks() {
 #[test]
 fn warp_revalidates_pending_restarts_before_releasing_any_pane() {
     let mock = MockOsApi::new();
-    let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
     let live = TerminalId::new(3);
     let held_id = TerminalId::new(8);
     set_warpable_terminal(&mut pty, live);
@@ -4413,7 +4412,7 @@ fn launch_transaction_warp_refuses_unfinished_reservations_before_releasing_any_
     for held in [false, true] {
         for revoked in [false, true] {
             let mock = MockOsApi::new();
-            let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+            let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
             let peer = TerminalId::new(3);
             let reserved = TerminalId::new(8);
             set_warpable_terminal(&mut pty, peer);
@@ -4482,7 +4481,7 @@ fn launch_transaction_warp_allows_finished_reservations_and_ordinary_held_panes(
 
     for managed in [false, true] {
         let mock = MockOsApi::new();
-        let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+        let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
         let live = TerminalId::new(3);
         let held = TerminalId::new(8);
         set_warpable_terminal(&mut pty, live);
@@ -4524,7 +4523,7 @@ fn launch_transaction_warp_allows_finished_reservations_and_ordinary_held_panes(
 #[test]
 fn warp_adoption_failure_cleans_up_held_reservations() {
     let mock = MockOsApi::new();
-    let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
     let held = yinz_types::data::HeldTerminal {
         command: RunCommand::default(),
         first_run: true,
@@ -4711,7 +4710,6 @@ fn a_remote_spawn_after_the_pty_exits_clears_its_terminal_id() {
     let shutdown = Shutdown::default();
     let (pty_tx, pty_rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(shutdown.sender(pty_tx));
-    pty.bus.senders.should_silently_fail = false;
 
     pty.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
         generation: 0,
@@ -5072,7 +5070,7 @@ fn rejected_or_zero_sized_placement_cancels_a_local_launch() {
         )),
     ] {
         let os = MockOsApi::new();
-        let (mut pty, _, _) = make_pty_with_screen_receiver(os.clone());
+        let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(os.clone());
         let (tx, rx) = channels::unbounded();
         pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
         pty.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
@@ -5164,7 +5162,7 @@ fn closing_after_placement_still_cancels_a_command_whose_target_is_resolving() {
     let mut os = MockOsApi::new();
     os.spawn_started = Arc::new(Barrier::new(2));
     os.spawn_release = Arc::new(Barrier::new(2));
-    let (mut pty, _, _) = make_pty_with_screen_receiver(os.clone());
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(os.clone());
     let (tx, rx) = channels::unbounded();
     pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
     pty.defer_spawn(SpawnJob::Terminal(PendingTerminalSpawn {
@@ -6005,7 +6003,7 @@ fn warp_snapshot_fixture() -> String {
 #[test]
 fn warp_rejects_invalid_snapshot_before_adopting_any_terminal() {
     let mock = MockOsApi::new();
-    let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
     let mut payload = WarpedTab {
         tiled_panes: vec![
             WarpedPane {
@@ -6037,7 +6035,7 @@ fn warp_rejects_invalid_snapshot_before_adopting_any_terminal() {
 #[test]
 fn warp_partial_tab_adoption_returns_buffered_output_and_rollback_prepends_it_once() {
     let mock = MockOsApi::new();
-    let (mut pty, _, _) = make_pty_with_screen_receiver(mock.clone());
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
     *mock.adopted_command.lock().unwrap() = Some(RunCommand::default());
     *mock.adopted_buffered.lock().unwrap() = b"during transfer".to_vec();
     let mut first = WarpedPane {
@@ -6330,7 +6328,6 @@ fn agent_reservation_placement_disconnect_cancels_only_during_shutdown() {
         let shutdown = Shutdown::default();
         let (screen_tx, screen_rx) = channels::bounded(0);
         pty.bus.senders.to_screen = Some(shutdown.sender(screen_tx));
-        pty.bus.senders.should_silently_fail = false;
         let gate = Arc::new(LaunchGate::new("shutdown-reservation".into(), false));
         gate.allocated(TERMINAL_41);
         pty.bus

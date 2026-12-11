@@ -8,7 +8,8 @@ const SIZE: Size = Size {
 };
 
 fn screen_with_two_panes() -> (Screen, ServerReceiver) {
-    let (mut screen, _, receiver) = create_new_screen_with_capture(SIZE, true, true, true, false);
+    let (mut screen, _held, receiver) =
+        create_new_screen_with_capture(SIZE, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
     let tab = screen.get_active_tab_mut(CLIENT).unwrap();
     tab.horizontal_split(

@@ -94,11 +94,12 @@ impl TestTab {
     }
 }
 
-/// The senders a test tab gets unless it captures a channel: they drop what they are sent.
+/// The senders a test tab gets unless it captures a channel: a drain thread discards what they
+/// are sent, and sends keep production semantics.
 pub(crate) fn test_tab_senders() -> ThreadSenders {
     ThreadSenders {
         context: Some(crate::test_context()),
         ..Default::default()
     }
-    .silently_fail_on_send()
+    .or_sink()
 }

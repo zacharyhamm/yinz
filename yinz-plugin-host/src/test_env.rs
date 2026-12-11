@@ -66,7 +66,7 @@ pub(crate) fn test_env() -> PluginEnv {
             context: Some(test_context()),
             ..Default::default()
         }
-        .silently_fail_on_send(),
+        .or_sink(),
         plugin_own_data_dir: PathBuf::from("."),
         temporary_data_dir: None,
         data_access: Arc::new(DataAccess::sqlite(&PathBuf::from("."))),

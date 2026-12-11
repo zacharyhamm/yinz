@@ -419,7 +419,7 @@ fn subscribers_use_one_client_even_when_other_plugin_grids_have_contents() {
 
 #[test]
 fn subscribers_only_serialize_dirty_panes_in_requested_formats() {
-    let (mut screen, _) = create_new_screen_with_message_capture(Size { cols: 80, rows: 20 });
+    let (mut screen, _held) = create_new_screen_with_message_capture(Size { cols: 80, rows: 20 });
     for id in 1..=4 {
         new_tab(&mut screen, id, TabId::new(id as usize - 1));
     }

@@ -1009,7 +1009,6 @@ fn failed_attach_preserves_retained_plugin_state_until_successful_commit() {
         let failing_tab = TabId::new(1);
         let tab = screen.core.tabs.get_mut(&failing_tab).unwrap();
         let saved_senders = tab.senders().clone();
-        tab.senders_mut().should_silently_fail = false;
         tab.senders_mut().to_pty_writer = None;
         let mut traces = HashMap::new();
         screen
@@ -1082,7 +1081,6 @@ fn failed_new_tab_registration_rolls_back_without_disconnecting() {
         .set_client_size(client, Size { cols: 79, rows: 24 })
         .unwrap();
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-    tab.senders_mut().should_silently_fail = false;
     tab.senders_mut().to_pty_writer = None;
     screen
         .apply_layout(
@@ -1175,21 +1173,18 @@ fn removal_finishes_after_follow_render_visibility_or_resize_failure() {
                         active: 0,
                         bar_focused: vec![],
                     });
-                screen.core.bus.senders.should_silently_fail = false;
                 screen.core.bus.senders.to_plugin = None;
                 // Later cleanup also fails: keep the render error, but attempt it all.
                 screen
                     .set_client_size(remaining, Size { cols: 90, rows: 24 })
                     .unwrap();
                 for tab in screen.core.tabs.values_mut() {
-                    tab.senders_mut().should_silently_fail = false;
                     tab.senders_mut().to_plugin = None;
                     tab.senders_mut().to_pty_writer = None;
                 }
             },
             "visibility" => {
                 for tab in screen.core.tabs.values_mut() {
-                    tab.senders_mut().should_silently_fail = false;
                     tab.senders_mut().to_plugin = None;
                 }
             },
@@ -1198,7 +1193,6 @@ fn removal_finishes_after_follow_render_visibility_or_resize_failure() {
                     .set_client_size(remaining, Size { cols: 90, rows: 24 })
                     .unwrap();
                 let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
-                tab.senders_mut().should_silently_fail = false;
                 tab.senders_mut().to_pty_writer = None;
             },
             _ => unreachable!(),
@@ -1353,7 +1347,6 @@ fn failed_plugin_registration_rejects_attachment_once() {
     new_tab(&mut screen, 1, TabId::new(0));
     let client = ClientId::new(2);
     let receiver = screen_wired_to_server(&mut screen);
-    screen.core.bus.senders.should_silently_fail = false;
     screen.core.bus.senders.to_plugin = None;
     let mut traces = HashMap::new();
     screen
@@ -1569,7 +1562,6 @@ fn failed_layout_registration_preserves_departed_source_and_pending_output() {
             .set_client_size(returning, Size { cols: 79, rows: 24 })
             .unwrap();
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-        tab.senders_mut().should_silently_fail = false;
         tab.senders_mut().to_pty_writer = None;
         screen
             .land_layout(
@@ -1841,7 +1833,6 @@ fn failed_destination_sizing_preserves_committed_follow_state_and_retires_source
     screen.remove_client(source).unwrap();
     let receiver = screen_wired_to_server(&mut screen);
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    tab.senders_mut().should_silently_fail = false;
     tab.senders_mut().to_pty_writer = None;
     let mut pending = PendingEvents::default();
     pending.waiting_for_pane.insert(

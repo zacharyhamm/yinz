@@ -127,9 +127,9 @@ fn cli_pipe_eof_requires_a_previous_message_on_the_same_connection() {
     let senders = ThreadSenders {
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         to_server: Some(SenderWithContext::new(to_server)),
-        should_silently_fail: true,
         ..Default::default()
-    };
+    }
+    .or_sink();
     for focus_plugin in [false, true] {
         let mut seen = HashSet::new();
         for (pipe_id, payload, expected_eof) in [
@@ -243,9 +243,9 @@ fn a_suppressed_action_tells_the_plugins_nothing_about_the_input() {
         let (tx, rx) = yinz_runtime::channels::unbounded();
         let senders = ThreadSenders {
             to_plugin: Some(SenderWithContext::new(tx)),
-            should_silently_fail: true,
             ..Default::default()
-        };
+        }
+        .or_sink();
         let _ = route_action(
             Action::SwitchToMode {
                 input_mode: InputMode::Normal,
@@ -291,9 +291,9 @@ fn a_keybind_pipe_opened_in_place_carries_the_intent_without_a_pane_id() {
     let (tx, rx) = yinz_runtime::channels::unbounded();
     let senders = ThreadSenders {
         to_plugin: Some(SenderWithContext::new(tx)),
-        should_silently_fail: true,
         ..Default::default()
-    };
+    }
+    .or_sink();
     let _ = route_action(
         Action::KeybindPipe {
             name: Some("go".to_owned()),

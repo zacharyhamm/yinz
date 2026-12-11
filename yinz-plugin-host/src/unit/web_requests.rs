@@ -50,7 +50,7 @@ fn unavailable_target_is_throttled_then_actually_unloaded_before_restart() {
             context: Some(crate::test_env::test_context()),
             ..Default::default()
         }
-        .silently_fail_on_send(),
+        .or_sink(),
         data.path().to_owned(),
         Arc::new(yinz_storage::data_access::DataAccess::sqlite(data.path())),
         PathBuf::from("/bin/sh"),

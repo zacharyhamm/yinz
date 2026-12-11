@@ -11,7 +11,7 @@ use yinz_types::notifications::{NotificationDecision, NotificationDelivery, Noti
 const POLICY: PluginId = PluginId::new(42);
 
 fn policy_screen() -> (Screen, ServerReceiver, PluginReceiver, PluginInstanceId) {
-    let (mut screen, _, server) = create_new_screen_with_capture(
+    let (mut screen, _held, server) = create_new_screen_with_capture(
         Size {
             cols: 121,
             rows: 20,
@@ -121,7 +121,7 @@ fn desktop_only_entries_require_a_live_pane_or_callback_and_suppression_never_ta
         (None, true, true),
         (Some(PaneId::Terminal(TerminalId::new(99))), false, false),
     ] {
-        let (mut screen, _, _, instance) = policy_screen();
+        let (mut screen, _held1, _held2, instance) = policy_screen();
         let client = ClientId::new(1);
         screen
             .receive_toast("older".into(), None, None, None, None)
@@ -171,7 +171,7 @@ fn desktop_only_entries_require_a_live_pane_or_callback_and_suppression_never_ta
 
 #[test]
 fn forwarded_desktop_clicks_consume_only_the_latest_matching_pane_and_forwarded_id() {
-    let (mut screen, _, _, _) = policy_screen();
+    let (mut screen, _held1, _held2, _held3) = policy_screen();
     screen.set_notification_policy(None, None).unwrap();
     for (pane, metadata) in [
         (1, "i=build"),
@@ -215,7 +215,7 @@ fn forwarded_desktop_clicks_distinguish_report_flags_and_dismiss_only_the_matchi
         (false, "p1.build", "p1r.build"),
         (true, "p1r.build", "p1.build"),
     ] {
-        let (mut screen, server, _, instance) = policy_screen();
+        let (mut screen, server, _held, instance) = policy_screen();
         for (id, wants_report) in [(0, older_report), (1, !older_report)] {
             let action = if wants_report { "report" } else { "focus" };
             screen
@@ -354,7 +354,7 @@ fn arrivals_are_observable_and_resolutions_commit_in_order_without_blocking_rend
 
 #[test]
 fn forged_stale_duplicate_and_expired_replies_cannot_decide_notifications() {
-    let (mut screen, _, _, instance) = policy_screen();
+    let (mut screen, _held1, _held2, instance) = policy_screen();
     screen
         .receive_toast("original".into(), None, None, None, None)
         .unwrap();
@@ -484,7 +484,7 @@ fn osc99_chunks_are_retained_until_resolution_and_passed_through_unchanged() {
 #[test]
 fn suppression_and_close_prevent_every_display_chunk_from_reaching_the_host() {
     for close in [false, true] {
-        let (mut screen, server, _, instance) = policy_screen();
+        let (mut screen, server, _held, instance) = policy_screen();
         screen
             .receive_desktop_notifications(
                 vec![
@@ -528,7 +528,7 @@ fn suppression_and_close_prevent_every_display_chunk_from_reaching_the_host() {
 
 #[test]
 fn osc99_rewrite_preserves_application_metadata_and_sanitizes_controls() {
-    let (mut screen, server, _, instance) = policy_screen();
+    let (mut screen, server, _held, instance) = policy_screen();
     screen
         .receive_desktop_notifications(
             vec![
@@ -561,7 +561,7 @@ fn osc99_rewrite_preserves_application_metadata_and_sanitizes_controls() {
 #[test]
 fn overflow_falls_back_for_the_entire_assembly_and_records_why() {
     for wants_report in [false, true] {
-        let (mut screen, server, _, _) = policy_screen();
+        let (mut screen, server, _held1, _held2) = policy_screen();
         let (forwarded_id, mismatched_id) = if wants_report {
             ("p1r.a", "p1.a")
         } else {
@@ -632,7 +632,7 @@ fn overflow_falls_back_for_the_entire_assembly_and_records_why() {
 
 #[test]
 fn detached_notifications_are_recorded_without_replaying_toasts_on_attach() {
-    let (mut screen, server, _, instance) = policy_screen();
+    let (mut screen, server, _held, instance) = policy_screen();
     screen.core.connected_clients.borrow_mut().clear();
     screen
         .receive_toast("detached".into(), None, None, None, None)
@@ -652,7 +652,7 @@ fn detached_notifications_are_recorded_without_replaying_toasts_on_attach() {
 
 #[test]
 fn reload_failure_and_reconfiguration_fall_back_and_reject_the_old_instance() {
-    let (mut screen, _, _, old) = policy_screen();
+    let (mut screen, _held1, _held2, old) = policy_screen();
     for (id, reason, disable) in [(0, "policy_reloaded", false), (1, "policy_crashed", true)] {
         screen
             .receive_toast("original".into(), None, None, None, None)
@@ -706,7 +706,7 @@ fn reload_failure_and_reconfiguration_fall_back_and_reject_the_old_instance() {
 
 #[test]
 fn pending_overflow_and_oversized_replacements_deliver_originals() {
-    let (mut screen, _, _, instance) = policy_screen();
+    let (mut screen, _held1, _held2, instance) = policy_screen();
     for index in 0..257 {
         screen
             .receive_toast(format!("original-{index}"), None, None, None, None)
@@ -748,7 +748,7 @@ fn pending_overflow_and_oversized_replacements_deliver_originals() {
 
 #[test]
 fn completion_waiters_and_synthesized_desktop_clicks_preserve_the_plugin_callback() {
-    let (mut screen, _, plugins, instance) = policy_screen();
+    let (mut screen, _held, plugins, instance) = policy_screen();
     let client = ClientId::new(1);
     let target = PaneId::Terminal(TerminalId::new(1));
     let origin = PaneId::Terminal(TerminalId::new(2));
@@ -900,7 +900,7 @@ fn osc99_base64_and_read_boundaries_arrive_as_one_complete_notification() {
 #[test]
 fn missing_policy_loads_and_unbound_hooks_use_immediate_original_delivery() {
     for reason in [None, Some("policy_load_failed".to_owned())] {
-        let (mut screen, _, _, _) = policy_screen();
+        let (mut screen, _held1, _held2, _held3) = policy_screen();
         screen
             .set_notification_policy(None, reason.clone())
             .unwrap();
@@ -1059,7 +1059,7 @@ fn unavailable_osc99_assemblies_stay_bypassed_after_policy_enablement_and_reload
 #[test]
 fn completing_the_oldest_bypassed_osc99_id_at_the_tracking_limit_keeps_its_marker() {
     for available in [true, false] {
-        let (mut screen, server, plugins, _) = policy_screen();
+        let (mut screen, server, plugins, _held) = policy_screen();
         if !available {
             screen.set_notification_policy(None, None).unwrap();
         }
@@ -1117,7 +1117,7 @@ fn completing_the_oldest_bypassed_osc99_id_at_the_tracking_limit_keeps_its_marke
 
 #[test]
 fn unavailable_osc99_tracking_evicts_the_oldest_marker_only_for_new_ids() {
-    let (mut screen, _, plugins, _) = policy_screen();
+    let (mut screen, _held1, plugins, _held2) = policy_screen();
     screen.set_notification_policy(None, None).unwrap();
     for id in 0..512 {
         screen
@@ -1157,7 +1157,7 @@ fn unavailable_osc99_tracking_evicts_the_oldest_marker_only_for_new_ids() {
 
 #[test]
 fn tracking_overflow_bypasses_remaining_chunks_and_pane_cleanup_releases_assemblies() {
-    let (mut screen, server, plugins, _) = policy_screen();
+    let (mut screen, server, plugins, _held) = policy_screen();
     for id in 0..257 {
         screen
             .receive_desktop_notifications(
@@ -1201,7 +1201,7 @@ fn tracking_overflow_bypasses_remaining_chunks_and_pane_cleanup_releases_assembl
 
 #[test]
 fn osc99_rewriting_keeps_non_text_chunks() {
-    let (mut screen, server, _, instance) = policy_screen();
+    let (mut screen, server, _held, instance) = policy_screen();
     screen
         .receive_desktop_notifications(
             vec![
@@ -1237,7 +1237,7 @@ fn suppressed_or_informational_desktop_entries_preserve_the_older_toasts_hint() 
             delivery: Some(NotificationDelivery::Desktop),
         },
     ] {
-        let (mut screen, _, _, instance) = policy_screen();
+        let (mut screen, _held1, _held2, instance) = policy_screen();
         let client = ClientId::new(1);
         let mode = screen
             .core
@@ -1276,7 +1276,7 @@ fn suppressed_or_informational_desktop_entries_preserve_the_older_toasts_hint() 
 /// reattach replays neither it nor what arrived while the session was detached.
 #[test]
 fn a_toast_raised_before_the_first_client_is_shown_to_that_client_only() {
-    let (mut screen, _, _server) = create_new_screen_with_capture(
+    let (mut screen, _held, _server) = create_new_screen_with_capture(
         Size {
             cols: 121,
             rows: 20,
@@ -1345,7 +1345,7 @@ fn claude_on_pane_1(screen: &mut Screen) {
 
 #[test]
 fn claude_idle_reminders_are_suppressed_without_asking_the_policy_and_stay_suppressed() {
-    let (mut screen, server, plugins, _) = policy_screen();
+    let (mut screen, server, plugins, _held) = policy_screen();
     claude_on_pane_1(&mut screen);
     // An undecided notification ahead in the queue holds the reminders back, so the
     // overflow below reaches them before they commit.
@@ -1411,7 +1411,7 @@ fn claude_idle_reminders_stay_off_the_host_after_their_assembly_bypassed_the_pol
     // `released`: a policy reload releases the held title chunk before the body arrives.
     // Otherwise the completing body chunk itself overflows the 64 KiB assembly bound.
     for released in [true, false] {
-        let (mut screen, server, _, _) = policy_screen();
+        let (mut screen, server, _held1, _held2) = policy_screen();
         claude_on_pane_1(&mut screen);
         let title = if released {
             "Claude Code".to_owned()

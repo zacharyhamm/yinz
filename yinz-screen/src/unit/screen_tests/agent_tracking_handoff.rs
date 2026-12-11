@@ -10,7 +10,7 @@ fn adopt_tracking(
     fail_layout: bool,
     include_tracking: bool,
 ) -> (Screen, Receiver<(PluginInstruction, ErrorContext)>) {
-    let (destination, plugins, _) =
+    let (destination, plugins, _held) =
         adopt_with_observer(source, path, fail_layout, include_tracking, None);
     (destination, plugins)
 }
@@ -50,7 +50,7 @@ fn adopt_with_observer(
         ..Default::default()
     };
     let outgoing = payload.agent_tracking.clone();
-    let (mut destination, _, _) = setup("bash");
+    let (mut destination, _held1, _held2) = setup("bash");
     destination.core.restored_observer = observer;
     destination
         .tab_containing_pane_mut(PANE)
@@ -289,7 +289,7 @@ fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
             .into_iter()
             .filter(|failed| !failed || path != "pane")
         {
-            let (mut source, _, _) = setup("codex");
+            let (mut source, _held1, _held2) = setup("codex");
             report(&mut source, hook("SessionStart"));
             report(&mut source, hook("SessionEnd"));
             let tab = source.tab_containing_pane_mut(PANE).unwrap();
@@ -316,7 +316,7 @@ fn warp_tracking_arrival_hooks_fire_once_after_restoring_waiting_identity() {
             .filter(|failed| !failed || path != "pane")
         {
             for include_tracking in [false, true] {
-                let (mut source, _, _) = setup("codex");
+                let (mut source, _held1, _held2) = setup("codex");
                 report(&mut source, hook("SessionStart"));
                 report(&mut source, permission_wait("codex"));
                 let expected = source.capture_agent_tracking(PANE).unwrap();
@@ -358,7 +358,7 @@ fn warp_tracking_explicit_held_agent_records_survive_all_adoption_paths() {
             .into_iter()
             .filter(|failed| !failed || path != "pane")
         {
-            let (mut source, _, _) = setup("codex");
+            let (mut source, _held1, _held2) = setup("codex");
             report(&mut source, hook("SessionStart"));
             let tab = source.tab_containing_pane_mut(PANE).unwrap();
             tab.hold_pane(PANE, Some(3), false, tab.pane_run_command(PANE).unwrap());
@@ -402,7 +402,9 @@ fn setup_tracking(
 }
 
 pub(super) fn transfer(source: &mut Screen, kind: &str) -> Screen {
-    let (mut destination, _, _) = setup_tracking(kind);
+    let (mut destination, _messages, writes) = setup_tracking(kind);
+    // The destination outlives this function and may still write to its pane.
+    super::super::keep_draining(writes);
     transfer_into(source, &mut destination);
     destination
 }
@@ -435,7 +437,7 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
         "cleared identity",
         "invalid tracking",
     ] {
-        let (mut source, _, _) = setup_tracking("codex");
+        let (mut source, _held1, _held2) = setup_tracking("codex");
         report(&mut source, hook("SessionStart"));
         report(&mut source, hook("UserPromptSubmit"));
         source
@@ -462,7 +464,7 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
             .unwrap();
         let mut tracking = source.capture_agent_tracking(PANE).unwrap();
         assert_eq!(tracking.agent.session_id.as_deref(), Some("conversation"));
-        let (mut destination, _, _) = setup_tracking("codex");
+        let (mut destination, _held1, _held2) = setup_tracking("codex");
         let spawned = destination
             .get_pane_info(PANE)
             .unwrap()
@@ -513,7 +515,7 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
 
 #[test]
 fn warp_tracking_legacy_worker_wait_cannot_be_released_by_a_newer_tool() {
-    let (mut source, _, _) = setup_tracking("claude");
+    let (mut source, _held1, _held2) = setup_tracking("claude");
     report_kind(&mut source, "claude", hook("SessionStart"));
     report_kind(
         &mut source,
@@ -527,7 +529,7 @@ fn warp_tracking_legacy_worker_wait_cannot_be_released_by_a_newer_tool() {
         .unwrap()
         .remove("worker_wait_tools");
     let decoded = serde_json::from_value(legacy).unwrap();
-    let (mut destination, _, _) = setup_tracking("claude");
+    let (mut destination, _held1, _held2) = setup_tracking("claude");
     destination
         .agents
         .stage_transfer_identity(PANE, (Some(handoff.agent), Some(decoded)));
@@ -547,7 +549,7 @@ fn warp_tracking_legacy_worker_wait_cannot_be_released_by_a_newer_tool() {
 
 #[test]
 fn warp_tracking_keeps_worker_tool_releases() {
-    let (mut source, _, _) = setup_tracking("claude");
+    let (mut source, _held1, _held2) = setup_tracking("claude");
     report_kind(&mut source, "claude", hook("SessionStart"));
     let task = "worker";
     report_kind(&mut source, "claude", claude_worker("SubagentStart", task));
@@ -599,7 +601,7 @@ fn warp_tracking_claude_background_and_waits_survive_transfer() {
             }),
         ),
     );
-    let (mut destination, _, _) = setup_tracking("claude");
+    let (mut destination, _held1, _held2) = setup_tracking("claude");
     let outgoing = transfer_into(&mut source, &mut destination);
     assert_eq!(
         outgoing.lifecycle.unwrap().claude_background.as_deref(),
@@ -657,7 +659,7 @@ fn warp_tracking_preserves_provider_states_and_completion_correlation() {
         "cline",
     ] {
         for state in ["busy", "idle", "waiting", "interrupted"] {
-            let (mut source, _, _) = setup_tracking(kind);
+            let (mut source, _held1, _held2) = setup_tracking(kind);
             report_kind(&mut source, kind, hook("SessionStart"));
             report_kind(&mut source, kind, hook("UserPromptSubmit"));
             match state {
@@ -715,7 +717,7 @@ fn warp_tracking_preserves_provider_states_and_completion_correlation() {
 
 #[test]
 fn warp_tracking_preserves_provisional_muse_and_rejects_mismatched_identity() {
-    let (mut source, _, _) = setup_tracking("muse");
+    let (mut source, _held1, _held2) = setup_tracking("muse");
     muse_output(&mut source, &muse_composer_frame(""));
     report_kind(&mut source, "muse", muse_bootstrap(true));
     let mut destination = transfer(&mut source, "muse");
@@ -735,7 +737,7 @@ fn warp_tracking_preserves_provisional_muse_and_rejects_mismatched_identity() {
             "conversation" => handoff.lifecycle.as_mut().unwrap().conversation = "other".into(),
             _ => {},
         }
-        let (mut rejected, _, _) = setup_tracking(if mismatch == "process" {
+        let (mut rejected, _held1, _held2) = setup_tracking(if mismatch == "process" {
             "bash"
         } else {
             "muse"
@@ -817,7 +819,7 @@ fn warp_tracking_keeps_overlapping_claude_turns_workers_and_background() {
 fn warp_tracking_rebases_consumed_draft_and_permission_revisions() {
     for kind in ["claude", "codex", "agy", "muse", "pi", "opencode"] {
         for draft in [false, true] {
-            let (mut source, _, _) = setup_tracking(kind);
+            let (mut source, _held1, _held2) = setup_tracking(kind);
             report_kind(&mut source, kind, hook("SessionStart"));
             if draft {
                 source.agent_write_for_test();
@@ -834,7 +836,7 @@ fn warp_tracking_rebases_consumed_draft_and_permission_revisions() {
             }
         }
     }
-    let (mut source, _, _) = setup_tracking("claude");
+    let (mut source, _held1, _held2) = setup_tracking("claude");
     report_kind(&mut source, "claude", hook("SessionStart"));
     source.agent_write_for_test();
     report_kind(&mut source, "claude", claude_permission_prompt());
@@ -892,7 +894,7 @@ fn permission_wait_survives_transfers(notification: bool) {
                 for _ in 0..transfers {
                     permission_key(&mut source, KeyWithModifier::new(BareKey::Down), cli);
                     assert_eq!(source.agent_status_for_test().agent, waiting);
-                    let (mut destination, _, destination_writes) = setup_tracking("claude");
+                    let (mut destination, _held, destination_writes) = setup_tracking("claude");
                     if prior_destination_enter {
                         report_kind(&mut destination, "claude", hook("SessionStart"));
                         permission_key(&mut destination, KeyWithModifier::new(BareKey::Enter), cli);
@@ -958,7 +960,7 @@ fn warp_tracking_notification_permission_wait_clears_after_delivered_enter() {
 #[test]
 fn warp_tracking_failed_notification_observer_keeps_native_permission_ownership() {
     for loss_after_transfer in [false, true] {
-        let (mut source, _, _) = setup_tracking("claude");
+        let (mut source, _held1, _held2) = setup_tracking("claude");
         report_kind(&mut source, "claude", hook("SessionStart"));
         report_kind(&mut source, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -991,7 +993,7 @@ fn warp_tracking_failed_notification_observer_keeps_native_permission_ownership(
             lose_notification_observation(&mut source, "notice");
         }
         for i in 0..2 {
-            let (mut destination, _, writes) = setup_tracking("claude");
+            let (mut destination, _held, writes) = setup_tracking("claude");
             report_kind(&mut destination, "claude", hook("SessionStart"));
             permission_key(&mut destination, KeyWithModifier::new(BareKey::Enter), true);
             finish_paste(&writes);
@@ -1169,11 +1171,11 @@ fn warp_tracking_finalizes_requests_and_retains_launch_and_submission_history() 
 #[test]
 fn warp_tracking_restores_before_a_completion_queued_before_creation() {
     for kind in ["claude", "agy", "codex", "muse", "pi", "opencode"] {
-        let (mut source, _, _) = setup_tracking(kind);
+        let (mut source, _held1, _held2) = setup_tracking(kind);
         report_kind(&mut source, kind, hook("SessionStart"));
         report_kind(&mut source, kind, hook("UserPromptSubmit"));
         let handoff = source.capture_agent_tracking(PANE).unwrap();
-        let (mut destination, _, _) = setup_tracking(kind);
+        let (mut destination, _held1, _held2) = setup_tracking(kind);
         let command = destination
             .tab_containing_pane(PANE)
             .unwrap()
@@ -1247,7 +1249,7 @@ fn warp_tracking_restores_before_a_completion_queued_before_creation() {
 #[test]
 fn warp_tracking_rejects_an_incompatible_destination_before_release() {
     for whole_tab in [false, true] {
-        let (mut source, _, _) = setup_tracking("claude");
+        let (mut source, _held1, _held2) = setup_tracking("claude");
         report_kind(&mut source, "claude", hook("SessionStart"));
         let (to_pty, pty) = channels::unbounded();
         source.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
@@ -1295,7 +1297,7 @@ fn warp_tracking_rejects_an_incompatible_destination_before_release() {
 fn warp_tracking_keeps_unknown_input_unknown_without_a_lifecycle() {
     for kind in ["claude", "codex", "agy", "muse", "pi", "opencode"] {
         for event in ["SessionStart", "UserPromptSubmit", "PreInvocation"] {
-            let (mut source, _, _) = setup_tracking(kind);
+            let (mut source, _held1, _held2) = setup_tracking(kind);
             let HookOutcome::Reported(agent) = hook_outcome(kind, &hook("UserPromptSubmit")) else {
                 panic!("reported agent");
             };
@@ -1331,7 +1333,7 @@ fn warp_tracking_keeps_unknown_input_unknown_without_a_lifecycle() {
 
 #[test]
 fn warp_tracking_does_not_resume_partial_prompt_delivery() {
-    let (mut source, _, writes) = setup_tracking("codex");
+    let (mut source, _held, writes) = setup_tracking("codex");
     report(&mut source, hook("SessionStart"));
     source.agent_control_with_clear(prompt(true), CLIENT, &writes);
     // The writer has not acknowledged the paste and no submit key may be resumed.
@@ -1350,7 +1352,7 @@ fn warp_tracking_does_not_resume_partial_prompt_delivery() {
 #[test]
 fn warp_tracking_retains_identified_obligations_and_run_tombstones() {
     for path in ["pane", "tab", "companion"] {
-        let (mut source, _, _) = setup("claude");
+        let (mut source, _held1, _held2) = setup("claude");
         report_kind(&mut source, "claude", hook("SessionStart"));
         report_kind(&mut source, "claude", hook("UserPromptSubmit"));
         report_kind(
@@ -1363,7 +1365,7 @@ fn warp_tracking_retains_identified_obligations_and_run_tombstones() {
             "claude",
             claude_stop("prompt", "LAUNCH", false),
         );
-        let (mut destination, _, outgoing) =
+        let (mut destination, _held, outgoing) =
             adopt_with_observer(&mut source, path, false, true, None);
         assert_eq!(
             destination.agent_status_for_test().agent.state,
@@ -1417,7 +1419,7 @@ fn warp_tracking_retains_identified_obligations_and_run_tombstones() {
 #[test]
 fn warp_tracking_preserves_provider_adoption_and_rejects_retired_source_reports() {
     for path in ["pane", "tab", "companion"] {
-        let (mut source, _, _) = setup("claude");
+        let (mut source, _held1, _held2) = setup("claude");
         report_kind(
             &mut source,
             "claude",
@@ -1440,7 +1442,7 @@ fn warp_tracking_preserves_provider_adoption_and_rejects_retired_source_reports(
             "claude",
             identified_notice("notice", "bash", "tool", "run"),
         );
-        let (mut destination, _) = adopt_tracking(&mut source, path, false, true);
+        let (mut destination, _held) = adopt_tracking(&mut source, path, false, true);
         report_kind(
             &mut destination,
             "claude",
@@ -1463,7 +1465,7 @@ fn warp_tracking_preserves_provider_adoption_and_rejects_retired_source_reports(
             "claude",
             with_notification_source(claude_stop("new", "NEW", false), replacement_source()),
         );
-        let (mut next, _, outgoing) =
+        let (mut next, _held, outgoing) =
             adopt_with_observer(&mut destination, path, false, true, None);
         let lifecycle = outgoing.unwrap().lifecycle.unwrap();
         assert_eq!(
@@ -1499,7 +1501,7 @@ fn claude_permission_registry_handoff_retains_overlay_watermark_and_parent() {
             "claude",
             permission_sample(Status::Active, 500_000),
         );
-        let (mut destination, _, outgoing) =
+        let (mut destination, _held, outgoing) =
             adopt_with_observer(&mut source, path, false, true, None);
         let parent = outgoing.unwrap().lifecycle.unwrap().claude.parent;
         assert_eq!(
@@ -1515,7 +1517,7 @@ fn claude_permission_registry_handoff_retains_overlay_watermark_and_parent() {
             destination.agent_status_for_test().agent.state,
             AgentState::Busy
         );
-        let (mut next, _, outgoing) =
+        let (mut next, _held, outgoing) =
             adopt_with_observer(&mut destination, path, false, true, None);
         assert_eq!(outgoing.unwrap().lifecycle.unwrap().claude.parent, parent);
         report_kind(
@@ -1582,7 +1584,7 @@ fn restored_claude_registry_reconciles_orphan_without_completing_a_turn() {
     for (command, state) in ["claude", "bash"].into_iter().flat_map(|command| {
         [AgentState::Idle, AgentState::Busy, AgentState::Waiting].map(|state| (command, state))
     }) {
-        let (mut screen, _, _) = setup(command);
+        let (mut screen, _held1, _held2) = setup(command);
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         screen
             .agents
@@ -1686,7 +1688,7 @@ fn restored_claude_registry_rejects_superseded_observations() {
         "lifecycle",
         "closed",
     ] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         screen
             .agents
@@ -1753,7 +1755,7 @@ fn restored_claude_registry_rejects_superseded_observations() {
 #[test]
 fn restored_claude_observer_retires_after_authoritative_report() {
     for report in ["changed", "identical", "cleared"] {
-        let (mut screen, _, _) = setup("claude");
+        let (mut screen, _held1, _held2) = setup("claude");
         report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
         screen
             .agents
@@ -1809,7 +1811,7 @@ fn restored_claude_observer_retires_after_authoritative_report() {
 
 #[test]
 fn restored_claude_observer_survives_report_deferred_for_absent_pane() {
-    let (mut screen, _, _) = setup("claude");
+    let (mut screen, _held1, _held2) = setup("claude");
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     screen
         .agents
@@ -1846,7 +1848,7 @@ fn restored_claude_observer_survives_report_deferred_for_absent_pane() {
 #[test]
 fn restored_claude_observation_starts_for_pane_and_tab_adoption_without_tracking() {
     for path in ["pane", "tab"] {
-        let (mut source, _, _) = setup("claude");
+        let (mut source, _held1, _held2) = setup("claude");
         report_kind(&mut source, "claude", hook("UserPromptSubmit"));
         source
             .agents
@@ -1865,7 +1867,7 @@ fn restored_claude_observation_starts_for_pane_and_tab_adoption_without_tracking
             .unwrap()
             .session_id
             .unwrap();
-        let (_destination, _, _) =
+        let (_destination, _held1, _held2) =
             adopt_with_observer(&mut source, path, false, false, Some(observer));
         assert_eq!(
             calls.try_iter().collect::<Vec<_>>(),
@@ -2009,7 +2011,8 @@ fn tracked_pane(
 
 fn adopt_live_update(snapshot: &yinz_types::session_migration::SessionMigrationSnapshot) -> Screen {
     let pane = migrated_pane(snapshot).clone();
-    let (mut destination, _, _) = setup_tracking("codex");
+    let (mut destination, _messages, writes) = setup_tracking("codex");
+    super::super::keep_draining(writes);
     destination
         .agents
         .stage_transfer_identity(PANE, (pane.agent, pane.agent_tracking));
@@ -2019,7 +2022,7 @@ fn adopt_live_update(snapshot: &yinz_types::session_migration::SessionMigrationS
 
 #[test]
 fn live_update_carries_idle_lifecycle_so_the_agent_stays_promptable() {
-    let (mut source, _, _) = setup("codex");
+    let (mut source, _held1, _held2) = setup("codex");
     report(&mut source, hook("SessionStart"));
     assert!(source.agent_status_for_test().ready);
     let expected = source.capture_agent_tracking(PANE).unwrap();
@@ -2078,7 +2081,7 @@ fn agent_reports_sealed(screen: &Screen) -> bool {
 #[test]
 fn live_update_keeps_lifecycle_and_hands_over_deferred_source_hooks() {
     for deferred in [DeferredReport::BeforeCapture, DeferredReport::BeforeRelease] {
-        let (mut source, _, _) = setup("codex");
+        let (mut source, _held1, _held2) = setup("codex");
         report(&mut source, hook("SessionStart"));
         let snapshot = release_for_live_update(&mut source, deferred, true);
         let pane = migrated_pane(&snapshot);
@@ -2110,7 +2113,7 @@ fn live_update_keeps_lifecycle_and_hands_over_deferred_source_hooks() {
 #[test]
 fn live_update_without_report_forwarding_carries_no_tracking() {
     for deferred in [DeferredReport::None, DeferredReport::BeforeRelease] {
-        let (mut source, _, _) = setup("codex");
+        let (mut source, _held1, _held2) = setup("codex");
         report(&mut source, hook("SessionStart"));
         let snapshot = release_for_live_update(&mut source, deferred, false);
         let pane = migrated_pane(&snapshot);
@@ -2136,7 +2139,7 @@ fn live_update_without_report_forwarding_carries_no_tracking() {
 #[test]
 fn live_update_rollback_unseals_agent_reports() {
     use yinz_bus::migration::ScreenRequest;
-    let (mut source, _, _) = setup("codex");
+    let (mut source, _held1, _held2) = setup("codex");
     report(&mut source, hook("SessionStart"));
     let snapshot = release_for_live_update(&mut source, DeferredReport::BeforeRelease, true);
     take_agent_reports(&mut source, &snapshot.operation).unwrap();
@@ -2155,7 +2158,7 @@ fn live_update_rollback_unseals_agent_reports() {
 #[test]
 fn live_update_lifecycle_requires_the_same_kind_and_conversation() {
     for mismatch in ["conversation", "kind"] {
-        let (mut source, _, _) = setup("codex");
+        let (mut source, _held1, _held2) = setup("codex");
         report(&mut source, hook("SessionStart"));
         let mut snapshot = release_for_live_update(&mut source, DeferredReport::None, true);
         let payload = &mut snapshot.tabs[0].payload;
@@ -2187,7 +2190,7 @@ fn live_update_lifecycle_requires_the_same_kind_and_conversation() {
 
 #[test]
 fn live_update_resolves_a_submission_still_pending_at_capture() {
-    let (mut source, _, writes) = setup_tracking("codex");
+    let (mut source, _held, writes) = setup_tracking("codex");
     report(&mut source, hook("SessionStart"));
     let mut request = prompt(true);
     if let AgentRequest::Prompt { submission_id, .. } = &mut request {

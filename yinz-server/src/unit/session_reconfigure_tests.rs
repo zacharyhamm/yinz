@@ -37,12 +37,14 @@ fn assert_reconfiguration_returns_before_reply(server_message_count: usize) {
     let (reply_tx, reply_rx) = channels::bounded(1);
     let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
     let server = thread::spawn(move || {
-        let session = reconfiguration_session(ThreadSenders {
-            context: Some(crate::test_context()),
-            to_plugin: Some(SenderWithContext::new(plugin_tx)),
-            should_silently_fail: true,
-            ..Default::default()
-        });
+        let session = reconfiguration_session(
+            ThreadSenders {
+                context: Some(crate::test_context()),
+                to_plugin: Some(SenderWithContext::new(plugin_tx)),
+                ..Default::default()
+            }
+            .or_sink(),
+        );
         reconfigure_all_clients(
             "mouse_mode false\nload_plugins clear-defaults=true {}".into(),
             false,
@@ -502,9 +504,9 @@ fn reconfigure_resolves_layout_overrides_and_resets_from_the_active_config_direc
         context: Some(crate::test_context()),
         to_screen: Some(SenderWithContext::new(to_screen)),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
-        should_silently_fail: true,
         ..Default::default()
-    };
+    }
+    .or_sink();
     let cwd = std::env::current_dir().unwrap();
     for (configured, config_dir, expected) in [
         (
@@ -606,9 +608,9 @@ fn stale_client_rebinding_preserves_session_background_reconciliation() {
     let senders = ThreadSenders {
         context: Some(crate::test_context()),
         to_plugin: Some(SenderWithContext::new(to_plugin)),
-        should_silently_fail: true,
         ..Default::default()
-    };
+    }
+    .or_sink();
     for (fragment, action) in [
         ("load_plugins { \"file:/second.scm\"; }", Action::Quit),
         ("load_plugins clear-defaults=true {}", Action::NoOp),
@@ -1203,13 +1205,15 @@ mod rebind_saves {
             std::fs::write(dir.path().join("config.kdl"), FIRST_RUN_CONFIG).unwrap();
             let (to_screen, screen) = channels::unbounded();
             let (to_plugin, plugin) = channels::unbounded();
-            let mut session = reconfiguration_session(ThreadSenders {
-                context: Some(crate::test_context()),
-                to_screen: Some(SenderWithContext::new(to_screen)),
-                to_plugin: Some(SenderWithContext::new(to_plugin)),
-                should_silently_fail: true,
-                ..Default::default()
-            });
+            let mut session = reconfiguration_session(
+                ThreadSenders {
+                    context: Some(crate::test_context()),
+                    to_screen: Some(SenderWithContext::new(to_screen)),
+                    to_plugin: Some(SenderWithContext::new(to_plugin)),
+                    ..Default::default()
+                }
+                .or_sink(),
+            );
             session.config_dir = Some(dir.path().to_path_buf());
             let saved = Self::load(&dir);
             session
@@ -1843,14 +1847,16 @@ mod ligature_reconfigure {
             let (screen_tx, screen) = channels::unbounded();
             let (plugin_tx, plugin) = channels::unbounded();
             let (pty_tx, pty) = channels::unbounded();
-            let mut session = reconfiguration_session(ThreadSenders {
-                context: Some(crate::test_context()),
-                to_screen: Some(SenderWithContext::new(screen_tx)),
-                to_plugin: Some(SenderWithContext::new(plugin_tx)),
-                to_pty: Some(SenderWithContext::new(pty_tx)),
-                should_silently_fail: true,
-                ..Default::default()
-            });
+            let mut session = reconfiguration_session(
+                ThreadSenders {
+                    context: Some(crate::test_context()),
+                    to_screen: Some(SenderWithContext::new(screen_tx)),
+                    to_plugin: Some(SenderWithContext::new(plugin_tx)),
+                    to_pty: Some(SenderWithContext::new(pty_tx)),
+                    ..Default::default()
+                }
+                .or_sink(),
+            );
             session.config_dir = Some(dir.path().to_path_buf());
             session.config_file_path = Some(main);
             let mut saved = Config::default();
@@ -2957,12 +2963,14 @@ mod application_theme {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("config.kdl"), "theme \"nightfox\"\n").unwrap();
             let (to_screen, screen) = channels::unbounded();
-            let mut session = reconfiguration_session(ThreadSenders {
-                context: Some(crate::test_context()),
-                to_screen: Some(SenderWithContext::new(to_screen)),
-                should_silently_fail: true,
-                ..Default::default()
-            });
+            let mut session = reconfiguration_session(
+                ThreadSenders {
+                    context: Some(crate::test_context()),
+                    to_screen: Some(SenderWithContext::new(to_screen)),
+                    ..Default::default()
+                }
+                .or_sink(),
+            );
             session.config_dir = Some(dir.path().to_path_buf());
             session.config_file_path = Some(dir.path().join("config.kdl"));
             let saved = load(dir.path());

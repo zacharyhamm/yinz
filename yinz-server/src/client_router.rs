@@ -152,8 +152,7 @@ fn enqueue_agent_report(
     if *sealed {
         return Ok(Enqueued::Sealed);
     }
-    // Acknowledgement requires a successful enqueue, even during shutdown or when
-    // test senders enable `should_silently_fail`.
+    // Acknowledgement requires a successful enqueue, even during shutdown.
     senders
         .to_screen
         .as_ref()

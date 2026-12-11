@@ -36,7 +36,7 @@ fn checkpoint_task_finishes_before_background_thread_on_exit_and_receive_error()
         let (jobs, receiver) = unbounded();
         let jobs = SenderWithContext::new(jobs);
         let mut bus = Bus::new(vec![receiver], None, None, None, None, None, None, None);
-        bus.senders.should_silently_fail = true;
+        bus.senders.sink_missing();
         bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
             cache_dir: Some(root.path().to_owned()),
             name: Mutex::new(None),
@@ -92,7 +92,7 @@ fn checkpoint_shutdown_does_not_start_overdue_writes_after_cancellation() {
     let observed = writes.clone();
     let released = Mutex::new(Some(released));
     let mut bus = Bus::new(vec![receiver], None, None, None, None, None, None, None);
-    bus.senders.should_silently_fail = true;
+    bus.senders.sink_missing();
     bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
         cache_dir: Some(root.path().to_owned()),
         name: Mutex::new(None),

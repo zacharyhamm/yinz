@@ -3261,7 +3261,6 @@ fn floating_pane_over_chrome_keeps_its_place_through_a_failed_resize() {
         let (cols, rows) = (350, 28);
         let expected = (cols - 200, if bottom { rows - 10 } else { 0 });
         let senders = tab.senders.clone();
-        tab.senders.should_silently_fail = false;
         tab.senders.to_pty_writer = None;
         assert!(tab.resize_whole_tab(Size { cols, rows }).is_err());
         tab.senders = senders;

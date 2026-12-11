@@ -28,7 +28,6 @@ fn senders_with_exited_screen(shutdown: &Shutdown) -> ThreadSenders {
     drop(screen_rx);
     ThreadSenders {
         to_screen: Some(shutdown.sender(to_screen)),
-        should_silently_fail: false,
         ..Default::default()
     }
 }

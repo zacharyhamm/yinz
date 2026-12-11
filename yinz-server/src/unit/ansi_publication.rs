@@ -36,7 +36,7 @@ impl PublicationScreen {
             None,
             Some(Box::new(yinz_server_os::get_server_os_input().unwrap())),
         )
-        .should_silently_fail();
+        .or_sink();
         bus.senders.session = owners;
         bus.senders.context = Some(crate::test_context());
         let thread = std::thread::spawn(move || {

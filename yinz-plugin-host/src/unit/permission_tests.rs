@@ -1304,7 +1304,6 @@ fn disconnect_target_queries_isolate_late_replies_and_report_failures() {
     });
     assert!(format!("{:#}", reply.unwrap_err()).contains("disconnected"));
     drop(server);
-    env.senders.should_silently_fail = false;
     let reply = query(&mut env);
     assert!(format!("{:#}", reply.unwrap_err()).contains("send disconnect-target query"));
 }

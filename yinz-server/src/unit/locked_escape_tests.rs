@@ -25,9 +25,9 @@ fn session() -> SessionMetaData {
         shutdown: Default::default(),
         senders: ThreadSenders {
             context: Some(crate::test_context()),
-            should_silently_fail: true,
             ..Default::default()
-        },
+        }
+        .or_sink(),
         data_access: std::sync::Arc::new(yinz_storage::data_access::DataAccess::sqlite(
             std::path::Path::new("/unused"),
         )),

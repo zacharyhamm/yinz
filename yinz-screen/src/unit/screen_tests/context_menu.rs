@@ -319,7 +319,7 @@ fn a_plugin_answering_with_nothing_closes_the_menu() {
 
 #[test]
 fn opening_a_second_menu_replaces_the_first() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let second = screen.open_context_menu(
         click_context(PaneId::Terminal(crate::TerminalId::new(1)), (30, 9)),
         client_id,
@@ -341,7 +341,7 @@ fn opening_a_second_menu_replaces_the_first() {
 
 #[test]
 fn esc_closes_the_menu() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let esc = Some(KeyWithModifier::new(BareKey::Esc));
 
     assert!(screen.context_menu_handles_key(&esc, client_id));
@@ -365,7 +365,7 @@ fn esc_closes_a_menu_that_is_still_waiting() {
 
 #[test]
 fn the_arrow_keys_move_the_selection_and_skip_the_separator() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let down = Some(KeyWithModifier::new(BareKey::Down));
 
     assert!(screen.context_menu_handles_key(&down, client_id));
@@ -384,7 +384,7 @@ fn the_arrow_keys_move_the_selection_and_skip_the_separator() {
 /// instruction level, where it lives.
 #[test]
 fn a_key_the_menu_does_not_use_falls_through() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     assert!(!screen
         .context_menu_handles_key(&Some(KeyWithModifier::new(BareKey::Char('x'))), client_id));
 }
@@ -393,7 +393,7 @@ fn a_key_the_menu_does_not_use_falls_through() {
 /// "get me out of here" key.
 #[test]
 fn esc_with_a_modifier_still_closes_the_menu() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let ctrl_esc = Some(KeyWithModifier::new(BareKey::Esc).with_ctrl_modifier());
 
     assert!(screen.context_menu_handles_key(&ctrl_esc, client_id));
@@ -405,7 +405,7 @@ fn esc_with_a_modifier_still_closes_the_menu() {
 /// not treat them as such.
 #[test]
 fn a_modified_navigation_key_falls_through() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let ctrl_down = Some(KeyWithModifier::new(BareKey::Down).with_ctrl_modifier());
     let ctrl_j = Some(KeyWithModifier::new(BareKey::Char('j')).with_ctrl_modifier());
 
@@ -416,7 +416,7 @@ fn a_modified_navigation_key_falls_through() {
 
 #[test]
 fn a_modified_enter_falls_through_rather_than_activating() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     screen.context_menu_handles_key(&Some(KeyWithModifier::new(BareKey::Down)), client_id);
     let ctrl_enter = Some(KeyWithModifier::new(BareKey::Enter).with_ctrl_modifier());
 
@@ -426,14 +426,14 @@ fn a_modified_enter_falls_through_rather_than_activating() {
 
 #[test]
 fn enter_with_nothing_highlighted_closes_rather_than_guessing() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     assert!(screen.context_menu_handles_key(&Some(KeyWithModifier::new(BareKey::Enter)), client_id));
     assert!(!screen.menus.context_menu_is_open(client_id));
 }
 
 #[test]
 fn enter_on_a_highlighted_item_runs_it_and_closes() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     screen.context_menu_handles_key(&Some(KeyWithModifier::new(BareKey::Down)), client_id);
     assert!(screen.context_menu_handles_key(&Some(KeyWithModifier::new(BareKey::Enter)), client_id));
     assert!(!screen.menus.context_menu_is_open(client_id));
@@ -441,7 +441,7 @@ fn enter_on_a_highlighted_item_runs_it_and_closes() {
 
 #[test]
 fn hovering_highlights_the_row_under_the_pointer_and_clears_off_it() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let view = viewport(&screen);
     let layout = screen
         .menus
@@ -470,7 +470,7 @@ fn hovering_highlights_the_row_under_the_pointer_and_clears_off_it() {
 
 #[test]
 fn a_press_outside_the_menu_dismisses_it() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let view = viewport(&screen);
     screen.handle_context_menu_mouse_event(
         &MouseEvent::new_left_press_event(Position::new(0, 0)),
@@ -484,7 +484,7 @@ fn a_press_outside_the_menu_dismisses_it() {
 /// item and off again must leave the menu exactly as it was.
 #[test]
 fn an_item_activates_on_the_release_not_the_press() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let view = viewport(&screen);
     let layout = screen
         .menus
@@ -513,7 +513,7 @@ fn an_item_activates_on_the_release_not_the_press() {
 
 #[test]
 fn a_release_on_a_separator_does_nothing() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let view = viewport(&screen);
     let layout = screen
         .menus
@@ -671,7 +671,7 @@ fn one_clients_menu_does_not_hide_another_clients_cursor() {
 /// Nothing under a menu is dirty when it goes, so its cells would keep its glyphs.
 #[test]
 fn closing_a_menu_forces_what_was_under_it_to_repaint() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     let pane_id = PaneId::Terminal(crate::TerminalId::new(1));
     for tab in screen.core.tabs.values_mut() {
         if let Some(pane) = tab.get_pane_with_id_mut(pane_id) {
@@ -697,7 +697,7 @@ fn closing_a_menu_forces_what_was_under_it_to_repaint() {
 /// writing to the pane - renders only when there was a menu to take away.
 #[test]
 fn closing_a_menu_a_client_does_not_have_does_nothing() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     assert!(screen.close_context_menu(client_id));
     assert!(!screen.close_context_menu(client_id));
     assert!(!screen.close_context_menu(ClientId::new(client_id.get() + 1)));
@@ -705,7 +705,7 @@ fn closing_a_menu_a_client_does_not_have_does_nothing() {
 
 #[test]
 fn a_menu_over_a_pane_closes_when_that_pane_does() {
-    let (mut screen, client_id, _) = screen_with_open_menu((10, 5));
+    let (mut screen, client_id, _held) = screen_with_open_menu((10, 5));
     screen.close_context_menus_for_pane(PaneId::Terminal(crate::TerminalId::new(2)));
     assert!(
         screen.menus.context_menu_is_open(client_id),
@@ -973,7 +973,7 @@ fn a_menu_item_announces_its_actions_as_user_input() {
     let client_id = ClientId::new(1);
     let (to_screen, _screen_receiver) = channels::unbounded::<(ScreenInstruction, ErrorContext)>();
     let (to_plugin, plugin_receiver) = channels::unbounded::<(PluginInstruction, ErrorContext)>();
-    let (mut screen, _, _) = screen_with_open_menu((10, 5));
+    let (mut screen, _held1, _held2) = screen_with_open_menu((10, 5));
     screen.core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
 
@@ -1015,7 +1015,7 @@ fn a_menu_item_announces_its_actions_as_user_input() {
 fn a_vanished_pane_announces_nothing() {
     let client_id = ClientId::new(1);
     let (to_plugin, plugin_receiver) = channels::unbounded::<(PluginInstruction, ErrorContext)>();
-    let (mut screen, _, _) = screen_with_open_menu((10, 5));
+    let (mut screen, _held1, _held2) = screen_with_open_menu((10, 5));
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
 
     screen.dispatch_context_menu_actions(
@@ -1118,7 +1118,7 @@ fn closing_a_tab_leaves_other_tabs_menus_alone() {
 fn activating_an_item_enqueues_rather_than_acting_inline() {
     let client_id = ClientId::new(1);
     let (to_screen, screen_receiver) = channels::unbounded::<(ScreenInstruction, ErrorContext)>();
-    let (mut screen, _, _) = screen_with_open_menu((10, 5));
+    let (mut screen, _held1, _held2) = screen_with_open_menu((10, 5));
     screen.core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
 
     // Down highlights "Copy" - the first selectable item - and Enter runs it.
@@ -1160,7 +1160,7 @@ fn activating_an_item_enqueues_rather_than_acting_inline() {
 fn a_vanished_pane_drops_its_items_actions() {
     let client_id = ClientId::new(1);
     let (to_screen, screen_receiver) = channels::unbounded::<(ScreenInstruction, ErrorContext)>();
-    let (mut screen, _, _) = screen_with_open_menu((10, 5));
+    let (mut screen, _held1, _held2) = screen_with_open_menu((10, 5));
     screen.core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
 
     screen.dispatch_context_menu_actions(
@@ -1335,7 +1335,7 @@ fn closing_a_menu_repaints_agent_margins_for_regular_clients_and_watchers() {
 
 #[test]
 fn a_watcher_menu_only_repaint_restores_the_cursor_after_the_menu() {
-    let (mut screen, followed, _) = screen_with_open_menu((18, 5));
+    let (mut screen, followed, _held) = screen_with_open_menu((18, 5));
     let watcher = ClientId::new(2);
     screen.add_watcher_client(watcher).unwrap();
     screen.set_watcher_size(watcher, Size { cols: 80, rows: 20 });
@@ -1360,7 +1360,7 @@ fn a_watcher_menu_only_repaint_restores_the_cursor_after_the_menu() {
 
 #[test]
 fn menu_selection_repaints_only_the_menu_for_a_healthy_watcher() {
-    let (mut screen, followed, _) = screen_with_open_menu((18, 5));
+    let (mut screen, followed, _held) = screen_with_open_menu((18, 5));
     let watcher = ClientId::new(2);
     screen
         .get_active_tab_mut(followed)

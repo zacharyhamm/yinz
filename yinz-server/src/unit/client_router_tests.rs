@@ -268,8 +268,8 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
             session_update_quiesced: Default::default(),
             agent_reports_sealed: Default::default(),
             context: Some(crate::test_context()),
-            should_silently_fail: true,
-        },
+        }
+        .or_sink(),
         data_access: std::sync::Arc::new(yinz_storage::data_access::DataAccess::sqlite(
             std::path::Path::new("/unused"),
         )),
@@ -331,7 +331,6 @@ fn closed_router_queues_are_logged_without_skipping_client_cleanup() {
 
     for (shutting_down, poisoned) in [(false, false), (true, false), (false, true)] {
         let (mut session, threads) = paused_session();
-        session.senders.should_silently_fail = false;
         let (screen, screen_receiver) = channels::unbounded();
         let (plugin, plugin_receiver) = channels::unbounded();
         session.senders.to_screen = Some(session.shutdown.sender(screen));

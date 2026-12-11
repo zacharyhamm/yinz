@@ -502,7 +502,7 @@ fn codex_plan_notifications_ignore_unrelated_or_incomplete_text() {
             display: None,
         },
     ] {
-        let (mut screen, _) =
+        let (mut screen, _held) =
             screen_with_a_client_for_notifications(HostNotificationProtocol::Osc9, BTreeMap::new());
         let pane = PaneId::Terminal(TerminalId::new(1));
         let HookOutcome::Reported(agent) = hook_outcome(
@@ -539,7 +539,7 @@ fn codex_plan_notifications_require_an_idle_reported_conversation() {
         "registered",
         "no-agent",
     ] {
-        let (mut screen, _) =
+        let (mut screen, _held) =
             screen_with_a_client_for_notifications(HostNotificationProtocol::Osc9, BTreeMap::new());
         let pane = PaneId::Terminal(TerminalId::new(1));
         let HookOutcome::Reported(mut agent) = hook_outcome(

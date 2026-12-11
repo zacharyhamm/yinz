@@ -1217,3 +1217,115 @@ fn test_apply_layout_with_mixed_tiled_and_floating_panes() {
         &display_area,
     ));
 }
+
+/// While a pane is fullscreen, a placement check lays every pane out again on a scratch grid.
+/// That grid's relayout resizes each pane it holds, under the live panes' ids; its detached
+/// senders discard those resizes, so the live plugin never hears the scratch geometry.
+#[test]
+fn fullscreen_placement_check_keeps_scratch_resizes_off_the_live_senders() {
+    let kdl_layout = r#"
+        layout {
+            pane command="htop"
+            pane {
+                plugin location="yinz:tab-bar"
+            }
+        }
+    "#;
+    let (tiled_layout, floating_layout) = parse_kdl_layout(kdl_layout);
+    let tab_bar = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:tab-bar",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    let plugin_id = yinz_types::internal_ids::PluginId::new(100);
+    let plugin_ids = HashMap::from([(tab_bar, vec![plugin_id])]);
+    let (
+        viewport,
+        senders,
+        sixel_image_store,
+        link_handler,
+        terminal_emulator_colors,
+        terminal_emulator_color_codes,
+        character_cell_size,
+        connected_clients,
+        style,
+        display_area,
+        mut tiled_panes,
+        mut floating_panes,
+        draw_pane_frames,
+        mut focus_pane_id,
+        os_api,
+        debug,
+        arrow_fonts,
+        styled_underlines,
+        osc8_hyperlinks,
+        explicitly_disable_kitty_keyboard_protocol,
+        _pty_receiver,
+        plugin_receiver,
+    ) = create_layout_applier_fixtures_with_receivers(Size {
+        cols: 120,
+        rows: 40,
+    });
+    let environment = PaneEnvironment {
+        link_handler,
+        character_cell_size,
+        sixel_image_store,
+        terminal_emulator_colors,
+        terminal_emulator_color_codes,
+        debug,
+        arrow_fonts,
+        styled_underlines,
+        osc8_hyperlinks,
+        explicitly_disable_kitty_keyboard_protocol,
+        ..PaneEnvironment::default()
+    };
+    macro_rules! applier {
+        () => {
+            LayoutApplier::new(
+                &viewport,
+                &senders,
+                &connected_clients,
+                &style,
+                &display_area,
+                &mut tiled_panes,
+                &mut floating_panes,
+                draw_pane_frames,
+                &mut focus_pane_id,
+                os_api.as_ref(),
+                &environment,
+                None,
+            )
+        };
+    }
+    applier!()
+        .apply_layout(
+            tiled_layout,
+            floating_layout,
+            vec![(TerminalId::new(1), None)],
+            vec![],
+            plugin_ids,
+            crate::ClientId::new(1),
+        )
+        .unwrap();
+    let plugin_resizes = |receiver: &Receiver<(PluginInstruction, _)>| {
+        receiver
+            .try_iter()
+            .filter(|(instruction, _)| {
+                matches!(instruction, PluginInstruction::Resize(id, ..) if *id == plugin_id)
+            })
+            .count()
+    };
+    // The live grid's own layout reaches the receiver, so it would see a leaked scratch resize.
+    assert!(plugin_resizes(&plugin_receiver) > 0);
+    tiled_panes.toggle_pane_fullscreen(PaneId::Terminal(TerminalId::new(1)));
+    assert!(tiled_panes.fullscreen_is_active());
+    plugin_receiver.try_iter().for_each(drop);
+
+    let has_room = applier!().has_room_for_tiled_placement();
+
+    assert!(has_room);
+    assert_eq!(plugin_resizes(&plugin_receiver), 0);
+    assert!(tiled_panes.fullscreen_is_active());
+}

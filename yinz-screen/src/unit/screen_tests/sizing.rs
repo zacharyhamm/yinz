@@ -1259,7 +1259,6 @@ fn failed_destination_sizing_disconnects_without_replaying_pending_events() {
         let (plugin, _plugin_receiver) = channels::unbounded();
         let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
         let saved_senders = tab.senders().clone();
-        tab.senders_mut().should_silently_fail = false;
         tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
         tab.senders_mut().to_pty_writer = None;
         let mut traces = HashMap::new();
@@ -1336,7 +1335,6 @@ fn failed_switch_to_the_destination_disconnects_the_attaching_client() {
     let (pty, _pty_receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&failing_tab).unwrap();
     let saved_senders = tab.senders().clone();
-    tab.senders_mut().should_silently_fail = false;
     tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
     tab.senders_mut().to_pty = Some(SenderWithContext::new(pty));
     tab.senders_mut().to_pty_writer = None;
@@ -1401,7 +1399,6 @@ fn failed_reflow_leaves_other_tabs_and_the_frame_alone() {
     let (background, _background_receiver) = channels::unbounded();
     let (server, _server_receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&failing_tab).unwrap();
-    tab.senders_mut().should_silently_fail = false;
     tab.senders_mut().to_pty_writer = None;
     tab.senders_mut().to_pty = Some(SenderWithContext::new(pty));
     tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
@@ -1432,7 +1429,6 @@ fn incomplete_reflow_retries_at_the_same_display_size() {
     new_tab(&mut screen, 1, tab_id);
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
     let saved_senders = tab.senders().clone();
-    tab.senders_mut().should_silently_fail = false;
     tab.senders_mut().to_pty_writer = None;
     screen.set_client_size(client, requested).unwrap();
     for _ in 0..2 {
@@ -1452,13 +1448,14 @@ fn incomplete_reflow_retries_at_the_same_display_size() {
     assert_eq!(screen.core.last_surface_size, requested);
     assert_tab_geometry(&screen, tab_id, requested);
 
+    // A writer that is missing again fails the next reflow.
     screen
         .core
         .tabs
         .get_mut(&tab_id)
         .unwrap()
         .senders_mut()
-        .should_silently_fail = false;
+        .to_pty_writer = None;
     screen.set_client_size(client, original).unwrap();
     assert!(screen.reflow_all_tabs().is_err());
     screen.close_tab_by_id(tab_id).unwrap();
@@ -1487,7 +1484,6 @@ fn tiled_resize_send_failure_retries_inside_a_screen_transaction() {
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty));
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(server));
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(jobs));
-    screen.core.bus.senders.should_silently_fail = false;
     new_tab(&mut screen, 1, tab);
     drop(receiver);
     screen.set_client_size(ClientId::new(1), requested).unwrap();
@@ -1526,7 +1522,6 @@ fn overlay_resize_send_failure_retries_inside_a_screen_transaction() {
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty));
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(server));
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(jobs));
-    screen.core.bus.senders.should_silently_fail = false;
     new_tab(&mut screen, 1, tab);
     {
         let tab = screen.core.tabs.get_mut(&tab).unwrap();
@@ -1605,7 +1600,6 @@ fn hidden_stack_member_resize_send_failure_retries_inside_a_screen_transaction()
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty));
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(server));
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(jobs));
-    screen.core.bus.senders.should_silently_fail = false;
     new_tab(&mut screen, 1, tab);
     screen.core.stacked_pane_list.set(true);
     {
@@ -1664,7 +1658,6 @@ fn fail_pty_resizes(screen: &mut Screen, tab_id: TabId) -> impl Sized + use<> {
     let (background, background_receiver) = channels::unbounded();
     let (server, server_receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    tab.senders_mut().should_silently_fail = false;
     tab.senders_mut().to_pty_writer = None;
     tab.senders_mut().to_pty = Some(SenderWithContext::new(pty));
     tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
@@ -1776,7 +1769,6 @@ fn screen_attaching_to_failing_floating_pty(
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty));
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(background));
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(server));
-    screen.core.bus.senders.should_silently_fail = false;
     new_tab(&mut screen, 1, tab_id);
     add_pane_to_tab(
         &mut screen,
@@ -1879,9 +1871,7 @@ fn client_frame_bytes(screen: &mut Screen, receiver: &ServerReceiver) -> HashMap
 }
 
 fn add_arrival_test_layers(screen: &mut Screen, tab_id: TabId) {
-    let (plugin, _receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
     for (pane, placement) in [
         (
             PaneId::Plugin(crate::PluginId::new(4)),

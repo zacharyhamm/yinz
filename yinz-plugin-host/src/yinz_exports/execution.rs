@@ -30,7 +30,6 @@ pub(super) fn set_timeout(env: &PluginEnv, secs: FractionalSeconds) {
     };
     let senders = yinz_bus::thread_bus::ThreadSenders {
         to_plugin: env.senders.to_plugin.clone(),
-        should_silently_fail: env.senders.should_silently_fail,
         ..Default::default()
     };
     let update_target = env.plugin_id;

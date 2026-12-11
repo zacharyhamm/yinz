@@ -162,7 +162,7 @@ fn run_command_in_pane(pane_id: u32, run_command: RunCommand) -> ScreenInstructi
 fn agent_exit_fires_again_while_its_hook_pane_is_still_loaded() {
     use yinz_types::agent::control::AgentRestartSession;
 
-    let (mut screen, _) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
+    let (mut screen, _held) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
     let (to_plugin, plugins) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
     let (to_pty, _pty) = channels::unbounded();
@@ -1621,7 +1621,7 @@ fn a_replacement_agent_starts_a_fresh_record_in_the_same_pane() {
 fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again() {
     use yinz_types::agent::control::AgentRestartSession;
     for session in [AgentRestartSession::Resume, AgentRestartSession::Fresh] {
-        let (mut screen, _) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
+        let (mut screen, _held) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
         let (to_plugin, plugins) = channels::unbounded();
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
         let (to_pty, pty) = channels::unbounded();
@@ -1760,7 +1760,7 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
 #[test]
 fn agent_restart_rejects_missing_sessions_live_panes_and_unsafe_commands() {
     use yinz_types::agent::control::{AgentOutcome, AgentRequest, AgentRestartSession};
-    let (mut screen, _) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
+    let (mut screen, _held) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
     new_tab(&mut screen, 2, TabId::new(0));
     let pane = PaneId::Terminal(TERMINAL_2);
     for (target, error) in [
@@ -1835,7 +1835,7 @@ fn agent_restart_rejects_missing_sessions_live_panes_and_unsafe_commands() {
 #[test]
 fn agent_control_fresh_restart_without_a_prompt_forgets_the_previous_session() {
     use yinz_types::agent::control::{AgentOutcome, AgentRequest, AgentRestartSession};
-    let (mut screen, _) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
+    let (mut screen, _held) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
     let (to_pty, pty) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
     let tab_id = TabId::new(0);
@@ -1906,7 +1906,7 @@ fn provider_session_ids_survive_exit_and_follow_conversation_changes() {
                 (false, Some(1)),
                 (false, None),
             ] {
-                let (mut screen, _) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
+                let (mut screen, _held) = screen_with_background_jobs(Size { cols: 80, rows: 24 });
                 let (to_plugin, plugins) = channels::unbounded();
                 screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
                 let (to_pty, _pty) = channels::unbounded();

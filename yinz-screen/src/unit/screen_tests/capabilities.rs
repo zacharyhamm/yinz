@@ -1352,7 +1352,8 @@ fn cell_pixel_geometry_adjusted_metrics_update_without_grid_changes_for_each_cli
 fn render_negotiation_legacy_toggle_preserves_sequence_until_detach() {
     use yinz_types::render_negotiation::{Decision, Offer, Request};
     let size = Size { cols: 80, rows: 24 };
-    let (mut screen, _, receiver) = create_new_screen_with_capture(size, true, true, true, false);
+    let (mut screen, _held, receiver) =
+        create_new_screen_with_capture(size, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
     let client = CLIENT_1;
     screen.legacy_render_support(client, true);
@@ -1383,7 +1384,8 @@ fn render_negotiation_legacy_toggle_preserves_sequence_until_detach() {
 fn render_negotiation_profiles_survive_reload_withdraw_and_detach() {
     use yinz_types::render_negotiation::{Decision, Offer, Request};
     let size = Size { cols: 80, rows: 24 };
-    let (mut screen, _, receiver) = create_new_screen_with_capture(size, true, true, true, false);
+    let (mut screen, _held, receiver) =
+        create_new_screen_with_capture(size, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
     let graphics = CLIENT_1;
     let text = ClientId::new(2);
@@ -1452,7 +1454,8 @@ fn render_negotiation_profiles_survive_reload_withdraw_and_detach() {
 fn render_negotiation_deferred_image_retry_marks_open_panes_in_any_tab() {
     use yinz_types::render_negotiation::{Offer, Request};
     let size = Size { cols: 80, rows: 24 };
-    let (mut screen, _, receiver) = create_new_screen_with_capture(size, true, true, true, false);
+    let (mut screen, _held, receiver) =
+        create_new_screen_with_capture(size, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, TabId::new(1));
     let client = CLIENT_1;
@@ -1544,7 +1547,7 @@ fn palette_report_recolors_an_idle_translucent_pane_in_the_next_native_frame() {
     use yinz_types::structured_render::{decode, WireCell, WireColor};
 
     let size = Size { cols: 80, rows: 24 };
-    let (mut screen, _, frames) = create_new_screen_with_capture(size, true, true, true, false);
+    let (mut screen, _held, frames) = create_new_screen_with_capture(size, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
     screen
         .core
@@ -1775,7 +1778,8 @@ fn portable_viewer_mid_transfer() -> (Screen, ServerReceiver, u64) {
     use yinz_runtime::native_media::PORTABLE_FRAME_MEDIA_BYTES;
     use yinz_types::render_negotiation::{Offer, Request, CHUNKED};
     let size = Size { cols: 80, rows: 24 };
-    let (mut screen, _, receiver) = create_new_screen_with_capture(size, true, true, true, false);
+    let (mut screen, _held, receiver) =
+        create_new_screen_with_capture(size, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
     *screen.core.character_cell_size.borrow_mut() = Some(SizeInPixels {
         width: 8,
@@ -1898,7 +1902,7 @@ fn render_negotiation_portable_ack_opens_the_window_and_continues_transfers() {
 #[test]
 fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
     use yinz_types::render_negotiation::{Decision, Offer, Request};
-    let (mut screen, receiver, _) = portable_viewer_mid_transfer();
+    let (mut screen, receiver, _held) = portable_viewer_mid_transfer();
     let withdrawn_at = screen.core.native_render_clients[&CLIENT_1].seq;
     screen
         .negotiate_render(CLIENT_1, Request::Withdraw)
@@ -1946,7 +1950,7 @@ fn render_negotiation_withdraw_mid_transfer_releases_leases_on_ack() {
         "the old attachment's ACK released the new one's"
     );
     // Withdraw then close releases on removal instead.
-    let (mut screen, _receiver, _) = portable_viewer_mid_transfer();
+    let (mut screen, _receiver, _held) = portable_viewer_mid_transfer();
     screen
         .negotiate_render(CLIENT_1, Request::Withdraw)
         .unwrap();
@@ -2102,7 +2106,7 @@ mod native_shifts {
         shifts: bool,
     ) -> (Received, HashMap<ClientId, String>, Screen, ServerReceiver) {
         let size = Size { cols: 60, rows: 16 };
-        let (mut screen, _, receiver) =
+        let (mut screen, _held, receiver) =
             create_new_screen_with_capture(size, true, true, true, false);
         new_tab(&mut screen, 1, TabId::new(0));
         let (small, large, ansi, watcher) = (
@@ -2144,7 +2148,7 @@ mod native_shifts {
         assert!(with.shifted(large));
         assert!(with.native[&large].text().contains("scrolled"));
         assert!(with_ansi[&ansi].contains("scrolled"));
-        let (without, without_ansi, _, _) = scroll_scenario(false);
+        let (without, without_ansi, _held1, _held2) = scroll_scenario(false);
         assert!(!without.shifted(small) && !without.shifted(large));
         // ANSI clients and watchers get the same bytes for the scroll whether native viewers
         // shift or not. (The setup frames can differ by a one-time title update.)
@@ -2164,7 +2168,7 @@ mod native_shifts {
         use yinz_types::animation::Tween;
         use yinz_types::internal_ids::NotificationId;
         let size = Size { cols: 60, rows: 16 };
-        let (mut screen, _, receiver) =
+        let (mut screen, _held, receiver) =
             create_new_screen_with_capture(size, true, true, true, false);
         new_tab(&mut screen, 1, TabId::new(0));
         native(&mut screen, CLIENT_1, true);
@@ -2254,7 +2258,7 @@ mod native_shifts {
     #[test]
     fn native_shift_survives_a_floating_pane_on_another_tab() {
         let size = Size { cols: 60, rows: 16 };
-        let (mut screen, _, receiver) =
+        let (mut screen, _held, receiver) =
             create_new_screen_with_capture(size, true, true, true, false);
         new_tab(&mut screen, 1, TabId::new(0));
         new_tab(&mut screen, 2, TabId::new(1));

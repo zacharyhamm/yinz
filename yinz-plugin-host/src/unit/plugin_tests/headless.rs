@@ -964,7 +964,7 @@ fn a_headless_plugin_in_a_tab_hears_events_through_the_registry_and_acts_from_no
         to_plugin: Some(SenderWithContext::new(to_plugin)),
         ..Default::default()
     }
-    .silently_fail_on_send();
+    .or_sink();
     crate::yinz_exports::run_plugin_command(
         &mut env,
         PluginCommand::Subscribe(std::collections::HashSet::from([
@@ -1461,7 +1461,7 @@ fn a_headless_plugin_opens_panes_against_its_client() {
             to_pty: Some(SenderWithContext::new(to_pty)),
             ..Default::default()
         }
-        .silently_fail_on_send();
+        .or_sink();
         // The pty thread places the pane; dropping the request answers its completion.
         let placed = std::thread::spawn(move || {
             let (instruction, _) = pty.recv_timeout(default_timeout()).unwrap();

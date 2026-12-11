@@ -14,7 +14,7 @@ type ScreenReceiver = Receiver<(ScreenInstruction, ErrorContext)>;
 fn last_pane_exit_returns_each_client_to_the_previous_usable_tab() {
     for unavailable in [None, Some("missing"), Some("pending"), Some("hidden")] {
         let client = ClientId::new(1);
-        let (mut screen, _, _, _plugins) = screen_with_plugin_senders_and_clients(
+        let (mut screen, _held1, _held2, _plugins) = screen_with_plugin_senders_and_clients(
             &[TabId::new(1), TabId::new(2), TabId::new(3)],
             &[client, CLIENT_2],
         );
@@ -792,14 +792,8 @@ fn screen_with_plugin_senders_and_clients(
 /// As `screen_with_plugin_senders_and_clients`, with client 1 attached.
 fn screen_with_plugin_senders(
     tab_ids: &[TabId],
-) -> (
-    Screen,
-    ScreenReceiver,
-    Receiver<(ServerInstruction, ErrorContext)>,
-) {
-    let (screen, screen_receiver, server_receiver, _plugin_receiver) =
-        screen_with_plugin_senders_and_clients(tab_ids, &[crate::ClientId::new(1)]);
-    (screen, screen_receiver, server_receiver)
+) -> (Screen, ScreenReceiver, ServerReceiver, PluginReceiver) {
+    screen_with_plugin_senders_and_clients(tab_ids, &[crate::ClientId::new(1)])
 }
 
 /// The shape `agent_exit` leaves behind: `tab_id` holds a plugin pane standing in for the
@@ -857,7 +851,7 @@ fn assert_every_client_has_a_tab(screen: &Screen) {
 /// The last tab: closing the hook pane takes the dead terminal with it and ends the session.
 #[test]
 fn closing_a_hook_pane_over_a_dead_terminal_closes_the_last_tab() {
-    let (mut screen, _screen_receiver, server_receiver) =
+    let (mut screen, _screen_receiver, server_receiver, _plugin_receiver) =
         screen_with_plugin_senders(&[TabId::new(1)]);
     let client_id = crate::ClientId::new(1);
     hook_pane_over_a_held_terminal(
@@ -884,7 +878,7 @@ fn closing_a_hook_pane_over_a_dead_terminal_closes_the_last_tab() {
 /// With another tab open, the client lands on it - seeing it and able to type into it.
 #[test]
 fn closing_a_hook_pane_over_a_dead_terminal_rehomes_the_client() {
-    let (mut screen, _screen_receiver, _server_receiver) =
+    let (mut screen, _screen_receiver, _server_receiver, _plugin_receiver) =
         screen_with_plugin_senders(&[TabId::new(1), TabId::new(2)]);
     let client_id = crate::ClientId::new(1);
     screen
@@ -919,7 +913,7 @@ fn closing_a_hook_pane_over_a_dead_terminal_rehomes_the_client() {
 /// whose keys reach nothing until it reattaches.
 #[test]
 fn a_client_re_homed_into_a_tab_with_only_floating_panes_can_still_see_and_type() {
-    let (mut screen, _screen_receiver, _server_receiver) =
+    let (mut screen, _screen_receiver, _server_receiver, _plugin_receiver) =
         screen_with_plugin_senders(&[TabId::new(1), TabId::new(2)]);
     let client_id = crate::ClientId::new(1);
     // Tab 2 keeps a floating pane and nothing tiled, so it survives the sweep with no tiled
@@ -966,7 +960,7 @@ fn a_client_re_homed_into_a_tab_with_only_floating_panes_can_still_see_and_type(
 /// can lift is a session that can never close its last pane again.
 #[test]
 fn closing_a_guarding_plugin_pane_by_keybinding_drops_its_guard() {
-    let (mut screen, _screen_receiver, _server_receiver) =
+    let (mut screen, _screen_receiver, _server_receiver, _plugin_receiver) =
         screen_with_plugin_senders(&[TabId::new(1)]);
     let client_id = crate::ClientId::new(1);
     let plugin_id = PluginId::new(42);
@@ -995,7 +989,7 @@ fn closing_a_guarding_plugin_pane_by_keybinding_drops_its_guard() {
 /// actually went away kept its quit guard: a session that can never close its last pane again.
 #[test]
 fn closing_a_pane_for_a_client_with_no_tab_tears_down_the_pane_that_closed() {
-    let (mut screen, _screen_receiver, _server_receiver) =
+    let (mut screen, _screen_receiver, _server_receiver, _plugin_receiver) =
         screen_with_plugin_senders(&[TabId::new(1)]);
     let plugin_id = PluginId::new(42);
     hook_pane_over_a_held_terminal(
@@ -1031,7 +1025,7 @@ fn closing_a_pane_for_a_client_with_no_tab_tears_down_the_pane_that_closed() {
 /// gets recycled becomes some later pane's passthrough and ascend keys.
 #[test]
 fn closing_a_hook_pane_over_a_dead_terminal_clears_the_terminals_guest_state() {
-    let (mut screen, _screen_receiver, _server_receiver) =
+    let (mut screen, _screen_receiver, _server_receiver, _plugin_receiver) =
         screen_with_plugin_senders(&[TabId::new(1)]);
     let client_id = crate::ClientId::new(1);
     let subject = PaneId::Terminal(crate::TerminalId::new(1));
@@ -1083,7 +1077,6 @@ fn disconnected_pty_does_not_interrupt_tab_teardown() {
     let (sender, receiver) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(sender));
     drop(receiver);
-    screen.core.bus.senders.should_silently_fail = false;
     let (background_sender, _background_receiver) = channels::unbounded();
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(background_sender));
     assert!(screen
@@ -1116,7 +1109,7 @@ fn disconnected_pty_does_not_interrupt_tab_teardown() {
 
 #[test]
 fn pending_tabs_are_not_relocation_destinations_and_cancel_obsolete_confirmation() {
-    let (mut screen, receiver, _, plugins) =
+    let (mut screen, receiver, _held, plugins) =
         screen_with_plugin_senders_and_clients(&[TabId::new(1)], &[crate::ClientId::new(1)]);
     screen.set_quit_notice(AGENT_PLUGIN_ID, None, true);
     close_pane(&mut screen, PaneId::Terminal(crate::TerminalId::new(1)));
@@ -1266,7 +1259,7 @@ fn hidden_only_non_last_tab_keeps_its_identity_and_terminal() {
             let destination = TabId::new(2);
             let client = ClientId::new(1);
             let other = ClientId::new(2);
-            let (mut screen, _, _, plugins) =
+            let (mut screen, _held1, _held2, plugins) =
                 screen_with_plugin_senders_and_clients(&[source, destination], &[client, other]);
             screen.core.session_is_mirrored = mirrored;
             screen
@@ -1353,7 +1346,8 @@ fn settlement_repairs_floating_focus_after_last_tiled_exit_alone_or_beside_anoth
         } else {
             vec![source]
         };
-        let (mut screen, _, _, plugins) = screen_with_plugin_senders_and_clients(&tabs, &[client]);
+        let (mut screen, _held1, _held2, plugins) =
+            screen_with_plugin_senders_and_clients(&tabs, &[client]);
         screen
             .go_to_tab(yinz_types::internal_ids::TabNumber::new(1), client)
             .unwrap();
@@ -1391,7 +1385,7 @@ fn tab_teardown_records_destruction_but_not_held_or_relocated_panes() {
     let source = TabId::new(1);
     let destination = TabId::new(2);
     let client = ClientId::new(1);
-    let (mut screen, _, _, _) =
+    let (mut screen, _held1, _held2, _held3) =
         screen_with_plugin_senders_and_clients(&[source, destination], &[client]);
     let destroyed = PaneId::Terminal(TerminalId::new(1));
     let moved = PaneId::Terminal(TerminalId::new(8));
@@ -1423,7 +1417,7 @@ fn tab_teardown_records_destruction_but_not_held_or_relocated_panes() {
 
 #[test]
 fn homeless_plugin_drops_its_notice_before_settlement() {
-    let (mut screen, _, server, plugins) =
+    let (mut screen, _held, server, plugins) =
         screen_with_plugin_senders_and_clients(&[TabId::new(1)], &[crate::ClientId::new(1)]);
     screen.set_quit_notice(AGENT_PLUGIN_ID, None, true);
     screen.close_homeless_pane(PaneId::Plugin(AGENT_PLUGIN_ID));
@@ -1440,7 +1434,7 @@ fn homeless_plugin_drops_its_notice_before_settlement() {
 
 #[test]
 fn deferred_focus_uses_stable_ids_after_earlier_tab_removal() {
-    let (mut screen, _, _, _) = screen_with_plugin_senders_and_clients(
+    let (mut screen, _held1, _held2, _held3) = screen_with_plugin_senders_and_clients(
         &[TabId::new(1), TabId::new(2), TabId::new(3)],
         &[crate::ClientId::new(1)],
     );
@@ -1495,7 +1489,7 @@ fn explicit_last_tab_close_checks_guards_then_exits_with_hidden_work() {
 #[test]
 fn automatic_replacement_preserves_guarding_plugins_in_every_layer() {
     for layer in 0..5 {
-        let (mut screen, receiver, _, plugins) =
+        let (mut screen, receiver, _held, plugins) =
             screen_with_plugin_senders_and_clients(&[TabId::new(1)], &[crate::ClientId::new(1)]);
         let id = PaneId::Plugin(AGENT_PLUGIN_ID);
         let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
@@ -1736,7 +1730,7 @@ fn buffered_explicit_and_self_closes_keep_their_order_and_complete_once() {
     for explicit_first in [true, false] {
         for with_client in [true, false] {
             let client = ClientId::new(1);
-            let (mut screen, _screen_receiver, _, plugins) =
+            let (mut screen, _screen_receiver, _held, plugins) =
                 screen_with_plugin_senders_and_clients(&[TabId::new(1)], &[client]);
             let (background_tx, background_rx) = channels::unbounded();
             screen.core.bus.senders.to_background_jobs =
@@ -2115,7 +2109,7 @@ fn replacement_exit_buffered_before_layout_is_held_after_settlement() {
 
 #[test]
 fn focused_last_tab_confirmation_goes_to_the_requesting_client() {
-    let (mut screen, receiver, _, _) = screen_with_plugin_senders_and_clients(
+    let (mut screen, receiver, _held1, _held2) = screen_with_plugin_senders_and_clients(
         &[TabId::new(1)],
         &[crate::ClientId::new(1), CLIENT_2],
     );
@@ -2130,7 +2124,7 @@ fn focused_last_tab_confirmation_goes_to_the_requesting_client() {
 
 #[test]
 fn background_tab_overlays_skip_pending_destinations() {
-    let (mut screen, _, _, _) =
+    let (mut screen, _held1, _held2, _held3) =
         screen_with_plugin_senders_and_clients(&[TabId::new(1)], &[crate::ClientId::new(1)]);
     let id = PaneId::Plugin(AGENT_PLUGIN_ID);
     screen
@@ -2270,7 +2264,7 @@ fn navigation_recovers_parked_work_after_visible_pane_closes() {
     for replace_existing in [false, true] {
         let source = TabId::new(1);
         let client = ClientId::new(1);
-        let (mut screen, _, _, _) =
+        let (mut screen, _held1, _held2, _held3) =
             screen_with_plugin_senders_and_clients(&[source, TabId::new(2)], &[client]);
         screen
             .go_to_tab(yinz_types::internal_ids::TabNumber::new(1), client)
@@ -2329,7 +2323,7 @@ fn navigation_with_no_floating_room_preserves_hidden_terminal_for_retry() {
     let source = TabId::new(1);
     let client = ClientId::new(1);
     let hidden = PaneId::Terminal(TerminalId::new(1));
-    let (mut screen, _, _, _) =
+    let (mut screen, _held1, _held2, _held3) =
         screen_with_plugin_senders_and_clients(&[source, TabId::new(2)], &[client]);
     let tab = screen.core.tabs.get_mut(&source).unwrap();
     tab.suppress_pane(hidden, None);
@@ -2372,7 +2366,7 @@ fn attaching_to_a_parked_tab_judges_room_at_the_attaching_clients_size() {
     let viewer = ClientId::new(1);
     let attaching = ClientId::new(2);
     let hidden = PaneId::Terminal(TerminalId::new(1));
-    let (mut screen, _, _, _) =
+    let (mut screen, _held1, _held2, _held3) =
         screen_with_plugin_senders_and_clients(&[parked, other_tab], &[viewer]);
     screen.core.session_is_mirrored = false;
     let tab = screen.core.tabs.get_mut(&parked).unwrap();
@@ -2404,7 +2398,8 @@ fn navigating_to_the_current_tab_recovers_its_hidden_terminal() {
     let source = TabId::new(1);
     let client = ClientId::new(1);
     let hidden = PaneId::Terminal(TerminalId::new(1));
-    let (mut screen, _, _, _) = screen_with_plugin_senders_and_clients(&[source], &[client]);
+    let (mut screen, _held1, _held2, _held3) =
+        screen_with_plugin_senders_and_clients(&[source], &[client]);
     screen
         .core
         .tabs
@@ -2425,7 +2420,7 @@ fn navigating_to_the_current_tab_recovers_its_hidden_terminal() {
 fn explicit_pane_focus_does_not_recover_an_unrequested_terminal() {
     let client = ClientId::new(1);
     let source = TabId::new(1);
-    let (mut screen, _, _, _) =
+    let (mut screen, _held1, _held2, _held3) =
         screen_with_plugin_senders_and_clients(&[source, TabId::new(2)], &[client]);
     let requested = PaneId::Terminal(TerminalId::new(9));
     let other = PaneId::Terminal(TerminalId::new(1));
@@ -2465,7 +2460,7 @@ fn moving_a_pane_to_a_hidden_only_tab_does_not_recover_parked_work() {
     let client = ClientId::new(1);
     let source = TabId::new(1);
     let destination = TabId::new(2);
-    let (mut screen, _, _, _) =
+    let (mut screen, _held1, _held2, _held3) =
         screen_with_plugin_senders_and_clients(&[source, destination], &[client]);
     screen
         .go_to_tab(yinz_types::internal_ids::TabNumber::new(1), client)

@@ -73,7 +73,7 @@ impl Managers {
         let in_app = Rc::new(RefCell::new(in_app));
         let cell_size = Rc::new(RefCell::new(None));
         let covers_ui = Rc::new(Cell::new(false));
-        let senders = ThreadSenders::default().silently_fail_on_send();
+        let senders = ThreadSenders::sink();
         let os_api: Box<dyn ServerOsApi> = Box::new(FakeInputOutput {});
 
         let context = PaneManagerContext {

@@ -8959,9 +8959,7 @@ fn agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polli
             let (tx, disconnected) = channels::unbounded();
             drop(disconnected);
             screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
-            screen.core.bus.senders.should_silently_fail = false;
             palette_key(&mut screen, BareKey::Enter);
-            screen.core.bus.senders.should_silently_fail = true;
             screen.core.bus.senders.to_plugin = saved;
             None
         } else {

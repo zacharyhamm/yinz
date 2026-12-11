@@ -168,7 +168,7 @@ fn create_layout_applier_fixtures(
     }));
 
     let (mock_plugin_sender, _mock_plugin_receiver) = channels::unbounded();
-    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    let mut senders = ThreadSenders::sink();
     senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
     let link_handler = Rc::new(RefCell::new(LinkHandler::new()));
@@ -293,7 +293,7 @@ fn create_layout_applier_fixtures_with_receivers(
     let (mock_plugin_sender, mock_plugin_receiver): ChannelWithContext<PluginInstruction> =
         channels::unbounded();
 
-    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    let mut senders = ThreadSenders::sink();
     senders.replace_to_pty(SenderWithContext::new(mock_pty_sender));
     senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
 

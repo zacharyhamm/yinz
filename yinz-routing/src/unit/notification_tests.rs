@@ -14,9 +14,9 @@ fn notifications_preserve_pane_context_and_plugin_origin() {
         let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
         let senders = ThreadSenders {
             to_screen: Some(SenderWithContext::new(screen_tx)),
-            should_silently_fail: true,
             ..Default::default()
-        };
+        }
+        .or_sink();
         let screen = std::thread::spawn(move || {
             let (instruction, _) = screen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let (text, on_click, completion) = match (expected_plugin, instruction) {

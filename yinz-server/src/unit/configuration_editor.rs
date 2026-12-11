@@ -511,9 +511,9 @@ fn session(
         senders: ThreadSenders {
             context: Some(crate::test_context()),
             to_screen: Some(SenderWithContext::new(screen_tx)),
-            should_silently_fail: true,
             ..Default::default()
-        },
+        }
+        .or_sink(),
         data_access: Arc::new(yinz_storage::data_access::DataAccess::sqlite(Path::new(
             "/unused",
         ))),

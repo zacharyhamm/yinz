@@ -29,6 +29,7 @@ unicode-width = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 
 [dev-dependencies]
+yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }
 yinz-config = { workspace = true }
 yinz-ipc = { workspace = true }

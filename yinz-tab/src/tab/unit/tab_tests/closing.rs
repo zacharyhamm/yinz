@@ -3181,7 +3181,6 @@ fn navigation_recovery_retains_the_terminal_when_resize_channel_is_closed() {
     let (sender, receiver) = unbounded();
     tab.senders
         .replace_to_pty_writer(SenderWithContext::new(sender));
-    tab.senders.should_silently_fail = false;
     drop(receiver);
     assert!(tab
         .recover_suppressed_terminal_for_navigation(client)

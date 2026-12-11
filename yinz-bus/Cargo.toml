@@ -10,6 +10,9 @@ workspace = true
 
 [features]
 native-update-test-support = []
+# Test-only sink senders and the empty bus built from them. Enable it only in dev-dependencies:
+# xtask's integration-test build must match the `--bin yinz` build's features.
+test-support = []
 
 [dependencies]
 yinz-config = { workspace = true }

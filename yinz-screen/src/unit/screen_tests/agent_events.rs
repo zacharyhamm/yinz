@@ -1440,7 +1440,7 @@ fn lifecycle_waits_for_all_requested_projects_and_cancels_pending_subscriptions(
 fn lifecycle_warp_preserves_turn_observation_without_migrating_subscribers() {
     for kind in ["claude", "codex", "agy", "muse", "pi"] {
         for completed in [false, true] {
-            let (mut source, source_messages, _) = setup(kind);
+            let (mut source, source_messages, _held) = setup(kind);
             report_kind(&mut source, kind, hook("SessionStart"));
             start(&mut source, &source_messages, EventSubscription::default());
             report_kind(&mut source, kind, hook("UserPromptSubmit"));
@@ -1449,7 +1449,7 @@ fn lifecycle_warp_preserves_turn_observation_without_migrating_subscribers() {
             }
             let handoff = source.capture_agent_tracking(PANE).unwrap();
             assert!(!handoff.events.turns.is_empty());
-            let (mut destination, messages, _) = setup(kind);
+            let (mut destination, messages, _held) = setup(kind);
             destination
                 .agents
                 .stage_transfer_identity(PANE, (Some(handoff.agent.clone()), Some(handoff)));
@@ -1476,7 +1476,7 @@ fn lifecycle_warp_preserves_turn_observation_without_migrating_subscribers() {
 
 #[test]
 fn lifecycle_identified_notification_gap_never_publishes_idle() {
-    let (mut screen, messages, _) = setup("claude");
+    let (mut screen, messages, _held) = setup("claude");
     report_kind(&mut screen, "claude", hook("SessionStart"));
     report_kind(&mut screen, "claude", hook("UserPromptSubmit"));
     start(&mut screen, &messages, Default::default());
@@ -1563,8 +1563,14 @@ fn set_controller_source(screen: &mut Screen, messages: &CapturedClientMessages,
     }));
 }
 
-fn guarded_controller(kind: &str) -> (Screen, CapturedClientMessages) {
-    let (mut screen, messages, _writes) = setup(kind);
+fn guarded_controller(
+    kind: &str,
+) -> (
+    Screen,
+    CapturedClientMessages,
+    Receiver<(PtyWriteInstruction, ErrorContext)>,
+) {
+    let (mut screen, messages, writes) = setup(kind);
     set_controller_source(&mut screen, &messages, PANE_REF);
     for name in ["SessionStart", "UserPromptSubmit"] {
         let mut event = hook(name);
@@ -1574,13 +1580,13 @@ fn guarded_controller(kind: &str) -> (Screen, CapturedClientMessages) {
         report_kind(&mut screen, kind, event);
     }
     start(&mut screen, &messages, Default::default());
-    (screen, messages)
+    (screen, messages, writes)
 }
 
 #[test]
 fn controller_ref_placement_resolves_on_the_launch_server() {
     use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
-    let (mut screen, messages) = guarded_controller("codex");
+    let (mut screen, messages, _writes) = guarded_controller("codex");
     for stack in [true, false] {
         let gate = yinz_bus::agent_launch::LaunchGate::new("test.controller".into(), false);
         let destination = screen
@@ -1623,7 +1629,7 @@ fn controller_ref_placement_resolves_on_the_launch_server() {
 
 #[test]
 fn capture_controller_requires_the_original_pane_ref_and_excludes_workers() {
-    let (mut screen, messages) = guarded_controller("codex");
+    let (mut screen, messages, _writes) = guarded_controller("codex");
     let request = AgentRequest::CaptureController {
         pane_ref: PANE_REF.into(),
         pane_id: PANE,
@@ -1657,7 +1663,7 @@ fn capture_controller_requires_the_original_pane_ref_and_excludes_workers() {
 
 #[test]
 fn capture_controller_replays_events_after_the_captured_turn_boundary() {
-    let (mut screen, messages, _) = setup("codex");
+    let (mut screen, messages, _held) = setup("codex");
     set_controller_source(&mut screen, &messages, PANE_REF);
     let request = AgentRequest::CaptureController {
         pane_ref: PANE_REF.into(),
@@ -1752,7 +1758,7 @@ fn question_request(
 #[test]
 fn notify_if_yielded_matching_controller_questions_deliver_once() {
     for kind in ["claude", "pi"] {
-        let (mut screen, messages) = guarded_controller(kind);
+        let (mut screen, messages, _writes) = guarded_controller(kind);
         let request = question_request(&mut screen, &messages, kind);
         if kind == "pi" {
             assert!(screen.agent_status_for_test().agent.detail.is_none());
@@ -1770,7 +1776,7 @@ fn notify_if_yielded_matching_controller_questions_deliver_once() {
 #[test]
 fn notify_if_yielded_question_survives_an_older_claude_stop() {
     for name in ["Stop", "StopFailure"] {
-        let (mut screen, messages) = guarded_controller("claude");
+        let (mut screen, messages, _writes) = guarded_controller("claude");
         let request = question_request(&mut screen, &messages, "claude");
         report_kind(
             &mut screen,
@@ -1793,7 +1799,7 @@ fn notify_if_yielded_question_survives_an_older_claude_stop() {
 
 #[test]
 fn notify_if_yielded_question_requires_fresh_evidence_after_eviction() {
-    let (mut screen, messages) = guarded_controller("claude");
+    let (mut screen, messages, _writes) = guarded_controller("claude");
     let request = question_request(&mut screen, &messages, "claude");
     screen.publish_agent_event(
         PANE,
@@ -1838,7 +1844,7 @@ fn notify_if_yielded_question_requires_fresh_evidence_after_eviction() {
 fn notify_if_yielded_rechecks_payload_loss_at_dispatch() {
     use yinz_types::agent::control::ControllerYield;
     for question in [false, true] {
-        let (mut screen, messages) = guarded_controller("pi");
+        let (mut screen, messages, _writes) = guarded_controller("pi");
         let stale = if question {
             question_request(&mut screen, &messages, "pi")
         } else {
@@ -1884,7 +1890,7 @@ fn notify_if_yielded_claude_permission_overlay_preserves_the_foreground_question
         claude_permissions::{Status, DETAIL},
         AgentWaitReason,
     };
-    let (mut screen, messages) = guarded_controller("claude");
+    let (mut screen, messages, _writes) = guarded_controller("claude");
     report_kind(
         &mut screen,
         "claude",
@@ -1906,7 +1912,7 @@ fn notify_if_yielded_claude_permission_overlay_preserves_the_foreground_question
 #[test]
 fn notify_if_yielded_worker_background_and_unidentified_questions_stay_silent_on_replay_and_live() {
     for source in ["worker", "notification", "unknown"] {
-        let (mut screen, messages) = guarded_controller("claude");
+        let (mut screen, messages, _writes) = guarded_controller("claude");
         let snapshot = start(&mut screen, &messages, Default::default());
         let cursor = snapshot.last().unwrap()["cursor"]
             .as_str()
@@ -1963,7 +1969,7 @@ fn notify_if_yielded_worker_background_and_unidentified_questions_stay_silent_on
 #[test]
 fn notify_if_yielded_rechecks_question_after_intervening_screen_updates() {
     for change in ["input", "permission", "replacement", "turn"] {
-        let (mut screen, messages) = guarded_controller("pi");
+        let (mut screen, messages, _writes) = guarded_controller("pi");
         let request = question_request(&mut screen, &messages, "pi");
         match change {
             "input" => {
@@ -2006,7 +2012,7 @@ fn notify_if_yielded_rechecks_question_after_intervening_screen_updates() {
 #[test]
 fn notify_if_yielded_idle_checks_pane_reference_instance_and_input_revision() {
     use yinz_types::agent::control::ControllerYield;
-    let (mut screen, messages) = guarded_controller("codex");
+    let (mut screen, messages, _writes) = guarded_controller("codex");
     report(&mut screen, hook("Stop"));
     let fence = closeout_snapshot(&mut screen, &messages);
     let revision = screen.agent_status_for_test().input_revision.unwrap();
@@ -2069,7 +2075,7 @@ fn notify_if_yielded_idle_checks_pane_reference_instance_and_input_revision() {
 fn notify_if_yielded_requires_recorded_success_even_when_idle() {
     use yinz_types::agent::control::ControllerYield;
     for name in ["Stop", "Interrupt", "StopFailure", "ElicitationResult"] {
-        let (mut screen, messages) = guarded_controller("pi");
+        let (mut screen, messages, _writes) = guarded_controller("pi");
         report_kind(
             &mut screen,
             "pi",
@@ -2107,7 +2113,7 @@ fn notify_if_yielded_requires_recorded_success_even_when_idle() {
 #[test]
 fn notify_if_yielded_expires_before_enqueue() {
     use yinz_types::agent::control::ControllerYield;
-    let (mut screen, messages) = guarded_controller("codex");
+    let (mut screen, messages, _writes) = guarded_controller("codex");
     let fence = closeout_snapshot(&mut screen, &messages);
     report(&mut screen, hook("Stop"));
     let mut request = notify_request(
@@ -2131,7 +2137,7 @@ fn notify_if_yielded_expires_before_enqueue() {
 #[test]
 fn notify_if_yielded_refuses_an_evicted_claude_completion() {
     use yinz_types::agent::control::ControllerYield;
-    let (mut screen, messages) = guarded_controller("claude");
+    let (mut screen, messages, _writes) = guarded_controller("claude");
     report_kind(
         &mut screen,
         "claude",
@@ -2172,7 +2178,7 @@ fn notify_if_yielded_refuses_an_evicted_claude_completion() {
 #[test]
 fn notify_if_yielded_completion_refuses_background_work() {
     use yinz_types::agent::control::ControllerYield;
-    let (mut screen, messages) = guarded_controller("claude");
+    let (mut screen, messages, _writes) = guarded_controller("claude");
     let fence = closeout_snapshot(&mut screen, &messages);
     let request = notify_request(
         &fence,

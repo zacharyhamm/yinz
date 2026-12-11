@@ -146,7 +146,7 @@ fn get_session_inventory_returns_bare_merged_and_fallback() {
             .send(BackgroundJob::Exit)
             .unwrap();
         background_jobs_main(
-            Bus::new(vec![rx], None, None, None, None, None, None, None).should_silently_fail(),
+            Bus::new(vec![rx], None, None, None, None, None, None, None).or_sink(),
             None,
             true,
         )

@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
 use yinz_bus::screen::ScreenInstruction;
-use yinz_bus::{channels::SenderWithContext, thread_bus::Bus, ServerInstruction};
+use yinz_bus::{
+    channels::SenderWithContext,
+    thread_bus::{Bus, ThreadSenders},
+    ServerInstruction,
+};
 use yinz_storage::data_access::DataAccess;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 use {
@@ -642,16 +646,20 @@ fn create_plugin_thread_with_services_and_update(
 
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     let to_plugin = SenderWithContext::new(to_plugin);
-    let (to_pty, _pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
-    let to_pty = SenderWithContext::new(to_pty);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty = ThreadSenders::sink()
+        .to_pty
+        .expect("sink senders are complete");
 
-    let (to_pty_writer, _pty_writer_receiver): ChannelWithContext<PtyWriteInstruction> =
-        channels::unbounded();
-    let to_pty_writer = SenderWithContext::new(to_pty_writer);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty_writer = ThreadSenders::sink()
+        .to_pty_writer
+        .expect("sink senders are complete");
 
-    let (to_background_jobs, _background_jobs_receiver): ChannelWithContext<BackgroundJob> =
-        channels::unbounded();
-    let to_background_jobs = SenderWithContext::new(to_background_jobs);
+    // Nothing reads this channel, so a sink drains it.
+    let to_background_jobs = ThreadSenders::sink()
+        .to_background_jobs
+        .expect("sink senders are complete");
 
     let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
@@ -663,7 +671,7 @@ fn create_plugin_thread_with_services_and_update(
         Some(&to_background_jobs),
         None,
     )
-    .should_silently_fail();
+    .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = repository_data_dir.unwrap_or_else(|| PathBuf::from(tempdir().unwrap().path()));
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
@@ -754,16 +762,20 @@ fn create_plugin_thread_with_server_receiver(
 
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     let to_plugin = SenderWithContext::new(to_plugin);
-    let (to_pty, _pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
-    let to_pty = SenderWithContext::new(to_pty);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty = ThreadSenders::sink()
+        .to_pty
+        .expect("sink senders are complete");
 
-    let (to_pty_writer, _pty_writer_receiver): ChannelWithContext<PtyWriteInstruction> =
-        channels::unbounded();
-    let to_pty_writer = SenderWithContext::new(to_pty_writer);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty_writer = ThreadSenders::sink()
+        .to_pty_writer
+        .expect("sink senders are complete");
 
-    let (to_background_jobs, _background_jobs_receiver): ChannelWithContext<BackgroundJob> =
-        channels::unbounded();
-    let to_background_jobs = SenderWithContext::new(to_background_jobs);
+    // Nothing reads this channel, so a sink drains it.
+    let to_background_jobs = ThreadSenders::sink()
+        .to_background_jobs
+        .expect("sink senders are complete");
 
     let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
@@ -775,7 +787,7 @@ fn create_plugin_thread_with_server_receiver(
         Some(&to_background_jobs),
         None,
     )
-    .should_silently_fail();
+    .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
@@ -855,9 +867,10 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
 ) -> PluginThreadHarnessWith<PtyInstruction> {
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
-    let (to_server, _server_receiver): ChannelWithContext<ServerInstruction> =
-        channels::bounded(50);
-    let to_server = SenderWithContext::new(to_server);
+    // Nothing reads this channel, so a sink drains it.
+    let to_server = ThreadSenders::sink()
+        .to_server
+        .expect("sink senders are complete");
 
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = channels::unbounded();
     let to_screen = SenderWithContext::new(to_screen);
@@ -867,13 +880,15 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
     let (to_pty, pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
     let to_pty = SenderWithContext::new(to_pty);
 
-    let (to_pty_writer, _pty_writer_receiver): ChannelWithContext<PtyWriteInstruction> =
-        channels::unbounded();
-    let to_pty_writer = SenderWithContext::new(to_pty_writer);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty_writer = ThreadSenders::sink()
+        .to_pty_writer
+        .expect("sink senders are complete");
 
-    let (to_background_jobs, _background_jobs_receiver): ChannelWithContext<BackgroundJob> =
-        channels::unbounded();
-    let to_background_jobs = SenderWithContext::new(to_background_jobs);
+    // Nothing reads this channel, so a sink drains it.
+    let to_background_jobs = ThreadSenders::sink()
+        .to_background_jobs
+        .expect("sink senders are complete");
 
     let mut plugin_bus = Bus::new(
         vec![plugin_receiver],
@@ -885,7 +900,7 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
         Some(&to_background_jobs),
         None,
     )
-    .should_silently_fail();
+    .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
@@ -947,21 +962,25 @@ fn create_plugin_thread_with_background_jobs_receiver(
 ) -> PluginThreadHarnessWith<BackgroundJob> {
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
-    let (to_server, _server_receiver): ChannelWithContext<ServerInstruction> =
-        channels::bounded(50);
-    let to_server = SenderWithContext::new(to_server);
+    // Nothing reads this channel, so a sink drains it.
+    let to_server = ThreadSenders::sink()
+        .to_server
+        .expect("sink senders are complete");
 
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = channels::unbounded();
     let to_screen = SenderWithContext::new(to_screen);
 
     let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
     let to_plugin = SenderWithContext::new(to_plugin);
-    let (to_pty, _pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
-    let to_pty = SenderWithContext::new(to_pty);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty = ThreadSenders::sink()
+        .to_pty
+        .expect("sink senders are complete");
 
-    let (to_pty_writer, _pty_writer_receiver): ChannelWithContext<PtyWriteInstruction> =
-        channels::unbounded();
-    let to_pty_writer = SenderWithContext::new(to_pty_writer);
+    // Nothing reads this channel, so a sink drains it.
+    let to_pty_writer = ThreadSenders::sink()
+        .to_pty_writer
+        .expect("sink senders are complete");
 
     let (to_background_jobs, background_jobs_receiver): ChannelWithContext<BackgroundJob> =
         channels::unbounded();
@@ -977,7 +996,7 @@ fn create_plugin_thread_with_background_jobs_receiver(
         Some(&to_background_jobs),
         None,
     )
-    .should_silently_fail();
+    .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
     let data_dir = PathBuf::from(tempdir().unwrap().path());
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();

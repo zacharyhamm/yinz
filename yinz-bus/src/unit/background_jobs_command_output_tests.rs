@@ -92,7 +92,7 @@ fn streaming_spawn_failure_returns_one_correlated_completion() {
         None,
         None,
     );
-    bus.senders.should_silently_fail = true;
+    bus.senders.sink_missing();
     let worker = std::thread::spawn(move || background_jobs_main(bus, None, true));
     let context = BTreeMap::from([("operation".to_owned(), "missing".to_owned())]);
     let directory = tempfile::tempdir().unwrap();
@@ -152,7 +152,7 @@ fn background_commands_use_current_session_and_preserve_explicit_overrides() {
         None,
         None,
     );
-    bus.senders.should_silently_fail = true;
+    bus.senders.sink_missing();
     let state = bus.senders.session.clone();
     let worker = std::thread::spawn(move || background_jobs_main(bus, None, true));
     for (session, override_name) in [
@@ -227,7 +227,7 @@ fn real_command_streams_before_exit_with_generation_and_drains_beyond_cap() {
         None,
         None,
     );
-    bus.senders.should_silently_fail = true;
+    bus.senders.sink_missing();
     let worker = std::thread::spawn(move || background_jobs_main(bus, None, true));
     let context = BTreeMap::from([("operation".into(), "live".into())]);
     jobs.send(BackgroundJob::RunCommand(

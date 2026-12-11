@@ -44,7 +44,7 @@ fn tab_group_toggle_reclaims_a_row_and_restores_declared_height() {
                 context: Some(crate::test_context()),
                 ..Default::default()
             }
-            .silently_fail_on_send();
+            .or_sink();
             senders.replace_to_plugin(SenderWithContext::new(sender));
             let mut tab = create_new_tab_with_senders(
                 Size {
@@ -180,7 +180,7 @@ fn tab_group_toggle_preserves_floating_fullscreen() {
             context: Some(crate::test_context()),
             ..Default::default()
         }
-        .silently_fail_on_send();
+        .or_sink();
         senders.replace_to_plugin(SenderWithContext::new(sender));
         let mut tab = create_new_tab_with_senders(
             Size {

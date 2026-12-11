@@ -21,7 +21,7 @@ fn quit_confirmation_depends_on_input_origin() {
             to_server: Some(SenderWithContext::new(server_tx)),
             ..Default::default()
         }
-        .silently_fail_on_send();
+        .or_sink();
         let receiver = std::thread::spawn(move || {
             let (routed_client, completion) = crossbeam::select! {
                 recv(screen_rx) -> instruction => {

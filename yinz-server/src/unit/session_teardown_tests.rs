@@ -15,7 +15,6 @@ fn session_with(
         context: Some(crate::test_context()),
         to_screen: Some(to_screen),
         to_plugin: Some(to_plugin),
-        should_silently_fail: false,
         ..Default::default()
     };
     SessionMetaData {
@@ -109,7 +108,7 @@ fn mouse_updates_reach_every_interactive_client_with_a_full_server_queue() {
         SenderWithContext::new(plugin_tx),
     );
     session.senders.to_server = Some(SenderWithContext::new(server_tx));
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let (done_tx, done_rx) = channels::bounded(1);
     let changes: Vec<(ClientId, Config)> = clients
         .iter()
@@ -160,7 +159,7 @@ fn terminal_notifications_exclude_noninteractive_clients_even_with_configuration
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let mut state = SessionState::new();
     let interactive = state.new_client().unwrap();
     let cli = state.new_client().unwrap();
@@ -367,7 +366,7 @@ fn a_departed_client_leaves_no_state_behind() {
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let state = Arc::new(RwLock::new(SessionState::new()));
     let (departed, attached) = {
         let mut state = state.write().unwrap();
@@ -449,7 +448,7 @@ fn late_instructions_for_a_departed_client_leave_nothing_behind() {
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let state = Arc::new(RwLock::new(SessionState::new()));
     let (departed, attached) = {
         let mut state = state.write().unwrap();
@@ -601,7 +600,7 @@ fn a_departed_clients_runtime_change_reaches_the_session_with_no_client_attached
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let state = Arc::new(RwLock::new(SessionState::new()));
     let departed = {
         let mut state = state.write().unwrap();
@@ -652,7 +651,7 @@ fn a_departed_clients_unsaved_rebind_reaches_the_session_with_no_client_attached
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let state = Arc::new(RwLock::new(SessionState::new()));
     let departed = {
         let mut state = state.write().unwrap();
@@ -715,7 +714,7 @@ fn a_departed_clients_failed_save_changes_nothing_while_another_client_is_attach
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     // A config directory that is a file: the managed fragment's folder cannot be made in it.
     let temp = tempfile::tempdir().unwrap();
     let not_a_directory = temp.path().join("config");
@@ -800,7 +799,7 @@ fn a_saved_config_reaches_the_threads_with_no_client_attached() {
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let state = Arc::new(RwLock::new(SessionState::new()));
     let detached = {
         let mut state = state.write().unwrap();
@@ -947,7 +946,7 @@ fn removing_a_watcher_forgets_its_state() {
         SenderWithContext::new(screen_tx),
         SenderWithContext::new(plugin_tx),
     );
-    session.senders.should_silently_fail = true;
+    session.senders.sink_missing();
     let state = Arc::new(RwLock::new(SessionState::new()));
     let watcher = state.write().unwrap().new_client().unwrap();
     session

@@ -456,6 +456,12 @@ impl ServerEnvironment for FakeInputOutput {
     }
 }
 
+/// Keep draining `receiver` on another thread once a test has read what it needed from it, so the
+/// screen and the tabs that copied its sender can go on sending on that channel.
+fn keep_draining<T: Send + 'static>(receiver: Receiver<(T, ErrorContext)>) {
+    std::thread::spawn(move || while receiver.recv().is_ok() {});
+}
+
 fn create_new_screen(
     size: Size,
     advanced_mouse_actions: bool,
@@ -470,13 +476,15 @@ fn create_new_screen_with_kitty_graphics(
     mouse_hover_effects: bool,
     support_kitty_graphics_protocol: bool,
 ) -> Screen {
-    let (screen, _tty_stdin_bytes, _server_receiver) = create_new_screen_with_capture(
+    let (mut screen, _tty_stdin_bytes, _server_receiver) = create_new_screen_with_capture(
         size,
         advanced_mouse_actions,
         mouse_hover_effects,
         support_kitty_graphics_protocol,
         true,
     );
+    // Nothing reads what this screen sends the server, so drain it rather than refuse it.
+    screen.core.bus.senders.to_server = ThreadSenders::sink().to_server;
     screen
 }
 
@@ -623,6 +631,8 @@ struct MockScreen {
     default_layout: Box<Layout>,
     advanced_mouse_actions: bool,
     last_opened_tab_index: Option<TabId>,
+    /// One receiver per screen thread `run` started, disconnected once that thread returns.
+    screen_exits: Vec<Receiver<()>>,
 }
 
 impl MockScreen {
@@ -646,7 +656,7 @@ impl MockScreen {
             Some(&self.to_background_jobs.clone()),
             Some(Box::new(self.os_input.clone())),
         )
-        .should_silently_fail();
+        .or_sink();
         screen_bus.senders.context = Some(test_context());
         screen_bus.senders.session_checkpoint =
             std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
@@ -656,9 +666,12 @@ impl MockScreen {
         let debug = false;
         let config_file_path = self.session_metadata.config_file_path.clone();
         let config_dir = self.session_metadata.config_dir.clone();
+        let (screen_exited, screen_exit) = channels::bounded::<()>(0);
+        self.screen_exits.push(screen_exit);
         let screen_thread = std::thread::Builder::new()
             .name("screen_thread".to_string())
             .spawn(move || {
+                let _screen_exited = screen_exited;
                 screen_thread_main(
                     None,
                     screen_bus,
@@ -753,7 +766,7 @@ impl MockScreen {
             Some(&self.to_background_jobs.clone()),
             Some(Box::new(self.os_input.clone())),
         )
-        .should_silently_fail();
+        .or_sink();
         screen_bus.senders.context = Some(test_context());
         screen_bus.senders.session_checkpoint =
             std::sync::Arc::new(yinz_bus::background_jobs::SessionCheckpointWriter::new(
@@ -763,9 +776,12 @@ impl MockScreen {
         let debug = false;
         let config_file_path = self.session_metadata.config_file_path.clone();
         let config_dir = self.session_metadata.config_dir.clone();
+        let (screen_exited, screen_exit) = channels::bounded::<()>(0);
+        self.screen_exits.push(screen_exit);
         let screen_thread = std::thread::Builder::new()
             .name("screen_thread".to_string())
             .spawn(move || {
+                let _screen_exited = screen_exited;
                 screen_thread_main(
                     None,
                     screen_bus,
@@ -962,7 +978,17 @@ impl MockScreen {
     /// exited has already done what the Exit message would have asked of it, and its `join` below
     /// is the real check.
     pub fn teardown(&mut self, threads: Vec<std::thread::JoinHandle<()>>) {
-        self.session_metadata.senders.exit_threads(|| {}, || {});
+        // As in production, the other threads are told to exit only once the screen has
+        // finished: it can still send to them while it handles its own `Exit`.
+        let screen_exits = std::mem::take(&mut self.screen_exits);
+        self.session_metadata.senders.exit_threads(
+            || {
+                for exit in screen_exits {
+                    let _ = exit.recv_timeout(std::time::Duration::from_secs(60));
+                }
+            },
+            || {},
+        );
         let _ = self.to_server.send(ServerInstruction::KillSession);
         for thread in threads {
             if let Err(panic) = thread.join() {
@@ -1024,8 +1050,8 @@ impl MockScreen {
                 ),
                 session_ownership: None,
                 context: Some(test_context()),
-                should_silently_fail: true,
-            },
+            }
+            .or_sink(),
             config_file_path: None,
             config_dir: None,
         };
@@ -1047,20 +1073,16 @@ impl MockScreen {
                 let to_screen = to_screen.clone();
                 let render_delivery = render_delivery.clone();
                 let received_background_jobs = received_background_jobs.clone();
-                move || loop {
-                    let (event, _err_ctx) = background_jobs_receiver
-                        .recv()
-                        .expect("failed to receive event on channel");
-                    received_background_jobs.lock().push(event.clone());
-                    match event {
-                        BackgroundJob::RenderToClients => {
+                // Like the real background-jobs thread, this one outlives the screen: it keeps
+                // receiving after `Exit` until every sender has dropped, because `teardown` does
+                // not wait for the screen before telling every thread to exit.
+                move || {
+                    while let Ok((event, _err_ctx)) = background_jobs_receiver.recv() {
+                        received_background_jobs.lock().push(event.clone());
+                        if let BackgroundJob::RenderToClients = event {
                             let _delivery = render_delivery.lock().unwrap();
                             let _ = to_screen.send(ScreenInstruction::RenderToClients);
-                        },
-                        BackgroundJob::Exit => {
-                            break;
-                        },
-                        _ => {},
+                        }
                     }
                 }
             })
@@ -1086,6 +1108,7 @@ impl MockScreen {
             config_options,
             session_metadata,
             last_opened_tab_index: None,
+            screen_exits: Vec::new(),
             config,
             default_layout: Box::new(Layout::default()),
             advanced_mouse_actions: true,
@@ -1874,7 +1897,8 @@ fn adopted_pane_placement_target(
     placement: yinz_types::data::WarpPlacement,
     client_id: ClientId,
 ) -> ClientTabIndexOrPaneId {
-    let (_, _, target) = adopted_pane_new_pane(screen, placement, client_id, RunCommand::default());
+    let (_held1, _held2, target) =
+        adopted_pane_new_pane(screen, placement, client_id, RunCommand::default());
     target
 }
 

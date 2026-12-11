@@ -1253,7 +1253,7 @@ async fn the_web_request_arm_supersedes_and_cancels_through_the_bus() {
         Some(&to_jobs),
         None,
     )
-    .should_silently_fail();
+    .or_sink();
     let main = std::thread::spawn(move || background_jobs_main(bus, None, true));
     let request = |url: &str, stream_id: &str| {
         BackgroundJob::WebRequest(

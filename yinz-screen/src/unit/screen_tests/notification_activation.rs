@@ -187,7 +187,7 @@ fn assert_parked_notification_activation(arriving_rows: usize) {
 fn notification_return_cross_tab_publishes_final_scroll_mode() {
     for origin_scrolled in [false, true] {
         for initial_mode in [InputMode::Normal, InputMode::Scroll, InputMode::Tab] {
-            let (mut screen, client, _, now) = setup();
+            let (mut screen, client, _held, now) = setup();
             let origin_tab = TabId::new(0);
             let origin = PaneId::Terminal(TerminalId::new(1));
             let remembered = PaneId::Terminal(TerminalId::new(2));
@@ -254,7 +254,7 @@ fn notification_return_cross_tab_publishes_final_scroll_mode() {
 
 #[test]
 fn cross_tab_notification_focus_publishes_shared_layer_changes_for_a_destination_viewer() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let other = ClientId::new(2);
     let origin = PaneId::Terminal(TerminalId::new(1));
     let target = PaneId::Terminal(TerminalId::new(2));
@@ -298,7 +298,7 @@ fn cross_tab_notification_focus_publishes_shared_layer_changes_for_a_destination
 
 #[test]
 fn notification_return_uses_actual_focus_when_the_target_cannot_take_it() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let first = PaneId::Terminal(TerminalId::new(1));
     let second = PaneId::Terminal(TerminalId::new(2));
     let modal = PaneId::Terminal(TerminalId::new(3));
@@ -357,7 +357,7 @@ fn notification_return_uses_actual_focus_when_the_target_cannot_take_it() {
 
 #[test]
 fn notification_return_slots_are_isolated_and_cleared_when_leaving_interactive_use() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let other = ClientId::new(2);
     let first = PaneId::Terminal(TerminalId::new(1));
     let second = PaneId::Terminal(TerminalId::new(2));
@@ -432,7 +432,7 @@ fn notification_return_slots_are_isolated_and_cleared_when_leaving_interactive_u
 
 #[test]
 fn notification_return_follows_an_origin_moved_to_another_group_and_can_repeat() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let origin = PaneId::Terminal(TerminalId::new(4));
     let target = PaneId::Terminal(TerminalId::new(2));
     let new_home = TabId::new(2);
@@ -470,7 +470,7 @@ fn notification_return_follows_an_origin_moved_to_another_group_and_can_repeat()
 
 #[test]
 fn notification_return_leaves_unavailable_panes_in_place() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let origin = PaneId::Terminal(TerminalId::new(3));
     let target = PaneId::Terminal(TerminalId::new(2));
     let origin_tab = TabId::new(0);
@@ -818,7 +818,7 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
 
 #[test]
 fn notification_return_retry_cue_refreshes_expires_and_clears_after_success() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let tab = TabId::new(0);
     let pending = TabId::new(1);
     let origin = PaneId::Terminal(TerminalId::new(1));
@@ -1167,7 +1167,7 @@ fn pending_activation_consumes_newest_first_across_clients_during_exit() {
 
 #[test]
 fn expired_callbacks_and_pane_targets_remain_pending_but_information_does_not() {
-    let (mut screen, client, _, now) = setup();
+    let (mut screen, client, _held, now) = setup();
     let (tx, rx) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
     for (text, pane) in [
@@ -1354,7 +1354,7 @@ fn footer_geometry_agrees_for_render_damage_cursor_and_click_for_each_client() {
 
 #[test]
 fn mode_change_repairs_cells_uncovered_by_footer() {
-    let (mut screen, client, _, _) = setup();
+    let (mut screen, client, _held1, _held2) = setup();
     let receiver = screen_wired_to_server(&mut screen);
     let mut grid = grid_for_render_snapshot(screen.surface_size());
     assert!(render_frame_into(&mut screen, &receiver, client, &mut grid).contains("to activate"));
