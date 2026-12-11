@@ -1412,9 +1412,16 @@ keybinds { normal { bind "Ctrl Alt p" { ToggleCommandPalette; }; }; }
     };
     step(b"", &[CONTENT]);
     step(b"\x1b[112;7u", &["Do · Project:"]);
-    step("Switch session…".as_bytes(), &["Switch session…"]);
+    // The query can render before the session provider supplies a selected row.
+    step(
+        "Switch session…".as_bytes(),
+        &["> Switch session…", "› Switch session…"],
+    );
     step(b"\r", &["Local / restored", "Saved"]);
-    step(NAME.as_bytes(), &[NAME]);
+    step(
+        NAME.as_bytes(),
+        &["> restored", "› Local / restored", "Saved"],
+    );
     step(b"\r", &["Waiting to run"]);
     assert_eq!(calls(&f, "saved"), 0);
     step(b"\r", &[MARKER]);

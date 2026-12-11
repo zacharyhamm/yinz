@@ -2827,7 +2827,7 @@ fn picker_request_non_utf8_cwd_keeps_guest_error() {
     let cwd = root
         .path()
         .join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
-    std::fs::create_dir(&cwd).unwrap();
+    // Only the PTY reply needs the native bytes. APFS rejects this directory name.
     let wire = json!({"Pick":"Request"});
     let mut plugin = guest(&wire, PermissionType::ReadApplicationState);
     finder_request(&cwd, |request| {
@@ -2919,7 +2919,10 @@ fn kill_sessions_replies_true_after_acknowledgment() {
                         Err(e) => panic!("{e}"),
                     }
                 };
+                // macOS can inherit the listener's nonblocking mode on accept.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.set_write_timeout(Some(WAIT)).unwrap();
                 let mut len = [0; 4];
                 stream.read_exact(&mut len).unwrap();
                 let mut payload = vec![0; u32::from_le_bytes(len) as usize];
