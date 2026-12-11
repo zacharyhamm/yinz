@@ -291,6 +291,19 @@ fn resolved_yinz_config_graph_is_engine_free() {
 }
 
 #[test]
+fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    let root = "yinz-plugin-protocol";
+    let tree = dependency_tree_command(&sh, &cargo, root, "normal,build,dev")
+        .read()
+        .context("Failed to resolve the yinz-plugin-protocol dependency graph")
+        .unwrap();
+    validate_resolved_graph(root, &tree, "engine-free dependency graph", ENGINES).unwrap();
+}
+
+#[test]
 fn plugin_graph_matches_exact_package_names() {
     let root = "yinz-tile-markdown";
     let clean = "yinz-tile-markdown v1.0.0 (/repo)\nyinz-tile v1.0.0\ntokio-util v0.7.0\nnix-extra v1.0.0\n";

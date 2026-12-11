@@ -113,6 +113,16 @@ Applied in [Runners](#runners).
 `serde_json::Value`. Steel and the host handle the actor envelope around that
 command. These positions use compact markers for Steel bytevectors.
 
+**Implemented (#503)** · The typed command encoder in #458 calls
+`yinz_plugin_protocol::validate_command_native_metadata(&command)?` before it
+constructs a wire `Value`. The validator borrows the command and reports native
+attachment generations and Warp handoff metadata that the wire would drop, with
+a path to the offending field. Numeric client selectors and ordinary plugin
+origin metadata retain their existing wire shapes. `SetContextMenu` request
+actions are validated even when the item is disabled or a separator. The
+encoder owns `Value` construction, scalar finiteness and byte budgets. The host
+continues to resolve selectors and enforce permissions.
+
 | Command | Compact positions |
 |---|---|
 | `Write`, `FsWrite`, `WriteToPaneId`, `WebRequest` | `Write`, `FsWrite.contents`, `WriteToPaneId[0]`, `WebRequest[3]` |
@@ -832,6 +842,7 @@ owning issue.
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
 | Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |
+| Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before #458 constructs a value | #503 | **Implemented** |
 | Typed command encoding | `yinz-plugin-types/src/data.rs` and existing serde adapters | Add a typed encoder that matches the command decoder wire | #458 | **Decision** |
 | Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Replaced by typed replies | #398 | **Decision** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
