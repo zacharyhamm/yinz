@@ -1,4 +1,8 @@
 use super::*;
+use yinz_types::data::CommandType;
+fn project(kind: CommandType, reply: Result<TypedReply>) -> crate::response::DecodedResponse {
+    crate::response::granted(&kind, reply.unwrap()).unwrap()
+}
 use yinz_types::data::{SessionInfo, SessionListSnapshot};
 
 #[test]
@@ -36,13 +40,19 @@ fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {
     let invalid = pane_with_cwd(OsStr::from_bytes(b"/work/\xff"));
     let valid = pane_with_cwd(OsStr::new("/work/λ"));
     assert_eq!(
-        pane_info_reply(Some(invalid.clone()))
-            .unwrap()
-            .expect_json(),
+        project(
+            CommandType::GetPaneInfo,
+            pane_info_reply(Some(invalid.clone()))
+        )
+        .expect_json(),
         serde_json::Value::Null
     );
     assert_eq!(
-        pane_info_reply(Some(valid.clone())).unwrap().expect_json(),
+        project(
+            CommandType::GetPaneInfo,
+            pane_info_reply(Some(valid.clone()))
+        )
+        .expect_json(),
         serde_json::json!(valid)
     );
 
@@ -54,11 +64,13 @@ fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {
     let mut peer = SessionInfo::new("peer".into());
     peer.panes.panes.insert(TabPosition::new(0), vec![valid]);
     let expected = serde_json::json!({"live_sessions": [peer], "resurrectable_sessions": []});
-    let reply = session_list_reply(SessionListSnapshot {
-        live_sessions: vec![affected, peer],
-        ..Default::default()
-    })
-    .unwrap()
+    let reply = project(
+        CommandType::GetSessionList,
+        session_list_reply(SessionListSnapshot {
+            live_sessions: vec![affected, peer],
+            ..Default::default()
+        }),
+    )
     .expect_json();
     assert_eq!(reply, expected);
 }
@@ -76,11 +88,13 @@ fn session_list_projects_each_age_independently_and_skips_unrepresentable_peers(
         });
         live_sessions.push(invalid);
     }
-    let reply = session_list_reply(SessionListSnapshot {
-        live_sessions,
-        resurrectable_sessions: vec![("dead".into(), Duration::new(41, 999))],
-    })
-    .unwrap()
+    let reply = project(
+        CommandType::GetSessionList,
+        session_list_reply(SessionListSnapshot {
+            live_sessions,
+            resurrectable_sessions: vec![("dead".into(), Duration::new(41, 999))],
+        }),
+    )
     .expect_json();
     assert_eq!(reply["live_sessions"].as_array().unwrap().len(), 1);
     assert_eq!(reply["live_sessions"][0]["name"], "live");

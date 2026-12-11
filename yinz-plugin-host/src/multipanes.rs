@@ -2,13 +2,13 @@
 //! a process; the existing launch paths then replace or start those slots in place.
 use super::pane_creation::{run_command_action, run_command_in_pane};
 use crate::plugin_map::PluginEnv;
-use crate::response::{value, DecodedResponse};
 use crate::{PaneId, PluginInstruction};
 use std::collections::BTreeMap;
 use tokio::sync::oneshot;
 use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_plugin_protocol::TypedReply;
 use yinz_routing::wait_for_action_completion;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{NewPanePlacement, PluginCommand};
@@ -189,10 +189,15 @@ fn create(env: &PluginEnv, request: CreateMultipane) -> Result<Option<MultipaneI
     }
     screen(env, MultipaneOperation::Get(info.id))
 }
-pub(super) fn dispatch(env: &mut PluginEnv, command: PluginCommand) -> Result<DecodedResponse> {
+pub(super) fn dispatch(env: &mut PluginEnv, command: PluginCommand) -> Result<TypedReply> {
     let result = match command {
         PluginCommand::CreateMultipane(request) => create(env, request),
-        PluginCommand::UpdateMultipane(request) => screen(env, MultipaneOperation::Update(request)),
+        PluginCommand::UpdateMultipane(request) => {
+            return screen(env, MultipaneOperation::Update(request))
+                .map_err(|error| anyhow!(error.to_string()))?
+                .map(TypedReply::Multipane)
+                .context("multipane not found")
+        },
         PluginCommand::ReplaceMultipaneChild(request) => (|| {
             validate_launch(env, &request.child)?;
             if request.slot >= 2 {
@@ -218,5 +223,7 @@ pub(super) fn dispatch(env: &mut PluginEnv, command: PluginCommand) -> Result<De
         _ => return Err(anyhow!("not a multipane command")),
     }
     .map_err(|error| error.to_string());
-    value(result.map_err(anyhow::Error::msg)?)
+    result
+        .map(TypedReply::NullableMultipane)
+        .map_err(anyhow::Error::msg)
 }

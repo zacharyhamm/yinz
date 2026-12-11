@@ -217,6 +217,7 @@ fn steel_pane_sequence_reuses_one_host_pane_and_cancels_its_child() {
       (define sequence (yinz-pane-sequence (hash "steps" (list (hash "path" "first" "stdin" "first-ready") (hash "path" "second" "stdin" "second-ready")))))
       (yinz-then (hash-ref sequence "done") (lambda (result)
         (unless (and (equal? (hash-ref result "status") "success") (equal? (hash-ref result "exitCodes") '(0 0))) (error "sequence result"))
+        (define actual-pane ((hash-ref sequence "paneId")))
         (set! state "sequence success") (yinz-request-render)
         (define cancelled (yinz-pane-sequence (hash "steps" (list (hash "path" "cancel" "stdin" "cancel-ready")) "killGraceMs" 0)))
         (define started (yinz-wait-for-event "CommandPaneOpened" (lambda (payload) (= (car payload) (hash-ref ((hash-ref cancelled "paneId")) "Terminal")))))
@@ -224,7 +225,7 @@ fn steel_pane_sequence_reuses_one_host_pane_and_cancels_its_child() {
           ((hash-ref cancelled "cancel")) ((hash-ref cancelled "cancel"))
           (yinz-then (hash-ref cancelled "done") (lambda (stopped)
             (unless (equal? (hash-ref stopped "status") "cancelled") (error "cancel result"))
-            (set! state "sequence and cancellation verified") (yinz-request-render))))))))))
+            (set! state (string-append "sequence and cancellation verified " (yinz-json-string actual-pane))) (yinz-request-render))))))))))
 (define (render rows columns) state)
 "#).unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
@@ -255,6 +256,10 @@ fn steel_pane_sequence_reuses_one_host_pane_and_cancels_its_child() {
     yinz.wait_until("sequence and cancellation finish", |screen| {
         screen.contains("sequence and cancellation verified")
     });
+    assert!(yinz.snapshot().contains(&format!(
+        r#"verified {{"Terminal":{}}}"#,
+        pane.terminal_id()
+    )));
     assert!(cancelled.is_exited());
     yinz.quit();
 }
@@ -1218,4 +1223,123 @@ fn steel_palette_completion_notifies_above_its_result_view() {
         grid.contains("Report saved successfully") && grid.contains("Report contents")
     });
     yinz.quit();
+}
+
+fn live_new_tab(kind: &str, permission: &str) {
+    use serde_json::json;
+    use yinz_types::data::{PaneId, PaneListEntry};
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target.scm");
+    fs::write(
+        &target,
+        r#"(yinz-declare-pane) (define (render rows columns) "NEW TARGET READY")"#,
+    )
+    .unwrap();
+    let command = match kind {
+        "OpenCommandPaneInNewTab" => json!({(kind):[{"path":"/usr/bin/true"},{}]}),
+        "OpenEditorPaneInNewTab" => json!({(kind):[{"path":"/host/notes.txt"},{}]}),
+        "OpenPluginPaneInNewTab" => {
+            json!({(kind):{"plugin_url":format!("file:{}",target.display()),"configuration":{},"context":{}}})
+        },
+        _ => unreachable!(),
+    };
+    let source = root.path().join("opener.scm");
+    fs::write(&source,format!(r#"
+(yinz-declare-pane)
+(define command (yinz-json-parse {}))
+(define (load configuration)
+  (define refusal (with-handler (lambda (failure) (error-object-message failure)) (yinz-command command)))
+  (yinz-then (yinz-wait-for-permissions '("{permission}" "ChangeApplicationState"))
+    (lambda (_)
+      (define own (hash "Plugin" (hash-ref (yinz-command "GetPluginIds") "plugin_id")))
+      (define reply (yinz-command command))
+      (yinz-set-pane-metadata! own "test.launch" (list refusal reply)))))
+(define (render rows columns) "opener")
+"#,json!(command.to_string()))).unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(root.path().to_owned())
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{ tab {{ pane {{ plugin location=\"file:{}\"; }}; }}; }}",
+            source.display()
+        )))
+        .start();
+    let inventory = || {
+        let (status, raw) = session.run_cli_action_reporting(CliAction::ListPanes {
+            tab: true,
+            command: false,
+            state: true,
+            geometry: false,
+            all: true,
+            json: true,
+        });
+        assert_eq!(status, 0, "{raw}");
+        serde_json::from_str::<Vec<PaneListEntry>>(&raw).unwrap()
+    };
+    session.wait_until("launch permissions", |s| s.contains("Plugin permissions"));
+    let initial = inventory();
+    assert_eq!(initial.len(), 1);
+    session.send_stdin(b"\t\r");
+    let pty = if kind == "OpenPluginPaneInNewTab" {
+        session.wait_until("loaded plugin in new tab", |s| {
+            s.contains("NEW TARGET READY")
+        });
+        None
+    } else {
+        let pane = session.expect_pty_spawn();
+        if kind == "OpenCommandPaneInNewTab" {
+            pane.wait_for_command("/usr/bin/true");
+        } else {
+            assert!(
+                matches!(pane.terminal_action(),Some(yinz_types::input::command::TerminalAction::OpenFile(file)) if file.path.ends_with("notes.txt"))
+            );
+        }
+        Some(pane)
+    };
+    // The new tab owns focus. Observe the original caller via correlated CLI
+    // snapshots so this doesn't depend on it receiving another render.
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        let panes = inventory();
+        let caller = panes
+            .iter()
+            .find(|p| p.pane_info.id == initial[0].pane_info.id)
+            .unwrap();
+        if let Some(outcome) = caller.pane_info.metadata.get("test.launch") {
+            assert_eq!(panes.len(), 2);
+            let created = panes.iter().find(|p| p.tab_id != caller.tab_id).unwrap();
+            let pane_id = if let Some(handle) = &pty {
+                assert_eq!(created.pane_info.id, PaneId::Terminal(handle.terminal_id()));
+                json!({"Terminal":handle.terminal_id()})
+            } else {
+                let PaneId::Plugin(id) = created.pane_info.id else {
+                    panic!()
+                };
+                json!({"Plugin":id})
+            };
+            assert_eq!(
+                *outcome,
+                json!([format!("'{kind}' requires '{permission}'; request it with RequestPluginPermissions"),{"pane_id":pane_id,"tab_id":created.tab_id}])
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing launch outcome: {panes:?}"
+        );
+    }
+    session.quit();
+}
+
+#[test]
+fn steel_command_new_tab_returns_created_terminal_and_tab() {
+    live_new_tab("OpenCommandPaneInNewTab", "RunCommands");
+}
+#[test]
+fn steel_plugin_new_tab_returns_created_plugin_and_tab() {
+    live_new_tab("OpenPluginPaneInNewTab", "OpenTerminalsOrPlugins");
+}
+#[test]
+fn steel_editor_new_tab_returns_created_terminal_and_tab() {
+    live_new_tab("OpenEditorPaneInNewTab", "OpenFiles");
 }

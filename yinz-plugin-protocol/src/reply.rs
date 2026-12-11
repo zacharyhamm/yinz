@@ -42,17 +42,40 @@ impl SuccessReply {
     }
 }
 
+fn check_model(kind: &CommandType, reply: &TypedReply) -> Result<()> {
+    let expected = reply_model(kind);
+    anyhow::ensure!(
+        expected == reply.model(),
+        "expected {expected:?}, got {:?}",
+        reply.model()
+    );
+    Ok(())
+}
+
+/// Project an already-authorized native producer result. Unlike SDK inputs these
+/// have already undergone the command's own projection and may follow effects.
+/// Preserve the host's original serde diagnostics and compact byte budgets.
+pub fn encode_host_reply(kind: &CommandType, reply: TypedReply) -> Result<Value> {
+    check_model(kind, &reply)?;
+    reply.encode(kind, Projection::Host)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Projection {
+    Host,
+    Sdk,
+}
+
 /// Encode a bare granted success using the command-selected SDK model.
 pub fn encode_typed_reply(kind: &CommandType, reply: TypedReply) -> Result<Value> {
-    (|| {
-        anyhow::ensure!(
-            reply_model(kind) == reply.model(),
-            "expected {:?}, got {:?}",
-            reply_model(kind),
-            reply.model()
-        );
+    (|| -> Result<_> {
+        check_model(kind, &reply)?;
         validate(&reply)?;
-        reply.encode(kind)
+        // Byte-budget and slot errors take precedence over nonfinite values.
+        let finite_reals = validate_finite_reals(&reply);
+        let wire = reply.encode(kind, Projection::Sdk)?;
+        finite_reals?;
+        Ok(wire)
     })()
     .with_context(|| format!("encoding {kind} success reply"))
 }
@@ -67,9 +90,11 @@ pub fn decode_typed_reply(kind: &CommandType, value: Value) -> Result<TypedReply
     .with_context(|| format!("decoding {kind} success reply"))
 }
 
-pub(crate) fn encode_typed_bytes(kind: &CommandType, reply: TypedReply) -> Result<Value> {
-    // The existing writer owns byte-budget and slot error precedence.
-    let finite_reals = validate_finite_reals(&reply);
+pub(crate) fn encode_typed_bytes(
+    kind: &CommandType,
+    reply: TypedReply,
+    projection: Projection,
+) -> Result<Value> {
     let reply = match reply {
         TypedReply::FsRead(bytes) => SuccessReply::FsRead(bytes),
         TypedReply::DataFetch(rows) => SuccessReply::DataFetch(rows),
@@ -78,9 +103,10 @@ pub(crate) fn encode_typed_bytes(kind: &CommandType, reply: TypedReply) -> Resul
         TypedReply::GitProbe(probe) => SuccessReply::GetPaneGitProbe(probe),
         _ => unreachable!("selected reply has no byte projection"),
     };
-    let wire = encode(kind, reply)?;
-    finite_reals?;
-    Ok(wire)
+    match projection {
+        Projection::Host => encode_reply(kind, reply),
+        Projection::Sdk => encode(kind, reply),
+    }
 }
 
 pub(crate) fn decode_typed_bytes(kind: &CommandType, value: Value) -> Result<TypedReply> {

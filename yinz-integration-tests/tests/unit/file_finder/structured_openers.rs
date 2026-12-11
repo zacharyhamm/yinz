@@ -96,6 +96,7 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         r#"{"pdf":{"plugin":"reader"}}"#,
         &format!("reader location={url:?} {{ fit \"width\"; }}"),
     );
+    assert!(!panes(&yinz).iter().any(|pane| is_reader(pane, &url)));
     let chosen = "/tmp/a '雪,\"#?%2C.pdf";
     let (finder, selection) = open_finder(&yinz);
     // The driver declares no pane and runs headless; its plugin id names its selection file.
@@ -113,6 +114,13 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         g.contains("Plugin permissions")
     });
     assert_retired(&yinz, &finder, &selection);
+    let pending: Vec<_> = panes(&yinz)
+        .into_iter()
+        .filter(|pane| is_reader(pane, &url))
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].pane_info.focus.is_floating);
+    assert!(matches!(pending[0].pane_info.id, PaneId::Plugin(_)));
     yinz.send_stdin(b"\t\r");
     yinz.wait_until(
         "reader receives exact raw path after permission grant",
@@ -122,6 +130,7 @@ fn plugin_handoff_survives_permissions_and_reuses_hidden_reader() {
         .into_iter()
         .find(|p| is_reader(p, &url))
         .unwrap();
+    assert_eq!(reader.pane_info.id, pending[0].pane_info.id);
     assert!(
         reader.pane_info.focus.is_focused
             && reader.pane_info.focus.is_floating
@@ -299,12 +308,11 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
     yinz.quit();
 }
 
-#[test]
-fn alias_settings_narrow_reuse_and_lowest_matching_id_wins() {
+fn warm_readers() -> (tempfile::TempDir, String, TestSession, Vec<PaneId>) {
     let root = tempfile::tempdir().unwrap();
     let url = receiver(root.path());
     let json = serde_json::json!({"pdf":{"plugin":"reader"},"txt":{"plugin":url}}).to_string();
-    let mut yinz = session(
+    let yinz = session(
         &json,
         &format!("reader location={url:?} {{ fit \"width\"; }}"),
     );
@@ -345,6 +353,12 @@ fn alias_settings_narrow_reuse_and_lowest_matching_id_wins() {
                 .unwrap(),
         );
     }
+    (root, url, yinz, ids)
+}
+
+#[test]
+fn alias_settings_narrow_reuse_and_lowest_matching_id_wins() {
+    let (_root, url, mut yinz, ids) = warm_readers();
     for (path, expected, fit) in [
         ("/tmp/alias.pdf", ids[1], "width"),
         ("/tmp/any.txt", ids[0], "height"),
@@ -454,4 +468,78 @@ fn message_only_missing_reader_fails_without_a_cold_launch() {
     assert_retired(&yinz, &finder, &selection);
     assert!(panes(&yinz).iter().all(|pane| !is_reader(pane, &url)));
     yinz.quit();
+}
+
+fn live_url_lookup(configured: bool) {
+    let (root, url, mut yinz, ids) = warm_readers();
+    let numeric: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let PaneId::Plugin(id) = id else { panic!() };
+            id.get()
+        })
+        .collect();
+    let query = root.path().join("query.scm");
+    let missing = url::Url::from_file_path(root.path().join("absent.scm")).unwrap();
+    let queries = if configured {
+        r#"(list (configured url (hash "fit" "width")) (configured url (hash "fit" "other")) (configured url (hash)))"#
+    } else {
+        r#"(list (lookup url) (lookup absent))"#
+    };
+    std::fs::write(&query,format!(r#"
+(yinz-declare-pane)
+(define state "waiting")
+(define url {url:?})
+(define absent "{missing}")
+(define (lookup u) (yinz-command (hash "GetPluginIdsForUrl" u)))
+(define (configured u c) (yinz-command (hash "GetPluginIdsForUrlWithConfiguration" (hash "url" u "configuration" c))))
+(define (load config)
+  (yinz-then (yinz-wait-for-permissions '("ReadApplicationState"))
+    (lambda (_) (set! state (string-append "IDS=" (yinz-json-string {queries}) "!")) (yinz-request-render))))
+(define (render rows cols) state)"#)).unwrap();
+    assert_eq!(
+        yinz.run_cli_action(CliAction::LaunchPlugin {
+            floating: true,
+            in_place: false,
+            close_replaced_pane: false,
+            url: url::Url::from_file_path(query).unwrap().to_string(),
+            configuration: None,
+            configuration_json: None,
+            skip_plugin_cache: false,
+            no_focus: false,
+            tab_id: None,
+        }),
+        0
+    );
+    yinz.wait_until("query permission", |s| s.contains("Plugin permissions"));
+    yinz.send_stdin(b"\t\r");
+    let screen = yinz.wait_until("raw URL matches", |s| s.contains("IDS=") && s.contains("!"));
+    let wire = screen
+        .text
+        .split_once("IDS=")
+        .unwrap()
+        .1
+        .split_once('!')
+        .unwrap()
+        .0;
+    let mut actual: Vec<Vec<u32>> = serde_json::from_str(wire).unwrap();
+    let mut expected = if configured {
+        vec![numeric[1..].to_vec(), vec![], numeric]
+    } else {
+        vec![numeric, vec![]]
+    };
+    for ids in actual.iter_mut().chain(&mut expected) {
+        ids.sort_unstable();
+    }
+    assert_eq!(actual, expected);
+    yinz.quit();
+}
+
+#[test]
+fn live_url_lookup_returns_all_matching_plugin_ids() {
+    live_url_lookup(false)
+}
+#[test]
+fn live_configured_url_lookup_returns_only_matching_plugin_ids() {
+    live_url_lookup(true)
 }

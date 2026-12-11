@@ -1,11 +1,11 @@
 //! Application-state queries and their correlated responses.
 
 use crate::plugin_map::PluginEnv;
-use crate::response::{value, DecodedResponse};
 use crate::PaneId;
 use std::time::Duration;
 use yinz_bus::pty::PtyInstruction;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_plugin_protocol::TypedReply;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
     GetFocusedPaneInfoResponse, GetPaneCwdResponse, GetPaneGitProbeResponse, GetPanePidResponse,
@@ -13,7 +13,7 @@ use yinz_types::data::{
 };
 use yinz_types::internal_ids::TabId;
 
-pub(super) fn get_focused_pane_info(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_focused_pane_info(env: &mut PluginEnv) -> Result<TypedReply> {
     use crossbeam::channel::RecvTimeoutError;
     use std::time::Duration;
 
@@ -61,9 +61,13 @@ pub(super) fn get_focused_pane_info(env: &mut PluginEnv) -> Result<DecodedRespon
     };
 
     match response {
-        GetFocusedPaneInfoResponse::Ok { tab_id, pane_id } => value(
-            serde_json::json!({"tab_id": u32::try_from(tab_id.get()).map_err(|_| anyhow!("tab_id is outside u32 range"))?, "pane_id":pane_id}),
-        ),
+        GetFocusedPaneInfoResponse::Ok { tab_id, pane_id } => Ok(TypedReply::FocusedPaneInfo(
+            yinz_plugin_protocol::FocusedPaneInfo {
+                tab_id: u32::try_from(tab_id.get())
+                    .map_err(|_| anyhow!("tab_id is outside u32 range"))?,
+                pane_id,
+            },
+        )),
         GetFocusedPaneInfoResponse::Err(error) => Err(anyhow!(error)),
     }
 }
@@ -111,7 +115,7 @@ pub(super) fn project_tab(tab: &mut yinz_types::data::TabInfo) -> bool {
 pub(super) fn get_pane_info(
     env: &mut PluginEnv,
     pane_id: yinz_types::data::PaneId,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     use crossbeam::channel::RecvTimeoutError;
     use std::time::Duration;
 
@@ -162,11 +166,11 @@ pub(super) fn get_pane_info(
     pane_info_reply(pane_info)
 }
 
-pub(super) fn pane_info_reply(mut pane_info: Option<PaneInfo>) -> Result<DecodedResponse> {
-    value(pane_info.take_if(project_pane))
+pub(super) fn pane_info_reply(mut pane_info: Option<PaneInfo>) -> Result<TypedReply> {
+    Ok(TypedReply::PaneInfo(pane_info.take_if(project_pane)))
 }
 
-pub(super) fn get_tab_info(env: &mut PluginEnv, tab_id: TabId) -> Result<DecodedResponse> {
+pub(super) fn get_tab_info(env: &mut PluginEnv, tab_id: TabId) -> Result<TypedReply> {
     use crossbeam::channel::RecvTimeoutError;
     use std::time::Duration;
 
@@ -211,10 +215,10 @@ pub(super) fn get_tab_info(env: &mut PluginEnv, tab_id: TabId) -> Result<Decoded
         },
     };
 
-    value(tab_info.take_if(project_tab))
+    Ok(TypedReply::TabInfo(tab_info.take_if(project_tab)))
 }
 
-pub(super) fn list_notifications(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn list_notifications(env: &mut PluginEnv) -> Result<TypedReply> {
     let (response_sender, response_receiver) = crossbeam::channel::bounded(1);
     let notifications = if env
         .senders
@@ -237,7 +241,9 @@ pub(super) fn list_notifications(env: &mut PluginEnv) -> Result<DecodedResponse>
     } else {
         Err("Failed to request notifications from screen".to_owned())
     };
-    value(notifications.map_err(anyhow::Error::msg)?)
+    Ok(TypedReply::Notifications(
+        notifications.map_err(anyhow::Error::msg)?,
+    ))
 }
 
 pub(super) fn list_clients(env: &PluginEnv) {
@@ -254,7 +260,7 @@ pub(super) fn get_pane_scrollback(
     env: &mut PluginEnv,
     pane_id: PaneId,
     get_full_scrollback: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     use crossbeam::channel::RecvTimeoutError;
     use std::time::Duration;
 
@@ -316,13 +322,13 @@ pub(super) fn get_pane_scrollback(
                     .iter()
                     .all(|pos| i64::try_from(pos.column).is_ok() && i64::try_from(pos.line).is_ok())
             });
-            value(valid.then_some(contents))
+            Ok(TypedReply::Scrollback(valid.then_some(contents)))
         },
         PaneScrollbackResponse::Err(error) => Err(anyhow!(error)),
     }
 }
 
-pub(super) fn get_pane_pid(env: &mut PluginEnv, pane_id: PaneId) -> Result<DecodedResponse> {
+pub(super) fn get_pane_pid(env: &mut PluginEnv, pane_id: PaneId) -> Result<TypedReply> {
     use crossbeam::channel::RecvTimeoutError;
     use std::time::Duration;
 
@@ -371,21 +377,18 @@ pub(super) fn get_pane_pid(env: &mut PluginEnv, pane_id: PaneId) -> Result<Decod
     };
 
     match response {
-        GetPanePidResponse::Ok(pid) => value(pid.legacy_signed_bits()),
+        GetPanePidResponse::Ok(pid) => Ok(TypedReply::Signed(pid.legacy_signed_bits())),
         GetPanePidResponse::Err(error) => Err(anyhow!(error)),
     }
 }
 
-pub(super) fn get_pane_running_command(
-    env: &mut PluginEnv,
-    pane_id: PaneId,
-) -> Result<DecodedResponse> {
+pub(super) fn get_pane_running_command(env: &mut PluginEnv, pane_id: PaneId) -> Result<TypedReply> {
     let (sender, receiver) = crossbeam::channel::bounded(1);
 
     send_get_pane_running_command_request(env, pane_id, sender);
     let response = await_pane_running_command_response(env, pane_id, receiver);
     match response {
-        GetPaneRunningCommandResponse::Ok(args) => value(args),
+        GetPaneRunningCommandResponse::Ok(args) => Ok(TypedReply::Strings(args)),
         GetPaneRunningCommandResponse::Err(error) => Err(anyhow!(error)),
     }
 }
@@ -439,13 +442,15 @@ fn await_pane_running_command_response(
     }
 }
 
-pub(super) fn get_pane_cwd(env: &mut PluginEnv, pane_id: PaneId) -> Result<DecodedResponse> {
+pub(super) fn get_pane_cwd(env: &mut PluginEnv, pane_id: PaneId) -> Result<TypedReply> {
     let (sender, receiver) = crossbeam::channel::bounded(1);
 
     send_get_pane_cwd_request(env, pane_id, sender);
     let response = await_pane_cwd_response(env, pane_id, receiver);
     match response {
-        GetPaneCwdResponse::Ok(path) => value(path.to_str().unwrap_or_default()),
+        GetPaneCwdResponse::Ok(path) => Ok(TypedReply::String(
+            path.to_str().unwrap_or_default().to_owned(),
+        )),
         GetPaneCwdResponse::Err(error) => Err(anyhow!(error)),
     }
 }
@@ -508,7 +513,7 @@ pub(super) fn get_pane_git_probe(
     pane_id: PaneId,
     cwd: String,
     refresh_token: Option<String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (sender, receiver) = crossbeam::channel::bounded(1);
 
     env.senders
@@ -524,8 +529,8 @@ pub(super) fn get_pane_git_probe(
     let response = await_pane_git_probe_response(env, pane_id, receiver);
 
     match response {
-        GetPaneGitProbeResponse::Ok(probe) => crate::response::git_probe(Some(probe)),
-        GetPaneGitProbeResponse::Pending => crate::response::git_probe(None),
+        GetPaneGitProbeResponse::Ok(probe) => Ok(TypedReply::GitProbe(Some(probe))),
+        GetPaneGitProbeResponse::Pending => Ok(TypedReply::GitProbe(None)),
         GetPaneGitProbeResponse::Err(error) => Err(anyhow!(error)),
     }
 }

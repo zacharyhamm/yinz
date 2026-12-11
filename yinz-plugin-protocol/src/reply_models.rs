@@ -25,7 +25,7 @@ use yinz_types::{
     session_destination::{ClientReply, Inventory},
 };
 
-use crate::{reply_shape::WireShape, LaunchReply};
+use crate::{reply::Projection, reply_shape::WireShape, LaunchReply};
 
 /// The focused tab and pane reported by a granted `GetFocusedPaneInfo`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,14 +106,31 @@ macro_rules! reply_models {
                 }
             }
 
-            pub(crate) fn encode(self, command: &CommandType) -> Result<Value> {
+            pub(crate) fn encode(self, command: &CommandType, projection: Projection) -> Result<Value> {
+                let context = match projection {
+                    Projection::Host => "yinz's answer could not be serialized",
+                    Projection::Sdk => "projecting reply",
+                };
                 match self {
-                    $(Self::$model(value) => serde_json::to_value(value).context("projecting reply"),)*
+                    // The original Repository producer orders these fields differently
+                    // from the public SDK struct. Map iteration is visible to callers.
+                    Self::ValidatedProjectMatch(value) if projection == Projection::Host => {
+                        let mut object = serde_json::Map::new();
+                        object.insert("provider_identity".into(), value.provider_identity.into());
+                        object.insert("display_name".into(), value.display_name.into());
+                        object.insert("root".into(), value.root.into());
+                        if let Some(branch) = value.branch {
+                            object.insert("branch".into(), branch.into());
+                        }
+                        Ok(Value::Object(object))
+                    },
+                    $(Self::$model(value) => serde_json::to_value(value).context(context),)*
+                    Self::Pick(value) if projection == Projection::Host => serde_json::to_value(value).context(context),
                     Self::Pick(value) => crate::pick_request_reply::encode(value.as_ref()),
                     Self::Launch(value) => crate::launch_reply::encode(value.model(), value),
                     binary @ (Self::FsRead(_) | Self::DataFetch(_) | Self::DataWatch(_)
                     | Self::DataCatalog(_) | Self::GitProbe(_)) => {
-                        crate::reply::encode_typed_bytes(command, binary)
+                        crate::reply::encode_typed_bytes(command, binary, projection)
                     },
                 }
             }

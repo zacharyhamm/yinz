@@ -37,7 +37,10 @@ pub use pick_request_reply::{decode_pick_request_reply, encode_pick_request_repl
 pub use positions::{
     has_typed_reply, is_compact_command_byte_path, is_event_byte_path, is_reply_byte_path,
 };
-pub use reply::{decode_reply, decode_typed_reply, encode_reply, encode_typed_reply, SuccessReply};
+pub use reply::{
+    decode_reply, decode_typed_reply, encode_host_reply, encode_reply, encode_typed_reply,
+    SuccessReply,
+};
 pub use reply_models::{
     reply_model, DumpSessionLayout, FocusedPaneInfo, LaunchReplyModel, ReplyModel, TypedReply,
     ValidatedProjectMatch,

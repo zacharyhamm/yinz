@@ -3,7 +3,6 @@
 use super::permissions::has_permission;
 use super::PLUGINS_FS_ROOT;
 use crate::plugin_map::PluginEnv;
-use crate::response::{value, DecodedResponse};
 use crate::PluginInstruction;
 use anyhow::ensure;
 use std::collections::{HashSet, VecDeque};
@@ -12,9 +11,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::{fs, thread};
+use yinz_plugin_protocol::TypedReply;
 use yinz_runtime::consts::{YINZ_CONFIG_DIR_ENV, YINZ_CONFIG_FILE_ENV};
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::{Event, FileMetadata, PermissionType};
+use yinz_types::data::{Event, FileMetadata, FsEntry, PermissionType};
 
 /// The maximum number of bytes an `FsRead` will return, whatever the plugin asks for.
 ///
@@ -626,7 +626,7 @@ pub(super) fn fs_read(
     path: PathBuf,
     max_bytes: Option<usize>,
     offset: Option<u64>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cap = max_bytes
         .unwrap_or(MAX_FS_READ_BYTES)
         .min(MAX_FS_READ_BYTES);
@@ -679,16 +679,10 @@ pub(super) fn fs_read(
         Ok(contents)
     });
 
-    result.map(DecodedResponse::Bytes)
+    result.map(TypedReply::FsRead)
 }
 
-#[derive(serde::Serialize)]
-struct FsEntry {
-    path: String,
-    metadata: Option<FileMetadata>,
-}
-
-pub(super) fn fs_list(env: &mut PluginEnv, path: PathBuf) -> Result<DecodedResponse> {
+pub(super) fn fs_list(env: &mut PluginEnv, path: PathBuf) -> Result<TypedReply> {
     let result = resolve_fs_path_with_permission(
         env,
         &path,
@@ -712,14 +706,14 @@ pub(super) fn fs_list(env: &mut PluginEnv, path: PathBuf) -> Result<DecodedRespo
         Ok(listed)
     });
 
-    value(result?)
+    Ok(TypedReply::FsList(result?))
 }
 
 pub(super) fn fs_metadata(
     env: &mut PluginEnv,
     path: PathBuf,
     follow_symlinks: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = resolve_fs_path_with_permission(
         env,
         &path,
@@ -732,7 +726,7 @@ pub(super) fn fs_metadata(
     )
     .map(|real| fs::symlink_metadata(&real).ok().map(FileMetadata::from));
 
-    value(result?)
+    Ok(TypedReply::FsMetadata(result?))
 }
 
 pub(super) fn fs_write(
@@ -741,7 +735,7 @@ pub(super) fn fs_write(
     contents: Vec<u8>,
     append: bool,
     create_dirs: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = resolve_fs_path_with_permission(
         env,
         &path,
@@ -778,14 +772,10 @@ pub(super) fn fs_write(
             .with_context(|| format!("failed to write '{}'", path.display()))
     });
     result?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
-pub(super) fn fs_remove(
-    env: &mut PluginEnv,
-    path: PathBuf,
-    recursive: bool,
-) -> Result<DecodedResponse> {
+pub(super) fn fs_remove(env: &mut PluginEnv, path: PathBuf, recursive: bool) -> Result<TypedReply> {
     let result = resolve_fs_path_with_permission(
         env,
         &path,
@@ -807,14 +797,10 @@ pub(super) fn fs_remove(
         .with_context(|| format!("failed to remove '{}'", path.display()))
     });
     result?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
-pub(super) fn fs_create_dir(
-    env: &mut PluginEnv,
-    path: PathBuf,
-    all: bool,
-) -> Result<DecodedResponse> {
+pub(super) fn fs_create_dir(env: &mut PluginEnv, path: PathBuf, all: bool) -> Result<TypedReply> {
     let result = resolve_fs_path_with_permission(
         env,
         &path,
@@ -830,14 +816,10 @@ pub(super) fn fs_create_dir(
         .with_context(|| format!("failed to create '{}'", path.display()))
     });
     result?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
-pub(super) fn fs_rename(
-    env: &mut PluginEnv,
-    from: PathBuf,
-    to: PathBuf,
-) -> Result<DecodedResponse> {
+pub(super) fn fs_rename(env: &mut PluginEnv, from: PathBuf, to: PathBuf) -> Result<TypedReply> {
     // Both endpoints are resolved independently: renaming *out* of the plugin's folders is as
     // much of an escape as reading outside them.
     let result = resolve_fs_path_with_permission(
@@ -862,7 +844,7 @@ pub(super) fn fs_rename(
         })
     });
     result?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 pub(super) fn scan_host_folder(env: &PluginEnv, folder_to_scan: PathBuf) {

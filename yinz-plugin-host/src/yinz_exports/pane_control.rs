@@ -3,7 +3,6 @@
 use super::pane_creation::in_place_pane_id;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
-use crate::response::{value, DecodedResponse};
 use crate::{PaneId, PluginInstruction};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,6 +10,7 @@ use tokio::sync::oneshot;
 use yinz_bus::pty::PtyInstruction;
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::{NotificationClick, ScreenInstruction};
+use yinz_plugin_protocol::TypedReply;
 use yinz_routing::wait_for_action_completion;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::AgentInfo;
@@ -28,7 +28,7 @@ pub(super) fn update_pane_metadata(
     pane_id: PaneId,
     key: String,
     entry: Option<serde_json::Value>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (response, receive) = crossbeam::channel::bounded(1);
     env.senders
         .send_to_screen(ScreenInstruction::UpdatePaneMetadata {
@@ -42,7 +42,7 @@ pub(super) fn update_pane_metadata(
         .recv_timeout(std::time::Duration::from_secs(5))
         .context("pane metadata update was not confirmed")?
         .map_err(|error| anyhow!(error))?;
-    value(changed)
+    Ok(TypedReply::Boolean(changed))
 }
 
 pub(super) fn switch_tab_to(env: &PluginEnv, tab_idx: TabNumber) {
@@ -402,10 +402,7 @@ pub(super) fn go_to_tab_name(env: &PluginEnv, tab_name: String) {
     apply_action!(action, error_msg, env);
 }
 
-pub(super) fn focus_or_create_tab(
-    env: &mut PluginEnv,
-    tab_name: String,
-) -> Result<DecodedResponse> {
+pub(super) fn focus_or_create_tab(env: &mut PluginEnv, tab_name: String) -> Result<TypedReply> {
     let error_msg = || format!("failed to change or create tab in plugin {}", env.name());
     let create = true;
     let action = Action::GoToTabName {
@@ -417,7 +414,7 @@ pub(super) fn focus_or_create_tab(
     // Return Some(tab_id) if tab was created or focused, None on error
     let tab_id: FocusOrCreateTabResponse = result.and_then(|r| r.affected_tab_id);
 
-    value(tab_id)
+    Ok(TypedReply::NullableTabId(tab_id))
 }
 
 pub(super) fn go_to_tab(env: &PluginEnv, tab_index: TabNumber) {
@@ -545,7 +542,7 @@ pub(super) fn notify(
 fn floating_visibility_reply(
     result: yinz_bus::route::ActionCompletionResult,
     showing: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let operation = if showing {
         "Showing floating panes"
     } else {
@@ -555,8 +552,8 @@ fn floating_visibility_reply(
         return Err(anyhow!(error));
     }
     match result.exit_status {
-        Some(0) => value(true),
-        Some(2) => value(false),
+        Some(0) => Ok(TypedReply::Boolean(true)),
+        Some(2) => Ok(TypedReply::Boolean(false)),
         // A tab that exists but has no selectable floating pane to show reports 1 without a
         // message. Hiding reports 1 only with the screen's missing-tab message, handled above.
         Some(1) if showing => Err(anyhow!("No floating panes to show in this tab")),
@@ -570,7 +567,7 @@ fn floating_visibility_reply(
 pub(super) fn show_floating_panes(
     env: &mut PluginEnv,
     tab_id: Option<TabId>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (completion_tx, completion_rx) = oneshot::channel();
     let send_result = env
         .senders
@@ -589,7 +586,7 @@ pub(super) fn show_floating_panes(
 pub(super) fn hide_floating_panes(
     env: &mut PluginEnv,
     tab_id: Option<TabId>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (completion_tx, completion_rx) = oneshot::channel();
     let send_result = env
         .senders
@@ -890,7 +887,7 @@ pub(super) fn break_panes_to_new_tab(
     pane_ids: Vec<PaneId>,
     new_tab_name: Option<String>,
     should_change_focus_to_new_tab: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let default_shell = env.default_shell.clone().or_else(|| {
         Some(TerminalAction::RunCommand(RunCommand {
             command: env.path_to_default_shell.clone(),
@@ -920,7 +917,7 @@ pub(super) fn break_panes_to_new_tab(
         None
     };
 
-    value(tab_id)
+    Ok(TypedReply::NullableTabId(tab_id))
 }
 
 pub(super) fn break_panes_to_tab_with_index(
@@ -928,7 +925,7 @@ pub(super) fn break_panes_to_tab_with_index(
     pane_ids: Vec<PaneId>,
     should_change_focus_to_new_tab: bool,
     tab_index: TabPosition,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     // Create completion channel to receive tab ID
     let (tx, rx) = tokio::sync::oneshot::channel();
     let completion_tx = Some(NotificationEnd::new(tx));
@@ -949,7 +946,7 @@ pub(super) fn break_panes_to_tab_with_index(
         None
     };
 
-    value(tab_id)
+    Ok(TypedReply::NullableTabId(tab_id))
 }
 
 pub(super) fn switch_tab_to_id(env: &PluginEnv, tab_id: TabId) {
@@ -1007,7 +1004,7 @@ pub(super) fn break_panes_to_tab_with_id(
     pane_ids: Vec<PaneId>,
     should_change_focus_to_target_tab: bool,
     tab_id: TabId,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     // Create completion channel to receive tab ID
     let (tx, rx) = tokio::sync::oneshot::channel();
     let completion_tx = Some(NotificationEnd::new(tx));
@@ -1028,7 +1025,7 @@ pub(super) fn break_panes_to_tab_with_id(
         None
     };
 
-    value(result_tab_id)
+    Ok(TypedReply::NullableTabId(result_tab_id))
 }
 
 pub(super) fn group_and_ungroup_panes(

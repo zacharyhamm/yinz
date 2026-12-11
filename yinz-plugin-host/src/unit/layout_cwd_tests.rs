@@ -1,4 +1,4 @@
-use super::layouts::{new_tabs_with_layout, new_tabs_with_layout_info, try_edit_layout};
+use super::layouts::{new_tabs_with_layout, new_tabs_with_layout_info};
 use super::plugins::load_new_plugin;
 use super::sessions::switch_session;
 use crate::plugin_map::PluginEnv;
@@ -117,20 +117,21 @@ fn load_new_plugin_resolves_source_and_default_cwd_for_both_placements() {
 #[test]
 fn edit_layout_routes_foreground_in_place_and_background_to_the_acting_client() {
     let layout_dir = tempfile::tempdir().unwrap();
+    let root = layout_dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("custom.kdl"), "layout { pane; }").unwrap();
     for background in [false, true] {
         let mut env = crate::test_env::test_env();
+        env.set_permissions([yinz_types::data::PermissionType::ChangeApplicationState].into());
         env.background = background;
         env.client_id = crate::ClientId::new(2);
         env.generation = Some(42);
-        env.layout_dir = Some(layout_dir.path().to_path_buf());
+        env.layout_dir = Some(root.clone());
+        let (release, released) = channels::bounded(1);
         assert_ne!(env.client_id, env.owner_client_id);
         let context = BTreeMap::from([("request".into(), "layout-editor".into())]);
-        let expected_payload = OpenFilePayload::new(
-            layout_dir.path().join("custom.kdl"),
-            None,
-            env.layout_dir.clone(),
-        )
-        .with_originating_plugin(env.originating_plugin(context.clone()));
+        let expected_payload =
+            OpenFilePayload::new(root.join("custom.kdl"), None, env.layout_dir.clone())
+                .with_originating_plugin(env.originating_plugin(context.clone()));
         let expected_route = if background {
             ClientTabIndexOrPaneId::ClientId(env.client_id)
         } else {
@@ -184,9 +185,19 @@ fn edit_layout_routes_foreground_in_place_and_background_to_the_acting_client() 
             );
             assert_eq!(payload, expected_payload);
             assert_eq!(route, expected_route);
+            release.send(()).unwrap();
             drop(completion);
         });
-        try_edit_layout(&env, "custom", context).unwrap();
+        let reply = super::run_plugin_command(
+            &mut env,
+            yinz_types::data::PluginCommand::EditLayout {
+                layout_name: "custom".into(),
+                context,
+            },
+        )
+        .unwrap();
+        released.try_recv().unwrap();
+        assert_eq!(reply.expect_json(), serde_json::json!(true));
         host.join().unwrap();
     }
 }
@@ -225,7 +236,10 @@ fn pick_command(roots: Option<Vec<String>>) -> PickCommand {
 fn pick_reply(env: &mut PluginEnv, command: PickCommand) -> Result<Option<PickRequest>, String> {
     let reply = crate::plugin_bridge::picker::dispatch(env, command)
         .map_err(|error| format!("{error:#}"))?;
-    Ok(serde_json::from_value(reply.expect_json()).unwrap())
+    let yinz_plugin_protocol::TypedReply::Pick(request) = reply else {
+        panic!("wrong picker reply")
+    };
+    Ok(request)
 }
 
 fn browse(env: &mut PluginEnv, roots: Option<Vec<String>>, focused_cwd: &Path) -> PickRequest {
@@ -483,7 +497,15 @@ fn plugin_import_returns_tab_ids_in_layout_order() {
             if matches!(updates.as_slice(), [(None, Some(id), yinz_types::data::Event::InputReceived)] if *id == client))
         );
         assert_eq!(
-            response.unwrap(),
+            crate::response::granted(
+                &if use_layout_info {
+                    yinz_types::data::CommandType::NewTabsWithLayoutInfo
+                } else {
+                    yinz_types::data::CommandType::NewTabsWithLayout
+                },
+                response.unwrap()
+            )
+            .unwrap(),
             crate::response::DecodedResponse::Json(serde_json::json!([27, 12]))
         );
     }

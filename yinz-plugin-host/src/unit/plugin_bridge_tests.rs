@@ -10665,3 +10665,48 @@ fn pane_render_report_gate_follows_subscribers_and_forgets_history_on_close() {
     );
     test.bridge.unload_plugin(plugin).unwrap();
 }
+
+/// Pass the request owned by a real, opened strider pane to a host callback
+/// fixture while its loader is held on the executor.
+pub(crate) fn with_open_picker(
+    cwd: PathBuf,
+    command: yinz_types::pick::PickCommand,
+    check: impl FnOnce(yinz_types::pick::PickRequest),
+) {
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let caller = PluginId::new(99);
+    let context = test.context(99, 1, "(void)");
+    test.load(context).unwrap();
+    let instance = test.instance_id(caller, client);
+    let finder = test.bridge.next_plugin_id();
+    test.bridge.plugin_executor.register_plugin(finder);
+    let release = test.hold_executor(finder);
+    test.bridge
+        .pick_command(caller, instance, Some(1), client, cwd, command)
+        .unwrap();
+    assert_eq!(
+        test.bridge.panes.lock().unwrap().surface(finder),
+        Some(Surface::Pane)
+    );
+    let pending = &test.bridge.picks[&finder];
+    assert_eq!(pending.pane, Some(PaneId::Plugin(finder)));
+    let request = pending.request.clone();
+    test.bridge
+        .pick_command(
+            caller,
+            instance,
+            Some(1),
+            client,
+            PathBuf::new(),
+            yinz_types::pick::PickCommand::Cancel {
+                request_id: "one".into(),
+                timeout: false,
+            },
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    test.settle(finder);
+    check(request);
+}

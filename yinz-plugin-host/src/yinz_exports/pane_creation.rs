@@ -3,7 +3,26 @@
 use super::agent_launch::{prepare_git_checkout, wait_for_agent_placement};
 use super::pane_control::notify;
 use crate::plugin_map::PluginEnv;
-use crate::response::{value, DecodedResponse};
+use yinz_plugin_protocol::{LaunchReply, TypedReply};
+pub(super) fn terminal_id(pane: PaneId) -> Result<yinz_types::internal_ids::TerminalId> {
+    match pane {
+        PaneId::Terminal(id) => Ok(id),
+        PaneId::Plugin(_) => Err(anyhow!("expected a terminal pane")),
+    }
+}
+
+fn plugin_id(pane: PaneId) -> Result<yinz_types::internal_ids::PluginId> {
+    match pane {
+        PaneId::Plugin(id) => Ok(id),
+        PaneId::Terminal(_) => Err(anyhow!("expected a plugin pane")),
+    }
+}
+
+pub(super) fn terminal_reply(pane: Option<PaneId>) -> Result<TypedReply> {
+    Ok(TypedReply::Launch(LaunchReply::NullableTerminal(
+        pane.map(terminal_id).transpose()?,
+    )))
+}
 use crate::{PaneId, PluginInstruction};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -143,9 +162,9 @@ pub(super) fn open_command_pane_in_new_tab(
     env: &mut PluginEnv,
     command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let Some(run_command_action) = run_command_action(env, command_to_run, true, context) else {
-        return value(());
+        return Ok(TypedReply::NullableNewTabPane(None));
     };
     let initial_panes = Some(vec![CommandOrPlugin::Command(run_command_action)]);
     let action = Action::NewTab {
@@ -165,7 +184,9 @@ pub(super) fn open_command_pane_in_new_tab(
 
     let tab_id = result.as_ref().and_then(|r| r.affected_tab_id);
     let pane_id = result.as_ref().and_then(|r| r.affected_pane_id);
-    value(OpenPaneInNewTabResponse { tab_id, pane_id })
+    Ok(TypedReply::NullableNewTabPane(Some(
+        OpenPaneInNewTabResponse { tab_id, pane_id },
+    )))
 }
 
 pub(super) fn open_plugin_pane_in_new_tab(
@@ -173,7 +194,7 @@ pub(super) fn open_plugin_pane_in_new_tab(
     plugin_url: String,
     configuration: BTreeMap<String, String>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let run_plugin_or_alias = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
         &plugin_url,
         &Some(configuration),
@@ -184,7 +205,7 @@ pub(super) fn open_plugin_pane_in_new_tab(
         Ok(r) => r,
         Err(e) => {
             log::error!("Failed to parse plugin url '{}': {}", plugin_url, e);
-            return value(OpenPaneInNewTabResponse::default());
+            return Ok(TypedReply::NewTabPane(OpenPaneInNewTabResponse::default()));
         },
     };
     let _ = context; // context is not currently used for plugin panes
@@ -206,7 +227,10 @@ pub(super) fn open_plugin_pane_in_new_tab(
 
     let tab_id = result.as_ref().and_then(|r| r.affected_tab_id);
     let pane_id = result.as_ref().and_then(|r| r.affected_pane_id);
-    value(OpenPaneInNewTabResponse { tab_id, pane_id })
+    Ok(TypedReply::NewTabPane(OpenPaneInNewTabResponse {
+        tab_id,
+        pane_id,
+    }))
 }
 
 pub(super) fn open_plugin_pane_floating(
@@ -215,7 +239,7 @@ pub(super) fn open_plugin_pane_floating(
     configuration: BTreeMap<String, String>,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let run_plugin_or_alias = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
         &plugin_url,
         &Some(configuration),
@@ -226,7 +250,7 @@ pub(super) fn open_plugin_pane_floating(
         Ok(r) => r,
         Err(e) => {
             log::error!("Failed to parse plugin url '{}': {}", plugin_url, e);
-            return value(Option::<PaneId>::None);
+            return Ok(TypedReply::Launch(LaunchReply::NullablePlugin(None)));
         },
     };
     let _ = context; // context is not currently used for plugin panes
@@ -243,14 +267,16 @@ pub(super) fn open_plugin_pane_floating(
     let result = apply_action!(action, error_msg, env);
 
     let pane_id: OpenPluginPaneFloatingResponse = result.and_then(|r| r.affected_pane_id);
-    value(pane_id)
+    Ok(TypedReply::Launch(LaunchReply::NullablePlugin(
+        pane_id.map(plugin_id).transpose()?,
+    )))
 }
 
 pub(super) fn open_editor_pane_in_new_tab(
     env: &mut PluginEnv,
     file_to_open: FileToOpen,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let _ = context; // context is not currently used for editor panes in new tab
     let path = translate_plugin_path(env, file_to_open.path);
     let cwd = file_to_open
@@ -280,14 +306,17 @@ pub(super) fn open_editor_pane_in_new_tab(
 
     let tab_id = result.as_ref().and_then(|r| r.affected_tab_id);
     let pane_id = result.as_ref().and_then(|r| r.affected_pane_id);
-    value(OpenPaneInNewTabResponse { tab_id, pane_id })
+    Ok(TypedReply::NewTabPane(OpenPaneInNewTabResponse {
+        tab_id,
+        pane_id,
+    }))
 }
 
 pub(super) fn open_file(
     env: &mut PluginEnv,
     file_to_open: FileToOpen,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
     let floating = false;
     let in_place = false;
@@ -315,7 +344,7 @@ pub(super) fn open_file(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenFileResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<String, String>) {
@@ -387,7 +416,7 @@ pub(super) fn open_file_floating(
     file_to_open: FileToOpen,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
     let floating = true;
     let in_place = false;
@@ -415,14 +444,14 @@ pub(super) fn open_file_floating(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenFileFloatingResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_file_in_place(
     env: &mut PluginEnv,
     file_to_open: FileToOpen,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
     let floating = false;
     let in_place = true;
@@ -451,14 +480,14 @@ pub(super) fn open_file_in_place(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenFileInPlaceResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_file_near_plugin(
     env: &mut PluginEnv,
     file_to_open: FileToOpen,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = file_to_open
         .cwd
         .map(|cwd| translate_plugin_path(env, cwd))
@@ -487,7 +516,7 @@ pub(super) fn open_file_near_plugin(
     let result = wait_for_action_completion(completion_rx, "open_file_near_plugin", false);
     let pane_id: OpenFileNearPluginResponse = result.affected_pane_id;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_file_floating_near_plugin(
@@ -495,7 +524,7 @@ pub(super) fn open_file_floating_near_plugin(
     file_to_open: FileToOpen,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = file_to_open
         .cwd
         .map(|cwd| translate_plugin_path(env, cwd))
@@ -524,7 +553,7 @@ pub(super) fn open_file_floating_near_plugin(
     let result = wait_for_action_completion(completion_rx, "open_file_floating_near_plugin", false);
     let pane_id: OpenFileFloatingNearPluginResponse = result.affected_pane_id;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 /// The pane an in-place command opened, or why it could not open one. A target that is
@@ -544,7 +573,7 @@ pub(super) fn open_file_in_place_of_plugin(
     file_to_open: FileToOpen,
     close_plugin_after_replace: bool,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = file_to_open
         .cwd
         .map(|cwd| translate_plugin_path(env, cwd))
@@ -570,10 +599,10 @@ pub(super) fn open_file_in_place_of_plugin(
     let result = wait_for_action_completion(completion_rx, "open_file_in_place_of_plugin", false);
     let pane_id: OpenFileInPlaceOfPluginResponse = in_place_pane_id(result)?;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
-pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<DecodedResponse> {
+pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
     let cwd = translate_plugin_path(env, cwd);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
@@ -602,13 +631,10 @@ pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<Decoded
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenTerminalResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
-pub(super) fn open_terminal_near_plugin(
-    env: &mut PluginEnv,
-    cwd: PathBuf,
-) -> Result<DecodedResponse> {
+pub(super) fn open_terminal_near_plugin(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
     let cwd = translate_plugin_path(env, cwd);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
         TerminalAction::RunCommand(RunCommand {
@@ -639,14 +665,14 @@ pub(super) fn open_terminal_near_plugin(
     let result = wait_for_action_completion(completion_rx, "open_terminal_near_plugin", false);
     let pane_id: OpenTerminalNearPluginResponse = result.affected_pane_id;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_terminal_floating(
     env: &mut PluginEnv,
     cwd: PathBuf,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
     let cwd = translate_plugin_path(env, cwd);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
@@ -674,14 +700,14 @@ pub(super) fn open_terminal_floating(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenTerminalFloatingResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_terminal_floating_near_plugin(
     env: &mut PluginEnv,
     cwd: PathBuf,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = translate_plugin_path(env, cwd);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
         TerminalAction::RunCommand(RunCommand {
@@ -710,10 +736,10 @@ pub(super) fn open_terminal_floating_near_plugin(
         wait_for_action_completion(completion_rx, "open_terminal_floating_near_plugin", false);
     let pane_id: OpenTerminalFloatingNearPluginResponse = result.affected_pane_id;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
-pub(super) fn open_terminal_in_place(env: &mut PluginEnv, cwd: PathBuf) -> Result<DecodedResponse> {
+pub(super) fn open_terminal_in_place(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
     let cwd = translate_plugin_path(env, cwd);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
@@ -742,14 +768,14 @@ pub(super) fn open_terminal_in_place(env: &mut PluginEnv, cwd: PathBuf) -> Resul
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenTerminalInPlaceResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_terminal_in_place_of_plugin(
     env: &mut PluginEnv,
     cwd: PathBuf,
     close_plugin_after_replace: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = translate_plugin_path(env, cwd);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
         TerminalAction::RunCommand(RunCommand {
@@ -778,7 +804,7 @@ pub(super) fn open_terminal_in_place_of_plugin(
         wait_for_action_completion(completion_rx, "open_terminal_in_place_of_plugin", false);
     let pane_id: OpenTerminalInPlaceOfPluginResponse = in_place_pane_id(result)?;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_command_pane_in_place_of_plugin(
@@ -786,10 +812,10 @@ pub(super) fn open_command_pane_in_place_of_plugin(
     command_to_run: CommandToRun,
     close_plugin_after_replace: bool,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -810,7 +836,7 @@ pub(super) fn open_command_pane_in_place_of_plugin(
         wait_for_action_completion(completion_rx, "open_command_pane_in_place_of_plugin", false);
     let pane_id: OpenCommandPaneInPlaceOfPluginResponse = in_place_pane_id(result)?;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_terminal_pane_in_place_of_pane_id(
@@ -818,7 +844,7 @@ pub(super) fn open_terminal_pane_in_place_of_pane_id(
     pane_id_to_replace: yinz_types::data::PaneId,
     cwd: FileToOpen,
     close_replaced_pane: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd_path = translate_plugin_path(env, cwd.path);
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
         TerminalAction::RunCommand(RunCommand {
@@ -848,7 +874,7 @@ pub(super) fn open_terminal_pane_in_place_of_pane_id(
     );
     let pane_id: OpenTerminalPaneInPlaceOfPaneIdResponse = in_place_pane_id(result)?;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_command_pane_in_place_of_pane_id(
@@ -857,10 +883,10 @@ pub(super) fn open_command_pane_in_place_of_pane_id(
     command_to_run: CommandToRun,
     close_replaced_pane: bool,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -882,7 +908,7 @@ pub(super) fn open_command_pane_in_place_of_pane_id(
     );
     let pane_id: OpenCommandPaneInPlaceOfPaneIdResponse = in_place_pane_id(result)?;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 /// Load a plugin in place of `pane_id` and return its Plugin identity. A missing or
@@ -896,7 +922,7 @@ pub(super) fn open_plugin_pane_in_place_of_pane_id(
     plugin_url: String,
     configuration: BTreeMap<String, String>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let _ = context; // context is not currently used for plugin panes
     let (completion_tx, completion_rx) = oneshot::channel();
     env.senders
@@ -918,7 +944,7 @@ pub(super) fn open_plugin_pane_in_place_of_pane_id(
         .context("in-place plugin pane outcome unknown; inspect the pane before retrying")?
         .context("in-place plugin pane was dropped before it was placed")?;
     let pane_id = in_place_pane_id(result)?.context("in-place plugin pane was not placed")?;
-    value(Some(pane_id))
+    Ok(TypedReply::Launch(LaunchReply::Plugin(plugin_id(pane_id)?)))
 }
 
 pub(super) fn open_edit_pane_in_place_of_pane_id(
@@ -927,7 +953,7 @@ pub(super) fn open_edit_pane_in_place_of_pane_id(
     file_to_open: FileToOpen,
     close_replaced_pane: bool,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = file_to_open
         .cwd
         .map(|cwd| translate_plugin_path(env, cwd))
@@ -952,19 +978,19 @@ pub(super) fn open_edit_pane_in_place_of_pane_id(
         wait_for_action_completion(completion_rx, "open_edit_pane_in_place_of_pane_id", false);
     let pane_id: OpenEditPaneInPlaceOfPaneIdResponse = in_place_pane_id(result)?;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_command_pane(
     env: &mut PluginEnv,
     command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open command in plugin {}", env.name());
     let direction: Option<Direction> = None;
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let action = Action::NewTiledPane {
         direction,
@@ -980,7 +1006,7 @@ pub(super) fn open_command_pane(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenCommandPaneResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 const AGENT_SOURCE_PANE: &str = "agent_source_pane";
@@ -990,13 +1016,13 @@ pub(super) fn open_command_pane_near_plugin(
     env: &mut PluginEnv,
     command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let source_based = env.plugin_config.is_builtin()
         && (context.contains_key(AGENT_SOURCE_PANE) || context.contains_key(AGENT_SOURCE_PANE_REF));
     match spawn_command_pane_near_plugin(env, command_to_run, context, None, false, false) {
-        Ok(pane) => value(Some(pane)),
+        Ok(pane) => terminal_reply(Some(pane)),
         Err(error) if source_based => Err(crate::response::guest_error(error)),
-        Err(_) => value(None::<PaneId>),
+        Err(_) => terminal_reply(None),
     }
 }
 
@@ -1089,7 +1115,7 @@ pub(super) fn open_command_pane_in_git_checkout_near_plugin(
     mut command_to_run: CommandToRun,
     source_directory: PathBuf,
     checkout: GitCheckout,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result: OpenCommandPaneInGitCheckoutResponse =
         prepare_git_checkout(env, source_directory, checkout).and_then(|cwd| {
             command_to_run.cwd = Some(cwd);
@@ -1106,7 +1132,9 @@ pub(super) fn open_command_pane_in_git_checkout_near_plugin(
                 false,
             )
         });
-    value(result.map_err(crate::response::guest_error)?)
+    Ok(TypedReply::Launch(LaunchReply::Terminal(terminal_id(
+        result.map_err(crate::response::guest_error)?,
+    )?)))
 }
 
 pub(super) fn open_command_pane_floating(
@@ -1114,11 +1142,11 @@ pub(super) fn open_command_pane_floating(
     command_to_run: CommandToRun,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open command in plugin {}", env.name());
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let action = Action::NewFloatingPane {
         command: Some(run_command_action),
@@ -1133,7 +1161,7 @@ pub(super) fn open_command_pane_floating(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenCommandPaneFloatingResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 /// Open a command pane directly onto the session surface.
@@ -1146,7 +1174,7 @@ pub(super) fn open_command_pane_overlay(
     command_to_run: CommandToRun,
     placement: OverlayPlacement,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     if let Some(opening) = &env.pick_opening {
         opening.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1156,12 +1184,12 @@ pub(super) fn open_command_pane_overlay(
         .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::SeqCst))
     {
         crate::plugin_bridge::picker::attach_opened_pane(env, None).non_fatal();
-        return value(Option::<PaneId>::None);
+        return terminal_reply(None);
     }
     let error_msg = || format!("failed to open command in plugin {}", env.name());
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
         crate::plugin_bridge::picker::attach_opened_pane(env, None).non_fatal();
-        return value(());
+        return terminal_reply(None);
     };
     let action = Action::NewFloatingPane {
         command: Some(run_command_action),
@@ -1175,7 +1203,7 @@ pub(super) fn open_command_pane_overlay(
 
     let pane_id: OpenCommandPaneOverlayResponse = result.and_then(|r| r.affected_pane_id);
     crate::plugin_bridge::picker::attach_opened_pane(env, pane_id).non_fatal();
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_command_pane_floating_near_plugin(
@@ -1183,10 +1211,10 @@ pub(super) fn open_command_pane_floating_near_plugin(
     command_to_run: CommandToRun,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -1210,18 +1238,18 @@ pub(super) fn open_command_pane_floating_near_plugin(
     );
     let pane_id: OpenCommandPaneFloatingNearPluginResponse = result.affected_pane_id;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_command_pane_in_place(
     env: &mut PluginEnv,
     command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let error_msg = || format!("failed to open command in plugin {}", env.name());
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, false, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let action = Action::NewInPlacePane {
         command: Some(run_command_action),
@@ -1237,18 +1265,18 @@ pub(super) fn open_command_pane_in_place(
     // Extract pane_id from result and convert to yinz_types PaneId
     let pane_id: OpenCommandPaneInPlaceResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn open_command_pane_background(
     env: &mut PluginEnv,
     command_to_run: CommandToRun,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let start_suppressed = true;
     let name: Option<String> = None;
     let Some(run_command_action) = run_command_action(env, command_to_run, true, context) else {
-        return value(());
+        return terminal_reply(None);
     };
     let run_cmd = TerminalAction::RunCommand(run_command_action.into());
 
@@ -1270,7 +1298,7 @@ pub(super) fn open_command_pane_background(
     let result = wait_for_action_completion(completion_rx, "open_command_pane_background", true);
     let pane_id: OpenCommandPaneBackgroundResponse = result.affected_pane_id;
 
-    value(pane_id)
+    terminal_reply(pane_id)
 }
 
 pub(super) fn rerun_command_pane(env: &PluginEnv, terminal_pane_id: TerminalId) {

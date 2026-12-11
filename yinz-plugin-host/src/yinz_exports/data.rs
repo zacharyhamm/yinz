@@ -1,16 +1,15 @@
 //! Plugin namespaces, guarded data mutations, and watch delivery.
 
 use crate::plugin_map::PluginEnv;
-use crate::response::{value, DecodedResponse};
 use crate::PluginInstruction;
 use std::collections::BTreeSet;
 use yinz_bus::screen::ScreenInstruction;
-use yinz_plugin_protocol::{encode_reply, SuccessReply};
+use yinz_plugin_protocol::TypedReply;
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::plugin_data_store;
 use yinz_types::data::{
-    validate_namespace, CommandType, DataEntityInfo, DataError, EntityDef, Event, EventType,
-    FetchRequest, Mutation, PermissionType, WatchMode, SHARED_NAMESPACE_PREFIX,
+    validate_namespace, DataEntityInfo, DataError, EntityDef, Event, EventType, FetchRequest,
+    Mutation, PermissionType, WatchMode, SHARED_NAMESPACE_PREFIX,
 };
 use yinz_types::internal_ids::DataWatchId;
 
@@ -69,7 +68,7 @@ pub(super) fn data_define_entity(
     namespace: Option<String>,
     def: EntityDef,
     allow_destructive: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let plugin_url = env.data_owner.to_string();
     match resolve_data_namespace(env, namespace).and_then(|namespace| {
         env.data_access.plugin_data().define_entity(
@@ -79,7 +78,7 @@ pub(super) fn data_define_entity(
             allow_destructive,
         )
     }) {
-        Ok(info) => value(info),
+        Ok(info) => Ok(TypedReply::DataSchema(info)),
         Err(e) => Err(anyhow!("{e}")),
     }
 }
@@ -88,7 +87,7 @@ pub(super) fn data_apply(
     env: &mut PluginEnv,
     namespace: Option<String>,
     mutations: Vec<Mutation>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     match resolve_data_namespace(env, namespace).and_then(|namespace| {
         Ok((
             namespace.clone(),
@@ -99,7 +98,7 @@ pub(super) fn data_apply(
     }) {
         Ok((namespace, outcome)) => {
             notify_watchers(env, &namespace, &outcome.touched_entities);
-            value(outcome.report)
+            Ok(TypedReply::DataApply(outcome.report))
         },
         // A conflict is its own answer, not an error: the caller asked for a compare-and-set and
         // is being told the comparison failed, which is a race to retry rather than a request to
@@ -112,35 +111,27 @@ pub(super) fn data_apply(
     }
 }
 
-pub(super) fn data_fetch(env: &mut PluginEnv, request: FetchRequest) -> Result<DecodedResponse> {
+pub(super) fn data_fetch(env: &mut PluginEnv, request: FetchRequest) -> Result<TypedReply> {
     match resolve_fetch_namespace(env, &request)
         .and_then(|namespace| env.data_access.plugin_data().fetch(&namespace, &request))
     {
-        Ok(rows) => encode_reply(&CommandType::DataFetch, SuccessReply::DataFetch(rows))
-            .map(DecodedResponse::Json),
+        Ok(rows) => Ok(TypedReply::DataFetch(rows)),
         Err(e) => Err(anyhow!("{e}")),
     }
 }
 
-pub(super) fn data_count(env: &mut PluginEnv, request: FetchRequest) -> Result<DecodedResponse> {
+pub(super) fn data_count(env: &mut PluginEnv, request: FetchRequest) -> Result<TypedReply> {
     match resolve_fetch_namespace(env, &request)
         .and_then(|namespace| env.data_access.plugin_data().count(&namespace, &request))
     {
-        Ok(count) => value(count),
+        Ok(count) => Ok(TypedReply::Unsigned(count)),
         Err(e) => Err(anyhow!("{e}")),
     }
 }
 
-pub(super) fn data_catalog(
-    env: &mut PluginEnv,
-    namespace: Option<String>,
-) -> Result<DecodedResponse> {
+pub(super) fn data_catalog(env: &mut PluginEnv, namespace: Option<String>) -> Result<TypedReply> {
     match catalog_entities(env, namespace) {
-        Ok(entities) => encode_reply(
-            &CommandType::DataCatalog,
-            SuccessReply::DataCatalog(entities),
-        )
-        .map(DecodedResponse::Json),
+        Ok(entities) => Ok(TypedReply::DataCatalog(entities)),
         Err(e) => Err(anyhow!("{e}")),
     }
 }
@@ -184,7 +175,7 @@ pub(super) fn data_watch(
     env: &mut PluginEnv,
     request: FetchRequest,
     mode: WatchMode,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     match resolve_fetch_namespace(env, &request).and_then(|namespace| {
         let mut generations = env.watch_generations.lock().unwrap();
         let handle = env.data_access.plugin_data().register_watch(
@@ -207,14 +198,17 @@ pub(super) fn data_watch(
                 .lock()
                 .unwrap()
                 .insert(EventType::PluginDataChanged);
-            encode_reply(&CommandType::DataWatch, SuccessReply::DataWatch(handle))
-                .map(DecodedResponse::Json)
+            #[cfg(test)]
+            if let Some(observe) = super::WATCH_REGISTERED.take() {
+                observe(env, handle.watch_id);
+            }
+            Ok(TypedReply::DataWatch(handle))
         },
         Err(e) => Err(anyhow!("{e}")),
     }
 }
 
-pub(super) fn data_unwatch(env: &mut PluginEnv, watch_id: DataWatchId) -> Result<DecodedResponse> {
+pub(super) fn data_unwatch(env: &mut PluginEnv, watch_id: DataWatchId) -> Result<TypedReply> {
     let mut generations = env.watch_generations.lock().unwrap();
     match env
         .data_access
@@ -223,7 +217,7 @@ pub(super) fn data_unwatch(env: &mut PluginEnv, watch_id: DataWatchId) -> Result
     {
         Ok(()) => {
             generations.remove(&watch_id);
-            value(true)
+            Ok(TypedReply::Boolean(true))
         },
         Err(e) => Err(anyhow!("{e}")),
     }

@@ -1667,3 +1667,1389 @@ fn raw_git_probe_reply_preserves_success_pending_and_error() {
         });
     }
 }
+
+use crate::response::GuestError;
+use yinz_bus::{
+    pty::{ClientTabIndexOrPaneId, PtyInstruction},
+    screen::ScreenInstruction,
+};
+use yinz_types::{
+    data::*,
+    input::command::TerminalAction,
+    internal_ids::{DataWatchId, ProcessId, TabId, TerminalId},
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn actor() -> crate::ClientId {
+    crate::ClientId::for_attachment(
+        9,
+        yinz_types::render_negotiation::AttachmentGeneration([7; 16]),
+    )
+}
+
+fn callback(env: &mut PluginEnv, command: Value) -> Result<Value> {
+    let owner = env.client_id;
+    env.issued_actors.insert(actor());
+    let result = dispatch(
+        env,
+        json!({"__yinz_runtime":{"client":9,"generation":uuid::Uuid::from_bytes([7;16]),"command":command}}),
+    );
+    assert_eq!(env.client_id, owner);
+    result
+}
+
+fn guest(command: &Value, permission: PermissionType) -> SteelPlugin {
+    let expression = format!(
+        "(yinz-command (yinz-json-parse {}))",
+        json!(command.to_string())
+    );
+    command_outcome_plugin(&expression, permission)
+}
+
+fn guest_failure(result: Result<Value>, message: &str) {
+    let error = result.unwrap_err();
+    assert!(error.is::<GuestError>(), "{error:#}");
+    assert_eq!(format!("{error:#}"), message);
+}
+
+fn screen_call(
+    env: &mut PluginEnv,
+    command: Value,
+    respond: impl FnOnce(ScreenInstruction) + Send,
+) -> Result<Value> {
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(tx));
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| respond(rx.recv_timeout(WAIT).unwrap().0));
+        let result = callback(env, command);
+        worker.join().unwrap();
+        assert!(rx.try_recv().is_err());
+        result
+    })
+}
+
+fn pty_call(
+    env: &mut PluginEnv,
+    command: Value,
+    respond: impl FnOnce(PtyInstruction) + Send,
+) -> Result<Value> {
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_pty = Some(SenderWithContext::new(tx));
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| respond(rx.recv_timeout(WAIT).unwrap().0));
+        let result = callback(env, command);
+        worker.join().unwrap();
+        assert!(rx.try_recv().is_err());
+        result
+    })
+}
+
+#[test]
+fn typed_dispatch_preserves_guest_and_dispatch_error_text() {
+    let mut env = env();
+    let command = json!({"GetPanePid":{"pane_id":{"Terminal":7}}});
+    assert_eq!(
+        callback(&mut env, command.clone()).unwrap_err().to_string(),
+        "'GetPanePid' requires 'ReadApplicationState'; request it with RequestPluginPermissions"
+    );
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    guest_failure(
+        pty_call(&mut env, command, |instruction| {
+            let PtyInstruction::GetPanePid {
+                response_channel, ..
+            } = instruction
+            else {
+                panic!()
+            };
+            response_channel
+                .send(GetPanePidResponse::Err("pane gone".into()))
+                .unwrap();
+        }),
+        "pane gone",
+    );
+    let error = screen_call(&mut env, json!("GetCellPixelSize"), |request| {
+        let ScreenInstruction::GetCellPixelSize {
+            response_channel, ..
+        } = request
+        else {
+            panic!()
+        };
+        response_channel
+            .send(Some(yinz_types::pane_size::SizeInPixels {
+                width: 0,
+                height: 12,
+            }))
+            .unwrap();
+    })
+    .unwrap_err();
+    assert!(!error.is::<GuestError>());
+    assert_eq!(
+        format!("{error:#}"),
+        "yinz command failed: Cell pixel dimensions must be nonzero"
+    );
+}
+
+#[test]
+fn pane_pid_preserves_signed_bits() {
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    let result = pty_call(
+        &mut env,
+        json!({"GetPanePid":{"pane_id":{"Terminal":7}}}),
+        |instruction| {
+            let PtyInstruction::GetPanePid {
+                pane_id,
+                response_channel,
+            } = instruction
+            else {
+                panic!()
+            };
+            assert_eq!(pane_id.to_string(), "terminal_7");
+            response_channel
+                .send(GetPanePidResponse::Ok(ProcessId::new(0x80000000)))
+                .unwrap();
+        },
+    );
+    assert_eq!(result.unwrap(), json!(-2147483648i64));
+}
+
+#[test]
+fn running_command_preserves_ordered_pty_arguments() {
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    let result = pty_call(
+        &mut env,
+        json!({"GetPaneRunningCommand":{"pane_id":{"Terminal":7}}}),
+        |instruction| {
+            let PtyInstruction::GetPaneRunningCommand {
+                pane_id,
+                response_channel,
+            } = instruction
+            else {
+                panic!()
+            };
+            assert_eq!(pane_id.to_string(), "terminal_7");
+            response_channel
+                .send(GetPaneRunningCommandResponse::Ok(vec![
+                    "/usr/bin/true".into(),
+                    "--label".into(),
+                    "two words".into(),
+                    "last".into(),
+                ]))
+                .unwrap();
+        },
+    );
+    assert_eq!(
+        result.unwrap(),
+        json!(["/usr/bin/true", "--label", "two words", "last"])
+    );
+}
+
+#[test]
+fn move_to_tab_returns_affected_id_or_null() {
+    let mut env = env();
+    env.set_permissions([PermissionType::ChangeApplicationState].into());
+    for focus in [false, true] {
+        for success in [true, false] {
+            let result = screen_call(
+                &mut env,
+                json!({"BreakPanesToTabWithId":[[{"Terminal":7}],41,focus]}),
+                |instruction| {
+                    let ScreenInstruction::BreakPanesToTabWithId {
+                        pane_ids,
+                        tab_id,
+                        should_change_focus_to_target_tab,
+                        client_id,
+                        completion_tx: Some(mut done),
+                    } = instruction
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(client_id, actor());
+                    assert_eq!(pane_ids, [PaneId::Terminal(TerminalId::new(7))]);
+                    assert_eq!(tab_id, TabId::new(41));
+                    assert_eq!(should_change_focus_to_target_tab, focus);
+                    if success {
+                        done.set_affected_tab_id(TabId::new(41));
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(result, if success { json!(41) } else { Value::Null });
+        }
+    }
+}
+
+fn scrollback(response: PaneScrollbackResponse) -> Result<Value> {
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadPaneContents].into());
+    screen_call(
+        &mut env,
+        json!({"GetPaneScrollback":{"pane_id":{"Terminal":7},"get_full_scrollback":true}}),
+        |instruction| {
+            let ScreenInstruction::GetPaneScrollback {
+                pane_id,
+                client_id,
+                get_full_scrollback,
+                response_channel,
+            } = instruction
+            else {
+                panic!()
+            };
+            assert_eq!(client_id, actor());
+            assert_eq!(pane_id.to_string(), "terminal_7");
+            assert!(get_full_scrollback);
+            response_channel.send(response).unwrap();
+        },
+    )
+}
+
+fn contents(column: usize) -> PaneContents {
+    use yinz_types::position::Position;
+    PaneContents {
+        lines_above_viewport: vec!["before".into()],
+        lines_below_viewport: vec!["after".into()],
+        viewport: vec!["visible".into()],
+        selected_text: Some(SelectedText {
+            start: Position::new(-1, 2),
+            end: Position {
+                column: yinz_types::position::Column::new(column),
+                ..Position::default()
+            },
+        }),
+        cursor: Some((3, 0).into()),
+        last_output_ms_ago: Some(yinz_types::units::ElapsedMillis::new(17)),
+        is_scrolled: true,
+    }
+}
+
+#[test]
+fn scrollback_returns_literal_selection_and_cursor() {
+    assert_eq!(
+        scrollback(PaneScrollbackResponse::Ok(contents(6))).unwrap(),
+        json!({"lines_above_viewport":["before"],"lines_below_viewport":["after"],"viewport":["visible"],"selected_text":{"start":{"line":-1,"column":2},"end":{"line":0,"column":6}},"cursor":[3,0],"last_output_ms_ago":17,"is_scrolled":true})
+    );
+}
+
+#[test]
+fn unrepresentable_scrollback_returns_null_and_preserves_errors() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        scrollback(PaneScrollbackResponse::Ok(contents(usize::MAX))).unwrap(),
+        Value::Null
+    );
+    guest_failure(
+        scrollback(PaneScrollbackResponse::Err("scrollback unavailable".into())),
+        "scrollback unavailable",
+    );
+}
+
+#[test]
+fn dump_session_layout_preserves_literal_nullable_metadata_and_error() {
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    for layout_result in [
+        Ok("layout { pane; }".into()),
+        Err("layout unavailable".into()),
+    ] {
+        let success = layout_result.is_ok();
+        let result = screen_call(
+            &mut env,
+            json!({"DumpSessionLayout":{"tab_index":null}}),
+            |instruction| {
+                let ScreenInstruction::DumpLayoutToPlugin {
+                    response_channel,
+                    tab_index: None,
+                    ..
+                } = instruction
+                else {
+                    panic!()
+                };
+                response_channel
+                    .send(crate::DumpSessionLayoutResponse {
+                        layout_result,
+                        metadata: None,
+                    })
+                    .unwrap();
+            },
+        );
+        if success {
+            assert_eq!(
+                result.unwrap(),
+                json!({"layout":"layout { pane; }","metadata":null})
+            );
+        } else {
+            guest_failure(result, "layout unavailable");
+        }
+    }
+}
+
+#[test]
+fn layout_file_mutations_return_true_after_disk_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = env();
+    env.layout_dir = Some(root.path().canonicalize().unwrap());
+    env.set_permissions(
+        [
+            PermissionType::ChangeApplicationState,
+            PermissionType::RunCommands,
+            PermissionType::OpenFiles,
+            PermissionType::OpenTerminalsOrPlugins,
+        ]
+        .into(),
+    );
+    let old = root.path().join("first.kdl");
+    let new = root.path().join("second.kdl");
+    assert_eq!(callback(&mut env,json!({"SaveLayout":{"layout_name":"first","layout_kdl":"layout {\n pane name=\"sample\"\n}\n","overwrite":false}})).unwrap(),json!(true));
+    let saved = std::fs::read_to_string(&old).unwrap();
+    assert!(saved.contains("sample"));
+    assert_eq!(
+        callback(
+            &mut env,
+            json!({"RenameLayout":{"old_layout_name":"first","new_layout_name":"second"}})
+        )
+        .unwrap(),
+        json!(true)
+    );
+    assert!(!old.exists());
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), saved);
+    env.set_permissions([PermissionType::ChangeApplicationState].into());
+    assert_eq!(
+        callback(&mut env, json!({"DeleteLayout":{"layout_name":"second"}})).unwrap(),
+        json!(true)
+    );
+    assert!(!new.exists());
+}
+
+#[test]
+fn last_save_returns_elapsed_milliseconds_or_null() {
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    let now = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let past = now() - 12345;
+    let (send, requests) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(send));
+    let handler = thread::spawn(move || {
+        for saved in [None, Some(past), Some(u64::MAX)] {
+            let PluginInstruction::GetLastSessionSaveTime { response_channel } =
+                requests.recv_timeout(WAIT).unwrap().0
+            else {
+                panic!()
+            };
+            response_channel.send(saved).unwrap();
+        }
+    });
+    let mut query = || callback(&mut env, json!("CurrentSessionLastSavedTime")).unwrap();
+    assert_eq!(query(), Value::Null);
+    let lower = now() - past;
+    let elapsed = query().as_u64().unwrap();
+    assert!((lower..=now() - past).contains(&elapsed));
+    assert_eq!(query(), json!(0));
+    handler.join().unwrap();
+}
+
+#[test]
+fn direct_fs_read_preserves_raw_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("bytes"), [0, 128, 255]).unwrap();
+    let mut env = env();
+    env.plugin_cwd = root.path().to_owned();
+    env.set_permissions([PermissionType::ReadFiles].into());
+    let command = PluginCommand::FsRead {
+        path: "/host/bytes".into(),
+        max_bytes: None,
+        offset: None,
+    };
+    assert_eq!(
+        run_plugin_command(&mut env, command).unwrap(),
+        DecodedResponse::Bytes(vec![0, 128, 255])
+    );
+}
+
+fn before_launch(env: &mut PluginEnv, command: &Value, permission: PermissionType) {
+    let kind = command.as_object().unwrap().keys().next().unwrap();
+    assert_eq!(
+        callback(env, command.clone()).unwrap_err().to_string(),
+        format!("'{kind}' requires '{permission}'; request it with RequestPluginPermissions")
+    );
+    if kind.ends_with("InNewTab") {
+        assert_eq!(
+            run_plugin_command(env, serde_json::from_value(command.clone()).unwrap())
+                .unwrap()
+                .expect_json(),
+            json!({"pane_id":null,"tab_id":null})
+        );
+    }
+    env.set_permissions([permission].into());
+}
+
+#[test]
+fn command_new_tab_preparation_decline_is_bare_null() {
+    let mut env = env();
+    let root = tempfile::tempdir().unwrap();
+    env.paths = private_paths(root.path());
+    let path =
+        yinz_agent_runtime::pi::pi_extension_path(&env.paths.agent_environment().xdg_data_dir);
+    std::fs::create_dir_all(&path).unwrap();
+    let command = json!({"OpenCommandPaneInNewTab":[{"path":"pi","args":["--extension",yinz_agent_runtime::pi::EXTENSION_ARGUMENT]},{}]});
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(tx));
+    before_launch(&mut env, &command, PermissionType::RunCommands);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(callback(&mut env, command).unwrap(), Value::Null);
+    let ScreenInstruction::PluginNotify { text, .. } = rx.try_recv().unwrap().0 else {
+        panic!()
+    };
+    assert!(text.contains("Pi reporting"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn invalid_plugin_new_tab_returns_both_null_keys() {
+    let mut env = env();
+    let command = json!({"OpenPluginPaneInNewTab":{"plugin_url":"file:/unsupported.lua","configuration":{},"context":{}}});
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(tx));
+    before_launch(&mut env, &command, PermissionType::OpenTerminalsOrPlugins);
+    assert_eq!(
+        callback(&mut env, command).unwrap(),
+        json!({"tab_id":null,"pane_id":null})
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn editor_new_tab_keeps_absent_pane_key() {
+    let mut env = env();
+    let command = json!({"OpenEditorPaneInNewTab":[{"path":"/host/input"},{}]});
+    before_launch(&mut env, &command, PermissionType::OpenFiles);
+    let result = screen_call(&mut env, command, |request| {
+        let ScreenInstruction::NewTab(
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            Some(panes),
+            _,
+            true,
+            client,
+            Some(mut done),
+        ) = request
+        else {
+            panic!("{request:?}")
+        };
+        assert_eq!(client, actor());
+        assert_eq!(panes.len(), 1);
+        done.set_affected_tab_id(TabId::new(29));
+    });
+    assert_eq!(result.unwrap(), json!({"tab_id":29,"pane_id":null}));
+}
+
+#[test]
+fn granted_floating_plugin_decline_returns_bare_null() {
+    let mut command = json!({"OpenPluginPaneFloating":{"plugin_url":"file:/unsupported.lua","configuration":{},"floating_pane_coordinates":null,"context":{}}});
+    let mut env = env();
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(tx));
+    let permission = PermissionType::OpenTerminalsOrPlugins;
+    before_launch(&mut env, &command, permission);
+    assert_eq!(callback(&mut env, command.clone()).unwrap(), Value::Null);
+    assert_eq!(
+        run_plugin_command(&mut env, serde_json::from_value(command.clone()).unwrap()).unwrap(),
+        DecodedResponse::Json(Value::Null)
+    );
+    let mut plugin = guest(&command, permission);
+    plugin.env_mut().senders.to_screen = env.senders.to_screen.clone();
+    assert_eq!(next_command_outcome(&mut plugin), Value::Null);
+    assert!(rx.try_recv().is_err());
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reader.scm");
+    std::fs::write(&path, "(yinz-declare-pane)").unwrap();
+    command["OpenPluginPaneFloating"]["plugin_url"] = json!(format!("file:{}", path.display()));
+    let result = screen_call(&mut env, command, |request| {
+        let ScreenInstruction::NewFloatingPluginPane(_, _, _, _, _, client, Some(done), _, _) =
+            request
+        else {
+            panic!("{request:?}")
+        };
+        assert_eq!(client, actor());
+        drop(done);
+    });
+    assert_eq!(result.unwrap(), Value::Null);
+}
+
+#[test]
+fn terminal_placement_returns_routed_identity_or_null() {
+    for (editor, name, permission) in [
+        (
+            false,
+            "OpenCommandPaneInPlaceOfPaneId",
+            PermissionType::RunCommands,
+        ),
+        (
+            true,
+            "OpenEditPaneInPlaceOfPaneId",
+            PermissionType::OpenFiles,
+        ),
+    ] {
+        let mut env = env();
+        let command = json!({(name):[{"Terminal":7},{"path":"/usr/bin/true"},true,{}]});
+        before_launch(&mut env, &command, permission);
+        for placed in [true, false] {
+            let result = pty_call(&mut env, command.clone(), |request| {
+                let PtyInstruction::SpawnInPlaceTerminal(
+                    Some(action),
+                    _,
+                    _,
+                    ClientTabIndexOrPaneId::PaneId(target),
+                    Some(mut done),
+                ) = request
+                else {
+                    panic!("{request:?}")
+                };
+                assert_eq!(target.to_string(), "terminal_7");
+                assert_eq!(matches!(action, TerminalAction::OpenFile(_)), editor);
+                if placed {
+                    done.set_affected_pane_id(PaneId::Terminal(TerminalId::new(32)));
+                }
+            });
+            assert_eq!(
+                result.unwrap(),
+                if placed {
+                    json!({"Terminal":32})
+                } else {
+                    Value::Null
+                }
+            );
+        }
+    }
+}
+
+fn checkout_current(placed: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    std::fs::create_dir(cwd.join("subdir")).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&cwd)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let command = json!({"OpenCommandPaneInGitCheckoutNearPlugin":[{"path":"/usr/bin/true"},"/host/subdir","Current"]});
+    let mut env = env();
+    env.plugin_cwd = cwd.clone();
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_pty = Some(SenderWithContext::new(tx));
+    before_launch(&mut env, &command, PermissionType::RunCommands);
+    assert!(rx.try_recv().is_err());
+    let mut plugin = guest(&command, PermissionType::RunCommands);
+    plugin.env_mut().senders.to_pty = env.senders.to_pty.clone();
+    plugin.env_mut().plugin_cwd = cwd.clone();
+    let id = env.plugin_id;
+    let failure = "Yinz did not open the agent pane";
+    for boundary in 0..3 {
+        let client = if boundary == 1 {
+            actor()
+        } else {
+            env.client_id
+        };
+        thread::scope(|scope| {
+            let handler = scope.spawn(|| {
+                let PtyInstruction::SpawnTerminal(
+                    Some(TerminalAction::RunCommand(run)),
+                    _,
+                    NewPanePlacement::Tiled { .. },
+                    false,
+                    route,
+                    Some(mut done),
+                    false,
+                ) = rx.recv_timeout(WAIT).unwrap().0
+                else {
+                    panic!()
+                };
+                assert_eq!(run.command, Path::new("/usr/bin/true"));
+                assert_eq!(run.cwd.as_ref(), Some(&cwd));
+                let origin = run.originating_plugin.unwrap();
+                assert_eq!((origin.plugin_id, origin.client_id), (id, client));
+                assert_eq!(
+                    route,
+                    ClientTabIndexOrPaneId::PaneIdOrClient(PaneId::Plugin(id), client)
+                );
+                assert!(done.wait_for_agent_start);
+                done.set_affected_tab_id(TabId::new(11));
+                if placed {
+                    done.set_affected_pane_id(PaneId::Terminal(TerminalId::new(37)));
+                }
+            });
+            if boundary == 2 {
+                let value = next_command_outcome(&mut plugin);
+                if placed {
+                    assert_eq!(value, json!({"Terminal":37}));
+                } else {
+                    assert_eq!(error_outcome(&value), failure);
+                }
+            } else {
+                let result = if boundary == 0 {
+                    run_plugin_command(&mut env, serde_json::from_value(command.clone()).unwrap())
+                        .map(DecodedResponse::expect_json)
+                } else {
+                    callback(&mut env, command.clone())
+                };
+                if placed {
+                    assert_eq!(result.unwrap(), json!({"Terminal":37}));
+                } else {
+                    guest_failure(result, failure);
+                }
+            }
+            handler.join().unwrap();
+            assert!(rx.try_recv().is_err());
+        });
+    }
+}
+
+#[test]
+fn checkout_current_returns_required_terminal() {
+    checkout_current(true)
+}
+
+#[test]
+fn checkout_current_missing_identity_preserves_guest_error() {
+    checkout_current(false)
+}
+
+fn multipane_wire() -> Value {
+    json!({"id":8,"children":[{"Terminal":7},{"Terminal":9}],"x":3,"y":4,"rows":18,"columns":90,"split":{"direction":"LeftRight","ratio":5000}})
+}
+
+fn missing_readback(create: bool) {
+    use yinz_types::multipane::MultipaneOperation;
+    let mut env = env();
+    env.set_permissions(
+        [
+            PermissionType::ChangeApplicationState,
+            PermissionType::OpenTerminalsOrPlugins,
+        ]
+        .into(),
+    );
+    let child = json!({"Plugin":{"url":"file:/reader.scm","configuration":{}}});
+    let command = if create {
+        json!({"CreateMultipane":{"children":[{"Existing":{"Terminal":7}},child],"placement":{"kind":"Dismissible","coordinates":{"x":{"Fixed":3},"y":{"Fixed":4},"width":{"Fixed":90},"height":{"Fixed":18}}},"split":{"direction":"LeftRight","ratio":5000},"focus":null}})
+    } else {
+        json!({"ReplaceMultipaneChild":{"id":8,"slot":1,"child":child}})
+    };
+    let (send, screen) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(send));
+    let (send, pty) = channels::unbounded();
+    env.senders.to_pty = Some(SenderWithContext::new(send));
+    let (send, plugins) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(send));
+    let handler = thread::spawn(move || {
+        let next = || {
+            let ScreenInstruction::Multipane {
+                operation,
+                client_id,
+                response,
+            } = screen.recv_timeout(WAIT).unwrap().0
+            else {
+                panic!()
+            };
+            assert_eq!(client_id, actor());
+            (operation, response)
+        };
+        if create {
+            let (op, reply) = next();
+            assert!(matches!(op, MultipaneOperation::Validate(_)));
+            reply.send(Ok(None)).unwrap();
+            let PtyInstruction::SpawnTerminal(_, _, _, true, _, Some(mut done), _) =
+                pty.recv_timeout(WAIT).unwrap().0
+            else {
+                panic!()
+            };
+            done.set_affected_pane_id(PaneId::Terminal(TerminalId::new(9)));
+        }
+        let (op, reply) = next();
+        if create {
+            assert!(matches!(op, MultipaneOperation::Create { .. }));
+        } else {
+            assert!(matches!(op, MultipaneOperation::Get(_)));
+        }
+        reply
+            .send(Ok(Some(serde_json::from_value(multipane_wire()).unwrap())))
+            .unwrap();
+        let PluginInstruction::LoadIntoSlot {
+            slot, client_id, ..
+        } = plugins.recv_timeout(WAIT).unwrap().0
+        else {
+            panic!()
+        };
+        assert_eq!(client_id, actor());
+        assert_eq!(slot.to_string(), "terminal_9");
+        let (op, reply) = next();
+        assert!(matches!(op,MultipaneOperation::Get(id) if id.0==8));
+        reply.send(Ok(None)).unwrap();
+    });
+    let result = callback(&mut env, command);
+    handler.join().unwrap();
+    assert_eq!(result.unwrap(), Value::Null);
+}
+
+#[test]
+fn create_multipane_missing_readback_is_null() {
+    missing_readback(true)
+}
+#[test]
+fn replace_multipane_child_missing_readback_is_null() {
+    missing_readback(false)
+}
+
+#[test]
+fn update_multipane_returns_container_or_error() {
+    use yinz_types::multipane::MultipaneOperation;
+    let mut env = env();
+    env.set_permissions([PermissionType::ChangeApplicationState].into());
+    for exists in [true, false] {
+        let result = screen_call(
+            &mut env,
+            json!({"UpdateMultipane":{"id":8,"coordinates":null,"split":null,"override_user_placement":false}}),
+            |request| {
+                let ScreenInstruction::Multipane {
+                    operation: MultipaneOperation::Update(_),
+                    response,
+                    client_id,
+                } = request
+                else {
+                    panic!()
+                };
+                assert_eq!(client_id, actor());
+                response
+                    .send(if exists {
+                        Ok(Some(serde_json::from_value(multipane_wire()).unwrap()))
+                    } else {
+                        Err("missing".into())
+                    })
+                    .unwrap();
+            },
+        );
+        if exists {
+            assert_eq!(result.unwrap(), multipane_wire());
+        } else {
+            guest_failure(result, "missing");
+        }
+    }
+}
+
+fn private_paths(root: &Path) -> Arc<yinz_runtime::RuntimePaths> {
+    Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root)).unwrap(),
+    )
+}
+
+use yinz_storage::data_access::{DataAccess, PluginDataBackend};
+use yinz_storage::plugin_data_store::private_namespace;
+
+#[test]
+fn shared_namespace_denial_and_conflict_keep_guest_text() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = env();
+    env.data_access = Arc::new(DataAccess::sqlite(root.path()));
+    env.set_permissions([PermissionType::PluginData].into());
+    guest_failure(callback(&mut env,json!({"DataCatalog":{"namespace":"shared:other"}})),
+        "reading or writing the shared namespace `shared:other` needs the SharedPluginData permission");
+    let def = EntityDef::new("records", 1).attr(AttrDef::new("body", AttrKind::Text));
+    run_plugin_command(
+        &mut env,
+        PluginCommand::DataDefineEntity {
+            namespace: None,
+            def,
+            allow_destructive: false,
+        },
+    )
+    .unwrap();
+    let command = json!(PluginCommand::DataApply {
+        namespace: None,
+        mutations: vec![Mutation::put("records")
+            .uid("one")
+            .set("body", "first")
+            .expect_absent()
+            .build()]
+    });
+    callback(&mut env, command.clone()).unwrap();
+    guest_failure(callback(&mut env,command),"data conflict: a row of `records` this write expected not to exist is already there; re-read it and decide again");
+}
+
+const TOO_LARGE: usize = 67_108_865;
+
+#[test]
+fn git_probe_encoding_error_keeps_guest_chain() {
+    let wire =
+        json!({"GetPaneGitProbe":{"pane_id":{"Terminal":7},"cwd":"/repo","refresh_token":null}});
+    let mut plugin = guest(&wire, PermissionType::ReadApplicationState);
+    let (tx, rx) = channels::unbounded();
+    plugin.env_mut().senders.to_pty = Some(SenderWithContext::new(tx));
+    let handler = thread::spawn(move || {
+        for _ in 0..2 {
+            let PtyInstruction::GetPaneGitProbe {
+                response_channel, ..
+            } = rx.recv_timeout(WAIT).unwrap().0
+            else {
+                panic!()
+            };
+            response_channel
+                .send(GetPaneGitProbeResponse::Ok(PaneGitProbe {
+                    host: "local".into(),
+                    cwd: "/repo".into(),
+                    exit_code: Some(0),
+                    metadata: vec![1; TOO_LARGE],
+                    config: vec![],
+                }))
+                .unwrap();
+        }
+    });
+    let expected="encoding GetPaneGitProbe success reply: binary slot GitMetadata: binary payload exceeds 67108864 decoded bytes";
+    guest_failure(callback(plugin.env_mut(), wire), expected);
+    assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
+    handler.join().unwrap();
+}
+
+// Only the initial fetch is oversized. Every refresh returns a distinct small
+// value so registration is observable even after a failed response.
+struct ReplyBackend {
+    namespace: String,
+    fetches: AtomicU64,
+}
+impl PluginDataBackend for ReplyBackend {
+    fn fetch(&self, _: &str, request: &FetchRequest) -> Result<DataRows, DataError> {
+        let n = self.fetches.fetch_add(1, Ordering::Relaxed);
+        if n == 0 && request.entity == "missing" {
+            return Err(DataError::Storage("initial fetch failed".into()));
+        }
+        let bytes = if n == 0 {
+            vec![1; TOO_LARGE]
+        } else {
+            n.to_le_bytes().to_vec()
+        };
+        Ok(DataRows {
+            columns: vec!["contents".into()],
+            rows: vec![vec![DataValue::Blob(bytes)]],
+            truncated: false,
+            next_cursor: None,
+        })
+    }
+    fn catalog(&self, _: Option<&str>) -> Result<Vec<DataEntityInfo>, DataError> {
+        Ok(vec![DataEntityInfo {
+            namespace: self.namespace.clone(),
+            owner_plugin: "test".into(),
+            def: EntityDef::new("records", 1).attr(
+                AttrDef::new("contents", AttrKind::Blob)
+                    .default(DataValue::Blob(vec![1; TOO_LARGE])),
+            ),
+        }])
+    }
+    fn count(&self, _: &str, _: &FetchRequest) -> Result<u64, DataError> {
+        unreachable!()
+    }
+    fn define_entity(
+        &self,
+        _: &str,
+        _: &str,
+        _: &EntityDef,
+        _: bool,
+    ) -> Result<DataSchemaInfo, DataError> {
+        unreachable!()
+    }
+    fn apply(&self, _: &str, _: &[Mutation]) -> Result<ApplyReport, DataError> {
+        unreachable!()
+    }
+}
+
+fn fresh_backend(env: &mut PluginEnv) {
+    env.data_access = Arc::new(DataAccess::from_backend(Arc::new(ReplyBackend {
+        namespace: private_namespace(env.data_owner.as_str()),
+        fetches: AtomicU64::new(0),
+    })));
+}
+fn data_failure(command: PluginCommand, expected: &str) {
+    let wire = json!(command);
+    let mut plugin = guest(&wire, PermissionType::PluginData);
+    fresh_backend(plugin.env_mut());
+    guest_failure(callback(plugin.env_mut(), wire), expected);
+    fresh_backend(plugin.env_mut());
+    assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
+}
+#[test]
+fn data_fetch_encoding_error_keeps_guest_chain() {
+    data_failure(PluginCommand::DataFetch{request:FetchRequest::entity("records")},
+        "encoding DataFetch success reply: binary slot RowBlob: binary payload exceeds 67108864 decoded bytes");
+}
+#[test]
+fn data_catalog_encoding_error_keeps_guest_chain() {
+    data_failure(PluginCommand::DataCatalog{namespace:None},
+        "encoding DataCatalog success reply: binary slot CatalogDefault: binary payload exceeds 67108864 decoded bytes");
+}
+
+fn watch_wire(entity: &str) -> Value {
+    json!(PluginCommand::DataWatch {
+        request: FetchRequest::entity(entity),
+        mode: WatchMode::Rows
+    })
+}
+
+fn assert_registered(env: &PluginEnv, id: DataWatchId, client: crate::ClientId) {
+    assert_eq!(
+        env.watch_generations.lock().unwrap().get(&id).copied(),
+        env.generation
+    );
+    assert!(env
+        .subscriptions
+        .lock()
+        .unwrap()
+        .contains(&EventType::PluginDataChanged));
+    let changes = env
+        .data_access
+        .plugin_data()
+        .refresh_watches(
+            &private_namespace(env.data_owner.as_str()),
+            &["records".into()].into(),
+        )
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    let change = &changes[0];
+    assert_eq!(
+        (change.watch_id, change.plugin_id, change.client_id),
+        (id, env.plugin_id, client)
+    );
+}
+fn assert_unregistered(env: &PluginEnv, entity: &str, subscribed: bool) {
+    assert!(env.watch_generations.lock().unwrap().is_empty());
+    assert_eq!(
+        env.subscriptions
+            .lock()
+            .unwrap()
+            .contains(&EventType::PluginDataChanged),
+        subscribed
+    );
+    assert!(env
+        .data_access
+        .plugin_data()
+        .refresh_watches(
+            &private_namespace(env.data_owner.as_str()),
+            &[entity.into()].into()
+        )
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn failed_watch_registration_keeps_store_generation_and_subscription_unchanged() {
+    let mut env = env();
+    env.set_permissions([PermissionType::PluginData].into());
+    env.generation = Some(next_generation().unwrap());
+    fresh_backend(&mut env);
+    assert_unregistered(&env, "missing", false);
+    guest_failure(
+        callback(&mut env, watch_wire("missing")),
+        "initial fetch failed",
+    );
+    assert_unregistered(&env, "missing", false);
+}
+
+#[test]
+fn data_watch_encoding_error_preserves_registered_watch_and_guest_chain() {
+    let expected="encoding DataWatch success reply: binary slot RowBlob: binary payload exceeds 67108864 decoded bytes";
+    for supervised in [false, true] {
+        let wire = watch_wire("records");
+        let mut plugin = guest(&wire, PermissionType::PluginData);
+        let generation = plugin.generation();
+        let env = plugin.env_mut();
+        fresh_backend(env);
+        let (send, receive) = channels::unbounded();
+        env.senders.to_plugin = Some(SenderWithContext::new(send));
+        assert_unregistered(env, "records", false);
+        crate::yinz_exports::WATCH_REGISTERED
+            .set(Some(|env, id| assert_registered(env, id, env.client_id)));
+        let client = if supervised {
+            let client = env.client_id;
+            assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
+            client
+        } else {
+            assert_ne!(env.client_id, actor());
+            guest_failure(callback(env, wire), expected);
+            actor()
+        };
+        assert!(crate::yinz_exports::WATCH_REGISTERED.take().is_none());
+        let env = plugin.env_mut();
+        let id = DataWatchId::new(1);
+        assert_registered(env, id, client);
+        crate::yinz_exports::notify_data_watchers(
+            env.data_access.plugin_data(),
+            &env.watch_generations,
+            &env.senders,
+            &private_namespace(env.data_owner.as_str()),
+            &["records".into()].into(),
+        );
+        let PluginInstruction::PluginReply(recipient, who, epoch, event, reply) =
+            receive.recv_timeout(WAIT).unwrap().0
+        else {
+            panic!()
+        };
+        assert_eq!((recipient, who, epoch), (env.plugin_id, client, generation));
+        assert!(matches!(event,Event::PluginDataChanged{watch_id,..} if watch_id==id));
+        assert!(receive.try_recv().is_err());
+        if supervised {
+            plugin.dispose_with_cleanup(false);
+            assert!(reply.claim().is_none());
+            // Disposal drops the mailbox and watches. The retired environment
+            // retains its subscriptions until the environment itself is dropped.
+            assert_unregistered(plugin.env(), "records", true);
+        } else {
+            assert_eq!(reply.claim(), Some((client, event)));
+            assert_eq!(
+                callback(env, json!({"DataUnwatch":{"watch_id":1}})).unwrap(),
+                json!(true)
+            );
+            assert_unregistered(env, "records", true);
+        }
+    }
+}
+
+fn finder_request(cwd: &Path, check: impl FnOnce(yinz_types::pick::PickRequest)) {
+    let mut env = env();
+    env.set_permissions([PermissionType::MessageAndLaunchOtherPlugins].into());
+    let (tx, rx) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let (tx, pty) = channels::unbounded();
+    env.senders.to_pty = Some(SenderWithContext::new(tx));
+    let wire = json!({"Pick":{"Start":{"request_id":"one","options":{"kind":"file","roots":null,"extensions":["pdf"],"timeoutMs":30000,"hidden":true}}}});
+    let start = screen_call(&mut env, wire, |request| {
+        let ScreenInstruction::GetFocusedPaneInfo {
+            client_id,
+            response_channel,
+        } = request
+        else {
+            panic!()
+        };
+        assert_eq!(client_id, actor());
+        response_channel
+            .send(GetFocusedPaneInfoResponse::Ok {
+                tab_id: TabId::new(0),
+                pane_id: PaneId::Terminal(TerminalId::new(7)),
+            })
+            .unwrap();
+        let PtyInstruction::GetPaneCwd {
+            response_channel, ..
+        } = pty.recv_timeout(WAIT).unwrap().0
+        else {
+            panic!()
+        };
+        response_channel
+            .send(GetPaneCwdResponse::Ok(cwd.to_owned()))
+            .unwrap();
+    });
+    assert_eq!(start.unwrap(), Value::Null);
+    let PluginInstruction::Pick {
+        command,
+        cwd: focused,
+        client_id,
+        ..
+    } = rx.try_recv().unwrap().0
+    else {
+        panic!()
+    };
+    assert_eq!(client_id, actor());
+    assert_eq!(focused, cwd);
+    crate::plugin_bridge::picker::with_open_picker(focused, command, check);
+    assert_eq!(
+        callback(
+            &mut env,
+            json!({"Pick":{"Cancel":{"request_id":"one","timeout":false}}})
+        )
+        .unwrap(),
+        Value::Null
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap().0,
+        PluginInstruction::Pick {
+            command: yinz_types::pick::PickCommand::Cancel { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn picker_request_preserves_literal_options_cwd_and_nulls() {
+    let mut plugin = guest(
+        &json!({"Pick":"Request"}),
+        PermissionType::ReadApplicationState,
+    );
+    assert_eq!(next_command_outcome(&mut plugin), Value::Null);
+    finder_request(Path::new("/work"), |request| {
+        plugin.env_mut().pick_request = Some(request);
+        let expected = json!({"options":{"kind":"file","roots":null,"extensions":["pdf"],"timeoutMs":30000,"hidden":true},"cwd":"/work"});
+        assert_eq!(
+            callback(plugin.env_mut(), json!({"Pick":"Request"})).unwrap(),
+            expected
+        );
+        assert_eq!(next_command_outcome(&mut plugin), expected);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn picker_request_non_utf8_cwd_keeps_guest_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+    std::fs::create_dir(&cwd).unwrap();
+    let wire = json!({"Pick":"Request"});
+    let mut plugin = guest(&wire, PermissionType::ReadApplicationState);
+    finder_request(&cwd, |request| {
+        assert_eq!(request.cwd, cwd);
+        plugin.env_mut().pick_request = Some(request);
+        let expected =
+            "yinz's answer could not be serialized: path contains invalid UTF-8 characters";
+        guest_failure(callback(plugin.env_mut(), wire), expected);
+        assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
+    });
+}
+
+fn mutation(root: &Path, wire: &Value) -> SteelPlugin {
+    let mut plugin = guest(wire, PermissionType::ReadApplicationState);
+    plugin.env_mut().paths = private_paths(root);
+    std::fs::create_dir_all(plugin.env().paths.socket_dir()).unwrap();
+    plugin
+}
+
+fn require_change(plugin: &mut SteelPlugin, wire: &Value) {
+    let name = wire
+        .as_str()
+        .unwrap_or_else(|| wire.as_object().unwrap().keys().next().unwrap());
+    let expected = format!(
+        "'{name}' requires 'ChangeApplicationState'; request it with RequestPluginPermissions"
+    );
+    assert_eq!(
+        callback(plugin.env_mut(), wire.clone())
+            .unwrap_err()
+            .to_string(),
+        expected
+    );
+    assert_eq!(error_outcome(&next_command_outcome(plugin)), expected);
+    plugin
+        .env_mut()
+        .set_permissions([PermissionType::ChangeApplicationState].into());
+}
+
+fn checkpoint(env: &PluginEnv, name: &str) -> std::path::PathBuf {
+    let folder = env.paths.session_info_dir().join(name);
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &folder,
+        "",
+        &("layout { pane; }".into(), Default::default()),
+    )
+    .unwrap();
+    folder
+}
+
+fn operation_error(plugin: &mut SteelPlugin, wire: &Value, prefix: &str) {
+    let error = callback(plugin.env_mut(), wire.clone()).unwrap_err();
+    assert!(error.is::<GuestError>(), "{error:#}");
+    assert!(error.to_string().starts_with(prefix), "{error:#}");
+    assert_eq!(
+        error_outcome(&next_command_outcome(plugin)),
+        error.to_string()
+    );
+}
+
+#[test]
+fn kill_sessions_replies_true_after_acknowledgment() {
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir().unwrap();
+    let wire = json!({"KillSessionsAndReply":["other"]});
+    let mut plugin = mutation(root.path(), &wire);
+    let socket = plugin.env().paths.socket_dir().join("other");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    require_change(&mut plugin, &wire);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    for supervised in [false, true] {
+        thread::scope(|scope| {
+            let (send, acked) = channels::bounded(1);
+            let listener = &listener;
+            let peer = scope.spawn(move || {
+                let deadline = Instant::now() + WAIT;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::yield_now()
+                        },
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut len = [0; 4];
+                stream.read_exact(&mut len).unwrap();
+                let mut payload = vec![0; u32::from_le_bytes(len) as usize];
+                stream.read_exact(&mut payload).unwrap();
+                assert!(!payload.is_empty());
+                send.send(()).unwrap();
+                stream.write_all(&[0; 4]).unwrap();
+            });
+            let result = if supervised {
+                next_command_outcome(&mut plugin)
+            } else {
+                callback(plugin.env_mut(), wire.clone()).unwrap()
+            };
+            acked.try_recv().unwrap();
+            peer.join().unwrap();
+            assert_eq!(result, json!(true));
+        });
+    }
+    drop(listener);
+    std::fs::remove_file(socket).unwrap();
+    operation_error(&mut plugin, &wire, "Failed to kill session other:");
+}
+
+#[test]
+fn delete_dead_session_replies_true_after_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let wire = json!({"DeleteDeadSessionAndReply":"other"});
+    let mut plugin = mutation(root.path(), &wire);
+    let dir = checkpoint(plugin.env(), "other");
+    require_change(&mut plugin, &wire);
+    assert!(dir.exists());
+    assert_eq!(
+        callback(plugin.env_mut(), wire.clone()).unwrap(),
+        json!(true)
+    );
+    assert!(!dir.exists());
+    checkpoint(plugin.env(), "other");
+    assert_eq!(next_command_outcome(&mut plugin), json!(true));
+    assert!(!dir.exists());
+    operation_error(&mut plugin, &wire, "Failed to delete dead session:");
+}
+
+fn held_bulk(plugin: &mut SteelPlugin, supervised: bool, timeout: bool) {
+    let dead = [
+        checkpoint(plugin.env(), "first"),
+        checkpoint(plugin.env(), "second"),
+    ];
+    let (entered, entry) = channels::bounded(1);
+    let (release, resume) = channels::bounded(1);
+    let (finished, complete) = channels::bounded(1);
+    let (returned, replies) = channels::bounded(1);
+    crate::yinz_exports::DELETE_BARRIER.set(Some(crate::yinz_exports::DeleteBarrier {
+        entered,
+        release: resume,
+        finished,
+    }));
+    thread::scope(|scope| {
+        let folders = &dead;
+        let observer = scope.spawn(move || {
+            entry.recv_timeout(WAIT).unwrap();
+            if timeout {
+                replies.recv_timeout(WAIT).unwrap();
+            } else {
+                assert!(replies.try_recv().is_err());
+            }
+            assert!(folders.iter().all(|path| path.exists()));
+            release.send(()).unwrap();
+        });
+        let result = if supervised {
+            Ok(next_command_outcome(plugin))
+        } else {
+            callback(plugin.env_mut(), json!("DeleteAllDeadSessionsAndReply"))
+        };
+        returned.send(()).ok();
+        if timeout {
+            if supervised {
+                assert_eq!(
+                    error_outcome(&result.unwrap()),
+                    "Timed out deleting dead sessions"
+                );
+            } else {
+                guest_failure(result, "Timed out deleting dead sessions");
+            }
+            complete.recv_timeout(WAIT).unwrap();
+        } else {
+            complete.try_recv().unwrap();
+            assert_eq!(result.unwrap(), json!(true));
+        }
+        observer.join().unwrap();
+    });
+    assert!(dead.iter().all(|path| !path.exists()));
+}
+
+#[test]
+fn delete_all_dead_sessions_waits_for_filesystem_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let wire = json!("DeleteAllDeadSessionsAndReply");
+    let mut plugin = mutation(root.path(), &wire);
+    let live = checkpoint(plugin.env(), "live");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(plugin.env().paths.socket_dir().join("live"))
+            .unwrap();
+    let saved = checkpoint(plugin.env(), "first");
+    require_change(&mut plugin, &wire);
+    assert!(saved.exists());
+    for supervised in [false, true] {
+        held_bulk(&mut plugin, supervised, false);
+        assert!(live.exists());
+    }
+}
+
+#[test]
+fn bulk_delete_preserves_timeout_and_inventory_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let wire = json!("DeleteAllDeadSessionsAndReply");
+    let mut plugin = mutation(root.path(), &wire);
+    plugin
+        .env_mut()
+        .set_permissions([PermissionType::ChangeApplicationState].into());
+    for supervised in [false, true] {
+        held_bulk(&mut plugin, supervised, true);
+    }
+    let saved = checkpoint(plugin.env(), "first");
+    let socket = plugin.env().paths.socket_dir();
+    std::fs::rename(socket, socket.with_extension("original")).unwrap();
+    std::fs::write(socket, "not a directory").unwrap();
+    operation_error(
+        &mut plugin,
+        &wire,
+        "Failed to delete dead sessions: failed to read ",
+    );
+    assert!(saved.exists());
+}

@@ -1356,3 +1356,71 @@ fn valid_checkpoint_still_requires_valid_supplied_layout() {
     assert!(!socket(&f).exists());
     assert_eq!(calls(&f, "saved"), 0);
 }
+
+#[test]
+fn session_palette_switches_to_a_saved_current_server_session() {
+    use std::io::{Read, Write};
+    struct Text(String);
+    impl vte::Perform for Text {
+        fn print(&mut self, c: char) {
+            self.0.push(c);
+        }
+    }
+    let f = NativeFixture::new();
+    seed(&f, false);
+    fs::write(
+        &f.config,
+        r#"
+detachable_panes false
+pane_animations false
+load_plugins clear-defaults=true { "yinz:session-palette" { shared true; }; }
+keybinds { normal { bind "Ctrl Alt p" { ToggleCommandPalette; }; }; }
+"#,
+    )
+    .unwrap();
+    let mut command = f.command();
+    command
+        .arg("--layout")
+        .arg(&f.layout)
+        .args(["attach", "source", "--create"]);
+    let (mut child, mut terminal) = super::index::ansi_client(&mut command);
+    let mut parser = vte::Parser::new();
+    let mut step = |input: &[u8], markers: &[&str]| {
+        terminal.write_all(input).unwrap();
+        let mut text = Text(String::new());
+        let mut buf = [0; 8192];
+        while_running(
+            child.child(),
+            markers[0],
+            yinz_test_support::default_timeout(),
+            || {
+                match terminal.read(&mut buf) {
+                    Ok(n) => parser.advance(&mut text, &buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {},
+                    Err(e) => panic!("reading palette: {e}"),
+                }
+                if markers.iter().all(|m| text.0.contains(m)) {
+                    return Some(());
+                }
+                None
+            },
+        );
+    };
+    step(b"", &[CONTENT]);
+    step(b"\x1b[112;7u", &["Do · Project:"]);
+    step("Switch session…".as_bytes(), &["Switch session…"]);
+    step(b"\r", &["Local / restored", "Saved"]);
+    step(NAME.as_bytes(), &[NAME]);
+    step(b"\r", &["Waiting to run"]);
+    assert_eq!(calls(&f, "saved"), 0);
+    step(b"\r", &[MARKER]);
+    step(b"printf 'promoted-%s\\n' input\r", &["promoted-input"]);
+    assert_eq!(calls(&f, "saved"), 1);
+    f.action("source", &["list-panes"]);
+    f.action(NAME, &["detach"]);
+    assert_success(child.wait_with_output().unwrap());
+}

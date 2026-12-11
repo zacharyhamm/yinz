@@ -347,7 +347,7 @@ fn native_headless_index_reports_normal_exit_after_attach_before_repaint() {
     assert!(!capture.exists());
 }
 
-fn ansi_client(command: &mut Command) -> (GuardedChild, fs::File) {
+pub(super) fn ansi_client(command: &mut Command) -> (GuardedChild, fs::File) {
     let pty = nix::pty::openpty(
         Some(&nix::pty::Winsize {
             ws_row: 40,

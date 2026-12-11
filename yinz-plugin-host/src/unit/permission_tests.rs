@@ -130,17 +130,27 @@ fn plugin_info_self_inspection_needs_no_permission() {
 fn plugin_url_query_denial_is_an_error_not_an_empty_match() {
     let mut env = crate::test_env::test_env();
 
-    let command = PluginCommand::GetPluginIdsForUrl("file:/plugin.scm".into());
-    assert_eq!(
-        command_permission(CommandType::GetPluginIdsForUrl),
-        Some(PermissionType::ReadApplicationState)
-    );
-    assert_eq!(
-        run_plugin_command(&mut env, command)
-            .unwrap_err()
-            .to_string(),
-        "Permission denied: ReadApplicationState"
-    );
+    let (sender, requests) = yinz_runtime::channels::unbounded();
+    env.senders.to_plugin = Some(yinz_runtime::channels::SenderWithContext::new(sender));
+    for command in [
+        PluginCommand::GetPluginIdsForUrl("file:/plugin.scm".into()),
+        PluginCommand::GetPluginIdsForUrlWithConfiguration {
+            url: "file:/plugin.scm".into(),
+            configuration: Default::default(),
+        },
+    ] {
+        assert_eq!(
+            command_permission(CommandType::from(&command)),
+            Some(PermissionType::ReadApplicationState)
+        );
+        assert_eq!(
+            run_plugin_command(&mut env, command)
+                .unwrap_err()
+                .to_string(),
+            "Permission denied: ReadApplicationState"
+        );
+        assert!(requests.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -2785,7 +2795,11 @@ fn pane_metadata_in_focus_replies_requires_read_application_state() {
                     descriptor: PaneTabDescriptor {
                         label: "Files".into(),
                         location: "yinz:strider".into(),
-                        metadata: [("issue".into(), 42.into())].into(),
+                        metadata: [
+                            ("issue".into(), 42.into()),
+                            ("literal".into(), serde_json::json!({"$yinz-bytes":"AID/"})),
+                        ]
+                        .into(),
                         configuration: Default::default(),
                         initial_cwd: None,
                     },
@@ -2826,7 +2840,7 @@ fn pane_metadata_in_focus_replies_requires_read_application_state() {
         for slot in reply["tabs"].as_array().unwrap() {
             assert_eq!(
                 slot["descriptor"].get("metadata").cloned(),
-                read.then(|| serde_json::json!({"issue": 42}))
+                read.then(|| serde_json::json!({"issue": 42,"literal":{"$yinz-bytes":"AID/"}}))
             );
         }
     }

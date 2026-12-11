@@ -3,7 +3,6 @@
 use super::filesystem::resolve_fs_ancestors;
 use super::pane_creation::translate_plugin_path;
 use crate::plugin_map::PluginEnv;
-use crate::response::DecodedResponse;
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -15,6 +14,7 @@ use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
+use yinz_plugin_protocol::{LaunchReply, TypedReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::data_access::DataAccess;
 use yinz_types::agent::control::{AgentOutcome, AgentResponse};
@@ -39,7 +39,7 @@ pub(super) fn spawn_agent(
     name: Option<String>,
     mut context: BTreeMap<String, String>,
     start_suppressed: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result: SpawnAgentResponse = {
         let host_paths = env.plugin_config.is_builtin()
             && context
@@ -114,11 +114,11 @@ pub(super) fn spawn_agent(
         }
     };
     let spawned = result.map_err(crate::response::guest_error)?;
-    Ok(DecodedResponse::Json(serde_json::json!({
-        "pane_id": spawned.pane_id,
-        "branch": spawned.branch,
-        "cwd": spawned.cwd.map(|cwd| cwd.display().to_string()),
-    })))
+    Ok(TypedReply::Launch(LaunchReply::SpawnAgent {
+        pane_id: super::pane_creation::terminal_id(spawned.pane_id)?,
+        branch: spawned.branch,
+        cwd: spawned.cwd.map(|cwd| cwd.display().to_string()),
+    }))
 }
 
 #[derive(Debug)]

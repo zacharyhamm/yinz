@@ -1,4 +1,5 @@
 use super::*;
+use crate::response::DecodedResponse;
 use serde_json::json;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_types::data::{PermissionType, PluginCommand, SessionInfo, SessionListSnapshot};
@@ -469,9 +470,12 @@ fn unsupported_client_falls_back_to_current_server_sessions() {
     );
     // There is nothing to cancel on a client that cannot prepare a switch.
     assert_eq!(
-        switch(&mut env, SwitchRequest::Cancel("picker".into()))
-            .unwrap()
-            .expect_json(),
+        crate::response::granted(
+            &yinz_types::data::CommandType::SwitchSessionDestination,
+            switch(&mut env, SwitchRequest::Cancel("picker".into())).unwrap()
+        )
+        .unwrap()
+        .expect_json(),
         serde_json::json!("Complete")
     );
     let reply = switch(

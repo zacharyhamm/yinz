@@ -25,7 +25,8 @@ The notation describes data, not executable plugin source:
 These definitions retain the host field names and tuple positions. The Rust wire
 models in `yinz-plugin-types` define commands and events. The exhaustive
 `yinz_plugin_protocol::reply_model` table selects the Rust success model for
-each `CommandType`.
+each `CommandType`. Production handlers use that model for granted results,
+including unit acknowledgments.
 
 `GetCellPixelSize` reports the acting client's terminal cell width and height in
 pixels, or `null` until a valid report is available. It requires no permission.
@@ -808,6 +809,14 @@ keep the session's default directory unless the alias specifies one.
 
 ## Typed synchronous replies
 
+The production host (#516) constructs a `TypedReply` for each granted
+command. It checks the selected model and preserves the producer's existing
+range, path and null projections. Direct Rust callers of `run_plugin_command`
+still receive `DecodedResponse::Json` or, for `FsRead`, `DecodedResponse::Bytes`.
+Steel passes the JSON through and encodes the raw file buffer at the worker
+boundary. Permission refusals and operation errors keep their separate
+delivery paths and diagnostics.
+
 Pass the command and the bare success value to `decode_typed_reply`. Pass a
 matching `TypedReply` to `encode_typed_reply` to produce the bare value.
 `reply_model` exposes the selected schema, including nullability and launch
@@ -905,7 +914,7 @@ The bare inventory fallback for an unsupported client emits
 `"Ready"`, `"Complete"`, or the forwarded `{"Inventory": ...}`. The tagged
 inventory includes an explicit boolean `current_server_only`.
 
-The two editor commands use `configuration::ConfigurationSnapshot`.
+The host and SDK use `configuration::ConfigurationSnapshot` for both editor commands.
 Their `templates` map is required. A supplied override requires `path` and
 a nullable `node`. The reader defaults omitted `reset` to false, and the
 writer always emits its boolean. Typed Nodes in `saved`, `clients`, override
@@ -973,9 +982,11 @@ The Rust reader accepts compact markers and numeric arrays in the typed
 slots. It also accepts the documented positional envelope variants,
 including a positional Git response. Ordinary named fields remain required,
 including `next_cursor` in fetch rows and initial watch rows, `default` in
-catalog attributes, and `exit_code` in a populated Git probe. Typed data
-reply writers require finite real values. If the same payload violates an
-existing byte limit or slot rule, the byte diagnostic takes precedence.
+catalog attributes, and `exit_code` in a populated Git probe. The SDK's
+`encode_typed_reply` requires finite real values. If the same payload violates
+an existing byte limit or slot rule, the byte diagnostic takes precedence.
+Production keeps the existing serde projection of a native nonfinite Real
+as `{"Real":null}`.
 Steel's callback bridge converts bytes at canonical paths to bytevectors.
 
 ## Pane and agent launch replies

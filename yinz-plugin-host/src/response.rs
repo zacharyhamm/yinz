@@ -1,6 +1,6 @@
 //! Guest-visible replies to synchronous Steel host commands.
 use serde::Serialize;
-use yinz_plugin_protocol::{encode_reply, SuccessReply};
+use yinz_plugin_protocol::{encode_host_reply, reply_model, TypedReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{CommandType, LayoutParsingError, PermissionType};
 
@@ -45,18 +45,16 @@ pub(crate) fn layout_parsing_error(error: LayoutParsingError) -> anyhow::Error {
     }
 }
 
-pub(crate) fn value<T: Serialize>(from: T) -> Result<DecodedResponse> {
-    serde_json::to_value(from)
-        .map(DecodedResponse::Json)
-        .context("yinz's answer could not be serialized")
-}
-
-pub(crate) fn git_probe(probe: Option<yinz_types::data::PaneGitProbe>) -> Result<DecodedResponse> {
-    encode_reply(
-        &CommandType::GetPaneGitProbe,
-        SuccessReply::GetPaneGitProbe(probe),
-    )
-    .map(DecodedResponse::Json)
+pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedResponse> {
+    // Direct callers consume the original buffer. Only Steel needs the marker.
+    if let TypedReply::FsRead(bytes) = reply {
+        anyhow::ensure!(
+            reply_model(kind) == yinz_plugin_protocol::ReplyModel::FsRead,
+            "unexpected FsRead reply for {kind}"
+        );
+        return Ok(DecodedResponse::Bytes(bytes));
+    }
+    encode_host_reply(kind, reply).map(DecodedResponse::Json)
 }
 
 /// Direct host callers receive command-specific denials. The Steel dispatcher reports
@@ -65,6 +63,11 @@ pub(crate) fn denied(
     kind: CommandType,
     permission: Option<PermissionType>,
 ) -> Result<DecodedResponse> {
+    fn value<T: Serialize>(from: T) -> Result<DecodedResponse> {
+        serde_json::to_value(from)
+            .map(DecodedResponse::Json)
+            .context("yinz's answer could not be serialized")
+    }
     use CommandType::*;
     match kind {
         InspectConfiguration

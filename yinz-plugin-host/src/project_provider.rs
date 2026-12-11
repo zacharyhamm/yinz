@@ -138,7 +138,9 @@ struct Request {
     result: Match,
 }
 
-pub(crate) fn validate(input: Value) -> Result<Value, String> {
+pub(crate) fn validate(
+    input: Value,
+) -> Result<yinz_plugin_protocol::ValidatedProjectMatch, String> {
     let request: Request =
         serde_json::from_value(input).map_err(|e| format!("invalid project result: {e}"))?;
     if !yinz_types::project_provider::providers()
@@ -174,14 +176,12 @@ pub(crate) fn validate(input: Value) -> Result<Value, String> {
     }
     let identity =
         serde_json::to_string(&(request.provider, result.identity)).map_err(|e| e.to_string())?;
-    serde_json::to_value(Repository {
+    Ok(yinz_plugin_protocol::ValidatedProjectMatch {
         root: root.to_string_lossy().into_owned(),
-        provider_identity: Some(identity),
-        display_name: Some(result.name),
+        provider_identity: identity,
+        display_name: result.name,
         branch: result.branch,
-        ..Repository::default()
     })
-    .map_err(|e| e.to_string())
 }
 
 pub(crate) fn publish(generation: u64, value: Value) -> Result<bool, String> {

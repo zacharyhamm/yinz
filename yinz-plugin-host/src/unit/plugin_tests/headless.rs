@@ -797,7 +797,7 @@ fn a_guest_opening_a_plugin_pane_returns_with_one_executor_thread() {
       (hash "plugin_url" "file:{}" "configuration" (hash)
             "floating_pane_coordinates" json-null "context" (hash)))))
     (set! state "returned")
-    (when (and (hash? pane) (hash-contains? pane "Plugin"))
+    (when (and (hash? pane) (equal? pane (hash "Plugin" 1)))
       (set! state (string-append "opened " (number->string (hash-ref pane "Plugin"))))))
   #t)
 (define (render rows cols) state)

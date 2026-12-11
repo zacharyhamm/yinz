@@ -4,7 +4,6 @@ use super::permissions::has_permission;
 use crate::plugin_bridge::handle_plugin_crash;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
-use crate::response::{value, DecodedResponse};
 use crate::{PaneId, PluginInstruction};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,7 @@ use std::time::Duration;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_bus::ServerInstruction;
+use yinz_plugin_protocol::TypedReply;
 use yinz_runtime::consts::VERSION;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::home::absolute_lexical;
@@ -182,7 +182,7 @@ pub(super) fn show_cursor(env: &PluginEnv, cursor_position: Option<(usize, usize
         .non_fatal();
 }
 
-pub(super) fn get_cell_pixel_size(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_cell_pixel_size(env: &mut PluginEnv) -> Result<TypedReply> {
     let (response_channel, receiver) = crossbeam::channel::bounded(1);
     env.senders
         .send_to_screen(ScreenInstruction::GetCellPixelSize {
@@ -201,10 +201,10 @@ pub(super) fn get_cell_pixel_size(env: &mut PluginEnv) -> Result<DecodedResponse
         u32::try_from(size.width).map_err(|_| anyhow!("Cell width is too large"))?;
         u32::try_from(size.height).map_err(|_| anyhow!("Cell height is too large"))?;
     }
-    value(size)
+    Ok(TypedReply::CellPixelSize(size))
 }
 
-pub(super) fn get_plugin_ids(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_plugin_ids(env: &mut PluginEnv) -> Result<TypedReply> {
     let ids = PluginIds {
         plugin_id: env.plugin_id,
         yinz_pid: ProcessId::new(process::id()),
@@ -214,19 +214,19 @@ pub(super) fn get_plugin_ids(env: &mut PluginEnv) -> Result<DecodedResponse> {
         host_id: env.senders.context()?.host_id.clone(),
         max_session_name_bytes: Some(max_session_name_bytes(env.paths.socket_dir())),
     };
-    value(ids)
+    Ok(TypedReply::PluginIds(ids))
 }
 
 pub(super) fn max_session_name_bytes(socket_dir: &Path) -> usize {
     yinz_runtime::paths::max_session_name_bytes(socket_dir)
 }
 
-pub(super) fn get_yinz_version() -> Result<DecodedResponse> {
-    value(VERSION)
+pub(super) fn get_yinz_version() -> Result<TypedReply> {
+    Ok(TypedReply::String(VERSION.to_owned()))
 }
 
-pub(super) fn generate_random_name() -> Result<DecodedResponse> {
-    value(generate_random_name_impl())
+pub(super) fn generate_random_name() -> Result<TypedReply> {
+    Ok(TypedReply::String(generate_random_name_impl()))
 }
 
 /// Answer with the folder holding the user's own plugins.
@@ -234,7 +234,7 @@ pub(super) fn generate_random_name() -> Result<DecodedResponse> {
 /// An empty string means the folder could not be resolved at all, which is the same convention
 /// `get_layout_dir` uses - a plugin that cannot be told where to write says so rather than
 /// guessing at a path.
-pub(super) fn get_user_plugin_dir(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_user_plugin_dir(env: &mut PluginEnv) -> Result<TypedReply> {
     // Absolutized here as well as in `home.rs`, because this is the one place the folder crosses
     // into a plugin: a plugin has no cwd to join a relative path onto, so whatever route the
     // value took to `PluginEnv` it must arrive absolute or not at all.
@@ -248,15 +248,15 @@ pub(super) fn get_user_plugin_dir(env: &mut PluginEnv) -> Result<DecodedResponse
         .and_then(|path| path.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| String::from(""));
 
-    value(user_plugin_dir_string)
+    Ok(TypedReply::String(user_plugin_dir_string))
 }
 
-pub(super) fn get_session_environment_variables(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_session_environment_variables(env: &mut PluginEnv) -> Result<TypedReply> {
     let mut session_env_vars = env.session_env_vars.clone();
     session_env_vars.extend(yinz_runtime::envs::child_session_env(
         &env.server_session.current(),
     ));
-    value(session_env_vars)
+    Ok(TypedReply::StringMap(session_env_vars))
 }
 
 /// Answer with the KDL configuration declared for one plugin alias.
@@ -267,7 +267,7 @@ pub(super) fn get_session_environment_variables(env: &mut PluginEnv) -> Result<D
 pub(super) fn get_plugin_alias_configuration(
     env: &mut PluginEnv,
     alias: String,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let configuration = env
         .plugin_aliases
         .lock()
@@ -277,7 +277,7 @@ pub(super) fn get_plugin_alias_configuration(
         .map(|run_plugin| run_plugin.configuration.inner().clone())
         .unwrap_or_default();
 
-    value(configuration)
+    Ok(TypedReply::StringMap(configuration))
 }
 
 pub(super) fn check_plugin(
@@ -285,7 +285,7 @@ pub(super) fn check_plugin(
     name: String,
     source: String,
     mode: yinz_types::authoring::PluginCheckMode,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let dir = env
         .user_plugin_dir
         .clone()
@@ -300,7 +300,7 @@ pub(super) fn check_plugin(
         ));
     }
     let report = crate::plugin_authoring::check_source(&path, &source, mode, env.paths.cache_dir());
-    value(report)
+    Ok(TypedReply::PluginCheck(report))
 }
 
 /// Read Screen's authoritative snapshot for a selected client.
@@ -323,7 +323,7 @@ fn client_timezone(
 pub(super) fn get_client_timezone(
     env: &mut PluginEnv,
     client_id: Option<yinz_types::internal_ids::ClientId>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let timezone = client_timezone(
         env,
         match client_id {
@@ -335,7 +335,9 @@ pub(super) fn get_client_timezone(
             None => env.client_id,
         },
     )?;
-    value(timezone.report())
+    Ok(TypedReply::NullableString(
+        timezone.report().map(str::to_owned),
+    ))
 }
 
 pub(super) fn get_local_utc_offset(
@@ -343,7 +345,7 @@ pub(super) fn get_local_utc_offset(
     epoch_ms: SignedUnixMillis,
     client_id: Option<yinz_types::internal_ids::ClientId>,
     timezone: Option<String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     use chrono::{Local, Offset, TimeZone};
     let offset = match (client_id, timezone) {
         (Some(_), Some(_)) => return Err(anyhow!("client_id and timezone are mutually exclusive")),
@@ -366,7 +368,7 @@ pub(super) fn get_local_utc_offset(
                 .unwrap_or_else(|| Local::now().offset().fix().local_minus_utc()),
         ),
     };
-    value(offset)
+    Ok(TypedReply::NullableSigned(offset))
 }
 
 pub(super) fn plugin_log_lines(
@@ -393,9 +395,9 @@ pub(super) fn read_plugin_log(
     env: &mut PluginEnv,
     name: String,
     lines: usize,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = plugin_log_lines(env, &name, lines, env.paths.log_file());
-    value(result?)
+    Ok(TypedReply::String(result?))
 }
 
 pub(super) fn post_message_to(env: &PluginEnv, plugin_message: PluginMessage) -> Result<()> {
@@ -531,10 +533,7 @@ pub(super) fn start_or_reload_plugin(env: &PluginEnv, url: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn get_plugin_info(
-    env: &mut PluginEnv,
-    id: Option<PluginId>,
-) -> Result<DecodedResponse> {
+pub(super) fn get_plugin_info(env: &mut PluginEnv, id: Option<PluginId>) -> Result<TypedReply> {
     let plugin_id = id.unwrap_or(env.plugin_id);
     let info = if plugin_id == env.plugin_id {
         Some((env.background, Some(env.surface == Surface::Pane)))
@@ -549,14 +548,14 @@ pub(super) fn get_plugin_info(
         background,
         pane,
     });
-    value(info)
+    Ok(TypedReply::PluginInfo(info))
 }
 
 pub(super) fn get_plugin_ids_for_url(
     env: &mut PluginEnv,
     url: String,
     configuration: Option<BTreeMap<String, String>>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (response_channel, response) = crossbeam::channel::bounded(1);
     let result = env
         .senders
@@ -573,7 +572,7 @@ pub(super) fn get_plugin_ids_for_url(
         })
         .map_err(|error| format!("{error:#}"))
         .and_then(|result| result);
-    value(result.map_err(anyhow::Error::msg)?)
+    Ok(TypedReply::Plugins(result.map_err(anyhow::Error::msg)?))
 }
 
 pub(super) fn reload_plugin_by_url(env: &PluginEnv, url: String) -> Result<()> {
@@ -590,7 +589,7 @@ pub(super) fn configuration_editor(
     env: &mut PluginEnv,
     edit: Option<yinz_types::configuration::Edit>,
     theme: Option<String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (reply, receiver) = crossbeam::channel::bounded(1);
     env.senders
         .send_to_server(ServerInstruction::ConfigurationEditor { edit, theme, reply })
@@ -599,14 +598,18 @@ pub(super) fn configuration_editor(
         .recv_timeout(std::time::Duration::from_secs(30))
         .context("configuration editor did not reply")?
         .map_err(|e| anyhow!("{e}"))?;
-    value(snapshot)
+    // The server channel still carries the editor document as JSON. Read its
+    // transport type here, without applying the stricter SDK wire validator.
+    Ok(TypedReply::Configuration(
+        serde_json::from_value(snapshot).context("reading configuration editor response")?,
+    ))
 }
 
 pub(super) fn project_config(
     env: &mut PluginEnv,
     directory: PathBuf,
     write: Option<(String, Option<String>)>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let directory = if directory.is_absolute() {
         directory
     } else {
@@ -628,7 +631,7 @@ pub(super) fn project_config(
     } else {
         yinz_config::project_config::access_root(&root, None).map_err(|e| anyhow!(e))?
     };
-    value(snapshot)
+    Ok(TypedReply::ProjectConfig(snapshot))
 }
 
 pub(super) fn reload_plugin(env: &PluginEnv, plugin_id: PluginId) {
@@ -768,15 +771,15 @@ fn local_time(epoch_ms: SignedUnixMillis) -> Result<String> {
         .join(" "))
 }
 
-pub(super) fn get_local_time(epoch_ms: SignedUnixMillis) -> Result<DecodedResponse> {
-    value(
+pub(super) fn get_local_time(epoch_ms: SignedUnixMillis) -> Result<TypedReply> {
+    Ok(TypedReply::String(
         local_time(epoch_ms)
             .context("formatting local date")
             .unwrap_or_else(|error| {
                 Err::<(), _>(error).non_fatal();
                 "Date unavailable".into()
             }),
-    )
+    ))
 }
 
 #[cfg(test)]

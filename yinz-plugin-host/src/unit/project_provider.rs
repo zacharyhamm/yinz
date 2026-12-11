@@ -15,16 +15,37 @@ fn project_matches_validate_containment_namespaces_and_generation() {
     register(make("marker"), 10, 1).unwrap();
     register(make("other"), 20, 2).unwrap();
     let input = json!({"provider":"marker", "generation":10, "cwd":root.join("child"), "result":{"identity":"same", "name":"Work", "root": root}});
-    let first = validate(input.clone()).unwrap();
+    let project = |request| {
+        crate::response::granted(
+            &yinz_types::data::CommandType::ValidateProjectMatch,
+            yinz_plugin_protocol::TypedReply::ValidatedProjectMatch(validate(request).unwrap()),
+        )
+        .unwrap()
+        .expect_json()
+    };
+    let first = project(input.clone());
     assert!(first.get("common_dir").is_none());
     assert!(first.get("host").is_none());
     let mut other = input.clone();
     other["provider"] = json!("other");
     other["generation"] = json!(20);
-    assert_ne!(
-        first["provider_identity"],
-        validate(other).unwrap()["provider_identity"]
-    );
+    let second = project(other);
+    for (actual, identity) in [
+        (&first, r#"["marker","same"]"#),
+        (&second, r#"["other","same"]"#),
+    ] {
+        assert!(actual.get("host").is_none() && actual.get("common_dir").is_none());
+        assert!(actual.get("branch").is_none());
+        let expected = json!({"provider_identity":identity,"display_name":"Work","root":root});
+        assert_eq!(actual, &expected);
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    assert_ne!(first["provider_identity"], second["provider_identity"]);
+    let mut bad = input.clone();
+    bad["generation"] = json!(20);
+    assert!(validate(bad.clone()).is_err());
+    bad.as_object_mut().unwrap().remove("generation");
+    assert!(validate(bad).is_err());
     for (key, value) in [
         ("identity", json!("")),
         ("name", json!(" \n")),

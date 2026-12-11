@@ -1,9 +1,9 @@
 //! Requests always travel to the acting client, never to the plugin's map owner.
-use crate::response::{value, DecodedResponse};
 use crate::{plugin_map::PluginEnv, yinz_exports::session_list_snapshot};
 use anyhow::ensure;
 use std::sync::mpsc;
 use yinz_bus::server_instruction::ServerInstruction;
+use yinz_plugin_protocol::TypedReply;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{data::ClientId, session_destination::*};
 
@@ -91,11 +91,11 @@ fn is_unsupported_client(error: &anyhow::Error) -> bool {
     error.to_string() == UNSUPPORTED_CLIENT
 }
 
-pub(crate) fn inventory(env: &mut PluginEnv, id: String) -> Result<DecodedResponse> {
+pub(crate) fn inventory(env: &mut PluginEnv, id: String) -> Result<TypedReply> {
     let snapshot = session_list_snapshot(env)?;
     let id = scoped_id(env, &id)?;
     let inventory = merge(snapshot, client_inventory(env, id)?);
-    value(inventory)
+    Ok(TypedReply::Inventory(inventory))
 }
 
 fn client_inventory(env: &mut PluginEnv, id: String) -> Result<Inventory> {
@@ -145,7 +145,7 @@ fn merge(snapshot: yinz_types::data::SessionListSnapshot, mut inventory: Invento
     inventory
 }
 
-pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Result<DecodedResponse> {
+pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Result<TypedReply> {
     let id = match &mut operation {
         SwitchRequest::Prepare { id, target } => {
             if target.saved {
@@ -173,7 +173,7 @@ pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Resul
         Err(error) if cancel && is_unsupported_client(&error) => ClientReply::Complete,
         reply => reply?,
     };
-    value(reply)
+    Ok(TypedReply::SessionSwitch(reply))
 }
 
 #[cfg(test)]

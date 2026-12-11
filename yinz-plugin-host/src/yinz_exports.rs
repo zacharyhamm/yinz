@@ -32,6 +32,23 @@ mod agent_launch;
 #[path = "unit/agent_spawn_tests.rs"]
 mod agent_spawn_tests;
 mod data;
+
+// Scoped to one invocation on a pinned test executor.
+#[cfg(test)]
+pub(crate) struct DeleteBarrier {
+    pub entered: crossbeam::channel::Sender<()>,
+    pub release: crossbeam::channel::Receiver<()>,
+    pub finished: crossbeam::channel::Sender<()>,
+}
+
+#[cfg(test)]
+type WatchObserver = fn(&PluginEnv, yinz_types::internal_ids::DataWatchId);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DELETE_BARRIER: std::cell::Cell<Option<DeleteBarrier>> = const {std::cell::Cell::new(None)};
+    pub(crate) static WATCH_REGISTERED: std::cell::Cell<Option<WatchObserver>> = const {std::cell::Cell::new(None)};
+}
 mod execution;
 mod filesystem;
 mod launch_transaction;
@@ -68,7 +85,7 @@ pub(crate) mod web_agents;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
 use crate::response::guest_error;
-use crate::response::{value, DecodedResponse};
+use crate::response::{granted, DecodedResponse};
 use crate::PluginInstruction;
 pub(crate) use agent_control::agent_event_projects;
 pub use agent_control::control_agent;
@@ -163,6 +180,7 @@ use sessions::{
 use std::sync::atomic;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_plugin_protocol::{LaunchReply, TypedReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PluginCommand};
 use yinz_types::internal_ids::TabNumber;
@@ -177,6 +195,8 @@ pub const PLUGINS_FS_ROOT: &str = "/plugins";
 /// This is the complete host capability surface. The runtime decodes a typed command,
 /// then this dispatcher checks permissions before invoking its handler.
 pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result<DecodedResponse> {
+    let kind = CommandType::from(&command);
+    let finish = |result: Result<TypedReply>| result.and_then(|reply| granted(&kind, reply));
     let permission = check_command_permission(env, &command);
     if permission.0 == PermissionStatus::Granted
         && env.surface == Surface::Headless
@@ -290,10 +310,13 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 if result.is_ok() {
                     broadcast_project_providers(&env.senders);
                 }
-                return value(
-                    result
-                        .map(|()| yinz_types::project_provider::providers())
-                        .map_err(guest_error)?,
+                return granted(
+                    &kind,
+                    TypedReply::ProjectProviders(
+                        result
+                            .map(|()| yinz_types::project_provider::providers())
+                            .map_err(guest_error)?,
+                    ),
                 );
             },
             PluginCommand::ResolveProject { directory } => {
@@ -304,15 +327,24 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                         crate::project_provider::snapshot(),
                     )
                 });
-                return value(result.map_err(guest_error)?);
+                return granted(
+                    &kind,
+                    TypedReply::ResolvedProject(result.map_err(guest_error)?),
+                );
             },
             PluginCommand::GetProjectProviders => {
-                return value(yinz_types::project_provider::providers());
+                return granted(
+                    &kind,
+                    TypedReply::ProjectProviders(yinz_types::project_provider::providers()),
+                );
             },
             PluginCommand::ValidateProjectMatch(request) => {
                 let result = crate::project_provider::service(env)
                     .and_then(|_| crate::project_provider::validate(request));
-                return value(result.map_err(guest_error)?);
+                return granted(
+                    &kind,
+                    TypedReply::ValidatedProjectMatch(result.map_err(guest_error)?),
+                );
             },
             PluginCommand::PublishProjectLocations(request) => {
                 let result = crate::project_provider::service(env)
@@ -322,11 +354,8 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                         .send_to_screen(ScreenInstruction::InvalidateAgentEventProjects)
                         .context("invalidate project memberships")?;
                 }
-                return value(
-                    result
-                        .map(|_| serde_json::Value::Null)
-                        .map_err(guest_error)?,
-                );
+                result.map_err(guest_error)?;
+                return granted(&kind, TypedReply::Unit(()));
             },
             PluginCommand::RegisterAgentProvider(provider) => {
                 let supported_source = env.plugin_config.is_builtin()
@@ -351,14 +380,20 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 if result.is_ok() {
                     broadcast_agent_providers(&env.senders);
                 }
-                return value(
-                    result
-                        .map(|()| yinz_types::agent::provider::providers())
-                        .map_err(guest_error)?,
+                return granted(
+                    &kind,
+                    TypedReply::AgentProviders(
+                        result
+                            .map(|()| yinz_types::agent::provider::providers())
+                            .map_err(guest_error)?,
+                    ),
                 );
             },
             PluginCommand::GetAgentProviders => {
-                return value(yinz_types::agent::provider::providers());
+                return granted(
+                    &kind,
+                    TypedReply::AgentProviders(yinz_types::agent::provider::providers()),
+                );
             },
             PluginCommand::AgentControl { id, request } => {
                 let mut request: yinz_types::agent::control::AgentRequest =
@@ -498,12 +533,12 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                         slot.descriptor.metadata.clear();
                     }
                 }
-                return value(info);
+                return granted(&kind, TypedReply::PaneTabs(info));
             },
             command @ (PluginCommand::CreateMultipane(_)
             | PluginCommand::UpdateMultipane(_)
             | PluginCommand::ReplaceMultipaneChild(_)) => {
-                return multipanes::dispatch(env, command).map_err(guest_error)
+                return finish(multipanes::dispatch(env, command)).map_err(guest_error)
             },
             PluginCommand::SubscribePaneOutput(context) => {
                 if context.as_ref().is_some_and(|c| c.is_empty()) {
@@ -523,18 +558,18 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::Unsubscribe(event_list) => unsubscribe(env, event_list)?,
             PluginCommand::SetSelectable(selectable) => set_selectable(env, selectable),
             PluginCommand::ShowCursor(cursor_position) => show_cursor(env, cursor_position),
-            PluginCommand::GetCellPixelSize => return get_cell_pixel_size(env),
+            PluginCommand::GetCellPixelSize => return finish(get_cell_pixel_size(env)),
             PluginCommand::GetClientTimezone { client_id } => {
-                return plugins::get_client_timezone(env, client_id)
+                return finish(plugins::get_client_timezone(env, client_id))
             },
-            PluginCommand::GetPluginIds => return get_plugin_ids(env),
-            PluginCommand::GetYinzVersion => return get_yinz_version(),
-            PluginCommand::GenerateRandomName => return generate_random_name(),
+            PluginCommand::GetPluginIds => return finish(get_plugin_ids(env)),
+            PluginCommand::GetYinzVersion => return finish(get_yinz_version()),
+            PluginCommand::GenerateRandomName => return finish(generate_random_name()),
             PluginCommand::DumpLayout(layout_name) => {
-                return dump_layout(env, layout_name).map_err(guest_error)
+                return finish(dump_layout(env, layout_name)).map_err(guest_error)
             },
             PluginCommand::ParseLayout(layout_string) => {
-                return parse_layout(layout_string).map_err(guest_error)
+                return finish(parse_layout(layout_string)).map_err(guest_error)
             },
             PluginCommand::TestPlugin {
                 name,
@@ -545,7 +580,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::CancelPluginTest(id) => crate::testing::cancel(env, &id),
             PluginCommand::CheckPlugin { name, source, mode } => {
-                return check_plugin(env, name, source, mode).map_err(guest_error)
+                return finish(check_plugin(env, name, source, mode)).map_err(guest_error)
             },
             PluginCommand::SetPaneAgent { pane_id, agent } => set_pane_agent(env, pane_id, agent),
             PluginCommand::SetPaneAgentActivity {
@@ -571,7 +606,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
 
                 start_suppressed,
             } => {
-                return spawn_agent(
+                return finish(spawn_agent(
                     env,
                     spec,
                     source_directory,
@@ -579,42 +614,49 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     name,
                     context,
                     start_suppressed,
-                )
+                ))
             },
             PluginCommand::SetQuitNotice { notice, guard } => set_quit_notice(env, notice, guard),
             PluginCommand::Pick(command) => {
-                return crate::plugin_bridge::picker::dispatch(env, command).map_err(guest_error)
+                return finish(crate::plugin_bridge::picker::dispatch(env, command))
+                    .map_err(guest_error)
             },
-            PluginCommand::GetPluginInfo(id) => return get_plugin_info(env, id),
+            PluginCommand::GetPluginInfo(id) => return finish(get_plugin_info(env, id)),
             PluginCommand::GetPluginIdsForUrl(url) => {
-                return get_plugin_ids_for_url(env, url, None).map_err(guest_error)
+                return finish(get_plugin_ids_for_url(env, url, None)).map_err(guest_error)
             },
             PluginCommand::GetPluginIdsForUrlWithConfiguration { url, configuration } => {
-                return get_plugin_ids_for_url(env, url, Some(configuration)).map_err(guest_error)
+                return finish(get_plugin_ids_for_url(env, url, Some(configuration)))
+                    .map_err(guest_error)
             },
             PluginCommand::ReloadPluginByUrl(url) => reload_plugin_by_url(env, url)?,
             PluginCommand::ReadPluginLog { name, lines } => {
-                return read_plugin_log(env, name, lines).map_err(guest_error)
+                return finish(read_plugin_log(env, name, lines)).map_err(guest_error)
             },
-            PluginCommand::GetLayoutDir => return get_layout_dir(env),
-            PluginCommand::GetUserPluginDir => return get_user_plugin_dir(env),
+            PluginCommand::GetLayoutDir => return finish(get_layout_dir(env)),
+            PluginCommand::GetUserPluginDir => return finish(get_user_plugin_dir(env)),
             PluginCommand::GetFocusedPaneInfo => {
-                return get_focused_pane_info(env).map_err(guest_error)
+                return finish(get_focused_pane_info(env)).map_err(guest_error)
             },
-            PluginCommand::SaveSession => return save_session(env).map_err(guest_error),
+            PluginCommand::SaveSession => return finish(save_session(env)).map_err(guest_error),
             PluginCommand::CurrentSessionLastSavedTime => {
-                return current_session_last_saved_time(env)
+                return finish(current_session_last_saved_time(env))
             },
             PluginCommand::SetPaneMetadata(pane, key, value) => {
-                return pane_control::update_pane_metadata(env, pane, key, Some(value))
-                    .map_err(guest_error)
+                return finish(pane_control::update_pane_metadata(
+                    env,
+                    pane,
+                    key,
+                    Some(value),
+                ))
+                .map_err(guest_error)
             },
             PluginCommand::RemovePaneMetadata(pane, key) => {
-                return pane_control::update_pane_metadata(env, pane, key, None)
+                return finish(pane_control::update_pane_metadata(env, pane, key, None))
                     .map_err(guest_error)
             },
-            PluginCommand::GetPaneInfo(pane_id) => return get_pane_info(env, pane_id),
-            PluginCommand::GetTabInfo(tab_id) => return get_tab_info(env, tab_id),
+            PluginCommand::GetPaneInfo(pane_id) => return finish(get_pane_info(env, pane_id)),
+            PluginCommand::GetTabInfo(tab_id) => return finish(get_tab_info(env, tab_id)),
             PluginCommand::ResolveNotification { id, decision } => {
                 env.senders
                     .send_to_screen(ScreenInstruction::ResolveNotification {
@@ -627,68 +669,86 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     .non_fatal();
             },
             PluginCommand::ListNotifications => {
-                return list_notifications(env).map_err(guest_error)
+                return finish(list_notifications(env)).map_err(guest_error)
             },
             PluginCommand::OpenFile(file_to_open, context) => {
-                return open_file(env, file_to_open, context)
+                return finish(open_file(env, file_to_open, context))
             },
             PluginCommand::OpenFileFloating(file_to_open, floating_pane_coordinates, context) => {
-                return open_file_floating(env, file_to_open, floating_pane_coordinates, context)
+                return finish(open_file_floating(
+                    env,
+                    file_to_open,
+                    floating_pane_coordinates,
+                    context,
+                ))
             },
-            PluginCommand::OpenTerminal(cwd) => return open_terminal(env, cwd.path),
+            PluginCommand::OpenTerminal(cwd) => return finish(open_terminal(env, cwd.path)),
             PluginCommand::OpenTerminalNearPlugin(cwd) => {
-                return open_terminal_near_plugin(env, cwd.path)
+                return finish(open_terminal_near_plugin(env, cwd.path))
             },
             PluginCommand::OpenTerminalFloating(cwd, floating_pane_coordinates) => {
-                return open_terminal_floating(env, cwd.path, floating_pane_coordinates)
+                return finish(open_terminal_floating(
+                    env,
+                    cwd.path,
+                    floating_pane_coordinates,
+                ))
             },
             PluginCommand::OpenTerminalFloatingNearPlugin(cwd, floating_pane_coordinates) => {
-                return open_terminal_floating_near_plugin(env, cwd.path, floating_pane_coordinates)
+                return finish(open_terminal_floating_near_plugin(
+                    env,
+                    cwd.path,
+                    floating_pane_coordinates,
+                ))
             },
             PluginCommand::OpenCommandPane(command_to_run, context) => {
-                return open_command_pane(env, command_to_run, context)
+                return finish(open_command_pane(env, command_to_run, context))
             },
             PluginCommand::OpenCommandPaneNearPlugin(command_to_run, context) => {
-                return open_command_pane_near_plugin(env, command_to_run, context)
+                return finish(open_command_pane_near_plugin(env, command_to_run, context))
             },
             PluginCommand::OpenCommandPaneInGitCheckoutNearPlugin(
                 command_to_run,
                 source_directory,
                 checkout,
             ) => {
-                return open_command_pane_in_git_checkout_near_plugin(
+                return finish(open_command_pane_in_git_checkout_near_plugin(
                     env,
                     command_to_run,
                     source_directory,
                     checkout,
-                )
+                ))
             },
             PluginCommand::OpenCommandPaneFloating(
                 command_to_run,
                 floating_pane_coordinates,
                 context,
             ) => {
-                return open_command_pane_floating(
+                return finish(open_command_pane_floating(
                     env,
                     command_to_run,
                     floating_pane_coordinates,
                     context,
-                )
+                ))
             },
             PluginCommand::OpenCommandPaneOverlay(command_to_run, placement, context) => {
-                return open_command_pane_overlay(env, command_to_run, placement, context)
+                return finish(open_command_pane_overlay(
+                    env,
+                    command_to_run,
+                    placement,
+                    context,
+                ))
             },
             PluginCommand::OpenCommandPaneFloatingNearPlugin(
                 command_to_run,
                 floating_pane_coordinates,
                 context,
             ) => {
-                return open_command_pane_floating_near_plugin(
+                return finish(open_command_pane_floating_near_plugin(
                     env,
                     command_to_run,
                     floating_pane_coordinates,
                     context,
-                )
+                ))
             },
             PluginCommand::SwitchTabTo(tab_index) => switch_tab_to(env, tab_index),
             PluginCommand::SetTimeout(seconds) => set_timeout(env, seconds),
@@ -723,10 +783,10 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::SwitchToMode(input_mode) => switch_to_mode(env, input_mode),
             PluginCommand::NewTabsWithLayout(raw_layout) => {
-                return new_tabs_with_layout(env, &raw_layout)
+                return finish(new_tabs_with_layout(env, &raw_layout))
             },
             PluginCommand::NewTabsWithLayoutInfo(layout_info) => {
-                return new_tabs_with_layout_info(env, layout_info)
+                return finish(new_tabs_with_layout_info(env, layout_info))
             },
             PluginCommand::OverrideLayout(
                 layout_info,
@@ -746,24 +806,30 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 layout_name,
                 layout_kdl,
                 overwrite,
-            } => return save_layout(env, layout_name, layout_kdl, overwrite).map_err(guest_error),
+            } => {
+                return finish(save_layout(env, layout_name, layout_kdl, overwrite))
+                    .map_err(guest_error)
+            },
             PluginCommand::DeleteLayout { layout_name } => {
-                return delete_layout(env, layout_name).map_err(guest_error)
+                return finish(delete_layout(env, layout_name)).map_err(guest_error)
             },
             PluginCommand::RenameLayout {
                 old_layout_name,
                 new_layout_name,
-            } => return rename_layout(env, old_layout_name, new_layout_name).map_err(guest_error),
+            } => {
+                return finish(rename_layout(env, old_layout_name, new_layout_name))
+                    .map_err(guest_error)
+            },
             PluginCommand::EditLayout {
                 layout_name,
                 context,
-            } => return edit_layout(env, layout_name, context).map_err(guest_error),
-            PluginCommand::NewTab { name, cwd } => return new_tab(env, name, cwd),
+            } => return finish(edit_layout(env, layout_name, context)).map_err(guest_error),
+            PluginCommand::NewTab { name, cwd } => return finish(new_tab(env, name, cwd)),
             PluginCommand::NewTabUnfocused { name, cwd } => {
-                return new_tab_unfocused(env, name, cwd)
+                return finish(new_tab_unfocused(env, name, cwd))
             },
             PluginCommand::NewTiledPaneInTab { tab_id } => {
-                return new_tiled_pane_in_tab(env, tab_id)
+                return finish(new_tiled_pane_in_tab(env, tab_id))
             },
             PluginCommand::ToggleFloatingPanes { tab_id } => toggle_floating_panes(env, tab_id),
             PluginCommand::NewPane => new_pane(env),
@@ -812,7 +878,9 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::PreviousSwapLayout => previous_swap_layout(env),
             PluginCommand::NextSwapLayout => next_swap_layout(env),
             PluginCommand::GoToTabName(tab_name) => go_to_tab_name(env, tab_name),
-            PluginCommand::FocusOrCreateTab(tab_name) => return focus_or_create_tab(env, tab_name),
+            PluginCommand::FocusOrCreateTab(tab_name) => {
+                return finish(focus_or_create_tab(env, tab_name))
+            },
             PluginCommand::GoToTab(tab_index) => go_to_tab(
                 env,
                 TabNumber::try_from(tab_index).map_err(anyhow::Error::msg)?,
@@ -884,28 +952,32 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::DeleteAllDeadSessions => delete_all_dead_sessions(&env.paths)?,
             PluginCommand::OpenFileInPlace(file_to_open, context) => {
-                return open_file_in_place(env, file_to_open, context)
+                return finish(open_file_in_place(env, file_to_open, context))
             },
             PluginCommand::OpenTerminalInPlace(cwd) => {
-                return open_terminal_in_place(env, cwd.path)
+                return finish(open_terminal_in_place(env, cwd.path))
             },
             PluginCommand::OpenTerminalInPlaceOfPlugin(cwd, close_plugin_after_replace) => {
-                return open_terminal_in_place_of_plugin(env, cwd.path, close_plugin_after_replace)
+                return finish(open_terminal_in_place_of_plugin(
+                    env,
+                    cwd.path,
+                    close_plugin_after_replace,
+                ))
             },
             PluginCommand::OpenCommandPaneInPlace(command_to_run, context) => {
-                return open_command_pane_in_place(env, command_to_run, context)
+                return finish(open_command_pane_in_place(env, command_to_run, context))
             },
             PluginCommand::OpenCommandPaneInPlaceOfPlugin(
                 command_to_run,
                 close_plugin_after_replace,
                 context,
             ) => {
-                return open_command_pane_in_place_of_plugin(
+                return finish(open_command_pane_in_place_of_plugin(
                     env,
                     command_to_run,
                     close_plugin_after_replace,
                     context,
-                )
+                ))
             },
             PluginCommand::RenameSession(new_session_name) => rename_session(env, new_session_name),
             PluginCommand::Notify(text, pane_id, click) => notify(env, text, pane_id, click),
@@ -918,118 +990,133 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::DisconnectOtherClients => disconnect_other_clients(env),
             PluginCommand::KillSessions(session_list) => kill_sessions(env, session_list),
             PluginCommand::KillSessionsAndReply(session_list) => {
-                return kill_sessions_and_reply(env, session_list).map_err(guest_error)
+                return finish(kill_sessions_and_reply(env, session_list)).map_err(guest_error)
             },
             PluginCommand::DeleteDeadSessionAndReply(session_name) => {
-                return delete_dead_session_and_reply(env, session_name).map_err(guest_error)
+                return finish(delete_dead_session_and_reply(env, session_name))
+                    .map_err(guest_error)
             },
             PluginCommand::DeleteAllDeadSessionsAndReply => {
-                return delete_all_dead_sessions_and_reply(env).map_err(guest_error)
+                return finish(delete_all_dead_sessions_and_reply(env)).map_err(guest_error)
             },
             PluginCommand::WarpPaneToSession {
                 pane_id,
                 to_session,
                 placement,
-            } => return warp_pane_to_session(env, pane_id, to_session, placement),
+            } => return finish(warp_pane_to_session(env, pane_id, to_session, placement)),
             PluginCommand::WarpPaneFromSession {
                 pane_id,
                 from_session,
                 placement,
-            } => return warp_pane_from_session(env, pane_id, from_session, placement),
+            } => {
+                return finish(warp_pane_from_session(
+                    env,
+                    pane_id,
+                    from_session,
+                    placement,
+                ))
+            },
             PluginCommand::ListOrphanedPanes => {
-                return list_orphaned_panes(env).map_err(guest_error)
+                return finish(list_orphaned_panes(env)).map_err(guest_error)
             },
             PluginCommand::WarpTabToSession { tab_id, to_session } => {
-                return warp_tab_to_session(env, tab_id, to_session)
+                return finish(warp_tab_to_session(env, tab_id, to_session))
             },
             PluginCommand::WarpTabFromSession {
                 tab_id,
                 from_session,
-            } => return warp_tab_from_session(env, tab_id, from_session),
+            } => return finish(warp_tab_from_session(env, tab_id, from_session)),
             PluginCommand::AdoptOrphanedPane { host_id, placement } => {
-                return adopt_orphaned_pane(env, host_id, placement)
+                return finish(adopt_orphaned_pane(env, host_id, placement))
             },
             PluginCommand::DataDefineEntity {
                 namespace,
                 def,
                 allow_destructive,
             } => {
-                return data_define_entity(env, namespace, def, allow_destructive)
+                return finish(data_define_entity(env, namespace, def, allow_destructive))
                     .map_err(guest_error)
             },
             PluginCommand::DataApply {
                 namespace,
                 mutations,
-            } => return data_apply(env, namespace, mutations).map_err(guest_error),
+            } => return finish(data_apply(env, namespace, mutations)).map_err(guest_error),
             PluginCommand::DataFetch { request } => {
-                return data_fetch(env, request).map_err(guest_error)
+                return finish(data_fetch(env, request)).map_err(guest_error)
             },
             PluginCommand::DataCount { request } => {
-                return data_count(env, request).map_err(guest_error)
+                return finish(data_count(env, request)).map_err(guest_error)
             },
             PluginCommand::DataWatch { request, mode } => {
-                return data_watch(env, request, mode).map_err(guest_error)
+                return finish(data_watch(env, request, mode)).map_err(guest_error)
             },
             PluginCommand::DataCatalog { namespace } => {
-                return data_catalog(env, namespace).map_err(guest_error)
+                return finish(data_catalog(env, namespace)).map_err(guest_error)
             },
             PluginCommand::GetLocalUtcOffset {
                 epoch_ms,
                 client_id,
                 timezone,
-            } => return get_local_utc_offset(env, epoch_ms, client_id, timezone),
-            PluginCommand::GetLocalTime { epoch_ms } => return get_local_time(epoch_ms),
+            } => return finish(get_local_utc_offset(env, epoch_ms, client_id, timezone)),
+            PluginCommand::GetLocalTime { epoch_ms } => return finish(get_local_time(epoch_ms)),
             PluginCommand::DataUnwatch { watch_id } => {
-                return data_unwatch(env, watch_id).map_err(guest_error)
+                return finish(data_unwatch(env, watch_id)).map_err(guest_error)
             },
             PluginCommand::ScanHostFolder(folder_to_scan) => scan_host_folder(env, folder_to_scan),
             PluginCommand::InspectConfiguration(theme) => {
-                return configuration_editor(env, None, theme).map_err(guest_error)
+                return finish(configuration_editor(env, None, theme)).map_err(guest_error)
             },
             PluginCommand::EditConfiguration(edit) => {
-                return configuration_editor(env, Some(edit), None).map_err(guest_error)
+                return finish(configuration_editor(env, Some(edit), None)).map_err(guest_error)
             },
             PluginCommand::ProjectConfigRead { directory } => {
-                return project_config(env, directory, None).map_err(guest_error)
+                return finish(project_config(env, directory, None)).map_err(guest_error)
             },
             PluginCommand::ProjectConfigWrite {
                 directory,
                 source,
                 expected,
             } => {
-                return project_config(env, directory, Some((source, expected)))
+                return finish(project_config(env, directory, Some((source, expected))))
                     .map_err(guest_error)
             },
             PluginCommand::FsRead {
                 path,
                 max_bytes,
                 offset,
-            } => return fs_read(env, path, max_bytes, offset).map_err(guest_error),
-            PluginCommand::FsList { path } => return fs_list(env, path).map_err(guest_error),
+            } => return finish(fs_read(env, path, max_bytes, offset)).map_err(guest_error),
+            PluginCommand::FsList { path } => {
+                return finish(fs_list(env, path)).map_err(guest_error)
+            },
             PluginCommand::FsMetadata {
                 path,
                 follow_symlinks,
-            } => return fs_metadata(env, path, follow_symlinks).map_err(guest_error),
+            } => return finish(fs_metadata(env, path, follow_symlinks)).map_err(guest_error),
             PluginCommand::FsWrite {
                 path,
                 contents,
                 append,
                 create_dirs,
-            } => return fs_write(env, path, contents, append, create_dirs).map_err(guest_error),
+            } => {
+                return finish(fs_write(env, path, contents, append, create_dirs))
+                    .map_err(guest_error)
+            },
             PluginCommand::FsRemove { path, recursive } => {
-                return fs_remove(env, path, recursive).map_err(guest_error)
+                return finish(fs_remove(env, path, recursive)).map_err(guest_error)
             },
             PluginCommand::FsCreateDir { path, all } => {
-                return fs_create_dir(env, path, all).map_err(guest_error)
+                return finish(fs_create_dir(env, path, all)).map_err(guest_error)
             },
             PluginCommand::FsRename { from, to } => {
-                return fs_rename(env, from, to).map_err(guest_error)
+                return finish(fs_rename(env, from, to)).map_err(guest_error)
             },
             PluginCommand::WatchFilesystem => env.watch_filesystem(),
             PluginCommand::GetDisconnectTargets => {
-                return get_disconnect_targets(env).map_err(guest_error)
+                return finish(get_disconnect_targets(env)).map_err(guest_error)
             },
-            PluginCommand::GetSessionList => return get_session_list(env).map_err(guest_error),
+            PluginCommand::GetSessionList => {
+                return finish(get_session_list(env)).map_err(guest_error)
+            },
             PluginCommand::UpdateYinz => {
                 env.senders
                     .send_to_server(
@@ -1067,13 +1154,14 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     .context("show session update status")?;
             },
             PluginCommand::GetSessionInventory(id) => {
-                return crate::session_destinations::inventory(env, id).map_err(guest_error)
+                return finish(crate::session_destinations::inventory(env, id)).map_err(guest_error)
             },
             PluginCommand::SwitchSessionDestination(request) => {
-                return crate::session_destinations::switch(env, request).map_err(guest_error)
+                return finish(crate::session_destinations::switch(env, request))
+                    .map_err(guest_error)
             },
             PluginCommand::DumpSessionLayout { tab_index } => {
-                return dump_session_layout(env, tab_index).map_err(guest_error)
+                return finish(dump_session_layout(env, tab_index)).map_err(guest_error)
             },
             PluginCommand::CloseSelf => close_self(env),
             PluginCommand::Reconfigure(new_config, write_config_to_disk) => {
@@ -1084,7 +1172,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 show_pane_with_id(env, pane_id, should_float_if_hidden, should_focus_pane)
             },
             PluginCommand::OpenCommandPaneBackground(command_to_run, context) => {
-                return open_command_pane_background(env, command_to_run, context)
+                return finish(open_command_pane_background(env, command_to_run, context))
             },
             PluginCommand::RerunCommandPane(terminal_pane_id) => {
                 rerun_command_pane(env, terminal_pane_id)
@@ -1112,7 +1200,15 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 let result = receive
                     .recv_timeout(std::time::Duration::from_secs(30))
                     .context("agent restart outcome unknown; inspect the pane before retrying")?;
-                return value(result.map_err(guest_error)?);
+                let restarted = result.map_err(guest_error)?;
+                return granted(
+                    &kind,
+                    TypedReply::Launch(LaunchReply::RestartAgentPane {
+                        pane_id: pane_creation::terminal_id(restarted.pane_id)?,
+                        session_id: restarted.session_id,
+                        command: restarted.command,
+                    }),
+                );
             },
             PluginCommand::RunCommandInPane {
                 pane_id,
@@ -1130,7 +1226,8 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 pane_id,
                 get_full_scrollback,
             } => {
-                return get_pane_scrollback(env, pane_id, get_full_scrollback).map_err(guest_error)
+                return finish(get_pane_scrollback(env, pane_id, get_full_scrollback))
+                    .map_err(guest_error)
             },
             PluginCommand::WriteToPaneId(bytes, pane_id) => write_to_pane_id(env, bytes, pane_id),
             PluginCommand::WriteCharsToPaneId(chars, pane_id) => {
@@ -1139,19 +1236,22 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             PluginCommand::SendSigintToPaneId(pane_id) => send_sigint_to_pane_id(env, pane_id),
             PluginCommand::SendSigkillToPaneId(pane_id) => send_sigkill_to_pane_id(env, pane_id),
             PluginCommand::GetPanePid { pane_id } => {
-                return get_pane_pid(env, pane_id).map_err(guest_error)
+                return finish(get_pane_pid(env, pane_id)).map_err(guest_error)
             },
             PluginCommand::GetPaneRunningCommand { pane_id } => {
-                return get_pane_running_command(env, pane_id).map_err(guest_error)
+                return finish(get_pane_running_command(env, pane_id)).map_err(guest_error)
             },
             PluginCommand::GetPaneCwd { pane_id } => {
-                return get_pane_cwd(env, pane_id).map_err(guest_error)
+                return finish(get_pane_cwd(env, pane_id)).map_err(guest_error)
             },
             PluginCommand::GetPaneGitProbe {
                 pane_id,
                 cwd,
                 refresh_token,
-            } => return get_pane_git_probe(env, pane_id, cwd, refresh_token).map_err(guest_error),
+            } => {
+                return finish(get_pane_git_probe(env, pane_id, cwd, refresh_token))
+                    .map_err(guest_error)
+            },
             PluginCommand::MovePaneWithPaneId(pane_id) => move_pane_with_pane_id(env, pane_id),
             PluginCommand::MovePaneWithPaneIdInDirection(pane_id, direction) => {
                 move_pane_with_pane_id_in_direction(env, pane_id, direction)
@@ -1179,24 +1279,24 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 new_tab_name,
                 should_change_focus_to_new_tab,
             ) => {
-                return break_panes_to_new_tab(
+                return finish(break_panes_to_new_tab(
                     env,
                     pane_ids.into_iter().collect(),
                     new_tab_name,
                     should_change_focus_to_new_tab,
-                )
+                ))
             },
             PluginCommand::BreakPanesToTabWithIndex(
                 pane_ids,
                 should_change_focus_to_new_tab,
                 tab_index,
             ) => {
-                return break_panes_to_tab_with_index(
+                return finish(break_panes_to_tab_with_index(
                     env,
                     pane_ids.into_iter().collect(),
                     tab_index,
                     should_change_focus_to_new_tab,
-                )
+                ))
             },
             PluginCommand::SwitchTabToId(tab_id) => switch_tab_to_id(env, tab_id),
             PluginCommand::GoToTabWithId(tab_id) => go_to_tab_with_id(env, tab_id),
@@ -1214,12 +1314,12 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::SetTabProjects(tab_projects) => set_tab_projects(env, tab_projects),
             PluginCommand::BreakPanesToTabWithId(pane_ids, tab_id, should_change_focus) => {
-                return break_panes_to_tab_with_id(
+                return finish(break_panes_to_tab_with_id(
                     env,
                     pane_ids.into_iter().collect(),
                     should_change_focus,
                     tab_id,
-                )
+                ))
             },
             PluginCommand::ReloadPlugin(plugin_id) => reload_plugin(env, plugin_id),
             PluginCommand::LoadNewPlugin {
@@ -1257,31 +1357,31 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::SetPaneColor(pane_id, fg, bg) => set_pane_color(env, pane_id, fg, bg),
             PluginCommand::OpenFileNearPlugin(file_to_open, context) => {
-                return open_file_near_plugin(env, file_to_open, context)
+                return finish(open_file_near_plugin(env, file_to_open, context))
             },
             PluginCommand::OpenFileFloatingNearPlugin(
                 file_to_open,
                 floating_pane_coordinates,
                 context,
             ) => {
-                return open_file_floating_near_plugin(
+                return finish(open_file_floating_near_plugin(
                     env,
                     file_to_open,
                     floating_pane_coordinates,
                     context,
-                )
+                ))
             },
             PluginCommand::OpenFileInPlaceOfPlugin(
                 file_to_open,
                 close_plugin_after_replace,
                 context,
             ) => {
-                return open_file_in_place_of_plugin(
+                return finish(open_file_in_place_of_plugin(
                     env,
                     file_to_open,
                     close_plugin_after_replace,
                     context,
-                )
+                ))
             },
             PluginCommand::GroupAndUngroupPanes(
                 panes_to_group,
@@ -1330,20 +1430,25 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             )?,
             PluginCommand::RunAction(action, context) => run_action(env, action, context),
             PluginCommand::GetSessionEnvironmentVariables => {
-                return get_session_environment_variables(env);
+                return finish(get_session_environment_variables(env));
             },
             PluginCommand::GetPluginAliasConfiguration(alias) => {
-                return get_plugin_alias_configuration(env, alias);
+                return finish(get_plugin_alias_configuration(env, alias));
             },
             PluginCommand::OpenCommandPaneInNewTab(command_to_run, context) => {
-                return open_command_pane_in_new_tab(env, command_to_run, context);
+                return finish(open_command_pane_in_new_tab(env, command_to_run, context));
             },
             PluginCommand::OpenPluginPaneInNewTab {
                 plugin_url,
                 configuration,
                 context,
             } => {
-                return open_plugin_pane_in_new_tab(env, plugin_url, configuration, context);
+                return finish(open_plugin_pane_in_new_tab(
+                    env,
+                    plugin_url,
+                    configuration,
+                    context,
+                ));
             },
             PluginCommand::OpenPluginPaneFloating {
                 plugin_url,
@@ -1351,16 +1456,16 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 floating_pane_coordinates,
                 context,
             } => {
-                return open_plugin_pane_floating(
+                return finish(open_plugin_pane_floating(
                     env,
                     plugin_url,
                     configuration,
                     floating_pane_coordinates,
                     context,
-                );
+                ));
             },
             PluginCommand::OpenEditorPaneInNewTab(file_to_open, context) => {
-                return open_editor_pane_in_new_tab(env, file_to_open, context);
+                return finish(open_editor_pane_in_new_tab(env, file_to_open, context));
             },
             PluginCommand::OpenCommandPaneInPlaceOfPaneId(
                 pane_id,
@@ -1368,21 +1473,21 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 close_replaced_pane,
                 context,
             ) => {
-                return open_command_pane_in_place_of_pane_id(
+                return finish(open_command_pane_in_place_of_pane_id(
                     env,
                     pane_id,
                     command_to_run,
                     close_replaced_pane,
                     context,
-                )
+                ))
             },
             PluginCommand::OpenTerminalPaneInPlaceOfPaneId(pane_id, cwd, close_replaced_pane) => {
-                return open_terminal_pane_in_place_of_pane_id(
+                return finish(open_terminal_pane_in_place_of_pane_id(
                     env,
                     pane_id,
                     cwd,
                     close_replaced_pane,
-                )
+                ))
             },
             PluginCommand::OpenEditPaneInPlaceOfPaneId(
                 pane_id,
@@ -1390,13 +1495,13 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 close_replaced_pane,
                 context,
             ) => {
-                return open_edit_pane_in_place_of_pane_id(
+                return finish(open_edit_pane_in_place_of_pane_id(
                     env,
                     pane_id,
                     file_to_open,
                     close_replaced_pane,
                     context,
-                )
+                ))
             },
             PluginCommand::OpenPluginPaneInPlaceOfPaneId {
                 pane_id,
@@ -1404,19 +1509,19 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 configuration,
                 context,
             } => {
-                return open_plugin_pane_in_place_of_pane_id(
+                return finish(open_plugin_pane_in_place_of_pane_id(
                     env,
                     pane_id,
                     plugin_url,
                     configuration,
                     context,
-                )
+                ))
             },
             PluginCommand::ShowFloatingPanes { tab_id } => {
-                return show_floating_panes(env, tab_id).map_err(guest_error)
+                return finish(show_floating_panes(env, tab_id)).map_err(guest_error)
             },
             PluginCommand::HideFloatingPanes { tab_id } => {
-                return hide_floating_panes(env, tab_id).map_err(guest_error)
+                return finish(hide_floating_panes(env, tab_id)).map_err(guest_error)
             },
             PluginCommand::SetPaneRegexHighlights(pane_id, highlights) => {
                 set_pane_regex_highlights(env, pane_id, highlights)
@@ -1443,7 +1548,6 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             ),
         },
         (PermissionStatus::Denied, permission) => {
-            let kind = CommandType::from(&command);
             log::error!(
                 "Plugin '{}' permission '{}' denied - Command '{:?}' denied",
                 env.name(),
@@ -1455,5 +1559,5 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             return crate::response::denied(kind, permission);
         },
     };
-    value(())
+    granted(&kind, TypedReply::Unit(()))
 }

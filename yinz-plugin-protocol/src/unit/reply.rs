@@ -3383,3 +3383,34 @@ fn typed_data_replies_reject_nonfinite_reals() {
         );
     }
 }
+
+#[test]
+fn host_projection_checks_selected_models_and_preserves_native_values() {
+    use crate::{encode_host_reply, encode_typed_reply, LaunchReply, TypedReply};
+    use CommandType::*;
+    for (kind, wrong) in [
+        (GetPaneScrollback, TypedReply::Unit(())),
+        (Subscribe, TypedReply::Scrollback(None)),
+        (
+            OpenCommandPane,
+            TypedReply::Launch(LaunchReply::NullablePlugin(None)),
+        ),
+        (GetPaneGitProbe, TypedReply::FsRead(vec![])),
+        (FsRead, TypedReply::GitProbe(None)),
+    ] {
+        assert!(encode_host_reply(&kind, wrong).is_err());
+    }
+    let rows = || {
+        TypedReply::DataFetch(DataRows {
+            columns: vec!["real".into()],
+            rows: vec![vec![DataValue::Real(f64::INFINITY)]],
+            truncated: false,
+            next_cursor: None,
+        })
+    };
+    assert_eq!(
+        encode_host_reply(&DataFetch, rows()).unwrap(),
+        json!({"columns":["real"],"rows":[[{"Real":null}]],"truncated":false,"next_cursor":null})
+    );
+    assert!(encode_typed_reply(&DataFetch, rows()).is_err());
+}

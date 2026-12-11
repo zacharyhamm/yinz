@@ -700,7 +700,10 @@ fn dispatch_command(
                 permission_id.unwrap_or_default(),
             ),
         )?;
-        return Ok(Value::Null);
+        return yinz_plugin_protocol::encode_host_reply(
+            &command_type,
+            yinz_plugin_protocol::TypedReply::Unit(()),
+        );
     }
     if let (PermissionStatus::Denied, Some(permission)) = check_command_permission(env, &command) {
         if permission_answer_pending(env) {
@@ -725,9 +728,9 @@ fn dispatch_command(
         }
     })? {
         DecodedResponse::Json(value) => Ok(value),
-        DecodedResponse::Bytes(bytes) => yinz_plugin_protocol::encode_reply(
+        DecodedResponse::Bytes(bytes) => yinz_plugin_protocol::encode_host_reply(
             &command_type,
-            yinz_plugin_protocol::SuccessReply::FsRead(bytes),
+            yinz_plugin_protocol::TypedReply::FsRead(bytes),
         ),
     }
 }

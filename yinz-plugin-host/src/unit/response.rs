@@ -10,7 +10,12 @@ fn remote_git_probe_keeps_large_metadata_and_config_compact() {
         metadata: vec![255; 200_001],
         config: vec![0; 200_001],
     };
-    let value = git_probe(Some(probe.clone())).unwrap().expect_json();
+    let value = granted(
+        &CommandType::GetPaneGitProbe,
+        TypedReply::GitProbe(Some(probe.clone())),
+    )
+    .unwrap()
+    .expect_json();
     assert_eq!(value["host"], "remote");
     assert_eq!(value["cwd"], "/project");
     assert_eq!(value["exit_code"], 128);
@@ -42,5 +47,10 @@ fn plugin_ids_preserve_maximum_unsigned_json_scalars() {
     assert_eq!(ids.plugin_id.get(), u32::MAX);
     assert_eq!(ids.client_id.get(), u32::MAX);
     assert_eq!(ids.yinz_pid.get(), u32::MAX);
-    assert_eq!(value(ids).unwrap().expect_json(), fields);
+    assert_eq!(
+        granted(&CommandType::GetPluginIds, TypedReply::PluginIds(ids))
+            .unwrap()
+            .expect_json(),
+        fields
+    );
 }

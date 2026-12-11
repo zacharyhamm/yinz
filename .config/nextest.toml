@@ -123,6 +123,10 @@ slow-timeout = { period = "15s", terminate-after = 4 }
 [[profile.unit.overrides]]
 filter = '''
 (package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)) |
+(package(=yinz-plugin-host) & test(=steel::tests::git_probe_encoding_error_keeps_guest_chain)) |
+(package(=yinz-plugin-host) & test(=steel::tests::data_fetch_encoding_error_keeps_guest_chain)) |
+(package(=yinz-plugin-host) & test(=steel::tests::data_watch_encoding_error_preserves_registered_watch_and_guest_chain)) |
+(package(=yinz-plugin-host) & test(=steel::tests::data_catalog_encoding_error_keeps_guest_chain)) |
 (package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_command_helper_receives_eight_mib_in_each_output_stream)) |
 (package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_data_blobs_preserve_eight_mib_through_apply_fetch_and_watch)) |
 (package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::steel_file_read_and_write_preserve_the_full_eight_mib_limit)) |

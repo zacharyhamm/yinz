@@ -8,7 +8,8 @@ engine-free `yinz-plugin-protocol` crate. Issue #456 adds the bare event and
 synchronous byte-reply codecs. The host uses their writers, and Steel shares
 their typed byte positions. Issue #458 adds the typed bare command encoder.
 Issue #398 adds engine-free model selection and typed encoding and decoding for
-every granted synchronous command success.
+every granted synchronous command success. Issue #516 connects production
+dispatch and Steel callbacks to the same command-selected models.
 
 Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
 describes the current Steel runtime. The runner-author walk-through and examples
@@ -461,9 +462,15 @@ client sets to false. The host's unsupported-client fallback sets it to true.
 A successful switch reply preserves the client's tag, including
 `{"Inventory": ...}` when supplied. See the [protocol shapes](PLUGIN_PROTOCOL.md).
 
-The typed SDK codec selects these six models. #516 owns migration of
-production dispatch and the host response carrier. Downstream SDK and schema
-integration follow #513 and #516, with generated output in #400.
+**Implemented (#516)** · Production handlers and the SDK use these six models.
+The host checks each granted `TypedReply` against the incoming command and
+projects the bare payload with `encode_host_reply`. It keeps producer-specific
+null and error behavior, including serde's null for nonfinite native Real
+values. The public SDK writer retains its strict validation. Direct callers
+still receive `DecodedResponse`, with raw bytes for `FsRead` and JSON for
+other results. Steel compacts the file buffer at the callback boundary.
+Denied replies and errors remain separate from granted successes.
+Cross-harness observation (#513) and generated schemas (#400) remain pending.
 
 For the listed command byte envelopes, Rust readers also accept the
 supported positional struct forms, mixed with named forms as needed. `DataRows.rows` and the initial
@@ -1208,7 +1215,7 @@ owning issue.
 | Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before the encoder stages or serializes the command | #503 | **Implemented** |
 | Typed command encoding | `yinz-plugin-protocol/src/encode.rs` | Encode an owned bare command for the matching decoder using shared byte positions | #458 | **Implemented** |
 | Typed synchronous success models and SDK codec | `yinz-plugin-protocol/src/reply_models.rs`, `reply.rs` | Select and project bare successes for every command | #398 | **Implemented** |
-| Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Migrate production dispatch to typed replies | #516 | **Decision** |
+| Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
 | Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |
 | Worker names read after evaluation | `steel/workers.rs` | Kept for Steel through a typed query; manifest `workers` for other runners | #393, #420 | **Decision** |

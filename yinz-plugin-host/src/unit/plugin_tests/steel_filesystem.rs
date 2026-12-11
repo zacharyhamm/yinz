@@ -878,3 +878,47 @@ fn steel_project_resolve_helper_delivers_deferred_membership_and_null() {
         json!([{"identity":format!("project:{}", root.display()), "name":"Friendly name", "root":root}, null])
     );
 }
+
+#[test]
+fn steel_ordinary_directory_listing_returns_populated_entries() {
+    let roots = Roots::new();
+    std::fs::write(roots.host.path().join("b"), b"bb").unwrap();
+    std::fs::write(roots.host.path().join("a"), b"a").unwrap();
+    assert_eq!(
+        run(&roots, permissions(), &[json!({"FsList":{"path":"/host"}})]).unwrap(),
+        json!([
+            {"path":"/host/a","metadata":{"is_dir":false,"is_file":true,"is_symlink":false,"len":1}},
+            {"path":"/host/b","metadata":{"is_dir":false,"is_file":true,"is_symlink":false,"len":2}}
+        ])
+    );
+}
+
+#[test]
+fn steel_ordinary_metadata_returns_present_and_absent_values() {
+    let roots = Roots::new();
+    std::fs::write(roots.host.path().join("a"), b"data").unwrap();
+    assert_eq!(
+        run(&roots, permissions(), &[metadata("/host/a", true)]).unwrap(),
+        json!({"is_dir":false,"is_file":true,"is_symlink":false,"len":4})
+    );
+    assert_eq!(
+        run(&roots, permissions(), &[metadata("/host/b", true)]).unwrap(),
+        Value::Null
+    );
+}
+
+#[test]
+fn steel_ordinary_file_mutations_return_true_after_effects() {
+    let roots = Roots::new();
+    let check = |cmd| assert_eq!(run(&roots, permissions(), &[cmd]).unwrap(), json!(true));
+    let dir = roots.host.path().join("saved");
+    check(json!({"FsCreateDir":{"path":"/host/saved","all":false}}));
+    assert!(dir.is_dir());
+    check(write("/host/saved/a", "data", false));
+    assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"data");
+    check(rename("/host/saved/a", "/host/saved/b"));
+    assert!(!dir.join("a").exists());
+    assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"data");
+    check(remove("/host/saved/b", false));
+    assert!(!dir.join("b").exists());
+}

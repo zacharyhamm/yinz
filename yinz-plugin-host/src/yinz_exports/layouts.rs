@@ -4,12 +4,12 @@ use super::pane_creation::{run_action, translate_plugin_path};
 use super::permissions::{ensure_plugin_permissions, LAYOUT_FILE_PERMISSIONS};
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
-use crate::response::{value, DecodedResponse};
 use kdl::KdlDocument;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use yinz_config::config::ConfigError;
+use yinz_plugin_protocol::TypedReply;
 use yinz_routing::route_action;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
@@ -21,7 +21,7 @@ use yinz_types::input::command::{OpenFilePayload, RunCommand, RunCommandAction, 
 use yinz_types::input::layout::{Layout, Run, TabLayoutInfo};
 use yinz_types::internal_ids::{TabId, TabPosition};
 
-pub(super) fn dump_layout(env: &mut PluginEnv, layout_name: String) -> Result<DecodedResponse> {
+pub(super) fn dump_layout(env: &mut PluginEnv, layout_name: String) -> Result<TypedReply> {
     let layout_path = PathBuf::from(&layout_name);
 
     let layout_dir = env
@@ -34,10 +34,10 @@ pub(super) fn dump_layout(env: &mut PluginEnv, layout_name: String) -> Result<De
             yinz_config::layout::stringified_from_dir(&layout_path, layout_dir.as_ref())
                 .map_err(|e| e.to_string())
         });
-    value(result.map_err(anyhow::Error::msg)?.1)
+    Ok(TypedReply::String(result.map_err(anyhow::Error::msg)?.1))
 }
 
-pub(super) fn get_layout_dir(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_layout_dir(env: &mut PluginEnv) -> Result<TypedReply> {
     // Get layout dir from env or fall back to default
     let layout_dir = env
         .layout_dir
@@ -49,10 +49,10 @@ pub(super) fn get_layout_dir(env: &mut PluginEnv) -> Result<DecodedResponse> {
         .and_then(|path| path.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| String::from(""));
 
-    value(layout_dir_string)
+    Ok(TypedReply::String(layout_dir_string))
 }
 
-pub(super) fn parse_layout(layout_string: String) -> Result<DecodedResponse> {
+pub(super) fn parse_layout(layout_string: String) -> Result<TypedReply> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     // Parse the KDL layout - same parameters as list_available_layouts in layout.rs:1260
@@ -97,7 +97,7 @@ pub(super) fn parse_layout(layout_string: String) -> Result<DecodedResponse> {
                 update_time: current_time,
             };
 
-            value(layout_metadata)
+            Ok(TypedReply::LayoutMetadata(layout_metadata))
         },
         Err(config_error) => {
             // Build LayoutParsingError following list_available_layouts pattern
@@ -245,10 +245,7 @@ fn layout_from_plugin_info(env: &PluginEnv, layout_info: LayoutInfo) -> Result<L
         .map_err(|e| anyhow!("Failed to parse layout: {:?}", e))
 }
 
-pub(super) fn new_tabs_with_layout(
-    env: &mut PluginEnv,
-    raw_layout: &str,
-) -> Result<DecodedResponse> {
+pub(super) fn new_tabs_with_layout(env: &mut PluginEnv, raw_layout: &str) -> Result<TypedReply> {
     let layout = yinz_config::layout::from_str(
         raw_layout,
         format!("Layout from plugin: {}", env.name()),
@@ -263,12 +260,12 @@ pub(super) fn new_tabs_with_layout(
 pub(super) fn new_tabs_with_layout_info(
     env: &mut PluginEnv,
     layout_info: LayoutInfo,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let layout = layout_from_plugin_info(env, layout_info)?;
     apply_layout(env, layout)
 }
 
-fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<DecodedResponse> {
+fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<TypedReply> {
     // Screen resolves inherited floating panes and reserves the entire import in one turn.
     if layout.tabs.len() > 1 {
         let focused = layout.focused_tab_index().unwrap_or(TabPosition::new(0));
@@ -314,7 +311,7 @@ fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<DecodedResponse> 
             }
             ids.extend(result.affected_tab_id);
         }
-        return value(ids);
+        return Ok(TypedReply::TabIds(ids));
     }
     let (tab_name, tiled_layout, floating_layouts) = match layout.tabs.into_iter().next() {
         Some((name, tiled, floating)) => (name, Some(tiled), floating),
@@ -344,14 +341,14 @@ fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<DecodedResponse> 
         }
         ids.extend(result.affected_tab_id);
     }
-    value(ids)
+    Ok(TypedReply::TabIds(ids))
 }
 
 pub(super) fn new_tab(
     env: &mut PluginEnv,
     name: Option<String>,
     cwd: Option<String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = cwd.map(|c| translate_plugin_path(env, PathBuf::from(c)));
     let action = Action::NewTab {
         layout_source: None,
@@ -372,14 +369,14 @@ pub(super) fn new_tab(
     let tab_id: NewTabResponse = result.and_then(|r| r.affected_tab_id);
 
     // Write response to plugin
-    value(tab_id)
+    Ok(TypedReply::NullableTabId(tab_id))
 }
 
 pub(super) fn new_tab_unfocused(
     env: &mut PluginEnv,
     name: Option<String>,
     cwd: Option<String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let cwd = cwd.map(|c| translate_plugin_path(env, PathBuf::from(c)));
     let action = Action::NewTab {
         layout_source: None,
@@ -398,10 +395,10 @@ pub(super) fn new_tab_unfocused(
 
     let tab_id: NewTabUnfocusedResponse = result.and_then(|r| r.affected_tab_id);
 
-    value(tab_id)
+    Ok(TypedReply::NullableTabId(tab_id))
 }
 
-pub(super) fn new_tiled_pane_in_tab(env: &mut PluginEnv, tab_id: TabId) -> Result<DecodedResponse> {
+pub(super) fn new_tiled_pane_in_tab(env: &mut PluginEnv, tab_id: TabId) -> Result<TypedReply> {
     let error_msg = || format!("failed to open new tiled pane in tab {}", tab_id);
     let default_shell = env.default_shell.clone().unwrap_or_else(|| {
         TerminalAction::RunCommand(RunCommand {
@@ -427,7 +424,7 @@ pub(super) fn new_tiled_pane_in_tab(env: &mut PluginEnv, tab_id: TabId) -> Resul
 
     let pane_id: NewTiledPaneInTabResponse = result.and_then(|r| r.affected_pane_id);
 
-    value(pane_id)
+    super::pane_creation::terminal_reply(pane_id)
 }
 
 pub(super) fn save_layout(
@@ -435,9 +432,9 @@ pub(super) fn save_layout(
     layout_name: String,
     layout_kdl: String,
     overwrite: bool,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     try_save_layout(env, &layout_name, &layout_kdl, overwrite).map_err(anyhow::Error::msg)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 pub(super) fn try_save_layout(
@@ -499,18 +496,18 @@ pub(super) fn try_save_layout(
     Ok(())
 }
 
-pub(super) fn delete_layout(env: &mut PluginEnv, layout_name: String) -> Result<DecodedResponse> {
+pub(super) fn delete_layout(env: &mut PluginEnv, layout_name: String) -> Result<TypedReply> {
     try_delete_layout(env, &layout_name).map_err(anyhow::Error::msg)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 pub(super) fn rename_layout(
     env: &mut PluginEnv,
     old_layout_name: String,
     new_layout_name: String,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     try_rename_layout(env, &old_layout_name, &new_layout_name).map_err(anyhow::Error::msg)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 fn try_delete_layout(env: &PluginEnv, layout_name: &str) -> Result<(), String> {
@@ -626,9 +623,9 @@ pub(super) fn edit_layout(
     env: &mut PluginEnv,
     layout_name: String,
     context: BTreeMap<String, String>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     try_edit_layout(env, &layout_name, context).map_err(anyhow::Error::msg)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 pub(super) fn try_edit_layout(

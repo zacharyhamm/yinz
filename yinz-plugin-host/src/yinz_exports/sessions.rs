@@ -3,7 +3,6 @@
 use super::layouts::ensure_layout_info_permissions;
 use super::pane_creation::translate_plugin_path;
 use crate::plugin_map::PluginEnv;
-use crate::response::{value, DecodedResponse};
 use crate::{PaneId, PluginInstruction};
 use anyhow::ensure;
 use std::path::{Path, PathBuf};
@@ -15,6 +14,7 @@ use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
 use yinz_ipc::consts::ipc_connect;
 use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext};
+use yinz_plugin_protocol::TypedReply;
 use yinz_routing::wait_for_action_completion;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{LayoutInfo, OrphanedPane, SessionConnection, WarpPlacement};
@@ -203,7 +203,7 @@ const KILL_WEDGE_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) fn kill_sessions_and_reply(
     env: &mut PluginEnv,
     session_names: Vec<SessionName>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     use tokio::task::JoinSet;
     let runtime = get_tokio_runtime();
     let result: Result<(), String> = runtime.block_on(async {
@@ -245,7 +245,7 @@ pub(super) fn kill_sessions_and_reply(
         }
     });
     result.map_err(crate::response::guest_error)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +268,7 @@ pub(super) fn warp_pane_to_session(
     pane_id: PaneId,
     to_session: SessionName,
     placement: WarpPlacement,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let (result, _hold) = yinz_bus::warp::warp_pane_to_session(
         &env.senders,
         env.client_id,
@@ -281,7 +281,9 @@ pub(super) fn warp_pane_to_session(
         placement,
         yinz_bus::warp::PLUGIN_WARP_TIMEOUT,
     );
-    value(result.map_err(crate::response::guest_error)?)
+    Ok(TypedReply::String(
+        result.map_err(crate::response::guest_error)?,
+    ))
 }
 
 pub(super) fn warp_pane_from_session(
@@ -289,7 +291,7 @@ pub(super) fn warp_pane_from_session(
     pane_id: PaneId,
     from_session: SessionName,
     placement: WarpPlacement,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = yinz_bus::warp::warp_pane_from_session(
         env.paths.socket_dir(),
         &env.server_session.current(),
@@ -298,14 +300,16 @@ pub(super) fn warp_pane_from_session(
         placement,
         yinz_bus::warp::WARP_PULL_TIMEOUT,
     );
-    value(result.map_err(crate::response::guest_error)?)
+    Ok(TypedReply::String(
+        result.map_err(crate::response::guest_error)?,
+    ))
 }
 
 pub(super) fn warp_tab_to_session(
     env: &mut PluginEnv,
     tab_id: TabId,
     to_session: SessionName,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = yinz_bus::warp::warp_tab_to_session(
         &env.senders,
         env.client_id,
@@ -316,14 +320,16 @@ pub(super) fn warp_tab_to_session(
         &to_session,
         yinz_bus::warp::PLUGIN_WARP_TIMEOUT,
     );
-    value(result.map_err(crate::response::guest_error)?)
+    Ok(TypedReply::String(
+        result.map_err(crate::response::guest_error)?,
+    ))
 }
 
 pub(super) fn warp_tab_from_session(
     env: &mut PluginEnv,
     tab_id: TabId,
     from_session: SessionName,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = yinz_bus::warp::warp_tab_from_session(
         env.paths.socket_dir(),
         &env.server_session.current(),
@@ -331,7 +337,9 @@ pub(super) fn warp_tab_from_session(
         tab_id,
         yinz_bus::warp::WARP_PULL_TIMEOUT,
     );
-    value(result.map_err(crate::response::guest_error)?)
+    Ok(TypedReply::String(
+        result.map_err(crate::response::guest_error)?,
+    ))
 }
 
 #[cfg(unix)]
@@ -339,7 +347,7 @@ pub(super) fn adopt_orphaned_pane(
     env: &mut PluginEnv,
     host_id: SupervisorId,
     placement: WarpPlacement,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     let result = crate::pty_host::cli::adopt_payload(env.paths.socket_dir(), host_id.as_str())
         .map_err(|e| format!("{e:#}"))
         .and_then(|payload| {
@@ -352,7 +360,9 @@ pub(super) fn adopt_orphaned_pane(
                 yinz_bus::warp::PLUGIN_WARP_TIMEOUT,
             )
         });
-    value(result.map_err(crate::response::guest_error)?)
+    Ok(TypedReply::String(
+        result.map_err(crate::response::guest_error)?,
+    ))
 }
 
 #[cfg(not(unix))]
@@ -360,14 +370,14 @@ pub(super) fn adopt_orphaned_pane(
     env: &PluginEnv,
     _host_id: SupervisorId,
     _placement: WarpPlacement,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     Err(anyhow!(NO_DETACHABLE_PANES))
 }
 
 #[cfg(unix)]
-pub(super) fn list_orphaned_panes(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn list_orphaned_panes(env: &mut PluginEnv) -> Result<TypedReply> {
     match crate::pty_host::cli::statuses(env.paths.socket_dir()) {
-        Ok(statuses) => value(
+        Ok(statuses) => Ok(TypedReply::OrphanedPanes(
             statuses
                 .iter()
                 // An attached supervisor is just a normal pane in some session,
@@ -388,13 +398,13 @@ pub(super) fn list_orphaned_panes(env: &mut PluginEnv) -> Result<DecodedResponse
                     buffered_bytes: status.buffered_bytes as u64,
                 })
                 .collect::<Vec<_>>(),
-        ),
+        )),
         Err(e) => Err(e),
     }
 }
 
 #[cfg(not(unix))]
-pub(super) fn list_orphaned_panes(env: &PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn list_orphaned_panes(env: &PluginEnv) -> Result<TypedReply> {
     // Deliberately an error and not an empty list: an empty list says "there is
     // nothing to recover", which is a different claim and a false one.
     Err(anyhow!(NO_DETACHABLE_PANES))
@@ -406,18 +416,35 @@ const NO_DETACHABLE_PANES: &str = "detachable panes are not supported on this pl
 pub(super) fn delete_dead_session_and_reply(
     env: &mut PluginEnv,
     session_name: SessionName,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     delete_dead_session(&env.paths, &session_name)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
-pub(super) fn delete_all_dead_sessions_and_reply(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn delete_all_dead_sessions_and_reply(env: &mut PluginEnv) -> Result<TypedReply> {
     // Same budget as kill-all so the UX of "y to confirm" is consistent: the
     // host-side fs work for many dead sessions is bounded in wall time.
     let runtime = get_tokio_runtime();
     let result: Result<(), String> = runtime.block_on(async {
         let paths = env.paths.clone();
-        let fs_task = tokio::task::spawn_blocking(move || delete_all_dead_sessions(&paths));
+        #[cfg(test)]
+        let barrier = super::DELETE_BARRIER.take();
+        let fs_task = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(barrier) = &barrier {
+                barrier.entered.send(()).unwrap();
+                barrier
+                    .release
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            let result = delete_all_dead_sessions(&paths);
+            #[cfg(test)]
+            if let Some(barrier) = barrier {
+                barrier.finished.send(()).unwrap();
+            }
+            result
+        });
         match tokio::time::timeout(KILL_WEDGE_TIMEOUT, fs_task).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(e))) => Err(format!("Failed to delete dead sessions: {}", e)),
@@ -426,14 +453,14 @@ pub(super) fn delete_all_dead_sessions_and_reply(env: &mut PluginEnv) -> Result<
         }
     });
     result.map_err(crate::response::guest_error)?;
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
 // note this removes the requesting plugin
 pub(super) fn dump_session_layout(
     env: &mut PluginEnv,
     tab_index: Option<TabId>,
-) -> Result<DecodedResponse> {
+) -> Result<TypedReply> {
     use crate::DumpSessionLayoutResponse;
     let trace = yinz_bus::plugins::LayoutQueryTrace::default();
     trace.mark("screen queued");
@@ -463,14 +490,19 @@ pub(super) fn dump_session_layout(
             );
             anyhow!("Timeout waiting for session layout: {e}")
         })?;
-    value(
-        serde_json::json!({"layout":response.layout_result.map_err(crate::response::guest_error)?, "metadata":response.metadata}),
-    )
+    Ok(TypedReply::DumpSessionLayout(
+        yinz_plugin_protocol::DumpSessionLayout {
+            layout: response
+                .layout_result
+                .map_err(crate::response::guest_error)?,
+            metadata: response.metadata,
+        },
+    ))
 }
 
 /// `true` only once the checkpoint is published. A storage failure is the error; a save that was
 /// not acknowledged in time has an unknown outcome and is reported as such, never as saved.
-pub(super) fn save_session(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn save_session(env: &mut PluginEnv) -> Result<TypedReply> {
     let (completion_tx, completion_rx) = oneshot::channel();
     let mut completion = NotificationEnd::new(completion_tx);
     completion.require_confirmation(
@@ -492,10 +524,10 @@ pub(super) fn save_session(env: &mut PluginEnv) -> Result<DecodedResponse> {
             "Session save was not confirmed in time; it may not have been saved"
         ));
     }
-    value(true)
+    Ok(TypedReply::Boolean(true))
 }
 
-pub(super) fn current_session_last_saved_time(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn current_session_last_saved_time(env: &mut PluginEnv) -> Result<TypedReply> {
     let (response_tx, response_rx) = crossbeam::channel::bounded(1);
     let send_result = env
         .senders
@@ -520,7 +552,7 @@ pub(super) fn current_session_last_saved_time(env: &mut PluginEnv) -> Result<Dec
         now.saturating_sub(saved_time)
     });
 
-    value(timestamp_millis)
+    Ok(TypedReply::NullableUnsigned(timestamp_millis))
 }
 
 /// What this plugin wants said, and decided, when the session is about to end.
@@ -536,7 +568,7 @@ pub(super) fn set_quit_notice(env: &PluginEnv, notice: Option<String>, guard: bo
     ));
 }
 
-pub(super) fn get_disconnect_targets(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_disconnect_targets(env: &mut PluginEnv) -> Result<TypedReply> {
     let (sender, receiver) = crossbeam::channel::bounded(1);
     let result = env
         .senders
@@ -550,7 +582,7 @@ pub(super) fn get_disconnect_targets(env: &mut PluginEnv) -> Result<DecodedRespo
                 .recv_timeout(std::time::Duration::from_millis(100))
                 .context("receive disconnect targets")
         });
-    value(result?)
+    Ok(TypedReply::Clients(result?))
 }
 
 pub(crate) fn session_list_snapshot(
@@ -608,14 +640,12 @@ pub(super) fn scan_session_list(
     }
 }
 
-pub(super) fn get_session_list(env: &mut PluginEnv) -> Result<DecodedResponse> {
+pub(super) fn get_session_list(env: &mut PluginEnv) -> Result<TypedReply> {
     session_list_reply(session_list_snapshot(env)?)
 }
 
 /// Plugin snapshots expose whole-second ages and 32-bit tab positions and IDs.
-fn session_list_reply(
-    mut snapshot: yinz_types::data::SessionListSnapshot,
-) -> Result<DecodedResponse> {
+fn session_list_reply(mut snapshot: yinz_types::data::SessionListSnapshot) -> Result<TypedReply> {
     snapshot.live_sessions.retain_mut(|session| {
         session.creation_time = Duration::from_secs(session.creation_time.as_secs());
         session.connected_clients = session.connected_clients as u32 as usize;
@@ -640,7 +670,7 @@ fn session_list_reply(
     for (_, age) in &mut snapshot.resurrectable_sessions {
         *age = Duration::from_secs(age.as_secs());
     }
-    value(snapshot)
+    Ok(TypedReply::SessionList(snapshot))
 }
 
 #[cfg(test)]
