@@ -96,6 +96,60 @@ inventory.
 
 Applied in [Runners](#runners).
 
+## Verifying Steel startup
+
+The startup tests (#556) use the real Steel parent on Linux and macOS.
+Each selection starts one direct child. The admitted test image stays
+open throughout the run. Linux checks the executing device and inode
+through procfs. macOS checks the loaded CPU type, subtype and build UUID
+against the file. A fresh challenge after exec checks the case, image,
+parent, leader and sequence before the evaluator can run. Keep the
+artifacts stationary for the entire selection.
+
+Use the preflight, prebuild and exact timed command under
+[Verifying Steel after Ready](#verifying-steel-after-ready). Set
+`case_name=worker::client::tests::worker_startup_pending` for the first
+case. Repeat separately for each suffix in the table, replacing only
+`pending` in the name. Ordinary qualified unit runs check the same native
+observations. Startup requires the xtask receipt even without timing.
+
+| Suffixes after `worker_startup_` | Required observation |
+|---|---|
+| `pending`, `refused` | Independent cutoff before first publication or while waiting for exec permission |
+| `revoked`, `exec_revoked` | Cancellation before the promotion or exec grant |
+| `promotion_queued`, `exec_queued` | Cancellation after a full grant write and before the child reads it |
+| `short_publication`, `short_ack` | Truncated child record before or after verified group creation |
+| `short_promotion_grant`, `short_exec_grant` | Truncated parent permission followed by EOF |
+| `exec_enoent`, `witness_closed` | Genuine missing executable with the diagnostic reader open or closed |
+| `before_ready`, `unpublished` | Original receive deadline before the first Ready byte or panic while Process owns the unpublished child |
+| `report_stop`, `report_unwind` | Unread final error or observer unwind with an unread cancellation and a live child |
+| `late_child` | Successful return from spawn after cancellation, report and controller join |
+
+A complete atomic write commits just one permission. Closing its pipe
+leaves queued bytes readable. The owner compares each decision with the
+child's receipt through EOF. The controller can cancel further grants,
+evaluation and delivery independently of the synchronous launch. On a
+spawn error the test observes std's own wait. On success only the original
+Process consumes the exit. Both require an independent ECHILD check.
+The controller, owner and caller must all finish and join.
+
+The awake clock starts before admission. Pending and refused expire at
+6 seconds. Reach the other bootstrap gates and start the receive by 10
+seconds. Finish the late return and ordinary launch results by 15 seconds.
+The private child has a 20 second fallback cutoff and cleanup including
+joins has 25 seconds. For `before_ready` the real 30 second receive must
+expire, with result and reap by 42 seconds, fallback at 45 and joins by 48.
+The timed runner checks a single successful `STEEL556` record and the
+same 54 second emission, 60 second runner and 6 second overhead limits
+as the running tests.
+
+Follow [admission recovery](#recovering-from-a-steel-admission-refusal)
+for missing receipts. For a failed ownership or timing check retain the
+complete output, check platform support and inspect the first missing or
+late transition. A fallback, retry or missing native wait fails verification.
+Qualify each platform separately. The retained production worker below
+remains the confinement control.
+
 ## Verifying Steel after Ready
 
 The Steel parent tests (#531) start observing ownership at the worker's
@@ -154,7 +208,7 @@ identifies a matching rule at runtime. xtask passes a read-only snapshot
 of the checked policy. Missing run evidence, a different profile, an
 unsupported invocation, runner substitution or xtask's Cargo fallback
 prevents private fixture launch. Other tests retain ordinary dispatch.
-Direct bare Cargo can exercise a single case with its full name and
+Direct bare Cargo can exercise a single #531 case with its full name and
 `-- --exact`, including rescue. That mode provides no scheduling verdict.
 
 The timed check requires one matching pass and a complete phase record.

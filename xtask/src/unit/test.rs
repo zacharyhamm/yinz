@@ -121,7 +121,7 @@ const POLICY: &str = include_str!("../../../.config/nextest.toml");
 fn steel_native_unit_reservations_cover_exact_roster() {
     steel::roster(POLICY).unwrap();
     let config: toml::Value = toml::from_str(POLICY).unwrap();
-    assert_eq!(PRIVATE.len(), 7);
+    assert_eq!(PRIVATE.len(), 24);
     assert_eq!(ORDINARY.len(), 9);
     let mut seen = std::collections::HashSet::new();
     for (i, names) in [PRIVATE, ORDINARY].iter().enumerate() {
@@ -164,7 +164,7 @@ fn steel_native_unit_reservations_cover_exact_roster() {
 #[test]
 fn steel_native_unit_reservations_enforce_override_precedence() {
     let first = "[[profile.unit.overrides]]";
-    for name in [PRIVATE[3], ORDINARY[0]] {
+    for name in [PRIVATE[3], PRIVATE[7], PRIVATE[23], ORDINARY[0]] {
         for field in [
             "slow-timeout={period='1s',terminate-after=1}",
             "threads-required=1",
@@ -392,4 +392,309 @@ fn steel_native_verdict_requires_phase_and_runner_timings() {
     assert!(steel::verdict(&log(&main, "1.001"), ORDINARY[0], path).is_err());
     main["rows"][0]["generation"] = json!("/test/worker/yinz");
     steel::verdict(&log(&main, "1.001"), ORDINARY[0], path).unwrap();
+}
+
+// One concrete schedule per case, independent of the verifier's event graph.
+// Ties are intentional. Sequence must still establish all causal edges.
+fn startup_record(i: usize) -> serde_json::Value {
+    let case = PRIVATE[i + 7];
+    let mut events = vec!["armed", "caller_park", "spawn", "pending"];
+    let mut grants = vec![];
+    let pre = if matches!(i, 0 | 5) { 6 } else { 10 };
+    let s = 1_000_000_000u64;
+    let make_grant = |stage: u64, bytes: u64, issued: bool| {
+        let frame = json!([
+            7,
+            42,
+            21,
+            if stage == 1 { 21 } else { 42 },
+            100 + pre * s,
+            stage,
+            9,
+            0
+        ]);
+        let accepted = bytes == 64;
+        let at = u8::from(issued);
+        json!({"frame":frame,"decoded":accepted.then_some(&frame),"action":accepted.then_some(1),
+            "write":[at,at,bytes,accepted],"read":[1,bytes,accepted,issued]})
+    };
+    if i == 0 {
+        events.push("expired");
+    } else {
+        if i == 11 {
+            events.push("reader_closed");
+        }
+        events.extend([
+            "witness64",
+            if i == 6 {
+                "publication63"
+            } else {
+                "publication64"
+            },
+            "park1",
+        ]);
+        if matches!(i, 1 | 6) {
+            events.push("cancel");
+        }
+        events.push("issue1");
+        if i == 3 {
+            events.push("cancel");
+        }
+        events.extend(["close1", "release1", "read1", "decision1"]);
+        let n = match i {
+            1 | 6 => 0,
+            8 => 63,
+            _ => 64,
+        };
+        grants.push(make_grant(1, n, true));
+        if n == 64 {
+            events.extend(["leader", if i == 7 { "ack63" } else { "ack64" }, "park2"]);
+            if matches!(i, 2 | 7) {
+                events.push("cancel");
+            }
+            if i == 5 {
+                events.extend(["withheld", "release2", "read2", "expired"]);
+            } else {
+                events.push("issue2");
+                if i == 4 {
+                    events.push("cancel");
+                }
+                events.extend(["close2", "release2", "read2", "decision2"]);
+            }
+            let n = match i {
+                2 | 3 | 5 | 7 => 0,
+                9 => 63,
+                _ => 64,
+            };
+            grants.push(make_grant(2, n, i != 5));
+            if n == 64 {
+                events.push("exec");
+            }
+        }
+    }
+    if i == 16 {
+        events.extend([
+            "cancel",
+            "sent",
+            "controller_exit",
+            "controller_join",
+            "completion",
+        ]);
+    }
+    let end = if pre == 6 { 6 * s } else { 2 };
+    events.push("compared");
+    let child = matches!(i, 4 | 12 | 13 | 15 | 16);
+    let result = match i {
+        0 | 5 => "ETIMEDOUT",
+        1 | 2 | 3 | 6 | 7 => "ECANCELED",
+        8 | 9 => "EPROTO",
+        10 | 11 | 14 => "ENOENT",
+        12 => "deadline",
+        13 => "unpublished",
+        _ => "cancelled",
+    };
+    let mut challenge = json!(null);
+    let mut unwind = json!(null);
+    let wait = if child {
+        challenge = json!([8, [8, 1, 2, 0, 1, 2, i, 42, 21, 42, 1, 556]]);
+        events.extend(["owned", "challenge"]);
+        let (cause, cached) = match i {
+            12 => {
+                events.extend(["receive", "evaluate", "ready_park", "empty"]);
+                ("Deadline", 2)
+            },
+            13 => {
+                events.push("panic");
+                ("Drop", 0)
+            },
+            _ => {
+                if i == 15 {
+                    events.extend([
+                        "owner_park",
+                        "cancel",
+                        "sent",
+                        "inject",
+                        "abort",
+                        "abort_owner",
+                        "abort_caller",
+                        "caller_wake",
+                        "received",
+                        result,
+                        "caller_exit",
+                        "owner_wake",
+                    ]);
+                    unwind = json!([10, 10, 0]);
+                }
+                events.push("denied");
+                ("Terminate", 1)
+            },
+        };
+        events.push("disposed");
+        json!({"owner":"Process","thread":"ThreadId(5)","cause":cause,"cached":cached,"pid":42,"flags":0,"result":42,"status":9,"selector":-42,"group":0,"direct":"ok","echild":true,"at":if i==12{30*s+2}else{end}})
+    } else {
+        events.push("refusal");
+        json!({"owner":"std","thread":"ThreadId(5)","pid":42,"flags":0,"result":42,"status":256,"at":end,"echild":true})
+    };
+    events.extend(["result", "owner_exit"]);
+    if !events.contains(&"cancel") {
+        events.push("cancel");
+    }
+    if !events.contains(&"sent") {
+        events.push("sent");
+    }
+    if i != 16 {
+        events.extend(["controller_exit", "controller_join"]);
+    }
+    events.push("owner_join");
+    if i != 15 {
+        events.extend([
+            "release_caller",
+            "caller_open",
+            "received",
+            result,
+            "caller_exit",
+        ]);
+    }
+    events.push("caller_join");
+    if i == 15 {
+        events.push("recovered");
+    }
+    let mut time = 1;
+    let timeline = events
+        .iter()
+        .enumerate()
+        .map(|(index, &name)| {
+            if matches!(name, "compared" | "expired") {
+                time = end;
+            }
+            if name == "empty" {
+                time = 30 * s + 2;
+            }
+            json!([index, name, time])
+        })
+        .collect::<Vec<_>>();
+    let limits = if i == 12 {
+        [10, 15, 42, 45, 48]
+    } else {
+        [pre, 15, 15, 20, 25]
+    };
+    json!({"case":case,"config":"/test/unit.toml","run":"12345678-1234-1234-1234-123456789abc",
+        "group":"steel-native","image":[1,2,0],"inode":[1,2],"origin":100,"nonce":7,
+        "pid":42,"parent":21,"inherited":21,"events":timeline,"limits":limits.map(|n|n*s),
+        "launch_end":end,"owner_thread":"ThreadId(5)","grants":grants,"wait":wait,"challenge":challenge,"report":[9,9],
+        "unwind":unwind,"evaluator":i==12,"handoff":false,"expected":result,"result":result,
+        "ns":if i==12{31*s}else if pre==6{7*s}else{s}})
+}
+
+#[test]
+fn steel_startup_verdict_checks_each_case_and_limits() {
+    for (i, &case) in PRIVATE[7..].iter().enumerate() {
+        let path = Path::new("/test/unit.toml");
+        let record = startup_record(i);
+        let seconds = record["ns"].as_u64().unwrap() / 1_000_000_000;
+        let log = |r: &serde_json::Value, elapsed: &str| {
+            format!(
+            "Nextest run ID 12345678-1234-1234-1234-123456789abc with nextest profile: unit\nStarting 1 test across 1 binary\nPASS [ {elapsed}s] yinz-steel {case}\nSTEEL556 {r}\nSummary [ 1.000s] 1 test run: 1 passed")
+        };
+        let check = |s: &str| steel::verdict(s, case, path);
+        let time = format!("{seconds}.000");
+        let good = log(&record, &time);
+        check(&good).unwrap();
+        check(&log(&record, &format!("{}.999", seconds - 1))).unwrap();
+        check(&log(&record, &format!("{}.999", seconds + 5))).unwrap();
+        for bad in [
+            log(&record, &format!("{}.998", seconds - 1)),
+            log(&record, &format!("{}.000", seconds + 6)),
+            log(&record, "59.999"),
+            log(&record, "1.00"),
+            good.replace("PASS [", "RETRY 1\nPASS ["),
+            good.replace("Starting 1", "Starting 0"),
+            good.replace("STEEL556", "STEEL531"),
+            good.replace("STEEL556 {", "STEEL556 {\"pid\":42,"),
+            format!("{good}\nSTEEL531 {{}}"),
+            format!("{good}\nSTEEL556 {record}"),
+            good.replace("Summary", "PASS [ 1.000s] other\nSummary"),
+        ] {
+            assert!(check(&bad).is_err(), "{case} {bad}");
+        }
+        let reject = |r: &serde_json::Value| assert!(check(&log(r, &time)).is_err(), "{case} {r}");
+        for key in record.as_object().unwrap().keys() {
+            let mut bad = record.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            reject(&bad);
+        }
+        for k in 0..5 {
+            let mut bad = record.clone();
+            bad["limits"][k] = json!(bad["limits"][k].as_u64().unwrap() + 1);
+            reject(&bad);
+        }
+        for (key, v) in [
+            ("pid", json!(0)),
+            ("parent", json!(42)),
+            ("image", json!([0, 0, 0])),
+            ("nonce", json!(0)),
+            ("group", json!("@global")),
+            ("result", json!("Ready")),
+            ("handoff", json!(true)),
+            ("case", json!("wrong")),
+            ("report", json!([9, 10])),
+            ("unwind", json!([9, 10, 0])),
+            ("launch_end", json!(15_000_000_001u64)),
+        ] {
+            let mut bad = record.clone();
+            bad[key] = v;
+            reject(&bad);
+        }
+        for key in [
+            "pid", "owner", "thread", "flags", "status", "at", "result", "echild",
+        ] {
+            let mut bad = record.clone();
+            bad["wait"][key] = json!(null);
+            reject(&bad);
+        }
+        for j in 0..record["grants"].as_array().unwrap().len() {
+            for key in ["frame", "decoded", "action", "read", "write"] {
+                let mut bad = record.clone();
+                bad["grants"][j].as_object_mut().unwrap().remove(key);
+                reject(&bad);
+            }
+            for (key, k) in [
+                ("write", 2),
+                ("read", 0),
+                ("read", 1),
+                ("read", 2),
+                ("frame", 5),
+            ] {
+                let mut bad = record.clone();
+                bad["grants"][j][key][k] = json!(99);
+                reject(&bad);
+            }
+        }
+        let events = record["events"].as_array().unwrap();
+        for (j, event) in events.iter().enumerate() {
+            let mut bad = record.clone();
+            bad["events"][j][1] = json!("extra_release");
+            reject(&bad);
+            let mut bad = record.clone();
+            bad["events"][j][2] = json!(49_000_000_000u64);
+            reject(&bad);
+            if event[1] == "cancel"
+                || event[1] == "owner_join"
+                || event[1] == "read1"
+                || event[1] == "read2"
+            {
+                let mut bad = record.clone();
+                let prev = if event[1] == "owner_join" {
+                    0
+                } else if events[j - 1][1] == "owner_exit" {
+                    j - 2
+                } else {
+                    j - 1
+                };
+                bad["events"][j][1] = events[prev][1].clone();
+                bad["events"][prev][1] = event[1].clone();
+                reject(&bad);
+            }
+        }
+    }
 }

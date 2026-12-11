@@ -92,7 +92,24 @@ package(=yinz-steel) & kind(lib) & binary(=yinz_steel) & (
     test(=worker::client::tests::worker_control_eof_exits_during_pending_host_reply) |
     test(=worker::client::tests::worker_early_setup_unwind_reaps_owned_child) |
     test(=worker::client::tests::worker_rescues_blocked_native_wait) |
-    test(=worker::client::tests::worker_native_guard_rejects_unverified_or_terminal_child)
+    test(=worker::client::tests::worker_native_guard_rejects_unverified_or_terminal_child) |
+    test(=worker::client::tests::worker_startup_pending) |
+    test(=worker::client::tests::worker_startup_revoked) |
+    test(=worker::client::tests::worker_startup_exec_revoked) |
+    test(=worker::client::tests::worker_startup_promotion_queued) |
+    test(=worker::client::tests::worker_startup_exec_queued) |
+    test(=worker::client::tests::worker_startup_refused) |
+    test(=worker::client::tests::worker_startup_short_publication) |
+    test(=worker::client::tests::worker_startup_short_ack) |
+    test(=worker::client::tests::worker_startup_short_promotion_grant) |
+    test(=worker::client::tests::worker_startup_short_exec_grant) |
+    test(=worker::client::tests::worker_startup_exec_enoent) |
+    test(=worker::client::tests::worker_startup_witness_closed) |
+    test(=worker::client::tests::worker_startup_before_ready) |
+    test(=worker::client::tests::worker_startup_unpublished) |
+    test(=worker::client::tests::worker_startup_report_stop) |
+    test(=worker::client::tests::worker_startup_report_unwind) |
+    test(=worker::client::tests::worker_startup_late_child)
 )
 '''
 test-group = "steel-native"

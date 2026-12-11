@@ -1,3 +1,4 @@
+mod startup;
 pub(super) const PRIVATE: &[&str] = &[
     "worker::client::tests::worker_send_deadline_kills_a_child_with_a_full_input_pipe",
     "worker::client::tests::worker_send_cancellation_releases_a_full_input_pipe",
@@ -6,6 +7,23 @@ pub(super) const PRIVATE: &[&str] = &[
     "worker::client::tests::worker_early_setup_unwind_reaps_owned_child",
     "worker::client::tests::worker_rescues_blocked_native_wait",
     "worker::client::tests::worker_native_guard_rejects_unverified_or_terminal_child",
+    "worker::client::tests::worker_startup_pending",
+    "worker::client::tests::worker_startup_revoked",
+    "worker::client::tests::worker_startup_exec_revoked",
+    "worker::client::tests::worker_startup_promotion_queued",
+    "worker::client::tests::worker_startup_exec_queued",
+    "worker::client::tests::worker_startup_refused",
+    "worker::client::tests::worker_startup_short_publication",
+    "worker::client::tests::worker_startup_short_ack",
+    "worker::client::tests::worker_startup_short_promotion_grant",
+    "worker::client::tests::worker_startup_short_exec_grant",
+    "worker::client::tests::worker_startup_exec_enoent",
+    "worker::client::tests::worker_startup_witness_closed",
+    "worker::client::tests::worker_startup_before_ready",
+    "worker::client::tests::worker_startup_unpublished",
+    "worker::client::tests::worker_startup_report_stop",
+    "worker::client::tests::worker_startup_report_unwind",
+    "worker::client::tests::worker_startup_late_child",
 ];
 pub(super) const ORDINARY: &[&str] = &[
     "worker::client::tests::worker_confined_large_invoke_and_host_reply_round_trip",
@@ -639,8 +657,19 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
         ensure!(lines.next().is_none(), "duplicate {prefix}");
         Ok(value)
     }
-    let record: Value =
-        serde_json::from_str(one(text, "STEEL531 ")?).context("parse Steel record")?;
+    let startup = PRIVATE[7..].contains(&case);
+    let prefix = if startup { "STEEL556 " } else { "STEEL531 " };
+    ensure!(
+        text.matches("STEEL531").count() + text.matches("STEEL556").count() == 1,
+        "ambiguous Steel record"
+    );
+    let raw = one(text, prefix)?;
+    let record: Value = serde_json::from_str(raw).context("parse Steel record")?;
+    if startup {
+        // The producer emits compact Value JSON. Round-tripping also
+        // excludes duplicate object members at any depth.
+        ensure!(record.to_string() == raw, "noncanonical startup record");
+    }
     let run = one(text, "Nextest run ID ")?
         .strip_suffix(" with nextest profile: unit")
         .context("unit profile")?;
@@ -670,24 +699,28 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
     );
     let elapsed = record["ns"].as_u64().context("native time")?;
     ensure!(elapsed > 0 && elapsed <= 54 * SECOND, "native envelope");
-    let rows = record["rows"].as_array().context("fixture results")?;
-    ensure!(
-        rows.len() == if case == PRIVATE[6] { 3 } else { 1 },
-        "wrong fixture count"
-    );
-    let mut previous = 0;
-    for (i, row) in rows.iter().enumerate() {
-        phases(row, case, i, elapsed, path)?;
-        if case == PRIVATE[6] {
-            let joined = row["phases"]["joined"]
-                .as_u64()
-                .context("missing guard completion")?;
-            ensure!(
-                previous <= row["phases"]["ready"].as_u64().context("guard Ready")?
-                    && joined <= 10 * SECOND,
-                "guard subcase order"
-            );
-            previous = joined;
+    if startup {
+        startup::validate(&record, case)?;
+    } else {
+        let rows = record["rows"].as_array().context("fixture results")?;
+        ensure!(
+            rows.len() == if case == PRIVATE[6] { 3 } else { 1 },
+            "wrong fixture count"
+        );
+        let mut previous = 0;
+        for (i, row) in rows.iter().enumerate() {
+            phases(row, case, i, elapsed, path)?;
+            if case == PRIVATE[6] {
+                let joined = row["phases"]["joined"]
+                    .as_u64()
+                    .context("missing guard completion")?;
+                ensure!(
+                    previous <= row["phases"]["ready"].as_u64().context("guard Ready")?
+                        && joined <= 10 * SECOND,
+                    "guard subcase order"
+                );
+                previous = joined;
+            }
         }
     }
     ensure!(
@@ -704,6 +737,45 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
         }),
         "multiple attempts"
     );
+    if startup {
+        let start = one(text, "Starting ")?;
+        let summary = one(text, "Summary [")?;
+        let (seconds, counts) = summary
+            .split_once("s] 1 test run: 1 passed")
+            .context("startup summary")?;
+        let skipped = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let extra = start
+            .strip_prefix("1 test across 1 binary")
+            .context("single binary")?;
+        ensure!(
+            (extra.is_empty() && counts.is_empty())
+                || extra
+                    .strip_prefix(" (")
+                    .and_then(|x| x.strip_suffix(" tests skipped)"))
+                    .is_some_and(|n| skipped(n) && counts == format!(", {n} skipped")),
+            "ambiguous startup counts"
+        );
+        ensure!(
+            seconds
+                .trim()
+                .split_once('.')
+                .is_some_and(|(a, b)| skipped(a) && skipped(b) && b.len() == 3),
+            "summary time"
+        );
+        let mut lines = text.lines().map(str::trim);
+        for key in [
+            "Nextest run ID ",
+            "Starting ",
+            "PASS [",
+            "STEEL556 ",
+            "Summary [",
+        ] {
+            ensure!(
+                lines.any(|l| l.starts_with(key)),
+                "startup output order {key}"
+            );
+        }
+    }
     let pass = one(text, "PASS [")?
         .strip_suffix(&format!("s] yinz-steel {case}"))
         .context("matching Nextest PASS")?

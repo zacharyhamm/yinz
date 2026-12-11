@@ -40,7 +40,7 @@ impl Process {
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             cause,
         );
-        if initial.ok().flatten().is_none() {
+        if !matches!(initial, Ok(Some(_))) {
             let selector = -(child.id() as libc::pid_t);
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             let signal = self
@@ -57,6 +57,13 @@ impl Process {
                 if let Some(guard) = &self.1 {
                     guard.signals(selector, _group, &_direct);
                 }
+            }
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if !signal
+                && matches!(initial, Ok(None))
+                && let Some(guard) = &self.1
+            {
+                guard.failed_startup(&mut child);
             }
             let mut wait = || child.wait().map(Some);
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -96,6 +103,12 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(guard) = &self.1
+            && guard.startup
+        {
+            guard.mark(Cause::Drop);
+        }
         self.terminate();
     }
 }
@@ -127,6 +140,8 @@ impl WorkerRuntime {
             Box::new(host),
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             false,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            None,
         )
     }
 
@@ -134,21 +149,33 @@ impl WorkerRuntime {
         mut command: Command,
         host: Host,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] private: bool,
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] mut startup: Option<
+            &mut tests::native_startup::Launch,
+        >,
     ) -> Result<Self> {
-        let child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .context("spawn Steel worker")?;
+            .stderr(Stdio::piped());
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let guard = private.then(|| Arc::new(Guard::new(child.id())));
+        let child = match startup.as_deref_mut() {
+            Some(launch) => launch.spawn(&mut command),
+            None => command.process_group(0).spawn(),
+        };
+        #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+        let child = command.process_group(0).spawn();
+        let child = child.context("spawn Steel worker")?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let guard = private.then(|| Arc::new(Guard::new(child.id(), startup.is_some())));
         let process = Arc::new(Process(
             Mutex::new(child),
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             guard,
         ));
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(launch) = startup.as_deref_mut() {
+            launch.owned(&process)?;
+        }
         let (input, output, errors) = {
             let mut child = process
                 .0
@@ -177,7 +204,16 @@ impl WorkerRuntime {
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             pressure: None,
         };
-        match runtime.receive(Instant::now() + DEADLINE)? {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(launch) = startup.as_deref_mut() {
+            launch.receiving(&mut runtime);
+        }
+        let response = runtime.receive(Instant::now() + DEADLINE);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(launch) = startup {
+            launch.received(&runtime);
+        }
+        match response? {
             Response::Finished(Ok(Output::Ready)) => Ok(runtime),
             Response::Finished(Err(error)) => bail!("initializing Steel worker: {error}"),
             _ => bail!("unexpected Steel worker startup response"),
@@ -488,6 +524,10 @@ impl WorkerRuntime {
             }
             self.drain_errors()?;
             if Instant::now() >= deadline {
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                if let Some(guard) = &self.process.1 {
+                    guard.mark(Cause::Deadline);
+                }
                 self.process.terminate();
                 bail!("Steel worker exceeded 30 second deadline");
             }

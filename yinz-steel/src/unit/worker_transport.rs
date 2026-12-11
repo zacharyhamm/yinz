@@ -72,6 +72,8 @@ pub(super) struct Probe {
     clock: Option<CallClock>,
     stop_after_receive_poll: bool,
     last_poll: Option<PollObservation>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    on_block: Option<Box<dyn FnOnce() + Send>>,
     pub(super) io: PipeActivity,
     pub(super) call_sent: Option<PipeActivity>,
     pub(super) receive_size: Option<FrameSize>,
@@ -194,6 +196,10 @@ impl Probe {
             && error.kind() == io::ErrorKind::WouldBlock
         {
             self.io.stdout_would_block += 1;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(park) = self.on_block.take() {
+                park();
+            }
         }
     }
 
@@ -726,14 +732,28 @@ fn worker_malformed_response_consumes_one_buffered_frame() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/native_bootstrap.rs"]
+mod native_bootstrap;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "worker_transport/native_fixture.rs"]
 mod native_fixture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "worker_transport/native_scope.rs"]
 pub(super) mod native_scope;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/native_startup.rs"]
+pub(super) mod native_startup;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "worker_transport/native_wait.rs"]
 pub(super) mod native_wait;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn worker_startup_rejects_invalid_custody_evidence() {
+    native_bootstrap::controls();
+    native_wait::controls();
+    native_startup::controls();
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
@@ -763,14 +783,14 @@ fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
 }
 
 macro_rules! native_case {
-    ($name:ident,$case:ident) => {
+    ($name:ident,$case:ident $(($kind:ident))?) => {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn $name() {
             use native_scope::{enter, Case, Inputs};
             let name = concat!("worker::client::tests::", stringify!($name));
             let input = Inputs::capture();
-            enter(&input, Case::$case, name, None)
+            enter(&input, Case::$case $((native_startup::Kind::$kind))?, name, None)
                 .unwrap_or_else(|error| panic!("{}", error.explain(&input)));
         }
     };
@@ -795,6 +815,26 @@ native_case!(
     Wrong
 );
 native_case!(worker_confined_large_invoke_and_host_reply_round_trip, Main);
+native_case!(worker_startup_pending, Startup(Pending));
+native_case!(worker_startup_revoked, Startup(Revoked));
+native_case!(worker_startup_exec_revoked, Startup(ExecRevoked));
+native_case!(worker_startup_promotion_queued, Startup(PromotionQueued));
+native_case!(worker_startup_exec_queued, Startup(ExecQueued));
+native_case!(worker_startup_refused, Startup(Refused));
+native_case!(worker_startup_short_publication, Startup(ShortPublication));
+native_case!(worker_startup_short_ack, Startup(ShortAck));
+native_case!(
+    worker_startup_short_promotion_grant,
+    Startup(ShortPromotionGrant)
+);
+native_case!(worker_startup_short_exec_grant, Startup(ShortExecGrant));
+native_case!(worker_startup_exec_enoent, Startup(ExecEnoent));
+native_case!(worker_startup_witness_closed, Startup(WitnessClosed));
+native_case!(worker_startup_before_ready, Startup(BeforeReady));
+native_case!(worker_startup_unpublished, Startup(Unpublished));
+native_case!(worker_startup_report_stop, Startup(ReportStop));
+native_case!(worker_startup_report_unwind, Startup(ReportUnwind));
+native_case!(worker_startup_late_child, Startup(LateChild));
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -869,6 +909,7 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
         .unwrap_or_else(|error| panic!("Entry test prerequisite failed. {}", error.explain(&good)));
     assert_eq!(control, 1);
 
+    native_startup::entry_controls(&good);
     let mut boundaries = 0;
     let mut test = |input: &Inputs| enter(input, Case::Deadline, name, Some(&mut boundaries));
     for (key, value, expected) in [

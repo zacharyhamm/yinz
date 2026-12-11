@@ -39,6 +39,7 @@ pub(super) enum Case {
     Terminal,
     Live,
     Main,
+    Startup(native_startup::Kind),
 }
 use Case::*;
 
@@ -46,6 +47,7 @@ use Case::*;
 pub(super) struct Inputs {
     pub vars: BTreeMap<String, String>,
     pub args: Vec<String>,
+    pub pin: Arc<fixture::Pin>,
     pub image: Image,
     pub origin: u64,
 }
@@ -67,11 +69,13 @@ impl Inputs {
                 .then(|| (k, v.to_string_lossy().into_owned()))
             })
             .collect();
+        let pin = Arc::new(fixture::Pin::open());
         Self {
             origin,
             vars,
             args: env::args().skip(1).collect(),
-            image: fixture::image(),
+            image: pin.image,
+            pin,
         }
     }
     fn get(&self, key: &str) -> &str {
@@ -152,8 +156,13 @@ pub(super) fn enter(
     if case == Rescue && !exact {
         return Err(Refusal::Isolation);
     }
-    if input.image != fixture::image() {
+    if input.image != input.pin.image || !input.pin.current() {
         return Err(Refusal::Image);
+    }
+    if let Startup(kind) = case
+        && (bare || kind.name() != name)
+    {
+        return Err(Refusal::Receipt);
     }
     if !bare && (case != Main || timed) {
         if get("YINZ_STEEL_UNIT") != "qualified" || get("YINZ_TEST_CACHE_ROOT").is_empty() {
@@ -212,7 +221,15 @@ pub(super) fn enter(
             return Err(Refusal::Generation);
         }
     }
-    run(input, case, name, stop_at_channels);
+    if let Startup(kind) = case {
+        if let Some(count) = stop_at_channels {
+            *count += 1;
+        } else {
+            native_startup::run(input, kind);
+        }
+    } else {
+        run(input, case, name, stop_at_channels);
+    }
     Ok(())
 }
 
@@ -537,7 +554,7 @@ fn own(
             }
             scope.mark("result", 35);
         },
-        Main => unreachable!(),
+        Main | Startup(_) => unreachable!(),
     }
     drop(runtime);
 }
@@ -654,7 +671,7 @@ fn supervise(input: &Inputs, case: Case, stop_at_channels: Option<&mut usize>) -
                     scope.mark("release", 45);
                 }
             },
-            Main => unreachable!(),
+            Main | Startup(_) => unreachable!(),
         }
         scope.await_event(
             "reaped",

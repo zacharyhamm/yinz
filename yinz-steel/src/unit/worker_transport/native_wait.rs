@@ -45,6 +45,7 @@ struct Call {
     result: pid_t,
     error: c_int,
     status: c_int,
+    at: u64,
 }
 #[derive(Default)]
 struct Trace {
@@ -94,6 +95,7 @@ unsafe extern "C" fn waitpid(pid: pid_t, status: *mut c_int, flags: c_int) -> pi
                 flags,
                 result,
                 error,
+                at: clock(),
                 status: if result > 0 && !status.is_null() {
                     unsafe { *status }
                 } else {
@@ -159,6 +161,10 @@ fn peek(pid: pid_t, flags: c_int) -> Result<Option<i32>, i32> {
     Err(libc::EINTR)
 }
 
+pub(super) fn direct(pid: pid_t) -> bool {
+    pid > 1 && peek(pid, libc::WEXITED) == Ok(None) && peek(pid, libc::WSTOPPED) == Ok(None)
+}
+
 pub(super) fn live(pid: pid_t) -> bool {
     pid > 1
         && unsafe { libc::getpgrp() != pid && libc::getpgid(pid) == pid }
@@ -194,6 +200,7 @@ struct Reap {
     status: ExitStatus,
     flags: i32,
     echild: bool,
+    at: u64,
 }
 #[derive(Clone, Copy, Debug)]
 struct Signals {
@@ -209,12 +216,14 @@ struct Evidence {
     suppressed: Option<(ThreadId, pid_t, pid_t)>,
     reap: Option<Reap>,
     invalid: bool,
+    cached: usize,
 }
 
 // Guard never owns a Child or waits for one. All authority transitions are
 // serialized by Process. An enrollment is evidence, never a persistent permit.
 pub(in crate::worker::client) struct Guard {
     progress: Progress,
+    pub(in crate::worker::client) startup: bool,
     enrolled: AtomicBool,
     revoked: AtomicBool,
     rescue: AtomicBool,
@@ -223,10 +232,11 @@ pub(in crate::worker::client) struct Guard {
 }
 
 impl Guard {
-    pub(in crate::worker::client) fn new(pid: u32) -> Self {
+    pub(in crate::worker::client) fn new(pid: u32, startup: bool) -> Self {
         #[cfg(target_os = "macos")]
         system_wait();
         Self {
+            startup,
             progress: Progress {
                 pid: pid.try_into().unwrap_or(-1),
                 ..Default::default()
@@ -278,6 +288,18 @@ impl Guard {
             && live(pid)
     }
 
+    // Called only under Process's Child lock after a failed permit. A
+    // missing image receipt can never authorize a process-group signal.
+    pub(in crate::worker::client) fn failed_startup(&self, child: &mut Child) {
+        if !self.startup {
+            return;
+        }
+        self.evidence().invalid = true;
+        if child.id() == self.progress.pid as u32 && direct(self.progress.pid) {
+            let _ = child.kill();
+        }
+    }
+
     pub(in crate::worker::client) fn suppress(&self) -> bool {
         if !self.rescue.swap(false, SeqCst) {
             return false;
@@ -309,26 +331,18 @@ impl Guard {
         flags: i32,
         operation: impl FnOnce() -> io::Result<Option<ExitStatus>>,
     ) -> io::Result<Option<ExitStatus>> {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                ACTIVE.set(std::ptr::null_mut());
-            }
-        }
         let enrolled = self.enrolled.swap(false, SeqCst);
         let mut trace = Trace {
             progress: &self.progress,
             ..Default::default()
         };
-        ACTIVE.set(&raw mut trace);
-        let reset = Reset;
-        let result = operation();
-        drop(reset);
+        let result = trace.run(operation);
         let mut e = self.evidence();
         // A cached Child status has no native calls and earns no credit.
         if let Some(reap) = &e.reap {
             let cached = matches!(result,Ok(Some(status)) if status == reap.status);
             e.invalid |= trace.count != 0 || !cached;
+            e.cached += 1;
             return result;
         }
         let pid = self.progress.pid;
@@ -352,6 +366,7 @@ impl Guard {
                     thread: thread::current().id(),
                     cause,
                     status,
+                    at: last.at,
                     flags,
                     echild: peek(pid, libc::WEXITED) == Err(libc::ECHILD),
                 });
@@ -409,6 +424,16 @@ impl Guard {
             self.progress.interrupted.load(SeqCst)
         );
         reap.status
+    }
+
+    pub(super) fn cleanup(&self, cause: Cause) -> (u64, bool, usize) {
+        self.verify(cause, None);
+        let e = *self.evidence();
+        (
+            e.reap.unwrap().at,
+            e.attempts.unwrap().direct.is_ok(),
+            e.cached,
+        )
     }
 
     pub(super) fn clean(&self) {
@@ -518,5 +543,132 @@ impl Waiter {
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
+    }
+}
+
+// Also used in the wait interposer and after fork. Never panic or allocate.
+pub(super) fn clock() -> u64 {
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    let mut ts = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return u64::MAX;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
+impl Trace {
+    fn run<T>(&mut self, operation: impl FnOnce() -> T) -> T {
+        struct Reset(*mut Trace);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE.set(self.0);
+            }
+        }
+        let _reset = Reset(ACTIVE.replace(self));
+        operation()
+    }
+}
+
+pub(super) struct LaunchTrace {
+    trace: Trace,
+    thread: ThreadId,
+    restored: bool,
+}
+
+impl LaunchTrace {
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        system_wait();
+        Self {
+            trace: Trace::default(),
+            thread: thread::current().id(),
+            restored: false,
+        }
+    }
+
+    pub fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
+        struct Mask<'a>(libc::sigset_t, &'a mut bool);
+        impl Drop for Mask<'_> {
+            fn drop(&mut self) {
+                *self.1 = unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut())
+                } == 0;
+            }
+        }
+        let mut old = unsafe { std::mem::zeroed() };
+        let mut all = unsafe { std::mem::zeroed() };
+        unsafe {
+            assert_eq!(libc::sigfillset(&mut all), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old), 0);
+        }
+        let _mask = Mask(old, &mut self.restored);
+        self.trace.run(|| command.spawn())
+    }
+
+    fn consumption(&self, pid: pid_t, owner: ThreadId) -> Option<u64> {
+        let (last, retries) = self.trace.calls.get(..self.trace.count)?.split_last()?;
+        (pid > 1
+            && owner == self.thread
+            && self.restored
+            && retries
+                .iter()
+                .all(|c| c.pid == pid && c.flags == 0 && c.result == -1 && c.error == libc::EINTR)
+            && last.pid == pid
+            && last.flags == 0
+            && last.result == pid
+            && last.status == 1 << 8)
+            .then_some(last.at)
+    }
+    pub fn refused(&self, pid: pid_t) -> u64 {
+        let at = self
+            .consumption(pid, thread::current().id())
+            .expect("missing std spawn wait");
+        assert_eq!(peek(pid, libc::WEXITED), Err(libc::ECHILD));
+        at
+    }
+    pub fn returned(&self) {
+        assert_eq!(self.thread, thread::current().id());
+        assert!(self.restored && self.trace.count == 0);
+    }
+}
+
+pub(super) fn controls() {
+    let mut t = LaunchTrace::new();
+    t.restored = true;
+    let owner = thread::current().id();
+    let good = Call {
+        pid: 42,
+        result: 42,
+        status: 256,
+        at: 5,
+        ..Call::default()
+    };
+    t.trace.calls[0] = good;
+    t.trace.count = 1;
+    assert_eq!(t.consumption(42, owner), Some(5));
+    let other = thread::spawn(|| thread::current().id()).join().unwrap();
+    assert_eq!(t.consumption(42, other), None);
+    for bad in [
+        Call { pid: 43, ..good },
+        Call { result: 43, ..good },
+        Call { status: 9, ..good },
+        Call {
+            flags: libc::WNOHANG,
+            ..good
+        },
+    ] {
+        t.trace.calls[0] = bad;
+        assert_eq!(t.consumption(42, owner), None);
+    }
+    t.trace.calls[0] = good;
+    t.trace.calls[1] = good;
+    for count in [0, 2, 17] {
+        t.trace.count = count;
+        assert_eq!(t.consumption(42, owner), None);
     }
 }

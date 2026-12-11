@@ -103,13 +103,51 @@ fn identify(mut file: &File) -> Image {
     loaded
 }
 
+pub(super) struct Pin {
+    file: File,
+    pub path: PathBuf,
+    pub image: Image,
+    pub inode: [u64; 2],
+}
+
+impl Pin {
+    pub fn open() -> Self {
+        let path = artifact();
+        let file = File::open(&path).unwrap();
+        let image = identify(&file);
+        let inode = Self::inode(&file.metadata().unwrap());
+        Self {
+            file,
+            path,
+            image,
+            inode,
+        }
+    }
+    fn inode(meta: &std::fs::Metadata) -> [u64; 2] {
+        use std::os::unix::fs::MetadataExt;
+        [meta.dev(), meta.ino()]
+    }
+    pub fn current(&self) -> bool {
+        self.path == artifact()
+            && self
+                .file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && Self::inode(&m) == self.inode)
+            && self
+                .path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && Self::inode(&m) == self.inode)
+            && image() == self.image
+    }
+}
+
 pub(super) fn image() -> Image {
     let file = File::open(artifact()).unwrap();
     assert!(file.metadata().unwrap().is_file());
     identify(&file)
 }
 
-fn pipe() -> (File, File) {
+pub(super) fn pipe() -> (File, File) {
     let (rx, tx) = io::pipe().unwrap();
     let pair = (File::from(OwnedFd::from(rx)), File::from(OwnedFd::from(tx)));
     nonblocking(&pair.0).unwrap();
@@ -117,7 +155,7 @@ fn pipe() -> (File, File) {
     pair
 }
 
-fn transfer(file: &File, mut data: &mut [u8], writing: bool, until: u64) -> bool {
+pub(super) fn transfer(file: &File, mut data: &mut [u8], writing: bool, until: u64) -> bool {
     let mut fd = libc::pollfd {
         fd: file.as_raw_fd(),
         events: if writing { libc::POLLOUT } else { libc::POLLIN },
@@ -318,7 +356,7 @@ impl Launch {
                 Ok(())
             });
         }
-        let runtime = WorkerRuntime::spawn(command, Box::new(Ok), true).unwrap();
+        let runtime = WorkerRuntime::spawn(command, Box::new(Ok), true, None).unwrap();
         let pid = runtime.process_id();
         (
             runtime,
