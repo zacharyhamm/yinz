@@ -9,6 +9,11 @@ mod command;
 mod command_validation;
 mod encode;
 mod event;
+#[cfg(all(
+    feature = "process-supervisor",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub mod exchange;
 pub mod frame;
 mod launch_reply;
 mod pick_request_reply;

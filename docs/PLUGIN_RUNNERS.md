@@ -102,7 +102,7 @@ total-size operations for incremental receivers, blocking byte and JSON I/O,
 and bounded JSON encoding. The Steel child uses this API through #515. The
 Steel parent stages complete requests and callback replies with the shared
 encoder and validates buffered response headers with the same codec (#526).
-The runner exchange tracked in #523 will use it too.
+The optional raw runner exchange (#523) uses the same checked sizes.
 
 The Steel child reads and writes compact tagged JSON frames over stdin and
 stdout using the shared codec in `yinz-plugin-protocol/src/frame.rs`. The
@@ -127,6 +127,42 @@ without reaping, makes the final saved-group signal attempt while the child
 identity is still reserved, then reaps. Setup failures preserve the initiating
 error and provide a cleanup retry owner when needed. Steel adopts the owner in
 #391.
+
+The same feature exposes `exchange::FrameExchange`. Pass a `Command` and
+`FrameCodec` to `spawn`. The caller must arrange nonterminating SIGPIPE
+handling, allow private process-group setup and give the supervisor exclusive
+wait authority. Avoid broad waiters and automatic SIGCHLD reaping. The
+exchange owns the three pipes. Each `send` or `receive` takes an absolute
+`Instant` and a shared `Interrupt`. Trip any clone to interrupt the operation.
+Use a fresh token for the next call. Polls round up to milliseconds and
+last at most 10 ms per tick, even with no descriptors. Native retirement
+can still wait for kernel termination after an accepted direct SIGKILL.
+
+A local size rejection leaves the stream usable. Send one frame at a time
+and arrange for the runner to consume input during a send. A complete
+transfer wins over racing controls. For unfinished work, interruption takes
+priority over expiry, then child exit. At stdout EOF or EPIPE the exchange
+closes stdin, drains diagnostics and checks for exit before controls. EPIPE
+can stage one checked reply. The initiating write or truncation error stays
+primary. At clean EOF the selected wait result is primary. A fatal stderr
+read otherwise ends live work while preserving aligned stdout.
+
+Inspect `terminal()` for the primary cause, closure decision, first native
+observation and actual cleanup outcome. Only `retry_cleanup()` retries
+Pending cleanup. Lost means wait authority was lost. Terminal sends refuse
+further transfers. Receive still returns available frames in order. A
+complete slot needs no further I/O, even with expired controls. Fresh
+controls can stop unfinished terminal reads without discarding progress.
+A quiet Pending stream can resume. After reap or loss, EOF or the first
+would-block ends the stream permanently. Incomplete headers and bodies
+produce distinct sticky errors available through `inbound_error()`.
+
+`diagnostics()` retains the first 64 KiB of stderr. Each live batch makes
+up to 16 reads of at most 4096 bytes, discarding excess. Final collection
+allows one attempt per remaining byte plus 16, stopping at capacity, EOF,
+would-block, failure or the sixteenth interruption. `diagnostic_error()`
+retains a read failure independently. The native exchange unit fixtures
+use Python 3 and private pipes and socketpairs.
 
 The native acceptance matrix (#527) exercises explicit retirement and Drop
 while the leader is live, after a natural exit, and after reading that natural

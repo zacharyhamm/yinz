@@ -93,3 +93,35 @@ fn public_supervisor_api_is_accessible() {
         }
     };
 }
+
+#[test]
+fn public_exchange_round_trips() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    use yinz_plugin_protocol::{
+        exchange::{FrameExchange, Interrupt},
+        frame::FrameCodec,
+    };
+    let mut command = Command::new("/bin/cat");
+    // Only async-signal-safe operations between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set = std::mem::zeroed();
+            if libc::signal(libc::SIGALRM, libc::SIG_DFL) == libc::SIG_ERR
+                || libc::sigemptyset(&mut set) != 0
+                || libc::sigaddset(&mut set, libc::SIGALRM) != 0
+                || libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            libc::alarm(45);
+            Ok(())
+        });
+    }
+    let mut peer = FrameExchange::spawn(command, FrameCodec::new(16)).unwrap();
+    let token = Interrupt::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    peer.send(b"\xff\0", deadline, &token).unwrap();
+    assert_eq!(peer.receive(deadline, &token).unwrap(), b"\xff\0");
+    assert!(peer.terminal().is_none());
+}

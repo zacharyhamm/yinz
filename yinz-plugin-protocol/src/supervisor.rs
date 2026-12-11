@@ -510,7 +510,7 @@ impl Drop for ProcessSupervisor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SignalStep {
+pub(crate) enum SignalStep {
     InitialGroup,
     Direct,
     FinalGroup,
@@ -532,7 +532,7 @@ pub fn probe_signal_binding() -> io::Result<()> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct WaitEvent {
+pub(crate) struct WaitEvent {
     pid: libc::pid_t,
     code: libc::c_int,
     status: libc::c_int,
@@ -599,7 +599,7 @@ fn syscall(result: libc::c_int) -> io::Result<libc::c_int> {
 
 #[cfg(test)]
 #[path = "unit/supervisor_fixture.rs"]
-mod fixture;
+pub(crate) mod fixture;
 
 #[cfg(test)]
 #[path = "unit/supervisor.rs"]

@@ -7,17 +7,17 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub(super) const EXIT: i32 = 37;
+pub(crate) const EXIT: i32 = 37;
 pub(super) const FALLBACK_EXIT: i32 = 93;
 const PROC_SELF_FD: &str = "/proc/self/fd";
 // Open the inherited pipe ends on single-digit descriptors in the shell.
 // Dash only accepts single-digit operands for <& and >&. This runs after
 // exec, when Rust's close-on-exec spawn descriptors are already gone.
-pub(super) const READY: &str = r#"
+pub(crate) const READY: &str = r#"
 exec 8<"$YINZ_TEST_RUNNER_CONTROL_PATH" 9>"$YINZ_TEST_RUNNER_READY_PATH"
 printf '%s\n' "$$" >&9 || exit 94
 "#;
-pub(super) const GATE_LOOP: &str = r#"
+pub(crate) const GATE_LOOP: &str = r#"
 while IFS= read -r request <&8; do
     case "$request" in
         ping) printf 'pong\n' >&9 || exit 94 ;;
@@ -40,7 +40,7 @@ pub(super) fn registered() -> Option<Context> {
     REGISTERED.with(|slot| slot.borrow().clone())
 }
 
-pub(super) struct Registration(Option<Context>);
+pub(crate) struct Registration(Option<Context>);
 
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -48,12 +48,12 @@ impl Drop for Registration {
     }
 }
 
-pub(super) fn register(context: &Context) -> Registration {
+pub(crate) fn register(context: &Context) -> Registration {
     Registration(REGISTERED.with(|slot| slot.replace(Some(context.clone()))))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Operation {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
     Observe(WaitStage, libc::pid_t, bool),
     Signal(SignalStep, libc::pid_t, libc::c_int),
     Reap(libc::pid_t),
@@ -67,7 +67,7 @@ pub(super) enum Reply {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Context(Arc<Mutex<State>>);
+pub(crate) struct Context(Arc<Mutex<State>>);
 
 #[derive(Debug)]
 struct State {
@@ -87,6 +87,7 @@ struct Real {
     gates: Gates,
     pid: Option<libc::pid_t>,
     wait_released: bool,
+    observe_fault: Option<(WaitStage, i32)>,
     config: Config,
     initial_pipes: Vec<(RawFd, PipeIdentity)>,
     closed_on_entry: Option<bool>,
@@ -94,7 +95,7 @@ struct Real {
 }
 
 #[derive(Debug)]
-pub(super) struct Config {
+pub(crate) struct Config {
     pub steps: Vec<SignalStep>,
     pub terminal: NativeExit,
     pub disjoint_group: Option<libc::pid_t>,
@@ -141,7 +142,7 @@ impl Context {
         })))
     }
 
-    pub(super) fn take_trace(&self) -> Vec<Operation> {
+    pub(crate) fn take_trace(&self) -> Vec<Operation> {
         std::mem::take(&mut self.lock().trace)
     }
 
@@ -228,6 +229,16 @@ impl Context {
                             pipe_identity(*fd).ok().as_ref() != Some(identity)
                         }));
                 }
+                assert_eq!(real.pid, Some(pid));
+                if real
+                    .observe_fault
+                    .is_some_and(|(target, _)| target == stage)
+                {
+                    let (_, errno) = real.observe_fault.take().unwrap();
+                    // Even simulated loss leaves the independent fixture
+                    // responsible for its real child after owner Drop.
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
                 let event = wait_event(pid, blocking);
                 if stage == WaitStage::RetirementEntry && !real.initial_pipes.is_empty() {
                     real.live_on_entry = Some(event.as_ref().is_ok_and(|event| event.empty()));
@@ -294,7 +305,7 @@ pub(super) fn send_signal(
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ForwardGuard {
+pub(crate) struct ForwardGuard {
     enrollment: Option<Enrollment>,
     pub refusal: Option<GuardRefusal>,
     pub forwarded: Vec<Forwarded>,
@@ -310,7 +321,7 @@ struct Enrollment {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GuardRefusal {
+pub(crate) enum GuardRefusal {
     Unenrolled,
     Step,
     Selector,
@@ -320,7 +331,7 @@ pub(super) enum GuardRefusal {
 }
 
 #[derive(Debug)]
-pub(super) struct Forwarded {
+pub(crate) struct Forwarded {
     pub step: SignalStep,
     pub selector: libc::pid_t,
     pub witness: WaitEvent,
@@ -477,7 +488,7 @@ fn poll_read(fd: RawFd, deadline: Instant) -> io::Result<()> {
     }
 }
 
-pub(super) fn read_exact_until(
+pub(crate) fn read_exact_until(
     reader: &mut (impl Read + AsRawFd),
     mut buf: &mut [u8],
     deadline: Instant,
@@ -624,7 +635,7 @@ fn enroll_live(
     observed
 }
 
-pub(super) fn await_terminal(pid: libc::pid_t, deadline: Instant) -> io::Result<NativeExit> {
+pub(crate) fn await_terminal(pid: libc::pid_t, deadline: Instant) -> io::Result<NativeExit> {
     // waitid has no portable bounded WNOWAIT block. Poll the actual kernel
     // state on the calling thread without introducing a second waiter.
     loop {
@@ -641,7 +652,7 @@ pub(super) fn await_terminal(pid: libc::pid_t, deadline: Instant) -> io::Result<
     }
 }
 
-pub(super) fn assert_reaped(pid: libc::pid_t) {
+pub(crate) fn assert_reaped(pid: libc::pid_t) {
     assert_eq!(
         wait_event(pid, false).unwrap_err().raw_os_error(),
         Some(libc::ECHILD)
@@ -650,7 +661,7 @@ pub(super) fn assert_reaped(pid: libc::pid_t) {
 
 /// Owns the independent gates for a supervised fixture. Declare it before the
 /// supervisor so fallback runs after the exclusive owner has unwound.
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     pub context: Context,
 }
 
@@ -665,6 +676,7 @@ impl Fixture {
                     gates,
                     pid: None,
                     wait_released: false,
+                    observe_fault: None,
                     config,
                     initial_pipes: Vec::new(),
                     closed_on_entry: None,
@@ -684,6 +696,23 @@ impl Fixture {
 
     pub fn pid(&self) -> libc::pid_t {
         self.with_real(|real| real.pid.unwrap())
+    }
+
+    pub fn fail_observe(&self, stage: WaitStage, errno: i32) {
+        self.with_real(|real| assert!(real.observe_fault.replace((stage, errno)).is_none()));
+    }
+
+    pub fn fault_spent(&self) {
+        self.with_real(|real| assert!(real.observe_fault.is_none()));
+    }
+
+    pub fn gates(&self) -> (PipeWriter, PipeReader) {
+        self.with_real(|real| {
+            (
+                real.gates.control.as_ref().unwrap().try_clone().unwrap(),
+                real.gates.ready.try_clone().unwrap(),
+            )
+        })
     }
 
     pub fn request_exit(&self) {
@@ -741,7 +770,7 @@ impl Drop for Fixture {
     }
 }
 
-pub(super) struct Independent {
+pub(crate) struct Independent {
     child: Child,
     gates: Gates,
     reaped: bool,
@@ -752,6 +781,24 @@ impl Independent {
         let mut command = Command::new(path);
         let gates = Gates::arm(&mut command, deadline);
         Self::spawn_armed(command, group, gates)
+    }
+
+    pub fn bounded_member(
+        path: &Path,
+        group: libc::pid_t,
+        deadline: Instant,
+        seconds: u32,
+    ) -> io::Result<Self> {
+        let mut command = Command::new(path);
+        let gates = Gates::arm(&mut command, deadline);
+        // Gates has already reset and unblocked SIGALRM.
+        unsafe {
+            command.pre_exec(move || {
+                libc::alarm(seconds);
+                Ok(())
+            });
+        }
+        Self::spawn_armed(command, Some(group), gates)
     }
 
     fn spawn_armed(
@@ -829,4 +876,10 @@ fn gate_opens_inherited_pipe_ends() {
     fixture.request_exit();
     assert_eq!(fixture.reap().code(), Some(EXIT));
     assert_reaped(fixture.pid());
+}
+
+pub(crate) fn assert_running(pid: libc::pid_t) {
+    assert!(retry_interrupted(|| wait_event(pid, false))
+        .unwrap()
+        .empty());
 }

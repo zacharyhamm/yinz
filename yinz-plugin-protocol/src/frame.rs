@@ -23,6 +23,10 @@ pub struct FrameSize {
 }
 
 impl FrameSize {
+    pub(crate) const fn header(self) -> [u8; HEADER_LEN] {
+        self.wire_len.to_be_bytes()
+    }
+
     pub const fn payload_len(self) -> usize {
         self.payload_len
     }
@@ -162,7 +166,7 @@ impl FrameCodec {
     pub fn write_payload(&self, writer: &mut impl Write, payload: &[u8]) -> Result<(), FrameError> {
         let size = self.checked_size(payload.len())?;
         writer
-            .write_all(&size.wire_len.to_be_bytes())
+            .write_all(&size.header())
             .map_err(FrameError::Write)?;
         if !payload.is_empty() {
             writer.write_all(payload).map_err(FrameError::Write)?;
@@ -192,7 +196,7 @@ impl FrameCodec {
         }
         result.map_err(FrameError::Serialize)?;
         let size = self.checked_size(staging.bytes.len() - HEADER_LEN)?;
-        staging.bytes[..HEADER_LEN].copy_from_slice(&size.wire_len.to_be_bytes());
+        staging.bytes[..HEADER_LEN].copy_from_slice(&size.header());
         Ok(staging.bytes)
     }
 
