@@ -28,11 +28,11 @@ use yinz_types::style::Style;
 use yinz_types::text_input::viewport::{take_columns, viewport};
 use yinz_types::text_input::TextInput;
 
-use crate::output::CharacterChunk;
-use crate::panes::terminal_character::{
+use yinz_terminal::output::CharacterChunk;
+use yinz_terminal::panes::terminal_character::{
     AnsiCode, RcCharacterStyles, TerminalCharacter, RESET_STYLES,
 };
-use crate::ui::damage::CellRect;
+use yinz_terminal::ui::damage::CellRect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {

@@ -119,6 +119,7 @@ members = [
     "yinz-server-os",
     "yinz-routing",
     "yinz-panes",
+    "yinz-command-palette",
     "yinz-tab",
     "yinz-plugin-host",
     "yinz-plugin-authoring",

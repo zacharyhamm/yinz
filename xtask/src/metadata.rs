@@ -323,6 +323,17 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-terminal",
             "yinz-bus",
             "yinz-tile",
+        ],
+    ),
+    // The native command palette, owned by the screen. It draws with the terminal's characters
+    // and frames and reads the bus's palette records, but sits beside the pane layer, not on it.
+    (
+        "yinz-command-palette",
+        &[
+            "yinz-types",
+            "yinz-errors",
+            "yinz-terminal",
+            "yinz-bus",
             // The native agent palette shares the plugin Markdown parser and wrapping.
             "yinz-tile-markdown",
             // It also shares agent timeline, envelope, and quota presentation.
@@ -400,6 +411,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-bus",
             "yinz-routing",
             "yinz-panes",
+            "yinz-command-palette",
             "yinz-tab",
             "yinz-tile-utils",
             "yinz-test-support",

@@ -1,9 +1,9 @@
 //! Selection of the text actually painted by any palette view.
 
 use super::{CharacterChunk, CommandPaletteLayout, Position, Style};
-use crate::output::HighlightSelection;
-use crate::panes::Selection;
-use crate::ui::damage::CellRect;
+use yinz_terminal::output::HighlightSelection;
+use yinz_terminal::panes::selection::Selection;
+use yinz_terminal::ui::damage::CellRect;
 use yinz_types::data::HighlightLayer;
 
 #[derive(PartialEq, Eq)]

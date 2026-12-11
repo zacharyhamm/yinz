@@ -132,7 +132,7 @@ pub struct WebLiveAgent {
     pub activity: String,
     pub host: Option<String>,
     pub pane_label: String,
-    /// `yinz_panes::ui::agent_title::status`.
+    /// `yinz_terminal::ui::agent_title::status`.
     pub glyph: &'static str,
     pub status: &'static str,
     /// In the current session, and the active pane of a connected client.

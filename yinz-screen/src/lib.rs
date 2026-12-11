@@ -24,7 +24,13 @@ pub(crate) use yinz_bus::{
     background_jobs, global_async_runtime, nested_guest, os_input_output, plugins, pty, pty_writer,
     session_layout_metadata, thread_bus, warp, ServerInstruction,
 };
-pub(crate) use yinz_panes::{panes, ui};
+pub(crate) use yinz_panes::panes;
+/// The pane layer's ui modules plus the command palette, which lives in its own crate but keeps
+/// the `crate::ui::command_palette` and `crate::ui::prompt_picker` paths the screen uses.
+pub(crate) mod ui {
+    pub(crate) use yinz_command_palette::{command_palette, prompt_picker};
+    pub(crate) use yinz_panes::ui::*;
+}
 pub(crate) use yinz_tab::{pane_groups, tab};
 pub(crate) use yinz_terminal::{host_query, output};
 pub(crate) use yinz_types::internal_ids::{ClientId, TerminalId};

@@ -518,7 +518,7 @@
     (and (list? badges) (pair? badges) (yinz-h "div" (hash "class" "badges") (map %web-app-badge badges)))
     (and reply (yinz-h "p" (hash "class" "agent-reply") reply))))
 ;; Mirrors the command palette's agent details (`agent_header` in
-;; yinz-panes/src/ui/command_palette_agent.rs): the live identity line, then
+;; yinz-command-palette/src/command_palette_agent.rs): the live identity line, then
 ;; Task, Project, Location, Started and Run or Session. Usage is the client's.
 (define (%web-app-header-id session-id)
   (cond

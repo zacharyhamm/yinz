@@ -7185,6 +7185,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-command-palette"
+version = "0.1.2-alpha.40"
+dependencies = [
+ "agent-proto",
+ "insta",
+ "nucleo-matcher",
+ "unicode-width 0.2.2",
+ "yinz-bus",
+ "yinz-errors",
+ "yinz-terminal",
+ "yinz-tile-markdown",
+ "yinz-types",
+]
+
+[[package]]
 name = "yinz-config"
 version = "0.1.2-alpha.40"
 dependencies = [
@@ -7409,7 +7424,6 @@ dependencies = [
 name = "yinz-panes"
 version = "0.1.2-alpha.40"
 dependencies = [
- "agent-proto",
  "ansi_term",
  "base64 0.22.1",
  "hegeltest",
@@ -7418,7 +7432,6 @@ dependencies = [
  "kasuari",
  "kdl",
  "log",
- "nucleo-matcher",
  "png",
  "serde",
  "serde_json",
@@ -7432,7 +7445,6 @@ dependencies = [
  "yinz-runtime",
  "yinz-terminal",
  "yinz-tile",
- "yinz-tile-markdown",
  "yinz-types",
 ]
 
@@ -7714,6 +7726,7 @@ dependencies = [
  "yinz-agent-runtime",
  "yinz-bus",
  "yinz-cli",
+ "yinz-command-palette",
  "yinz-config",
  "yinz-host-protocol",
  "yinz-ipc",

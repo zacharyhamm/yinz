@@ -162,7 +162,8 @@ first attempt.
 | `yinz-screen/` | Screen thread: tabs, focus, overlays, rendering to clients |
 | `yinz-pty/` | Pty thread: spawning and supervising pane processes |
 | `yinz-tab/` | `Tab`: pane composition, focus, pane tabs, swap layouts, mouse, pane groups, clipboard |
-| `yinz-panes/` | `Pane` trait, panes, pane managers, frames, layout application |
+| `yinz-panes/` | `Pane` trait, panes and `PaneEnvironment`, pane managers with their shared `PaneManagerContext` and `PaneUpdate` broadcasts, frames, layout application; no command palette |
+| `yinz-command-palette/` | Native command palette and prompt picker, owned by the screen and drawn over the tab; holds the agent timeline, Markdown and fuzzy-matching dependencies the pane layer does not need |
 | `yinz-bus/` | Thread instructions, senders, OS API contract, background jobs |
 | `yinz-server-os/` | OS API backend: ptys, supervisors, remote panes, client writers |
 | `yinz-routing/` | Action dispatch and completion waits |

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::damage::CellRect;
+use yinz_terminal::ui::damage::CellRect;
 use yinz_types::agent::control::{ProviderUsage, ProviderUsageStatus, ProviderUsageWindow};
 
 #[test]

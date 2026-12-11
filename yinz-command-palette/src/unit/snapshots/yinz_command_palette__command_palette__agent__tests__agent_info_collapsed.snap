@@ -1,5 +1,5 @@
 ---
-source: yinz-panes/src/ui/unit/command_palette_agent_tests.rs
+source: yinz-command-palette/src/unit/command_palette_agent_tests.rs
 expression: text
 ---
 ╭ Agent info ────────────────────────────────────────────────────────╮
@@ -28,5 +28,5 @@ expression: text
 │                                                                    │
 │ Prompt: [ Type a message… (Ctrl r: past prompts)                 ] │
 │  Focus    Latest / Refresh    Details                        │
-│ Tab Next · ←/→ Move · Enter Choose · Esc Back                      │
+│ Tab Next · j/k Move · Enter Read · Esc Back                        │
 ╰────────────────────────────────────────────────────────────────────╯

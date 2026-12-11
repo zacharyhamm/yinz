@@ -61,13 +61,13 @@ impl AgentPresentation {
     }
 
     pub(super) fn lines(&self, width: usize, max_lines: usize) -> Vec<MdLine> {
-        let (glyph, status, color) = crate::ui::agent_title::status(self.state);
+        let (glyph, status, color) = yinz_terminal::ui::agent_title::status(self.state);
         let mut main = styled(
             glyph,
             MdStyle {
                 bold: true,
                 color: if self.state == AgentState::Busy && self.hook_flash {
-                    Some(crate::ui::agent_title::FLASH_COLOR)
+                    Some(yinz_terminal::ui::agent_title::FLASH_COLOR)
                 } else {
                     color
                 },

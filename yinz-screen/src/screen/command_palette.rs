@@ -1,4 +1,4 @@
-use yinz_panes::ui::command_palette::escape_literal;
+use yinz_command_palette::command_palette::escape_literal;
 #[path = "palette_agents.rs"]
 pub(super) mod agents;
 #[path = "palette_history.rs"]

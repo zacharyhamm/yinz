@@ -1,5 +1,5 @@
 ---
-source: yinz-panes/src/ui/unit/command_palette_agent_tests.rs
+source: yinz-command-palette/src/unit/command_palette_agent_tests.rs
 expression: text
 ---
 codex · idle                                              │             Weekly

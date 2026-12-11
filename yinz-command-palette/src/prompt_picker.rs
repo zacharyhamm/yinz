@@ -12,7 +12,7 @@ use nucleo_matcher::{
 };
 use yinz_bus::command_palette::PromptRecord;
 
-use super::command_palette::{escape_literal, Entry, EntryKind, PluginSection};
+use crate::command_palette::{escape_literal, Entry, EntryKind, PluginSection};
 
 pub const TITLE: &str = "Past prompts";
 pub const ENTRY_PREFIX: &str = "prompt-library:";

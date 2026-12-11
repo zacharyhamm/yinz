@@ -1,7 +1,7 @@
 //! A palette owns one bounded quota raster per client and releases it with the view.
 use super::{QuotaPlacement, Style};
 use std::{cell::RefCell, rc::Rc};
-use yinz_runtime::errors::prelude::*;
+use yinz_errors::prelude::*;
 use yinz_terminal::panes::{
     kitty_graphics::{DecodedImage, KittyFormat, KittyImageChunk, KittyImageStore, ScaledImageKey},
     sixel::PixelRect,

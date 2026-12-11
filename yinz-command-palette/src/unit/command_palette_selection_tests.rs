@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::command_palette::{CommandPalette, Field, Form};
+use crate::command_palette::{CommandPalette, Field, Form};
 use yinz_types::pane_size::Viewport;
 
 fn fixture(text: &str, cols: usize) -> (CommandPalette, CommandPaletteLayout, Vec<CharacterChunk>) {

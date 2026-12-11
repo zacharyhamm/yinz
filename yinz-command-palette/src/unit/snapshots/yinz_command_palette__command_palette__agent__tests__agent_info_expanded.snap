@@ -1,5 +1,5 @@
 ---
-source: yinz-panes/src/ui/unit/command_palette_agent_tests.rs
+source: yinz-command-palette/src/unit/command_palette_agent_tests.rs
 expression: text
 ---
 ╭ Agent info ────────────────────────────────────────────────────────╮
@@ -9,7 +9,7 @@ expression: text
 │ Location: session · /work                     │            Reset — │
 │ Started: Oct. 9th, 2026, 5am                  │                    │
 │ Session: abc123                               │                    │
-│ [ Search ]                                                         │
+│ Search: [ controls                                               ] │
 │ ────────────────────────────────────────────────────────────────── │
 │      Event 1                                                       │
 │      • first                                                       │
@@ -19,14 +19,14 @@ expression: text
 │      • first                                                       │
 │      • second                                                      │
 │      … more                                                        │
-│ ┃    Event 3                                                       │
-│ ┃    • first                                                       │
-│ ┃    • second                                                      │
-│ ┃    … more                                                        │
+│      Event 3                                                       │
+│      • first                                                       │
+│      • second                                                      │
+│      … more                                                        │
 │                                                                    │
 │                                                                    │
 │                                                                    │
 │ Prompt: [ Type a message… (Ctrl r: past prompts)                 ] │
 │  Focus    Latest / Refresh    Details                        │
-│ Tab Next · j/k Move · Enter Read · Esc Back                        │
+│ Tab Messages · Esc Clear search                                    │
 ╰────────────────────────────────────────────────────────────────────╯
