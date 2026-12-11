@@ -2,21 +2,16 @@
 //! with stable child pane identities for input, output and plugin messages.
 
 use crate::ui::pane_boundaries_frame::OpeningRipple;
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
 use std::time::Instant;
-use yinz_types::multiplayer::AttachedClients;
 
 use yinz_runtime::errors::prelude::*;
 use yinz_types::position::{Column, ColumnCount, Position, Row, RowCount};
-use yinz_types::style::{Style, Styling};
 use yinz_types::{
     geometry::{FloatingPaneCoordinates, PercentOrFixed, ResizeStrategy},
-    pane_size::{Offset, PaneGeom, Size, SizeInPixels, Viewport},
+    pane_size::{Offset, PaneGeom, Size, Viewport},
 };
 use {
-    yinz_types::data::ModeInfo,
     yinz_types::data::OverlayKind,
     yinz_types::data::OverlayPlacement,
     yinz_types::data::PaneInfo,
@@ -24,7 +19,6 @@ use {
 };
 
 use crate::pane::{pane_info_for_pane, Pane};
-use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::resize_pty;
 use crate::ui::damage::CellRect;
 use crate::{
@@ -33,9 +27,11 @@ use crate::{
     panes::floating_panes::floating_pane_grid::{
         geom_moved_within, geom_resized_within, half_size_middle_geom,
     },
-    panes::{geom_is_outside_viewport, ActivePanes, PaneId, PaneLookup},
+    panes::{
+        geom_is_outside_viewport, ActivePanes, PaneCollection, PaneId, PaneLookup,
+        PaneManagerContext,
+    },
     plugins::PluginInstruction,
-    thread_bus::ThreadSenders,
     ui::pane_contents_and_ui::PaneContentsAndUi,
     ClientId,
 };
@@ -187,18 +183,8 @@ pub struct OverlayPanes {
     active_panes: ActivePanes,
     pane_being_moved_with_mouse: Option<(PaneId, Position, Position)>,
     seam_being_dragged: Option<(PaneId, PaneId)>,
-    display_area: Rc<RefCell<Size>>,
-    viewport: Rc<RefCell<Viewport>>,
-    connected_clients: Rc<RefCell<HashSet<ClientId>>>,
-    connected_clients_in_app: Rc<RefCell<AttachedClients>>,
-    mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
-    character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-    style: Style,
-    session_is_mirrored: bool,
-    default_mode_info: ModeInfo,
-    senders: ThreadSenders,
+    context: PaneManagerContext,
     window_title: Option<String>,
-    dimmed_clients: HashSet<ClientId>,
     /// Where each client's keyboard goes back to when a modal container it is on goes away:
     /// the overlay it was on when the modal took the keyboard, or `None` for the layers
     /// beneath. Without it the keyboard fell to whichever overlay was topmost, so a modal
@@ -206,45 +192,38 @@ pub struct OverlayPanes {
     modal_return: HashMap<(ClientId, OverlayId), Option<PaneId>>,
 }
 
+impl PaneCollection for OverlayPanes {
+    fn context_mut(&mut self) -> &mut PaneManagerContext {
+        &mut self.context
+    }
+    /// Every child of every overlay container.
+    fn for_each_pane_mut(&mut self, f: &mut dyn FnMut(&mut dyn Pane)) {
+        for (_, pane) in self.get_panes_mut() {
+            f(pane.as_mut());
+        }
+    }
+    fn force_render_all(&mut self) {
+        self.set_force_render();
+    }
+}
+
 #[allow(clippy::borrowed_box)]
 #[allow(clippy::too_many_arguments)]
 impl OverlayPanes {
-    pub fn new(
-        display_area: Rc<RefCell<Size>>,
-        viewport: Rc<RefCell<Viewport>>,
-        connected_clients: Rc<RefCell<HashSet<ClientId>>>,
-        connected_clients_in_app: Rc<RefCell<AttachedClients>>,
-        mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
-        character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-        session_is_mirrored: bool,
-        default_mode_info: ModeInfo,
-        style: Style,
-        os_input: Box<dyn ServerOsApi>,
-        senders: ThreadSenders,
-    ) -> Self {
+    pub fn new(context: PaneManagerContext, os_input: Box<dyn ServerOsApi>) -> Self {
         OverlayPanes {
             panes: BTreeMap::new(),
             z_indices: vec![],
             active_panes: ActivePanes::new(&os_input),
-            display_area,
-            viewport,
-            connected_clients,
-            connected_clients_in_app,
-            mode_info,
-            character_cell_size,
-            style,
-            session_is_mirrored,
-            default_mode_info,
-            senders,
+            context,
             window_title: None,
-            dimmed_clients: HashSet::new(),
             pane_being_moved_with_mouse: None,
             seam_being_dragged: None,
             modal_return: HashMap::new(),
         }
     }
     fn surface(&self) -> Viewport {
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         Viewport {
             x: 0,
             y: 0,
@@ -477,7 +456,7 @@ impl OverlayPanes {
         // the new tab's pane keeps them. A break or a tab close done while the client is still
         // here keeps its focus, and an explicit focus once the container lands wins either way.
         let arrival_focus = {
-            let connected_clients = self.connected_clients.borrow();
+            let connected_clients = self.context.connected_clients.borrow();
             self.active_panes
                 .iter()
                 .filter(|(client, id)| members.contains(id) && connected_clients.contains(*client))
@@ -940,8 +919,13 @@ impl OverlayPanes {
         if !self.may_be_focused(&pane_id) {
             return;
         }
-        let connected_clients: Vec<ClientId> =
-            self.connected_clients.borrow().iter().copied().collect();
+        let connected_clients: Vec<ClientId> = self
+            .context
+            .connected_clients
+            .borrow()
+            .iter()
+            .copied()
+            .collect();
         for client_id in connected_clients {
             self.note_modal_return(client_id, self.active_pane_id(client_id), pane_id);
             self.active_panes.insert(client_id, pane_id, &self.panes);
@@ -1395,7 +1379,7 @@ impl OverlayPanes {
         if covers_ui {
             self.surface()
         } else {
-            *self.viewport.borrow()
+            *self.context.viewport.borrow()
         }
     }
     pub fn toggle_pane_fullscreen(&mut self, pane_id: PaneId) -> bool {
@@ -1665,7 +1649,7 @@ impl OverlayPanes {
     }
 
     pub fn geoms_outside_viewport(&self) -> HashMap<PaneId, PaneGeom> {
-        let viewport = *self.viewport.borrow();
+        let viewport = *self.context.viewport.borrow();
         self.visible_containers()
             .into_iter()
             .filter_map(|id| {
@@ -1678,88 +1662,6 @@ impl OverlayPanes {
     }
     pub fn has_panes_outside_viewport(&self) -> bool {
         !self.geoms_outside_viewport().is_empty()
-    }
-    pub fn update_agent_theme_mapping(
-        &mut self,
-        mapping: yinz_types::agent::theme::AgentThemeMapping,
-    ) {
-        self.style.agent_theme_mapping = mapping;
-        for pane in self.get_panes_mut().map(|(_, pane)| pane) {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_agent_theme_mapping(mapping);
-            }
-        }
-    }
-    pub fn update_application_baseline(
-        &mut self,
-        baseline: yinz_types::style::ApplicationBaseline,
-    ) {
-        self.style.application = baseline;
-        for (_, pane) in self.get_panes_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_application_baseline(baseline);
-            }
-        }
-    }
-    pub fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
-        self.style.terminal = theme;
-        for (_, pane) in self.get_panes_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_terminal_theme(theme);
-            }
-        }
-    }
-    pub fn update_pane_themes(&mut self, theme: Styling) {
-        self.style.colors = theme;
-        for (_, pane) in self.get_panes_mut() {
-            pane.update_theme(theme);
-        }
-    }
-    pub fn update_pane_arrow_fonts(&mut self, should_support_arrow_fonts: bool) {
-        for (_, pane) in self.get_panes_mut() {
-            pane.update_arrow_fonts(should_support_arrow_fonts);
-        }
-    }
-    pub fn update_pane_render_options(&mut self, styled_underlines: bool, osc8_hyperlinks: bool) {
-        for (_, pane) in self.get_panes_mut() {
-            pane.update_render_options(styled_underlines, osc8_hyperlinks);
-        }
-    }
-    pub fn update_pane_kitty_keyboard_protocol_disabled(&mut self, disabled: bool) {
-        for (_, pane) in self.get_panes_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_kitty_keyboard_protocol_disabled(disabled);
-            }
-        }
-    }
-    pub fn set_session_is_mirrored(&mut self, session_is_mirrored: bool) {
-        self.session_is_mirrored = session_is_mirrored;
-    }
-    pub fn update_pane_kitty_host_support(&mut self, supported: KittyHostSupport) {
-        for (_, pane) in self.get_panes_mut() {
-            pane.update_kitty_host_support(supported);
-        }
-    }
-    pub fn update_pane_sixel_host_support(&mut self, supported: bool) {
-        for (_, pane) in self.get_panes_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_sixel_host_support(supported);
-            }
-        }
-    }
-    pub fn update_pane_rounded_corners(&mut self, rounded_corners: bool) {
-        self.style.rounded_corners = rounded_corners;
-        for (_, pane) in self.get_panes_mut() {
-            pane.update_rounded_corners(rounded_corners);
-        }
-    }
-    pub fn set_client_dimmed(&mut self, client_id: ClientId, dimmed: bool) {
-        if dimmed {
-            self.dimmed_clients.insert(client_id);
-        } else {
-            self.dimmed_clients.remove(&client_id);
-        }
-        self.set_force_render();
     }
     pub fn set_force_render(&mut self) {
         for (_, pane) in self.get_panes_mut() {
@@ -1778,8 +1680,8 @@ impl OverlayPanes {
         }
     }
     pub fn resize_pty_all_panes(&mut self) -> Result<()> {
-        let senders = self.senders.clone();
-        let character_cell_size = self.character_cell_size.clone();
+        let senders = self.context.senders.clone();
+        let character_cell_size = self.context.character_cell_size.clone();
         for (_, pane) in self.get_panes_mut() {
             if pane.current_geom().cols.as_usize() == 0 || pane.current_geom().rows.as_usize() == 0
             {
@@ -1797,7 +1699,7 @@ impl OverlayPanes {
     /// A failed send does not stop the loop: the remaining children still take their geometry.
     pub fn set_pane_frames(&mut self) -> Result<()> {
         let surface = self.surface();
-        let viewport = *self.viewport.borrow();
+        let viewport = *self.context.viewport.borrow();
         let mut sent = Ok(());
         for overlay in self.panes.values_mut() {
             let borderless = overlay.borderless();
@@ -1834,8 +1736,13 @@ impl OverlayPanes {
                 pane.invalidate_all_frames();
                 let current = pane.current_geom();
                 if current.cols.as_usize() > 0 && current.rows.as_usize() > 0 {
-                    let result = resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                        .context("failed to resize overlay child");
+                    let result = resize_pty!(
+                        pane,
+                        os_api,
+                        self.context.senders,
+                        self.context.character_cell_size
+                    )
+                    .context("failed to resize overlay child");
                     sent = sent.and(result);
                 }
             }
@@ -1916,7 +1823,13 @@ impl OverlayPanes {
 
         let connected_clients: Vec<ClientId> = match client_id_override {
             Some(client_id) => vec![client_id],
-            None => self.connected_clients.borrow().iter().copied().collect(),
+            None => self
+                .context
+                .connected_clients
+                .borrow()
+                .iter()
+                .copied()
+                .collect(),
         };
 
         let mut active_panes = self.active_panes.clone_active_panes();
@@ -1941,20 +1854,20 @@ impl OverlayPanes {
             }
         }
 
-        let multiplayer = self.connected_clients_in_app.borrow().snapshot();
-        let style = self.style;
-        let session_is_mirrored = self.session_is_mirrored;
-        let dimmed_clients = self.dimmed_clients.clone();
-        let default_mode_info = self.default_mode_info.clone();
+        let multiplayer = self.context.connected_clients_in_app.borrow().snapshot();
+        let style = self.context.style;
+        let session_is_mirrored = self.context.session_is_mirrored;
+        let dimmed_clients = self.context.dimmed_clients.clone();
+        let default_mode_info = self.context.default_mode_info.clone();
         let client_modes: HashMap<ClientId, _> = connected_clients
             .iter()
             .map(|client_id| {
-                let mode_info = self.mode_info.borrow();
+                let mode_info = self.context.mode_info.borrow();
                 let mode = mode_info.get(client_id).unwrap_or(&default_mode_info);
                 (*client_id, (mode.mode, mode.session_name.clone()))
             })
             .collect();
-        active_panes.retain(|c_id, _| self.connected_clients.borrow().contains(c_id));
+        active_panes.retain(|c_id, _| self.context.connected_clients.borrow().contains(c_id));
 
         let fullscreen: HashSet<PaneId> = self.fullscreen_pane_ids().into_iter().collect();
         for container_id in self.visible_containers() {

@@ -4,11 +4,10 @@ use crate::pane::{
     AdjustedInput, GuestChoiceIndicator, Pane, PaneGeometry, TerminalPaneIo, TerminalPaneOps,
     TextAroundPosition, TiledGridPane,
 };
-use crate::panes::kitty_graphics::{KittyApcInterceptor, KittyHostSupport, KittyImageStore, Piece};
+use crate::panes::kitty_graphics::{KittyApcInterceptor, KittyHostSupport, Piece};
 use crate::panes::selection::Selection;
-use crate::panes::sixel::SixelImageStore;
 use crate::panes::FrameColorOverride;
-use crate::panes::LinkHandler;
+use crate::panes::PaneEnvironment;
 use crate::panes::{
     grid::{Grid, KittyApcEffect, PendingNotification},
     nested_session_modal::GuestModalShortcuts,
@@ -19,11 +18,9 @@ use crate::route::NotificationEnd;
 use crate::ClientId;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::ops::Range;
-use std::rc::Rc;
 use std::time::{self, Instant};
 use vte;
 use yinz_runtime::errors::prelude::*;
@@ -33,6 +30,7 @@ use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
 use yinz_types::animation::Easing;
 use yinz_types::data::PaneContents;
 use yinz_types::data::AGENT_PANE_CONTEXT;
+use yinz_types::geometry::Direction;
 use yinz_types::input::command::RunCommand;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::internal_ids::SessionName;
@@ -42,8 +40,7 @@ use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::position::Position;
-use yinz_types::style::{Palette, Style, Styling};
-use yinz_types::{geometry::Direction, pane_size::SizeInPixels};
+use yinz_types::style::{Style, Styling};
 use {
     yinz_ipc::nested_session::NestedSessionMessage, yinz_types::data::InputMode,
     yinz_types::data::PaletteColor, yinz_types::data::RegexHighlight,
@@ -2548,20 +2545,10 @@ impl TerminalPane {
         style: Style,
         pane_index: usize,
         pane_name: String,
-        link_handler: Rc<RefCell<LinkHandler>>,
-        character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-        sixel_image_store: Rc<RefCell<SixelImageStore>>,
-        kitty_image_store: Rc<RefCell<KittyImageStore>>,
-        terminal_emulator_colors: Rc<RefCell<Palette>>,
-        terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
         initial_pane_title: Option<String>,
         invoked_with: Option<Run>,
-        debug: bool,
-        arrow_fonts: bool,
-        styled_underlines: bool,
-        osc8_hyperlinks: bool,
-        explicitly_disable_keyboard_protocol: bool,
         mut notification_end: Option<NotificationEnd>,
+        environment: &PaneEnvironment,
     ) -> TerminalPane {
         let initial_pane_title = initial_pane_title.unwrap_or_else(|| match &invoked_with {
             Some(Run::Command(command)) => command.to_string(),
@@ -2571,18 +2558,18 @@ impl TerminalPane {
         let mut grid = Grid::new(
             position_and_size.rows.as_usize(),
             position_and_size.cols.as_usize(),
-            terminal_emulator_colors,
-            terminal_emulator_color_codes,
-            link_handler,
-            character_cell_size,
-            sixel_image_store,
-            kitty_image_store,
+            environment.terminal_emulator_colors.clone(),
+            environment.terminal_emulator_color_codes.clone(),
+            environment.link_handler.clone(),
+            environment.character_cell_size.clone(),
+            environment.sixel_image_store.clone(),
+            environment.kitty_image_store.clone(),
             style,
-            debug,
-            arrow_fonts,
-            styled_underlines,
-            osc8_hyperlinks,
-            explicitly_disable_keyboard_protocol,
+            environment.debug,
+            environment.arrow_fonts,
+            environment.styled_underlines,
+            environment.osc8_hyperlinks,
+            environment.explicitly_disable_kitty_keyboard_protocol,
         );
         if let Some(Run::Command(command)) = &invoked_with
             && let Some(snapshot) = &command.agent_theme

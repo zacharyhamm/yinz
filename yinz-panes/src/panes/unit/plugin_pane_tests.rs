@@ -1,4 +1,5 @@
 use super::*;
+use crate::panes::PaneEnvironment;
 use yinz_runtime::channels;
 use yinz_tile::ui_components::{image_row, place_image_sequence, png_transmit_sequence};
 use yinz_types::pane_size::Dimension;
@@ -414,18 +415,13 @@ fn plugin_receiver_with_shutdown(
         shutdown.sender(plugin_tx),
         "test".to_owned(),
         "test".to_owned(),
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(cell_size)),
         vec![],
         Style::default(),
         None,
-        false,
-        false,
-        false,
+        &PaneEnvironment {
+            character_cell_size: Rc::new(RefCell::new(cell_size)),
+            ..PaneEnvironment::default()
+        },
     );
     pane.set_content_offset(content_offset);
     (pane, plugin_rx)

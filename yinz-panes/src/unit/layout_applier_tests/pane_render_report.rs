@@ -4,6 +4,7 @@
 use super::*;
 use crate::pane::Pane;
 use crate::panes::terminal_pane::PANE_CONTENTS_READS;
+use crate::panes::PaneEnvironment;
 use crate::panes::{OverlayCarry, OverlayPanes, TerminalPane};
 use yinz_terminal::output::Output;
 use yinz_types::data::OverlayKind;
@@ -19,20 +20,15 @@ fn terminal(id: u32, geom: PaneGeom) -> (PaneId, Box<dyn Pane>) {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     );
     (PaneId::Terminal(TerminalId::new(id)), Box::new(pane))
 }
@@ -78,22 +74,26 @@ impl Managers {
         let senders = ThreadSenders::default().silently_fail_on_send();
         let os_api: Box<dyn ServerOsApi> = Box::new(FakeInputOutput {});
 
+        let context = PaneManagerContext {
+            display_area,
+            viewport,
+            connected_clients: clients.clone(),
+            connected_clients_in_app: in_app,
+            mode_info,
+            character_cell_size: cell_size,
+            default_mode_info: ModeInfo::default(),
+            style: Style::default(),
+            session_is_mirrored: true,
+            senders,
+            dimmed_clients: HashSet::new(),
+        };
         let mut tiled = TiledPanes::new(
-            display_area.clone(),
-            viewport.clone(),
-            clients.clone(),
-            in_app.clone(),
-            mode_info.clone(),
-            cell_size.clone(),
+            context.clone(),
             Rc::new(RefCell::new(false)),
             Rc::new(RefCell::new(HashMap::new())),
             covers_ui.clone(),
-            true,
             PaneFrameStyle::Full,
-            ModeInfo::default(),
-            Style::default(),
             os_api.box_clone(),
-            senders.clone(),
         );
         let (left, left_pane) = terminal(1, geom(0, 40));
         let (right, right_pane) = terminal(2, geom(40, 40));
@@ -106,35 +106,23 @@ impl Managers {
         );
 
         let mut floating = FloatingPanes::new(
-            display_area.clone(),
-            viewport.clone(),
-            clients.clone(),
-            in_app.clone(),
-            mode_info,
-            cell_size,
+            context.clone(),
             covers_ui,
             PaneFrameStyle::Full,
-            true,
-            ModeInfo::default(),
-            Style::default(),
             os_api.box_clone(),
-            senders.clone(),
         );
         let (floater, floater_pane) = terminal(3, geom(10, 30));
         floating.add_pane(floater, floater_pane);
 
+        // The overlays have their own mode-info and cell-size cells and are not mirrored.
         let mut overlays = OverlayPanes::new(
-            display_area,
-            viewport,
-            clients.clone(),
-            in_app,
-            Rc::new(RefCell::new(HashMap::new())),
-            Rc::new(RefCell::new(None)),
-            false,
-            ModeInfo::default(),
-            Style::default(),
+            PaneManagerContext {
+                mode_info: Rc::new(RefCell::new(HashMap::new())),
+                character_cell_size: Rc::new(RefCell::new(None)),
+                session_is_mirrored: false,
+                ..context
+            },
             os_api,
-            senders,
         );
         let (overlay, overlay_pane) = terminal(4, PaneGeom::default());
         overlays.add_pane(

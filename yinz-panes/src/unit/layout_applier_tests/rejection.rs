@@ -1,4 +1,5 @@
 use super::*;
+use crate::panes::PaneEnvironment;
 
 #[test]
 fn rejected_layouts_leave_existing_panes_and_processes_untouched() {
@@ -62,12 +63,6 @@ fn rejected_layouts_leave_existing_panes_and_processes_untouched() {
                     LayoutApplier::new(
                         &viewport,
                         &senders,
-                        &sixel_image_store,
-                        &kitty_image_store,
-                        &link_handler,
-                        &terminal_emulator_colors,
-                        &terminal_emulator_color_codes,
-                        &character_cell_size,
                         &connected_clients,
                         &style,
                         &display_area,
@@ -76,11 +71,19 @@ fn rejected_layouts_leave_existing_panes_and_processes_untouched() {
                         pane_frame_style,
                         &mut focus_pane_id,
                         os_api.as_ref(),
-                        debug,
-                        arrow_fonts,
-                        styled_underlines,
-                        osc8_hyperlinks,
-                        explicitly_disable_kitty_keyboard_protocol,
+                        &PaneEnvironment {
+                            link_handler: link_handler.clone(),
+                            character_cell_size: character_cell_size.clone(),
+                            sixel_image_store: sixel_image_store.clone(),
+                            kitty_image_store: kitty_image_store.clone(),
+                            terminal_emulator_colors: terminal_emulator_colors.clone(),
+                            terminal_emulator_color_codes: terminal_emulator_color_codes.clone(),
+                            debug,
+                            arrow_fonts,
+                            styled_underlines,
+                            osc8_hyperlinks,
+                            explicitly_disable_kitty_keyboard_protocol,
+                        },
                         None,
                     )
                 };
@@ -210,12 +213,6 @@ fn existing_pane_layout_preflight_refusal_preserves_panes_and_geometry() {
             LayoutApplier::new(
                 &viewport,
                 &senders,
-                &sixel_image_store,
-                &kitty_image_store,
-                &link_handler,
-                &terminal_emulator_colors,
-                &terminal_emulator_color_codes,
-                &character_cell_size,
                 &connected_clients,
                 &style,
                 &display_area,
@@ -224,11 +221,19 @@ fn existing_pane_layout_preflight_refusal_preserves_panes_and_geometry() {
                 pane_frame_style,
                 &mut focus_pane_id,
                 os_api.as_ref(),
-                debug,
-                arrow_fonts,
-                styled_underlines,
-                osc8_hyperlinks,
-                explicitly_disable_kitty_keyboard_protocol,
+                &PaneEnvironment {
+                    link_handler: link_handler.clone(),
+                    character_cell_size: character_cell_size.clone(),
+                    sixel_image_store: sixel_image_store.clone(),
+                    kitty_image_store: kitty_image_store.clone(),
+                    terminal_emulator_colors: terminal_emulator_colors.clone(),
+                    terminal_emulator_color_codes: terminal_emulator_color_codes.clone(),
+                    debug,
+                    arrow_fonts,
+                    styled_underlines,
+                    osc8_hyperlinks,
+                    explicitly_disable_kitty_keyboard_protocol,
+                },
                 None,
             )
         };

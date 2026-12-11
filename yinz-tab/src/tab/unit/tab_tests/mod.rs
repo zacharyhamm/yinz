@@ -542,8 +542,7 @@ fn create_tab_with_four_panes() -> Tab {
 
 fn tiled_pane_geoms(tab: &Tab) -> Vec<(PaneId, PaneGeom)> {
     tab.tiled_panes
-        .panes
-        .iter()
+        .get_panes()
         .map(|(pane_id, pane)| (*pane_id, pane.position_and_size()))
         .collect()
 }

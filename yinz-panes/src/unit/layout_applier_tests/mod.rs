@@ -2,7 +2,7 @@ use crate::layout_applier::LayoutApplier;
 use crate::os_input_output::AsyncReader;
 use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
-use crate::panes::{FloatingPanes, TiledPanes};
+use crate::panes::{FloatingPanes, PaneManagerContext, TiledPanes};
 use crate::panes::{LinkHandler, PaneId};
 use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
@@ -196,39 +196,34 @@ fn create_layout_applier_fixtures(
     let draw_pane_frames = PaneFrameStyle::Full;
     let default_mode_info = ModeInfo::default();
 
+    let manager_context = PaneManagerContext {
+        display_area: display_area.clone(),
+        viewport: viewport.clone(),
+        connected_clients: connected_clients_set,
+        connected_clients_in_app: connected_clients.clone(),
+        mode_info,
+        character_cell_size: character_cell_size.clone(),
+        default_mode_info,
+        style,
+        session_is_mirrored,
+        senders: senders.clone(),
+        dimmed_clients: HashSet::new(),
+    };
     let tiled_panes = TiledPanes::new(
-        display_area.clone(),
-        viewport.clone(),
-        connected_clients_set.clone(),
-        connected_clients.clone(),
-        mode_info.clone(),
-        character_cell_size.clone(),
+        manager_context.clone(),
         stacked_resize,
         reserved_top_rows,
         fullscreen_covers_ui.clone(),
-        session_is_mirrored,
         draw_pane_frames,
-        default_mode_info.clone(),
-        style,
         os_api.box_clone(),
-        senders.clone(),
     );
 
     // Create FloatingPanes
     let floating_panes = FloatingPanes::new(
-        display_area.clone(),
-        viewport.clone(),
-        connected_clients_set,
-        connected_clients.clone(),
-        mode_info,
-        character_cell_size.clone(),
+        manager_context,
         fullscreen_covers_ui,
         draw_pane_frames,
-        session_is_mirrored,
-        default_mode_info,
-        style,
         os_api.box_clone(),
-        senders.clone(),
     );
 
     let focus_pane_id = None;
@@ -332,39 +327,34 @@ fn create_layout_applier_fixtures_with_receivers(
     let draw_pane_frames = PaneFrameStyle::Full;
     let default_mode_info = ModeInfo::default();
 
+    let manager_context = PaneManagerContext {
+        display_area: display_area.clone(),
+        viewport: viewport.clone(),
+        connected_clients: connected_clients_set,
+        connected_clients_in_app: connected_clients.clone(),
+        mode_info,
+        character_cell_size: character_cell_size.clone(),
+        default_mode_info,
+        style,
+        session_is_mirrored,
+        senders: senders.clone(),
+        dimmed_clients: HashSet::new(),
+    };
     let tiled_panes = TiledPanes::new(
-        display_area.clone(),
-        viewport.clone(),
-        connected_clients_set.clone(),
-        connected_clients.clone(),
-        mode_info.clone(),
-        character_cell_size.clone(),
+        manager_context.clone(),
         stacked_resize,
         reserved_top_rows,
         fullscreen_covers_ui.clone(),
-        session_is_mirrored,
         draw_pane_frames,
-        default_mode_info.clone(),
-        style,
         os_api.box_clone(),
-        senders.clone(),
     );
 
     // Create FloatingPanes
     let floating_panes = FloatingPanes::new(
-        display_area.clone(),
-        viewport.clone(),
-        connected_clients_set,
-        connected_clients.clone(),
-        mode_info,
-        character_cell_size.clone(),
+        manager_context,
         fullscreen_covers_ui,
         draw_pane_frames,
-        session_is_mirrored,
-        default_mode_info,
-        style,
         os_api.box_clone(),
-        senders.clone(),
     );
 
     let focus_pane_id = None;
@@ -433,7 +423,12 @@ fn take_pane_state_snapshot(
     writeln!(&mut output).unwrap();
 
     // Tiled panes
-    writeln!(&mut output, "TILED PANES ({})", tiled_panes.panes.len()).unwrap();
+    writeln!(
+        &mut output,
+        "TILED PANES ({})",
+        tiled_panes.get_panes().count()
+    )
+    .unwrap();
     let mut tiled_list: Vec<_> = tiled_panes.get_panes().collect();
     tiled_list.sort_by_key(|(id, _)| **id);
 

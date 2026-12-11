@@ -261,14 +261,13 @@ pub fn closing_fullscreen_scrollback_editor_restores_consistent_layout() {
     );
     let restored_pane = tab
         .tiled_panes
-        .panes
-        .get(&active_pane_id)
+        .get_pane(active_pane_id)
         .expect("restored pane is present");
     assert!(
         restored_pane.geom_override().is_none(),
         "restored pane no longer carries the fullscreen geom_override",
     );
-    for pane in tab.tiled_panes.panes.values() {
+    for pane in tab.tiled_panes.get_panes().map(|(_, pane)| pane) {
         let geom = pane.position_and_size();
         assert!(
             geom.x + geom.cols.as_usize() <= size.cols,
@@ -347,8 +346,7 @@ pub fn opening_scrollback_editor_on_fullscreen_pane_retargets_fullscreen() {
     );
     let editor_pane = tab
         .tiled_panes
-        .panes
-        .get(&editor_pane_id)
+        .get_pane(editor_pane_id)
         .expect("editor pane is present in tiled panes");
     assert!(
         editor_pane.geom_override().is_none(),
@@ -359,7 +357,7 @@ pub fn opening_scrollback_editor_on_fullscreen_pane_retargets_fullscreen() {
         0,
         "no panes remain hidden after exiting fullscreen",
     );
-    for pane in tab.tiled_panes.panes.values() {
+    for pane in tab.tiled_panes.get_panes().map(|(_, pane)| pane) {
         let geom = pane.position_and_size();
         assert!(
             geom.x + geom.cols.as_usize() <= size.cols

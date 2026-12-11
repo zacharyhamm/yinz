@@ -4,7 +4,6 @@ use super::{overlay_placement_for, run_awaits_placement, Tab};
 use crate::background_jobs::BackgroundJob;
 use crate::panes::floating_panes::floating_pane_grid::half_size_middle_geom;
 use crate::panes::OverlayCarry;
-use crate::panes::PaneFactory;
 use crate::panes::PaneId;
 use crate::panes::PluginPane;
 use crate::panes::TerminalPane;
@@ -627,32 +626,23 @@ impl Tab {
         Ok(match pid {
             PaneId::Terminal(term_pid) => {
                 let next_terminal_position = self.get_next_terminal_position();
-                PaneFactory::terminal(
+                Box::new(TerminalPane::new(
                     term_pid,
-                    PaneGeom::default(), // this will be filled out later
-                    self.style,
+                    PaneGeom::default(),
+                    /* the initial size is set later */ self.style,
                     next_terminal_position,
                     initial_pane_title.clone().unwrap_or_default(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
-                    self.sixel_image_store.clone(),
-                    self.kitty_image_store.clone(),
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
                     initial_pane_title,
                     invoked_with,
-                    self.debug,
-                    self.arrow_fonts,
-                    self.styled_underlines,
-                    self.osc8_hyperlinks,
-                    self.explicitly_disable_kitty_keyboard_protocol,
                     blocking_notification,
-                )
+                    &self.pane_environment(),
+                ))
             },
             PaneId::Plugin(plugin_pid) => {
-                PaneFactory::plugin(
+                Box::new(PluginPane::new(
                     plugin_pid,
-                    PaneGeom::default(), // this will be filled out later
+                    PaneGeom::default(),
+                    /* the initial size is set later */
                     self.senders
                         .to_plugin
                         .as_ref()
@@ -660,12 +650,6 @@ impl Tab {
                         .clone(),
                     initial_pane_title.unwrap_or("".to_owned()),
                     String::new(),
-                    self.sixel_image_store.clone(),
-                    self.kitty_image_store.clone(),
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
                     self.connected_clients_in_app
                         .borrow()
                         .iter()
@@ -673,10 +657,8 @@ impl Tab {
                         .collect(),
                     self.style,
                     invoked_with,
-                    self.debug,
-                    self.arrow_fonts,
-                    self.styled_underlines,
-                )
+                    &self.pane_environment(),
+                ))
             },
         })
     }
@@ -1165,24 +1147,14 @@ impl Tab {
                 let next_terminal_position = self.get_next_terminal_position();
                 let mut new_pane = TerminalPane::new(
                     new_pane_id,
-                    PaneGeom::default(), // the initial size will be set later
-                    self.style,
+                    PaneGeom::default(),
+                    /* the initial size is set later */ self.style,
                     next_terminal_position,
                     String::new(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
-                    self.sixel_image_store.clone(),
-                    self.kitty_image_store.clone(),
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
                     None,
                     run,
-                    self.debug,
-                    self.arrow_fonts,
-                    self.styled_underlines,
-                    self.osc8_hyperlinks,
-                    self.explicitly_disable_kitty_keyboard_protocol,
                     completion_tx,
+                    &self.pane_environment(),
                 );
                 if let Some(supported) = self.kitty_host_support {
                     new_pane.update_kitty_host_support(supported);
@@ -1253,7 +1225,8 @@ impl Tab {
             PaneId::Plugin(plugin_pid) => {
                 let mut new_pane = PluginPane::new(
                     plugin_pid,
-                    PaneGeom::default(), // this will be filled out later
+                    PaneGeom::default(),
+                    /* the initial size is set later */
                     self.senders
                         .to_plugin
                         .as_ref()
@@ -1261,12 +1234,6 @@ impl Tab {
                         .clone(),
                     String::new(),
                     String::new(),
-                    self.sixel_image_store.clone(),
-                    self.kitty_image_store.clone(),
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
                     self.connected_clients_in_app
                         .borrow()
                         .iter()
@@ -1274,9 +1241,7 @@ impl Tab {
                         .collect(),
                     self.style,
                     run,
-                    self.debug,
-                    self.arrow_fonts,
-                    self.styled_underlines,
+                    &self.pane_environment(),
                 );
                 if let Some(borderless) = borderless {
                     new_pane.set_borderless(borderless);
@@ -1453,24 +1418,14 @@ impl Tab {
                 let next_terminal_position = self.get_next_terminal_position();
                 let mut new_terminal = TerminalPane::new(
                     term_pid,
-                    PaneGeom::default(), // the initial size will be set later
-                    self.style,
+                    PaneGeom::default(),
+                    /* the initial size is set later */ self.style,
                     next_terminal_position,
                     initial_pane_title.clone().unwrap_or_default(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
-                    self.sixel_image_store.clone(),
-                    self.kitty_image_store.clone(),
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
                     initial_pane_title,
                     invoked_with,
-                    self.debug,
-                    self.arrow_fonts,
-                    self.styled_underlines,
-                    self.osc8_hyperlinks,
-                    self.explicitly_disable_kitty_keyboard_protocol,
                     completion_tx,
+                    &self.pane_environment(),
                 );
                 if let Some(supported) = self.kitty_host_support {
                     new_terminal.update_kitty_host_support(supported);
@@ -1530,24 +1485,14 @@ impl Tab {
                 let next_terminal_position = self.get_next_terminal_position();
                 let mut new_terminal = TerminalPane::new(
                     term_pid,
-                    PaneGeom::default(), // the initial size will be set later
-                    self.style,
+                    PaneGeom::default(),
+                    /* the initial size is set later */ self.style,
                     next_terminal_position,
                     initial_pane_title.clone().unwrap_or_default(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
-                    self.sixel_image_store.clone(),
-                    self.kitty_image_store.clone(),
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
                     initial_pane_title,
                     invoked_with,
-                    self.debug,
-                    self.arrow_fonts,
-                    self.styled_underlines,
-                    self.osc8_hyperlinks,
-                    self.explicitly_disable_kitty_keyboard_protocol,
                     completion_tx,
+                    &self.pane_environment(),
                 );
                 if let Some(supported) = self.kitty_host_support {
                     new_terminal.update_kitty_host_support(supported);
@@ -1664,23 +1609,13 @@ impl Tab {
             let mut new_terminal = TerminalPane::new(
                 term_pid,
                 PaneGeom::default(),
-                self.style,
+                /* the initial size is set later */ self.style,
                 next_terminal_position,
                 initial_pane_title.clone().unwrap_or_default(),
-                self.link_handler.clone(),
-                self.character_cell_size.clone(),
-                self.sixel_image_store.clone(),
-                self.kitty_image_store.clone(),
-                self.terminal_emulator_colors.clone(),
-                self.terminal_emulator_color_codes.clone(),
                 initial_pane_title,
                 invoked_with,
-                self.debug,
-                self.arrow_fonts,
-                self.styled_underlines,
-                self.osc8_hyperlinks,
-                self.explicitly_disable_kitty_keyboard_protocol,
                 completion_tx,
+                &self.pane_environment(),
             );
             if let Some(supported) = self.kitty_host_support {
                 new_terminal.update_kitty_host_support(supported);

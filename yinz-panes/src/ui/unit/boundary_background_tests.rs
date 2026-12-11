@@ -1,5 +1,6 @@
 use super::*;
 use crate::pane::PaneGeometry;
+use crate::panes::PaneEnvironment;
 
 #[test]
 fn gutter_edges_preserve_existing_symbols_and_colors() {
@@ -23,20 +24,21 @@ fn gutter_edges_preserve_existing_symbols_and_colors() {
         Default::default(),
         0,
         String::new(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            link_handler: Default::default(),
+            character_cell_size: Default::default(),
+            sixel_image_store: Default::default(),
+            kitty_image_store: Default::default(),
+            terminal_emulator_colors: Default::default(),
+            terminal_emulator_color_codes: Default::default(),
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     );
     pane.set_max_content_width(80);
     let geom = pane.render_geom();

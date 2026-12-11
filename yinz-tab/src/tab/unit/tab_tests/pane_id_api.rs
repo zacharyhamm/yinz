@@ -465,8 +465,7 @@ fn correctly_resize_frameless_panes_on_pane_close() {
     // a single frameless pane should take up all available space
     let pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
         .unwrap();
     let content_size = (pane.get_content_columns(), pane.get_content_rows());
     assert_eq!(content_size, (cols, rows));
@@ -487,8 +486,7 @@ fn correctly_resize_frameless_panes_on_pane_close() {
     // the size should be the same after adding and then removing a pane
     let pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
         .unwrap();
     let content_size = (pane.get_content_columns(), pane.get_content_rows());
     assert_eq!(content_size, (cols, rows));
@@ -984,12 +982,12 @@ pub fn explicitly_close_pane_by_id() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2);
+    assert_eq!(tab.tiled_panes.get_panes().count(), 2);
     assert_eq!(
         tab.close_pane_explicitly(new_pane_id, None),
         vec![new_pane_id]
     );
-    assert_eq!(tab.tiled_panes.panes.len(), 1);
+    assert_eq!(tab.tiled_panes.get_panes().count(), 1);
     assert!(!tab.has_pane_with_pid(&new_pane_id));
 }
 
@@ -1003,7 +1001,7 @@ pub fn resize_by_pane_id() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2);
+    assert_eq!(tab.tiled_panes.get_panes().count(), 2);
     tab.resize_by_pane_id(
         new_pane_id,
         ResizeStrategy::new(Resize::Increase, Some(Direction::Down)),
@@ -1020,7 +1018,7 @@ pub fn toggle_fullscreen_by_pane_id() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2);
+    assert_eq!(tab.tiled_panes.get_panes().count(), 2);
     tab.toggle_fullscreen_by_pane_id(new_pane_id);
 }
 
@@ -1034,7 +1032,7 @@ pub fn move_pane_by_pane_id_down() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2);
+    assert_eq!(tab.tiled_panes.get_panes().count(), 2);
     tab.move_pane_by_pane_id(new_pane_id, Some(Direction::Down));
 }
 
@@ -1048,7 +1046,7 @@ pub fn move_pane_backwards_by_pane_id() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2);
+    assert_eq!(tab.tiled_panes.get_panes().count(), 2);
     tab.move_pane_backwards_by_pane_id(new_pane_id);
 }
 

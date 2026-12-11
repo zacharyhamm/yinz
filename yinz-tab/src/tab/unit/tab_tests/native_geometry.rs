@@ -220,8 +220,7 @@ fn tab_with_a_stack_beside_a_pane() -> Tab {
 
 fn collapsed_in_stack(tab: &Tab) -> Vec<PaneId> {
     tab.tiled_panes
-        .panes
-        .iter()
+        .get_panes()
         .filter(|(_, pane)| pane.current_geom().is_collapsed_in_stack())
         .map(|(id, _)| *id)
         .collect()
@@ -236,7 +235,7 @@ fn native_geometry_includes_collapsed_stack_title_rows() {
 
     let geometry = tab.native_geometry(client);
     assert_eq!(geometry.panes.len(), 4);
-    let ids: Vec<PaneId> = tab.tiled_panes.panes.keys().copied().collect();
+    let ids: Vec<PaneId> = tab.tiled_panes.pane_ids().copied().collect();
     assert_eq!(
         geometry.panes.iter().map(bounds).collect::<Vec<_>>(),
         ids.iter()
@@ -268,8 +267,7 @@ fn native_geometry_shows_one_rect_for_a_stacked_fullscreen_pane() {
     let mut tab = tab_with_a_stack_beside_a_pane();
     let expanded = tab
         .tiled_panes
-        .panes
-        .iter()
+        .get_panes()
         .find(|(_, pane)| pane.current_geom().is_expanded_in_stack())
         .map(|(id, _)| *id)
         .unwrap();

@@ -328,16 +328,16 @@ fn disconnect_only_forces_render_for_members_or_stale_dimming() {
         if dimmed {
             tab.set_client_dimmed(client, true);
         }
-        assert!(!tab.tiled_panes.panes.is_empty());
-        for pane in tab.tiled_panes.panes.values_mut() {
+        assert!(tab.tiled_panes.has_panes());
+        for pane in tab.tiled_panes.get_panes_mut().map(|(_, pane)| pane) {
             pane.set_should_render(false);
         }
         tab.remove_client(client);
         assert!(!tab.dimmed_clients.contains(&client));
         assert!(tab
             .tiled_panes
-            .panes
-            .values()
+            .get_panes()
+            .map(|(_, pane)| pane)
             .all(|pane| pane.should_render() == redraw));
     }
 }

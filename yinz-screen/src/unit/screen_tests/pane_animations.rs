@@ -15,25 +15,26 @@ fn panel_half(
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("yinz:{name}")).unwrap(),
     );
     let (tx, _rx) = channels::unbounded();
-    let pane = PaneFactory::plugin(
+    let pane = Box::new(PluginPane::new(
         PluginId::new(id),
         Default::default(),
         SenderWithContext::new(tx),
         "panel─title".to_owned(),
         "panel─title".to_owned(),
-        screen.core.sixel_image_store.clone(),
-        screen.core.kitty_image_store.clone(),
-        screen.core.terminal_emulator_colors.clone(),
-        screen.core.terminal_emulator_color_codes.clone(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        screen.core.character_cell_size.clone(),
         vec![ClientId::new(1)],
         screen.core.style,
         Some(Run::Plugin(run.clone())),
-        false,
-        true,
-        true,
-    );
+        &PaneEnvironment {
+            character_cell_size: screen.core.character_cell_size.clone(),
+            sixel_image_store: screen.core.sixel_image_store.clone(),
+            kitty_image_store: screen.core.kitty_image_store.clone(),
+            terminal_emulator_colors: screen.core.terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: screen.core.terminal_emulator_color_codes.clone(),
+            arrow_fonts: true,
+            styled_underlines: true,
+            ..PaneEnvironment::default()
+        },
+    ));
     let pane_id = PaneId::Plugin(PluginId::new(id));
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
     tab.add_overlay_pane(

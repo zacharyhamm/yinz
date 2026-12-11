@@ -3,9 +3,8 @@ use crate::pane::PaneGeometry;
 use crate::pane::TerminalPaneOps;
 use crate::pane::TiledGridPane;
 use crate::pane::{Pane, TerminalPaneIo};
-use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
-use crate::panes::LinkHandler;
+use crate::panes::PaneEnvironment;
 use crate::ui::pane_boundaries_frame::FrameParams;
 use insta::assert_snapshot;
 use std::cell::RefCell;
@@ -59,20 +58,20 @@ pub fn scrolling_inside_a_pane() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let mut text_to_fill_pane = String::new();
     for i in 0..30 {
@@ -113,20 +112,21 @@ pub fn sixel_image_inside_terminal_pane() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let sixel_image_bytes = "\u{1b}Pq
         #0;2;0;0;0#1;2;100;100;0#2;2;0;100;0
@@ -167,20 +167,21 @@ pub fn partial_sixel_image_inside_terminal_pane() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let pane_content = read_fixture("sixel-image-500px.six");
     terminal_pane.handle_pty_bytes(pane_content);
@@ -215,20 +216,21 @@ pub fn overflowing_sixel_image_inside_terminal_pane() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let pane_content = read_fixture("sixel-image-500px.six");
     terminal_pane.handle_pty_bytes(pane_content);
@@ -261,20 +263,21 @@ pub fn scrolling_through_a_sixel_image() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let mut text_to_fill_pane = String::new();
     for i in 0..30 {
@@ -318,20 +321,21 @@ pub fn multiple_sixel_images_in_pane() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let mut text_to_fill_pane = String::new();
     for i in 0..5 {
@@ -373,20 +377,21 @@ pub fn resizing_pane_with_sixel_images() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let mut text_to_fill_pane = String::new();
     for i in 0..5 {
@@ -431,20 +436,21 @@ pub fn changing_character_cell_size_with_sixel_images() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size.clone(),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size: character_cell_size.clone(),
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let mut text_to_fill_pane = String::new();
     for i in 0..5 {
@@ -495,20 +501,21 @@ pub fn keep_working_after_corrupted_sixel_image() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
 
     let sixel_image_bytes = "\u{1b}PI AM CORRUPTED BWAHAHAq
@@ -557,20 +564,21 @@ pub fn pane_with_frame_position_is_on_frame() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
 
     terminal_pane.set_content_offset(Offset::frame(1));
@@ -655,20 +663,21 @@ pub fn pane_with_bottom_and_right_borders_position_is_on_frame() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
 
     terminal_pane.set_content_offset(Offset::shift(1, 1));
@@ -736,20 +745,18 @@ fn make_terminal_pane_for_bell() -> TerminalPane {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     )
 }
 
@@ -1246,20 +1253,21 @@ pub fn frameless_pane_position_is_on_frame() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
 
     terminal_pane.set_content_offset(Offset::default());
@@ -1533,20 +1541,18 @@ fn create_guest_modal_pane() -> TerminalPane {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     )
 }
 
@@ -1915,20 +1921,16 @@ fn make_pane_for_ingest_with_cell_size(
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        character_cell_size,
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            character_cell_size,
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     )
 }
 
@@ -2532,20 +2534,14 @@ fn agent_pane_with_run(invoked_with: Option<super::Run>) -> TerminalPane {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
         None,
-        invoked_with,
-        false, // debug
-        true,  // arrow_fonts
-        true,  // styled_underlines
-        true,  // osc8_hyperlinks
-        false, // explicitly_disable_kitty_keyboard_protocol
+        invoked_with, // explicitly_disable_kitty_keyboard_protocol
         None,
+        &PaneEnvironment {arrow_fonts: // debug
+        true, styled_underlines: // arrow_fonts
+        true, osc8_hyperlinks: // styled_underlines
+        true, explicitly_disable_kitty_keyboard_protocol: // osc8_hyperlinks
+        false, ..PaneEnvironment::default()},
     )
 }
 
@@ -2921,20 +2917,20 @@ fn terminal_pane_grid_shows_ab_around_captured_apc() {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     );
     terminal_pane.handle_pty_bytes(Vec::from(&b"A\x1b_Gq=2,a=d,d=A\x1b\\B"[..]));
     assert_snapshot!(format!("{:?}", terminal_pane.grid));
@@ -3430,20 +3426,15 @@ fn dragging_a_selection_past_the_edge_scrolls_further_the_further_it_goes() {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     );
     let mut text = String::new();
     for i in 0..60 {

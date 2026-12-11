@@ -63,7 +63,7 @@ fn failed_stack_creation_preserves_geometry_and_pane_ownership() {
             // this pane has.
             let mut tab = tab_with_fixed_pane(yinz_types::pane_size::MIN_TERMINAL_HEIGHT);
             if existing_stack {
-                let pane = tab.tiled_panes.panes.get_mut(&root).unwrap();
+                let pane = tab.tiled_panes.get_pane_mut(root).unwrap();
                 let mut geom = pane.position_and_size();
                 geom.stacked = Some(999);
                 pane.set_geom(geom);
@@ -81,11 +81,7 @@ fn failed_stack_creation_preserves_geometry_and_pane_ownership() {
             )
             .unwrap();
             assert_eq!(
-                tab.tiled_panes
-                    .panes
-                    .get(&root)
-                    .unwrap()
-                    .position_and_size(),
+                tab.tiled_panes.get_pane(root).unwrap().position_and_size(),
                 before[0].1
             );
             assert!(
@@ -94,7 +90,7 @@ fn failed_stack_creation_preserves_geometry_and_pane_ownership() {
             );
             if implicit {
                 assert!(
-                    tab.tiled_panes.panes.contains_key(&new),
+                    tab.tiled_panes.get_pane(new).is_some(),
                     "fallback places the pane elsewhere"
                 );
             } else {
@@ -130,7 +126,7 @@ fn stacking_a_fixed_height_pane_keeps_its_rows() {
         )
         .unwrap();
         assert!(
-            tab.tiled_panes.panes.contains_key(&new),
+            tab.tiled_panes.get_pane(new).is_some(),
             "{pane_id_to_stack_under:?}"
         );
         let geom_of = |id| tab.get_pane_with_id(id).unwrap().position_and_size();
@@ -178,7 +174,7 @@ fn closing_beside_a_stack_without_a_flexible_member_succeeds() {
         None,
     )
     .unwrap();
-    let pane = tab.tiled_panes.panes.get_mut(&root).unwrap();
+    let pane = tab.tiled_panes.get_pane_mut(root).unwrap();
     let mut geom = pane.position_and_size();
     assert!(geom.rows.is_fixed());
     geom.stacked = Some(999);
@@ -187,8 +183,8 @@ fn closing_beside_a_stack_without_a_flexible_member_succeeds() {
     tab.close_pane(closing, false, None);
 
     assert!(!tab.has_pane_with_pid(&closing));
-    assert_eq!(tab.tiled_panes.panes.len(), 3);
-    assert!(tab.tiled_panes.panes.contains_key(&root));
+    assert_eq!(tab.tiled_panes.get_panes().count(), 3);
+    assert!(tab.tiled_panes.get_pane(root).is_some());
 }
 
 #[test]
@@ -239,7 +235,7 @@ fn fixed_height_singleton_stack_rejects_splits_without_changing_geometry() {
     );
     let root = PaneId::Terminal(TerminalId::new(0));
     let new = PaneId::Terminal(TerminalId::new(2));
-    let pane = tab.tiled_panes.panes.get_mut(&root).unwrap();
+    let pane = tab.tiled_panes.get_pane_mut(root).unwrap();
     let mut geom = pane.position_and_size();
     geom.stacked = Some(999);
     pane.set_geom(geom);
@@ -279,7 +275,7 @@ fn fixed_height_stack_list_preserves_full_height_after_resize() {
     .unwrap();
     let pane = tab.extract_pane(new, true).unwrap();
     tab.stack_panes(root, vec![pane]);
-    assert!(tab.tiled_panes.panes.contains_key(&new));
+    assert!(tab.tiled_panes.get_pane(new).is_some());
     let bounds = tab.tiled_panes.position_and_size_of_stack(&root).unwrap();
     assert_eq!(bounds.rows, yinz_types::pane_size::Dimension::fixed(7));
 

@@ -28,8 +28,7 @@ pub fn resize_left_with_pane_to_the_left() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -38,8 +37,7 @@ pub fn resize_left_with_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -48,8 +46,7 @@ pub fn resize_left_with_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -59,8 +56,7 @@ pub fn resize_left_with_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -71,8 +67,7 @@ pub fn resize_left_with_pane_to_the_left() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -81,8 +76,7 @@ pub fn resize_left_with_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -91,8 +85,7 @@ pub fn resize_left_with_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -102,8 +95,7 @@ pub fn resize_left_with_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -141,8 +133,7 @@ pub fn resize_left_with_pane_to_the_right() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -151,8 +142,7 @@ pub fn resize_left_with_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -161,8 +151,7 @@ pub fn resize_left_with_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -172,8 +161,7 @@ pub fn resize_left_with_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -184,8 +172,7 @@ pub fn resize_left_with_pane_to_the_right() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -194,8 +181,7 @@ pub fn resize_left_with_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -204,8 +190,7 @@ pub fn resize_left_with_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -215,8 +200,7 @@ pub fn resize_left_with_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -264,8 +248,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -274,8 +257,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -284,8 +266,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -295,8 +276,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -307,8 +287,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -317,8 +296,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -327,8 +305,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -338,8 +315,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -350,8 +326,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -360,8 +335,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -370,8 +344,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -381,8 +354,7 @@ pub fn resize_left_with_panes_to_the_left_and_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -430,8 +402,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -440,8 +411,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -450,8 +420,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -461,8 +430,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -473,8 +441,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -483,8 +450,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -493,8 +459,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -504,8 +469,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -516,8 +480,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -526,8 +489,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -536,8 +498,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -547,8 +508,7 @@ pub fn resize_left_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -606,8 +566,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -616,8 +575,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -626,8 +584,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -637,8 +594,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -649,8 +605,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -659,8 +614,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -669,8 +623,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -680,8 +633,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -692,8 +644,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -702,8 +653,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -712,8 +662,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -723,8 +672,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -735,8 +683,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -745,8 +692,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -755,8 +701,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -766,8 +711,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -826,8 +770,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -836,8 +779,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -846,8 +788,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -857,8 +798,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -869,8 +809,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -879,8 +818,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -889,8 +827,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -900,8 +837,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -912,8 +848,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -922,8 +857,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -932,8 +866,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -943,8 +876,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -955,8 +887,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -965,8 +896,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -975,8 +905,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -986,8 +915,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1044,8 +972,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1054,8 +981,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1064,8 +990,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1075,8 +1000,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1087,8 +1011,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1097,8 +1020,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1107,8 +1029,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1118,8 +1039,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1130,8 +1050,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1140,8 +1059,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1150,8 +1068,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1161,8 +1078,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1173,8 +1089,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1183,8 +1098,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1193,8 +1107,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1204,8 +1117,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1263,8 +1175,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1273,8 +1184,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1283,8 +1193,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1294,8 +1203,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1306,8 +1214,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1316,8 +1223,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1326,8 +1232,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1337,8 +1242,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1349,8 +1253,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1359,8 +1262,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1369,8 +1271,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1380,8 +1281,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1392,8 +1292,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1402,8 +1301,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1412,8 +1310,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1423,8 +1320,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_bottom_with_current_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1503,8 +1399,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1513,8 +1408,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1523,8 +1417,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1534,8 +1427,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1546,8 +1438,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1556,8 +1447,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1566,8 +1456,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1577,8 +1466,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1589,8 +1477,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1599,8 +1486,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1609,8 +1495,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1620,8 +1505,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1632,8 +1516,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1642,8 +1525,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1652,8 +1534,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1663,8 +1544,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1675,8 +1555,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1685,8 +1564,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1695,8 +1573,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1706,8 +1583,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1718,8 +1594,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1728,8 +1603,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1738,8 +1612,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1749,8 +1622,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_current_pa
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1830,8 +1702,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1840,8 +1711,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1850,8 +1720,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1861,8 +1730,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1873,8 +1741,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1883,8 +1750,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1893,8 +1759,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1904,8 +1769,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1916,8 +1780,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1926,8 +1789,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1936,8 +1798,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1947,8 +1808,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1959,8 +1819,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1969,8 +1828,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1979,8 +1837,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1990,8 +1847,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2002,8 +1858,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2012,8 +1867,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2022,8 +1876,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2033,8 +1886,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2045,8 +1897,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2055,8 +1906,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2065,8 +1915,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2076,8 +1925,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_current_p
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2176,8 +2024,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2186,8 +2033,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2196,8 +2042,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2207,8 +2052,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2219,8 +2063,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2229,8 +2072,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2239,8 +2081,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2250,8 +2091,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2262,8 +2102,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2272,8 +2111,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2282,8 +2120,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2293,8 +2130,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2305,8 +2141,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2315,8 +2150,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2325,8 +2159,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2336,8 +2169,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2348,8 +2180,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2358,8 +2189,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2368,8 +2198,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2379,8 +2208,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2391,8 +2219,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2401,8 +2228,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2411,8 +2237,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2422,8 +2247,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2434,8 +2258,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2444,8 +2267,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2454,8 +2276,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2465,8 +2286,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2477,8 +2297,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2487,8 +2306,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2497,8 +2315,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2508,8 +2325,7 @@ pub fn resize_left_with_panes_to_the_left_aligned_top_and_bottom_with_panes_abov
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2609,8 +2425,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2619,8 +2434,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2629,8 +2443,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2640,8 +2453,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2652,8 +2464,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2662,8 +2473,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2672,8 +2482,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2683,8 +2492,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2695,8 +2503,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2705,8 +2512,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2715,8 +2521,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2726,8 +2531,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2738,8 +2542,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2748,8 +2551,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2758,8 +2560,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2769,8 +2570,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2781,8 +2581,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2791,8 +2590,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2801,8 +2599,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2812,8 +2609,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2824,8 +2620,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2834,8 +2629,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2844,8 +2638,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2855,8 +2648,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2867,8 +2659,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2877,8 +2668,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2887,8 +2677,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2898,8 +2687,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2910,8 +2698,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2920,8 +2707,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2930,8 +2716,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2941,8 +2726,7 @@ pub fn resize_left_with_panes_to_the_right_aligned_top_and_bottom_with_panes_abo
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(8)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(8)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2977,8 +2761,7 @@ pub fn cannot_resize_left_when_pane_to_the_left_is_at_minimum_width() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2988,8 +2771,7 @@ pub fn cannot_resize_left_when_pane_to_the_left_is_at_minimum_width() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols

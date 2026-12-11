@@ -1,14 +1,12 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vte;
-use yinz_server::panes::kitty_graphics::KittyImageStore;
 use yinz_server::panes::sixel::SixelImageStore;
-use yinz_server::panes::{LinkHandler, TerminalPane};
+use yinz_server::panes::{PaneEnvironment, TerminalPane};
 
 use yinz_types::pane_size::{Dimension, PaneGeom, Size, SizeInPixels};
-use yinz_types::style::{Palette, Style};
+use yinz_types::style::Style;
 
 use ssh2::Session;
 use std::io::prelude::*;
@@ -182,20 +180,19 @@ fn read_from_channel(
                     Style::default(),
                     0,
                     String::new(),
-                    Rc::new(RefCell::new(LinkHandler::new())),
-                    character_cell_size,
-                    sixel_image_store,
-                    Rc::new(RefCell::new(KittyImageStore::default())),
-                    Rc::new(RefCell::new(Palette::default())),
-                    Rc::new(RefCell::new(HashMap::new())),
                     None,
                     None,
-                    debug,
-                    arrow_fonts,
-                    styled_underlines,
-                    true, // osc8_hyperlinks
-                    explicitly_disable_kitty_keyboard_protocol,
                     None,
+                    &PaneEnvironment {
+                        character_cell_size,
+                        sixel_image_store,
+                        debug,
+                        arrow_fonts,
+                        styled_underlines,
+                        osc8_hyperlinks: true,
+                        explicitly_disable_kitty_keyboard_protocol,
+                        ..PaneEnvironment::default()
+                    },
                 ); // 0 is the pane index
                 loop {
                     if !should_keep_running.load(Ordering::SeqCst) {

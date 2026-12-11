@@ -1,22 +1,27 @@
 use super::*;
 use crate::os_input_output::AsyncReader;
 use crate::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
-use crate::panes::kitty_graphics::KittyImageStore;
-use crate::panes::sixel::SixelImageStore;
+use crate::panes::PaneEnvironment;
+use crate::panes::PaneUpdate;
 use crate::panes::{LinkHandler, PaneId, TerminalPane};
+use crate::thread_bus::ThreadSenders;
 use crate::PtyWriteInstruction;
 use interprocess::local_socket::Stream as LocalSocketStream;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
     TerminalProcesses, TerminalSupervision,
 };
 use yinz_runtime::channels::{unbounded, Receiver, SenderWithContext};
+use yinz_types::data::ModeInfo;
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::geometry::{Direction, Resize};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::style::Palette;
+use yinz_types::style::Style;
 use {
     yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcReceiverWithContext,
     yinz_ipc::ipc::ServerToClientMsg,
@@ -127,20 +132,15 @@ fn mock_pane(pane_id: PaneId) -> Box<dyn Pane> {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     ))
 }
 
@@ -193,17 +193,20 @@ fn overlay_panes_with(
     let display_area = Rc::new(RefCell::new(Size { cols, rows }));
     let viewport = Rc::new(RefCell::new(tab_viewport));
     let panes = OverlayPanes::new(
-        display_area.clone(),
-        viewport,
-        Rc::new(RefCell::new(HashSet::new())),
-        Rc::new(RefCell::new(Default::default())),
-        Rc::new(RefCell::new(HashMap::new())),
-        Rc::new(RefCell::new(None)),
-        false,
-        ModeInfo::default(),
-        Style::default(),
+        PaneManagerContext {
+            display_area: display_area.clone(),
+            viewport,
+            connected_clients: Rc::new(RefCell::new(HashSet::new())),
+            connected_clients_in_app: Rc::new(RefCell::new(Default::default())),
+            mode_info: Rc::new(RefCell::new(HashMap::new())),
+            character_cell_size: Rc::new(RefCell::new(None)),
+            default_mode_info: ModeInfo::default(),
+            style: Style::default(),
+            session_is_mirrored: false,
+            senders: ThreadSenders::default().silently_fail_on_send(),
+            dimmed_clients: HashSet::new(),
+        },
         Box::new(FakeInputOutput {}),
-        ThreadSenders::default().silently_fail_on_send(),
     );
     (panes, display_area)
 }
@@ -227,6 +230,7 @@ fn overlay_panes_with_pty_capture(cols: usize, rows: usize) -> (OverlayPanes, Pt
     );
     let (tx, rx) = unbounded();
     panes
+        .context
         .senders
         .replace_to_pty_writer(SenderWithContext::new(tx));
     (panes, rx)
@@ -471,6 +475,7 @@ fn a_joining_client_does_not_steal_focus_a_client_already_has() {
     let mut panes = overlay_panes(80, 20);
     for client in 1..=3 {
         panes
+            .context
             .connected_clients
             .borrow_mut()
             .insert(crate::ClientId::new(client));
@@ -528,6 +533,7 @@ fn a_joining_client_does_not_steal_focus_a_client_already_has() {
 fn closing_the_focused_overlay_falls_through_to_the_one_below_it() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -775,21 +781,22 @@ fn a_rounded_corners_update_reaches_the_style_the_overlay_frames_are_drawn_with(
     let mut panes = overlay_panes(80, 20);
     add(&mut panes, 1, OverlayKind::Modal, coordinates("60%", "50%"));
     assert!(
-        !panes.style.rounded_corners,
+        !panes.context.style.rounded_corners,
         "sanity: the collection starts with square corners"
     );
 
-    panes.update_pane_rounded_corners(true);
+    panes.apply_pane_update(PaneUpdate::RoundedCorners(true));
 
     // `render` draws every overlay frame with `self.style`, so a pane-only update would leave
     // the frames square while the rest of the session went round.
-    assert!(panes.style.rounded_corners);
+    assert!(panes.context.style.rounded_corners);
 }
 
 #[test]
 fn an_overlay_opened_over_a_live_modal_neither_takes_focus_nor_covers_it() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -827,6 +834,7 @@ fn focusing_an_overlay_under_a_live_modal_leaves_the_keyboard_where_it_is() {
     // this is not the add path declining but `focus_pane` itself
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -885,6 +893,7 @@ fn a_modal_opened_over_a_modal_takes_focus_and_gives_it_back_when_it_closes() {
     // back down to the modal underneath, so a quit-confirmation over an open modal stays usable
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -923,6 +932,7 @@ fn a_modal_opened_over_a_modal_takes_focus_and_gives_it_back_when_it_closes() {
 fn a_modal_is_the_top_of_the_stack_and_not_merely_the_thing_that_outranks_it() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -1850,6 +1860,7 @@ fn a_hidden_overlay_is_drawn_nowhere_but_is_still_here() {
 fn hiding_an_overlay_moves_its_clients_to_the_one_below_it() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -1890,6 +1901,7 @@ fn hiding_an_overlay_moves_its_clients_to_the_one_below_it() {
 fn a_hidden_overlay_may_not_be_focused_until_it_is_shown() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -1929,6 +1941,7 @@ fn focusing_a_hidden_overlay_by_id_reveals_it() {
     // and `Tab::focus_pane_with_id` routes through here
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2020,6 +2033,7 @@ fn a_hidden_overlay_does_not_take_the_mouse_or_the_cells_under_it() {
 fn a_hidden_overlay_reports_itself_suppressed_and_unfocused() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2118,6 +2132,7 @@ fn a_replaced_hidden_overlay_is_still_hidden() {
 fn a_modal_opened_while_an_overlay_is_hidden_still_outranks_it_when_it_comes_back() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2168,6 +2183,7 @@ fn a_modal_opened_while_an_overlay_is_hidden_still_outranks_it_when_it_comes_bac
 fn showing_a_hidden_modal_takes_the_keyboard_back() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2209,6 +2225,7 @@ fn showing_a_hidden_modal_takes_the_keyboard_back() {
 fn a_modal_put_back_locks_the_others_out_and_holds_the_keyboard_itself() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2247,6 +2264,7 @@ fn a_modal_put_back_locks_the_others_out_and_holds_the_keyboard_itself() {
 fn hiding_a_modal_does_not_hand_the_keyboard_to_the_overlay_under_it() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2278,6 +2296,7 @@ fn hiding_a_modal_does_not_hand_the_keyboard_to_the_overlay_under_it() {
 fn hiding_a_modal_over_a_modal_walks_the_keyboard_to_the_modal_below() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2300,10 +2319,12 @@ fn hiding_a_modal_over_a_modal_walks_the_keyboard_to_the_modal_below() {
 fn showing_a_modal_gives_it_to_every_connected_client() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(2));
@@ -2331,6 +2352,7 @@ fn showing_a_modal_gives_it_to_every_connected_client() {
 fn showing_a_hidden_dismissible_overlay_still_leaves_the_keyboard_alone() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2368,6 +2390,7 @@ fn showing_a_hidden_dismissible_overlay_still_leaves_the_keyboard_alone() {
 fn focusing_a_hidden_modal_by_id_reveals_it_and_still_reports_it_is_ours() {
     let mut panes = overlay_panes(80, 20);
     panes
+        .context
         .connected_clients
         .borrow_mut()
         .insert(crate::ClientId::new(1));
@@ -2724,11 +2747,11 @@ fn the_way_back_is_the_rectangle_the_coordinates_always_said() {
     // the no-UI keystroke, whose area is the surface itself, so that growing the surface under
     // it is the whole of the change
     panes.toggle_pane_no_ui_fullscreen(PaneId::Terminal(crate::TerminalId::new(1)));
-    *panes.display_area.borrow_mut() = Size {
+    *panes.context.display_area.borrow_mut() = Size {
         cols: 120,
         rows: 40,
     };
-    *untouched.display_area.borrow_mut() = Size {
+    *untouched.context.display_area.borrow_mut() = Size {
         cols: 120,
         rows: 40,
     };
@@ -3297,8 +3320,8 @@ fn multipane_divider_and_fullscreen_preserve_requested_ratio_through_tiny_surfac
         panes.toggle_pane_fullscreen(children[1]);
         for rows in 0..5 {
             for cols in 0..5 {
-                *panes.display_area.borrow_mut() = Size { rows, cols };
-                *panes.viewport.borrow_mut() = Viewport {
+                *panes.context.display_area.borrow_mut() = Size { rows, cols };
+                *panes.context.viewport.borrow_mut() = Viewport {
                     x: 0,
                     y: 0,
                     rows,
@@ -3313,11 +3336,11 @@ fn multipane_divider_and_fullscreen_preserve_requested_ratio_through_tiny_surfac
                 }
             }
         }
-        *panes.display_area.borrow_mut() = Size {
+        *panes.context.display_area.borrow_mut() = Size {
             rows: 40,
             cols: 120,
         };
-        *panes.viewport.borrow_mut() = Viewport {
+        *panes.context.viewport.borrow_mut() = Viewport {
             x: 0,
             y: 0,
             rows: 40,
@@ -3342,7 +3365,7 @@ fn multipane_transfer_and_replacement_keep_ownership_focus_and_placement() {
     panes.toggle_pane_fullscreen(children[1]);
     let before = panes.multipane_info(&children[0]).unwrap();
     // both clients are still on the source tab, so both keep their half across the move
-    panes.connected_clients.borrow_mut().extend(clients);
+    panes.context.connected_clients.borrow_mut().extend(clients);
     let transfer = panes.take_container(children[1]).unwrap();
     assert!(panes.is_empty());
     let mut destination = overlay_panes(120, 40);
@@ -3380,7 +3403,7 @@ fn removing_a_multipane_member_leaves_its_sibling_alone_in_the_container() {
         let (mut panes, children, _) = composed(MultipaneDirection::LeftRight);
         let kept = children[1 - removed];
         let clients = [ClientId::new(1), ClientId::new(2)];
-        panes.connected_clients.borrow_mut().extend(clients);
+        panes.context.connected_clients.borrow_mut().extend(clients);
         panes.focus_pane(children[removed], clients[0]);
         panes.focus_pane(kept, clients[1]);
         panes.start_seam_drag(children[0], children[1], Position::new(0, 0));
@@ -3415,7 +3438,7 @@ fn removing_a_multipane_member_leaves_its_sibling_alone_in_the_container() {
 fn a_container_taken_after_its_client_left_arrives_unfocused() {
     let (mut panes, children, _) = composed(MultipaneDirection::LeftRight);
     let [stayed, left] = [ClientId::new(1), ClientId::new(2)];
-    panes.connected_clients.borrow_mut().insert(stayed);
+    panes.context.connected_clients.borrow_mut().insert(stayed);
     panes.focus_pane(children[0], stayed);
     panes.focus_pane(children[0], left);
 
@@ -3445,8 +3468,12 @@ fn multipane_renders_each_clients_focused_title_and_keeps_chrome_on_tiny_surface
     let clients = [ClientId::new(1), ClientId::new(2)];
     for direction in [MultipaneDirection::LeftRight, MultipaneDirection::TopBottom] {
         let (mut panes, children, _) = composed(direction);
-        panes.connected_clients.borrow_mut().extend(clients);
-        panes.connected_clients_in_app.borrow_mut().extend(clients);
+        panes.context.connected_clients.borrow_mut().extend(clients);
+        panes
+            .context
+            .connected_clients_in_app
+            .borrow_mut()
+            .extend(clients);
         for ((client, child), title) in clients
             .into_iter()
             .zip(children)
@@ -3484,8 +3511,8 @@ fn multipane_renders_each_clients_focused_title_and_keeps_chrome_on_tiny_surface
         panes.toggle_pane_fullscreen(children[0]);
         for rows in 0..5 {
             for cols in 0..5 {
-                *panes.display_area.borrow_mut() = Size { rows, cols };
-                *panes.viewport.borrow_mut() = Viewport {
+                *panes.context.display_area.borrow_mut() = Size { rows, cols };
+                *panes.context.viewport.borrow_mut() = Viewport {
                     x: 0,
                     y: 0,
                     rows,
@@ -3534,7 +3561,7 @@ fn multipane_modal_focus_is_trapped_at_the_container_boundary() {
         )
         .unwrap();
     let clients = [ClientId::new(1), ClientId::new(2)];
-    panes.connected_clients.borrow_mut().extend(clients);
+    panes.context.connected_clients.borrow_mut().extend(clients);
     for (client, child) in clients.into_iter().zip(children) {
         panes.focus_pane(child, client);
         panes.focus_pane(PaneId::Terminal(TerminalId::new(3)), client);
@@ -3562,7 +3589,7 @@ fn close(panes: &mut OverlayPanes, pane_id: PaneId) {
 fn closing_a_modal_returns_the_keyboard_to_the_multipane_child_it_took_it_from() {
     let (mut panes, children, _) = composed(MultipaneDirection::LeftRight);
     let client = ClientId::new(1);
-    panes.connected_clients.borrow_mut().insert(client);
+    panes.context.connected_clients.borrow_mut().insert(client);
     panes.focus_pane(children[0], client);
     add(&mut panes, 3, OverlayKind::Modal, coordinates("40", "10"));
     let modal = PaneId::Terminal(TerminalId::new(3));
@@ -3584,7 +3611,7 @@ fn closing_a_modal_returns_the_keyboard_to_the_multipane_child_it_took_it_from()
 fn a_modal_opened_while_the_tiled_layer_had_the_keys_leaves_them_there_when_it_closes() {
     let (mut panes, _, _) = composed(MultipaneDirection::LeftRight);
     let client = ClientId::new(1);
-    panes.connected_clients.borrow_mut().insert(client);
+    panes.context.connected_clients.borrow_mut().insert(client);
     add(&mut panes, 3, OverlayKind::Modal, coordinates("40", "10"));
     let modal = PaneId::Terminal(TerminalId::new(3));
     panes.focus_pane(modal, client);
@@ -3601,7 +3628,7 @@ fn a_modal_opened_while_the_tiled_layer_had_the_keys_leaves_them_there_when_it_c
 fn hiding_a_modal_hands_the_keyboard_back_to_the_overlay_it_took_it_from() {
     let mut panes = overlay_panes(80, 20);
     let client = ClientId::new(1);
-    panes.connected_clients.borrow_mut().insert(client);
+    panes.context.connected_clients.borrow_mut().insert(client);
     for id in [1, 2] {
         add(
             &mut panes,
@@ -3631,7 +3658,7 @@ fn a_pane_named_under_a_modal_takes_the_keyboard_when_the_modal_closes() {
     for named_other_half in [true, false] {
         let (mut panes, children, _) = composed(MultipaneDirection::LeftRight);
         let client = ClientId::new(1);
-        panes.connected_clients.borrow_mut().insert(client);
+        panes.context.connected_clients.borrow_mut().insert(client);
         panes.focus_pane(children[0], client);
         add(&mut panes, 3, OverlayKind::Modal, coordinates("40", "10"));
         let modal = PaneId::Terminal(TerminalId::new(3));
@@ -3662,7 +3689,7 @@ fn a_pane_named_under_a_modal_takes_the_keyboard_when_the_modal_closes() {
 fn a_way_back_does_not_reach_past_a_modal_still_on_screen() {
     let mut panes = overlay_panes(80, 20);
     let client = ClientId::new(1);
-    panes.connected_clients.borrow_mut().insert(client);
+    panes.context.connected_clients.borrow_mut().insert(client);
     add(
         &mut panes,
         1,

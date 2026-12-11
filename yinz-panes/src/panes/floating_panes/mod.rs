@@ -1,11 +1,9 @@
 pub mod floating_pane_grid;
 use yinz_types::data::PaneInfo;
 use yinz_types::geometry::{Direction, FloatingPaneCoordinates, ResizeStrategy};
-use yinz_types::multiplayer::AttachedClients;
 use yinz_types::position::Position;
 
 use crate::pane::{pane_info_for_pane, Pane};
-use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::resize_pty;
 use crate::ui::damage::CellRect;
 use floating_pane_grid::{geom_moved_within, FloatingPaneGrid};
@@ -13,9 +11,8 @@ use floating_pane_grid::{geom_moved_within, FloatingPaneGrid};
 use crate::{
     os_input_output::ServerOsApi,
     output::{FloatingPanesStack, Output},
-    panes::{ActivePanes, PaneId},
+    panes::{ActivePanes, PaneCollection, PaneId, PaneManagerContext},
     plugins::PluginInstruction,
-    thread_bus::ThreadSenders,
     ui::pane_contents_and_ui::PaneContentsAndUi,
     ClientId,
 };
@@ -25,12 +22,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::pane_size::{Dimension, Offset, PaneGeom, Size, SizeInPixels, Viewport};
-use yinz_types::style::{Style, Styling};
+use yinz_types::pane_size::{Dimension, Offset, PaneGeom, Size, Viewport};
 use {
-    yinz_types::data::ModeInfo, yinz_types::input::command::RunCommand,
-    yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Run,
-    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::options::PaneFrameStyle,
+    yinz_types::input::command::RunCommand, yinz_types::input::layout::FloatingPaneLayout,
+    yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
+    yinz_types::input::options::PaneFrameStyle,
 };
 
 const RESIZE_INCREMENT_WIDTH: usize = 5;
@@ -47,15 +43,7 @@ pub fn geom_is_outside_viewport(geom: &PaneGeom, viewport: &Viewport) -> bool {
 
 pub struct FloatingPanes {
     panes: BTreeMap<PaneId, Box<dyn Pane>>,
-    display_area: Rc<RefCell<Size>>,
-    viewport: Rc<RefCell<Viewport>>,
-    connected_clients: Rc<RefCell<HashSet<ClientId>>>,
-    connected_clients_in_app: Rc<RefCell<AttachedClients>>,
-    mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
-    character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-    default_mode_info: ModeInfo,
-    style: Style,
-    session_is_mirrored: bool,
+    context: PaneManagerContext,
     desired_pane_positions: HashMap<PaneId, PaneGeom>, // this represents the positions of panes the user moved with intention, rather than by resizing the terminal window
     width_anchored_panes: HashSet<PaneId>,
     z_indices: Vec<PaneId>,
@@ -64,53 +52,46 @@ pub struct FloatingPanes {
     pane_being_moved_with_mouse: Option<(PaneId, Position, Position)>, // (pane-id,
     // initial_position,
     // last_position)
-    senders: ThreadSenders,
     window_title: Option<String>,
-    dimmed_clients: HashSet<ClientId>,
     fullscreen_covers_ui: Rc<RefCell<bool>>,
     fullscreen_pane_id: Option<PaneId>,
     floating_fullscreen_covers_ui: bool,
     pane_frame_style: PaneFrameStyle,
 }
 
+impl PaneCollection for FloatingPanes {
+    fn context_mut(&mut self) -> &mut PaneManagerContext {
+        &mut self.context
+    }
+    fn for_each_pane_mut(&mut self, f: &mut dyn FnMut(&mut dyn Pane)) {
+        for pane in self.panes.values_mut() {
+            f(pane.as_mut());
+        }
+    }
+    fn force_render_all(&mut self) {
+        self.set_force_render();
+    }
+}
+
 #[allow(clippy::borrowed_box)]
 #[allow(clippy::too_many_arguments)]
 impl FloatingPanes {
     pub fn new(
-        display_area: Rc<RefCell<Size>>,
-        viewport: Rc<RefCell<Viewport>>,
-        connected_clients: Rc<RefCell<HashSet<ClientId>>>,
-        connected_clients_in_app: Rc<RefCell<AttachedClients>>,
-        mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
-        character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
+        context: PaneManagerContext,
         fullscreen_covers_ui: Rc<RefCell<bool>>,
         pane_frame_style: PaneFrameStyle,
-        session_is_mirrored: bool,
-        default_mode_info: ModeInfo,
-        style: Style,
         os_input: Box<dyn ServerOsApi>,
-        senders: ThreadSenders,
     ) -> Self {
         FloatingPanes {
             panes: BTreeMap::new(),
-            display_area,
-            viewport,
-            connected_clients,
-            connected_clients_in_app,
-            mode_info,
-            character_cell_size,
-            session_is_mirrored,
-            default_mode_info,
-            style,
+            context,
             desired_pane_positions: HashMap::new(),
             width_anchored_panes: HashSet::new(),
             z_indices: vec![],
             show_panes: false,
             active_panes: ActivePanes::new(&os_input),
             pane_being_moved_with_mouse: None,
-            senders,
             window_title: None,
-            dimmed_clients: HashSet::new(),
             fullscreen_covers_ui,
             fullscreen_pane_id: None,
             floating_fullscreen_covers_ui: false,
@@ -141,14 +122,6 @@ impl FloatingPanes {
         {
             let _ = self.set_pane_frames();
         }
-    }
-    pub fn set_client_dimmed(&mut self, client_id: ClientId, dimmed: bool) {
-        if dimmed {
-            self.dimmed_clients.insert(client_id);
-        } else {
-            self.dimmed_clients.remove(&client_id);
-        }
-        self.set_force_render();
     }
     /// The panes making up the occlusion stack, bottom-most first.
     ///
@@ -216,7 +189,7 @@ impl FloatingPanes {
     /// `restore_geoms_outside_viewport`.
     /// Each entry keeps the requested geometry and the displayed geometry, respectively.
     pub fn geoms_outside_viewport(&self) -> HashMap<PaneId, (PaneGeom, PaneGeom)> {
-        let viewport = *self.viewport.borrow();
+        let viewport = *self.context.viewport.borrow();
         self.panes
             .iter()
             .filter_map(|(pane_id, pane)| {
@@ -266,7 +239,7 @@ impl FloatingPanes {
     /// chrome above or below it. Nothing but this tab paints those cells, so a client that stops
     /// looking at this tab has to be handed a repaint of what is underneath.
     pub fn has_panes_outside_viewport(&self) -> bool {
-        let viewport = *self.viewport.borrow();
+        let viewport = *self.context.viewport.borrow();
         self.stack_layer_ids().iter().any(|pane_id| {
             self.panes
                 .get(pane_id)
@@ -301,13 +274,19 @@ impl FloatingPanes {
     pub fn add_pane(&mut self, pane_id: PaneId, mut pane: Box<dyn Pane>) {
         if pane.is_setup_wizard() {
             pane.set_geom(setup_wizard_geom(
-                *self.viewport.borrow(),
+                *self.context.viewport.borrow(),
                 pane.position_and_size(),
             ));
             // Layout creation may have notified the plugin before this placement
             // enlarged the pane. Its renderer must receive the final content size,
             // not keep laying out a small frame in the new pane's top-left corner.
-            resize_pty!(pane, os_api, self.senders, self.character_cell_size).non_fatal();
+            resize_pty!(
+                pane,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .non_fatal();
         }
         self.desired_pane_positions
             .insert(pane_id, pane.position_and_size());
@@ -447,10 +426,10 @@ impl FloatingPanes {
         self.show_panes = should_show_floating_panes;
         if should_show_floating_panes {
             self.active_panes
-                .focus_all_panes(&self.panes, &self.connected_clients.borrow());
+                .focus_all_panes(&self.panes, &self.context.connected_clients.borrow());
         } else {
             self.active_panes
-                .unfocus_all_panes(&self.panes, &self.connected_clients.borrow());
+                .unfocus_all_panes(&self.panes, &self.context.connected_clients.borrow());
         }
     }
     /// Which clients have this pane focused. Needed when a pane leaves this collection for
@@ -475,8 +454,8 @@ impl FloatingPanes {
         self.panes.contains_key(pane_id)
     }
     pub fn find_room_for_new_pane(&mut self) -> Option<PaneGeom> {
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -507,7 +486,7 @@ impl FloatingPanes {
             .map(|pane| pane.position_and_size())
             .collect();
         Self::position_layout_in_viewport(
-            *self.viewport.borrow(),
+            *self.context.viewport.borrow(),
             floating_pane_layout,
             &pane_geoms,
         )
@@ -625,8 +604,13 @@ impl FloatingPanes {
             if no_ui_fullscreen_pane_id == Some(pane.pid()) {
                 pane.invalidate_all_frames();
                 pane.set_content_offset(Offset::default());
-                resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                    .with_context(|| err_context(&pane.pid()))?;
+                resize_pty!(
+                    pane,
+                    os_api,
+                    self.context.senders,
+                    self.context.character_cell_size
+                )
+                .with_context(|| err_context(&pane.pid()))?;
                 continue;
             }
             if regular_fullscreen_pane_id == Some(pane.pid()) {
@@ -643,8 +627,13 @@ impl FloatingPanes {
                     pane.invalidate_all_frames();
                     pane.set_content_offset(Offset::default());
                 }
-                resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                    .with_context(|| err_context(&pane.pid()))?;
+                resize_pty!(
+                    pane,
+                    os_api,
+                    self.context.senders,
+                    self.context.character_cell_size
+                )
+                .with_context(|| err_context(&pane.pid()))?;
                 continue;
             }
             // floating panes should always have a frame unless explicitly set otherwise
@@ -654,8 +643,13 @@ impl FloatingPanes {
             } else {
                 pane.set_content_offset(Offset::default());
             }
-            resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                .with_context(|| err_context(&pane.pid()))?;
+            resize_pty!(
+                pane,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .with_context(|| err_context(&pane.pid()))?;
         }
         Ok(())
     }
@@ -673,7 +667,13 @@ impl FloatingPanes {
         let err_context = || "failed to render output";
         let connected_clients: Vec<ClientId> = match client_id_override {
             Some(client_id) => vec![client_id],
-            None => self.connected_clients.borrow().iter().copied().collect(),
+            None => self
+                .context
+                .connected_clients
+                .borrow()
+                .iter()
+                .copied()
+                .collect(),
         };
         let active_panes = if self.all_panes_are_visible() {
             self.active_panes.clone_active_panes()
@@ -739,8 +739,8 @@ impl FloatingPanes {
                 .position(|id| id == *kind)
                 .map(|index| index + 1);
             let mut active_panes = active_panes.clone();
-            let multiplayer = self.connected_clients_in_app.borrow().snapshot();
-            active_panes.retain(|c_id, _| self.connected_clients.borrow().contains(c_id));
+            let multiplayer = self.context.connected_clients_in_app.borrow().snapshot();
+            active_panes.retain(|c_id, _| self.context.connected_clients.borrow().contains(c_id));
             let pane_is_selectable = pane.selectable();
             let show_help_text = active_panes.iter().any(|(client_id, pane_id)| {
                 pane_id == &pane.pid() && help_text_visible.get(client_id).copied().unwrap_or(false)
@@ -765,7 +765,7 @@ impl FloatingPanes {
             let mut pane_contents_and_ui = PaneContentsAndUi::new(
                 pane,
                 output,
-                self.style,
+                self.context.style,
                 &active_panes,
                 multiplayer,
                 z_index,
@@ -777,7 +777,7 @@ impl FloatingPanes {
                 show_help_text,
                 false,
                 mouse_scroll_resize,
-                self.dimmed_clients.clone(),
+                self.context.dimmed_clients.clone(),
             );
             // Keep the normal frame below stack entries even when their cached rows do not draw.
             pane_contents_and_ui
@@ -790,8 +790,10 @@ impl FloatingPanes {
                         .get(client_id)
                         .is_some_and(|panes| panes.contains(kind)),
                 );
-                let mode_info = self.mode_info.borrow();
-                let client_mode_info = mode_info.get(client_id).unwrap_or(&self.default_mode_info);
+                let mode_info = self.context.mode_info.borrow();
+                let client_mode_info = mode_info
+                    .get(client_id)
+                    .unwrap_or(&self.context.default_mode_info);
                 let client_mode = client_mode_info.mode;
                 let is_floating = true;
                 let skip_frame = no_ui_fullscreen
@@ -803,7 +805,7 @@ impl FloatingPanes {
                         .render_pane_frame(
                             *client_id,
                             client_mode,
-                            self.session_is_mirrored,
+                            self.context.session_is_mirrored,
                             is_floating,
                             pane_is_selectable,
                             // a floating pane always offers the pin toggle and the scroll
@@ -822,11 +824,11 @@ impl FloatingPanes {
                             *client_id,
                             client_mode,
                             if no_ui_fullscreen {
-                                (*self.display_area.borrow()).into()
+                                (*self.context.display_area.borrow()).into()
                             } else {
-                                *self.viewport.borrow()
+                                *self.context.viewport.borrow()
                             },
-                            self.session_is_mirrored,
+                            self.context.session_is_mirrored,
                         )
                         .with_context(err_context)?;
                 }
@@ -885,8 +887,8 @@ impl FloatingPanes {
                 .get(id)
                 .is_some_and(|pane| !pane.is_setup_wizard())
         });
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -917,8 +919,13 @@ impl FloatingPanes {
     pub fn resize_pty_all_panes(&mut self, _os_api: &mut Box<dyn ServerOsApi>) -> Result<()> {
         for pane in self.panes.values_mut() {
             pane.character_cell_size_possibly_changed();
-            resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                .with_context(|| format!("failed to resize PTY in pane {:?}", pane.pid()))?;
+            resize_pty!(
+                pane,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .with_context(|| format!("failed to resize PTY in pane {:?}", pane.pid()))?;
         }
         Ok(())
     }
@@ -944,8 +951,8 @@ impl FloatingPanes {
     ) -> Result<bool> {
         // true => successfully resized
         let err_context = || format!("Failed to resize pane with id: {:?}", pane_id);
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -961,8 +968,13 @@ impl FloatingPanes {
             .with_context(err_context)?;
 
         for pane in self.panes.values_mut() {
-            resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                .with_context(err_context)?;
+            resize_pty!(
+                pane,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .with_context(err_context)?;
         }
         self.set_force_render();
         Ok(true)
@@ -975,8 +987,8 @@ impl FloatingPanes {
         change_by: (usize, usize),
     ) -> Result<()> {
         let err_context = || format!("Failed to resize pane {:?} with strategies", pane_id);
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -992,8 +1004,13 @@ impl FloatingPanes {
         }
 
         for pane in self.panes.values_mut() {
-            resize_pty!(pane, os_api, self.senders, self.character_cell_size)
-                .with_context(err_context)?;
+            resize_pty!(
+                pane,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .with_context(err_context)?;
         }
         self.set_force_render();
         Ok(())
@@ -1047,8 +1064,8 @@ impl FloatingPanes {
             return ret;
         }
 
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let updated_active_pane = {
             let rendered_pane_ids = self.rendered_pane_ids();
             let floating_pane_grid = FloatingPaneGrid::new(
@@ -1125,8 +1142,8 @@ impl FloatingPanes {
             self.reenter_fullscreen_on_active_pane(client_id, previous_pane, covers_ui);
             return;
         }
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let rendered_pane_ids = self.rendered_pane_ids();
         let floating_pane_grid = FloatingPaneGrid::new(
             self.panes
@@ -1150,8 +1167,8 @@ impl FloatingPanes {
         if !self.panes.contains_key(&pane_id) {
             return None;
         }
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let rendered_pane_ids = self.rendered_pane_ids();
         let floating_pane_grid = FloatingPaneGrid::new(
             self.panes
@@ -1233,7 +1250,7 @@ impl FloatingPanes {
         if self.fullscreen_pane_id.is_some() {
             return;
         }
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         let viewport = self.move_surface();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
@@ -1249,7 +1266,7 @@ impl FloatingPanes {
         if self.fullscreen_pane_id.is_some() {
             return;
         }
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         let viewport = self.move_surface();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
@@ -1265,7 +1282,7 @@ impl FloatingPanes {
         if self.fullscreen_pane_id.is_some() {
             return;
         }
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         let viewport = self.move_surface();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
@@ -1281,7 +1298,7 @@ impl FloatingPanes {
         if self.fullscreen_pane_id.is_some() {
             return;
         }
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         let viewport = self.move_surface();
         let mut floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
@@ -1301,8 +1318,8 @@ impl FloatingPanes {
             let pane_grid = FloatingPaneGrid::new(
                 &mut self.panes,
                 &mut self.desired_pane_positions,
-                *self.display_area.borrow(),
-                *self.viewport.borrow(),
+                *self.context.display_area.borrow(),
+                *self.context.viewport.borrow(),
             );
             if search_backwards {
                 pane_grid.previous_selectable_pane_id(&pane_id)
@@ -1414,7 +1431,7 @@ impl FloatingPanes {
     /// should open between the tab bar and the status bar - but once it exists, dragging it is
     /// direct manipulation and the viewport's edge is not a wall.
     fn move_surface(&self) -> Viewport {
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         Viewport {
             x: 0,
             y: 0,
@@ -1425,7 +1442,7 @@ impl FloatingPanes {
 
     /// Where a floating pane's coordinates are resolved: the tab's own viewport.
     fn placement_space(&self) -> Viewport {
-        *self.viewport.borrow()
+        *self.context.viewport.borrow()
     }
     pub fn move_clients_out_of_pane(&mut self, pane_id: PaneId) {
         let active_panes: Vec<(ClientId, PaneId)> = self
@@ -1475,8 +1492,13 @@ impl FloatingPanes {
         if !self.pane_is_selectable(&pane_id) {
             return;
         }
-        let connected_clients: Vec<ClientId> =
-            self.connected_clients.borrow().iter().copied().collect();
+        let connected_clients: Vec<ClientId> = self
+            .context
+            .connected_clients
+            .borrow()
+            .iter()
+            .copied()
+            .collect();
         for client_id in connected_clients {
             self.active_panes.insert(client_id, pane_id, &self.panes);
         }
@@ -1517,10 +1539,10 @@ impl FloatingPanes {
             return;
         }
         if covers_ui {
-            let display_area = { *self.display_area.borrow() };
+            let display_area = { *self.context.display_area.borrow() };
             self.expand_pane_over_area(pane_id, 0, 0, display_area.rows, display_area.cols);
         } else {
-            let viewport = { *self.viewport.borrow() };
+            let viewport = { *self.context.viewport.borrow() };
             self.expand_pane_over_area(
                 pane_id,
                 viewport.x,
@@ -1547,7 +1569,13 @@ impl FloatingPanes {
             }
         }
         if let Some(pane) = self.panes.get_mut(&pane_id) {
-            resize_pty!(pane, os_api, self.senders, self.character_cell_size).non_fatal();
+            resize_pty!(
+                pane,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .non_fatal();
         }
         self.fullscreen_pane_id = Some(pane_id);
         self.floating_fullscreen_covers_ui = covers_ui;
@@ -1564,7 +1592,13 @@ impl FloatingPanes {
                 } else {
                     pane.set_content_offset(Offset::default());
                 }
-                resize_pty!(pane, os_api, self.senders, self.character_cell_size).non_fatal();
+                resize_pty!(
+                    pane,
+                    os_api,
+                    self.context.senders,
+                    self.context.character_cell_size
+                )
+                .non_fatal();
             }
             self.floating_fullscreen_covers_ui = false;
             self.set_force_render();
@@ -1640,7 +1674,7 @@ impl FloatingPanes {
     }
     pub fn focus_pane_for_joining_client(&mut self, client_id: ClientId) {
         let focused_by_others = {
-            let connected_clients = self.connected_clients.borrow();
+            let connected_clients = self.context.connected_clients.borrow();
             self.active_panes
                 .iter()
                 .filter(|(id, _)| **id != client_id && connected_clients.contains(id))
@@ -1740,7 +1774,7 @@ impl FloatingPanes {
     }
     pub fn move_pane_to_position(&mut self, click_position: &Position) -> bool {
         // true => changed position
-        let display_area = *self.display_area.borrow();
+        let display_area = *self.context.display_area.borrow();
         let viewport = self.move_surface();
         let Some((pane_id, _initial_position, previous_position)) =
             self.pane_being_moved_with_mouse
@@ -1809,6 +1843,9 @@ impl FloatingPanes {
     pub fn get_panes(&self) -> impl Iterator<Item = (&PaneId, &Box<dyn Pane>)> {
         self.panes.iter()
     }
+    pub fn get_panes_mut(&mut self) -> impl Iterator<Item = (&PaneId, &mut Box<dyn Pane>)> {
+        self.panes.iter_mut()
+    }
     pub fn visible_panes_count(&self) -> usize {
         self.panes.len()
     }
@@ -1836,7 +1873,7 @@ impl FloatingPanes {
     }
     pub fn reapply_pane_focus(&mut self) {
         let focused_by_connected_client = {
-            let connected_clients = self.connected_clients.borrow();
+            let connected_clients = self.context.connected_clients.borrow();
             self.active_panes
                 .iter()
                 .filter(|(id, _)| connected_clients.contains(id))
@@ -1876,7 +1913,13 @@ impl FloatingPanes {
             if let Some(geom) = prev_geom_override {
                 new_position.set_geom_override(geom);
             }
-            resize_pty!(new_position, os_api, self.senders, self.character_cell_size).non_fatal();
+            resize_pty!(
+                new_position,
+                os_api,
+                self.context.senders,
+                self.context.character_cell_size
+            )
+            .non_fatal();
             new_position.set_should_render(true);
 
             let Some(current_position) = self.panes.get_mut(&active_pane_id) else {
@@ -1890,8 +1933,8 @@ impl FloatingPanes {
             resize_pty!(
                 current_position,
                 os_api,
-                self.senders,
-                self.character_cell_size
+                self.context.senders,
+                self.context.character_cell_size
             )
             .non_fatal();
             current_position.set_should_render(true);
@@ -1941,83 +1984,9 @@ impl FloatingPanes {
             },
         }
     }
-    pub fn update_agent_theme_mapping(
-        &mut self,
-        mapping: yinz_types::agent::theme::AgentThemeMapping,
-    ) {
-        self.style.agent_theme_mapping = mapping;
-        for pane in self.panes.values_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_agent_theme_mapping(mapping);
-            }
-        }
-    }
-    pub fn update_application_baseline(
-        &mut self,
-        baseline: yinz_types::style::ApplicationBaseline,
-    ) {
-        self.style.application = baseline;
-        for pane in self.panes.values_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_application_baseline(baseline);
-            }
-        }
-    }
-    pub fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
-        self.style.terminal = theme;
-        for pane in self.panes.values_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_terminal_theme(theme);
-            }
-        }
-    }
-    pub fn update_pane_themes(&mut self, theme: Styling) {
-        self.style.colors = theme;
-        for pane in self.panes.values_mut() {
-            pane.update_theme(theme);
-        }
-    }
-    pub fn update_pane_arrow_fonts(&mut self, should_support_arrow_fonts: bool) {
-        for pane in self.panes.values_mut() {
-            pane.update_arrow_fonts(should_support_arrow_fonts);
-        }
-    }
-    pub fn update_pane_render_options(&mut self, styled_underlines: bool, osc8_hyperlinks: bool) {
-        for pane in self.panes.values_mut() {
-            pane.update_render_options(styled_underlines, osc8_hyperlinks);
-        }
-    }
-    pub fn update_pane_kitty_keyboard_protocol_disabled(&mut self, disabled: bool) {
-        for pane in self.panes.values_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_kitty_keyboard_protocol_disabled(disabled);
-            }
-        }
-    }
-    pub fn set_session_is_mirrored(&mut self, session_is_mirrored: bool) {
-        self.session_is_mirrored = session_is_mirrored;
-    }
-    pub fn update_pane_kitty_host_support(&mut self, supported: KittyHostSupport) {
-        for pane in self.panes.values_mut() {
-            pane.update_kitty_host_support(supported);
-        }
-    }
-    pub fn update_pane_sixel_host_support(&mut self, supported: bool) {
-        for pane in self.panes.values_mut() {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_sixel_host_support(supported);
-            }
-        }
-    }
-    pub fn update_pane_rounded_corners(&mut self, rounded_corners: bool) {
-        self.style.rounded_corners = rounded_corners;
-        for pane in self.panes.values_mut() {
-            pane.update_rounded_corners(rounded_corners);
-        }
-    }
     pub fn next_selectable_pane_id_above(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -2027,8 +1996,8 @@ impl FloatingPanes {
         floating_pane_grid.next_selectable_pane_id_above(pane_id)
     }
     pub fn next_selectable_pane_id_below(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -2038,8 +2007,8 @@ impl FloatingPanes {
         floating_pane_grid.next_selectable_pane_id_below(pane_id)
     }
     pub fn next_selectable_pane_id_to_the_left(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,
@@ -2049,8 +2018,8 @@ impl FloatingPanes {
         floating_pane_grid.next_selectable_pane_id_to_the_left(pane_id)
     }
     pub fn next_selectable_pane_id_to_the_right(&mut self, pane_id: &PaneId) -> Option<PaneId> {
-        let display_area = *self.display_area.borrow();
-        let viewport = *self.viewport.borrow();
+        let display_area = *self.context.display_area.borrow();
+        let viewport = *self.context.viewport.borrow();
         let floating_pane_grid = FloatingPaneGrid::new(
             &mut self.panes,
             &mut self.desired_pane_positions,

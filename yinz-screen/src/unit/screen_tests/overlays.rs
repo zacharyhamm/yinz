@@ -9,6 +9,7 @@ const TERMINAL_4: yinz_types::internal_ids::TerminalId =
 
 use super::*;
 use crate::panes::OverlayCarry;
+use crate::panes::PaneEnvironment;
 use std::collections::BTreeMap;
 use yinz_types::geometry::{Resize, ResizeStrategy};
 use yinz_types::internal_ids::PluginId;
@@ -195,18 +196,12 @@ fn an_overlay_that_awaits_placement_is_not_painted_until_it_is_placed() {
                 channels::unbounded::<(PluginInstruction, ErrorContext)>();
             SenderWithContext::new(plugin_tx)
         });
-    let pane = PaneFactory::plugin(
+    let pane = Box::new(PluginPane::new(
         crate::PluginId::new(9),
         Default::default(),
         plugin_sender,
         "popup".to_owned(),
         "popup".to_owned(),
-        screen.core.sixel_image_store.clone(),
-        screen.core.kitty_image_store.clone(),
-        screen.core.terminal_emulator_colors.clone(),
-        screen.core.terminal_emulator_color_codes.clone(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        screen.core.character_cell_size.clone(),
         screen
             .core
             .connected_clients
@@ -216,10 +211,18 @@ fn an_overlay_that_awaits_placement_is_not_painted_until_it_is_placed() {
             .collect(),
         screen.core.style,
         Some(Run::Plugin(run_plugin)),
-        screen.core.debug,
-        screen.core.arrow_fonts,
-        screen.core.styled_underlines,
-    );
+        &PaneEnvironment {
+            character_cell_size: screen.core.character_cell_size.clone(),
+            sixel_image_store: screen.core.sixel_image_store.clone(),
+            kitty_image_store: screen.core.kitty_image_store.clone(),
+            terminal_emulator_colors: screen.core.terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: screen.core.terminal_emulator_color_codes.clone(),
+            debug: screen.core.debug,
+            arrow_fonts: screen.core.arrow_fonts,
+            styled_underlines: screen.core.styled_underlines,
+            ..PaneEnvironment::default()
+        },
+    ));
     let pane_id = PaneId::Plugin(crate::PluginId::new(9));
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).expect("TEST");
     // the door `LaunchOrFocusPlugin { floating true; overlay true }` comes in by: overlay-ness is
@@ -646,18 +649,12 @@ pub(super) fn open_overlay_plugin(
                 channels::unbounded::<(PluginInstruction, ErrorContext)>();
             SenderWithContext::new(plugin_tx)
         });
-    let popup = PaneFactory::plugin(
+    let popup = Box::new(PluginPane::new(
         plugin_id,
         Default::default(),
         plugin_sender,
         "popup".to_owned(),
         "popup".to_owned(),
-        screen.core.sixel_image_store.clone(),
-        screen.core.kitty_image_store.clone(),
-        screen.core.terminal_emulator_colors.clone(),
-        screen.core.terminal_emulator_color_codes.clone(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        screen.core.character_cell_size.clone(),
         screen
             .core
             .connected_clients
@@ -667,10 +664,18 @@ pub(super) fn open_overlay_plugin(
             .collect(),
         screen.core.style,
         Some(Run::Plugin(run_plugin.clone())),
-        screen.core.debug,
-        screen.core.arrow_fonts,
-        screen.core.styled_underlines,
-    );
+        &PaneEnvironment {
+            character_cell_size: screen.core.character_cell_size.clone(),
+            sixel_image_store: screen.core.sixel_image_store.clone(),
+            kitty_image_store: screen.core.kitty_image_store.clone(),
+            terminal_emulator_colors: screen.core.terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: screen.core.terminal_emulator_color_codes.clone(),
+            debug: screen.core.debug,
+            arrow_fonts: screen.core.arrow_fonts,
+            styled_underlines: screen.core.styled_underlines,
+            ..PaneEnvironment::default()
+        },
+    ));
     let popup_id = PaneId::Plugin(plugin_id);
     let tab = screen.core.tabs.get_mut(&tab_id).expect("TEST");
     tab.show_floating_panes();
@@ -940,18 +945,12 @@ fn add_modal_plugin_overlay(
                 channels::unbounded::<(PluginInstruction, ErrorContext)>();
             SenderWithContext::new(plugin_tx)
         });
-    let modal = PaneFactory::plugin(
+    let modal = Box::new(PluginPane::new(
         plugin_id,
         Default::default(),
         plugin_sender,
         "modal".to_owned(),
         "modal".to_owned(),
-        screen.core.sixel_image_store.clone(),
-        screen.core.kitty_image_store.clone(),
-        screen.core.terminal_emulator_colors.clone(),
-        screen.core.terminal_emulator_color_codes.clone(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        screen.core.character_cell_size.clone(),
         screen
             .core
             .connected_clients
@@ -961,10 +960,18 @@ fn add_modal_plugin_overlay(
             .collect(),
         screen.core.style,
         Some(Run::Plugin(run_plugin)),
-        screen.core.debug,
-        screen.core.arrow_fonts,
-        screen.core.styled_underlines,
-    );
+        &PaneEnvironment {
+            character_cell_size: screen.core.character_cell_size.clone(),
+            sixel_image_store: screen.core.sixel_image_store.clone(),
+            kitty_image_store: screen.core.kitty_image_store.clone(),
+            terminal_emulator_colors: screen.core.terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: screen.core.terminal_emulator_color_codes.clone(),
+            debug: screen.core.debug,
+            arrow_fonts: screen.core.arrow_fonts,
+            styled_underlines: screen.core.styled_underlines,
+            ..PaneEnvironment::default()
+        },
+    ));
     let modal_id = PaneId::Plugin(plugin_id);
     let tab = screen.get_active_tab_mut(crate::ClientId::new(1)).unwrap();
     tab.add_floating_pane(
@@ -5362,18 +5369,12 @@ fn overlay_permission_prompts_restore_visibility_and_preserve_placement() {
                 new_tab(&mut screen, 1, TabId::new(0));
                 let pid = PluginId::new(9);
                 let pane_id = PaneId::Plugin(pid);
-                let pane = PaneFactory::plugin(
+                let pane = Box::new(PluginPane::new(
                     pid,
                     Default::default(),
                     plugin_sender,
                     "overlay".to_owned(),
                     "overlay".to_owned(),
-                    screen.core.sixel_image_store.clone(),
-                    screen.core.kitty_image_store.clone(),
-                    screen.core.terminal_emulator_colors.clone(),
-                    screen.core.terminal_emulator_color_codes.clone(),
-                    Rc::new(RefCell::new(LinkHandler::new())),
-                    screen.core.character_cell_size.clone(),
                     screen
                         .core
                         .connected_clients
@@ -5383,10 +5384,21 @@ fn overlay_permission_prompts_restore_visibility_and_preserve_placement() {
                         .collect(),
                     screen.core.style,
                     None,
-                    screen.core.debug,
-                    screen.core.arrow_fonts,
-                    screen.core.styled_underlines,
-                );
+                    &PaneEnvironment {
+                        character_cell_size: screen.core.character_cell_size.clone(),
+                        sixel_image_store: screen.core.sixel_image_store.clone(),
+                        kitty_image_store: screen.core.kitty_image_store.clone(),
+                        terminal_emulator_colors: screen.core.terminal_emulator_colors.clone(),
+                        terminal_emulator_color_codes: screen
+                            .core
+                            .terminal_emulator_color_codes
+                            .clone(),
+                        debug: screen.core.debug,
+                        arrow_fonts: screen.core.arrow_fonts,
+                        styled_underlines: screen.core.styled_underlines,
+                        ..PaneEnvironment::default()
+                    },
+                ));
                 let coordinates = FloatingPaneCoordinates {
                     height: Some(PercentOrFixed::Fixed(12)),
                     ..overlay_coordinates()
@@ -5543,18 +5555,12 @@ fn an_overlay_in_a_background_tab_is_still_a_broadcast_target() {
                 channels::unbounded::<(PluginInstruction, ErrorContext)>();
             SenderWithContext::new(plugin_tx)
         });
-    let overlay = PaneFactory::plugin(
+    let overlay = Box::new(PluginPane::new(
         crate::PluginId::new(9),
         Default::default(),
         plugin_sender,
         "overlay".to_owned(),
         "overlay".to_owned(),
-        screen.core.sixel_image_store.clone(),
-        screen.core.kitty_image_store.clone(),
-        screen.core.terminal_emulator_colors.clone(),
-        screen.core.terminal_emulator_color_codes.clone(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        screen.core.character_cell_size.clone(),
         screen
             .core
             .connected_clients
@@ -5564,10 +5570,18 @@ fn an_overlay_in_a_background_tab_is_still_a_broadcast_target() {
             .collect(),
         screen.core.style,
         None,
-        screen.core.debug,
-        screen.core.arrow_fonts,
-        screen.core.styled_underlines,
-    );
+        &PaneEnvironment {
+            character_cell_size: screen.core.character_cell_size.clone(),
+            sixel_image_store: screen.core.sixel_image_store.clone(),
+            kitty_image_store: screen.core.kitty_image_store.clone(),
+            terminal_emulator_colors: screen.core.terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: screen.core.terminal_emulator_color_codes.clone(),
+            debug: screen.core.debug,
+            arrow_fonts: screen.core.arrow_fonts,
+            styled_underlines: screen.core.styled_underlines,
+            ..PaneEnvironment::default()
+        },
+    ));
     screen
         .core
         .tabs

@@ -13,7 +13,7 @@ use crate::{
     panes::kitty_graphics::KittyImageStore,
     panes::sixel::SixelImageStore,
     panes::{FloatingPanes, TiledPanes},
-    panes::{LinkHandler, PaneId, PluginPane, TerminalPane},
+    panes::{PaneEnvironment, PaneId, PluginPane, TerminalPane},
     plugins::PluginInstruction,
     pty::PtyInstruction,
     thread_bus::ThreadSenders,
@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use yinz_types::pane_size::{PaneGeom, Size, SizeInPixels, Viewport};
-use yinz_types::style::{Palette, Style};
+use yinz_types::style::Style;
 use {
     yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Run,
     yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::layout::TiledPaneLayout,
@@ -33,12 +33,6 @@ use {
 pub struct LayoutApplier<'a> {
     viewport: Rc<RefCell<Viewport>>, // includes all non-UI panes
     senders: ThreadSenders,
-    sixel_image_store: Rc<RefCell<SixelImageStore>>,
-    kitty_image_store: Rc<RefCell<KittyImageStore>>,
-    link_handler: Rc<RefCell<LinkHandler>>,
-    terminal_emulator_colors: Rc<RefCell<Palette>>,
-    terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
-    character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     connected_clients: Rc<RefCell<AttachedClients>>,
     style: Style,
     display_area: Rc<RefCell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
@@ -47,11 +41,7 @@ pub struct LayoutApplier<'a> {
     pane_frame_style: PaneFrameStyle,
     focus_pane_id: &'a mut Option<PaneId>,
     os_api: Box<dyn ServerOsApi>,
-    debug: bool,
-    arrow_fonts: bool,
-    styled_underlines: bool,
-    osc8_hyperlinks: bool,
-    explicitly_disable_kitty_keyboard_protocol: bool,
+    environment: PaneEnvironment,
     blocking_terminal: Option<(TerminalId, NotificationEnd)>,
 }
 
@@ -221,12 +211,6 @@ impl<'a> LayoutApplier<'a> {
     pub fn new(
         viewport: &Rc<RefCell<Viewport>>,
         senders: &ThreadSenders,
-        sixel_image_store: &Rc<RefCell<SixelImageStore>>,
-        kitty_image_store: &Rc<RefCell<KittyImageStore>>,
-        link_handler: &Rc<RefCell<LinkHandler>>,
-        terminal_emulator_colors: &Rc<RefCell<Palette>>,
-        terminal_emulator_color_codes: &Rc<RefCell<HashMap<usize, String>>>,
-        character_cell_size: &Rc<RefCell<Option<SizeInPixels>>>,
         connected_clients: &Rc<RefCell<AttachedClients>>,
         style: &Style,
         display_area: &Rc<RefCell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
@@ -235,47 +219,21 @@ impl<'a> LayoutApplier<'a> {
         pane_frame_style: PaneFrameStyle,
         focus_pane_id: &'a mut Option<PaneId>,
         os_api: &dyn ServerOsApi,
-        debug: bool,
-        arrow_fonts: bool,
-        styled_underlines: bool,
-        osc8_hyperlinks: bool,
-        explicitly_disable_kitty_keyboard_protocol: bool,
+        environment: &PaneEnvironment,
         blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> Self {
-        let viewport = viewport.clone();
-        let senders = senders.clone();
-        let sixel_image_store = sixel_image_store.clone();
-        let kitty_image_store = kitty_image_store.clone();
-        let link_handler = link_handler.clone();
-        let terminal_emulator_colors = terminal_emulator_colors.clone();
-        let terminal_emulator_color_codes = terminal_emulator_color_codes.clone();
-        let character_cell_size = character_cell_size.clone();
-        let connected_clients = connected_clients.clone();
-        let style = *style;
-        let display_area = display_area.clone();
-        let os_api = os_api.box_clone();
         LayoutApplier {
-            viewport,
-            senders,
-            sixel_image_store,
-            kitty_image_store,
-            link_handler,
-            terminal_emulator_colors,
-            terminal_emulator_color_codes,
-            character_cell_size,
-            connected_clients,
-            style,
-            display_area,
+            viewport: viewport.clone(),
+            senders: senders.clone(),
+            connected_clients: connected_clients.clone(),
+            style: *style,
+            display_area: display_area.clone(),
             tiled_panes,
             floating_panes,
             pane_frame_style,
             focus_pane_id,
-            os_api,
-            debug,
-            arrow_fonts,
-            styled_underlines,
-            osc8_hyperlinks,
-            explicitly_disable_kitty_keyboard_protocol,
+            os_api: os_api.box_clone(),
+            environment: environment.clone(),
             blocking_terminal,
         }
     }
@@ -584,8 +542,14 @@ impl<'a> LayoutApplier<'a> {
     }
 
     fn geometry_pane(&self, pane: &LayoutPane) -> Box<dyn Pane> {
-        let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-        let kitty_image_store = Rc::new(RefCell::new(KittyImageStore::default()));
+        // A geometry dry run builds throwaway panes: they get their own image stores and never
+        // debug-dump, so nothing they do reaches the tab's real panes.
+        let environment = PaneEnvironment {
+            sixel_image_store: Rc::new(RefCell::new(SixelImageStore::default())),
+            kitty_image_store: Rc::new(RefCell::new(KittyImageStore::default())),
+            debug: false,
+            ..self.environment.clone()
+        };
         let mut blank: Box<dyn Pane> = match pane.id {
             PaneId::Terminal(id) => Box::new(TerminalPane::new(
                 id,
@@ -593,20 +557,10 @@ impl<'a> LayoutApplier<'a> {
                 self.style,
                 0,
                 String::new(),
-                self.link_handler.clone(),
-                self.character_cell_size.clone(),
-                sixel_image_store,
-                kitty_image_store,
-                self.terminal_emulator_colors.clone(),
-                self.terminal_emulator_color_codes.clone(),
                 None,
                 pane.run.clone(),
-                false,
-                self.arrow_fonts,
-                self.styled_underlines,
-                self.osc8_hyperlinks,
-                self.explicitly_disable_kitty_keyboard_protocol,
                 None,
+                &environment,
             )),
             PaneId::Plugin(id) => {
                 let (sender, _) = yinz_runtime::channels::unbounded();
@@ -616,18 +570,10 @@ impl<'a> LayoutApplier<'a> {
                     yinz_runtime::channels::SenderWithContext::new(sender),
                     String::new(),
                     String::new(),
-                    sixel_image_store,
-                    kitty_image_store,
-                    self.terminal_emulator_colors.clone(),
-                    self.terminal_emulator_color_codes.clone(),
-                    self.link_handler.clone(),
-                    self.character_cell_size.clone(),
                     vec![],
                     self.style,
                     pane.run.clone(),
-                    false,
-                    self.arrow_fonts,
-                    self.styled_underlines,
+                    &environment,
                 ))
             },
         };
@@ -887,7 +833,7 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.floating_panes,
             &self.senders,
-            &self.character_cell_size,
+            &self.environment.character_cell_size,
         );
         for (id, geom, layout) in prepared.placements {
             if let Some(pane) = existing_tab_state.remove_pane(&id) {
@@ -968,7 +914,7 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.floating_panes,
             &self.senders,
-            &self.character_cell_size,
+            &self.environment.character_cell_size,
         );
         let mut positions_left_without_exact_matches = vec![];
 
@@ -1010,7 +956,7 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.floating_panes,
             &self.senders,
-            &self.character_cell_size,
+            &self.environment.character_cell_size,
         );
         // Preparation ran these same insertions with private geometry and disconnected senders.
         if retain_existing_terminal_panes || retain_existing_plugin_panes {
@@ -1254,18 +1200,10 @@ impl<'a> LayoutApplier<'a> {
                 .clone(),
             pane_title,
             layout.name.clone().unwrap_or_default(),
-            self.sixel_image_store.clone(),
-            self.kitty_image_store.clone(),
-            self.terminal_emulator_colors.clone(),
-            self.terminal_emulator_color_codes.clone(),
-            self.link_handler.clone(),
-            self.character_cell_size.clone(),
             self.connected_clients.borrow().iter().copied().collect(),
             self.style,
             layout.run.clone(),
-            self.debug,
-            self.arrow_fonts,
-            self.styled_underlines,
+            &self.environment,
         );
         new_plugin.restore_layout_metadata(&layout.metadata, layout.pane_tabs.clone())?;
         if let Some(pane_initial_contents) = &layout.pane_initial_contents {
@@ -1304,18 +1242,10 @@ impl<'a> LayoutApplier<'a> {
                 .clone(),
             pane_title,
             floating_pane_layout.name.clone().unwrap_or_default(),
-            self.sixel_image_store.clone(),
-            self.kitty_image_store.clone(),
-            self.terminal_emulator_colors.clone(),
-            self.terminal_emulator_color_codes.clone(),
-            self.link_handler.clone(),
-            self.character_cell_size.clone(),
             self.connected_clients.borrow().iter().copied().collect(),
             self.style,
             floating_pane_layout.run.clone(),
-            self.debug,
-            self.arrow_fonts,
-            self.styled_underlines,
+            &self.environment,
         );
         new_pane.restore_layout_metadata(
             &floating_pane_layout.metadata,
@@ -1333,7 +1263,7 @@ impl<'a> LayoutApplier<'a> {
             new_pane,
             self.os_api,
             self.senders,
-            self.character_cell_size
+            self.environment.character_cell_size
         )
         .non_fatal();
         self.floating_panes
@@ -1363,20 +1293,10 @@ impl<'a> LayoutApplier<'a> {
             self.style,
             next_terminal_position,
             floating_pane_layout.name.clone().unwrap_or_default(),
-            self.link_handler.clone(),
-            self.character_cell_size.clone(),
-            self.sixel_image_store.clone(),
-            self.kitty_image_store.clone(),
-            self.terminal_emulator_colors.clone(),
-            self.terminal_emulator_color_codes.clone(),
             initial_title,
             floating_pane_layout.run.clone(),
-            self.debug,
-            self.arrow_fonts,
-            self.styled_underlines,
-            self.osc8_hyperlinks,
-            self.explicitly_disable_kitty_keyboard_protocol,
             None,
+            &self.environment,
         );
         new_pane
             .metadata_mut()
@@ -1402,7 +1322,7 @@ impl<'a> LayoutApplier<'a> {
             new_pane,
             self.os_api,
             self.senders,
-            self.character_cell_size
+            self.environment.character_cell_size
         )
         .non_fatal();
         self.floating_panes
@@ -1443,20 +1363,10 @@ impl<'a> LayoutApplier<'a> {
             self.style,
             next_terminal_position,
             layout.name.clone().unwrap_or_default(),
-            self.link_handler.clone(),
-            self.character_cell_size.clone(),
-            self.sixel_image_store.clone(),
-            self.kitty_image_store.clone(),
-            self.terminal_emulator_colors.clone(),
-            self.terminal_emulator_color_codes.clone(),
             initial_title,
             layout.run.clone(),
-            self.debug,
-            self.arrow_fonts,
-            self.styled_underlines,
-            self.osc8_hyperlinks,
-            self.explicitly_disable_kitty_keyboard_protocol,
             notification_end,
+            &self.environment,
         );
         new_pane.metadata_mut().clone_from(&layout.metadata);
         if let Some(pane_initial_contents) = &layout.pane_initial_contents {
@@ -1670,7 +1580,7 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.floating_panes,
             &self.senders,
-            &self.character_cell_size,
+            &self.environment.character_cell_size,
         );
         for (id, layout, geom) in placements {
             if let Some(pane) = real_panes.remove_pane(&id) {
@@ -1740,7 +1650,7 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.floating_panes,
             &self.senders,
-            &self.character_cell_size,
+            &self.environment.character_cell_size,
         );
 
         // find already running exact matches
@@ -1805,7 +1715,7 @@ impl<'a> LayoutApplier<'a> {
             self.tiled_panes,
             self.floating_panes,
             &self.senders,
-            &self.character_cell_size,
+            &self.environment.character_cell_size,
         );
         for (id, geom) in retained_positions {
             if let Some(pane) = existing_tab_state.remove_pane(&id) {

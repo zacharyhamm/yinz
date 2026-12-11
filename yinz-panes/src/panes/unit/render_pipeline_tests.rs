@@ -3,6 +3,7 @@ use super::TerminalPane;
 use crate::pane::PaneGeometry;
 use crate::pane::TerminalPaneOps;
 use crate::pane::{Pane, TerminalPaneIo};
+use crate::panes::PaneEnvironment;
 use crate::panes::{KittyImageStore, LinkHandler, SixelImageStore};
 use hegel::generators;
 use std::{
@@ -17,7 +18,7 @@ use yinz_terminal::{
 use yinz_types::{
     internal_ids::{ClientId, TerminalId},
     pane_size::{Dimension, PaneGeom, SizeInPixels},
-    style::{Palette, Style},
+    style::Style,
 };
 
 const CLIENT: ClientId = ClientId::new(1);
@@ -61,20 +62,19 @@ impl Surface {
                 Style::default(),
                 index,
                 String::new(),
-                surface.links.clone(),
-                surface.cell.clone(),
-                surface.sixel.clone(),
-                surface.kitty.clone(),
-                Rc::new(RefCell::new(Palette::default())),
-                Rc::new(RefCell::new(HashMap::new())),
                 None,
                 None,
-                false,
-                true,
-                true,
-                true,
-                false,
                 None,
+                &PaneEnvironment {
+                    link_handler: surface.links.clone(),
+                    character_cell_size: surface.cell.clone(),
+                    sixel_image_store: surface.sixel.clone(),
+                    kitty_image_store: surface.kitty.clone(),
+                    arrow_fonts: true,
+                    styled_underlines: true,
+                    osc8_hyperlinks: true,
+                    ..PaneEnvironment::default()
+                },
             ));
         }
         surface

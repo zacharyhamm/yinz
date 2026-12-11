@@ -1,15 +1,14 @@
 use super::super::TerminalPane;
 use crate::pane::TerminalPaneOps;
-use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
-use crate::panes::LinkHandler;
+use crate::panes::PaneEnvironment;
 use insta::assert_snapshot;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use yinz_types::pane_size::PaneGeom;
-use yinz_types::style::{Palette, Style};
+use yinz_types::style::Style;
 
 fn read_fixture() -> Vec<u8> {
     let mut path_to_file = std::path::PathBuf::new();
@@ -41,20 +40,19 @@ fn create_pane() -> TerminalPane {
         style,
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(None)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        terminal_emulator_color_codes,
         None,
         None,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
         None,
+        &PaneEnvironment {
+            sixel_image_store,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     ); // 0 is the pane index
     let content = read_fixture();
     terminal_pane.handle_pty_bytes(content);

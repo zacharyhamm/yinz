@@ -2,7 +2,7 @@
 
 use super::swap_layouts::{SwapLayouts, TiledLayoutSelection};
 use super::{StackList, StackListId, Tab};
-use crate::panes::PaneId;
+use crate::panes::{PaneId, PaneUpdate};
 use crate::plugins::PluginId;
 use crate::pty_writer::PtyWriteInstruction;
 use crate::route::NotificationEnd;
@@ -38,16 +38,11 @@ impl Tab {
         &mut self,
         blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> (LayoutApplier<'_>, &SwapLayouts) {
+        let environment = self.pane_environment();
         (
             LayoutApplier::new(
                 &self.viewport,
                 &self.senders,
-                &self.sixel_image_store,
-                &self.kitty_image_store,
-                &self.link_handler,
-                &self.terminal_emulator_colors,
-                &self.terminal_emulator_color_codes,
-                &self.character_cell_size,
                 &self.connected_clients_in_app,
                 &self.style,
                 &self.display_area,
@@ -56,11 +51,7 @@ impl Tab {
                 self.pane_frame_style,
                 &mut self.focus_pane_id,
                 self.os_api.as_ref(),
-                self.debug,
-                self.arrow_fonts,
-                self.styled_underlines,
-                self.osc8_hyperlinks,
-                self.explicitly_disable_kitty_keyboard_protocol,
+                &environment,
                 blocking_terminal,
             ),
             &self.swap_layouts,
@@ -176,17 +167,13 @@ impl Tab {
         self.apply_buffered_instructions().non_fatal();
         self.complete_pending_agent_placements();
         self.refresh_overlay_expansion();
+        // Panes the layout just created learn what the host supports. As before, this
+        // re-application reaches only the managers' panes, not suppressed ones.
         if let Some(supported) = self.kitty_host_support {
-            self.tiled_panes.update_pane_kitty_host_support(supported);
-            self.floating_panes
-                .update_pane_kitty_host_support(supported);
-            self.overlay_panes.update_pane_kitty_host_support(supported);
+            self.apply_to_managers(PaneUpdate::KittyHostSupport(supported));
         }
         if let Some(supported) = self.sixel_host_support {
-            self.tiled_panes.update_pane_sixel_host_support(supported);
-            self.floating_panes
-                .update_pane_sixel_host_support(supported);
-            self.overlay_panes.update_pane_sixel_host_support(supported);
+            self.apply_to_managers(PaneUpdate::SixelHostSupport(supported));
         }
         Ok(())
     }

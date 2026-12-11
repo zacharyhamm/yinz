@@ -90,11 +90,14 @@ fn split_panes_vertically() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.vertical_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "The tab has two panes");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "The tab has two panes"
+    );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -103,8 +106,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -113,8 +115,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -124,8 +125,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -135,8 +135,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -145,8 +144,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -155,8 +153,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -166,8 +163,7 @@ fn split_panes_vertically() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -188,12 +184,15 @@ fn split_panes_horizontally() {
     let new_pane_id = PaneId::Terminal(crate::TerminalId::new(2));
     tab.horizontal_split(new_pane_id, None, None, crate::ClientId::new(1), None, None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "The tab has two panes");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "The tab has two panes"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -202,8 +201,7 @@ fn split_panes_horizontally() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -212,8 +210,7 @@ fn split_panes_horizontally() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -223,8 +220,7 @@ fn split_panes_horizontally() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -235,8 +231,7 @@ fn split_panes_horizontally() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -245,8 +240,7 @@ fn split_panes_horizontally() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -255,8 +249,7 @@ fn split_panes_horizontally() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -266,8 +259,7 @@ fn split_panes_horizontally() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -299,12 +291,15 @@ fn split_largest_pane() {
         )
         .unwrap();
     }
-    assert_eq!(tab.tiled_panes.panes.len(), 4, "The tab has four panes");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        4,
+        "The tab has four panes"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -313,8 +308,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -323,8 +317,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -334,8 +327,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -346,8 +338,7 @@ fn split_largest_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -356,8 +347,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -366,8 +356,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -377,8 +366,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -389,8 +377,7 @@ fn split_largest_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -399,8 +386,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -409,8 +395,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -420,8 +405,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -432,8 +416,7 @@ fn split_largest_pane() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -442,8 +425,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -452,8 +434,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -463,8 +444,7 @@ fn split_largest_pane() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -489,7 +469,7 @@ pub fn cannot_split_panes_vertically_when_active_pane_is_too_small() {
     )
     .unwrap();
     assert_eq!(
-        tab.tiled_panes.panes.len(),
+        tab.tiled_panes.get_panes().count(),
         1,
         "Tab still has only one pane"
     );
@@ -510,7 +490,7 @@ pub fn cannot_split_panes_horizontally_when_active_pane_is_too_small() {
     )
     .unwrap();
     assert_eq!(
-        tab.tiled_panes.panes.len(),
+        tab.tiled_panes.get_panes().count(),
         1,
         "Tab still has only one pane"
     );
@@ -533,7 +513,7 @@ pub fn cannot_split_largest_pane_when_there_is_no_room() {
     )
     .unwrap();
     assert_eq!(
-        tab.tiled_panes.panes.len(),
+        tab.tiled_panes.get_panes().count(),
         1,
         "Tab still has only one pane"
     );
@@ -561,7 +541,11 @@ pub fn cannot_split_panes_vertically_when_active_pane_has_fixed_columns() {
         None,
     )
     .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "Tab still has two panes");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "Tab still has two panes"
+    );
 }
 
 #[test]
@@ -586,7 +570,11 @@ pub fn cannot_split_panes_horizontally_when_active_pane_has_fixed_rows() {
         None,
     )
     .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "Tab still has two panes");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "Tab still has two panes"
+    );
 }
 
 #[test]
@@ -613,7 +601,7 @@ pub fn split_in_direction_without_a_connected_client_still_creates_the_pane() {
     )
     .unwrap();
     assert_eq!(
-        tab.tiled_panes.panes.len(),
+        tab.tiled_panes.get_panes().count(),
         2,
         "the pane is created even though no client is attached"
     );
@@ -644,14 +632,12 @@ pub fn split_in_direction_without_a_connected_client_splits_the_existing_pane() 
     .unwrap();
     let first_pane_geom = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
         .unwrap()
         .position_and_size();
     let new_pane_geom = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
         .unwrap()
         .position_and_size();
     assert_eq!(first_pane_geom.x, 0, "the existing pane keeps its position");

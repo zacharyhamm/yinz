@@ -82,7 +82,11 @@ use crate::panes::FloatingPanes;
 use crate::panes::LinkHandler;
 use crate::panes::OverlayCarry;
 use crate::panes::OverlayPanes;
+use crate::panes::PaneCollection;
+use crate::panes::PaneEnvironment;
 use crate::panes::PaneId;
+use crate::panes::PaneManagerContext;
+use crate::panes::PaneUpdate;
 use crate::panes::TiledPanes;
 use crate::plugins::PluginInstruction;
 use crate::pty::ClientTabIndexOrPaneId;
@@ -582,51 +586,34 @@ impl Tab {
             Rc::new(RefCell::new(HashMap::new()));
         let fullscreen_covers_ui = Rc::new(RefCell::new(false));
 
+        let manager_context = PaneManagerContext {
+            display_area: display_area.clone(),
+            viewport: viewport.clone(),
+            connected_clients: connected_clients.clone(),
+            connected_clients_in_app: connected_clients_in_app.clone(),
+            mode_info: mode_info.clone(),
+            character_cell_size: character_cell_size.clone(),
+            default_mode_info: default_mode_info.clone(),
+            style,
+            session_is_mirrored,
+            senders: senders.clone(),
+            dimmed_clients: HashSet::new(),
+        };
         let tiled_panes = TiledPanes::new(
-            display_area.clone(),
-            viewport.clone(),
-            connected_clients.clone(),
-            connected_clients_in_app.clone(),
-            mode_info.clone(),
-            character_cell_size.clone(),
+            manager_context.clone(),
             stacked_resize.clone(),
             reserved_top_rows.clone(),
             fullscreen_covers_ui.clone(),
-            session_is_mirrored,
             pane_frame_style,
-            default_mode_info.clone(),
-            style,
             os_api.clone(),
-            senders.clone(),
         );
         let floating_panes = FloatingPanes::new(
-            display_area.clone(),
-            viewport.clone(),
-            connected_clients.clone(),
-            connected_clients_in_app.clone(),
-            mode_info.clone(),
-            character_cell_size.clone(),
+            manager_context.clone(),
             fullscreen_covers_ui.clone(),
             pane_frame_style,
-            session_is_mirrored,
-            default_mode_info.clone(),
-            style,
             os_api.clone(),
-            senders.clone(),
         );
-        let overlay_panes = OverlayPanes::new(
-            display_area.clone(),
-            viewport.clone(),
-            connected_clients.clone(),
-            connected_clients_in_app.clone(),
-            mode_info.clone(),
-            character_cell_size.clone(),
-            session_is_mirrored,
-            default_mode_info.clone(),
-            style,
-            os_api.clone(),
-            senders.clone(),
-        );
+        let overlay_panes = OverlayPanes::new(manager_context, os_api.clone());
 
         let clipboard_provider = match copy_options.command {
             Some(command) => {
@@ -741,6 +728,26 @@ impl Tab {
             tab_bell_ring: false,
             dimmed_clients: HashSet::new(),
             tab_visible: true,
+        }
+    }
+
+    /// What a pane created in this tab now is built with. Built from the tab's current fields
+    /// at each call, so a flag changed by `update_arrow_fonts` and the like reaches every pane
+    /// created after it.
+    pub(crate) fn pane_environment(&self) -> PaneEnvironment {
+        PaneEnvironment {
+            link_handler: self.link_handler.clone(),
+            character_cell_size: self.character_cell_size.clone(),
+            sixel_image_store: self.sixel_image_store.clone(),
+            kitty_image_store: self.kitty_image_store.clone(),
+            terminal_emulator_colors: self.terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: self.terminal_emulator_color_codes.clone(),
+            debug: self.debug,
+            arrow_fonts: self.arrow_fonts,
+            styled_underlines: self.styled_underlines,
+            osc8_hyperlinks: self.osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol: self
+                .explicitly_disable_kitty_keyboard_protocol,
         }
     }
 
@@ -3821,19 +3828,28 @@ impl Tab {
     pub fn resize_pane_with_id(&mut self, strategy: ResizeStrategy, pane_id: PaneId) -> Result<()> {
         self.resize_pane_in_layer(PaneSubject::Pane(pane_id), strategy)
     }
+    /// Apply a tab-wide option to the style new panes copy and to every pane: tiled, floating,
+    /// overlay (children included) and suppressed.
+    fn broadcast_pane_update(&mut self, update: PaneUpdate) {
+        update.apply_to_style(&mut self.style);
+        self.apply_to_managers(update);
+        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
+            update.apply_to_pane(pane.as_mut());
+        }
+    }
+    /// Apply an update to the panes the three managers hold, leaving suppressed panes alone.
+    /// Each pane's update is independent of the others, so the order of the managers does not
+    /// matter; it is the order the broadcasts have always used.
+    pub(crate) fn apply_to_managers(&mut self, update: PaneUpdate) {
+        self.floating_panes.apply_pane_update(update);
+        self.overlay_panes.apply_pane_update(update);
+        self.tiled_panes.apply_pane_update(update);
+    }
     pub fn update_agent_theme_mapping(
         &mut self,
         mapping: yinz_types::agent::theme::AgentThemeMapping,
     ) {
-        self.style.agent_theme_mapping = mapping;
-        self.floating_panes.update_agent_theme_mapping(mapping);
-        self.overlay_panes.update_agent_theme_mapping(mapping);
-        self.tiled_panes.update_agent_theme_mapping(mapping);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_agent_theme_mapping(mapping);
-            }
-        }
+        self.broadcast_pane_update(PaneUpdate::AgentThemeMapping(mapping));
     }
     /// Store the server-owned color-query baseline on every pane, including
     /// floating, overlay and suppressed ones, and on the style new panes copy.
@@ -3841,30 +3857,13 @@ impl Tab {
         &mut self,
         baseline: yinz_types::style::ApplicationBaseline,
     ) {
-        self.style.application = baseline;
-        self.floating_panes.update_application_baseline(baseline);
-        self.overlay_panes.update_application_baseline(baseline);
-        self.tiled_panes.update_application_baseline(baseline);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_application_baseline(baseline);
-            }
-        }
+        self.broadcast_pane_update(PaneUpdate::ApplicationBaseline(baseline));
     }
     pub fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>) {
-        self.style.terminal = theme;
         self.set_force_render();
-        self.floating_panes.update_terminal_theme(theme);
-        self.overlay_panes.update_terminal_theme(theme);
-        self.tiled_panes.update_terminal_theme(theme);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_terminal_theme(theme);
-            }
-        }
+        self.broadcast_pane_update(PaneUpdate::TerminalTheme(theme));
     }
     pub fn update_theme(&mut self, theme: Styling) {
-        self.style.colors = theme;
         self.set_force_render();
         // The tab's `default_mode_info` is what `update_input_modes`
         // falls back to when no per-client entry exists in
@@ -3873,36 +3872,14 @@ impl Tab {
         // changed mode) receive `Event::ModeUpdate` carrying the old
         // style and skip their re-render.
         self.default_mode_info.update_theme(theme);
-        self.floating_panes.update_pane_themes(theme);
-        self.overlay_panes.update_pane_themes(theme);
-        self.tiled_panes.update_pane_themes(theme);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            pane.update_theme(theme);
-        }
+        self.broadcast_pane_update(PaneUpdate::Theme(theme));
     }
     pub fn update_rounded_corners(&mut self, rounded_corners: bool) {
-        self.style.rounded_corners = rounded_corners;
-        self.floating_panes
-            .update_pane_rounded_corners(rounded_corners);
-        self.overlay_panes
-            .update_pane_rounded_corners(rounded_corners);
-        self.tiled_panes
-            .update_pane_rounded_corners(rounded_corners);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            pane.update_rounded_corners(rounded_corners);
-        }
+        self.broadcast_pane_update(PaneUpdate::RoundedCorners(rounded_corners));
     }
     pub fn update_arrow_fonts(&mut self, should_support_arrow_fonts: bool) {
         self.arrow_fonts = should_support_arrow_fonts;
-        self.floating_panes
-            .update_pane_arrow_fonts(should_support_arrow_fonts);
-        self.overlay_panes
-            .update_pane_arrow_fonts(should_support_arrow_fonts);
-        self.tiled_panes
-            .update_pane_arrow_fonts(should_support_arrow_fonts);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            pane.update_arrow_fonts(should_support_arrow_fonts);
-        }
+        self.broadcast_pane_update(PaneUpdate::ArrowFonts(should_support_arrow_fonts));
     }
     /// Whether every client shares one focus. Read at the next focus change and frame.
     pub fn update_session_is_mirrored(&mut self, session_is_mirrored: bool) {
@@ -3917,51 +3894,22 @@ impl Tab {
     pub fn update_render_options(&mut self, styled_underlines: bool, osc8_hyperlinks: bool) {
         self.styled_underlines = styled_underlines;
         self.osc8_hyperlinks = osc8_hyperlinks;
-        self.floating_panes
-            .update_pane_render_options(styled_underlines, osc8_hyperlinks);
-        self.overlay_panes
-            .update_pane_render_options(styled_underlines, osc8_hyperlinks);
-        self.tiled_panes
-            .update_pane_render_options(styled_underlines, osc8_hyperlinks);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            pane.update_render_options(styled_underlines, osc8_hyperlinks);
-        }
+        self.broadcast_pane_update(PaneUpdate::RenderOptions {
+            styled_underlines,
+            osc8_hyperlinks,
+        });
     }
     pub fn update_kitty_keyboard_protocol_disabled(&mut self, disabled: bool) {
         self.explicitly_disable_kitty_keyboard_protocol = disabled;
-        self.floating_panes
-            .update_pane_kitty_keyboard_protocol_disabled(disabled);
-        self.overlay_panes
-            .update_pane_kitty_keyboard_protocol_disabled(disabled);
-        self.tiled_panes
-            .update_pane_kitty_keyboard_protocol_disabled(disabled);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_kitty_keyboard_protocol_disabled(disabled);
-            }
-        }
+        self.broadcast_pane_update(PaneUpdate::KittyKeyboardProtocolDisabled(disabled));
     }
     pub fn update_kitty_host_support(&mut self, supported: KittyHostSupport) {
         self.kitty_host_support = Some(supported);
-        self.floating_panes
-            .update_pane_kitty_host_support(supported);
-        self.overlay_panes.update_pane_kitty_host_support(supported);
-        self.tiled_panes.update_pane_kitty_host_support(supported);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            pane.update_kitty_host_support(supported);
-        }
+        self.broadcast_pane_update(PaneUpdate::KittyHostSupport(supported));
     }
     pub fn update_sixel_host_support(&mut self, supported: bool) {
         self.sixel_host_support = Some(supported);
-        self.floating_panes
-            .update_pane_sixel_host_support(supported);
-        self.overlay_panes.update_pane_sixel_host_support(supported);
-        self.tiled_panes.update_pane_sixel_host_support(supported);
-        for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
-            if let Some(term) = pane.terminal_mut() {
-                term.update_sixel_host_support(supported);
-            }
-        }
+        self.broadcast_pane_update(PaneUpdate::SixelHostSupport(supported));
     }
     pub fn update_default_shell(&mut self, mut default_shell: Option<PathBuf>) {
         if let Some(default_shell) = default_shell.take() {

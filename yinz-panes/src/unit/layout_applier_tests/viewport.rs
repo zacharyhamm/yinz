@@ -1,4 +1,5 @@
 use super::*;
+use crate::panes::PaneEnvironment;
 use yinz_runtime::plugin_location::run_plugin_or_alias_from_url;
 
 fn viewport_after_applying_layout_with_plugins(
@@ -41,12 +42,6 @@ fn viewport_after_applying_layout_with_plugins(
     let mut applier = LayoutApplier::new(
         &viewport,
         &senders,
-        &sixel_image_store,
-        &Rc::new(RefCell::new(KittyImageStore::default())),
-        &link_handler,
-        &terminal_emulator_colors,
-        &terminal_emulator_color_codes,
-        &character_cell_size,
         &connected_clients,
         &style,
         &display_area,
@@ -55,11 +50,19 @@ fn viewport_after_applying_layout_with_plugins(
         draw_pane_frames,
         &mut focus_pane_id,
         os_api.as_ref(),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
+        &PaneEnvironment {
+            link_handler: link_handler.clone(),
+            character_cell_size: character_cell_size.clone(),
+            sixel_image_store: sixel_image_store.clone(),
+            terminal_emulator_colors: terminal_emulator_colors.clone(),
+            terminal_emulator_color_codes: terminal_emulator_color_codes.clone(),
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
         None,
     );
     applier

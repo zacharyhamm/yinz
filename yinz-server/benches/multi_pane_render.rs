@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use yinz_server::panes::PaneEnvironment;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
@@ -359,20 +360,21 @@ impl PaneFleet {
                     Style::default(),
                     index,
                     String::new(),
-                    link_handler.clone(),
-                    character_cell_size.clone(),
-                    sixel_image_store.clone(),
-                    kitty_image_store.clone(),
-                    terminal_emulator_colors.clone(),
-                    terminal_emulator_color_codes.clone(),
-                    None,  // initial_pane_title
-                    None,  // invoked_with
-                    false, // debug
-                    true,  // arrow_fonts
-                    true,  // styled_underlines
-                    true,  // osc8_hyperlinks
-                    false, // explicitly_disable_keyboard_protocol
-                    None,  // notification_end
+                    None,
+                    None,
+                    None,
+                    &PaneEnvironment {
+                        link_handler: link_handler.clone(),
+                        character_cell_size: character_cell_size.clone(),
+                        sixel_image_store: sixel_image_store.clone(),
+                        kitty_image_store: kitty_image_store.clone(),
+                        terminal_emulator_colors: terminal_emulator_colors.clone(),
+                        terminal_emulator_color_codes: terminal_emulator_color_codes.clone(),
+                        arrow_fonts: true,
+                        styled_underlines: true,
+                        osc8_hyperlinks: true,
+                        ..PaneEnvironment::default()
+                    },
                 )
             })
             .collect();

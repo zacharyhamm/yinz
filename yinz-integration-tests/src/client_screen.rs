@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+use yinz_server::panes::PaneEnvironment;
 
-use yinz_server::panes::kitty_graphics::KittyImageStore;
 pub use yinz_server::panes::terminal_character::AnsiCode;
 use yinz_server::panes::{LinkHandler, TerminalPane};
 
@@ -439,20 +439,22 @@ pub(crate) fn build_terminal_pane(win_size: Size) -> TerminalPane {
         Style::default(),
         pane_index,
         pane_name,
-        link_handler,
-        character_cell_size,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
         initial_pane_title,
         invoked_with,
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_keyboard_protocol,
         notification_end,
+        &PaneEnvironment {
+            link_handler,
+            character_cell_size,
+            sixel_image_store,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol: explicitly_disable_keyboard_protocol,
+            ..PaneEnvironment::default()
+        },
     )
 }
 

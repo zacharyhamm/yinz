@@ -25,8 +25,7 @@ pub fn toggle_focused_pane_fullscreen() {
     tab.toggle_active_pane_fullscreen(crate::ClientId::new(1));
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .x(),
         0,
@@ -34,8 +33,7 @@ pub fn toggle_focused_pane_fullscreen() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .y(),
         0,
@@ -43,8 +41,7 @@ pub fn toggle_focused_pane_fullscreen() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .cols(),
         121,
@@ -52,8 +49,7 @@ pub fn toggle_focused_pane_fullscreen() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .rows(),
         20,
@@ -62,8 +58,7 @@ pub fn toggle_focused_pane_fullscreen() {
     tab.toggle_active_pane_fullscreen(crate::ClientId::new(1));
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .x(),
         61,
@@ -71,8 +66,7 @@ pub fn toggle_focused_pane_fullscreen() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .y(),
         10,
@@ -80,8 +74,7 @@ pub fn toggle_focused_pane_fullscreen() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .cols(),
         60,
@@ -89,8 +82,7 @@ pub fn toggle_focused_pane_fullscreen() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .rows(),
         10,
@@ -126,8 +118,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     tab.toggle_active_pane_fullscreen(crate::ClientId::new(1));
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .x(),
         0,
@@ -135,8 +126,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .y(),
         0,
@@ -144,8 +134,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .cols(),
         121,
@@ -153,8 +142,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .rows(),
         20,
@@ -163,8 +151,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     tab.toggle_active_pane_fullscreen(crate::ClientId::new(1));
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .x(),
         61,
@@ -172,8 +159,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .y(),
         2,
@@ -181,8 +167,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .cols(),
         60,
@@ -190,8 +175,7 @@ pub fn toggle_focused_pane_fullscreen_with_stacked_resizes() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .rows(),
         18,
@@ -241,8 +225,7 @@ pub fn resize_whole_tab_while_fullscreen_preserves_fullscreen() {
     );
     let active_pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
         .expect("Active fullscreen pane is still present");
     assert_eq!(
         active_pane.cols(),
@@ -273,7 +256,7 @@ pub fn failed_resize_whole_tab_preserves_fullscreen() {
         resize_whole_tab_failing_once(&mut tab, new_size, |tab| {
             assert_eq!(tab.fullscreen_pane_id(), Some(active_pane_id));
             assert_eq!(tab.fullscreen_covers_ui(), no_ui);
-            let pane = tab.tiled_panes.panes.get(&active_pane_id).unwrap();
+            let pane = tab.tiled_panes.get_pane(active_pane_id).unwrap();
             assert_eq!((pane.cols(), pane.rows()), (new_size.cols, new_size.rows));
         });
     }
@@ -325,8 +308,7 @@ pub fn resize_while_fullscreen_updates_hidden_pane_geometry() {
     // fullscreen would hand the layout solver an unsatisfiable layout.
     let hidden_pane_ids: Vec<PaneId> = tab
         .tiled_panes
-        .panes
-        .keys()
+        .pane_ids()
         .copied()
         .filter(|id| *id != active_pane_id && tab.tiled_panes.panes_to_hide_contains(*id))
         .collect();
@@ -335,7 +317,7 @@ pub fn resize_while_fullscreen_updates_hidden_pane_geometry() {
         "the test setup actually produced hidden panes"
     );
     for pane_id in hidden_pane_ids {
-        let pane = tab.tiled_panes.panes.get(&pane_id).unwrap();
+        let pane = tab.tiled_panes.get_pane(pane_id).unwrap();
         let geom = pane.position_and_size();
         assert!(
             geom.x + geom.cols.as_usize() <= new_size.cols,
@@ -386,8 +368,7 @@ pub fn toggle_no_ui_fullscreen_covers_whole_display_and_restores() {
     );
     let active_pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
         .unwrap();
     assert_eq!(active_pane.x(), 0, "Pane x is on display edge");
     assert_eq!(active_pane.y(), 0, "Pane y is on display edge");
@@ -401,8 +382,7 @@ pub fn toggle_no_ui_fullscreen_covers_whole_display_and_restores() {
     );
     let active_pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
         .unwrap();
     assert_eq!(active_pane.x(), 61, "Pane x restored");
     assert_eq!(active_pane.y(), 10, "Pane y restored");
@@ -500,8 +480,7 @@ pub fn no_ui_fullscreen_downgrades_to_regular_fullscreen() {
     );
     let active_pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
         .unwrap();
     assert_eq!(active_pane.x(), viewport.x, "Pane x matches the viewport");
     assert_eq!(active_pane.y(), viewport.y, "Pane y matches the viewport");
@@ -564,8 +543,7 @@ pub fn resize_whole_tab_while_no_ui_fullscreen_preserves_no_ui() {
     );
     let active_pane = tab
         .tiled_panes
-        .panes
-        .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+        .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
         .expect("Active fullscreen pane is still present");
     assert_eq!(
         active_pane.cols(),

@@ -802,12 +802,15 @@ pub fn close_pane_with_another_pane_above_it() {
         .unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 1, "One pane left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        1,
+        "One pane left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -816,8 +819,7 @@ pub fn close_pane_with_another_pane_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -826,8 +828,7 @@ pub fn close_pane_with_another_pane_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -837,8 +838,7 @@ pub fn close_pane_with_another_pane_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -871,12 +871,15 @@ pub fn close_pane_with_another_pane_below_it() {
     tab.move_focus_up(crate::ClientId::new(1)).unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 1, "One pane left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        1,
+        "One pane left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -885,8 +888,7 @@ pub fn close_pane_with_another_pane_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -895,8 +897,7 @@ pub fn close_pane_with_another_pane_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -906,8 +907,7 @@ pub fn close_pane_with_another_pane_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -936,12 +936,15 @@ pub fn close_pane_with_another_pane_to_the_left() {
         .unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 1, "One pane left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        1,
+        "One pane left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -950,8 +953,7 @@ pub fn close_pane_with_another_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -960,8 +962,7 @@ pub fn close_pane_with_another_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -971,8 +972,7 @@ pub fn close_pane_with_another_pane_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1002,12 +1002,15 @@ pub fn close_pane_with_another_pane_to_the_right() {
     tab.move_focus_left(crate::ClientId::new(1)).unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 1, "One pane left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        1,
+        "One pane left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1016,8 +1019,7 @@ pub fn close_pane_with_another_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1026,8 +1028,7 @@ pub fn close_pane_with_another_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1037,8 +1038,7 @@ pub fn close_pane_with_another_pane_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1088,12 +1088,15 @@ pub fn close_pane_with_multiple_panes_above_it() {
     tab.move_focus_down(crate::ClientId::new(1)).unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "Two panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "Two panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1102,8 +1105,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1112,8 +1114,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1123,8 +1124,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1135,8 +1135,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1145,8 +1144,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1155,8 +1153,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1166,8 +1163,7 @@ pub fn close_pane_with_multiple_panes_above_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1216,12 +1212,15 @@ pub fn close_pane_with_multiple_panes_below_it() {
     tab.move_focus_up(crate::ClientId::new(1)).unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "Two panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "Two panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1230,8 +1229,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1240,8 +1238,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1251,8 +1248,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1263,8 +1259,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1273,8 +1268,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1283,8 +1277,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1294,8 +1287,7 @@ pub fn close_pane_with_multiple_panes_below_it() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1345,12 +1337,15 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     tab.move_focus_right(crate::ClientId::new(1)).unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "Two panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "Two panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1359,8 +1354,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1369,8 +1363,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1380,8 +1373,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1392,8 +1384,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1402,8 +1393,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1412,8 +1402,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1423,8 +1412,7 @@ pub fn close_pane_with_multiple_panes_to_the_left() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1473,12 +1461,15 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     tab.move_focus_left(crate::ClientId::new(1)).unwrap();
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
-    assert_eq!(tab.tiled_panes.panes.len(), 2, "Two panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        2,
+        "Two panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1487,8 +1478,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1497,8 +1487,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1508,8 +1497,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1520,8 +1508,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1530,8 +1517,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1540,8 +1526,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1551,8 +1536,7 @@ pub fn close_pane_with_multiple_panes_to_the_right() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1650,12 +1634,15 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
 
-    assert_eq!(tab.tiled_panes.panes.len(), 6, "Six panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        6,
+        "Six panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1664,8 +1651,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1674,8 +1660,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1685,8 +1670,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1697,8 +1681,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1707,8 +1690,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1717,8 +1699,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1728,8 +1709,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1740,8 +1720,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1750,8 +1729,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1760,8 +1738,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1771,8 +1748,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1783,8 +1759,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1793,8 +1768,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1803,8 +1777,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1814,8 +1787,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1826,8 +1798,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1836,8 +1807,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1846,8 +1816,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1857,8 +1826,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1869,8 +1837,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .x,
@@ -1879,8 +1846,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .y,
@@ -1889,8 +1855,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .cols
@@ -1900,8 +1865,7 @@ pub fn close_pane_with_multiple_panes_above_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .rows
@@ -1999,12 +1963,15 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
 
-    assert_eq!(tab.tiled_panes.panes.len(), 6, "Six panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        6,
+        "Six panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2013,8 +1980,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2023,8 +1989,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2034,8 +1999,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2046,8 +2010,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2056,8 +2019,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2066,8 +2028,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2077,8 +2038,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2089,8 +2049,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2099,8 +2058,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2109,8 +2067,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2120,8 +2077,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2132,8 +2088,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2142,8 +2097,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2152,8 +2106,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2163,8 +2116,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2175,8 +2127,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2185,8 +2136,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2195,8 +2145,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2206,8 +2155,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2218,8 +2166,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2228,8 +2175,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2238,8 +2184,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2249,8 +2194,7 @@ pub fn close_pane_with_multiple_panes_below_it_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2353,12 +2297,15 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
 
-    assert_eq!(tab.tiled_panes.panes.len(), 6, "Six panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        6,
+        "Six panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2367,8 +2314,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2377,8 +2323,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2388,8 +2333,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2400,8 +2344,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2410,8 +2353,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2420,8 +2362,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2431,8 +2372,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(2)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(2)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2443,8 +2383,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2453,8 +2392,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2463,8 +2401,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2474,8 +2411,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2486,8 +2422,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2496,8 +2431,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2506,8 +2440,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2517,8 +2450,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2529,8 +2461,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2539,8 +2470,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2549,8 +2479,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2560,8 +2489,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2572,8 +2500,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2582,8 +2509,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2592,8 +2518,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2603,8 +2528,7 @@ pub fn close_pane_with_multiple_panes_to_the_left_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2706,12 +2630,15 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     tab.close_focused_pane(crate::ClientId::new(1), None)
         .unwrap();
 
-    assert_eq!(tab.tiled_panes.panes.len(), 6, "Six panes left in tab");
+    assert_eq!(
+        tab.tiled_panes.get_panes().count(),
+        6,
+        "Six panes left in tab"
+    );
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2720,8 +2647,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2730,8 +2656,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2741,8 +2666,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(1)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2753,8 +2677,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2763,8 +2686,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2773,8 +2695,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2784,8 +2705,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(3)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(3)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2796,8 +2716,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2806,8 +2725,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2816,8 +2734,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2827,8 +2744,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(4)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(4)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2839,8 +2755,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2849,8 +2764,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2859,8 +2773,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2870,8 +2783,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(5)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(5)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2882,8 +2794,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2892,8 +2803,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2902,8 +2812,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2913,8 +2822,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(6)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(6)))
             .unwrap()
             .position_and_size()
             .rows
@@ -2925,8 +2833,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
 
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .x,
@@ -2935,8 +2842,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .y,
@@ -2945,8 +2851,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .cols
@@ -2956,8 +2861,7 @@ pub fn close_pane_with_multiple_panes_to_the_right_away_from_screen_edges() {
     );
     assert_eq!(
         tab.tiled_panes
-            .panes
-            .get(&PaneId::Terminal(crate::TerminalId::new(7)))
+            .get_pane(PaneId::Terminal(crate::TerminalId::new(7)))
             .unwrap()
             .position_and_size()
             .rows

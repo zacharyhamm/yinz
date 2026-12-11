@@ -430,24 +430,14 @@ impl Tab {
         let next_terminal_position = self.get_next_terminal_position();
         let mut new_pane = TerminalPane::new(
             pid,
-            PaneGeom::default(), // the initial size will be set later
-            self.style,
+            PaneGeom::default(),
+            /* the initial size is set later */ self.style,
             next_terminal_position,
             String::new(),
-            self.link_handler.clone(),
-            self.character_cell_size.clone(),
-            self.sixel_image_store.clone(),
-            self.kitty_image_store.clone(),
-            self.terminal_emulator_colors.clone(),
-            self.terminal_emulator_color_codes.clone(),
             None,
             None,
-            self.debug,
-            self.arrow_fonts,
-            self.styled_underlines,
-            self.osc8_hyperlinks,
-            self.explicitly_disable_kitty_keyboard_protocol,
             None,
+            &self.pane_environment(),
         );
         if let Some(supported) = self.kitty_host_support {
             new_pane.update_kitty_host_support(supported);

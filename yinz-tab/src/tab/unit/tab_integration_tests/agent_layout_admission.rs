@@ -3,6 +3,7 @@
 use super::*;
 use crate::tab::swap_layouts::SwapLayouts;
 use yinz_panes::layout_applier::LayoutPane;
+use yinz_panes::panes::PaneCollection;
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::input::layout::{Layout, Run, RunPluginOrAlias};
 use yinz_types::internal_ids::PluginId;

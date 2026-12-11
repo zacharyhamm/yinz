@@ -1,7 +1,8 @@
 use super::{screen_thread_main, Screen, ScreenInstruction};
 use crate::os_input_output::{ReleasedPane, ReleasedPtyHost, ReleasedRemotePane};
 use crate::panes::kitty_graphics::KittyImageStore;
-use crate::panes::{PaneFactory, PaneId};
+use crate::panes::PaneEnvironment;
+use crate::panes::{PaneId, PluginPane};
 use crate::{
     channels::SenderWithContext,
     route::{actions_leave_clipboard_message, route_action},
@@ -1532,23 +1533,19 @@ fn new_terminal_pane_for_pause_test(pid: u32) -> TerminalPane {
         Style::default(),
         0,
         String::new(),
-        Rc::new(RefCell::new(LinkHandler::new())),
-        Rc::new(RefCell::new(Some(SizeInPixels {
-            width: 8,
-            height: 16,
-        }))),
-        Rc::new(RefCell::new(SixelImageStore::default())),
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(HashMap::new())),
         None,
         None,
-        false,
-        true,
-        true,
-        true,
-        false,
         None,
+        &PaneEnvironment {
+            character_cell_size: Rc::new(RefCell::new(Some(SizeInPixels {
+                width: 8,
+                height: 16,
+            }))),
+            arrow_fonts: true,
+            styled_underlines: true,
+            osc8_hyperlinks: true,
+            ..PaneEnvironment::default()
+        },
     )
 }
 

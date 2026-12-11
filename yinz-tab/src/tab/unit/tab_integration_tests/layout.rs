@@ -674,8 +674,7 @@ fn a_resize_tells_only_the_panes_whose_size_changed() {
     );
     let content_sizes = |tab: &Tab| -> HashMap<PaneId, (usize, usize)> {
         tab.tiled_panes
-            .panes
-            .iter()
+            .get_panes()
             .map(|(id, pane)| (*id, (pane.get_content_columns(), pane.get_content_rows())))
             .collect()
     };

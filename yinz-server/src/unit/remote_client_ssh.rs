@@ -163,7 +163,10 @@ read -r hold < "$YINZ_TEST_CLIENT_HOLD""#,
         let stopping = stop.clone();
         let observed_child = child.clone();
         let reader = std::thread::spawn(move || {
-            use yinz_panes::{pane::Pane, panes::TerminalPane};
+            use yinz_panes::{
+                pane::Pane,
+                panes::{PaneEnvironment, TerminalPane},
+            };
             let mut size = yinz_types::pane_size::PaneGeom::default();
             size.rows.set_inner(30);
             size.cols.set_inner(100);
@@ -173,20 +176,21 @@ read -r hold < "$YINZ_TEST_CLIENT_HOLD""#,
                 Default::default(),
                 0,
                 String::new(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
                 None,
                 None,
-                false,
-                true,
-                true,
-                true,
-                false,
                 None,
+                &PaneEnvironment {
+                    link_handler: Default::default(),
+                    character_cell_size: Default::default(),
+                    sixel_image_store: Default::default(),
+                    kitty_image_store: Default::default(),
+                    terminal_emulator_colors: Default::default(),
+                    terminal_emulator_color_codes: Default::default(),
+                    arrow_fonts: true,
+                    styled_underlines: true,
+                    osc8_hyperlinks: true,
+                    ..PaneEnvironment::default()
+                },
             );
             use std::os::fd::AsFd;
             let mut bytes = [0; 65536];
