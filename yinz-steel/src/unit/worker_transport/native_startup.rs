@@ -734,6 +734,21 @@ fn controller(
     rx: &mpsc::Receiver<Outcome>,
     tx: &mut Option<mpsc::Sender<Report>>,
 ) {
+    // Builder may drop the unstarted owner (and the only diagnostic writer)
+    // before returning its error. Only begin_spawn makes HELLO meaningful.
+    let started = run
+        .state
+        .wait_until("owner launch", remaining(run.pre()), |s| {
+            if s.has("spawn") {
+                Some(true)
+            } else {
+                s.failure.is_some().then_some(false)
+            }
+        });
+    if !started {
+        run.mark("owner_start_aborted");
+        return;
+    }
     driver.drive(run);
     let outcome = if run.kind.early_report() {
         if run.kind == ReportUnwind {
@@ -765,6 +780,10 @@ fn caller(run: &Run, rx: &mpsc::Receiver<Report>) {
             (s.has("release_caller") || s.has("abort_caller")).then_some(s.abort)
         });
     run.mark(if abort { "caller_wake" } else { "caller_open" });
+    if abort && !run.state.lock().has("spawn") {
+        // No launch was admitted, so the controller has no result to send.
+        return;
+    }
     let Report(token, actual) = rx.recv_timeout(remaining(run.cleanup())).unwrap();
     assert!(Arc::ptr_eq(&token, &run.token));
     let result = actual.check(run);
@@ -778,6 +797,13 @@ fn caller(run: &Run, rx: &mpsc::Receiver<Report>) {
     state.delivered = Some(*token);
     state.events.push(("received", now() - run.origin));
     state.events.push((result, now() - run.origin));
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+type SpawnHelper = fn(Task) -> io::Result<JoinHandle<()>>;
+
+fn spawn_helper(task: Task) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().spawn(task)
 }
 
 struct Helper {
@@ -797,17 +823,18 @@ impl Helper {
         &mut self,
         run: &Run,
         exit: &'static str,
+        spawn: SpawnHelper,
         mut channels: T,
         body: impl FnOnce(&Run, &mut T) + Send + 'static,
     ) {
         let run = run.clone();
         self.handle = Some(
-            thread::Builder::new()
-                .spawn(move || {
-                    run.attempt(|| body(&run, &mut channels));
-                    run.mark(exit);
-                })
-                .unwrap(),
+            spawn(Box::new(move || {
+                run.attempt(|| body(&run, &mut channels));
+                run.mark(exit);
+            }))
+            .with_context(|| format!("start {} thread", exit.trim_end_matches("_exit")))
+            .unwrap_or_else(|error| resume_unwind(Box::new(error))),
         );
     }
     fn join(&mut self, run: &Run) {
@@ -838,6 +865,7 @@ impl Helper {
 }
 
 struct Setup {
+    spawn_owner: SpawnHelper,
     command: Command,
     driver: bootstrap::Controller,
     finish: Arc<File>,
@@ -889,6 +917,7 @@ fn prepare(run: &Run, binary: &Path) -> Setup {
     let (driver, finish, mut held) = bootstrap::Pipes::prepare(run, &mut command);
     held.extend([input, output, null, wire]);
     Setup {
+        spawn_owner: spawn_helper,
         command,
         driver,
         finish,
@@ -900,6 +929,7 @@ fn prepare(run: &Run, binary: &Path) -> Setup {
 
 fn supervise(run: &Run, setup: Setup) {
     let Setup {
+        spawn_owner,
         command,
         driver,
         finish,
@@ -915,15 +945,18 @@ fn supervise(run: &Run, setup: Setup) {
     let mut finish = Some(finish);
     run.mark("armed");
     run.attempt(|| {
-        client.start(run, "caller_exit", final_rx, |r, rx| caller(r, rx));
+        client.start(run, "caller_exit", spawn_helper, final_rx, |r, rx| {
+            caller(r, rx)
+        });
         run.event("caller_park", run.at(10));
         control_thread.start(
             run,
             "controller_exit",
+            spawn_helper,
             (driver, owner_rx, Some(final_tx)),
             |r, (driver, rx, tx)| controller(r, driver, rx, tx),
         );
-        launch_thread.start(run, "owner_exit", owner_tx, move |r, tx| {
+        launch_thread.start(run, "owner_exit", spawn_owner, owner_tx, move |r, tx| {
             owner(r, command, held, control, ack, tx);
         });
         run.event(
@@ -977,7 +1010,7 @@ fn supervise(run: &Run, setup: Setup) {
     let first = run.state.lock().failure.take();
     if let Some(payload) = first {
         if let Some(error) = payload.downcast_ref::<anyhow::Error>() {
-            eprintln!("Steel constructor failed: {error:#}");
+            eprintln!("Steel startup failed: {error:#}");
         }
         resume_unwind(payload)
     }
@@ -1077,6 +1110,37 @@ pub(super) fn controls() {
         let run = Run::new(now(), Pending, pin.clone());
         bootstrap::reservation_control(&run, started);
     }
+
+    // Model pthread_create failure without exhausting threads. Drop the real
+    // owner's captures before returning the error, just as Builder does.
+    let run = Run::new(now(), ExecEnoent, pin.clone());
+    let mut setup = prepare(&run, &run.pin.path);
+    setup.spawn_owner = |task| {
+        drop(task);
+        Err(io::Error::from_raw_os_error(libc::EAGAIN))
+    };
+    let failure = catch_unwind(AssertUnwindSafe(|| supervise(&run, setup))).unwrap_err();
+    let error = failure.downcast::<anyhow::Error>().unwrap();
+    assert_eq!(error.to_string(), "start owner thread");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    let state = run.state.lock();
+    assert!(state.abort && state.policy.cancelled && state.secondary == 0);
+    assert!(state.reserved.is_none() && state.pid == 0 && state.wait.is_null());
+    assert!(!state.has("spawn") && !state.has("owner_exit") && !state.has("owner_join"));
+    for event in [
+        "owner_start_aborted",
+        "controller_exit",
+        "controller_join",
+        "caller_wake",
+        "caller_exit",
+        "caller_join",
+    ] {
+        assert!(state.has(event), "missing {event}");
+    }
+    drop(state);
 
     // An embedded NUL is rejected by std before a child can exist. Exercise
     // the real constructor and the same abort, disconnection and join paths.
