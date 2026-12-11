@@ -400,7 +400,9 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
             expected_features,
             "{mode}"
         );
-        let supervisor_enabled = expected_features.split(',').any(|f| f == "process-supervisor");
+        let supervisor_enabled = expected_features
+            .split(',')
+            .any(|f| f == "process-supervisor");
         assert_eq!(
             lines
                 .filter(|line| line.split_whitespace().next() == Some("libc"))
