@@ -797,11 +797,39 @@ responses are at `planningContext.history[7].plan.revision.responses` (v8).
 The v9 `framing-and-budgets` step adds the public suffix and malformed quoted
 identifier regressions.
 
-#453 owns opening and reading manifest files, filesystem validation and
-containment. #404 looks up and spawns runners, #406 loads plugins and grants
-permissions, #407 interprets provider files, and #420 starts and routes named
-workers. A build (#408) may create the launch target. #406 re-resolves the
-launch path after the build, including when a launch target already existed.
+#507 provides `yinz_config::plugin_manifest::discover_manifest_path` on Linux
+and macOS. Parsing uses the supplied source path as a diagnostic label. Native
+discovery starts at the caller's held manifest-parent directory and takes a
+declared field and either a prepared relative C string or a lookup-only program
+tag. Lookup-only programs return without checking the filesystem or PATH. For a
+relative path, the first operation is a followed metadata lookup of the complete
+original operand. Its native error or nonregular selection takes precedence over
+component discovery, and it requires no file-content access.
+
+After a regular selection, discovery records the ordered native forward and
+explicit parent transitions, using unchanged component bytes. It compares
+one-name directory metadata with the reached handle. It returns a matching
+regular terminal observation or hands off an intermediate or terminal link with
+its observed type and identity. The result borrows the caller's descriptor when
+the parent stays at the base and owns the reached descriptor after a transition.
+Every result preserves the supplied field. Auxiliary failures retain the
+original regular type, device and inode alongside the later error or conflicting
+observation.
+
+These observations describe what each native operation saw at that instant.
+The held manifest directory supplies the lookup base, which can be inside a
+separately pinned Git containment root. #525 owns declaration admission,
+borrowed projection and diagnostic formatting. The parser's 65,536-byte UTF-8
+source limit applies to text parsing. The native seam takes an already prepared
+operand.
+
+#405 owns manifest selection. #453 owns opening and reading manifest files and
+composing the completed validator. #522 owns named containment and closing
+confirmation, #518 platform attachment evidence, #517 link traversal, #514
+missing build outputs and #510 opaque aliases. #404 looks up and spawns runners,
+#407 interprets provider files, and #420 starts and routes named workers.
+#406 loads plugins, grants permissions and re-resolves the launch path after a
+build (#408), including when a launch target already existed.
 
 ### Configured runner example
 

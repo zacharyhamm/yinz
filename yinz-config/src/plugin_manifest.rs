@@ -9,6 +9,15 @@ use yinz_types::data::PermissionType;
 mod leaf;
 mod text;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use paths::{
+    discover_manifest_path, ManifestPathAuxiliaryError, ManifestPathDiscovery, ManifestPathField,
+    ManifestPathLinkRole, ManifestPathOperand, ManifestPathOutcome, ManifestPathParent,
+    ManifestPathPhase, ManifestPathStep, NativePathMetadata,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
     pub launch: ManifestLaunch,
@@ -474,3 +483,7 @@ mod tests;
 #[cfg(test)]
 #[path = "unit/plugin_manifest_text.rs"]
 mod text_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "unit/plugin_manifest_paths.rs"]
+mod path_tests;
