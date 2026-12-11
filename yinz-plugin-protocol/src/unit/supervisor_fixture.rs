@@ -9,11 +9,17 @@ use std::time::{Duration, Instant};
 
 pub(super) const EXIT: i32 = 37;
 pub(super) const FALLBACK_EXIT: i32 = 93;
-pub(super) const READY: &str = "printf '%s\\n' \"$$\" >&\"$YINZ_TEST_RUNNER_READY_FD\" || exit 94";
+// Open the inherited pipe ends on single-digit descriptors in the shell.
+// Dash only accepts single-digit operands for <& and >&. This runs after
+// exec, when Rust's close-on-exec spawn descriptors are already gone.
+pub(super) const READY: &str = r#"
+exec 8<"$YINZ_TEST_RUNNER_CONTROL_PATH" 9>"$YINZ_TEST_RUNNER_READY_PATH"
+printf '%s\n' "$$" >&9 || exit 94
+"#;
 pub(super) const GATE_LOOP: &str = r#"
-while IFS= read -r request <&"$YINZ_TEST_RUNNER_CONTROL_FD"; do
+while IFS= read -r request <&8; do
     case "$request" in
-        ping) printf 'pong\n' >&"$YINZ_TEST_RUNNER_READY_FD" || exit 94 ;;
+        ping) printf 'pong\n' >&9 || exit 94 ;;
         exit) exit 37 ;;
         *) exit 94 ;;
     esac
@@ -515,8 +521,11 @@ impl Gates {
         let control_fd = child_fds.0.as_raw_fd();
         let ready_fd = child_fds.1.as_raw_fd();
         command
-            .env("YINZ_TEST_RUNNER_CONTROL_FD", control_fd.to_string())
-            .env("YINZ_TEST_RUNNER_READY_FD", ready_fd.to_string());
+            .env(
+                "YINZ_TEST_RUNNER_CONTROL_PATH",
+                format!("/dev/fd/{control_fd}"),
+            )
+            .env("YINZ_TEST_RUNNER_READY_PATH", format!("/dev/fd/{ready_fd}"));
         // Gates reserve both descriptors until spawn returns. Clearing
         // CLOEXEC in the child keeps their numbers and leaves Rust's own
         // spawn descriptors and the parent gate ends alone.
