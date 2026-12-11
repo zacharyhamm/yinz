@@ -645,14 +645,14 @@ impl MouseHandler {
                 None
             },
             clicked_pane,
-            advanced_mouse_actions: tab.advanced_mouse_actions,
+            advanced_mouse_actions: tab.mouse_options.advanced_mouse_actions,
             pinned_selectable,
             pinned_unselectable,
-            focus_follows_mouse: tab.focus_follows_mouse,
-            mouse_click_through: tab.mouse_click_through,
-            mouse_scroll_resize: tab.mouse_scroll_resize,
-            context_menu_enabled: tab.context_menu_on_right_click,
-            context_menu_override_agent_mouse: tab.context_menu_override_agent_mouse,
+            focus_follows_mouse: tab.mouse_options.focus_follows_mouse,
+            mouse_click_through: tab.mouse_options.mouse_click_through,
+            mouse_scroll_resize: tab.mouse_options.mouse_scroll_resize,
+            context_menu_enabled: tab.mouse_options.context_menu_on_right_click,
+            context_menu_override_agent_mouse: tab.mouse_options.context_menu_override_agent_mouse,
             passthrough_pane_id,
         })
     }
@@ -1637,7 +1637,7 @@ impl MouseHandler {
     ) -> Result<MouseEffect> {
         let previous_hover_pane_id = tab.mouse_hover_pane_id.get(&client_id).copied();
 
-        if tab.mouse_hover_effects {
+        if tab.mouse_options.mouse_hover_effects {
             let previous_plugin_hover_pane_id = tab.plugin_hover_pane_id.get(&client_id).copied();
             let current_plugin_hover_pane_id = match pane_id {
                 Some(pid) if matches!(pid, PaneId::Plugin(_)) => Some(pid),
@@ -1673,9 +1673,14 @@ impl MouseHandler {
             Some(pid) => {
                 if let Some(pane) = tab.get_pane_with_id(pid) {
                     let pane_is_selectable = pane.selectable();
-                    if tab.advanced_mouse_actions && tab.mouse_hover_effects && pane_is_selectable {
+                    if tab.mouse_options.advanced_mouse_actions
+                        && tab.mouse_options.mouse_hover_effects
+                        && pane_is_selectable
+                    {
                         tab.mouse_hover_pane_id.insert(client_id, pid);
-                    } else if tab.advanced_mouse_actions || !tab.mouse_hover_effects {
+                    } else if tab.mouse_options.advanced_mouse_actions
+                        || !tab.mouse_options.mouse_hover_effects
+                    {
                         tab.mouse_hover_pane_id.remove(&client_id);
                     }
                     tab.mouse_last_pane_id.insert(client_id, pid);
@@ -1786,7 +1791,7 @@ impl MouseHandler {
                 }
             }
 
-            if event.event_type == MouseEventType::Motion && tab.mouse_hover_effects {
+            if event.event_type == MouseEventType::Motion && tab.mouse_options.mouse_hover_effects {
                 tab.last_mouse_activity_time
                     .insert(client_id, Instant::now());
                 let entered_pane = tab.mouse_last_pane_id.get(&client_id) != Some(&pane_id);

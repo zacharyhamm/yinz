@@ -902,7 +902,7 @@ impl Tab {
                     current_pane_group.clone(),
                     false,
                     false,
-                    self.mouse_scroll_resize,
+                    self.mouse_options.mouse_scroll_resize,
                     self.dimmed_clients.clone(),
                 );
                 pane_contents_and_ui.set_titles_style(self.pane_frame_style.draws_titles());

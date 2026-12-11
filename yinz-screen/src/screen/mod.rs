@@ -107,7 +107,9 @@ use crate::{
     panes::PaneId,
     plugins::{PluginId, PluginInstruction, PluginRenderAsset},
     pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane},
-    tab::{ExtractedPanePlacement, Pane, Tab},
+    tab::{
+        ExtractedPanePlacement, Pane, Tab, TabConfig, TabIdentity, TabMouseOptions, TabSharedState,
+    },
     thread_bus::Bus,
     ui::loading_indication::LoadingIndication,
     ClientId, ServerInstruction,
@@ -2010,51 +2012,64 @@ impl Screen {
 
         let position = TabPosition::new(self.core.tabs.len());
         let tab_size = self.size_for_client(client_id);
+        let os_api = self
+            .core
+            .bus
+            .os_input
+            .as_ref()
+            .with_context(err_context)?
+            .clone();
         let mut tab = Tab::new(
-            tab_id,
-            position,
-            tab_name,
-            tab_size,
-            self.core.character_cell_size.clone(),
-            self.core.stacked_resize.clone(),
-            self.core.stacked_pane_list.clone(),
-            self.core.sixel_image_store.clone(),
-            self.core.kitty_image_store.clone(),
-            self.core
-                .bus
-                .os_input
-                .as_ref()
-                .with_context(err_context)?
-                .clone(),
-            self.core.bus.senders.clone(),
-            self.core.max_panes,
-            self.core.style,
-            self.core.default_mode_info.clone(),
-            self.core.pane_frame_style,
-            self.core.auto_layout,
-            self.core.connected_clients.clone(),
-            self.core.session_is_mirrored,
-            client_id,
-            self.core.copy_options.clone(),
-            self.core.terminal_emulator_colors.clone(),
-            self.core.terminal_emulator_color_codes.clone(),
+            TabIdentity {
+                id: tab_id,
+                position,
+                name: tab_name,
+                display_area: tab_size,
+                client_id,
+            },
             swap_layouts,
-            self.core.default_shell.clone(),
-            self.core.debug,
-            self.core.arrow_fonts,
-            self.core.styled_underlines,
-            self.core.osc8_hyperlinks,
-            self.core.explicitly_disable_kitty_keyboard_protocol,
-            self.core.default_editor.clone(),
-            self.core.current_pane_group.clone(),
-            self.core.currently_marking_pane_group.clone(),
-            self.core.advanced_mouse_actions,
-            self.core.mouse_scroll_resize,
-            self.core.mouse_hover_effects,
-            self.core.focus_follows_mouse,
-            self.core.mouse_click_through,
-            self.menus.context_menu_on_right_click,
-            self.menus.context_menu_override_agent_mouse,
+            TabConfig {
+                max_panes: self.core.max_panes,
+                style: self.core.style,
+                default_mode_info: self.core.default_mode_info.clone(),
+                pane_frame_style: self.core.pane_frame_style,
+                auto_layout: self.core.auto_layout,
+                session_is_mirrored: self.core.session_is_mirrored,
+                copy_options: self.core.copy_options.clone(),
+                default_shell: self.core.default_shell.clone(),
+                default_editor: self.core.default_editor.clone(),
+                debug: self.core.debug,
+                arrow_fonts: self.core.arrow_fonts,
+                styled_underlines: self.core.styled_underlines,
+                osc8_hyperlinks: self.core.osc8_hyperlinks,
+                explicitly_disable_kitty_keyboard_protocol: self
+                    .core
+                    .explicitly_disable_kitty_keyboard_protocol,
+                max_agent_width: self.core.max_agent_width,
+                mouse: TabMouseOptions {
+                    advanced_mouse_actions: self.core.advanced_mouse_actions,
+                    mouse_scroll_resize: self.core.mouse_scroll_resize,
+                    mouse_hover_effects: self.core.mouse_hover_effects,
+                    focus_follows_mouse: self.core.focus_follows_mouse,
+                    mouse_click_through: self.core.mouse_click_through,
+                    context_menu_on_right_click: self.menus.context_menu_on_right_click,
+                    context_menu_override_agent_mouse: self.menus.context_menu_override_agent_mouse,
+                },
+            },
+            TabSharedState {
+                stacked_resize: self.core.stacked_resize.clone(),
+                stacked_pane_list: self.core.stacked_pane_list.clone(),
+                character_cell_size: self.core.character_cell_size.clone(),
+                sixel_image_store: self.core.sixel_image_store.clone(),
+                kitty_image_store: self.core.kitty_image_store.clone(),
+                connected_clients_in_app: self.core.connected_clients.clone(),
+                terminal_emulator_colors: self.core.terminal_emulator_colors.clone(),
+                terminal_emulator_color_codes: self.core.terminal_emulator_color_codes.clone(),
+                current_pane_group: self.core.current_pane_group.clone(),
+                currently_marking_pane_group: self.core.currently_marking_pane_group.clone(),
+            },
+            os_api,
+            self.core.bus.senders.clone(),
         );
         for (client_id, mode_info) in &self.core.mode_info {
             tab.change_mode_info(mode_info.clone(), *client_id);
@@ -2068,7 +2083,6 @@ impl Screen {
         if let Some(aggregate) = self.sixel_host_support_aggregate() {
             tab.update_sixel_host_support(aggregate);
         }
-        tab.max_agent_width = self.core.max_agent_width;
         tab.update_background_opacity(self.core.background_opacity);
         tab.update_selection_options(
             self.core.osc133_command_selection,

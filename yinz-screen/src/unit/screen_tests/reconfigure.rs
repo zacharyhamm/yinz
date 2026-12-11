@@ -282,7 +282,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     );
     for tab in screen.core.tabs.values() {
         assert_eq!(
-            tab.context_menu_override_agent_mouse,
+            tab.mouse_options().context_menu_override_agent_mouse,
             context_menu_override_agent_mouse
         );
     }

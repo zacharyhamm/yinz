@@ -3840,7 +3840,7 @@ fn plugin_gestures_preserve_selection_independent_delivery_and_chrome_hover() {
             },
             ModeInfo::default(),
         );
-        tab.mouse_click_through = true;
+        tab.update_mouse_click_through(true);
         let id = add_test_plugin(&mut tab, client, focus);
         tab.set_pane_selectable(id, selectable);
         let pane = tab.get_pane_with_id_mut(id).unwrap();
@@ -3961,7 +3961,7 @@ fn plugin_drags_from_two_clients_keep_their_own_capture() {
         },
         ModeInfo::default(),
     );
-    tab.mouse_click_through = true;
+    tab.update_mouse_click_through(true);
     tab.add_client(other, None).unwrap();
     tab.handle_pty_bytes(TerminalId::new(1), b"terminal text".to_vec())
         .unwrap();

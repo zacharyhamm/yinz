@@ -184,9 +184,9 @@ rust-version = "1.99.1"
 # put an allocation on every message through the server's hot channels.
 large_enum_variant = "allow"
 
-# `Tab::new`, `route_action` and a handful of their neighbours thread session state through by
-# hand. The fix is parameter structs, which is a refactor of the call graph rather than a lint
-# fix.
+# `route_action` and a handful of its neighbours thread session state through by hand. The fix
+# is parameter structs, as `Tab::new` now takes, which is a refactor of the call graph rather
+# than a lint fix.
 too_many_arguments = "allow"
 
 # `ConfigError` carries the KDL span of what went wrong and the plugin host's errors carry the

@@ -11,7 +11,7 @@ fn leaving_a_hover_highlight_for_a_nonselectable_pane_requests_a_render() {
     tab.get_pane_with_id_mut(destination)
         .unwrap()
         .set_selectable(false);
-    tab.advanced_mouse_actions = false;
+    tab.update_advanced_mouse_actions(false);
     tab.handle_pty_bytes(crate::TerminalId::new(1), b"link".to_vec())
         .unwrap();
     tab.set_plugin_regex_highlights_for_pane(

@@ -1,12 +1,9 @@
+use super::test_tab::{test_tab_senders, TestTab, TEST_TAB_CLIENT};
 use super::{Output, Tab};
 use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
 use crate::screen::ScreenInstruction;
-use crate::tab::CopyOptions;
-use crate::{
-    os_input_output::ServerOsApi, pane_groups::PaneGroups, panes::PaneId,
-    plugins::PluginInstruction, thread_bus::ThreadSenders, ClientId,
-};
+use crate::{os_input_output::ServerOsApi, panes::PaneId, plugins::PluginInstruction, ClientId};
 use std::sync::Arc;
 use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
@@ -14,10 +11,7 @@ use yinz_bus::os_input_output::{
 };
 use yinz_types::input::options::PaneFrameStyle;
 use yinz_types::internal_ids::ProcessId;
-use yinz_types::internal_ids::TabId;
-use yinz_types::internal_ids::TabPosition;
 use yinz_types::internal_ids::TerminalId;
-use yinz_types::multiplayer::AttachedClients;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -229,87 +223,18 @@ impl MockPtyInstructionBus {
 }
 
 fn create_new_tab(size: Size, default_mode: ModeInfo) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    let max_panes = None;
+    let client_id = TEST_TAB_CLIENT;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]),
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+        Box::new(FakeInputOutput::default()),
+        test_tab_senders(),
+    )
+    .build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],
@@ -332,88 +257,19 @@ fn create_new_tab_with_stacked_pane_list(
     stacked_pane_list: bool,
     base_layout_and_ids: Option<BaseLayoutAndIds>,
 ) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    let max_panes = None;
+    let client_id = TEST_TAB_CLIENT;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let stacked_pane_list = Rc::new(Cell::new(stacked_pane_list));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut test_tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        stacked_pane_list,
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]),
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,
-        false,
-        false,
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
+        Box::new(FakeInputOutput::default()),
+        test_tab_senders(),
     );
+    test_tab.shared.stacked_pane_list = Rc::new(Cell::new(stacked_pane_list));
+    let mut tab = test_tab.build();
     let (base_layout, new_terminal_ids) = base_layout_and_ids.unwrap_or_else(|| {
         (
             TiledPaneLayout::default(),
@@ -434,87 +290,19 @@ fn create_new_tab_with_stacked_pane_list(
 }
 
 fn create_new_tab_without_pane_frames(size: Size, default_mode: ModeInfo) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    let max_panes = None;
+    let client_id = TEST_TAB_CLIENT;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::None;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut test_tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]),
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
+        Box::new(FakeInputOutput::default()),
+        test_tab_senders(),
     );
+    test_tab.config.pane_frame_style = PaneFrameStyle::None;
+    let mut tab = test_tab.build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],
@@ -546,93 +334,29 @@ fn create_new_tab_with_swap_layouts(
     draw_pane_frames: bool,
     stacked_resize: bool,
 ) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let mut senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
+    let client_id = TEST_TAB_CLIENT;
+    let mut senders = test_tab_senders();
     let (mock_plugin_sender, _mock_plugin_receiver): ChannelWithContext<PluginInstruction> =
         channels::unbounded();
     senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
-    let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(stacked_resize));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut test_tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        if draw_pane_frames {
-            PaneFrameStyle::Full
-        } else {
-            PaneFrameStyle::None
-        },
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        swap_layouts,
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
+        Box::new(FakeInputOutput::default()),
+        senders,
     );
+    test_tab.swap_layouts = swap_layouts;
+    test_tab.config.pane_frame_style = if draw_pane_frames {
+        PaneFrameStyle::Full
+    } else {
+        PaneFrameStyle::None
+    };
+    test_tab.shared.stacked_resize = Rc::new(Cell::new(stacked_resize));
+    let mut tab = test_tab.build();
     let (
         base_layout,
         base_floating_layout,
@@ -659,87 +383,18 @@ fn create_new_tab_with_swap_layouts(
 }
 
 fn create_new_tab_with_os_api(size: Size, default_mode: ModeInfo, os_api: &FakeInputOutput) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(os_api.clone());
-    let senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    let max_panes = None;
+    let client_id = TEST_TAB_CLIENT;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]), // swap layouts
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+        Box::new(os_api.clone()),
+        test_tab_senders(),
+    )
+    .build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],
@@ -754,90 +409,21 @@ fn create_new_tab_with_os_api(size: Size, default_mode: ModeInfo, os_api: &FakeI
 }
 
 fn create_new_tab_with_layout(size: Size, default_mode: ModeInfo, layout: &str) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    let max_panes = None;
+    let client_id = TEST_TAB_CLIENT;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
     let layout =
         yinz_config::layout::from_str(layout, "layout_file_name".into(), None, None).unwrap();
     let (tab_layout, floating_panes_layout) = layout.new_tab();
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]), // swap layouts
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+        Box::new(FakeInputOutput::default()),
+        test_tab_senders(),
+    )
+    .build();
     let pane_ids = tab_layout
         .extract_run_instructions()
         .iter()
@@ -867,88 +453,20 @@ fn create_new_tab_with_mock_pty_writer(
     default_mode: ModeInfo,
     mock_pty_writer: SenderWithContext<PtyWriteInstruction>,
 ) -> Tab {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let mut senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
+    let client_id = TEST_TAB_CLIENT;
+    let mut senders = test_tab_senders();
     senders.replace_to_pty_writer(mock_pty_writer);
-    let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
         mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]), // swap layouts
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+        Box::new(FakeInputOutput::default()),
+        senders,
+    )
+    .build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],
@@ -968,89 +486,23 @@ fn create_new_tab_with_sixel_support(
 ) -> Tab {
     // this is like the create_new_tab function but includes stuff needed for sixel,
     // eg. character_cell_size
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-    let senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    let max_panes = None;
+    let client_id = TEST_TAB_CLIENT;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..Default::default()
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_size = Rc::new(RefCell::new(Some(SizeInPixels {
+    let mut test_tab = TestTab::new(
+        size,
+        mode_info,
+        Box::new(FakeInputOutput::default()),
+        test_tab_senders(),
+    );
+    test_tab.shared.sixel_image_store = sixel_image_store;
+    test_tab.shared.character_cell_size = Rc::new(RefCell::new(Some(SizeInPixels {
         width: 8,
         height: 21,
     })));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
-        size,
-        character_cell_size,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
-        mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]), // swap layouts
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+    let mut tab = test_tab.build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],
@@ -1308,89 +760,16 @@ fn create_new_tab_with_plugin_receiver_and_os(
     default_mode: ModeInfo,
     os_api: Box<FakeInputOutput>,
 ) -> (Tab, Receiver<(PluginInstruction, ErrorContext)>) {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let mut senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
+    let client_id = TEST_TAB_CLIENT;
+    let mut senders = test_tab_senders();
     let (mock_plugin_sender, mock_plugin_receiver): ChannelWithContext<PluginInstruction> =
         channels::unbounded();
     senders.replace_to_plugin(SenderWithContext::new(mock_plugin_sender));
-    let max_panes = None;
     let mode_info = ModeInfo {
         session_name: Some("test".into()),
         ..default_mode
     };
-    let style = Style::default();
-    let draw_pane_frames = PaneFrameStyle::Full;
-    let auto_layout = true;
-    let client_id = ClientId::new(1);
-    let session_is_mirrored = true;
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let debug = false;
-    let arrow_fonts = true;
-    let styled_underlines = true;
-    let osc8_hyperlinks = true;
-    let explicitly_disable_kitty_keyboard_protocol = false;
-    let advanced_mouse_actions = true;
-    let mouse_scroll_resize = true;
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
-        size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
-        senders,
-        max_panes,
-        style,
-        mode_info,
-        draw_pane_frames,
-        auto_layout,
-        connected_clients,
-        session_is_mirrored,
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]),
-        PathBuf::from("my_default_shell"),
-        debug,
-        arrow_fonts,
-        styled_underlines,
-        osc8_hyperlinks,
-        explicitly_disable_kitty_keyboard_protocol,
-        None,
-        current_group,
-        currently_marking_pane_group,
-        advanced_mouse_actions,
-        mouse_scroll_resize,
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+    let mut tab = TestTab::new(size, mode_info, os_api, senders).build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],
@@ -1416,80 +795,21 @@ fn create_new_tab_with_screen_receiver(
     size: Size,
     default_mode: ModeInfo,
 ) -> (Tab, Receiver<(ScreenInstruction, ErrorContext)>) {
-    let index = 0;
-    let position = 0;
-    let name = String::new();
-    let os_api = Box::new(FakeInputOutput::default());
-
+    let client_id = TEST_TAB_CLIENT;
     let (screen_sender, screen_receiver) = channels::unbounded();
-    let screen_sender = SenderWithContext::new(screen_sender);
-    let mut senders = ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    }
-    .silently_fail_on_send();
-    senders.to_screen = Some(screen_sender);
-
-    let max_panes = None;
-    let client_id = ClientId::new(1);
-    let mut connected_clients = AttachedClients::default();
-    connected_clients.insert(client_id);
-    let connected_clients = Rc::new(RefCell::new(connected_clients));
-    let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(Cell::new(true));
-    let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
-    let copy_options = CopyOptions::default();
-    let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
-    let current_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
-        context: Some(crate::test_context()),
-        ..Default::default()
-    })));
-    let currently_marking_pane_group = Rc::new(RefCell::new(HashMap::new()));
-    let mut tab = Tab::new(
-        TabId::new(index),
-        TabPosition::new(position),
-        name,
+    let mut senders = test_tab_senders();
+    senders.to_screen = Some(SenderWithContext::new(screen_sender));
+    let mode_info = ModeInfo {
+        session_name: Some("test".into()),
+        ..default_mode
+    };
+    let mut tab = TestTab::new(
         size,
-        character_cell_info,
-        stacked_resize,
-        Rc::new(Cell::new(false)),
-        sixel_image_store,
-        Rc::new(RefCell::new(KittyImageStore::default())),
-        os_api,
+        mode_info,
+        Box::new(FakeInputOutput::default()),
         senders,
-        max_panes,
-        Style::default(),
-        ModeInfo {
-            session_name: Some("test".into()),
-            ..default_mode
-        },
-        PaneFrameStyle::Full,
-        true, // auto_layout
-        connected_clients,
-        true, // session_is_mirrored
-        Some(client_id),
-        copy_options,
-        terminal_emulator_colors,
-        terminal_emulator_color_codes,
-        (vec![], vec![]),
-        PathBuf::from("my_default_shell"),
-        false, // debug
-        true,  // arrow_fonts
-        true,  // styled_underlines
-        true,  // osc8_hyperlinks
-        false, // explicitly_disable_kitty_keyboard_protocol
-        None,
-        current_group,
-        currently_marking_pane_group,
-        true,  // advanced_mouse_actions
-        true,  // mouse_scroll_resize
-        true,  // mouse_hover_effects
-        false, // focus_follows_mouse
-        false, // mouse_click_through
-        false, // context_menu_on_right_click
-        true,  // context_menu_override_agent_mouse
-    );
+    )
+    .build();
     tab.apply_layout(
         TiledPaneLayout::default(),
         vec![],

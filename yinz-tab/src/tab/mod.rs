@@ -319,6 +319,86 @@ struct WorkerStack {
     members: Vec<PaneId>,
 }
 
+/// Who a new tab is: its id, its place among the session's tabs, its name, the area it is laid
+/// out in and the client it opens for, if any.
+pub struct TabIdentity {
+    pub id: TabId,
+    pub position: TabPosition,
+    /// Empty for the default "Tab #N".
+    pub name: String,
+    pub display_area: Size,
+    pub client_id: Option<ClientId>,
+}
+
+/// The session's mouse and context-menu options as one tab applies them. Each field is named,
+/// so a caller cannot transpose two of them, as it could seven positional bools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabMouseOptions {
+    pub advanced_mouse_actions: bool,
+    pub mouse_scroll_resize: bool,
+    pub mouse_hover_effects: bool,
+    pub focus_follows_mouse: bool,
+    pub mouse_click_through: bool,
+    pub context_menu_on_right_click: bool,
+    pub context_menu_override_agent_mouse: bool,
+}
+
+/// Session configuration a new tab copies. The tab keeps its own copy, and the screen updates
+/// it through the tab's `update_*` methods when the configuration changes.
+pub struct TabConfig {
+    pub max_panes: Option<usize>,
+    pub style: Style,
+    pub default_mode_info: ModeInfo,
+    pub pane_frame_style: PaneFrameStyle,
+    pub auto_layout: bool,
+    pub session_is_mirrored: bool,
+    pub copy_options: CopyOptions,
+    pub default_shell: PathBuf,
+    pub default_editor: Option<PathBuf>,
+    pub debug: bool,
+    pub arrow_fonts: bool,
+    pub styled_underlines: bool,
+    pub osc8_hyperlinks: bool,
+    pub explicitly_disable_kitty_keyboard_protocol: bool,
+    pub max_agent_width: usize,
+    pub mouse: TabMouseOptions,
+}
+
+/// Session state the screen owns and shares with every tab, and through each tab with its panes.
+/// Each handle stays shared because the screen changes it after the tab exists, or the panes
+/// write it, and the tab and panes must see the live value.
+pub struct TabSharedState {
+    /// Written by the screen's reconfigure (`configuration.rs`); read by the tab and its
+    /// `TiledPanes`.
+    pub stacked_resize: Rc<Cell<bool>>,
+    /// Written by the screen's reconfigure (`configuration.rs`); read by the tab.
+    pub stacked_pane_list: Rc<Cell<bool>>,
+    /// Written by the screen when the host reports its pixel size (`capabilities.rs`); read
+    /// live by panes, each `Grid`, `SixelGrid` and `KittyGrid`. It holds a `Copy` value, but
+    /// stays a `RefCell` because `Grid::new` stores it.
+    pub character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
+    /// Written by every pane's `SixelGrid` while parsing and by `Output` while rendering.
+    pub sixel_image_store: Rc<RefCell<SixelImageStore>>,
+    /// Written by every pane's `KittyGrid` while parsing and by `Output` while rendering.
+    pub kitty_image_store: Rc<RefCell<KittyImageStore>>,
+    /// Every client attached to the session. Written by the screen on attach and detach
+    /// (`clients.rs`); read by the tab, its pane collections' render and `LayoutApplier`.
+    pub connected_clients_in_app: Rc<RefCell<AttachedClients>>,
+    /// The host terminal's palette. Written field by field by the screen when the host
+    /// answers a color query (`capabilities.rs`); stored by each `Grid` (through
+    /// `TerminalPane::new`), each `PluginPane` and `LayoutApplier`, which read the live value.
+    /// `Palette` is `Copy`, but this stays a `RefCell` because `Grid::new` stores it.
+    pub terminal_emulator_colors: Rc<RefCell<Palette>>,
+    /// The host's answers to indexed color queries, with the same writer and readers as
+    /// `terminal_emulator_colors`.
+    pub terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
+    /// Written by the screen (`mod.rs`, `clients.rs`, `migration.rs`); read by the tab to
+    /// build render input and mode updates.
+    pub current_pane_group: Rc<RefCell<PaneGroups>>,
+    /// Same writers and readers as `current_pane_group`.
+    pub currently_marking_pane_group: Rc<RefCell<HashMap<ClientId, bool>>>,
+}
+
 pub struct Tab {
     worker_stacks: HashMap<PaneId, WorkerStack>,
     /// Only this tab owns the strong reference; delayed launches hold weak references.
@@ -457,13 +537,7 @@ pub struct Tab {
     last_hint_text: HashMap<ClientId, BTreeMap<usize, StyledText>>,
     last_active_pane_scroll: HashMap<ClientId, Option<(usize, usize)>>,
     current_pane_group: Rc<RefCell<PaneGroups>>,
-    advanced_mouse_actions: bool,
-    mouse_scroll_resize: bool,
-    mouse_hover_effects: bool,
-    focus_follows_mouse: bool,
-    mouse_click_through: bool,
-    pub context_menu_on_right_click: bool,
-    pub context_menu_override_agent_mouse: bool,
+    mouse_options: TabMouseOptions,
     osc133_command_selection: bool,
     word_separators: String,
     currently_marking_pane_group: Rc<RefCell<HashMap<ClientId, bool>>>,
@@ -532,46 +606,50 @@ impl Tab {
     }
 
     pub fn new(
-        id: TabId,
-        position: TabPosition,
-        name: String,
-        display_area: Size,
-        character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-        stacked_resize: Rc<Cell<bool>>,
-        stacked_pane_list: Rc<Cell<bool>>,
-        sixel_image_store: Rc<RefCell<SixelImageStore>>,
-        kitty_image_store: Rc<RefCell<KittyImageStore>>,
+        identity: TabIdentity,
+        swap_layouts: (Vec<SwapTiledLayout>, Vec<SwapFloatingLayout>),
+        config: TabConfig,
+        shared: TabSharedState,
         os_api: Box<dyn ServerOsApi>,
         senders: ThreadSenders,
-        max_panes: Option<usize>,
-        style: Style,
-        default_mode_info: ModeInfo,
-        pane_frame_style: PaneFrameStyle,
-        auto_layout: bool,
-        connected_clients_in_app: Rc<RefCell<AttachedClients>>,
-        session_is_mirrored: bool,
-        client_id: Option<ClientId>,
-        copy_options: CopyOptions,
-        terminal_emulator_colors: Rc<RefCell<Palette>>,
-        terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
-        swap_layouts: (Vec<SwapTiledLayout>, Vec<SwapFloatingLayout>),
-        default_shell: PathBuf,
-        debug: bool,
-        arrow_fonts: bool,
-        styled_underlines: bool,
-        osc8_hyperlinks: bool,
-        explicitly_disable_kitty_keyboard_protocol: bool,
-        default_editor: Option<PathBuf>,
-        current_pane_group: Rc<RefCell<PaneGroups>>,
-        currently_marking_pane_group: Rc<RefCell<HashMap<ClientId, bool>>>,
-        advanced_mouse_actions: bool,
-        mouse_scroll_resize: bool,
-        mouse_hover_effects: bool,
-        focus_follows_mouse: bool,
-        mouse_click_through: bool,
-        context_menu_on_right_click: bool,
-        context_menu_override_agent_mouse: bool,
     ) -> Self {
+        let TabIdentity {
+            id,
+            position,
+            name,
+            display_area,
+            client_id,
+        } = identity;
+        let TabConfig {
+            max_panes,
+            style,
+            default_mode_info,
+            pane_frame_style,
+            auto_layout,
+            session_is_mirrored,
+            copy_options,
+            default_shell,
+            default_editor,
+            debug,
+            arrow_fonts,
+            styled_underlines,
+            osc8_hyperlinks,
+            explicitly_disable_kitty_keyboard_protocol,
+            max_agent_width,
+            mouse: mouse_options,
+        } = config;
+        let TabSharedState {
+            stacked_resize,
+            stacked_pane_list,
+            character_cell_size,
+            sixel_image_store,
+            kitty_image_store,
+            connected_clients_in_app,
+            terminal_emulator_colors,
+            terminal_emulator_color_codes,
+            current_pane_group,
+            currently_marking_pane_group,
+        } = shared;
         let default_name = format!("Tab #{}", id.get() + 1);
         let name = if name.is_empty() {
             default_name.clone()
@@ -627,7 +705,7 @@ impl Tab {
 
         Tab {
             agent_worktrees: HashMap::new(),
-            max_agent_width: 0,
+            max_agent_width,
             pending_render_damage: Vec::new(),
             agent_double_escape: false,
             pending_agent_escapes: HashMap::new(),
@@ -713,13 +791,7 @@ impl Tab {
             last_active_pane_scroll: HashMap::new(),
             current_pane_group,
             currently_marking_pane_group,
-            advanced_mouse_actions,
-            mouse_scroll_resize,
-            mouse_hover_effects,
-            focus_follows_mouse,
-            mouse_click_through,
-            context_menu_on_right_click,
-            context_menu_override_agent_mouse,
+            mouse_options,
             osc133_command_selection: true,
             word_separators: DEFAULT_WORD_SEPARATORS.to_owned(),
             connected_clients_in_app,
@@ -922,7 +994,10 @@ impl Tab {
                 + self.get_selectable_floating_panes().count();
             if selectable_pane_count > 1 && !self.is_fullscreen_active() {
                 let focused_pane_is_floating = self.floating_panes.panes_are_visible();
-                return resize_hint_variants(focused_pane_is_floating, self.mouse_scroll_resize);
+                return resize_hint_variants(
+                    focused_pane_is_floating,
+                    self.mouse_options.mouse_scroll_resize,
+                );
             }
         }
         BTreeMap::new()
@@ -3925,28 +4000,33 @@ impl Tab {
         self.auto_layout = auto_layout;
     }
     pub fn update_advanced_mouse_actions(&mut self, advanced_mouse_actions: bool) {
-        self.advanced_mouse_actions = advanced_mouse_actions;
+        self.mouse_options.advanced_mouse_actions = advanced_mouse_actions;
     }
     pub fn update_mouse_scroll_resize(&mut self, mouse_scroll_resize: bool) {
-        self.mouse_scroll_resize = mouse_scroll_resize;
+        self.mouse_options.mouse_scroll_resize = mouse_scroll_resize;
     }
     pub fn update_mouse_hover_effects(&mut self, mouse_hover_effects: bool) {
-        self.mouse_hover_effects = mouse_hover_effects;
+        self.mouse_options.mouse_hover_effects = mouse_hover_effects;
     }
     pub fn update_focus_follows_mouse(&mut self, focus_follows_mouse: bool) {
-        self.focus_follows_mouse = focus_follows_mouse;
+        self.mouse_options.focus_follows_mouse = focus_follows_mouse;
     }
     pub fn update_context_menu_on_right_click(&mut self, context_menu_on_right_click: bool) {
-        self.context_menu_on_right_click = context_menu_on_right_click;
+        self.mouse_options.context_menu_on_right_click = context_menu_on_right_click;
     }
     pub fn update_context_menu_override_agent_mouse(
         &mut self,
         context_menu_override_agent_mouse: bool,
     ) {
-        self.context_menu_override_agent_mouse = context_menu_override_agent_mouse;
+        self.mouse_options.context_menu_override_agent_mouse = context_menu_override_agent_mouse;
     }
     pub fn update_mouse_click_through(&mut self, mouse_click_through: bool) {
-        self.mouse_click_through = mouse_click_through;
+        self.mouse_options.mouse_click_through = mouse_click_through;
+    }
+    /// The mouse and context-menu options this tab applies. Only tests read them whole.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mouse_options(&self) -> TabMouseOptions {
+        self.mouse_options
     }
     pub fn update_selection_options(
         &mut self,
@@ -4452,6 +4532,10 @@ impl Tab {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "./unit/test_tab.rs"]
+mod test_tab;
 
 #[cfg(test)]
 #[path = "./unit/tab_tests/mod.rs"]
