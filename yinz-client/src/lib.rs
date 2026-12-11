@@ -60,7 +60,6 @@ use yinz_runtime::channels::ChannelWithContext;
 use yinz_runtime::channels::Shutdown;
 use yinz_runtime::envs;
 use yinz_runtime::errors::ErrorInstruction;
-use yinz_types::diagnostics::ClientContext;
 use yinz_types::envs::EnvironmentVariables;
 use yinz_types::keys::{KeyModifier, KeyWithModifier};
 use {
@@ -71,7 +70,10 @@ use {
 };
 
 /// Instructions related to the client-side application
-#[derive(Debug, Clone)]
+///
+/// `IntoStaticStr` yields the variant name that [`ClientInstruction::label`] reports in panic and
+/// error contexts.
+#[derive(Debug, Clone, strum_macros::IntoStaticStr)]
 pub(crate) enum ClientInstruction {
     Error(String),
     FromServer(u64, Box<ClientInstruction>),
@@ -195,38 +197,14 @@ impl From<ServerToClientMsg> for ClientInstruction {
     }
 }
 
-impl From<&ClientInstruction> for ClientContext {
-    fn from(client_instruction: &ClientInstruction) -> Self {
-        match *client_instruction {
-            ClientInstruction::Exit(_) | ClientInstruction::ClipboardDrainTimedOut => {
-                ClientContext::Exit
-            },
-            ClientInstruction::Error(_) => ClientContext::Error,
-            ClientInstruction::FromServer(_, ref instruction) => (&**instruction).into(),
-            ClientInstruction::ServerReaderDrained(_) => ClientContext::UnblockInputThread,
-            ClientInstruction::ClipboardUpdate(_) => ClientContext::Render,
-            ClientInstruction::DesktopNotification(_) => ClientContext::Render,
-            ClientInstruction::Render(_) => ClientContext::Render,
-            ClientInstruction::UnblockInputThread => ClientContext::UnblockInputThread,
-            ClientInstruction::Connected { .. } => ClientContext::Connected,
-            ClientInstruction::Log(_) => ClientContext::Log,
-            ClientInstruction::LogError(_) => ClientContext::LogError,
-            ClientInstruction::SwitchSession(..)
-            | ClientInstruction::SessionRequest(..)
-            | ClientInstruction::UpdateRequest(..) => ClientContext::SwitchSession,
-            ClientInstruction::SetSynchronizedOutput(..) => ClientContext::SetSynchronisedOutput,
-            ClientInstruction::UnblockCliPipeInput(..) => ClientContext::UnblockCliPipeInput,
-            ClientInstruction::CliPipeOutput(..) => ClientContext::CliPipeOutput,
-            ClientInstruction::QueryTerminalSize => ClientContext::QueryTerminalSize,
-            ClientInstruction::RenamedSession(..) => ClientContext::RenamedSession,
-            ClientInstruction::SetMouseMode(_) => ClientContext::ConfigFileUpdated,
-            ClientInstruction::UserActivity | ClientInstruction::RepaintComplete => {
-                ClientContext::Render
-            },
-            ClientInstruction::ConfigFileUpdated => ClientContext::ConfigFileUpdated,
-            ClientInstruction::ForwardQueryToHost { .. }
-            | ClientInstruction::TerminalQueriesReady(_) => ClientContext::ForwardQueryToHost,
-            ClientInstruction::EmitNestedSessionFrame(..) => ClientContext::EmitNestedSessionFrame,
+impl ClientInstruction {
+    /// The variant name panic and error reports show for this instruction (`main_thread:
+    /// Render`). A message tagged with its server reader's generation is labelled by the
+    /// message it carries.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            ClientInstruction::FromServer(_, instruction) => instruction.label(),
+            other => other.into(),
         }
     }
 }

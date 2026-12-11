@@ -16,15 +16,13 @@ use crate::ClientId;
 use crate::PaneId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 use yinz_config::screen_config::ScreenConfig;
 use yinz_host_protocol::notifications::PendingNotification;
 use yinz_ipc::ipc::PixelDimensions;
 use yinz_ipc::nested_session::NestedSessionMessage;
 use yinz_types::agent::AgentInfo;
-use yinz_types::diagnostics::ScreenContext;
-use yinz_types::geometry::{Direction, FloatingPaneCoordinates, Resize, ResizeStrategy};
+use yinz_types::geometry::{Direction, FloatingPaneCoordinates, ResizeStrategy};
 use yinz_types::input::actions::Action;
 use yinz_types::input::keybinds::Keybinds;
 use yinz_types::input::options::PaneFrameStyle;
@@ -72,10 +70,9 @@ pub struct InitialTab {
 
 /// Instructions that can be sent to the [`Screen`].
 ///
-/// `IntoStaticStr` yields the variant name, which is what `From<&ScreenInstruction> for
-/// ScreenContext` maps through; `VariantNames` lets `unit/instruction_context_tests.rs` prove
-/// that mapping is total.
-#[derive(Debug, Clone, strum_macros::IntoStaticStr, strum_macros::VariantNames)]
+/// `IntoStaticStr` yields the variant name, which panic and error reports use as the
+/// instruction's label (`screen_thread: Render`).
+#[derive(Debug, Clone, strum_macros::IntoStaticStr)]
 pub enum ScreenInstruction {
     NativeRenderRequest(ClientId, yinz_types::render_negotiation::Request),
     SealNativePrefix(ClientId, u64),
@@ -1187,71 +1184,6 @@ pub enum ScreenInstruction {
     FocusHostSession(ClientId, Option<NotificationEnd>),
     FocusGuestSession(ClientId, Option<NotificationEnd>),
     ToggleHostFullscreen(ClientId, Option<NotificationEnd>),
-}
-
-impl From<&ScreenInstruction> for ScreenContext {
-    fn from(screen_instruction: &ScreenInstruction) -> Self {
-        // The two enums are kept name-for-name deliberately, so all but a handful of the 250-odd
-        // variants resolve by name. `unit/instruction_context_tests.rs` fails the test run if a
-        // new instruction is added without either a matching `ScreenContext` variant or an arm
-        // here, which is a stronger guarantee than the exhaustive match this replaced: it also
-        // catches the two names silently drifting apart.
-        match screen_instruction {
-            ScreenInstruction::SessionMigration(..) => ScreenContext::WarpTab,
-            ScreenInstruction::RequestRepaint(..) => ScreenContext::Render,
-            ScreenInstruction::PaletteThemeSaved { .. } => ScreenContext::ToggleCommandPalette,
-            ScreenInstruction::CommandPalette(..) => ScreenContext::ToggleCommandPalette,
-            // The one instruction whose context is chosen by payload rather than by name.
-            ScreenInstruction::OpenInitialTabs { .. } => ScreenContext::NewTab,
-            ScreenInstruction::Resize(.., strategy, _) => match strategy {
-                ResizeStrategy {
-                    resize: Resize::Increase,
-                    direction,
-                    ..
-                } => match direction {
-                    Some(Direction::Left) => ScreenContext::ResizeIncreaseLeft,
-                    Some(Direction::Down) => ScreenContext::ResizeIncreaseDown,
-                    Some(Direction::Up) => ScreenContext::ResizeIncreaseUp,
-                    Some(Direction::Right) => ScreenContext::ResizeIncreaseRight,
-                    None => ScreenContext::ResizeIncreaseAll,
-                },
-                ResizeStrategy {
-                    resize: Resize::Decrease,
-                    direction,
-                    ..
-                } => match direction {
-                    Some(Direction::Left) => ScreenContext::ResizeDecreaseLeft,
-                    Some(Direction::Down) => ScreenContext::ResizeDecreaseDown,
-                    Some(Direction::Up) => ScreenContext::ResizeDecreaseUp,
-                    Some(Direction::Right) => ScreenContext::ResizeDecreaseRight,
-                    None => ScreenContext::ResizeDecreaseAll,
-                },
-            },
-            // Instructions whose context is named differently from the instruction itself.
-            ScreenInstruction::SubscribePaneOutput(..)
-            | ScreenInstruction::UnsubscribePaneOutput(..)
-            | ScreenInstruction::UpdateDetectedAgentTheme(..)
-            | ScreenInstruction::PtyBytes(..)
-            | ScreenInstruction::RemotePaneReady(..) => ScreenContext::HandlePtyBytes,
-            ScreenInstruction::NativeRenderRequest(..)
-            | ScreenInstruction::SealNativePrefix(..)
-            | ScreenInstruction::SetStructuredRenderSupport { .. }
-            | ScreenInstruction::RenderFrameAck { .. } => ScreenContext::Render,
-            ScreenInstruction::RenderWriterReady => ScreenContext::RenderToClients,
-            ScreenInstruction::AgentWorktreeResolved { .. } => ScreenContext::RenderToClients,
-            ScreenInstruction::ClearAllPluginHighlights(..) => ScreenContext::ClearPluginHighlights,
-            other => {
-                let name: &'static str = other.into();
-                ScreenContext::from_str(name).unwrap_or_else(|_| {
-                    // the guard tests make this unreachable in a tested build; in a release build
-                    // a missing name should not take the session down over what is only an
-                    // error-context label.
-                    debug_assert!(false, "no ScreenContext variant named {name}");
-                    ScreenContext::Exit
-                })
-            },
-        }
-    }
 }
 
 pub type InitialTitle = String;

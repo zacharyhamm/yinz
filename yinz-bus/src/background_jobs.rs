@@ -1,10 +1,8 @@
 use yinz_types::internal_ids::SessionName;
 use yinz_types::units::ElapsedSeconds;
 
-use std::str::FromStr;
 use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::diagnostics::BackgroundJobContext;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::input::layout::RunPlugin;
 use {
@@ -94,9 +92,7 @@ struct WebRequestStreamState {
     pending: Vec<u8>,
 }
 
-#[derive(
-    Debug, Clone, Eq, PartialEq, Hash, strum_macros::IntoStaticStr, strum_macros::VariantNames,
-)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, strum_macros::IntoStaticStr)]
 pub enum BackgroundJob {
     DisplayPaneError(Option<ClientId>, Vec<PaneId>, String),
     AnimatePluginLoading(PluginId),       // u32 - plugin_id
@@ -162,25 +158,6 @@ pub enum BackgroundJob {
     StartNestedGuestPing(PaneId),
     StopNestedGuestPing(PaneId),
     Exit,
-}
-
-impl From<&BackgroundJob> for BackgroundJobContext {
-    fn from(background_job: &BackgroundJob) -> Self {
-        // The two enums are kept name-for-name; `instruction_context_tests` fails the test run if
-        // a variant is added without either a matching `BackgroundJobContext` or an arm here.
-        match background_job {
-            BackgroundJob::CancelWebRequest(..) | BackgroundJob::WebRequestStreamFinished(..) => {
-                BackgroundJobContext::WebRequest
-            },
-            other => {
-                let name: &'static str = other.into();
-                BackgroundJobContext::from_str(name).unwrap_or_else(|_| {
-                    debug_assert!(false, "no BackgroundJobContext variant named {name}");
-                    BackgroundJobContext::Exit
-                })
-            },
-        }
-    }
 }
 
 static LONG_FLASH_DURATION_MS: u64 = 1000;

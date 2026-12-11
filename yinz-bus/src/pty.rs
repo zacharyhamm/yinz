@@ -6,7 +6,6 @@ use crate::{
     session_layout_metadata::SessionLayoutMetadata,
     ClientId, PaneId,
 };
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use std::{collections::HashMap, path::PathBuf};
@@ -17,7 +16,6 @@ use yinz_types::internal_ids::TabNumber;
 use yinz_types::internal_ids::TerminalId;
 
 use yinz_runtime::errors::prelude::*;
-use yinz_types::diagnostics::PtyContext;
 use yinz_types::pane_size::Size;
 use yinz_types::{agent::AgentInfo, geometry::FloatingPaneCoordinates};
 use {
@@ -287,7 +285,7 @@ pub enum PendingSpawn {
 }
 
 /// Instructions related to PTYs (pseudoterminals).
-#[derive(Clone, Debug, strum_macros::IntoStaticStr, strum_macros::VariantNames)]
+#[derive(Clone, Debug, strum_macros::IntoStaticStr)]
 pub enum PtyInstruction {
     ManagedTerminalPlaced {
         terminal_id: TerminalId,
@@ -573,19 +571,4 @@ pub enum PtyInstruction {
     UpdateAndReportCwds,
     NotifyCwdFromOsc7(TerminalId, PathBuf),
     Exit,
-}
-
-impl From<&PtyInstruction> for PtyContext {
-    fn from(pty_instruction: &PtyInstruction) -> Self {
-        if matches!(pty_instruction, PtyInstruction::SessionMigration(_)) {
-            return PtyContext::ReleaseTerminalsForWarp;
-        }
-        // The two enums are kept name-for-name; `instruction_context_tests` fails the test run if
-        // a variant is added without either a matching `PtyContext` or an arm here.
-        let name: &'static str = pty_instruction.into();
-        PtyContext::from_str(name).unwrap_or_else(|_| {
-            debug_assert!(false, "no PtyContext variant named {name}");
-            PtyContext::Exit
-        })
-    }
 }

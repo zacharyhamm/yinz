@@ -8,8 +8,8 @@
 //! runtime.
 
 #[cfg(test)]
-#[path = "./unit/instruction_context_tests.rs"]
-mod instruction_context_tests;
+#[path = "./unit/instruction_label_tests.rs"]
+mod instruction_label_tests;
 
 #[cfg(test)]
 #[path = "./unit/pty_exit_tests.rs"]

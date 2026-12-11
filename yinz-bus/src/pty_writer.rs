@@ -1,12 +1,10 @@
 use std::collections::{HashMap, VecDeque};
-use std::str::FromStr;
 use std::time::Duration;
 use yinz_types::internal_ids::TerminalId;
 
 use yinz_runtime::channels;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::diagnostics::ContextType;
-use yinz_types::diagnostics::PtyWriteContext;
 
 use crate::route::NotificationEnd;
 use crate::thread_bus::Bus;
@@ -15,7 +13,7 @@ use crate::thread_bus::Bus;
 // you write into their STDIN while reading from their STDOUT (I'm looking at you, vim)
 // while the same has not been observed to happen with resizes, it could conceivably happen and we have this
 // here anyway, so
-#[derive(Debug, Clone, strum_macros::IntoStaticStr, strum_macros::VariantNames)]
+#[derive(Debug, Clone, strum_macros::IntoStaticStr)]
 pub enum PtyWriteInstruction {
     ManagedTerminalPlaced {
         terminal_id: TerminalId,
@@ -46,24 +44,6 @@ pub enum PtyWriteInstruction {
     StartCachingResizes,
     ApplyCachedResizes,
     Exit,
-}
-
-impl From<&PtyWriteInstruction> for PtyWriteContext {
-    fn from(pty_write_instruction: &PtyWriteInstruction) -> Self {
-        if matches!(
-            pty_write_instruction,
-            PtyWriteInstruction::MigrationBarrier { .. }
-        ) {
-            return PtyWriteContext::Write;
-        }
-        // The two enums are kept name-for-name; `instruction_context_tests` fails the test run if
-        // a variant is added without either a matching `PtyWriteContext` or an arm here.
-        let name: &'static str = pty_write_instruction.into();
-        PtyWriteContext::from_str(name).unwrap_or_else(|_| {
-            debug_assert!(false, "no PtyWriteContext variant named {name}");
-            PtyWriteContext::Exit
-        })
-    }
 }
 
 /// Maximum pending bytes per terminal before dropping the buffer.

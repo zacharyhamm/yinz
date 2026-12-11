@@ -363,10 +363,8 @@ fn add_plugin_constructions_through_any_path_are_counted() {
         ("fn f() -> bool { matches!(i, Self::AddPlugin(..)) }", 0),
         ("fn f() -> bool { matches!(i, I :: AddPlugin(..)) }", 0),
         ("pub enum ScreenInstruction { AddPlugin(u32), Other }", 0),
-        (
-            "pub enum ScreenContext { AddPlugin, Other } fn f() { ScreenContext::AddPlugin }",
-            0,
-        ),
+        // Any qualified name without arguments is the variant passed as a function.
+        ("fn f() { let make = Alias::AddPlugin; }", 1),
         ("fn f() { send(MyAddPlugin(1)); AddPluginLater(2); }", 0),
         (
             "// I::AddPlugin(1)\nfn f() { let s = \"Self::AddPlugin(1)\"; }",

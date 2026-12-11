@@ -1,4 +1,3 @@
-use std::str::FromStr;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TerminalId;
 
@@ -18,7 +17,6 @@ pub use yinz_types::internal_ids::PluginId;
 use {yinz_types::input::hooks::HookPoint, yinz_types::input::hooks::Hooks};
 
 use yinz_runtime::errors::prelude::*;
-use yinz_types::diagnostics::PluginContext;
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::pane_size::Size;
 use {
@@ -90,7 +88,7 @@ pub struct ClipboardHistoryEntry {
     pub destination: yinz_types::data::CopyDestination,
 }
 
-#[derive(Clone, Debug, strum_macros::IntoStaticStr, strum_macros::VariantNames)]
+#[derive(Clone, Debug, strum_macros::IntoStaticStr)]
 pub enum PluginInstruction {
     RecordClipboard(ClipboardHistoryEntry),
     PluginRequest {
@@ -487,41 +485,6 @@ impl PluginInstruction {
         match generation {
             Some(generation) => Self::PluginEvent(plugin_id, client_id, generation, event),
             None => Self::Update(vec![(Some(plugin_id), Some(client_id), event)]),
-        }
-    }
-}
-
-impl From<&PluginInstruction> for PluginContext {
-    fn from(plugin_instruction: &PluginInstruction) -> Self {
-        // The two enums are kept name-for-name; `instruction_context_tests` fails the test run if
-        // a variant is added without either a matching `PluginContext` or an arm here.
-        match plugin_instruction {
-            PluginInstruction::DataRequest { .. }
-            | PluginInstruction::RefreshDataWatches { .. } => PluginContext::Update,
-            PluginInstruction::InputBarrier(..) => PluginContext::Update,
-            PluginInstruction::QuiesceForUpdate { .. }
-            | PluginInstruction::ResumeAfterUpdate { .. }
-            | PluginInstruction::UpdateReadiness => PluginContext::Update,
-            PluginInstruction::PaletteAgent(..)
-            | PluginInstruction::PaletteAgentLabels(..)
-            | PluginInstruction::PluginPalette(..) => PluginContext::Update,
-            PluginInstruction::PluginTick(..) => PluginContext::Update,
-            PluginInstruction::PluginEvent(..) | PluginInstruction::PluginReply(..) => {
-                PluginContext::Update
-            },
-            PluginInstruction::PluginDispose(..) => PluginContext::Unload,
-            PluginInstruction::PipeCompleted(..) => PluginContext::UnblockCliPipes,
-            PluginInstruction::ReleasePluginInstancePipes(..) => PluginContext::UnblockCliPipes,
-            PluginInstruction::PostMessagesToPluginWorker(..) => {
-                PluginContext::PostMessageToPluginWorker
-            },
-            other => {
-                let name: &'static str = other.into();
-                PluginContext::from_str(name).unwrap_or_else(|_| {
-                    debug_assert!(false, "no PluginContext variant named {name}");
-                    PluginContext::Exit
-                })
-            },
         }
     }
 }

@@ -484,10 +484,9 @@ const ADD_PLUGIN: &str = "AddPlugin";
 /// alias of the enum (`I::AddPlugin(..)`), `Self::AddPlugin(..)`, a bare `AddPlugin(..)` after
 /// an import, spaces around `::`, and the variant passed as a function. A pattern that matches
 /// one (followed by `=>`, `|`, `if` or `=`, or the last argument of `matches!`) is not a
-/// construction, nor is the variant's declaration in `enum ScreenInstruction` or the unit
-/// variant `ScreenContext::AddPlugin`. A glob import of the enum's variants
-/// (`use ScreenInstruction::*`) counts too, since the bare name it brings in can be used in
-/// ways no text match can tell from another `AddPlugin`.
+/// construction, nor is the variant's declaration in `enum ScreenInstruction`. A glob import of
+/// the enum's variants (`use ScreenInstruction::*`) counts too, since the bare name it brings in
+/// can be used in ways no text match can tell from another `AddPlugin`.
 fn add_plugin_constructions(source: &str) -> usize {
     let code = without_inline_test_modules(&code_only(source));
     let declarations = item_bodies(&code, "enum ScreenInstruction");
@@ -510,9 +509,6 @@ fn add_plugin_constructions(source: &str) -> usize {
             continue;
         }
         let (path, qualifier) = path_before(&code, start);
-        if qualifier == Some("ScreenContext") {
-            continue;
-        }
         let after = code[end..].trim_start();
         if !after.starts_with('(') {
             // Named without arguments: the variant as a constructor function, as in

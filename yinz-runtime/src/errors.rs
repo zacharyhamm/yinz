@@ -248,22 +248,19 @@ mod panic_context {
 }
 
 pub fn format_context_type(context: ContextType) -> String {
-    if let Some((left, right)) = match context {
-        ContextType::Screen(c) => Some(("screen_thread:", format!("{:?}", c))),
-        ContextType::Pty(c) => Some(("pty_thread:", format!("{:?}", c))),
-        ContextType::Plugin(c) => Some(("plugin_thread:", format!("{:?}", c))),
-        ContextType::Client(c) => Some(("main_thread:", format!("{:?}", c))),
-        ContextType::IPCServer(c) => Some(("ipc_server:", format!("{:?}", c))),
-        ContextType::StdinHandler => Some(("stdin_handler_thread:", "AcceptInput".to_string())),
-        ContextType::AsyncTask => Some(("stream_terminal_bytes:", "AsyncTask".to_string())),
-        ContextType::PtyWrite(c) => Some(("pty_writer_thread:", format!("{:?}", c))),
-        ContextType::BackgroundJob(c) => Some(("background_jobs_thread:", format!("{:?}", c))),
-        ContextType::Empty => None,
-    } {
-        format!("{} {}", left.purple(), right.green())
-    } else {
-        String::new()
-    }
+    let (thread, label) = match context {
+        ContextType::Screen(label) => ("screen_thread:", label),
+        ContextType::Pty(label) => ("pty_thread:", label),
+        ContextType::Plugin(label) => ("plugin_thread:", label),
+        ContextType::Client(label) => ("main_thread:", label),
+        ContextType::IPCServer(label) => ("ipc_server:", label),
+        ContextType::StdinHandler => ("stdin_handler_thread:", "AcceptInput"),
+        ContextType::AsyncTask => ("stream_terminal_bytes:", "AsyncTask"),
+        ContextType::PtyWrite(label) => ("pty_writer_thread:", label),
+        ContextType::BackgroundJob(label) => ("background_jobs_thread:", label),
+        ContextType::Empty => return String::new(),
+    };
+    format!("{} {}", thread.purple(), label.green())
 }
 
 /// Render diagnostic context using the runtime's terminal color policy.

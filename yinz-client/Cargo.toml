@@ -31,6 +31,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+strum_macros = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
 uuid = { workspace = true }

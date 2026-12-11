@@ -1,12 +1,10 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use crate::route::NotificationEnd;
 use crate::{ClientId, PaneId, PluginId};
 use yinz_config::config::DiskConfigChange;
 use yinz_runtime::errors::ErrorInstruction;
 use yinz_types::data::{InputMode, SessionConnection};
-use yinz_types::diagnostics::ServerContext;
 use yinz_types::geometry::Direction;
 use yinz_types::input::actions::Action;
 use yinz_types::input::cli_assets::CliAssets;
@@ -15,7 +13,7 @@ use yinz_types::keys::KeyWithModifier;
 use yinz_types::pane_size::Size;
 
 /// Instructions related to server-side application
-#[derive(Debug, Clone, strum_macros::IntoStaticStr, strum_macros::VariantNames)]
+#[derive(Debug, Clone, strum_macros::IntoStaticStr)]
 pub enum ServerInstruction {
     NativeUpdate(crate::native_update::Request),
     NativeRenderRequest(ClientId, yinz_types::render_negotiation::Request),
@@ -167,51 +165,6 @@ pub enum ServerInstruction {
         client_id: ClientId,
         supported: bool,
     },
-}
-
-impl From<&ServerInstruction> for ServerContext {
-    fn from(server_instruction: &ServerInstruction) -> Self {
-        // The two enums are kept name-for-name; `instruction_context_tests` fails the test run if
-        // a variant is added without either a matching `ServerContext` or an arm here.
-        match server_instruction {
-            ServerInstruction::UpdateClientReady { .. }
-            | ServerInstruction::UpdateRequest { .. }
-            | ServerInstruction::UpdateReply(..)
-            | ServerInstruction::NativeTransition { .. }
-            | ServerInstruction::StartSessionUpdate(..)
-            | ServerInstruction::StartPrereleaseSessionUpdate(..)
-            | ServerInstruction::StartSourceSessionUpdate(..)
-            | ServerInstruction::SessionUpdateStatus(..) => ServerContext::ConnStatus,
-            ServerInstruction::NativeRenderRequest(..)
-            | ServerInstruction::NativeRenderResult(..)
-            | ServerInstruction::NativeWriterSealed(..)
-            | ServerInstruction::NativeFrameAck(..)
-            | ServerInstruction::StructuredRenderSupport { .. }
-            | ServerInstruction::RenderFrames(..)
-            | ServerInstruction::OpeningLayoutFailed { .. } => ServerContext::Render,
-            ServerInstruction::ClipboardUpdate(..) => ServerContext::Render,
-            ServerInstruction::DesktopNotification(..) => ServerContext::Render,
-            ServerInstruction::RepaintComplete(..) => ServerContext::Render,
-            ServerInstruction::SignalQuit(..) | ServerInstruction::ClientAttachFailed(..) => {
-                ServerContext::ClientExit
-            },
-            ServerInstruction::FirstClientConnected(..) => ServerContext::NewClient,
-            ServerInstruction::AttachWatcherClient(..) => ServerContext::AttachClient,
-            ServerInstruction::ResolveLockedEscape(..) => ServerContext::ChangeMode,
-            ServerInstruction::ConfigurationEditor { .. } => ServerContext::Reconfigure,
-            ServerInstruction::SavePaletteTheme { .. } => ServerContext::Reconfigure,
-            ServerInstruction::SetCommandPaletteOpen(..) => ServerContext::ChangeMode,
-            ServerInstruction::KillSessionWithCompletion { .. } => ServerContext::KillSession,
-            ServerInstruction::CliPipeError(..) => ServerContext::LogError,
-            other => {
-                let name: &'static str = other.into();
-                ServerContext::from_str(name).unwrap_or_else(|_| {
-                    debug_assert!(false, "no ServerContext variant named {name}");
-                    ServerContext::Error
-                })
-            },
-        }
-    }
 }
 
 impl ErrorInstruction for ServerInstruction {

@@ -211,7 +211,7 @@ impl ClientLoop<'_, '_> {
 
             yinz_runtime::errors::add_call(
                 &mut err_ctx,
-                ContextType::Client((&client_instruction).into()),
+                ContextType::Client(client_instruction.label()),
             );
 
             let first_render_bytes = if waiting_for_first_render {
