@@ -19,27 +19,78 @@ use crate::{EvalOutput, InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
 type Host = Box<dyn FnMut(Value) -> Result<Value> + Send>;
 
-pub(crate) struct Process(Mutex<Child>);
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+use tests::native_wait::{Cause, Guard};
+
+pub(crate) struct Process(
+    Mutex<Child>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] Option<Arc<Guard>>,
+);
 
 impl Process {
     pub(crate) fn terminate(&self) {
         let mut child = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if child.try_wait().ok().flatten().is_none() {
-            // The unreaped leader keeps this process-group ID from being reused.
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let cause = self
+            .1
+            .as_ref()
+            .map_or(Cause::Terminate, |guard| guard.cause());
+        let initial = self.try_wait(
+            &mut child,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            cause,
+        );
+        if initial.ok().flatten().is_none() {
+            let selector = -(child.id() as libc::pid_t);
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            let signal = self
+                .1
+                .as_ref()
+                .is_none_or(|guard| guard.permit(&child) && !guard.suppress());
+            #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+            let signal = true;
+            if signal {
+                // The unreaped leader keeps this process-group ID from being reused.
+                let _group = unsafe { libc::kill(selector, libc::SIGKILL) };
+                let _direct = child.kill();
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                if let Some(guard) = &self.1 {
+                    guard.signals(selector, _group, &_direct);
+                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            let mut wait = || child.wait().map(Some);
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let Some(guard) = &self.1 {
+                let _ = guard.observe(cause, 0, wait);
+                return;
+            }
+            let _ = wait();
         }
     }
 
+    fn try_wait(
+        &self,
+        child: &mut Child,
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] cause: Cause,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(guard) = &self.1 {
+            return guard.observe(cause, libc::WNOHANG, || child.try_wait());
+        }
+        child.try_wait()
+    }
+
     fn status(&self) -> Result<Option<std::process::ExitStatus>> {
-        self.0
+        let mut child = self
+            .0
             .lock()
-            .map_err(|_| anyhow!("Steel worker process lock poisoned"))?
-            .try_wait()
-            .context("check Steel worker exit")
+            .map_err(|_| anyhow!("Steel worker process lock poisoned"))?;
+        self.try_wait(
+            &mut child,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            Cause::Status,
+        )
+        .context("check Steel worker exit")
     }
 }
 
@@ -60,6 +111,8 @@ pub struct WorkerRuntime {
     sources: Option<crate::modules::SourceRoot>,
     #[cfg(test)]
     probe: Option<tests::Probe>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pressure: Option<tests::native_scope::Pressure>,
 }
 
 impl WorkerRuntime {
@@ -69,10 +122,19 @@ impl WorkerRuntime {
     ) -> Result<Self> {
         let mut command = Command::new(binary);
         command.arg(ARG);
-        Self::spawn(command, Box::new(host))
+        Self::spawn(
+            command,
+            Box::new(host),
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            false,
+        )
     }
 
-    fn spawn(mut command: Command, host: Host) -> Result<Self> {
+    fn spawn(
+        mut command: Command,
+        host: Host,
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] private: bool,
+    ) -> Result<Self> {
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -80,7 +142,13 @@ impl WorkerRuntime {
             .process_group(0)
             .spawn()
             .context("spawn Steel worker")?;
-        let process = Arc::new(Process(Mutex::new(child)));
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let guard = private.then(|| Arc::new(Guard::new(child.id())));
+        let process = Arc::new(Process(
+            Mutex::new(child),
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            guard,
+        ));
         let (input, output, errors) = {
             let mut child = process
                 .0
@@ -106,6 +174,8 @@ impl WorkerRuntime {
             sources: None,
             #[cfg(test)]
             probe: None,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            pressure: None,
         };
         match runtime.receive(Instant::now() + DEADLINE)? {
             Response::Finished(Ok(Output::Ready)) => Ok(runtime),
@@ -339,6 +409,10 @@ impl WorkerRuntime {
             }
             self.check_alive(deadline)?;
             let written = self.input.write(remaining);
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let Some(pressure) = &mut self.pressure {
+                pressure.write(self.input.as_raw_fd(), remaining.len(), &written);
+            }
             #[cfg(test)]
             if let Some(probe) = &mut self.probe {
                 probe.write(remaining, &written);
@@ -423,6 +497,10 @@ impl WorkerRuntime {
     fn check_alive(&mut self, deadline: Instant) -> Result<()> {
         self.drain_errors()?;
         if Instant::now() >= deadline {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let Some(guard) = &self.process.1 {
+                guard.mark(Cause::Deadline);
+            }
             self.process.terminate();
             bail!("Steel worker exceeded 30 second deadline");
         }
@@ -480,6 +558,8 @@ impl WorkerRuntime {
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(10));
         let timeout = wait.as_millis() as libc::c_int;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let started = Instant::now();
         let result = unsafe {
             libc::poll(
                 descriptors.as_mut_ptr(),
@@ -488,6 +568,10 @@ impl WorkerRuntime {
             )
         };
         let error = (result < 0).then(io::Error::last_os_error);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if writing && let Some(pressure) = &mut self.pressure {
+            pressure.poll(&descriptors, timeout, result, started, deadline);
+        }
         #[cfg(test)]
         if let Some(probe) = &mut self.probe {
             probe.poll(&descriptors, timeout, result);
@@ -503,6 +587,10 @@ impl WorkerRuntime {
 
 impl Drop for WorkerRuntime {
     fn drop(&mut self) {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(guard) = &self.process.1 {
+            guard.mark(Cause::Drop);
+        }
         self.process.terminate();
     }
 }

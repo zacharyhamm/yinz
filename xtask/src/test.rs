@@ -1,3 +1,4 @@
+mod steel;
 use crate::flags;
 use anyhow::{anyhow, Context};
 use std::ffi::OsString;
@@ -42,7 +43,8 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     // Features are left at their defaults on purpose, keeping this graph identical to the one
     // `x build` produces so the two share artifacts.
     let mut failed: Vec<&str> = Vec::new();
-    let use_nextest = nextest_available(sh, &cargo);
+    let version = nextest_version(sh, &cargo);
+    let use_nextest = version.is_some();
 
     // `--workspace` and `-p` are additive in cargo, so leaving `--workspace` in would undo a
     // caller's package selection and link the whole tree anyway. When the caller narrowed to
@@ -70,7 +72,8 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     if !use_nextest {
         cmd = cmd.arg("--");
     }
-    if cmd.args(&flags.args).run().is_err() {
+    if let Err(error) = steel::execute(cmd, run.path(), version.as_deref(), &flags.args) {
+        eprintln!("{error:#}");
         failed.push("tests");
     }
 
@@ -318,12 +321,12 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
     (scope, filtered)
 }
 
-pub fn nextest_available(sh: &Shell, cargo: &std::path::Path) -> bool {
+fn nextest_version(sh: &Shell, cargo: &std::path::Path) -> Option<String> {
     cmd!(sh, "{cargo} nextest --version")
         .quiet()
         .ignore_stderr()
         .read()
-        .is_ok()
+        .ok()
 }
 
 #[cfg(test)]

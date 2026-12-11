@@ -87,6 +87,11 @@ impl<T: FrameIo> Transport<T> {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) fn run_fixture(io: impl FrameIo) -> Result<()> {
+    run(io)
+}
+
 fn run(io: impl FrameIo) -> Result<()> {
     let transport = Arc::new(Transport {
         io,

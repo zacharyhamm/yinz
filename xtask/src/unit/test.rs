@@ -110,3 +110,242 @@ fn a_value_of_an_unknown_flag_is_not_a_filter() {
         workspace(&[])
     );
 }
+
+use super::steel::{self, ORDINARY, PRIVATE};
+use serde_json::json;
+use std::path::Path;
+
+const POLICY: &str = include_str!("../../../.config/nextest.toml");
+
+#[test]
+fn steel_native_unit_reservations_cover_exact_roster() {
+    steel::roster(POLICY).unwrap();
+    let config: toml::Value = toml::from_str(POLICY).unwrap();
+    assert_eq!(PRIVATE.len(), 7);
+    assert_eq!(ORDINARY.len(), 9);
+    let mut seen = std::collections::HashSet::new();
+    for (i, names) in [PRIVATE, ORDINARY].iter().enumerate() {
+        for name in *names {
+            assert!(seen.insert(name));
+            println!("package=yinz-steel kind=lib binary=yinz_steel test={name} ignored=default winner(all fields)=unit[{}] group={} threads-required=num-test-threads priority=100 slow-timeout=15s x 4 terminate=60s fail", i+1,if i==0{"steel-native"}else{"@global"});
+        }
+    }
+    let rules = config["profile"]["unit"]["overrides"].as_array().unwrap();
+    let other = &rules[2];
+    assert_eq!(other["threads-required"].as_str(), Some("num-test-threads"));
+    assert_eq!(other["priority"].as_integer(), Some(100));
+    let filter = other["filter"].as_str().unwrap();
+    assert!(filter.contains("package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)"));
+    for name in [
+        "steel_command_helper_receives_eight_mib_in_each_output_stream",
+        "steel_data_blobs_preserve_eight_mib_through_apply_fetch_and_watch",
+        "steel_file_read_and_write_preserve_the_full_eight_mib_limit",
+        "steel_large_png_survives_repeated_navigation_and_open_in_the_same_instance",
+        "steel_web_helper_receives_the_full_sixty_four_mib_buffered_body",
+    ] {
+        assert!(filter.contains(&format!(
+            "(package(=yinz-plugin-host) & test(=plugin_tests::steel_binary::{name}))"
+        )));
+    }
+    assert_eq!(
+        config["profile"]["unit"]["slow-timeout"]["period"].as_str(),
+        Some("15s")
+    );
+    assert_eq!(
+        config["profile"]["unit"]["slow-timeout"]["terminate-after"].as_integer(),
+        Some(4)
+    );
+    assert!(rules.iter().all(|r| !r["filter"]
+        .as_str()
+        .unwrap()
+        .contains("gate_runs_integration_and_aggregates_failures")));
+}
+
+#[test]
+fn steel_native_unit_reservations_enforce_override_precedence() {
+    let first = "[[profile.unit.overrides]]";
+    for name in [PRIVATE[3], ORDINARY[0]] {
+        for field in [
+            "slow-timeout={period='1s',terminate-after=1}",
+            "threads-required=1",
+            "priority=0",
+            "platform='cfg(unix)'\nslow-timeout={period='2s',terminate-after=1}",
+        ] {
+            let earlier = format!("{first}\nfilter='test(={name})'\n{field}\n");
+            assert!(
+                steel::roster(&POLICY.replacen(first, &format!("{earlier}{first}"), 1)).is_err()
+            );
+            for profile in ["unit", "default"] {
+                steel::roster(&format!(
+                    "{POLICY}\n{}",
+                    earlier.replace("profile.unit", &format!("profile.{profile}"))
+                ))
+                .unwrap();
+            }
+        }
+        for replacement in ["", "different"] {
+            assert!(steel::roster(&POLICY.replace(name, replacement)).is_err());
+        }
+    }
+    for (from, to) in [
+        ("max-threads = 1", "max-threads = 2"),
+        ("test-group = \"steel-native\"", "test-group = \"other\""),
+        ("kind(lib)", "kind(test)"),
+        (
+            "threads-required = \"num-test-threads\"",
+            "threads-required = 1",
+        ),
+        ("priority = 100", "priority = 1"),
+        ("terminate-after = 4", "terminate-after = 1"),
+        (
+            "terminate-after = 4",
+            "terminate-after = 4, on-timeout = 'pass'",
+        ),
+        ("[profile.unit]", "[profile.unit]\nglobal-timeout = '5s'"),
+        ("[profile.default]", "[profile.default]\nsetup = 'unsafe'"),
+    ] {
+        let mutated = POLICY.replace(from, to);
+        assert_ne!(mutated, POLICY);
+        assert!(steel::roster(&mutated).is_err(), "{to}");
+    }
+    steel::roster(&POLICY.replace("period = \"30s\"", "period = \"1s\"")).unwrap();
+}
+
+#[test]
+fn nextest_unit_admission_preserves_selection_and_rejects_overrides() {
+    let sh = xshell::Shell::new().unwrap();
+    let _stale = sh.push_env("YINZ_STEEL_CONFIG", "stale");
+    let root = crate::project_root();
+    let known = Some("cargo-nextest 0.9.148 (native)");
+    let check =
+        |root: &Path, version: Option<&str>, args: &[OsString], clean: bool, expected: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let cmd = xshell::cmd!(sh, "cargo nextest run --profile unit");
+            let (cmd, snapshot) = steel::configure(cmd, root, dir.path(), version, args, clean);
+            let env = cmd.get_envs().collect::<std::collections::HashMap<_, _>>();
+            let get = |key: &str| env[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
+            assert_eq!(get("YINZ_STEEL_UNIT"), Some(expected), "{args:?}");
+            let forwarded = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
+            assert!(forwarded.ends_with(args));
+            if expected == "qualified" {
+                let file = snapshot.unwrap();
+                assert_eq!(file.to_str(), get("YINZ_STEEL_CONFIG"));
+                assert!(file.metadata().unwrap().permissions().readonly());
+                assert_eq!(std::fs::read_to_string(file).unwrap(), POLICY);
+                assert_eq!(forwarded[4], "--config-file");
+            } else {
+                assert!(snapshot.is_none() && get("YINZ_STEEL_CONFIG").is_none());
+                assert_eq!(forwarded.len(), 4 + args.len());
+            }
+        };
+    check(&root, known, &[], true, "qualified");
+    check(
+        &root,
+        known,
+        &steel::timed_args(PRIVATE[0]),
+        true,
+        "qualified",
+    );
+    check(&root, known, &[], false, "unqualified");
+    check(&root, None, &[], true, "fallback");
+    check(&root, Some(""), &[], true, "unqualified");
+    check(&root, Some("cargo-nextest 0.9.1"), &[], true, "unqualified");
+    check(
+        tempfile::tempdir().unwrap().path(),
+        known,
+        &[],
+        true,
+        "unqualified",
+    );
+    for options in [
+        "--config-file other",
+        "--tool-config-file=a:b",
+        "--user-config-file=/tmp/user",
+        "--profile fast",
+        "-Pfast",
+        "-P fast",
+        "--config=x",
+        "--target other",
+        "--workspace-remap=x",
+        "--target-dir other",
+        "--archive-file a",
+        "--cargo-metadata x",
+        "--binaries-metadata x",
+        "--debugger lldb",
+        "--tracer foo",
+        "--global-timeout 2s",
+        "--max-fail 1",
+        "-- --exact",
+        "--terminate-immediately",
+    ] {
+        check(
+            &root,
+            known,
+            &options
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+            true,
+            "unqualified",
+        );
+    }
+    for key in [
+        "NEXTEST_PROFILE",
+        "NEXTEST_USER_CONFIG_FILE",
+        "NEXTEST_RETRIES",
+        "NEXTEST_GLOBAL_TIMEOUT",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+        "CARGO_BUILD_TARGET",
+    ] {
+        assert!(!steel::safe_env(key));
+    }
+}
+
+#[test]
+fn steel_native_verdict_requires_phase_and_runner_timings() {
+    let path = Path::new("/test/unit.toml");
+    let run = "12345678-1234-1234-1234-123456789abc";
+    let case = PRIVATE[3];
+    let phases = json!({"ready":1,"enrolled":2,"published":3,"opened":4,"host":5,"pending":6,"close":7,"terminal":8,"reaped":9,"release":10,"exit_error":11,"joined":12});
+    let row = json!({"phases":phases,"pid":123,"owner":"Process","wait":"WNOHANG:36","helpers":"joined","echild":true});
+    let record = json!({"case":case,"run":run,"group":"steel-native","config":path,"image":[1,2,0],"ns":1_000_300_000,"rows":[row]});
+    let log = |record: &serde_json::Value, seconds: &str| {
+        let case = record["case"].as_str().unwrap();
+        format!("Nextest run ID {run} with nextest profile: unit\nStarting 1 test across 1 binary\nPASS [  {seconds}s] yinz-steel {case}\nSTEEL531 {record}\nSummary [  1.000s] 1 test run: 1 passed")
+    };
+    let good = log(&record, "1.000");
+    steel::verdict(&good, case, path).unwrap();
+    for invalid in [
+        String::new(),
+        good.replace("STEEL531", ""),
+        format!("{good}\n{good}"),
+        good.replace("run ID 1", "run ID 2"),
+        good[..good.len() - 12].to_owned(),
+        log(&record, "0.997"),
+        log(&record, "7.001"),
+        log(&record, "60.000"),
+    ] {
+        assert!(steel::verdict(&invalid, case, path).is_err());
+    }
+    for (key, value) in [
+        ("pending", json!(null)),
+        ("close", json!(36_000_000_000u64)),
+        ("release", json!(8)),
+        ("host", json!(9)),
+        ("joined", json!(null)),
+    ] {
+        let mut bad = record.clone();
+        bad["rows"][0]["phases"][key] = value;
+        assert!(steel::verdict(&log(&bad, "1.100"), case, path).is_err());
+    }
+    let mut late = record.clone();
+    late["ns"] = json!(54_000_000_001u64);
+    assert!(steel::verdict(&log(&late, "54.500"), case, path).is_err());
+    let mut main = record;
+    main["case"] = json!(ORDINARY[0]);
+    main["group"] = json!("@global");
+    main["rows"][0] = json!({"pid":42,"phases":{"ready":1,"echo":2,"callback":3,"bytes9437184":4,"reuse":5,"cleanup":6}});
+    assert!(steel::verdict(&log(&main, "1.001"), ORDINARY[0], path).is_err());
+    main["rows"][0]["generation"] = json!("/test/worker/yinz");
+    steel::verdict(&log(&main, "1.001"), ORDINARY[0], path).unwrap();
+}

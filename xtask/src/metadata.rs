@@ -194,6 +194,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         "yinz-steel",
         &[
             "yinz-runtime",
+            "yinz-test-support",
             "yinz-config",
             "yinz-tile",
             "yinz-tile-markdown",
@@ -444,6 +445,7 @@ const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-config", &["yinz-test-support"]),
     ("yinz-plugin-authoring", &["yinz-test-support"]),
     ("yinz-plugin-protocol", &["yinz-test-support"]),
+    ("yinz-steel", &["yinz-test-support"]),
     ("yinz-screen", &["yinz-cli", "yinz-test-support"]),
     ("yinz-agent-control", &["yinz-test-support"]),
     (

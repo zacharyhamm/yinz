@@ -123,7 +123,7 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
         metadata["packages"][index]["dependencies"] = original;
     }
 
-    // Exercise this contract even if the protocol entry is removed from the table.
+    // Exercise these contracts even if either entry is removed from the table.
     let dev_only_edges: BTreeSet<_> = DEV_ONLY_DEPENDENCIES
         .iter()
         .flat_map(|&(source, targets)| {
@@ -131,7 +131,10 @@ fn boundaries_cover_all_dependency_kinds_targets_and_aliases() {
                 .iter()
                 .map(move |&destination| (source, destination))
         })
-        .chain([("yinz-plugin-protocol", "yinz-test-support")])
+        .chain([
+            ("yinz-plugin-protocol", "yinz-test-support"),
+            ("yinz-steel", "yinz-test-support"),
+        ])
         .collect();
     for (source, destination) in dev_only_edges {
         let index = metadata["packages"]

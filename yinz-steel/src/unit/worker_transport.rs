@@ -725,97 +725,178 @@ fn worker_malformed_response_consumes_one_buffered_frame() {
     assert_recovery(&mut worker, pid);
 }
 
-fn stop(worker: &WorkerRuntime) {
-    let pid = worker.process_id() as libc::pid_t;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-    let mut status = 0;
-    assert_eq!(
-        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
-        pid
-    );
-    assert!(libc::WIFSTOPPED(status));
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/native_fixture.rs"]
+mod native_fixture;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/native_scope.rs"]
+pub(super) mod native_scope;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/native_wait.rs"]
+pub(super) mod native_wait;
 
-fn fill_input(worker: &mut WorkerRuntime, frame: &[u8]) -> usize {
-    let mut sent = 0;
-    loop {
-        match worker.input.write(&frame[sent..]) {
-            Ok(count) => {
-                assert!(count > 0);
-                sent += count;
-                assert!(sent < frame.len(), "test frame must exceed pipe capacity");
-            },
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return sent,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-            Err(error) => panic!("fill worker input: {error}"),
-        }
-    }
-}
-
-#[test]
-fn worker_transports_large_requests_and_host_replies_after_forced_backpressure() {
-    let mut worker = worker();
-    worker.eval("(define (echo value) value)").unwrap();
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
+    let pid = runtime.process_id();
     let text = "界".repeat(3 * 1024 * 1024);
-    let frame = STEEL_CODEC
-        .encode_json(&Request::Call(Operation::Invoke(
-            "echo".into(),
-            vec![json!(text)],
-        )))
-        .unwrap();
-    stop(&worker);
-    let sent = fill_input(&mut worker, &frame);
+    assert_eq!(runtime.invoke("echo", vec![json!(text)]).unwrap(), text);
+    scope.mark("echo", 35);
+    runtime.host = Box::new({
+        let scope = scope.clone();
+        move |value| {
+            assert_eq!(value, json!("large reply"));
+            scope.mark("callback", 35);
+            Ok(json!(text))
+        }
+    });
     assert_eq!(
-        unsafe { libc::kill(worker.process_id() as libc::pid_t, libc::SIGCONT) },
-        0
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    worker.send_frame(&frame[sent..], deadline).unwrap();
-    assert!(
-        matches!(worker.receive(deadline).unwrap(), Response::Finished(Ok(Output::Value(value))) if value == text)
-    );
-    worker.host = Box::new(move |_| Ok(json!(text)));
-    assert_eq!(
-        worker
+        runtime
             .eval("(utf8-length (yinz-command \"large reply\"))")
             .unwrap()
             .values,
         ["9437184"]
     );
-    assert_eq!(worker.eval("(+ 40 2)").unwrap().values, ["42"]);
+    scope.mark("bytes9437184", 35);
+    assert_recovery(runtime, pid);
+    assert!(runtime.process.status().unwrap().is_none());
+    scope.mark("reuse", 35);
 }
 
-#[test]
-fn worker_send_deadline_kills_a_child_with_a_full_input_pipe() {
-    let mut worker = worker();
-    stop(&worker);
-    let frame = STEEL_CODEC
-        .encode_json(&Request::Call(Operation::Load(json!(
-            "x".repeat(8 * 1024 * 1024)
-        ))))
-        .unwrap();
-    let sent = fill_input(&mut worker, &frame);
-    let error = worker
-        .send_frame(&frame[sent..], Instant::now() + Duration::from_millis(100))
-        .unwrap_err();
-    assert!(error.to_string().contains("deadline"), "{error:#}");
-    assert!(worker.process.status().unwrap().is_some());
+macro_rules! native_case {
+    ($name:ident,$case:ident) => {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn $name() {
+            use native_scope::{enter, Case, Inputs};
+            let name = concat!("worker::client::tests::", stringify!($name));
+            enter(Inputs::capture(), Case::$case, name, None)
+                .expect("Steel requires qualified cargo x test or direct bare Cargo (use --exact for rescue)");
+        }
+    };
 }
+native_case!(
+    worker_send_deadline_kills_a_child_with_a_full_input_pipe,
+    Deadline
+);
+native_case!(
+    worker_send_cancellation_releases_a_full_input_pipe,
+    Interrupt
+);
+native_case!(
+    worker_transports_large_requests_and_host_replies_after_forced_backpressure,
+    Large
+);
+native_case!(worker_control_eof_exits_during_pending_host_reply, Eof);
+native_case!(worker_early_setup_unwind_reaps_owned_child, Unwind);
+native_case!(worker_rescues_blocked_native_wait, Rescue);
+native_case!(
+    worker_native_guard_rejects_unverified_or_terminal_child,
+    Wrong
+);
+native_case!(worker_confined_large_invoke_and_host_reply_round_trip, Main);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn worker_send_cancellation_releases_a_full_input_pipe() {
-    let mut worker = worker();
-    stop(&worker);
-    let frame = STEEL_CODEC
-        .encode_json(&Request::Call(Operation::Load(json!(
-            "x".repeat(8 * 1024 * 1024)
-        ))))
-        .unwrap();
-    let sent = fill_input(&mut worker, &frame);
-    let interrupt = worker.interruption_handle();
-    let thread = std::thread::spawn(move || {
-        worker.send_frame(&frame[sent..], Instant::now() + Duration::from_secs(30))
-    });
-    interrupt.interrupt();
-    assert!(thread.join().unwrap().is_err());
+fn worker_native_entry_rejects_unqualified_runs_before_launch() {
+    use native_scope::{enter, Case, Inputs, Refusal};
+    let name = "worker::client::tests::worker_send_deadline_kills_a_child_with_a_full_input_pipe";
+    let mut good = Inputs::capture();
+    // The entry test itself is outside the group. Project its real run receipt
+    // onto the deadline selection without modifying the process environment.
+    // Direct Cargo has no runner receipt. Exercise the same ordering with
+    // local inputs only in that harness. No fixture can pass the stop point.
+    let bare;
+    if !good.vars.keys().any(|k| {
+        k.starts_with("NEXTEST")
+            || k.starts_with("YINZ_STEEL_")
+            || k == "YINZ_TEST_WORKER_GENERATION"
+    }) {
+        bare = tempfile::tempdir().unwrap();
+        let root = bare.path();
+        let snapshot = root.join("unit.toml");
+        std::fs::write(&snapshot, include_bytes!("../../../.config/nextest.toml")).unwrap();
+        let mut permissions = snapshot.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&snapshot, permissions).unwrap();
+        std::fs::create_dir(root.join("worker")).unwrap();
+        let worker = root.join("worker/yinz");
+        std::fs::File::create_new(&worker).unwrap();
+        for (key, value) in [
+            ("NEXTEST_RUN_ID", "12345678-1234-1234-1234-123456789abc"),
+            ("NEXTEST", "1"),
+            ("NEXTEST_ATTEMPT", "1"),
+            ("NEXTEST_TOTAL_ATTEMPTS", "1"),
+            ("NEXTEST_PROFILE", "unit"),
+            ("NEXTEST_EXECUTION_MODE", "process-per-test"),
+            ("NEXTEST_TEST_THREADS", "1"),
+            ("NEXTEST_RUN_MODE", "test"),
+            ("NEXTEST_TEST_PHASE", "run"),
+            ("NEXTEST_BINARY_ID", "yinz-steel"),
+            ("NEXTEST_VERSION", "0.9.148"),
+            (
+                "NEXTEST_WORKSPACE_ROOT",
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            ),
+            ("YINZ_STEEL_UNIT", "qualified"),
+            ("YINZ_STEEL_CONFIG", snapshot.to_str().unwrap()),
+            ("YINZ_TEST_CACHE_ROOT", root.to_str().unwrap()),
+            ("YINZ_COMPILATION_WORKER", worker.to_str().unwrap()),
+            ("YINZ_TEST_WORKER_GENERATION", worker.to_str().unwrap()),
+        ] {
+            good.vars.insert(key.into(), value.into());
+        }
+    }
+    let run = good.vars["NEXTEST_RUN_ID"].clone();
+    good.args = vec!["--exact".into(), name.into(), "--nocapture".into()];
+    good.vars
+        .insert("NEXTEST_TEST_GROUP".into(), "steel-native".into());
+    good.vars
+        .insert("NEXTEST_TEST_GROUP_SLOT".into(), "0".into());
+    good.vars.insert("NEXTEST_TEST_NAME".into(), name.into());
+    good.vars.insert(
+        "NEXTEST_ATTEMPT_ID".into(),
+        format!("{run}:yinz-steel${name}"),
+    );
+    let mut boundaries = 0;
+    let mut test = |input| enter(input, Case::Deadline, name, Some(&mut boundaries));
+    for (key, value, expected) in [
+        ("YINZ_STEEL_UNIT", None, Refusal::Receipt),
+        ("NEXTEST_RUN_ID", None, Refusal::Runner),
+        ("NEXTEST", None, Refusal::Runner),
+        ("YINZ_STEEL_CONFIG", Some("absent"), Refusal::Config),
+        ("NEXTEST_TEST_NAME", Some("other"), Refusal::Runner),
+        ("NEXTEST_PROFILE", Some("default"), Refusal::Runner),
+        ("NEXTEST_TEST_PHASE", Some("list"), Refusal::Runner),
+        ("NEXTEST_BINARY_ID", Some("other"), Refusal::Runner),
+        ("NEXTEST_TEST_GROUP", Some("@global"), Refusal::Runner),
+        ("NEXTEST_EXECUTION_MODE", Some("shared"), Refusal::Runner),
+    ] {
+        let mut input = good.clone();
+        input.vars.remove(key);
+        if let Some(v) = value {
+            input.vars.insert(key.into(), v.into());
+        }
+        assert_eq!(test(input), Err(expected), "{key}");
+    }
+    let mut image = good.clone();
+    image.image[0] ^= 1;
+    assert_eq!(test(image), Err(Refusal::Image));
+    let mut shared = good.clone();
+    shared.args.clear();
+    assert_eq!(test(shared), Err(Refusal::Runner));
+    let mut fallback = good.clone();
+    fallback.vars.retain(|k, _| !k.starts_with("NEXTEST"));
+    assert_eq!(test(fallback.clone()), Err(Refusal::Runner));
+    fallback.vars.remove("YINZ_STEEL_CONFIG");
+    fallback
+        .vars
+        .insert("YINZ_STEEL_UNIT".into(), "fallback".into());
+    fallback.args.clear();
+    assert_eq!(test(fallback), Err(Refusal::Receipt));
+    test(good).unwrap();
+    assert_eq!(boundaries, 1);
 }

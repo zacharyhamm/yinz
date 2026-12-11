@@ -31,6 +31,7 @@ yinz-runtime = { workspace = true }
 steel = { package = "steel-core", git = "https://github.com/zacharyhamm/steel", branch = "yinz-0.8.3", version = "=0.8.3", default-features = false, features = ["std", "sync", "interrupt"] }
 
 [dev-dependencies]
+yinz-test-support = { path = "../yinz-test-support" }
 hegeltest = "0.29.3"
 tempfile = { workspace = true }
 yinz-plugin-protocol = { workspace = true, features = ["test-support"] }

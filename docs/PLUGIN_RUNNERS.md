@@ -95,6 +95,74 @@ inventory.
 
 Applied in [Runners](#runners).
 
+## Verifying Steel after Ready
+
+The Steel parent tests (#531) start observing ownership at the worker's
+framed `Ready`. Startup and pending exec are tracked separately in #556.
+Seven cases run a private copy of the current Steel libtest process. They
+use the real worker loop, codec and parent with fixed test expressions. The
+child keeps an independent control reader even during a callback. A separate
+large round trip runs the retained production Yinz executable with its usual
+confinement. The private transport tests cannot establish confinement.
+
+The deadline and cancellation cases require the sender itself to hit a full
+pipe and finish a positive-timeout poll with no readiness. The parent observes
+the native wait performed by Rust's `Child` and checks that the same PID is no
+longer waitable before releasing the runtime. Only the rescue case suppresses
+the normal kill attempts. It needs an isolated test process, an available
+`SIGUSR1` disposition, and two interrupted blocking waits followed by retries.
+The fixture then exits through its control channel. Losing that channel while
+the evaluator awaits a host reply is a separate test with a distinct status.
+
+Use a native debug build with a private worktree target, stable Rust, cached
+locked dependencies, Python 3, protoc and cargo-nextest 0.9.148. Linux needs
+procfs and the configured linker. macOS needs Xcode command line tools and
+a native 64-bit Mach-O test image with a build UUID. Both require normal
+child wait semantics and a Rust standard library that calls the observed
+`waitpid` symbol. The initial x86-64 Linux run observed both blocking and
+nonblocking consumption, including the interrupted retries. Native macOS
+qualification is outstanding. The shared uptime clocks exclude suspend.
+The measurements cover awake execution.
+
+Before **each** codegen-capable xtask invocation check both contracts from
+the workspace root. Stop if either check fails.
+
+```sh
+cargo metadata --locked --offline --format-version 1 >/dev/null &&
+python3 -I yinz-steel/src/unit/check_worker_native.py --freshness-only
+```
+
+Prebuild with `env CARGO_NET_OFFLINE=true cargo --locked --offline x build -- --locked --offline`.
+Repeat the preflight before the test. This example checks the actual
+interruption and includes the timing verdict.
+
+```sh
+case_name=worker::client::tests::worker_send_cancellation_releases_a_full_input_pipe
+env CARGO_NET_OFFLINE=true YINZ_STEEL_TIMED_CASE="$case_name" \
+  cargo --locked --offline x test -- --locked --offline -p yinz-steel --lib \
+  -E "package(=yinz-steel) & binary(=yinz_steel) & test(=$case_name)" \
+  --user-config-file none --run-ignored default -j 1 --no-tests fail --retries 0 \
+  --success-output immediate --status-level pass --final-status-level none \
+  --color never --show-progress none
+```
+
+Repeat with each name in the first unit override in `.config/nextest.toml`
+and the first name in the second override. Both rules reserve the full
+global pool. The private group additionally limits concurrency to one and
+identifies a matching rule at runtime. xtask passes a read-only snapshot
+of the checked policy. Missing run evidence, a different profile, an
+unsupported invocation, runner substitution or xtask's Cargo fallback
+prevents private fixture launch. Other tests retain ordinary dispatch.
+Direct bare Cargo can exercise a single case with its full name and
+`-- --exact`, including rescue. That mode provides no scheduling verdict.
+
+The timed check requires one matching pass and a complete phase record.
+Ready and enrollment have 10 seconds, work 35, independent child exit 40,
+and cleanup and joins 48, all from the same origin. The native report must
+finish by 54 seconds. Runner time must stay below 60 seconds with at most
+6 seconds overhead, including the displayed time's rounding allowance.
+Build time and termination grace do not extend those limits.
+
 ## Wire format
 
 The shared `yinz_plugin_protocol::frame` module provides checked header and

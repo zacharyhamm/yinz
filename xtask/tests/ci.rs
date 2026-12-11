@@ -79,6 +79,10 @@ case "$*" in
   'tree -q -p yinz -e '*) [ "$GATE_FAILURE" = 1 ] && echo 'nix v0.30.1 [ioctl]' || echo 'nix v0.30.1 []' ;;
   'tree -q -p yinz-integration-tests '*) echo 'nix v0.30.1 []' ;;
   'nextest run --profile unit'*|'test --no-fail-fast'*|'test --doc'*)
+    case "$*" in
+      'nextest run --profile unit'*) [ "$YINZ_STEEL_UNIT" = unqualified ] && [ -z "$YINZ_STEEL_CONFIG" ] || exit 98 ;;
+      'test --no-fail-fast'*) [ "$YINZ_STEEL_UNIT" = fallback ] && [ -z "$YINZ_STEEL_CONFIG" ] || exit 98 ;;
+    esac
     [ "$YINZ_SOCKET_DIR" = "$YINZ_TEST_CACHE_ROOT/sockets" ] || exit 99
     exit "$GATE_FAILURE" ;;
   'fmt '*|'clippy '*|'nextest run '*) exit "$GATE_FAILURE" ;;
@@ -138,12 +142,27 @@ exit 0
             assert!(calls.contains("plugins format --file"), "{calls}");
         }
         if no_nextest == "0" {
-            assert!(calls.contains("3|nextest run --profile unit"), "{calls}");
+            assert!(
+                calls.contains(
+                    "3|nextest run --profile unit --workspace --exclude yinz-integration-tests\n"
+                ),
+                "{calls}"
+            );
+            assert!(
+                calls.contains("3|test --doc --workspace --exclude yinz-integration-tests\n"),
+                "{calls}"
+            );
             assert!(
                 calls.contains("16|nextest run -p yinz-integration-tests\n"),
                 "{calls}"
             );
         } else {
+            assert!(
+                calls.contains(
+                    "3|test --no-fail-fast --workspace --exclude yinz-integration-tests --\n"
+                ),
+                "{calls}"
+            );
             assert!(
                 calls.contains("16|test -p yinz-integration-tests -- --test-threads=1\n"),
                 "{calls}"
