@@ -668,7 +668,8 @@ pub(super) fn verdict(text: &str, case: &str, path: &Path) -> Result<()> {
     if startup {
         // The producer emits compact Value JSON. Round-tripping also
         // excludes duplicate object members at any depth.
-        ensure!(record.to_string() == raw, "noncanonical startup record");
+        let canonical = serde_json::to_string(&record).context("serialize Steel startup record")?;
+        ensure!(canonical == raw, "noncanonical startup record");
     }
     let run = one(text, "Nextest run ID ")?
         .strip_suffix(" with nextest profile: unit")

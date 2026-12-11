@@ -632,6 +632,7 @@ fn steel_startup_verdict_checks_each_case_and_limits() {
             good.replace("PASS [", "RETRY 1\nPASS ["),
             good.replace("Starting 1", "Starting 0"),
             good.replace("STEEL556", "STEEL531"),
+            good.replace("STEEL556 {", "STEEL556 { "),
             good.replace("STEEL556 {", "STEEL556 {\"pid\":42,"),
             format!("{good}\nSTEEL531 {{}}"),
             format!("{good}\nSTEEL556 {record}"),
