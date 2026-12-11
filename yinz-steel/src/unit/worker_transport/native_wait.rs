@@ -187,7 +187,7 @@ pub(in crate::worker::client) enum Cause {
     Drop,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Reap {
     thread: ThreadId,
     cause: Cause,
@@ -195,7 +195,7 @@ struct Reap {
     flags: i32,
     echild: bool,
 }
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Signals {
     thread: ThreadId,
     selector: pid_t,
@@ -203,7 +203,7 @@ struct Signals {
     direct: Result<(), Option<i32>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Evidence {
     attempts: Option<Signals>,
     suppressed: Option<(ThreadId, pid_t, pid_t)>,
@@ -240,14 +240,25 @@ impl Guard {
     }
 
     pub(in crate::worker::client) fn mark(&self, cause: Cause) {
-        *self.cause.lock().unwrap() = Some(cause);
+        *self.cause.lock().unwrap_or_else(|e| e.into_inner()) = Some(cause);
     }
     pub(in crate::worker::client) fn cause(&self) -> Cause {
         self.cause
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or(Cause::Terminate)
+    }
+
+    // Both destructors can observe a cached status during panic cleanup.
+    // Keep cleanup running on poison, but never certify a partial record.
+    fn evidence(&self) -> std::sync::MutexGuard<'_, Evidence> {
+        self.evidence.lock().unwrap_or_else(|poisoned| {
+            self.revoked.store(true, SeqCst);
+            let mut evidence = poisoned.into_inner();
+            evidence.invalid = true;
+            evidence
+        })
     }
 
     pub(super) fn enroll(&self, child: &Child, verified: bool) -> bool {
@@ -272,7 +283,7 @@ impl Guard {
             return false;
         }
         let pid = self.progress.pid;
-        self.evidence.lock().unwrap().suppressed = Some((thread::current().id(), -pid, pid));
+        self.evidence().suppressed = Some((thread::current().id(), -pid, pid));
         true
     }
 
@@ -282,7 +293,7 @@ impl Guard {
         group: i32,
         direct: &io::Result<()>,
     ) {
-        let mut e = self.evidence.lock().unwrap();
+        let mut e = self.evidence();
         e.invalid |= e.attempts.is_some();
         e.attempts = Some(Signals {
             thread: thread::current().id(),
@@ -313,7 +324,7 @@ impl Guard {
         let reset = Reset;
         let result = operation();
         drop(reset);
-        let mut e = self.evidence.lock().unwrap();
+        let mut e = self.evidence();
         // A cached Child status has no native calls and earns no credit.
         if let Some(reap) = &e.reap {
             let cached = matches!(result,Ok(Some(status)) if status == reap.status);
@@ -354,10 +365,15 @@ impl Guard {
     }
 
     pub(super) fn verify(&self, cause: Cause, code: Option<i32>) -> ExitStatus {
-        let e = self.evidence.lock().unwrap();
+        // Release the lock before any assertion or diagnostic can unwind.
+        let e = *self.evidence();
         assert!(!e.invalid, "{e:?}");
         let reap = e.reap.as_ref().expect("missing consuming Steel wait");
-        assert_eq!(reap.cause, cause);
+        assert!(
+            reap.cause == cause,
+            "Steel wait expected {cause:?}, observed {:?}",
+            reap.cause
+        );
         assert_eq!(reap.thread, thread::current().id());
         assert!(reap.echild);
         assert!(self.revoked.load(SeqCst));
@@ -396,7 +412,7 @@ impl Guard {
     }
 
     pub(super) fn clean(&self) {
-        let e = self.evidence.lock().unwrap();
+        let e = *self.evidence();
         assert!(!e.invalid && e.reap.is_some(), "{e:?}");
     }
 }

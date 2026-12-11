@@ -322,31 +322,41 @@ fn own(
     let guard = runtime.process.1.clone().unwrap();
     scope.mark("ready", 10);
     let actual = Witness::receive(&ack, scope.at(10));
-    let enroll = |expected| {
-        let child = runtime.process.0.lock().unwrap();
-        guard.enroll(&child, actual == expected && child.id() == identity.pid)
+    let enroll = |child: &Child, expected| {
+        guard.enroll(child, actual == expected && child.id() == identity.pid)
     };
     assert_eq!(actual, identity);
+    let mut decisions = None;
     if case == Wrong {
-        assert!(wait::live(pid as i32));
-        assert!(!enroll(Witness {
-            nonce: identity.nonce ^ 1,
-            ..identity
+        let mut wrong_nonce = identity;
+        wrong_nonce.nonce ^= 1;
+        let mut wrong_image = identity;
+        wrong_image.image[0] ^= 1;
+        // Mirror terminate up to the decision, without issuing either signal.
+        // Check the decisions after EOF so even an erroneous grant cannot
+        // unwind into termination of the still-running refused child.
+        let mut child = runtime.process.0.lock().unwrap();
+        decisions = Some([wrong_nonce, wrong_image].map(|expected| {
+            let enrolled = enroll(&child, expected);
+            assert!(runtime
+                .process
+                .try_wait(&mut child, Cause::Terminate)
+                .unwrap()
+                .is_none());
+            assert!(wait::live(pid as i32));
+            (enrolled, guard.permit(&child))
         }));
-        let mut changed = identity;
-        changed.image[0] ^= 1;
-        assert!(!enroll(changed));
-        assert!(wait::live(pid as i32));
+        drop(child);
         scope.mark("refused", 10);
     } else if case == Terminal {
         // The short-cutoff child has no more receipts. Wait for pipe EOF
         // before checking its real wait status, avoiding a busy six-second loop.
         fixture::await_eof(&ack, scope.at(9));
         wait::terminal(pid as i32, 38, scope.at(9));
-        assert!(!enroll(identity));
+        assert!(!enroll(&runtime.process.0.lock().unwrap(), identity));
         scope.mark("refused", 10);
     } else {
-        assert!(enroll(identity));
+        assert!(enroll(&runtime.process.0.lock().unwrap(), identity));
         scope.mark("enrolled", 10);
     }
     // Even the final Arc<Process> drop may lock the child. Publish only a
@@ -366,12 +376,37 @@ fn own(
             wait::terminal(pid as i32, code, scope.at(10));
             runtime.process.terminate();
             guard.verify(Cause::Terminate, Some(code));
+            if case == Wrong {
+                let [nonce, image] = decisions.expect("live enrollment and permit decisions");
+                println!(
+                    "Steel PID {pid} live (enrolled, permitted) nonce={nonce:?} image={image:?}"
+                );
+                assert_eq!(nonce, (false, false), "wrong nonce");
+                assert_eq!(image, (false, false), "wrong image");
+            }
             scope.mark("reaped", 10);
         },
         Live => {
             runtime.process.terminate();
             guard.verify(Cause::Terminate, None);
             scope.mark("reaped", 10);
+
+            // Reject a wrong attribution of this same real wait. Both cached
+            // cleanup calls must complete while the original panic unwinds.
+            drop(interrupt);
+            let process = Arc::downgrade(&runtime.process);
+            let failure = catch_unwind(AssertUnwindSafe(|| {
+                let _runtime = runtime;
+                guard.verify(Cause::Drop, None);
+            }))
+            .unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<String>().map(String::as_str),
+                Some("Steel wait expected Drop, observed Terminate")
+            );
+            assert!(process.upgrade().is_none());
+            scope.mark("rejection_unwound", 10);
+            return;
         },
         Unwind => {
             let payload = catch_unwind(AssertUnwindSafe(move || {
