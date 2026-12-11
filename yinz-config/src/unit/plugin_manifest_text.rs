@@ -174,6 +174,37 @@ fn enforces_the_inclusive_utf8_byte_limit_before_framing() {
     );
 }
 
+#[test]
+fn public_text_diagnostics_preserve_short_printable_unicode() {
+    let label = Path::new("./Cafe\u{301}/工房/plugin.kdl");
+    let error = parse_manifest(label, r#""nam\u{301}e" "value""#).unwrap_err();
+    assert!(error
+        .to_string()
+        .starts_with("./Cafe\u{301}/工房/plugin.kdl at byte 0: nam\u{301}e:"));
+    for debug in [format!("{error:?}"), format!("{error:#?}")] {
+        assert!(debug.contains(r#"source_path: "./Café/工房/plugin.kdl""#));
+        assert!(debug.contains(r#"field: "naḿe""#));
+    }
+    let ManifestTextError::Validation(diagnostic) = error else {
+        panic!("expected a validation error, got {error:?}");
+    };
+    assert_eq!(diagnostic.source_path.as_os_str(), label.as_os_str());
+    assert_eq!(diagnostic.field, "nam\u{301}e");
+    assert_eq!(diagnostic.span.unwrap().byte_offset, 0);
+
+    let label = Path::new("./工房/設定\u{34f}\n\u{202e}/plugin.kdl");
+    let error = parse_manifest(label, "runner /-").unwrap_err();
+    for rendered in super::tests::renderings(&error) {
+        assert!(rendered.contains(r#""./工房/設定\xcd\x8f\n\xe2\x80\xae/plugin.kdl""#));
+        assert!(!rendered.contains("設定\n"));
+        assert!(!rendered.contains(['\u{202e}', '\u{34f}']));
+    }
+    let ManifestTextError::Syntax { diagnostic, .. } = error else {
+        panic!("expected a syntax error, got {error:?}");
+    };
+    assert_eq!(diagnostic.source_path.as_os_str(), label.as_os_str());
+}
+
 #[cfg(unix)]
 #[test]
 fn public_text_diagnostics_escape_raw_labels_and_clip_on_original_byte_boundaries() {

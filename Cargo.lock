@@ -7191,6 +7191,7 @@ dependencies = [
  "directories",
  "expect-test",
  "hegeltest",
+ "icu_properties",
  "include_dir",
  "insta",
  "kdl",

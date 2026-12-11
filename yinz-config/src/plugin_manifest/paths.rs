@@ -1,6 +1,6 @@
 use super::{
     admit_file, admit_program, Excerpt, ManifestCommand, ManifestPathAdmissionReason,
-    ManifestProgram, ProgramKind,
+    ManifestProgram, ProgramKind, RELATIVE_FILE,
 };
 use std::{
     ffi::{CStr, CString},
@@ -147,7 +147,20 @@ impl<'a> ManifestPathAdmissionError<'a> {
 
 impl fmt::Display for ManifestPathAdmissionError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.declaration, self.reason)
+        write!(f, "{}: ", self.declaration)?;
+        match (self.reason, self.declaration.operand) {
+            (
+                ManifestPathAdmissionReason::MalformedSpelling,
+                DeclarationOperand::Program(ManifestCommand {
+                    program: ManifestProgram::Lookup(_),
+                    ..
+                }),
+            ) => f.write_str(
+                "lookup program must be nonempty and slashless, with no NUL, and differ from dot and dot-dot",
+            ),
+            (ManifestPathAdmissionReason::MalformedSpelling, _) => f.write_str(RELATIVE_FILE),
+            (reason, _) => fmt::Display::fmt(&reason, f),
+        }
     }
 }
 
@@ -353,7 +366,14 @@ impl fmt::Debug for ManifestPathOutcome<'_> {
 
 impl fmt::Display for ManifestPathOutcome<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::OriginalError { errno } => write!(
+                f,
+                "initial file lookup failed: {}",
+                io::Error::from_raw_os_error(*errno)
+            ),
+            _ => fmt::Debug::fmt(self, f),
+        }
     }
 }
 
@@ -380,11 +400,12 @@ impl fmt::Display for ManifestPathDiscovery<'_, '_> {
 /// Discover an existing declaration from the caller's held manifest-parent directory.
 ///
 /// Admission checks the decoded byte length against [super::MAX_MANIFEST_DECLARATION_BYTES]
-/// before scanning or copying the spelling. A lookup-only program returns without examining
-/// the base or consulting PATH. An admitted path first goes unchanged to a followed native
-/// metadata lookup, subject to native limits. Its errno or nonregular selection takes
-/// precedence over subsequent observations. Auxiliary errors preserve the initial regular
-/// selection alongside their own evidence.
+/// before scanning or copying the spelling. Admission refusals return `Err`. The `Ok` value
+/// contains the admitted declaration and its outcome, including native failures. A lookup-only
+/// program returns without examining the base or consulting PATH. An admitted path first goes
+/// unchanged to a followed native metadata lookup, subject to native limits. Its errno or
+/// nonregular selection takes precedence over subsequent observations. Auxiliary errors
+/// preserve the initial regular selection alongside their own evidence.
 ///
 /// Component ranges index the original decoded UTF-8 bytes, including any skipped separators
 /// and dots in that spelling. The parent borrows the exact base when discovery made no directory

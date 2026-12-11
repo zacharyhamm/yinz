@@ -1,5 +1,9 @@
 //! Typed declarations for non-Steel plugins, validated independently of any runner.
 
+use icu_properties::{
+    props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup},
+    CodePointMapData, CodePointSetData,
+};
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -184,25 +188,52 @@ impl<'a> Excerpt<'a> {
         const MAX_BYTES: usize = 256;
         let truncated = self.0.len() > MAX_BYTES;
         let prefix = &self.0[..self.0.len().min(MAX_BYTES)];
-        if !quote
-            && !truncated
-            && let Ok(text) = std::str::from_utf8(prefix)
-            && text
-                .chars()
-                .all(|c| c.escape_debug().len() == 1 || matches!(c, '\'' | '"' | '\\'))
-        {
-            return f.write_str(text);
+        if !truncated && let Ok(text) = std::str::from_utf8(prefix) {
+            let chars = printable_chars(text);
+            if !quote && chars.clone().all(|(_, printable)| printable) {
+                return f.write_str(text);
+            }
+            f.write_char('"')?;
+            for (ch, printable) in chars {
+                if printable && !matches!(ch, '\'' | '"' | '\\') {
+                    f.write_char(ch)?;
+                } else {
+                    write_escaped_bytes(f, ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+                }
+            }
+            return f.write_char('"');
         }
         f.write_char('"')?;
-        for byte in prefix.iter().copied().flat_map(std::ascii::escape_default) {
-            f.write_char(char::from(byte))?;
-        }
+        write_escaped_bytes(f, prefix)?;
         f.write_char('"')?;
         if truncated {
             f.write_str(" [truncated]")?;
         }
         Ok(())
     }
+}
+
+fn printable_chars(text: &str) -> impl Iterator<Item = (char, bool)> + Clone + '_ {
+    text.chars().scan(false, |after_printable, ch| {
+        // Rust's debug escaping treats a combining mark in isolation. Allow visible
+        // marks after a printable character while still escaping invisible controls.
+        let printable = matches!(ch, '\'' | '"' | '\\')
+            || ch.escape_debug().len() == 1
+            || (*after_printable
+                && GeneralCategoryGroup::Mark
+                    .contains(CodePointMapData::<GeneralCategory>::new().get(ch))
+                && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch));
+        *after_printable = printable;
+        Some((ch, printable))
+    })
+}
+
+fn write_escaped_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    use std::fmt::Write as _;
+    for byte in bytes.iter().copied().flat_map(std::ascii::escape_default) {
+        f.write_char(char::from(byte))?;
+    }
+    Ok(())
 }
 
 impl fmt::Display for Excerpt<'_> {

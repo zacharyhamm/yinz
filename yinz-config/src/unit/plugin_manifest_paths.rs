@@ -774,6 +774,108 @@ fn typed_discovery_checks_decoded_byte_limit_before_nul_or_variant() {
 }
 
 #[test]
+fn typed_lookup_admits_exactly_65536_bytes_without_native_dispatch() {
+    let (_dir, anchor) = fixture();
+    let label = Path::new("./diagnostics/plugin.kdl");
+    let spelling = "é".repeat(32_768);
+    assert_eq!(spelling.len(), 65_536);
+    let mut command = ManifestCommand {
+        program: ManifestProgram::Lookup(spelling.clone()),
+        args: vec!["kept".into()],
+    };
+    for declaration in [
+        Declaration::command(label, &command),
+        Declaration::build(label, &command),
+    ] {
+        let mut requests = Vec::new();
+        let result = discover_with(declaration, anchor.as_fd(), |request| {
+            requests.push(RequestRecord::from(request));
+            Err(libc::EIO)
+        })
+        .unwrap();
+        assert!(requests.is_empty(), "{requests:?}");
+        assert!(matches!(result.outcome, Outcome::Lookup));
+        assert_eq!(result.declaration().spelling(), spelling);
+    }
+
+    command.program = ManifestProgram::Lookup(spelling + "x");
+    for declaration in [
+        Declaration::command(label, &command),
+        Declaration::build(label, &command),
+    ] {
+        assert_refused(
+            declaration,
+            &anchor,
+            Reason::TooLong {
+                actual_bytes: 65_537,
+                limit: 65_536,
+            },
+        );
+    }
+}
+
+#[test]
+fn discovery_formats_unicode_and_explains_the_failure_channel() {
+    use super::discover_manifest_path;
+
+    let (dir, anchor) = fixture();
+    let label = Path::new("./工房/設定/plugin.kdl");
+    let declaration = Declaration::entrypoint(label, "./插件.py");
+    let discovery = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
+    assert!(matches!(
+        discovery.outcome,
+        Outcome::OriginalError {
+            errno: libc::ENOENT
+        }
+    ));
+    assert_eq!(discovery.declaration().spelling(), "./插件.py");
+    assert_eq!(discovery.declaration().source_path(), label);
+    assert_eq!(
+        discovery.to_string(),
+        format!(
+            "./工房/設定/plugin.kdl: entrypoint ./插件.py: initial file lookup failed: {}",
+            std::io::Error::from_raw_os_error(libc::ENOENT)
+        )
+    );
+    let debug = format!("{discovery:?}");
+    assert!(debug.contains(r#"source_path: "./工房/設定/plugin.kdl""#));
+    assert!(debug.contains(r#"spelling: "./插件.py""#));
+    assert!(debug.contains(&format!("OriginalError {{ errno: {} }}", libc::ENOENT)));
+
+    File::create(dir.path().join("插件.py")).unwrap();
+    let discovery = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
+    assert!(matches!(discovery.outcome, Outcome::Regular { .. }));
+    assert!(discovery
+        .to_string()
+        .starts_with("./工房/設定/plugin.kdl: entrypoint ./插件.py: Regular"));
+    for debug in [format!("{discovery:?}"), format!("{discovery:#?}")] {
+        assert!(debug.contains(r#"source_path: "./工房/設定/plugin.kdl""#));
+        assert!(debug.contains(r#"spelling: "./插件.py""#));
+    }
+
+    let declaration = Declaration::entrypoint(label, "./插件.py/.");
+    let error = discover_manifest_path(declaration, anchor.as_fd()).unwrap_err();
+    assert_eq!(error.reason(), Reason::MalformedSpelling);
+    assert_eq!(
+        error.to_string(),
+        "./工房/設定/plugin.kdl: entrypoint ./插件.py/.: path must be nonempty and relative, \
+         with no NUL, trailing slash or final dot or dot-dot component"
+    );
+    let lookup = ManifestCommand {
+        program: ManifestProgram::Lookup(".".into()),
+        args: vec![],
+    };
+    let error =
+        discover_manifest_path(Declaration::build(label, &lookup), anchor.as_fd()).unwrap_err();
+    assert_eq!(error.reason(), Reason::MalformedSpelling);
+    assert_eq!(
+        error.to_string(),
+        "./工房/設定/plugin.kdl: build .: lookup program must be nonempty and slashless, \
+         with no NUL, and differ from dot and dot-dot"
+    );
+}
+
+#[test]
 fn discovery_views_bound_source_and_spelling_and_omit_argv_and_steps() {
     use super::{discover_manifest_path, tests::renderings};
 

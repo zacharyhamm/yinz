@@ -847,10 +847,14 @@ applies to constructed KDL documents and direct typed declarations. The parser's
 separate, inclusive 65,536-byte budget covers the entire UTF-8 source text.
 Admission distinguishes excessive size, embedded NUL, malformed spellings and
 program spellings that conflict with their declared lookup or relative-path
-variant. Lookup-only programs return without checking the filesystem or PATH.
-An admitted relative path first goes unchanged to a followed metadata lookup
-against the held directory, subject to native limits. Its native error or
-nonregular selection takes precedence over component discovery.
+variant. A declaration refusal returns `Err(ManifestPathAdmissionError)`.
+An admitted declaration returns `Ok(ManifestPathDiscovery)`, whose `outcome`
+contains the result of any native calls. Lookup-only programs return without
+checking the filesystem or PATH. An admitted relative path first goes unchanged
+to a followed metadata lookup against the held directory, subject to native
+limits. Its native error or nonregular selection takes precedence over
+component discovery. Display includes the native error message for an initial
+lookup failure and the applicable spelling rule for a malformed declaration.
 
 After a regular selection, discovery records the ordered native forward and
 explicit parent transitions, using unchanged component bytes. Each named
@@ -870,9 +874,11 @@ separately pinned Git containment root. Display and Debug clip each diagnostic
 or view excerpt to 256 original bytes before escaping, including the parser's
 expected form. Each rendered diagnostic or view stays within 5 KiB, including
 alternate Debug. Parser Display keeps its unquoted prefix for short printable
-source and field values and reports the original byte offset. Successful views
-omit argv and the component chronology from formatting, and the original
-declarations and observations remain available through the API.
+source and field values and reports the original byte offset. Debug quotes
+short text and preserves printable Unicode, including visible marks after a
+printable character. Controls, invalid bytes and clipped excerpts are escaped.
+Successful views omit argv and the component chronology from formatting, and
+the original declarations and observations remain available through the API.
 
 #405 owns manifest selection. #453 owns opening and reading manifest files and
 composing the completed validator. #522 owns named containment and closing
