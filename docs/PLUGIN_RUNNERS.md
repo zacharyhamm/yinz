@@ -163,6 +163,34 @@ finish by 54 seconds. Runner time must stay below 60 seconds with at most
 6 seconds overhead, including the displayed time's rounding allowance.
 Build time and termination grace do not extend those limits.
 
+### Recovering from a Steel admission refusal
+
+A timed refusal stops xtask before it starts Nextest. In an ordinary run,
+xtask forwards the selection and the affected Steel test reports the reason
+before it starts a worker. An entry test prerequisite failure means its
+positive control failed before it could check individual invalid inputs.
+
+* An exported `NEXTEST_RETRIES` blocks qualification even
+  when its value is `0` and the command includes `--retries 0`. Run
+  `unset NEXTEST_RETRIES` or add `-u NEXTEST_RETRIES` immediately after
+  `env` in the example. Keep the explicit `--retries 0`. The only allowed
+  Nextest variables in the launching shell are `NEXTEST_TEST_THREADS`,
+  `NEXTEST_SHOW_PROGRESS`, `NEXTEST_STATUS_LEVEL`, `NEXTEST_SUCCESS_OUTPUT`
+  and `NEXTEST_FAILURE_OUTPUT`. Clear any other variable named in a refusal,
+  including Cargo target, runner, alias or Rust compiler wrapper overrides.
+* Remove unsupported options such as
+  `--no-input-handler`. Use `--user-config-file none` to bypass a Nextest
+  user config. For a Cargo config refusal, check the indicated file for
+  overrides. The workspace policy must be a regular `.config/nextest.toml`
+  with the checked Steel rules. Let xtask create the read-only snapshot.
+* Check `cargo nextest --version` in the same
+  shell and select cargo-nextest 0.9.148. The Cargo fallback lacks the
+  Nextest run ID and scheduling evidence the entry test requires.
+
+Repeat the preflight and retry the original selection with the correction.
+For timing, use the exact argument order above. For an ordinary run, leave
+`YINZ_STEEL_TIMED_CASE` unset.
+
 ## Wire format
 
 The shared `yinz_plugin_protocol::frame` module provides checked header and

@@ -769,8 +769,9 @@ macro_rules! native_case {
         fn $name() {
             use native_scope::{enter, Case, Inputs};
             let name = concat!("worker::client::tests::", stringify!($name));
-            enter(Inputs::capture(), Case::$case, name, None)
-                .expect("Steel requires qualified cargo x test or direct bare Cargo (use --exact for rescue)");
+            let input = Inputs::capture();
+            enter(&input, Case::$case, name, None)
+                .unwrap_or_else(|error| panic!("{}", error.explain(&input)));
         }
     };
 }
@@ -850,19 +851,26 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
             good.vars.insert(key.into(), value.into());
         }
     }
-    let run = good.vars["NEXTEST_RUN_ID"].clone();
     good.args = vec!["--exact".into(), name.into(), "--nocapture".into()];
     good.vars
         .insert("NEXTEST_TEST_GROUP".into(), "steel-native".into());
     good.vars
         .insert("NEXTEST_TEST_GROUP_SLOT".into(), "0".into());
     good.vars.insert("NEXTEST_TEST_NAME".into(), name.into());
-    good.vars.insert(
-        "NEXTEST_ATTEMPT_ID".into(),
-        format!("{run}:yinz-steel${name}"),
-    );
+    if let Some(run) = good.vars.get("NEXTEST_RUN_ID") {
+        good.vars.insert(
+            "NEXTEST_ATTEMPT_ID".into(),
+            format!("{run}:yinz-steel${name}"),
+        );
+    }
+    // Check the positive control before attributing a refusal to a mutation.
+    let mut control = 0;
+    enter(&good, Case::Deadline, name, Some(&mut control))
+        .unwrap_or_else(|error| panic!("Entry test prerequisite failed. {}", error.explain(&good)));
+    assert_eq!(control, 1);
+
     let mut boundaries = 0;
-    let mut test = |input| enter(input, Case::Deadline, name, Some(&mut boundaries));
+    let mut test = |input: &Inputs| enter(input, Case::Deadline, name, Some(&mut boundaries));
     for (key, value, expected) in [
         ("YINZ_STEEL_UNIT", None, Refusal::Receipt),
         ("NEXTEST_RUN_ID", None, Refusal::Runner),
@@ -880,23 +888,36 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
         if let Some(v) = value {
             input.vars.insert(key.into(), v.into());
         }
-        assert_eq!(test(input), Err(expected), "{key}");
+        assert_eq!(test(&input), Err(expected), "{key}");
     }
     let mut image = good.clone();
     image.image[0] ^= 1;
-    assert_eq!(test(image), Err(Refusal::Image));
+    assert_eq!(test(&image), Err(Refusal::Image));
     let mut shared = good.clone();
     shared.args.clear();
-    assert_eq!(test(shared), Err(Refusal::Runner));
+    assert_eq!(test(&shared), Err(Refusal::Runner));
     let mut fallback = good.clone();
     fallback.vars.retain(|k, _| !k.starts_with("NEXTEST"));
-    assert_eq!(test(fallback.clone()), Err(Refusal::Runner));
+    assert_eq!(test(&fallback), Err(Refusal::Runner));
     fallback.vars.remove("YINZ_STEEL_CONFIG");
     fallback
         .vars
         .insert("YINZ_STEEL_UNIT".into(), "fallback".into());
     fallback.args.clear();
-    assert_eq!(test(fallback), Err(Refusal::Receipt));
-    test(good).unwrap();
-    assert_eq!(boundaries, 1);
+    assert_eq!(test(&fallback), Err(Refusal::Receipt));
+    assert!(Refusal::Receipt
+        .explain(&fallback)
+        .contains("Cargo fallback"));
+    let mut refused = good;
+    refused.vars.remove("YINZ_STEEL_CONFIG");
+    refused
+        .vars
+        .insert("YINZ_STEEL_UNIT".into(), "unqualified".into());
+    refused
+        .vars
+        .insert("YINZ_STEEL_REFUSAL".into(), "unset NEXTEST_RETRIES".into());
+    let error = test(&refused).unwrap_err();
+    assert_eq!(error, Refusal::Receipt);
+    assert!(error.explain(&refused).contains("unset NEXTEST_RETRIES"));
+    assert_eq!(boundaries, 0);
 }

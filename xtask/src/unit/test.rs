@@ -215,49 +215,66 @@ fn steel_native_unit_reservations_enforce_override_precedence() {
 fn nextest_unit_admission_preserves_selection_and_rejects_overrides() {
     let sh = xshell::Shell::new().unwrap();
     let _stale = sh.push_env("YINZ_STEEL_CONFIG", "stale");
+    let _stale_reason = sh.push_env("YINZ_STEEL_REFUSAL", "stale");
     let root = crate::project_root();
     let known = Some("cargo-nextest 0.9.148 (native)");
-    let check =
-        |root: &Path, version: Option<&str>, args: &[OsString], clean: bool, expected: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let cmd = xshell::cmd!(sh, "cargo nextest run --profile unit");
-            let (cmd, snapshot) = steel::configure(cmd, root, dir.path(), version, args, clean);
-            let env = cmd.get_envs().collect::<std::collections::HashMap<_, _>>();
-            let get = |key: &str| env[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
-            assert_eq!(get("YINZ_STEEL_UNIT"), Some(expected), "{args:?}");
-            let forwarded = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
-            assert!(forwarded.ends_with(args));
-            if expected == "qualified" {
-                let file = snapshot.unwrap();
-                assert_eq!(file.to_str(), get("YINZ_STEEL_CONFIG"));
-                assert!(file.metadata().unwrap().permissions().readonly());
-                assert_eq!(std::fs::read_to_string(file).unwrap(), POLICY);
-                assert_eq!(forwarded[4], "--config-file");
+    let check = |root: &Path,
+                 version: Option<&str>,
+                 args: &[OsString],
+                 keys: &[&str],
+                 reason: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = xshell::cmd!(sh, "cargo nextest run --profile unit");
+        let environment = steel::check_env(keys.iter().map(OsString::from));
+        let (cmd, snapshot) = steel::configure(cmd, root, dir.path(), version, args, environment);
+        let env = cmd.get_envs().collect::<std::collections::HashMap<_, _>>();
+        let get = |key: &str| env[std::ffi::OsStr::new(key)].and_then(|v| v.to_str());
+        let forwarded = cmd.get_args().map(OsString::from).collect::<Vec<_>>();
+        assert!(forwarded.ends_with(args));
+        if let Some(reason) = reason {
+            let marker = if version.is_some() {
+                "unqualified"
             } else {
-                assert!(snapshot.is_none() && get("YINZ_STEEL_CONFIG").is_none());
-                assert_eq!(forwarded.len(), 4 + args.len());
-            }
-        };
-    check(&root, known, &[], true, "qualified");
+                "fallback"
+            };
+            assert_eq!(get("YINZ_STEEL_UNIT"), Some(marker), "{args:?}");
+            assert!(get("YINZ_STEEL_CONFIG").is_none());
+            assert_eq!(forwarded.len(), 4 + args.len());
+            let error = format!("{:#}", snapshot.unwrap_err());
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(get("YINZ_STEEL_REFUSAL"), Some(error.as_str()));
+        } else {
+            assert_eq!(get("YINZ_STEEL_UNIT"), Some("qualified"));
+            assert!(get("YINZ_STEEL_REFUSAL").is_none());
+            let file = snapshot.unwrap();
+            assert_eq!(file.to_str(), get("YINZ_STEEL_CONFIG"));
+            assert!(file.metadata().unwrap().permissions().readonly());
+            assert_eq!(std::fs::read_to_string(file).unwrap(), POLICY);
+            assert_eq!(forwarded[4], "--config-file");
+        }
+    };
+    let timed = steel::timed_args(PRIVATE[0]);
+    check(&root, known, &[], &[], None);
+    check(&root, known, &timed, &["NEXTEST_TEST_THREADS"], None);
+    check(&root, None, &[], &[], Some("Cargo fallback"));
+    check(&root, Some(""), &[], &[], Some("cargo-nextest 0.9.148"));
     check(
         &root,
-        known,
-        &steel::timed_args(PRIVATE[0]),
-        true,
-        "qualified",
+        Some("cargo-nextest 0.9.99"),
+        &[],
+        &[],
+        Some("0.9.99"),
     );
-    check(&root, known, &[], false, "unqualified");
-    check(&root, None, &[], true, "fallback");
-    check(&root, Some(""), &[], true, "unqualified");
-    check(&root, Some("cargo-nextest 0.9.1"), &[], true, "unqualified");
     check(
         tempfile::tempdir().unwrap().path(),
         known,
         &[],
-        true,
-        "unqualified",
+        &[],
+        Some("canonical workspace root"),
     );
     for options in [
+        "--no-input-handler",
+        "--retries 1",
         "--config-file other",
         "--tool-config-file=a:b",
         "--user-config-file=/tmp/user",
@@ -285,8 +302,8 @@ fn nextest_unit_admission_preserves_selection_and_rejects_overrides() {
                 .split_whitespace()
                 .map(OsString::from)
                 .collect::<Vec<_>>(),
-            true,
-            "unqualified",
+            &[],
+            Some(options.split([' ', '=']).next().unwrap()),
         );
     }
     for key in [
@@ -297,7 +314,34 @@ fn nextest_unit_admission_preserves_selection_and_rejects_overrides() {
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
         "CARGO_BUILD_TARGET",
     ] {
-        assert!(!steel::safe_env(key));
+        check(&root, known, &timed, &[key], Some(&format!("unset {key}")));
+    }
+}
+
+#[test]
+fn steel_admission_names_conflicting_cargo_config() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".cargo");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("config.toml");
+    for (setting, expected) in [
+        ("include = ['private-value']", "include"),
+        ("env.EXAMPLE = 'private-value'", "env"),
+        ("alias.nextest = 'private-value'", "alias.nextest"),
+        ("build.target = 'private-value'", "build.target"),
+        ("build.build-dir = 'private-value'", "build.build-dir"),
+        ("build.target-dir = 'private-value'", "build.target-dir"),
+        (
+            "target.native.runner = 'private-value'",
+            "target.\"native\".runner",
+        ),
+        ("env = [private-value", "invalid TOML"),
+    ] {
+        std::fs::write(&file, setting).unwrap();
+        let reason = steel::native_config(root.path()).unwrap_err().to_string();
+        assert!(reason.contains(expected), "{reason}");
+        assert!(reason.contains(&format!("{file:?}")), "{reason}");
+        assert!(!reason.contains("private-value"));
     }
 }
 

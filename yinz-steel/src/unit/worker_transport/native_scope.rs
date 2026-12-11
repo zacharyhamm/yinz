@@ -92,10 +92,48 @@ pub(super) enum Refusal {
     Generation,
 }
 
+impl Refusal {
+    pub fn explain(&self, input: &Inputs) -> String {
+        let reason = match self {
+            Self::Receipt | Self::Isolation
+                if matches!(input.get("YINZ_STEEL_UNIT"), "unqualified" | "fallback")
+                    && !input.get("YINZ_STEEL_REFUSAL").is_empty() =>
+            {
+                input.get("YINZ_STEEL_REFUSAL")
+            },
+            Self::Receipt if input.get("YINZ_STEEL_UNIT") == "fallback" => {
+                "Cargo fallback cannot qualify this test. Install cargo-nextest 0.9.148 and retry"
+            },
+            Self::Receipt => {
+                "Missing xtask unit receipt. Run cargo x test with cargo-nextest 0.9.148"
+            },
+            Self::Runner if input.get("NEXTEST_RUN_ID").is_empty() => {
+                "Missing NEXTEST_RUN_ID. Check the Nextest installation and rerun through xtask"
+            },
+            Self::Runner => {
+                "Unexpected Nextest run metadata or test arguments. Retry the exact unit selection"
+            },
+            Self::Config => {
+                "Invalid unit.toml snapshot. Check .config/nextest.toml and rerun xtask"
+            },
+            Self::Image => {
+                "Steel test image changed. Rebuild without concurrent builds in this worktree"
+            },
+            Self::Isolation => {
+                "Rescue requires a single test. Select its full name with --exact in bare Cargo"
+            },
+            Self::Generation => {
+                "Missing or mismatched worker generation. Rebuild and rerun through xtask"
+            },
+        };
+        format!("Steel admission refused before launch. {reason}. See docs/PLUGIN_RUNNERS.md")
+    }
+}
+
 const CONFIG: &[u8] = include_bytes!("../../../../.config/nextest.toml");
 
 pub(super) fn enter(
-    input: Inputs,
+    input: &Inputs,
     case: Case,
     name: &str,
     stop_at_channels: Option<&mut usize>,
@@ -174,7 +212,7 @@ pub(super) fn enter(
             return Err(Refusal::Generation);
         }
     }
-    run(&input, case, name, stop_at_channels);
+    run(input, case, name, stop_at_channels);
     Ok(())
 }
 

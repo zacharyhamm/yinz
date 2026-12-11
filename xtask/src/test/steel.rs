@@ -146,12 +146,10 @@ pub(super) fn roster(source: &str) -> Result<()> {
     Ok(())
 }
 
-fn safe_args(args: &[OsString]) -> bool {
+fn check_args(args: &[OsString]) -> Result<()> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        let Some(text) = arg.to_str() else {
-            return false;
-        };
+        let text = arg.to_str().context("Retry with UTF-8 unit arguments")?;
         if !text.starts_with('-') {
             continue;
         }
@@ -196,24 +194,23 @@ fn safe_args(args: &[OsString]) -> bool {
                 | "--success-output"
                 | "--failure-output"
         ) {
-            let Some(v) = value.or_else(|| args.next()?.to_str()) else {
-                return false;
-            };
-            if v.is_empty()
-                || v.starts_with('-')
-                || key == "--user-config-file" && v != "none"
-                || key == "--retries" && v != "0"
-            {
-                return false;
-            }
+            let v = value
+                .or_else(|| args.next()?.to_str())
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .with_context(|| format!("Supply a value for {key}"))?;
+            ensure!(
+                key != "--user-config-file" || v == "none",
+                "Retry with --user-config-file none"
+            );
+            ensure!(key != "--retries" || v == "0", "Retry with --retries 0");
         } else {
-            return false;
+            anyhow::bail!("Remove the unsupported unit option {key:?} and retry");
         }
     }
-    true
+    Ok(())
 }
 
-pub(super) fn safe_env(key: &str) -> bool {
+fn safe_env(key: &str) -> bool {
     (!key.starts_with("NEXTEST")
         || matches!(
             key,
@@ -236,7 +233,18 @@ pub(super) fn safe_env(key: &str) -> bool {
         && !(key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER"))
 }
 
-fn native_config(root: &Path) -> bool {
+pub(super) fn check_env(keys: impl Iterator<Item = OsString>) -> Result<()> {
+    for key in keys {
+        let key = key.to_string_lossy();
+        ensure!(
+            safe_env(&key),
+            "Run `unset {key}` and retry, even if its value matches the command line"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn native_config(root: &Path) -> Result<()> {
     let mut dirs = root
         .ancestors()
         .map(|p| p.join(".cargo"))
@@ -252,57 +260,61 @@ fn native_config(root: &Path) -> bool {
             if path.try_exists().is_ok_and(|v| !v) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(path) else {
-                return false;
-            };
-            let Ok(config) = toml::from_str::<Toml>(&text) else {
-                return false;
-            };
-            if config.get("include").is_some()
-                || config.get("env").is_some()
-                || config
-                    .get("alias")
-                    .is_some_and(|t| t.get("nextest").is_some())
-                || config.get("build").is_some_and(|t| {
-                    t.get("target").is_some()
-                        || t.get("build-dir").is_some()
-                        || t.get("target-dir")
-                            .is_some_and(|v| v.as_str() != Some("target"))
-                })
-                || config
-                    .get("target")
-                    .and_then(Toml::as_table)
-                    .is_some_and(|t| t.values().any(|v| v.get("runner").is_some()))
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("Check read access to Cargo config {path:?}"))?;
+            let config = toml::from_str::<Toml>(&text)
+                .map_err(|_| anyhow::anyhow!("Fix invalid TOML in Cargo config {path:?}"))?;
+            for key in [
+                "include",
+                "env",
+                "alias.nextest",
+                "build.target",
+                "build.build-dir",
+                "build.target-dir",
+            ] {
+                if let Some(value) = key.split('.').try_fold(&config, |t, k| t.get(k))
+                    && !(key == "build.target-dir" && value.as_str() == Some("target"))
+                {
+                    anyhow::bail!("Retry without the {key} override in Cargo config {path:?}");
+                }
+            }
+            if let Some((target, _)) = config
+                .get("target")
+                .and_then(Toml::as_table)
+                .and_then(|t| t.iter().find(|(_, v)| v.get("runner").is_some()))
             {
-                return false;
+                anyhow::bail!("Retry without target.{target:?}.runner in Cargo config {path:?}");
             }
         }
     }
-    true
+    Ok(())
 }
 
 // Leave ordinary invocations alone when user configuration is in play.
 // Exact verification explicitly selects "none" and never reads that file.
-fn known_user_config(args: &[OsString]) -> bool {
+fn check_user_config(args: &[OsString]) -> Result<()> {
     if args
         .windows(2)
         .any(|pair| pair == ["--user-config-file", "none"])
         || args.iter().any(|arg| arg == "--user-config-file=none")
     {
-        return true;
+        return Ok(());
     }
-    let Some(home) = env::home_dir() else {
-        return false;
-    };
+    let home =
+        env::home_dir().context("Cannot locate user config. Retry with --user-config-file none")?;
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    [
+    for file in [
         config.join("nextest/config.toml"),
         home.join("Library/Application Support/nextest/config.toml"),
-    ]
-    .iter()
-    .all(|file| file.try_exists().is_ok_and(|present| !present))
+    ] {
+        ensure!(
+            file.try_exists().is_ok_and(|present| !present),
+            "Nextest user config {file:?} is present or inaccessible. Retry with --user-config-file none"
+        );
+    }
+    Ok(())
 }
 
 fn snapshot(root: &Path, run: &Path, version: &str, args: &[OsString]) -> Result<PathBuf> {
@@ -310,27 +322,29 @@ fn snapshot(root: &Path, run: &Path, version: &str, args: &[OsString]) -> Result
         version
             .split_whitespace()
             .take(2)
-            .eq(["cargo-nextest", VERSION])
-            && safe_args(args),
-        "unsupported unit invocation"
+            .eq(["cargo-nextest", VERSION]),
+        "The version probe reported {:?}. Retry with cargo-nextest {VERSION}",
+        version.lines().next().unwrap_or("no version")
     );
+    check_args(args)?;
     ensure!(
         root == Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
             && root.canonicalize().context("resolve checkout")? == root
             && root
                 .join("target")
                 .symlink_metadata()
-                .is_ok_and(|m| m.is_dir())
-            && native_config(root),
-        "non-native checkout"
+                .is_ok_and(|m| m.is_dir()),
+        "Retry from the canonical workspace root with a real worktree-local target directory (checked {root:?})"
     );
+    native_config(root)?;
     let source = root.join(".config/nextest.toml");
     ensure!(
         source.symlink_metadata().is_ok_and(|m| m.is_file()),
-        "missing Nextest policy"
+        "Restore the regular workspace Nextest policy file {source:?}"
     );
-    let text = fs::read_to_string(source).context("read Nextest policy")?;
-    roster(&text)?;
+    let text =
+        fs::read_to_string(&source).with_context(|| format!("Check read access to {source:?}"))?;
+    roster(&text).with_context(|| format!("Check the Steel rules in {source:?}"))?;
     let path = run.join("unit.toml");
     let mut file = fs::File::create_new(&path).context("create unit policy")?;
     std::io::Write::write_all(&mut file, text.as_bytes()).context("save unit policy")?;
@@ -350,28 +364,39 @@ pub(super) fn configure(
     run: &Path,
     version: Option<&str>,
     args: &[OsString],
-    clean: bool,
-) -> (Command, Option<PathBuf>) {
+    environment: Result<()>,
+) -> (Command, Result<PathBuf>) {
     let snapshot = version
-        .filter(|_| clean)
-        .and_then(|v| snapshot(root, run, v, args).ok());
-    cmd = cmd.env_remove("YINZ_STEEL_CONFIG");
-    if let Some(path) = &snapshot {
-        cmd = cmd
+        .with_context(|| {
+            format!("Cargo fallback cannot qualify Steel tests. Install cargo-nextest {VERSION} and retry")
+        })
+        .and_then(|v| {
+            environment?;
+            snapshot(root, run, v, args)
+        });
+    cmd = cmd
+        .env_remove("YINZ_STEEL_CONFIG")
+        .env_remove("YINZ_STEEL_REFUSAL");
+    cmd = match &snapshot {
+        Ok(path) => cmd
             .arg("--config-file")
             .arg(path)
             .env("YINZ_STEEL_CONFIG", path)
-            .env("YINZ_STEEL_UNIT", "qualified");
-    } else {
-        cmd = cmd.env(
-            "YINZ_STEEL_UNIT",
-            if version.is_some() {
-                "unqualified"
-            } else {
-                "fallback"
-            },
-        );
-    }
+            .env("YINZ_STEEL_UNIT", "qualified"),
+        Err(error) => {
+            // Only the affected tests need this diagnostic. Forwarding an ordinary
+            // invocation must still work even with a very large error message.
+            let reason: String = format!("{error:#}").chars().take(1024).collect();
+            cmd.env("YINZ_STEEL_REFUSAL", reason).env(
+                "YINZ_STEEL_UNIT",
+                if version.is_some() {
+                    "unqualified"
+                } else {
+                    "fallback"
+                },
+            )
+        },
+    };
     (cmd.args(args).into(), snapshot)
 }
 
@@ -416,34 +441,55 @@ pub(super) fn execute(
     version: Option<&str>,
     args: &[OsString],
 ) -> Result<()> {
-    let clean =
-        known_user_config(args) && env::vars_os().all(|(key, _)| safe_env(&key.to_string_lossy()));
-    let (mut command, snapshot) = configure(cmd, &crate::project_root(), run, version, args, clean);
+    let environment =
+        check_env(env::vars_os().map(|(key, _)| key)).and_then(|()| check_user_config(args));
+    let (mut command, snapshot) =
+        configure(cmd, &crate::project_root(), run, version, args, environment);
     let timed = env::var_os(TIMED);
-    eprintln!(
-        "$ {} {}",
-        command.get_program().to_string_lossy(),
-        command
-            .get_args()
-            .map(|a| a.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let trace = || {
+        eprintln!(
+            "$ {} {}",
+            command.get_program().to_string_lossy(),
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
     let Some(case) = timed else {
+        trace();
         ensure!(
             command.status().context("run unit tests")?.success(),
             "unit tests failed"
         );
         return Ok(());
     };
-    let case = case.to_str().context("invalid timed case")?;
-    let path = snapshot.context("timed Steel run requires a qualified unit invocation")?;
+    let path = snapshot.context("timed Steel run refused before launch")?;
+    let case = case.to_str().context("use a UTF-8 YINZ_STEEL_TIMED_CASE")?;
     ensure!(
-        (PRIVATE.contains(&case) || case == ORDINARY[0]) && args == timed_args(case),
-        "timed Steel check requires exact reviewed arguments"
+        PRIVATE.contains(&case) || case == ORDINARY[0],
+        "set {TIMED} to a supported full test name from docs/PLUGIN_RUNNERS.md"
     );
+    let expected = timed_args(case);
+    if args != expected {
+        let i = args
+            .iter()
+            .zip(&expected)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let argument = |args: &[OsString]| match args.get(i) {
+            Some(arg) => format!("{arg:?}"),
+            None => "end of arguments".to_owned(),
+        };
+        anyhow::bail!(
+            "timed Steel argument {} expected {}, got {}. Retry with the exact recipe in docs/PLUGIN_RUNNERS.md",
+            i + 1, argument(&expected), argument(args)
+        );
+    }
     let log = run.join("steel.log");
     let output = fs::File::create_new(&log).context("create timed output")?;
+    trace();
     let status = command
         .stderr(output.try_clone().context("duplicate timed output")?)
         .stdout(output)
