@@ -48,7 +48,7 @@ fn check(
     assert_eq!(command, expected);
 }
 
-fn direct_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
+pub(super) fn direct_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     match command {
         PluginCommand::Write(bytes)
         | PluginCommand::WriteToPaneId(bytes, _)
@@ -60,7 +60,7 @@ fn direct_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     }
 }
 
-fn direct_fixture(slot: usize) -> (Value, &'static str) {
+pub(super) fn direct_fixture(slot: usize) -> (Value, &'static str) {
     match slot {
         0 => (json!({"Write":[]}), "/Write"),
         1 => (
@@ -84,11 +84,11 @@ fn direct_fixture(slot: usize) -> (Value, &'static str) {
     }
 }
 
-fn wrapped(action: Value) -> Value {
+pub(super) fn wrapped(action: Value) -> Value {
     json!({"SkipConfirm":{"action":action}})
 }
 
-fn action_fixture(leaf: usize) -> (Value, &'static str) {
+pub(super) fn action_fixture(leaf: usize) -> (Value, &'static str) {
     match leaf {
         0 => (
             json!({"Write":{
@@ -127,7 +127,7 @@ fn action_fixture(leaf: usize) -> (Value, &'static str) {
     }
 }
 
-fn action_container(container: usize, action: Value) -> (Value, &'static str) {
+pub(super) fn action_container(container: usize, action: Value) -> (Value, &'static str) {
     match container {
         0 => (
             json!({"RunAction":[action,{"trace":"run"}]}),
@@ -162,7 +162,7 @@ fn action_container(container: usize, action: Value) -> (Value, &'static str) {
     }
 }
 
-fn action_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
+pub(super) fn action_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     let mut action = match command {
         PluginCommand::RunAction(action, _) => action,
         PluginCommand::RebindKeys { keys_to_rebind, .. } => &mut keys_to_rebind[0].2[1],
@@ -241,7 +241,7 @@ fn blob(value: &mut DataValue) -> &mut Vec<u8> {
     bytes
 }
 
-fn default_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
+pub(super) fn default_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     let PluginCommand::DataDefineEntity { def, .. } = command else {
         panic!("expected definition")
     };
@@ -262,7 +262,7 @@ fn comparison(operation: &str) -> (Value, String) {
     }
 }
 
-fn predicate(operation: &str, nested: bool) -> (Value, String) {
+pub(super) fn predicate(operation: &str, nested: bool) -> (Value, String) {
     let (pred, path) = comparison(operation);
     if nested {
         (
@@ -291,7 +291,7 @@ fn predicate_bytes(mut pred: &mut Pred) -> &mut Vec<u8> {
     }
 }
 
-fn request_fixture(tag: &str, positional: bool, pred: Value) -> (Value, String) {
+pub(super) fn request_fixture(tag: &str, positional: bool, pred: Value) -> (Value, String) {
     let request = if positional {
         json!([
             "shared:demo",
@@ -317,7 +317,7 @@ fn request_fixture(tag: &str, positional: bool, pred: Value) -> (Value, String) 
     (json!({tag:payload}), format!("/{tag}/request/{filter}"))
 }
 
-fn request_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
+pub(super) fn request_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     let request = match command {
         PluginCommand::DataFetch { request }
         | PluginCommand::DataCount { request }
@@ -327,7 +327,7 @@ fn request_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     predicate_bytes(request.filter.as_mut().unwrap())
 }
 
-fn mutation_fixture(kind: &str, filter: Value) -> Value {
+pub(super) fn mutation_fixture(kind: &str, filter: Value) -> Value {
     let data = match kind {
         "Put" => {
             json!({"entity":"blobs","uid":"chosen","values":[["other",{"Blob":[17]}],["body",{"Blob":[]}]],"expect_rev":7})
@@ -351,14 +351,14 @@ fn mutation(command: &mut PluginCommand) -> &mut Mutation {
     &mut mutations[1]
 }
 
-fn mutation_value_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
+pub(super) fn mutation_value_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     match mutation(command) {
         Mutation::Put { values, .. } | Mutation::Update { values, .. } => blob(&mut values[1].1),
         _ => panic!("expected a mutation with values"),
     }
 }
 
-fn mutation_filter_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
+pub(super) fn mutation_filter_bytes(command: &mut PluginCommand) -> &mut Vec<u8> {
     match mutation(command) {
         Mutation::Update { filter, .. }
         | Mutation::Delete { filter, .. }
@@ -581,11 +581,27 @@ large_direct_tests!(
 
 macro_rules! large_action_tests {
     ($($name:ident: $leaf:literal),+ $(,)?) => {$(
-        #[test]
-        fn $name() {
-            let bytes = pattern(LIMIT);
-            for container in 0..4 {
-                check_action(container, $leaf, &bytes);
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn run_action() {
+                check_action(0, $leaf, &pattern(LIMIT));
+            }
+
+            #[test]
+            fn rebind() {
+                check_action(1, $leaf, &pattern(LIMIT));
+            }
+
+            #[test]
+            fn menu_named() {
+                check_action(2, $leaf, &pattern(LIMIT));
+            }
+
+            #[test]
+            fn menu_positional() {
+                check_action(3, $leaf, &pattern(LIMIT));
             }
         }
     )+};

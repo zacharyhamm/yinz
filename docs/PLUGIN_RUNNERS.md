@@ -6,7 +6,8 @@ The [typed manifest validator](#manifest) and the
 extracts the command decoder and compact command byte positions into the
 engine-free `yinz-plugin-protocol` crate. Issue #456 adds the bare event and
 synchronous success-reply codecs. The host uses their writers, and Steel shares
-their typed byte positions. The typed command encoder belongs to #458.
+their typed byte positions. Issue #458 adds the typed bare command encoder to
+the same crate.
 
 Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
 describes the current Steel runtime. The runner-author walk-through and examples
@@ -109,19 +110,24 @@ Applied in [Runners](#runners).
 | Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
 | Exact JSON encoding of each frame (tagging, field case) comes from the typed schema. The field names in this document are normative. | **Open** (default: serde externally tagged enums, as today; settled by #399) |
 
-**Decision** · `yinz_plugin_protocol::decode_command` accepts an owned, bare
-`serde_json::Value`. Steel and the host handle the actor envelope around that
-command. These positions use compact markers for Steel bytevectors.
+**Implemented (#390, #458)** · `yinz_plugin_protocol::encode_command` consumes
+a typed `PluginCommand` and returns a fallible bare `serde_json::Value`.
+`decode_command` consumes the same bare value and accepts the compatibility
+forms below. Unit commands such as `"GetPluginIds"` are bare string tags.
+Ordinary metadata and opaque JSON retain their serde shapes, including JSON
+objects that happen to contain a `$yinz-bytes` key. Steel and the host handle
+the actor envelope around the command.
 
-**Implemented (#503)** · The typed command encoder in #458 calls
-`yinz_plugin_protocol::validate_command_native_metadata(&command)?` before it
-constructs a wire `Value`. The validator borrows the command and reports native
-attachment generations and Warp handoff metadata that the wire would drop, with
-a path to the offending field. Numeric client selectors and ordinary plugin
-origin metadata retain their existing wire shapes. `SetContextMenu` request
-actions are validated even when the item is disabled or a separator. The
-encoder owns `Value` construction, scalar finiteness and byte budgets. The host
-continues to resolve selectors and enforce permissions.
+**Implemented (#503, #458)** · The encoder calls
+`validate_command_native_metadata(&command)` before staging bytes or serializing.
+The validator reports native attachment generations, Warp recovery bytes,
+terminal-state warnings and local turn watermarks with the offending field path.
+Generationless clients remain numeric. The wire preserves the independent plugin
+instance generation and ordinary Warp handoff state. The validator checks
+`SetContextMenu` actions even when the item is disabled or a separator.
+The encoder rejects nonfinite `DataValue::Real` and `SetTimeout` values.
+The wire preserves every finite timeout, and the host decides whether it can
+schedule that duration. The host also resolves selectors and enforces permissions.
 
 | Command | Compact positions |
 |---|---|
@@ -133,8 +139,8 @@ continues to resolve selectors and enforce permissions.
 
 Predicate Blob leaves are at `Eq[1].Blob`, `Ne[1].Blob`, `Gt[1].Blob`,
 `Gte[1].Blob`, `Lt[1].Blob`, `Lte[1].Blob` and `In[1][*].Blob`. These
-suffixes also apply beneath `And[*]`, `Or[*]` and `Not`. Steel emits a numeric
-array for each of the six direct comparisons in an object-shaped
+suffixes also apply beneath `And[*]`, `Or[*]` and `Not`. The encoder and
+Steel emit a numeric array for each of the six direct comparisons in an object-shaped
 `Update.filter`. The same comparisons beneath another predicate, peer
 `Delete` and `AssertRows` comparisons, and `In` use compact markers. The typed
 Blob reader accepts markers and numeric arrays at all of these positions.
@@ -149,17 +155,21 @@ shapes. Steel emits numeric arrays there and charges an item per byte. A
 `Mutation::Update` payload requires an object.
 
 The same Action byte leaves, including under repeated `SkipConfirm.action`,
-use numeric arrays in `RebindKeys.keys_to_rebind[*][2][*]`,
-`SetContextMenu.items[*].actions[*]` and `SetContextMenu.items[*][3][*]`.
-A positional menu item is `[id, label, shortcut, actions, context, disabled,
-separator]`. Both item forms can appear in the same list. The outer
+use numeric arrays in `RebindKeys.keys_to_rebind[*][2][*]` and
+`SetContextMenu.items[*].actions[*]`. The command encoder emits populated menu
+action lists in order and omits empty lists. Menu events omit actions.
+The reader also accepts positional menu items of the form
+`[id, label, shortcut, actions, context, disabled, separator]`, including
+lists that mix both item forms. The outer
 `SetContextMenu` payload and tagged Action struct payloads require objects.
 Steel charges an item per array byte, and the command reader rejects even a
 valid marker at these Action leaves. `KeyWithModifier` also accepts
 `[bare_key, key_modifiers]` in a keybinding or at `Write.key_with_modifier`.
 
 For commands, compact markers and typed Blob fields have an inclusive 64 MiB
-decoded payload limit. Direct legacy byte arrays use ordinary serde byte validation.
+limit per decoded payload. The encoder checks legacy Update Blobs before
+constructing their numeric arrays. Legacy direct byte arrays on input and
+ordinary keybinding and menu Action arrays use the usual serde byte range.
 The `FsWrite.contents` reader also accepts UTF-8 text. Steel's live command
 bridge separately limits nesting to depth 64, counts up to 4,194,304 item
 visits and caps aggregate charged bytes at 64 MiB. A bytevector costs four
@@ -842,8 +852,8 @@ owning issue.
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
 | Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |
-| Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before #458 constructs a value | #503 | **Implemented** |
-| Typed command encoding | `yinz-plugin-types/src/data.rs` and existing serde adapters | Add a typed encoder that matches the command decoder wire | #458 | **Decision** |
+| Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before the encoder stages or serializes the command | #503 | **Implemented** |
+| Typed command encoding | `yinz-plugin-protocol/src/encode.rs` | Encode an owned bare command for the matching decoder using shared byte positions | #458 | **Implemented** |
 | Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Replaced by typed replies | #398 | **Decision** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
 | Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |

@@ -12,12 +12,12 @@ use yinz_types::{
 
 /// Reject native-only metadata that the established plugin command wire would discard.
 ///
-/// The typed command encoder (#458) calls this on the borrowed command before producing a
-/// wire value. Errors identify the command, nested variant and field, with zero-based indices
-/// for collection entries (including constraint values in map iteration order).
+/// [`crate::encode_command`] calls this on the borrowed command before staging bytes or
+/// serializing the wire value. Errors identify the command, nested variant and field.
+/// Collection indices are zero-based, including constraint values in map iteration order.
 ///
 /// Success covers native metadata only. The encoder handles serialization, scalar finiteness
-/// and byte budgets. The host handles selector resolution and permissions.
+/// and per-payload byte limits. The host handles selector resolution and permissions.
 pub fn validate_command_native_metadata(command: &PluginCommand) -> Result<()> {
     let mut path = Path::default();
     match command {

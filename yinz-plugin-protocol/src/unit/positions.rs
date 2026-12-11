@@ -103,6 +103,41 @@ fn malformed_data_apply_does_not_select_or_modify_a_direct_slot() {
 }
 
 #[test]
+fn typed_blob_positions_distinguish_legacy_arrays_from_unknown_paths() {
+    use crate::positions::{command_blob_position, CommandBlobPosition::*};
+
+    let position = |path: &str| {
+        let parts = path
+            .split('/')
+            .skip(1)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        command_blob_position(&parts)
+    };
+    for op in ["Eq", "Ne", "Gt", "Gte", "Lt", "Lte"] {
+        let root = "/DataApply/mutations/2/Update/filter";
+        assert_eq!(position(&format!("{root}/{op}/1/Blob")), Some(LegacyArray));
+        assert_eq!(position(&format!("{root}/Not/{op}/1/Blob")), Some(Compact));
+        assert_eq!(position(&format!("{root}/{op}/0/Blob")), None);
+        assert_eq!(position(&format!("{root}/{op}/01/Blob")), None);
+        assert_eq!(position(&format!("{root}/{op}/1/Text")), None);
+        assert_eq!(position(&format!("{root}/{op}/1/Blob/0")), None);
+    }
+    assert_eq!(
+        position("/DataApply/mutations/02/Update/filter/In/1/01/Blob"),
+        Some(Compact)
+    );
+    for path in [
+        "/DataDefineEntity/def/2/1/default/Blob",
+        "/DataDefineEntity/def/attrs/1/6/Blob",
+        "/DataFetch/request/2/Eq/1/Blob",
+        "/DataApply/mutations/0/Update/1/Eq/1/Blob",
+    ] {
+        assert_eq!(position(path), None);
+    }
+}
+
+#[test]
 fn event_and_reply_paths_select_only_canonical_slots_for_steel() {
     use crate::{is_event_byte_path, is_reply_byte_path};
     use yinz_types::data::CommandType::*;

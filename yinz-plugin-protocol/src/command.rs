@@ -26,7 +26,7 @@ pub fn decode_command(mut value: Value) -> Result<PluginCommand> {
     Ok(command)
 }
 
-fn command_bytes(command: &mut PluginCommand) -> Option<&mut Vec<u8>> {
+pub(crate) fn command_bytes(command: &mut PluginCommand) -> Option<&mut Vec<u8>> {
     match command {
         PluginCommand::Write(bytes)
         | PluginCommand::WriteToPaneId(bytes, _)

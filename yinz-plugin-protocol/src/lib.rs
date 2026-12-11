@@ -3,12 +3,14 @@
 mod binary_data;
 mod command;
 mod command_validation;
+mod encode;
 mod event;
 mod positions;
 mod reply;
 
 pub use command::decode_command;
 pub use command_validation::validate_command_native_metadata;
+pub use encode::encode_command;
 pub use event::{decode_event, encode_event};
 pub use positions::{
     has_typed_reply, is_compact_command_byte_path, is_event_byte_path, is_reply_byte_path,
@@ -21,6 +23,9 @@ mod command_tests;
 #[cfg(test)]
 #[path = "unit/command_validation.rs"]
 mod command_validation_tests;
+#[cfg(test)]
+#[path = "unit/encode.rs"]
+mod encode_tests;
 #[cfg(test)]
 #[path = "unit/event.rs"]
 mod event_tests;

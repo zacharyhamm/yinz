@@ -21,8 +21,8 @@ use yinz_types::{
     units::SignedUnixMillis,
 };
 
-const CLIENT: ClientId = ClientId::new(7);
-const ATTACHED: ClientId = ClientId::for_attachment(7, AttachmentGeneration([12; 16]));
+pub(super) const CLIENT: ClientId = ClientId::new(7);
+pub(super) const ATTACHED: ClientId = ClientId::for_attachment(7, AttachmentGeneration([12; 16]));
 const ORIGIN_FIELD: &str = ".originating_plugin.client_id";
 
 fn assert_rejected(command: &PluginCommand, path: &str) {
@@ -72,11 +72,11 @@ fn native_command(client_id: ClientId) -> RunCommand {
     action_command(client_id).into()
 }
 
-fn run_action(action: Action) -> PluginCommand {
+pub(super) fn run_action(action: Action) -> PluginCommand {
     PluginCommand::RunAction(action, Default::default())
 }
 
-fn run(client_id: ClientId) -> Action {
+pub(super) fn run(client_id: ClientId) -> Action {
     Action::Run {
         command: action_command(client_id),
         near_current_pane: false,
@@ -84,7 +84,7 @@ fn run(client_id: ClientId) -> Action {
     }
 }
 
-fn skip_confirm(action: Action) -> Action {
+pub(super) fn skip_confirm(action: Action) -> Action {
     Action::SkipConfirm {
         action: Box::new(action),
     }
@@ -257,7 +257,7 @@ fn repeated_skip_confirm_and_later_command_container_actions() {
     );
 }
 
-fn menu(items: Vec<ContextMenuItem>) -> PluginCommand {
+pub(super) fn menu(items: Vec<ContextMenuItem>) -> PluginCommand {
     PluginCommand::SetContextMenu {
         request_id: ContextMenuRequestId::new(13),
         items,
@@ -299,21 +299,21 @@ fn command_form_menu_accepts_ordinary_action() {
     assert_eq!(items[0].actions, [run(CLIENT)]);
 }
 
-fn tiled_run(client_id: ClientId) -> TiledPaneLayout {
+pub(super) fn tiled_run(client_id: ClientId) -> TiledPaneLayout {
     TiledPaneLayout {
         run: Some(Run::Command(native_command(client_id))),
         ..Default::default()
     }
 }
 
-fn floating_run(client_id: ClientId) -> FloatingPaneLayout {
+pub(super) fn floating_run(client_id: ClientId) -> FloatingPaneLayout {
     FloatingPaneLayout {
         run: Some(Run::Command(native_command(client_id))),
         ..Default::default()
     }
 }
 
-fn ordinary_layout(tab_index: usize) -> TabLayoutInfo {
+pub(super) fn ordinary_layout(tab_index: usize) -> TabLayoutInfo {
     TabLayoutInfo {
         tab_index: TabPosition::new(tab_index),
         tab_name: Some(format!("Tab {tab_index}")),
@@ -330,7 +330,7 @@ fn ordinary_layout(tab_index: usize) -> TabLayoutInfo {
     }
 }
 
-fn new_tab(layout: Option<TabLayoutInfo>) -> Action {
+pub(super) fn new_tab(layout: Option<TabLayoutInfo>) -> Action {
     let (tiled_layout, floating_layouts, swap_tiled_layouts, swap_floating_layouts) = match layout {
         Some(layout) => (
             Some(layout.tiled_layout),
@@ -354,7 +354,7 @@ fn new_tab(layout: Option<TabLayoutInfo>) -> Action {
     }
 }
 
-fn override_layout(later: TabLayoutInfo) -> Action {
+pub(super) fn override_layout(later: TabLayoutInfo) -> Action {
     Action::OverrideLayout {
         tabs: vec![ordinary_layout(0), later],
         retain_existing_terminal_panes: true,
@@ -514,7 +514,7 @@ fn override_layout_later_tab_origins() {
     assert_layout_cases("RunAction[0].OverrideLayout.tabs[1]", override_layout);
 }
 
-fn ordinary_pane() -> WarpedPane {
+pub(super) fn ordinary_pane() -> WarpedPane {
     WarpedPane {
         terminal_state: Some("semantic state".into()),
         contents: Some("screen\nscrollback".into()),
@@ -524,7 +524,7 @@ fn ordinary_pane() -> WarpedPane {
     }
 }
 
-fn ordinary_warped_tab() -> WarpedTab {
+pub(super) fn ordinary_warped_tab() -> WarpedTab {
     WarpedTab {
         tiled_layout: tiled_run(CLIENT),
         floating_layout: vec![floating_run(CLIENT)],
@@ -534,7 +534,7 @@ fn ordinary_warped_tab() -> WarpedTab {
     }
 }
 
-fn tracking() -> AgentTrackingHandoff {
+pub(super) fn tracking() -> AgentTrackingHandoff {
     let turn = |number| ObservedAgentTurn {
         identity: (Some("conversation".into()), Some(format!("turn-{number}"))),
         observation: PromptObservation::with_input("codex", "conversation", "prompt", None),
@@ -572,14 +572,14 @@ fn tracking() -> AgentTrackingHandoff {
     }
 }
 
-fn adopt_pane(payload: WarpedPane) -> PluginCommand {
+pub(super) fn adopt_pane(payload: WarpedPane) -> PluginCommand {
     run_action(Action::AdoptPane {
         payload: Box::new(payload),
         placement: Default::default(),
     })
 }
 
-fn adopt_tab(payload: WarpedTab) -> PluginCommand {
+pub(super) fn adopt_tab(payload: WarpedTab) -> PluginCommand {
     run_action(Action::AdoptTab {
         payload: Box::new(payload),
     })
@@ -606,7 +606,7 @@ fn adopted_tab_mut(command: &mut PluginCommand) -> &mut WarpedTab {
     payload
 }
 
-fn layout_origin_mut(run: &mut Option<Run>) -> &mut OriginatingPlugin {
+pub(super) fn layout_origin_mut(run: &mut Option<Run>) -> &mut OriginatingPlugin {
     let Some(Run::Command(command)) = run else {
         panic!("expected layout command")
     };

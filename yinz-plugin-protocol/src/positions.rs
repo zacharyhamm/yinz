@@ -97,7 +97,7 @@ pub fn is_compact_command_byte_path(path: &[String]) -> bool {
         (Some(CommandSlot::RunAction(field)), [segment, action @ ..]) if field.matches(segment) => {
             action_byte_path(action)
         },
-        (None, _) => data_command_byte_path(path),
+        (None, _) => command_blob_position(path) == Some(CommandBlobPosition::Compact),
         _ => false,
     }
 }
@@ -136,8 +136,17 @@ fn filter_byte_path(path: &[String]) -> bool {
         _ => false,
     }
 }
-fn data_command_byte_path(path: &[String]) -> bool {
-    match path {
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommandBlobPosition {
+    Compact,
+    LegacyArray,
+}
+
+pub(crate) fn command_blob_position(path: &[String]) -> Option<CommandBlobPosition> {
+    use CommandBlobPosition::{Compact, LegacyArray};
+
+    let compact = match path {
         [command, def, attrs, attr, default, blob] if command == "DataDefineEntity" => {
             def == "def"
                 && attrs == "attrs"
@@ -161,11 +170,14 @@ fn data_command_byte_path(path: &[String]) -> bool {
                 {
                     index(item) && value == "1" && blob == "Blob"
                 },
-                // Direct Update comparisons historically emit numeric arrays.
-                [filter, operation, _, _]
-                    if kind == "Update" && filter == "filter" && comparison(operation) =>
+                [filter, operation, value, blob]
+                    if kind == "Update"
+                        && filter == "filter"
+                        && comparison(operation)
+                        && value == "1"
+                        && blob == "Blob" =>
                 {
-                    false
+                    return Some(LegacyArray);
                 },
                 [filter, rest @ ..]
                     if matches!(kind.as_str(), "Update" | "Delete" | "AssertRows")
@@ -177,7 +189,8 @@ fn data_command_byte_path(path: &[String]) -> bool {
             }
         },
         _ => false,
-    }
+    };
+    compact.then_some(Compact)
 }
 
 /// Event and reply paths describe canonical output and, where serde accepts a
