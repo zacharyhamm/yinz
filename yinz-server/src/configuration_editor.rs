@@ -1,7 +1,7 @@
 use super::*;
 use std::hash::{Hash, Hasher};
 use yinz_config::editor::{self, find_node, Disk};
-use yinz_types::configuration::{Destination, Edit, Patch};
+use yinz_types::configuration::{ConfigurationSnapshot, Destination, Edit, Patch};
 
 impl SessionConfiguration {
     fn editor_revision(&self, disk: &Disk) -> String {
@@ -20,7 +20,7 @@ impl SessionConfiguration {
         disk: &Disk,
         notice: &str,
         theme: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<ConfigurationSnapshot, String> {
         let clients = self
             .runtime_config
             .keys()
@@ -36,11 +36,20 @@ impl SessionConfiguration {
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         let (_, saved, _) = disk.preview(&[], &[])?;
-        Ok(serde_json::json!({
-            "revision": self.editor_revision(disk), "catalog": editor::catalog(),
-            "saved": editor::inspection_document(&saved, theme, false)?, "clients": clients,
-            "overrides": self.editor_overrides, "notice": notice, "actions": editor::action_templates(&saved)?, "action_properties": editor::action_properties(), "action_children": editor::action_children(), "sections": editor::SECTIONS, "section_timing": {"env": "On next session start"}, "templates": editor::templates(&saved)?,
-        }))
+        Ok(ConfigurationSnapshot {
+            revision: self.editor_revision(disk),
+            catalog: editor::catalog().into_iter().map(Into::into).collect(),
+            saved: editor::inspection_document(&saved, theme, false)?,
+            clients,
+            overrides: self.editor_overrides.clone(),
+            notice: notice.into(),
+            actions: editor::action_templates(&saved)?,
+            action_properties: editor::snapshot_action_properties(),
+            action_children: editor::action_children(),
+            sections: editor::SECTIONS.iter().map(|&name| name.into()).collect(),
+            section_timing: BTreeMap::from([("env".into(), "On next session start".into())]),
+            templates: editor::templates(&saved)?,
+        })
     }
 
     pub(super) fn apply_editor_overrides(&self, config: Config) -> Config {
@@ -113,7 +122,7 @@ impl SessionMetaData {
     pub(crate) fn inspect_configuration(
         &self,
         theme: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<ConfigurationSnapshot, String> {
         let disk = Disk::read(
             self.config_file_path.as_deref(),
             self.config_dir.as_deref(),
@@ -125,7 +134,7 @@ impl SessionMetaData {
     pub(crate) fn configuration_editor(
         &mut self,
         edit: Option<Edit>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<ConfigurationSnapshot, String> {
         let disk = Disk::read(
             self.config_file_path.as_deref(),
             self.config_dir.as_deref(),

@@ -598,11 +598,7 @@ pub(super) fn configuration_editor(
         .recv_timeout(std::time::Duration::from_secs(30))
         .context("configuration editor did not reply")?
         .map_err(|e| anyhow!("{e}"))?;
-    // The server channel still carries the editor document as JSON. Read its
-    // transport type here, without applying the stricter SDK wire validator.
-    Ok(TypedReply::Configuration(
-        serde_json::from_value(snapshot).context("reading configuration editor response")?,
-    ))
+    Ok(TypedReply::Configuration(snapshot))
 }
 
 pub(super) fn project_config(

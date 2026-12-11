@@ -106,7 +106,9 @@ pub enum ServerInstruction {
     ConfigurationEditor {
         theme: Option<String>,
         edit: Option<yinz_types::configuration::Edit>,
-        reply: crossbeam::channel::Sender<Result<serde_json::Value, String>>,
+        reply: crossbeam::channel::Sender<
+            Result<yinz_types::configuration::ConfigurationSnapshot, String>,
+        >,
     },
     SavePaletteTheme {
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,

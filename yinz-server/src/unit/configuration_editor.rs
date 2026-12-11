@@ -69,8 +69,6 @@ fn revisions_cover_other_clients_and_external_writes() {
 
 #[test]
 fn configuration_reply_snapshots_match_public_contract() {
-    use yinz_types::configuration::ConfigurationSnapshot;
-
     let dir = tempfile::tempdir().unwrap();
     let source = "mouse_mode true\npane_frames true\n";
     let path = dir.path().join("config.kdl");
@@ -98,15 +96,20 @@ fn configuration_reply_snapshots_match_public_contract() {
             .unwrap()
     }
 
-    let assert_snapshot = |wire: &serde_json::Value, mouse_mode: bool| {
-        let keys: std::collections::BTreeSet<_> = wire
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        value
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
-            .collect();
+            .collect()
+    }
+
+    let assert_snapshot = |snapshot: &ConfigurationSnapshot, mouse_mode: bool| {
+        let wire = serde_json::to_value(snapshot).unwrap();
+        // Map order is visible in the worker frame, but JSON object equality ignores it.
         assert_eq!(
-            keys,
+            keys(&wire),
             [
                 "revision",
                 "catalog",
@@ -121,7 +124,29 @@ fn configuration_reply_snapshots_match_public_contract() {
                 "section_timing",
                 "templates",
             ]
-            .into()
+        );
+        assert_eq!(keys(&wire["clients"]), ["42", "7"]);
+        assert_eq!(
+            serde_json::to_string(&wire["catalog"]).unwrap(),
+            serde_json::to_string(&editor::catalog()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&wire["action_properties"]).unwrap(),
+            json!({
+                "EditScrollback": {"ansi": false},
+                "LaunchOrFocusPlugin": {"cwd": ""},
+                "MessagePlugin": {"cwd": "", "in_place": false},
+                "MessagePluginId": {"in_place": false},
+                "SwitchSession": {
+                    "cwd": "", "is_plugin": false, "layout": "", "name": "",
+                    "pane_id": 0, "tab_position": 0
+                }
+            })
+            .to_string()
+        );
+        assert_eq!(
+            keys(named(&wire["saved"], "mouse_mode")),
+            ["name", "arguments", "properties", "children"]
         );
         assert!(!wire["revision"].as_str().unwrap().is_empty());
         assert_eq!(
@@ -142,8 +167,8 @@ fn configuration_reply_snapshots_match_public_contract() {
         assert_eq!(opacity["minimum"], 0);
         assert_eq!(opacity["maximum"], 100);
         let mouse_setting = named(&wire["catalog"], "mouse_mode");
-        assert_eq!(mouse_setting["minimum"], serde_json::Value::Null);
-        assert_eq!(mouse_setting["maximum"], serde_json::Value::Null);
+        assert_eq!(mouse_setting.get("minimum"), Some(&serde_json::Value::Null));
+        assert_eq!(mouse_setting.get("maximum"), Some(&serde_json::Value::Null));
         assert_eq!(
             named(&wire["actions"], "Quit"),
             &json!({"name": "Quit", "arguments": [], "properties": {}, "children": []})
@@ -153,8 +178,8 @@ fn configuration_reply_snapshots_match_public_contract() {
             &json!({"name": "name", "arguments": [""], "properties": {}, "children": []})
         );
         assert_eq!(
-            wire["action_properties"]["SwitchSession"],
-            json!({"name": "", "tab_position": 0, "pane_id": 0, "is_plugin": false, "layout": "", "cwd": ""})
+            wire["templates"]["plugins"][0]["properties"],
+            json!({"location": "file:/path/to/plugin.scm"})
         );
         assert!(wire["sections"].as_array().unwrap().contains(&json!("env")));
         assert_eq!(
@@ -175,28 +200,31 @@ fn configuration_reply_snapshots_match_public_contract() {
             ])
         );
         let typed: ConfigurationSnapshot = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(&serde_json::to_value(typed).unwrap(), wire);
+        assert_eq!(&typed, snapshot);
+        assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+        wire
     };
 
     let inspected = session.inspect_configuration(None).unwrap();
-    assert_snapshot(&inspected, true);
-    assert_eq!(inspected["overrides"], json!([]));
-    assert_eq!(inspected["notice"], "");
+    let wire = assert_snapshot(&inspected, true);
+    assert_eq!(wire["overrides"], json!([]));
+    assert_eq!(wire["notice"], "");
     let edit = Edit {
-        revision: inspected["revision"].as_str().unwrap().into(),
+        revision: inspected.revision.clone(),
         destination: Destination::Session,
         patches: vec![mouse(false)],
         reset: vec![],
     };
     let edited = session.configuration_editor(Some(edit.clone())).unwrap();
-    assert_snapshot(&edited, false);
-    assert_ne!(edited["revision"], inspected["revision"]);
+    let wire = assert_snapshot(&edited, false);
+    assert_ne!(edited.revision, inspected.revision);
+    assert_eq!(keys(&wire["overrides"][0]), ["reset", "path", "node"]);
     assert_eq!(
-        edited["notice"],
+        wire["notice"],
         "Applied to this session, including future clients"
     );
     assert_eq!(
-        edited["overrides"],
+        wire["overrides"],
         json!([{
             "reset": false, "path": ["mouse_mode"],
             "node": {"name": "mouse_mode", "arguments": [false], "properties": {}, "children": []}
@@ -212,7 +240,7 @@ fn configuration_reply_snapshots_match_public_contract() {
         "Configuration changed. Reload before applying your draft."
     );
     let mut last_accepted = edited;
-    last_accepted["notice"] = json!("");
+    last_accepted.notice.clear();
     assert_eq!(session.inspect_configuration(None).unwrap(), last_accepted);
     assert_eq!(std::fs::read_to_string(path).unwrap(), source);
 }
@@ -290,10 +318,7 @@ fn configuration_transactions_preserve_temporary_edits_and_reject_failed_or_stal
             .mouse_mode,
         Some(false)
     );
-    let stale = session.configuration_editor(None).unwrap()["revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let stale = session.configuration_editor(None).unwrap().revision;
     std::fs::write(
         dir.path().join("config.kdl"),
         "mouse_mode true\npane_frames true\n// changed\n",
@@ -431,7 +456,7 @@ fn permanent_splash_edits_report_next_client_start() {
     ] {
         let result = submit(&mut session, Destination::Permanent, patches, reset).unwrap();
         assert_eq!(
-            result["notice"],
+            result.notice,
             "Saved permanently; startup settings take effect on next client start"
         );
         assert_eq!(
@@ -541,7 +566,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
     binding.children[0].name = "Copy".into();
     let result = session
         .configuration_editor(Some(Edit {
-            revision: snapshot["revision"].as_str().unwrap().into(),
+            revision: snapshot.revision,
             destination: Destination::Permanent,
             patches: vec![Patch {
                 path: path.clone(),
@@ -551,7 +576,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
             reset: vec![],
         }))
         .unwrap();
-    assert_eq!(result["notice"], "Saved permanently");
+    assert_eq!(result.notice, "Saved permanently");
     let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
         .unwrap()
         .preview(&[], &[])
@@ -572,7 +597,7 @@ fn permanent_binding_reconciliation_keeps_both_modes() {
         let snapshot = session.configuration_editor(None).unwrap();
         session
             .configuration_editor(Some(Edit {
-                revision: snapshot["revision"].as_str().unwrap().into(),
+                revision: snapshot.revision,
                 destination,
                 patches: vec![Patch {
                     path: path.clone(),
@@ -630,16 +655,13 @@ fn permanent_preview_matches_watcher_layout_precedence_and_preserves_client_valu
     let snapshot = session.configuration_editor(None).unwrap();
     let result = session
         .configuration_editor(Some(Edit {
-            revision: snapshot["revision"].as_str().unwrap().into(),
+            revision: snapshot.revision,
             destination: Destination::Permanent,
             patches: vec![mouse(false)],
             reset: vec![],
         }))
         .unwrap();
-    assert!(result["notice"]
-        .as_str()
-        .unwrap()
-        .contains("another configuration layer"));
+    assert!(result.notice.contains("another configuration layer"));
     let loaded = Config::load(
         None,
         Some(dir.path()),
@@ -737,7 +759,7 @@ fn captured_key_spellings_survive_save_remove_and_reset() {
         let snapshot = session.configuration_editor(None).unwrap();
         let result = session
             .configuration_editor(Some(Edit {
-                revision: snapshot["revision"].as_str().unwrap().into(),
+                revision: snapshot.revision,
                 destination: Destination::Permanent,
                 patches: if operation == "reset" {
                     vec![]
@@ -755,7 +777,7 @@ fn captured_key_spellings_survive_save_remove_and_reset() {
                 },
             }))
             .unwrap();
-        assert_eq!(result["notice"], "Saved permanently");
+        assert_eq!(result.notice, "Saved permanently");
         let saved = Config::load(
             None,
             Some(dir.path()),
@@ -791,10 +813,10 @@ fn submit(
     destination: Destination,
     patches: Vec<Patch>,
     reset: Vec<Vec<String>>,
-) -> Result<serde_json::Value, String> {
+) -> Result<ConfigurationSnapshot, String> {
     let snapshot = session.configuration_editor(None)?;
     let result = session.configuration_editor(Some(Edit {
-        revision: snapshot["revision"].as_str().unwrap().into(),
+        revision: snapshot.revision,
         destination,
         patches,
         reset,
@@ -914,7 +936,7 @@ fn combined_binding_save_reconciles_each_key_and_clears_overrides() {
     )
     .unwrap();
     let result = submit(&mut session, Destination::Permanent, vec![combined], vec![]).unwrap();
-    assert_eq!(result["notice"], "Saved permanently");
+    assert_eq!(result.notice, "Saved permanently");
     assert!(session.session_configuration.editor_overrides.is_empty());
     let live = session
         .session_configuration

@@ -3,7 +3,8 @@ use crate::config::{Config, ConfigError, ConfigRead};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde::Serialize;
 use serde_json::Value;
-use yinz_types::configuration::{Node, Patch};
+use std::collections::BTreeMap;
+use yinz_types::configuration::{ActionPropertyValue, ConfigurationSetting, Node, Patch};
 
 pub const EDITS_BLOCK: &str = "configuration_edits";
 pub(crate) const KEYBIND_BLOCK_SOURCE: &str = "configuration-editor-source";
@@ -63,6 +64,21 @@ pub struct Setting {
     pub maximum: Option<u64>,
     pub help: &'static str,
     pub timing: &'static str,
+}
+
+impl From<Setting> for ConfigurationSetting {
+    fn from(setting: Setting) -> Self {
+        Self {
+            name: setting.name,
+            label: setting.label,
+            kind: setting.kind.into(),
+            choices: setting.choices.into_iter().map(String::from).collect(),
+            minimum: setting.minimum,
+            maximum: setting.maximum,
+            help: setting.help.into(),
+            timing: setting.timing.into(),
+        }
+    }
 }
 
 pub fn catalog() -> Vec<Setting> {
@@ -2049,30 +2065,49 @@ pub fn reset_managed_path(document: &mut KdlDocument, path: &[String]) {
     }
 }
 
-pub fn action_properties(
-) -> std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, Value>> {
+fn action_property_defaults(
+) -> impl IntoIterator<Item = (&'static str, &'static str, ActionPropertyValue)> {
+    use ActionPropertyValue::{Bool, Number, String};
     [
-        ("EditScrollback", [("ansi", Value::from(false))].into()),
-        (
-            "SwitchSession",
-            [
-                ("name", Value::from("")),
-                ("tab_position", Value::from(0)),
-                ("pane_id", Value::from(0)),
-                ("is_plugin", Value::from(false)),
-                ("layout", Value::from("")),
-                ("cwd", Value::from("")),
-            ]
-            .into(),
-        ),
-        ("LaunchOrFocusPlugin", [("cwd", Value::from(""))].into()),
-        (
-            "MessagePlugin",
-            [("in_place", Value::from(false)), ("cwd", Value::from(""))].into(),
-        ),
-        ("MessagePluginId", [("in_place", Value::from(false))].into()),
+        ("EditScrollback", "ansi", Bool(false)),
+        ("SwitchSession", "name", String("".into())),
+        ("SwitchSession", "tab_position", Number(0.into())),
+        ("SwitchSession", "pane_id", Number(0.into())),
+        ("SwitchSession", "is_plugin", Bool(false)),
+        ("SwitchSession", "layout", String("".into())),
+        ("SwitchSession", "cwd", String("".into())),
+        ("LaunchOrFocusPlugin", "cwd", String("".into())),
+        ("MessagePlugin", "in_place", Bool(false)),
+        ("MessagePlugin", "cwd", String("".into())),
+        ("MessagePluginId", "in_place", Bool(false)),
     ]
-    .into()
+}
+
+pub fn snapshot_action_properties() -> BTreeMap<String, BTreeMap<String, ActionPropertyValue>> {
+    let mut actions = BTreeMap::new();
+    for (action, key, value) in action_property_defaults() {
+        actions
+            .entry(action.into())
+            .or_insert_with(BTreeMap::new)
+            .insert(key.into(), value);
+    }
+    actions
+}
+
+pub fn action_properties() -> BTreeMap<&'static str, BTreeMap<&'static str, Value>> {
+    let mut actions = BTreeMap::new();
+    for (action, key, value) in action_property_defaults() {
+        let value = match value {
+            ActionPropertyValue::String(value) => Value::String(value),
+            ActionPropertyValue::Number(value) => Value::Number(value),
+            ActionPropertyValue::Bool(value) => Value::Bool(value),
+        };
+        actions
+            .entry(action)
+            .or_insert_with(BTreeMap::new)
+            .insert(key, value);
+    }
+    actions
 }
 
 pub fn action_children() -> std::collections::BTreeMap<String, Vec<Node>> {
