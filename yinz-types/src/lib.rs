@@ -52,12 +52,12 @@ pub mod web;
 // `agent` (re-exported from `yinz-plugin-types` below) re-exports them beside `history`.
 pub use yinz_agent_types::program_status;
 
-// The plugin and action contracts live in `yinz-plugin-types`; these re-exports, with
-// `input::{actions, context_menu, hooks, keybinds, options}`, keep their `yinz_types::` paths
-// naming the same items.
+// The plugin and action contracts live in `yinz-plugin-types`. These re-exports and those in
+// `input::{actions, context_menu, hooks, keybinds, options}` expose them through `yinz_types::`.
 pub use yinz_plugin_types::{
     agent, authoring, command_palette, compact_bytes, configuration, data, mouse, multiplayer,
-    notifications, own_pane, pick, plugin_data, project_provider, session_destination,
+    notifications, own_pane, pick, plugin_data, project_config, project_provider,
+    session_destination,
 };
 
 pub mod render_negotiation;

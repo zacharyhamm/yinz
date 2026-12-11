@@ -120,6 +120,8 @@ interface CommandArgs {
   /** Pass a theme name to load its fields; null returns searchable theme names. */
   InspectConfiguration: string | null;
   EditConfiguration: ConfigurationEdit;
+  GetSessionInventory: string;
+  SwitchSessionDestination: SessionSwitchRequest;
   TestPlugin: {name: string; options: PluginTestOptions; request_id: string};
   CancelPluginTest: string;
   CheckPlugin: {name: string; source: string; mode: PluginCheckMode};
@@ -271,6 +273,7 @@ interface CommandReplies {
   RestartAgentPane: {pane_id: PaneId; session_id: string | null; command: string[]};
   OpenCommandPaneInNewTab: PaneInNewTab; OpenPluginPaneInNewTab: PaneInNewTab; OpenEditorPaneInNewTab: PaneInNewTab;
   InspectConfiguration: ConfigurationSnapshot; EditConfiguration: ConfigurationSnapshot;
+  GetSessionInventory: SessionInventory; SwitchSessionDestination: SessionSwitchReply;
   ResolveProject: ResolvedProject | null;
   ReadPluginLog: string; ProjectConfigRead: ProjectConfigSnapshot; ProjectConfigWrite: ProjectConfigSnapshot;
   FsRead: Bytes; FsList: FsEntry[]; FsMetadata: FileMetadata | null;
@@ -516,7 +519,15 @@ interface ProjectConfigSnapshot {root: string; source: string | null; config: Pr
 // Plugin-owned nodes exclude agent_exit. See PLUGIN_SDK.md, "Per-project configuration".
 // Duplicate top-level names are errors. A sections-only file retains default_branch = "main".
 // Reads and writes return the same shape; source preserves the original KDL text.
+// Rust readers decode sections omitted by older replies as empty and serialize it as {}.
 interface ProjectConfig {default_branch: string | null; sections: Record<string, ConfigurationNode>;}
+
+type SessionDestination = "CurrentServer" | "Local" | {Remote: string};
+interface SessionInventoryEntry {destination: SessionDestination; name: string | null; status: string; current: boolean; saved: boolean;}
+interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; current_server_only: boolean;}
+interface SessionSwitchTarget {destination: SessionDestination; name: string; saved: boolean;}
+type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string};
+type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory};
 
 type DataValue = 'Null' | {Int: Integer} | {Real: number} | {Text: string} | {Bool: boolean} | {Blob: Bytes};
 
@@ -724,7 +735,7 @@ interface PickOptions {
 
 type PickCommand = { Start: { request_id: string; options: PickOptions } } | { Cancel: { request_id: string; timeout: boolean } } | "Request" | { Attach: { pane_id: number } } | { Complete: { result: { Ok: string | null } | { Err: string } } };
 
-interface ConfigurationNode {name: string; arguments: (string | number | boolean | null)[]; properties: Record<string, string | number | boolean | null>; children: ConfigurationNode[];}
+interface ConfigurationNode {name: string; arguments: JsonValue[]; properties: Record<string, JsonValue>; children: ConfigurationNode[];}
 
 interface ConfigurationPatch {reset?: boolean; path: string[]; node: ConfigurationNode | null;}
 
@@ -734,6 +745,36 @@ interface ConfigurationSetting {name: string; label: string; kind: string; choic
 
 interface ConfigurationSnapshot {action_children: Record<string, ConfigurationNode[]>; action_properties: Record<string, Record<string, string | number | boolean>>; section_timing: Record<string, string>; sections: string[]; templates: Record<string, ConfigurationNode[]>; actions: ConfigurationNode[]; revision: string; catalog: ConfigurationSetting[]; saved: ConfigurationNode[]; clients: Record<string, ConfigurationNode[]>; overrides: ConfigurationPatch[]; notice: string;}
 ```
+
+The shared Rust types for these bare success values are available from both
+`yinz_types` and `yinz_plugin_types`.
+
+| Commands | Rust type |
+|---|---|
+| `InspectConfiguration`, `EditConfiguration` | `configuration::ConfigurationSnapshot` |
+| `ProjectConfigRead`, `ProjectConfigWrite` | `project_config::Snapshot` |
+| `GetSessionInventory` | `session_destination::Inventory` |
+| `SwitchSessionDestination` | `session_destination::ClientReply` |
+
+The configuration snapshot requires `templates`, a map from path patterns such
+as `keybinds/*` and `ui/pane_frames` to node lists. Each reply node holds arbitrary
+JSON arguments and property values. Children must be nodes, and the Rust reader
+rejects unknown fields on the node itself. Omitted arguments, properties and
+children decode as empty collections. For `EditConfiguration` patch input, the
+editor converts arguments and properties to KDL and accepts only strings,
+booleans and integer values representable as signed 64-bit numbers.
+
+A project config read can return the original source and default configuration
+with a parse error in `error`. A rejected write raises a command error.
+
+`GetSessionInventory` returns the bare inventory object. The stock client sends
+`current_server_only: false`, and the host preserves a successful client's flag
+while merging the entries. The host's fallback for a client without session
+request support sets the flag to true. Older replies that omit it decode to false.
+`SwitchSessionDestination` forwards the correlated successful client reply with
+its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
+A successful client reply carrying an inventory keeps the `{"Inventory": ...}`
+tag.
 
 `PaneRenderReport` is built only while a plugin subscribes to it. A plugin's first event after it subscribes
 covers every pane, as of the latest report. Later events carry only the panes whose viewport, selection or

@@ -1,7 +1,6 @@
 //! Project configuration is data. Reading it never launches a configured command or grants permissions.
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use yinz_types::configuration::Node;
+pub use yinz_types::project_config::{ProjectConfig, Snapshot};
 
 #[cfg(unix)]
 pub mod bubblewrap;
@@ -14,23 +13,6 @@ pub fn root_key(root: &std::path::Path) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectConfig {
-    pub default_branch: Option<String>,
-    /// Plugin-owned top-level nodes, excluding the host's `agent_exit` block.
-    #[serde(default)]
-    pub sections: BTreeMap<String, Node>,
-}
-
-impl Default for ProjectConfig {
-    fn default() -> Self {
-        Self {
-            default_branch: Some("main".into()),
-            sections: BTreeMap::new(),
-        }
-    }
 }
 
 pub fn parse(source: &str) -> Result<ProjectConfig, String> {
@@ -139,14 +121,6 @@ fn valid_branch(branch: &str) -> bool {
         && branch
             .split('/')
             .all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Snapshot {
-    pub root: std::path::PathBuf,
-    pub source: Option<String>,
-    pub config: ProjectConfig,
-    pub error: Option<String>,
 }
 
 #[cfg(not(target_family = "wasm"))]

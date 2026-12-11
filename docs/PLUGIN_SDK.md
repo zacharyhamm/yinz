@@ -189,7 +189,9 @@ normal command permissions. Duplicate top-level names are errors, including
 duplicate `agent_exit` blocks. Inside `agent_exit`, only one `default_branch`
 string is allowed. A sections-only file is valid. Missing or empty files, an
 omitted `agent_exit`, and an empty `agent_exit` retain the existing `main` default.
-No plugin sections means an empty `"sections"` hash.
+Current replies include an empty `"sections"` hash when there are no plugin
+sections. Rust clients using `yinz_types::project_config::Snapshot` also accept
+older replies that omit it.
 
 `ProjectConfigWrite {directory, source, expected}` validates and replaces the
 whole file, then returns the same snapshot shape. Preserve other plugins'
@@ -798,6 +800,9 @@ contains `destination`, nullable `name`, `status`, `current`, and `saved`.
 Destinations are `"CurrentServer"`, `"Local"`, or `(hash "Remote" host)`.
 Only current-server entries include saved sessions. A null name identifies a
 host status row. `GetSessionList` keeps its server-local behavior.
+The stock client sends `current_server_only` as `#f` and the host preserves the
+flag when merging a successful client's entries. Rust readers of
+`yinz_types::session_destination::Inventory` default an omitted flag to false.
 When the acting client predates session requests, the reply arrives at once
 with `current_server_only` set to `#t`, `current_machine` set to
 `"CurrentServer"`, and only current-server entries. Switch to those entries with
@@ -813,6 +818,10 @@ Cancellation also accepts an inventory ID. Preparation returns `"Pending"` and
 keeps the source attached. Errors leave the source attached and release the
 destination. Remote targets must be remembered hosts or the current connection.
 Use `"saved" #t` only for a saved session on `"CurrentServer"`.
+Stock clients reply with `"Pending"`, `"Ready"` and `"Complete"`. If a correlated
+successful client reply carries an inventory, the host forwards it as
+`(hash "Inventory" inventory)`. The Rust type
+`yinz_types::session_destination::ClientReply` covers these tagged replies.
 
 Return a view hash with `"type"` equal to `"text"`, `"actions"`, or `"form"`.
 Action views with a `"source"` can supply an `"onClose"` procedure. The SDK calls

@@ -68,6 +68,156 @@ fn revisions_cover_other_clients_and_external_writes() {
 }
 
 #[test]
+fn configuration_reply_snapshots_match_public_contract() {
+    use yinz_types::configuration::ConfigurationSnapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = "mouse_mode true\npane_frames true\n";
+    let path = dir.path().join("config.kdl");
+    std::fs::write(&path, source).unwrap();
+    let (mut session, _screen_rx) = session(dir.path());
+    let mut base = Config::load(
+        None,
+        Some(dir.path()),
+        false,
+        &yinz_runtime::ConfigSearch::empty(),
+    )
+    .unwrap();
+    let state = &mut session.session_configuration;
+    state.set_saved_configuration(base.clone());
+    state.set_client_runtime_configuration(ClientId::new(7), base.clone());
+    base.options.pane_frames = Some(false);
+    state.set_client_runtime_configuration(ClientId::new(42), base);
+
+    fn named<'a>(nodes: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["name"] == name)
+            .unwrap()
+    }
+
+    let assert_snapshot = |wire: &serde_json::Value, mouse_mode: bool| {
+        let keys: std::collections::BTreeSet<_> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "revision",
+                "catalog",
+                "saved",
+                "clients",
+                "overrides",
+                "notice",
+                "actions",
+                "action_properties",
+                "action_children",
+                "sections",
+                "section_timing",
+                "templates",
+            ]
+            .into()
+        );
+        assert!(!wire["revision"].as_str().unwrap().is_empty());
+        assert_eq!(
+            named(&wire["saved"], "mouse_mode")["arguments"],
+            json!([true])
+        );
+        assert_eq!(wire["clients"].as_object().unwrap().len(), 2);
+        for (client, pane_frames) in [("7", true), ("42", false)] {
+            let nodes = &wire["clients"][client];
+            assert_eq!(named(nodes, "mouse_mode")["arguments"], json!([mouse_mode]));
+            assert_eq!(
+                named(nodes, "pane_frames")["arguments"],
+                json!([pane_frames])
+            );
+        }
+        let opacity = named(&wire["catalog"], "background_opacity");
+        assert_eq!(opacity["kind"], "number");
+        assert_eq!(opacity["minimum"], 0);
+        assert_eq!(opacity["maximum"], 100);
+        let mouse_setting = named(&wire["catalog"], "mouse_mode");
+        assert_eq!(mouse_setting["minimum"], serde_json::Value::Null);
+        assert_eq!(mouse_setting["maximum"], serde_json::Value::Null);
+        assert_eq!(
+            named(&wire["actions"], "Quit"),
+            &json!({"name": "Quit", "arguments": [], "properties": {}, "children": []})
+        );
+        assert_eq!(
+            named(&wire["action_children"]["NewTab"], "name"),
+            &json!({"name": "name", "arguments": [""], "properties": {}, "children": []})
+        );
+        assert_eq!(
+            wire["action_properties"]["SwitchSession"],
+            json!({"name": "", "tab_position": 0, "pane_id": 0, "is_plugin": false, "layout": "", "cwd": ""})
+        );
+        assert!(wire["sections"].as_array().unwrap().contains(&json!("env")));
+        assert_eq!(
+            wire["section_timing"],
+            json!({"env": "On next session start"})
+        );
+        assert_eq!(
+            wire["templates"]["keybinds/*"],
+            json!([{"name": "bind", "arguments": ["Ctrl x"], "properties": {}, "children": [
+                {"name": "NoOp", "arguments": [], "properties": {}, "children": []}
+            ]}])
+        );
+        assert_eq!(
+            wire["templates"]["ui/pane_frames"],
+            json!([
+                {"name": "rounded_corners", "arguments": [false], "properties": {}, "children": []},
+                {"name": "hide_session_name", "arguments": [false], "properties": {}, "children": []}
+            ])
+        );
+        let typed: ConfigurationSnapshot = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(typed).unwrap(), wire);
+    };
+
+    let inspected = session.inspect_configuration(None).unwrap();
+    assert_snapshot(&inspected, true);
+    assert_eq!(inspected["overrides"], json!([]));
+    assert_eq!(inspected["notice"], "");
+    let edit = Edit {
+        revision: inspected["revision"].as_str().unwrap().into(),
+        destination: Destination::Session,
+        patches: vec![mouse(false)],
+        reset: vec![],
+    };
+    let edited = session.configuration_editor(Some(edit.clone())).unwrap();
+    assert_snapshot(&edited, false);
+    assert_ne!(edited["revision"], inspected["revision"]);
+    assert_eq!(
+        edited["notice"],
+        "Applied to this session, including future clients"
+    );
+    assert_eq!(
+        edited["overrides"],
+        json!([{
+            "reset": false, "path": ["mouse_mode"],
+            "node": {"name": "mouse_mode", "arguments": [false], "properties": {}, "children": []}
+        }])
+    );
+
+    let stale = Edit {
+        patches: vec![mouse(true)],
+        ..edit
+    };
+    assert_eq!(
+        session.configuration_editor(Some(stale)).unwrap_err(),
+        "Configuration changed. Reload before applying your draft."
+    );
+    let mut last_accepted = edited;
+    last_accepted["notice"] = json!("");
+    assert_eq!(session.inspect_configuration(None).unwrap(), last_accepted);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
 fn configuration_transactions_preserve_temporary_edits_and_reject_failed_or_stale_writes() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

@@ -1,5 +1,7 @@
 use super::*;
-use yinz_types::data::{SessionInfo, SessionListSnapshot};
+use serde_json::json;
+use yinz_runtime::channels::{self, SenderWithContext};
+use yinz_types::data::{PermissionType, PluginCommand, SessionInfo, SessionListSnapshot};
 
 #[test]
 fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_it() {
@@ -66,6 +68,199 @@ fn inventory_deduplicates_only_the_current_machine_and_keeps_saved_sessions_on_i
             .collect::<Vec<_>>();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].destination, Destination::CurrentServer);
+    }
+}
+
+#[test]
+fn switch_forwards_tagged_inventory() {
+    let (server, requests) = channels::unbounded();
+    let mut env = crate::test_env::test_env();
+    env.generation = Some(42);
+    env.senders.to_server = Some(SenderWithContext::new(server));
+    *env.permissions.lock().unwrap() = Some([PermissionType::ChangeApplicationState].into());
+
+    std::thread::scope(|scope| {
+        let responder = scope.spawn(move || {
+            answer_session_requests(
+                requests,
+                [2, 3].map(|client| {
+                    (
+                        client,
+                        ClientRequest::Switch(SwitchRequest::Status("1:42:picker".into())),
+                        Ok(ClientReply::Inventory(Inventory {
+                            current_machine: Destination::Remote(format!("client-{client}")),
+                            entries: vec![],
+                            current_server_only: false,
+                        })),
+                    )
+                }),
+            );
+        });
+        for client in [2, 3] {
+            env.client_id = ClientId::new(client);
+            assert_ne!(env.client_id, env.owner_client_id);
+            let reply = crate::yinz_exports::run_plugin_command(
+                &mut env,
+                PluginCommand::SwitchSessionDestination(SwitchRequest::Status("picker".into())),
+            )
+            .unwrap();
+            assert_eq!(
+                reply,
+                DecodedResponse::Json(json!({
+                    "Inventory": {
+                        "current_machine": {"Remote": format!("client-{client}")},
+                        "entries": [],
+                        "current_server_only": false
+                    }
+                }))
+            );
+        }
+        responder.join().unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial(plugin_tests)]
+fn get_session_inventory_returns_bare_merged_and_fallback() {
+    use yinz_bus::{
+        background_jobs::{background_jobs_main, session_scan_state, BackgroundJob},
+        thread_bus::Bus,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut env = crate::test_env::test_env();
+    env.paths = std::sync::Arc::new(
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap(),
+    );
+    std::fs::create_dir_all(env.paths.socket_dir()).unwrap();
+    let (server, requests) = channels::unbounded();
+    env.senders.to_server = Some(SenderWithContext::new(server));
+    env.generation = Some(42);
+    *env.permissions.lock().unwrap() = Some([PermissionType::ReadApplicationState].into());
+
+    if session_scan_state().is_none() {
+        let (tx, rx) = channels::unbounded();
+        SenderWithContext::new(tx)
+            .send(BackgroundJob::Exit)
+            .unwrap();
+        background_jobs_main(
+            Bus::new(vec![rx], None, None, None, None, None, None, None).should_silently_fail(),
+            None,
+            true,
+        )
+        .unwrap();
+    }
+    let scan = session_scan_state().unwrap();
+    let old_name = std::mem::replace(
+        &mut *scan.current_session_name.lock().unwrap(),
+        "live".into(),
+    );
+    let old_info = std::mem::replace(
+        &mut *scan.current_session_info.lock().unwrap(),
+        SessionInfo {
+            name: "live".into(),
+            ..Default::default()
+        },
+    );
+    let (replies, responder) = std::thread::scope(|scope| {
+        let responder = scope.spawn(move || {
+            let inventory = Inventory {
+                current_machine: Destination::Local,
+                entries: vec![
+                    Entry {
+                        destination: Destination::Local,
+                        name: Some("live".into()),
+                        status: "Stale".into(),
+                        current: false,
+                        saved: false,
+                    },
+                    Entry {
+                        destination: Destination::Remote("dev-box".into()),
+                        name: Some("remote".into()),
+                        status: "Running".into(),
+                        current: false,
+                        saved: false,
+                    },
+                ],
+                current_server_only: false,
+            };
+            answer_session_requests(
+                requests,
+                [
+                    (
+                        2,
+                        ClientRequest::Inventory("1:42:picker".into()),
+                        Ok(ClientReply::Inventory(inventory)),
+                    ),
+                    (
+                        3,
+                        ClientRequest::Inventory("1:42:picker".into()),
+                        Err(UNSUPPORTED_CLIENT.into()),
+                    ),
+                ],
+            );
+        });
+        let replies = [2, 3].map(|client| {
+            env.client_id = ClientId::new(client);
+            crate::yinz_exports::run_plugin_command(
+                &mut env,
+                PluginCommand::GetSessionInventory("picker".into()),
+            )
+        });
+        (replies, responder.join())
+    });
+    *scan.current_session_name.lock().unwrap() = old_name;
+    *scan.current_session_info.lock().unwrap() = old_info;
+    responder.unwrap();
+
+    let [merged, fallback] = replies;
+    assert_eq!(
+        merged.unwrap(),
+        DecodedResponse::Json(json!({
+            "current_machine": "Local", "current_server_only": false,
+            "entries": [
+                {"destination": {"Remote": "dev-box"}, "name": "remote",
+                 "status": "Running", "current": false, "saved": false},
+                {"destination": "CurrentServer", "name": "live",
+                 "status": "Current session", "current": true, "saved": false}
+            ]
+        }))
+    );
+    assert_eq!(
+        fallback.unwrap(),
+        DecodedResponse::Json(json!({
+            "current_machine": "CurrentServer", "current_server_only": true,
+            "entries": [
+                {"destination": "CurrentServer", "name": "live",
+                 "status": "Current session", "current": true, "saved": false}
+            ]
+        }))
+    );
+}
+
+fn answer_session_requests(
+    requests: channels::Receiver<(ServerInstruction, yinz_types::diagnostics::ErrorContext)>,
+    cases: [(u32, ClientRequest, Result<ClientReply, String>); 2],
+) {
+    let mut tokens = std::collections::HashSet::new();
+    for (expected_client, expected_request, result) in cases {
+        let ServerInstruction::SessionRequest {
+            client,
+            request,
+            reply,
+        } = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .0
+        else {
+            panic!("expected client-scoped session request");
+        };
+        assert_eq!(client, ClientId::new(expected_client));
+        assert_eq!(request.request, expected_request);
+        assert!(!request.token.is_empty());
+        assert!(tokens.insert(request.token));
+        reply.send(result).unwrap();
     }
 }
 

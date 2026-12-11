@@ -1,6 +1,45 @@
-//! Guided configuration edits shared by both plugin runtimes.
+//! Configuration snapshots and guided edits shared by plugin runtimes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Bare success reply for `InspectConfiguration` and `EditConfiguration`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfigurationSnapshot {
+    pub revision: String,
+    pub catalog: Vec<ConfigurationSetting>,
+    pub saved: Vec<Node>,
+    /// Effective nodes keyed by the client's ID as a string.
+    pub clients: BTreeMap<String, Vec<Node>>,
+    pub overrides: Vec<Patch>,
+    pub notice: String,
+    pub actions: Vec<Node>,
+    pub action_properties: BTreeMap<String, BTreeMap<String, ActionPropertyValue>>,
+    pub action_children: BTreeMap<String, Vec<Node>>,
+    pub sections: Vec<String>,
+    pub section_timing: BTreeMap<String, String>,
+    /// Node templates keyed by path patterns such as `keybinds/*`.
+    pub templates: BTreeMap<String, Vec<Node>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfigurationSetting {
+    pub name: String,
+    pub label: String,
+    pub kind: String,
+    pub choices: Vec<String>,
+    pub minimum: Option<u64>,
+    pub maximum: Option<u64>,
+    pub help: String,
+    pub timing: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ActionPropertyValue {
+    String(String),
+    Number(serde_json::Number),
+    Bool(bool),
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

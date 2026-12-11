@@ -541,20 +541,39 @@ fn steel_project_configuration_requires_write_permission_and_revision() {
     let readonly = [PermissionType::ReadFiles]
         .into_iter()
         .collect::<HashSet<_>>();
+    let root = roots.host.path().canonicalize().unwrap();
+    let assert_snapshot = |wire: Value, source: &str, branch: &str, section: Value| {
+        assert_eq!(
+            wire,
+            json!({
+                "root": root, "source": source, "error": null,
+                "config": {"default_branch": branch, "sections": {"merge_queue": section}}
+            })
+        );
+        let legacy: yinz_config::project_config::Snapshot =
+            serde_json::from_value(wire.clone()).unwrap();
+        let shared: yinz_types::project_config::Snapshot = legacy;
+        assert_eq!(shared.root, root);
+        assert_eq!(shared.source.as_deref(), Some(source));
+        assert_eq!(shared.config.default_branch.as_deref(), Some(branch));
+        assert!(shared.error.is_none());
+        assert_eq!(serde_json::to_value(shared).unwrap(), wire);
+    };
     let snapshot = run(
         &roots,
         readonly.clone(),
         &[json!({"ProjectConfigRead":{"directory":"."}})],
     )
     .unwrap();
-    assert_eq!(snapshot["source"], json!(source));
-    assert_eq!(
-        snapshot["config"]["sections"]["merge_queue"],
+    assert_snapshot(
+        snapshot,
+        source,
+        "main",
         json!({
             "name": "merge_queue", "arguments": [], "properties": {}, "children": [
                 {"name": "ci_command", "arguments": ["cargo x ci check"], "properties": {}, "children": []}
             ]
-        })
+        }),
     );
     let command =
         json!({"ProjectConfigWrite":{"directory":".","source":replacement,"expected":source}});
@@ -562,10 +581,15 @@ fn steel_project_configuration_requires_write_permission_and_revision() {
     assert!(error.contains("WriteFiles"), "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     let snapshot = run(&roots, permissions(), std::slice::from_ref(&command)).unwrap();
-    assert_eq!(snapshot["source"], json!(replacement));
-    assert_eq!(
-        snapshot["config"]["sections"]["merge_queue"]["children"][0]["arguments"],
-        json!(["ff"])
+    assert_snapshot(
+        snapshot,
+        replacement,
+        "trunk",
+        json!({
+            "name": "merge_queue", "arguments": [], "properties": {}, "children": [
+                {"name": "merge", "arguments": ["ff"], "properties": {}, "children": []}
+            ]
+        }),
     );
     assert!(run(&roots, permissions(), &[command]).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), replacement);

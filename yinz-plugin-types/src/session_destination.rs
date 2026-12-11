@@ -32,12 +32,14 @@ pub struct Entry {
     pub saved: bool,
 }
 
+/// Bare success reply for `GetSessionInventory`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     pub current_machine: Destination,
     pub entries: Vec<Entry>,
-    /// The acting client predates session requests: only current-server sessions are listed,
-    /// and switching to one uses the server's own session switch.
+    /// The stock client sends false, and the host preserves the flag from successful clients.
+    /// The host sets true in its current-server-only fallback for clients without session
+    /// request support. Older replies that omit the flag decode to false.
     #[serde(default)]
     pub current_server_only: bool,
 }
@@ -65,6 +67,8 @@ pub enum ClientRequest {
     CancelAll,
 }
 
+/// A successful `SwitchSessionDestination` reply preserves this tag. Stock clients use
+/// `Pending`, `Ready` and `Complete` for switches. A forwarded `Inventory` keeps its tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientReply {
     Inventory(Inventory),

@@ -20,3 +20,7 @@ base64 = { workspace = true }
 [[test]]
 name = "frame_api"
 path = "src/unit/frame_api.rs"
+
+[[test]]
+name = "reply_models_api"
+path = "src/unit/reply_models_api.rs"

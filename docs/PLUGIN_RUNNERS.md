@@ -219,6 +219,28 @@ an empty catalog for `DataCatalog`. Other commands pass their success values
 through as ordinary JSON. Host errors and worker framing have their own
 delivery paths.
 
+**Implemented (#520)** · Runners can deserialize six bare success replies using
+owned models from `yinz_types` or `yinz_plugin_types`.
+
+| Commands | Rust type |
+|---|---|
+| `InspectConfiguration`, `EditConfiguration` | `configuration::ConfigurationSnapshot` |
+| `ProjectConfigRead`, `ProjectConfigWrite` | `project_config::Snapshot` |
+| `GetSessionInventory` | `session_destination::Inventory` |
+| `SwitchSessionDestination` | `session_destination::ClientReply` |
+
+The snapshot requires the path-pattern `templates` map. Reply nodes hold open
+JSON argument and property values and typed child nodes. The project snapshot
+reader accepts an omitted `config.sections` as empty, and the writer always
+includes it. A bare inventory defaults an omitted `current_server_only` to
+false. Successful client inventories retain the supplied flag, which the stock
+client sets to false. The host's unsupported-client fallback sets it to true.
+A successful switch reply preserves the client's tag, including
+`{"Inventory": ...}` when supplied. See the [protocol shapes](PLUGIN_PROTOCOL.md).
+
+The reply codec currently carries all six as opaque JSON. #398 adds
+command-selected codec integration and #516 migrates production dispatch.
+
 The Rust readers also accept serde's positional forms for ordinary nested
 structs, mixed with named forms as needed. `DataRows.rows` and the initial
 watch handle's `rows` can each occur at index 1. In catalog entries,

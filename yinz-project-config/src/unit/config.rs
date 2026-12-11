@@ -25,10 +25,16 @@ fn invalid_configuration_can_be_corrected_without_losing_concurrent_edits() {
     std::fs::create_dir(dir.path().join(".yinz")).unwrap();
     let path = dir.path().join(".yinz/agent-exit.kdl");
     std::fs::write(&path, "agent_exit { invalid").unwrap();
-    let snapshot = access(dir.path(), None).unwrap();
+    let snapshot: yinz_types::project_config::Snapshot = access(dir.path(), None).unwrap();
     assert!(snapshot.error.is_some());
     assert_eq!(snapshot.config.default_branch.as_deref(), Some("main"));
+    assert_eq!(snapshot.source.as_deref(), Some("agent_exit { invalid"));
+    assert!(snapshot.config.sections.is_empty());
     assert!(access(dir.path(), Some(("agent_exit {}", Some("stale")))).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "agent_exit { invalid"
+    );
     let corrected = access(
         dir.path(),
         Some((
@@ -286,7 +292,8 @@ other {}
 
 #[test]
 fn sections_only_keep_the_existing_default_branch() {
-    let config = parse("merge_queue { merge \"ff\"; }").unwrap();
+    let config: yinz_types::project_config::ProjectConfig =
+        parse("merge_queue { merge \"ff\"; }").unwrap();
     assert_eq!(config.default_branch.as_deref(), Some("main"));
     assert_eq!(config.sections["merge_queue"].children[0].name, "merge");
     assert!(parse("").unwrap().sections.is_empty());

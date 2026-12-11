@@ -3,9 +3,9 @@
 //! value types they carry (mouse events, notifications, configuration edits, project providers,
 //! session destinations and compact byte payloads).
 //!
-//! `yinz-types` re-exports every module here at its old path: `yinz_types::{data, plugin_data,
+//! `yinz-types` re-exports every module here: `yinz_types::{data, plugin_data,
 //! command_palette, authoring, pick, multiplayer, own_pane, mouse, notifications, configuration,
-//! project_provider, session_destination, compact_bytes, agent}` and
+//! project_config, project_provider, session_destination, compact_bytes, agent}` and
 //! `yinz_types::input::{actions, keybinds, options, hooks, context_menu}`. This crate's normal
 //! dependency tree is the one a plugin SDK links, so it depends only on `yinz-core`,
 //! `yinz-agent-types` and `yinz-layout-types` among workspace crates.
@@ -32,5 +32,6 @@ pub mod notifications;
 pub mod own_pane;
 pub mod pick;
 pub mod plugin_data;
+pub mod project_config;
 pub mod project_provider;
 pub mod session_destination;
