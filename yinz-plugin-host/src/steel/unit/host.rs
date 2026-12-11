@@ -2505,36 +2505,48 @@ fn shared_namespace_denial_and_conflict_keep_guest_text() {
 
 const TOO_LARGE: usize = 67_108_865;
 
+fn with_oversized_git_probe(plugin: &mut SteelPlugin, check: impl FnOnce(&mut SteelPlugin)) {
+    // Prepare one reply per call, outside the host's 100 ms PTY response window.
+    let response = GetPaneGitProbeResponse::Ok(PaneGitProbe {
+        host: "local".into(),
+        cwd: "/repo".into(),
+        exit_code: Some(0),
+        metadata: vec![1; TOO_LARGE],
+        config: vec![],
+    });
+    let (tx, rx) = channels::unbounded();
+    let (ready, started) = channels::bounded(1);
+    plugin.env_mut().senders.to_pty = Some(SenderWithContext::new(tx));
+    thread::scope(|scope| {
+        let responder = scope.spawn(move || {
+            ready.send_timeout((), WAIT).unwrap();
+            let PtyInstruction::GetPaneGitProbe {
+                response_channel, ..
+            } = rx.recv_timeout(WAIT).unwrap().0
+            else {
+                panic!("expected Git probe instruction");
+            };
+            response_channel.send_timeout(response, WAIT).unwrap();
+        });
+        started.recv_timeout(WAIT).unwrap();
+        check(plugin);
+        plugin.env_mut().senders.to_pty.take();
+        responder.join().unwrap();
+    });
+}
+
 #[test]
 fn git_probe_encoding_error_keeps_guest_chain() {
     let wire =
         json!({"GetPaneGitProbe":{"pane_id":{"Terminal":7},"cwd":"/repo","refresh_token":null}});
     let mut plugin = guest(&wire, PermissionType::ReadApplicationState);
-    let (tx, rx) = channels::unbounded();
-    plugin.env_mut().senders.to_pty = Some(SenderWithContext::new(tx));
-    let handler = thread::spawn(move || {
-        for _ in 0..2 {
-            let PtyInstruction::GetPaneGitProbe {
-                response_channel, ..
-            } = rx.recv_timeout(WAIT).unwrap().0
-            else {
-                panic!()
-            };
-            response_channel
-                .send(GetPaneGitProbeResponse::Ok(PaneGitProbe {
-                    host: "local".into(),
-                    cwd: "/repo".into(),
-                    exit_code: Some(0),
-                    metadata: vec![1; TOO_LARGE],
-                    config: vec![],
-                }))
-                .unwrap();
-        }
+    let expected = "encoding GetPaneGitProbe success reply: binary slot GitMetadata: binary payload exceeds 67108864 decoded bytes";
+    with_oversized_git_probe(&mut plugin, |plugin| {
+        guest_failure(callback(plugin.env_mut(), wire), expected);
     });
-    let expected="encoding GetPaneGitProbe success reply: binary slot GitMetadata: binary payload exceeds 67108864 decoded bytes";
-    guest_failure(callback(plugin.env_mut(), wire), expected);
-    assert_eq!(error_outcome(&next_command_outcome(&mut plugin)), expected);
-    handler.join().unwrap();
+    with_oversized_git_probe(&mut plugin, |plugin| {
+        assert_eq!(error_outcome(&next_command_outcome(plugin)), expected);
+    });
 }
 
 // Only the initial fetch is oversized. Every refresh returns a distinct small
