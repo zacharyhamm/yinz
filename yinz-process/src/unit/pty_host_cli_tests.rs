@@ -16,18 +16,7 @@ use yinz_types::internal_ids::SupervisorId;
 use crate::pty_host::remote::protocol::RemotePaneEntry;
 use hegel::generators;
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// `humanize_age` reads the clock itself, so between building a `started_at` and
-/// the function sampling `SystemTime::now()` the true age can advance. Two
-/// seconds is far more than the gap and small enough that the assertions still
-/// bite.
-const CLOCK_SLACK_SECS: u64 = 2;
+const NOW: UnixSeconds = UnixSeconds::new(1_700_000_000);
 
 /// Splits `"1023K"` into `(1023, 1024)` — the rendered magnitude and the size of
 /// the unit it was rendered in.
@@ -92,21 +81,18 @@ fn human_bytes_switches_units_at_each_power_of_two_boundary() {
     assert_eq!(human_bytes(1024 * 1024), "1M");
 }
 
-/// The same round-trip shape as `human_bytes`, with one small tolerance for the
-/// clock the function reads on its own.
+/// The displayed age must round down by less than one displayed unit.
 #[hegel::test]
 fn humanize_age_reports_an_age_the_rendered_unit_can_account_for(tc: hegel::TestCase) {
     // A little over four days, so the day arm is reachable as well as the other
     // three. There is no upper bound in the code — this is purely to keep every
     // branch reachable in a hundred cases.
     let age = tc.draw(generators::integers::<u64>().max_value(400_000));
-    let rendered = humanize_age(yinz_types::units::UnixSeconds::new(
-        now_unix().saturating_sub(age),
-    ));
+    let rendered = humanize_age(UnixSeconds::new(NOW.get() - age), NOW);
     let (value, unit) = parse_age(&rendered);
 
     assert!(
-        value * unit <= age + CLOCK_SLACK_SECS,
+        value * unit <= age,
         "an age of {age}s rendered as {rendered:?}, which is further in the past than it happened"
     );
     assert!(
@@ -117,21 +103,22 @@ fn humanize_age_reports_an_age_the_rendered_unit_can_account_for(tc: hegel::Test
 
 #[test]
 fn humanize_age_uses_the_largest_unit_that_fits() {
-    // Every value sits at the bottom of its band, so the couple of seconds the
-    // clock may advance mid-call cannot push any of them into the next one.
-    let now = now_unix();
     for (age, expected) in [
         (0, "0s"),
+        (1, "1s"),
         (30, "30s"),
+        (59, "59s"),
         (60, "1m"),
         (90, "1m"),
+        (3599, "59m"),
         (3600, "1h"),
         (7200, "2h"),
+        (86399, "23h"),
         (86400, "1d"),
         (200_000, "2d"),
     ] {
         assert_eq!(
-            humanize_age(yinz_types::units::UnixSeconds::new(now - age)),
+            humanize_age(UnixSeconds::new(NOW.get() - age), NOW),
             expected,
             "an age of {age}s should render as {expected:?}"
         );
@@ -143,14 +130,9 @@ fn humanize_age_uses_the_largest_unit_that_fits() {
 /// `saturating_sub` that would underflow.
 #[test]
 fn an_age_from_the_future_is_reported_as_zero_rather_than_underflowing() {
-    assert_eq!(
-        humanize_age(yinz_types::units::UnixSeconds::new(now_unix() + 3600)),
-        "0s"
-    );
-    assert_eq!(
-        humanize_age(yinz_types::units::UnixSeconds::new(u64::MAX)),
-        "0s"
-    );
+    for start in [NOW.get() + 1, NOW.get() + 3600, u64::MAX] {
+        assert_eq!(humanize_age(UnixSeconds::new(start), NOW), "0s");
+    }
 }
 
 /// `buffered_bytes` is drawn from a mix that includes a plain zero so the
@@ -175,9 +157,7 @@ fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
             .draw(generators::optional(generators::integers::<u32>()))
             .map(ProcessId::new),
         host_pid: ProcessId::new(tc.draw(generators::integers::<u32>())),
-        // Recent enough that the age is a small number of seconds, which keeps
-        // these tests about the classification rather than about the clock.
-        started_at_unix: yinz_types::units::UnixSeconds::new(now_unix()),
+        started_at_unix: NOW,
         attached: tc.draw(generators::booleans()),
         child_exit_status: tc.draw(generators::optional(generators::optional(
             generators::integers::<i32>(),

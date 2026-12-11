@@ -169,7 +169,11 @@ fn print_table(rows: &[Vec<String>]) {
 }
 
 fn describe_state(status: &HostStatus) -> String {
-    let age = humanize_age(status.started_at_unix);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| UnixSeconds::new(d.as_secs()))
+        .unwrap_or_default();
+    let age = humanize_age(status.started_at_unix, now);
     match (status.attached, status.child_exit_status) {
         (_, Some(code)) => match code {
             Some(code) => format!("exited({code}) {age}"),
@@ -188,12 +192,8 @@ fn describe_state(status: &HostStatus) -> String {
     }
 }
 
-fn humanize_age(started_at_unix: UnixSeconds) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let secs = now.saturating_sub((started_at_unix).get());
+fn humanize_age(started_at_unix: UnixSeconds, now: UnixSeconds) -> String {
+    let secs = now.get().saturating_sub(started_at_unix.get());
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
