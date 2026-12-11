@@ -3871,3 +3871,316 @@ fn table_mouse_geometry_and_selection_survive_small_surfaces() {
         }
     }
 }
+
+// Characterization of view history and modes. These pin what the palette shows across
+// push_view/back, pickers, forms, text and agent views through the public API, so restructuring
+// the history and modes cannot change it. The helpers below are the only place that names the
+// palette's state directly.
+
+const SURFACE: Viewport = Viewport {
+    x: 0,
+    y: 0,
+    cols: 80,
+    rows: 24,
+};
+
+fn shown(palette: &mut CommandPalette) -> String {
+    let layout = palette.layout(SURFACE);
+    rendered_lines(palette, &layout).join("\n")
+}
+
+fn view_of(palette: &CommandPalette) -> u64 {
+    palette.view
+}
+
+fn busy_of(palette: &CommandPalette) -> bool {
+    palette.busy
+}
+
+fn pending_of(palette: &CommandPalette) -> bool {
+    palette.pending
+}
+
+fn set_busy_and_pending(palette: &mut CommandPalette, busy: bool, pending: bool) {
+    palette.busy = busy;
+    palette.pending = pending;
+}
+
+fn history_palette() -> CommandPalette {
+    let mut palette = CommandPalette::default();
+    palette.set_entries(vec![
+        entry("alpha", "Alpha command", EntryKind::Command),
+        entry("beta", "Beta command", EntryKind::Command),
+        entry("gamma", "Gamma command", EntryKind::Command),
+        entry("pane-1", "First pane", EntryKind::Pane),
+        entry("pane-2", "Second pane", EntryKind::Pane),
+        entry("theme-dark", "Dark theme", EntryKind::Theme),
+        entry("theme-light", "Light theme", EntryKind::Theme),
+    ]);
+    palette
+}
+
+fn section(title: &str, entries: Vec<Entry>) -> PluginSection {
+    PluginSection {
+        title: title.into(),
+        entries,
+        semantic: false,
+        status: None,
+    }
+}
+
+fn help_form(id: &str) -> Form {
+    let mut field = Field::text("Name", "draft");
+    field.input_options = Some(yinz_types::command_palette::InputOptions {
+        kind: "text".into(),
+        help: "Pick a short name".into(),
+        ..Default::default()
+    });
+    Form::new(id.into(), "Rename".into(), vec![field], "Save", false)
+}
+
+#[test]
+fn push_view_then_back_restores_the_parent_and_clears_its_busy_state() {
+    let mut palette = history_palette();
+    palette.open_picker(EntryKind::Pane);
+    palette.insert_text("pane");
+    key(&mut palette, BareKey::Down);
+    assert_eq!(palette.selected_entry().unwrap().id, "pane-2");
+    set_busy_and_pending(&mut palette, true, true);
+
+    palette.push_view(7, "Child view".into());
+    assert_eq!(view_of(&palette), 7);
+    assert_eq!(palette.query(), "");
+    assert!(!busy_of(&palette) && !pending_of(&palette));
+    assert!(!palette.agent_picker() && !palette.theme_picker());
+    assert!(palette.selected_entry().is_none());
+    palette.set_sections(vec![section(
+        "Child",
+        vec![entry("child", "Child entry", EntryKind::Plugin)],
+    )]);
+    let child = shown(&mut palette);
+    assert!(child.contains("Child entry"), "{child}");
+    assert!(!child.contains("Second pane"), "{child}");
+
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 0);
+    assert_eq!(palette.query(), "pane");
+    assert_eq!(palette.selected_entry().unwrap().id, "pane-2");
+    // The parent was saved with busy and pending cleared, as push_view leaves it.
+    assert!(!busy_of(&palette) && !pending_of(&palette));
+    let parent = shown(&mut palette);
+    assert!(parent.contains("Second pane"), "{parent}");
+    assert!(!parent.contains("Child entry"), "{parent}");
+    // The pane picker came back with the parent: Esc leaves it for the root list.
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(palette.query(), "");
+    assert!(palette.is_root());
+    assert_eq!(palette.back(), Outcome::Dismiss);
+}
+
+#[test]
+fn reset_to_root_unwinds_three_views_even_while_busy() {
+    let mut palette = history_palette();
+    palette.insert_text("beta");
+    for (view, title) in [(1, "One"), (2, "Two"), (3, "Three")] {
+        palette.push_view(view, title.into());
+        palette.insert_text(title);
+        set_busy_and_pending(&mut palette, true, true);
+    }
+    assert_eq!(view_of(&palette), 3);
+    palette.reset_to_root();
+    assert_eq!(view_of(&palette), 0);
+    assert!(palette.is_root());
+    assert!(!busy_of(&palette) && !pending_of(&palette));
+    assert_eq!(palette.query(), "beta");
+    assert_eq!(palette.selected_entry().unwrap().id, "beta");
+    assert_eq!(palette.back(), Outcome::Dismiss);
+}
+
+#[test]
+fn clear_searches_reaches_every_view_in_history() {
+    let mut palette = history_palette();
+    palette.insert_text("alpha");
+    palette.open_picker(EntryKind::Pane);
+    palette.insert_text("first");
+    palette.push_view(1, "One".into());
+    palette.insert_text("one");
+    palette.push_view(2, "Two".into());
+    palette.insert_text("two");
+
+    palette.clear_searches();
+    assert_eq!(palette.query(), "");
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 1);
+    assert_eq!(palette.query(), "");
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 0);
+    assert_eq!(palette.query(), "");
+    assert!(palette.selected_entry().is_some());
+    // The saved search under the picker was cleared too, not restored.
+    assert_eq!(palette.back(), Outcome::None);
+    assert!(palette.is_root());
+    assert_eq!(palette.query(), "");
+    assert_eq!(palette.back(), Outcome::Dismiss);
+}
+
+#[test]
+fn back_unwinds_agent_reader_then_history_then_form_then_picker_then_dismisses() {
+    let mut palette = history_palette();
+    palette.open_picker(EntryKind::Pane);
+    palette.insert_text("second");
+    palette.open_form(help_form("rename"));
+    let form = shown(&mut palette);
+    assert!(form.contains("Pick a short name"), "{form}");
+
+    palette.push_view(4, "Agent".into());
+    palette.open_agent_reader("Details".into(), "Reader body text".into(), String::new());
+    let reader = shown(&mut palette);
+    assert!(reader.contains("Reader body text"), "{reader}");
+
+    // The Details reader closes first and leaves the view in place.
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 4);
+    assert!(!shown(&mut palette).contains("Reader body text"));
+    // Then the view itself goes, back to the form it was pushed over.
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 0);
+    assert_eq!(
+        palette.form_values(),
+        Some(("rename", vec!["draft".into()]))
+    );
+    assert!(shown(&mut palette).contains("Pick a short name"));
+    // Then the form, which takes its help text with it.
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(palette.form_values(), None);
+    let list = shown(&mut palette);
+    assert!(!list.contains("Pick a short name"), "{list}");
+    assert!(list.contains("Second pane"), "{list}");
+    assert_eq!(palette.query(), "second");
+    // Then the picker's saved search.
+    assert_eq!(palette.back(), Outcome::None);
+    assert!(palette.is_root());
+    assert_eq!(palette.query(), "");
+    assert_eq!(palette.back(), Outcome::Dismiss);
+}
+
+#[test]
+fn busy_and_pending_views_cancel_instead_of_going_back() {
+    let mut palette = history_palette();
+    palette.push_view(1, "One".into());
+    set_busy_and_pending(&mut palette, true, false);
+    assert_eq!(palette.back(), Outcome::Cancel);
+    set_busy_and_pending(&mut palette, false, true);
+    assert_eq!(palette.back(), Outcome::Cancel);
+    set_busy_and_pending(&mut palette, false, false);
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 0);
+    // A pending root still goes back, since there is nothing to cancel into.
+    set_busy_and_pending(&mut palette, false, true);
+    assert_eq!(palette.back(), Outcome::Dismiss);
+}
+
+#[test]
+fn text_on_a_pushed_view_keeps_precedence_over_later_entries() {
+    let mut palette = history_palette();
+    palette.push_view(3, "Plugin".into());
+    palette.open_text("Plain reading text".into());
+    palette.set_sections(vec![section(
+        "Plugin",
+        vec![entry("later", "Later entry", EntryKind::Plugin)],
+    )]);
+    // Native entries never reach a pushed view.
+    palette.set_entries(vec![entry("native", "Native entry", EntryKind::Command)]);
+    let text = shown(&mut palette);
+    assert!(text.contains("Plain reading text"), "{text}");
+    assert!(!text.contains("Later entry"), "{text}");
+    assert!(!text.contains("Native entry"), "{text}");
+    assert!(palette.visible_entry_ids().is_empty());
+    // Text views take no typing.
+    palette.insert_text("typed");
+    assert_eq!(palette.query(), "");
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 0);
+    let root = shown(&mut palette);
+    assert!(!root.contains("Plain reading text"), "{root}");
+}
+
+#[test]
+fn a_form_over_the_theme_picker_cancels_and_stays_until_dismissed_elsewhere() {
+    let mut palette = history_palette();
+    palette.open_picker(EntryKind::Theme);
+    assert!(palette.theme_picker());
+    assert_eq!(palette.selected_entry().unwrap().id, "theme-dark");
+    palette.open_form(Form::new(
+        "theme".into(),
+        "Apply theme".into(),
+        vec![Field::choice("Scope", &["session", "global"])],
+        "Apply",
+        false,
+    ));
+    assert_eq!(palette.back(), Outcome::Cancel);
+    assert_eq!(
+        palette.form_values(),
+        Some(("theme", vec!["session".into()]))
+    );
+    assert!(palette.theme_picker());
+    let form = shown(&mut palette);
+    assert!(form.contains("Apply"), "{form}");
+    assert!(!form.contains("Dark theme"), "{form}");
+}
+
+#[test]
+fn agent_history_on_a_pushed_view_belongs_to_that_view() {
+    let mut palette = history_palette();
+    palette.insert_text("gamma");
+    palette.push_view(9, "Agent".into());
+    palette.set_agent_history(
+        yinz_bus::command_palette::HistoryHeader {
+            name: "Agent name".into(),
+            status: "Agent status line".into(),
+            location: "/work".into(),
+            started: "now".into(),
+            details: String::new(),
+            ..Default::default()
+        },
+        vec![],
+        vec![],
+        "No events yet".into(),
+    );
+    let agent = shown(&mut palette);
+    assert!(agent.contains("Agent status line"), "{agent}");
+    assert!(agent.contains("No events yet"), "{agent}");
+    assert!(!agent.contains("Gamma command"), "{agent}");
+    assert_eq!(palette.back(), Outcome::None);
+    assert_eq!(view_of(&palette), 0);
+    let root = shown(&mut palette);
+    assert!(root.contains("Gamma command"), "{root}");
+    assert!(!root.contains("Agent status line"), "{root}");
+    assert_eq!(palette.query(), "gamma");
+}
+
+#[test]
+fn worktree_creation_shows_the_creation_row_below_matches() {
+    let mut palette = CommandPalette::default();
+    palette.push_view(1, "Worktrees".into());
+    palette.set_sections(vec![section(
+        "Worktrees",
+        vec![
+            entry("create", "Create new worktree…", EntryKind::Plugin),
+            entry("main", "main", EntryKind::Plugin),
+            entry("project", "Change project…", EntryKind::Plugin),
+        ],
+    )]);
+    palette.set_worktree_creation("create".into(), vec!["project".into()]);
+    let all = shown(&mut palette);
+    assert!(all.contains("Create new worktree…"), "{all}");
+    assert!(all.contains("Change project…"), "{all}");
+    palette.set_query("mai".into());
+    let search = shown(&mut palette);
+    let main = search.find("main").expect("main shown");
+    let create = search
+        .find("Create worktree ‘mai’")
+        .expect("creation row shown");
+    assert!(main < create, "{search}");
+    assert!(!search.contains("Change project…"), "{search}");
+}
