@@ -20,7 +20,7 @@ use std::{
             fs::{symlink, MetadataExt, PermissionsExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 use tempfile::TempDir;
@@ -1549,6 +1549,11 @@ enum Conflict {
     DifferentObject,
 }
 
+enum ForwardConflict {
+    NamedType,
+    Held(Conflict),
+}
+
 fn conflicting_identity(real: Metadata, conflict: Conflict, file_type: libc::mode_t) -> Metadata {
     match conflict {
         Conflict::Device => Metadata {
@@ -1562,7 +1567,7 @@ fn conflicting_identity(real: Metadata, conflict: Conflict, file_type: libc::mod
     }
 }
 
-fn forward_disagreement(census: Census, conflict: Conflict) {
+fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
     let (dir, anchor) = forward_fixture();
     let fd = anchor.as_raw_fd();
     let base = held(fd);
@@ -1576,14 +1581,27 @@ fn forward_disagreement(census: Census, conflict: Conflict) {
     let alternate_witness = File::open(&alternate_path).unwrap();
     let alternate = named_stat(&alternate_path);
     assert_eq!(held(child_witness.as_raw_fd()), named);
+    assert_eq!(named.file_type, libc::S_IFDIR);
     assert_eq!(held(alternate_witness.as_raw_fd()), alternate);
     assert_ne!(named, alternate);
     let initial = path_stat(child_path.join("plugin.py"));
     let operand = c"./prior/child/plugin.py";
     assert_eq!(witness_stat(fd, Some(operand), 0), Ok(initial));
-    let (real, comparison) = match conflict {
-        Conflict::DifferentObject => (alternate, alternate),
-        _ => (named, conflicting_identity(named, conflict, libc::S_IFREG)),
+    let (compared_named, real_held, compared_held) = match conflict {
+        ForwardConflict::NamedType => (
+            Metadata {
+                file_type: libc::S_IFREG,
+                ..named
+            },
+            named,
+            named,
+        ),
+        ForwardConflict::Held(Conflict::DifferentObject) => (named, alternate, alternate),
+        ForwardConflict::Held(conflict) => (
+            named,
+            named,
+            conflicting_identity(named, conflict, libc::S_IFREG),
+        ),
     };
 
     let baseline = census.inventory();
@@ -1603,21 +1621,28 @@ fn forward_disagreement(census: Census, conflict: Conflict) {
     census.restored(&baseline, &[]);
 
     let (outcome, sampled) = sampled_run(
-        &census,
+        census,
         &anchor,
         AgentProvider,
         operand,
         |request, prefix| match prefix.len() {
-            6 if matches!(conflict, Conflict::DifferentObject) => {
+            5 if compared_named != named => {
+                assert_eq!(
+                    request,
+                    named_request(prefix[3].opened(), ForwardNamedStat, c"child")
+                );
+                Intervention::ReplaceMetadata(compared_named)
+            },
+            6 if real_held != named => {
                 assert_eq!(
                     request,
                     open_request(prefix[3].opened(), ForwardSearchOpen, c"child")
                 );
                 Intervention::Substitute(c"alternate")
             },
-            7 if !matches!(conflict, Conflict::DifferentObject) => {
+            7 if compared_held != real_held => {
                 assert_eq!(request, stat_request(prefix[6].opened(), ForwardHeldStat));
-                Intervention::ReplaceMetadata(comparison)
+                Intervention::ReplaceMetadata(compared_held)
             },
             _ => Intervention::Native,
         },
@@ -1634,8 +1659,8 @@ fn forward_disagreement(census: Census, conflict: Conflict) {
         error,
         Aux::ForwardDisagreement {
             component: c"child".to_owned(),
-            named,
-            held: comparison
+            named: compared_named,
+            held: compared_held,
         }
     );
 
@@ -1647,7 +1672,11 @@ fn forward_disagreement(census: Census, conflict: Conflict) {
         trace.attempts[5].request,
         named_request(prior_fd, ForwardNamedStat, c"child").into()
     );
-    trace.attempts[5].genuine(Observation::Metadata(named));
+    assert_eq!(trace.attempts[5].native, Some(Observation::Metadata(named)));
+    assert_eq!(
+        trace.attempts[5].returned,
+        Some(Observation::Metadata(compared_named))
+    );
     assert_eq!(
         trace.attempts[6].request,
         open_request(prior_fd, ForwardSearchOpen, c"child").into()
@@ -1658,12 +1687,19 @@ fn forward_disagreement(census: Census, conflict: Conflict) {
         trace.attempts[7].request,
         stat_request(child_fd, ForwardHeldStat).into()
     );
-    assert_eq!(trace.attempts[7].native, Some(Observation::Metadata(real)));
+    assert_eq!(
+        trace.attempts[7].native,
+        Some(Observation::Metadata(real_held))
+    );
     assert_eq!(
         trace.attempts[7].returned,
-        Some(Observation::Metadata(comparison))
+        Some(Observation::Metadata(compared_held))
     );
-    sampled.verify_slots(&census, &baseline, &[(prior_fd, prior), (child_fd, real)]);
+    sampled.verify_slots(
+        census,
+        &baseline,
+        &[(prior_fd, prior), (child_fd, real_held)],
+    );
     assert_eq!(held(fd), base);
     assert_eq!(held(child_witness.as_raw_fd()), named);
     assert_eq!(held(alternate_witness.as_raw_fd()), alternate);
@@ -1761,7 +1797,7 @@ fn terminal_disagreement(census: Census, conflict: Conflict) {
 #[test]
 fn portable_forward_device_disagreement() {
     isolated("portable_forward_device_disagreement", |census| {
-        forward_disagreement(census, Conflict::Device)
+        forward_disagreement(&census, ForwardConflict::Held(Conflict::Device));
     });
 }
 
@@ -1775,7 +1811,8 @@ fn portable_terminal_device_disagreement() {
 #[test]
 fn portable_forward_type_disagreement() {
     isolated("portable_forward_type_disagreement", |census| {
-        forward_disagreement(census, Conflict::Type)
+        forward_disagreement(&census, ForwardConflict::Held(Conflict::Type));
+        forward_disagreement(&census, ForwardConflict::NamedType);
     });
 }
 
@@ -1789,7 +1826,7 @@ fn portable_terminal_type_disagreement() {
 #[test]
 fn portable_held_child_disagreement() {
     isolated("portable_held_child_disagreement", |census| {
-        forward_disagreement(census, Conflict::DifferentObject)
+        forward_disagreement(&census, ForwardConflict::Held(Conflict::DifferentObject));
     });
 }
 
@@ -1801,75 +1838,150 @@ fn portable_terminal_regular_disagreement() {
 }
 
 struct DeepFixture {
-    dir: TempDir,
+    root: PathBuf,
     leaf: File,
     intermediates: Vec<Metadata>,
     component: &'static CStr,
+    pending_child: bool,
+    terminal_created: bool,
 }
 
 impl DeepFixture {
-    fn new(dir: TempDir, depth: usize, component: &'static CStr) -> Self {
-        let mut leaf = File::open(dir.path()).unwrap();
-        let mut intermediates = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            let fd = leaf.as_raw_fd();
-            assert_eq!(
-                unsafe { libc::mkdirat(fd, component.as_ptr(), 0o700) },
-                0,
-                "mkdirat: {}",
-                io::Error::last_os_error()
-            );
-            let named = witness_stat(fd, Some(component), NOFOLLOW).unwrap();
-            let reached = open_at(fd, component, SEARCH).unwrap();
-            assert_eq!(held(reached.as_raw_fd()), named);
-            intermediates.push(named);
-            leaf = File::from(reached);
+    fn new(dir: TempDir, component: &'static CStr) -> Self {
+        let leaf = File::open(dir.path()).unwrap();
+        // This owner removes the private chain iteratively, including during unwind.
+        // TempDir's recursive cleanup can exhaust the capped process's fd table.
+        Self {
+            root: dir.into_path(),
+            leaf,
+            intermediates: Vec::new(),
+            component,
+            pending_child: false,
+            terminal_created: false,
         }
+    }
+
+    fn build(dir: TempDir, depth: usize, component: &'static CStr) -> Self {
+        let mut fixture = Self::new(dir, component);
+        fixture.descend(depth);
+        fixture.create_terminal();
+        fixture
+    }
+
+    fn mkdir_child(&mut self) {
+        assert_eq!(
+            unsafe { libc::mkdirat(self.leaf.as_raw_fd(), self.component.as_ptr(), 0o700) },
+            0,
+            "mkdirat: {}",
+            io::Error::last_os_error()
+        );
+        self.pending_child = true;
+    }
+
+    fn descend(&mut self, depth: usize) {
+        for _ in 0..depth {
+            self.mkdir_child();
+            let fd = self.leaf.as_raw_fd();
+            let named = witness_stat(fd, Some(self.component), NOFOLLOW).unwrap();
+            let reached = open_at(fd, self.component, SEARCH).unwrap();
+            assert_eq!(held(reached.as_raw_fd()), named);
+            self.intermediates.push(named);
+            self.leaf = File::from(reached);
+            self.pending_child = false;
+        }
+    }
+
+    fn create_terminal(&mut self) {
         let fd = unsafe {
             libc::openat(
-                leaf.as_raw_fd(),
+                self.leaf.as_raw_fd(),
                 c"plugin.py".as_ptr(),
                 libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_CLOEXEC,
                 0o600u32,
             )
         };
         assert!(fd >= 0, "openat create: {}", io::Error::last_os_error());
+        self.terminal_created = true;
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
-        Self {
-            dir,
-            leaf,
-            intermediates,
-            component,
-        }
     }
 
-    fn remove(self) {
-        let Self {
-            dir,
-            mut leaf,
-            intermediates,
-            component,
-        } = self;
-        assert_eq!(
-            unsafe { libc::unlinkat(leaf.as_raw_fd(), c"plugin.py".as_ptr(), 0) },
-            0
-        );
-        for _ in intermediates {
-            let up = open_at(leaf.as_raw_fd(), c"..", SEARCH).unwrap();
-            leaf = File::from(up);
-            assert_eq!(
-                unsafe { libc::unlinkat(leaf.as_raw_fd(), component.as_ptr(), libc::AT_REMOVEDIR) },
-                0
-            );
+    fn unlink(&self, name: &CStr, flags: i32) -> io::Result<()> {
+        if unsafe { libc::unlinkat(self.leaf.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-        drop(leaf);
-        dir.close().unwrap();
+        Ok(())
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if self.terminal_created {
+            self.unlink(c"plugin.py", 0)?;
+        }
+        if self.pending_child {
+            self.unlink(self.component, libc::AT_REMOVEDIR)?;
+        }
+        for _ in &self.intermediates {
+            let up = open_at(self.leaf.as_raw_fd(), c"..", SEARCH)
+                .map_err(io::Error::from_raw_os_error)?;
+            self.leaf = File::from(up);
+            self.unlink(self.component, libc::AT_REMOVEDIR)?;
+        }
+        fs::remove_dir(&self.root)
     }
 }
 
+impl Drop for DeepFixture {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove() {
+            if std::thread::panicking() {
+                eprintln!(
+                    "could not remove fixture {} during unwind: {error}",
+                    self.root.display()
+                );
+            } else {
+                panic!("could not remove fixture {}: {error}", self.root.display());
+            }
+        }
+    }
+}
+
+fn deep_fixture_fallback(census: &Census, depth: usize) {
+    let baseline = census.inventory();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let partial = || -> Result<(), &'static str> {
+        let mut fixture = DeepFixture::new(dir, c"d");
+        fixture.descend(depth - 1);
+        fixture.mkdir_child();
+        let named = witness_stat(fixture.leaf.as_raw_fd(), Some(c"d"), NOFOLLOW).unwrap();
+        assert_eq!(named.file_type, libc::S_IFDIR);
+        Err("forced construction error after mkdirat")
+    };
+    assert_eq!(partial(), Err("forced construction error after mkdirat"));
+    assert_eq!(
+        fs::symlink_metadata(root).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    census.restored(&baseline, &[]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let marker = "forced deep fixture unwind";
+    let failure = std::panic::catch_unwind(|| {
+        let _fixture = DeepFixture::build(dir, depth, c"d");
+        std::panic::resume_unwind(Box::new(marker));
+    })
+    .unwrap_err();
+    assert_eq!(failure.downcast_ref::<&str>(), Some(&marker));
+    assert_eq!(
+        fs::symlink_metadata(root).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    census.restored(&baseline, &[]);
+}
+
 fn deep_discovery(census: &Census, depth: usize, check_headroom: bool) {
-    let fixture = DeepFixture::new(tempfile::tempdir().unwrap(), depth, c"d");
-    let anchor = File::open(fixture.dir.path()).unwrap();
+    let fixture = DeepFixture::build(tempfile::tempdir().unwrap(), depth, c"d");
+    let anchor = File::open(&fixture.root).unwrap();
     let fd = anchor.as_raw_fd();
     let base = held(fd);
     let expected = witness_stat(fixture.leaf.as_raw_fd(), Some(c"plugin.py"), NOFOLLOW).unwrap();
@@ -1953,7 +2065,7 @@ fn deep_discovery(census: &Census, depth: usize, check_headroom: bool) {
     census.restored(&baseline, &[reached]);
     assert_eq!(held(fd), base);
     drop(anchor);
-    fixture.remove();
+    drop(fixture);
 }
 
 #[test]
@@ -1973,6 +2085,8 @@ fn portable_fd_ceiling() {
         deep_discovery(&census, 128, false);
         #[cfg(target_os = "linux")]
         deep_discovery(&census, 512, false);
+        let fallback_depth = if cfg!(target_os = "linux") { 512 } else { 128 };
+        deep_fixture_fallback(&census, fallback_depth);
     });
 }
 
@@ -2125,7 +2239,7 @@ fn search_only_forward() -> bool {
 fn unreadable_terminal() -> bool {
     let component = c"ordinary-directory-with-a-long-name-0123456789abcdefgh";
     let depth = libc::PATH_MAX as usize / (component.to_bytes().len() + 1) + 2;
-    let fixture = DeepFixture::new(permission_scratch(), depth, component);
+    let fixture = DeepFixture::build(permission_scratch(), depth, component);
     let fd = fixture.leaf.as_raw_fd();
     let base = held(fd);
     let file = File::from(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW).unwrap());
@@ -2134,7 +2248,7 @@ fn unreadable_terminal() -> bool {
     let expected = metadata(&restriction.file.metadata().unwrap());
     let denied = read_denied(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW));
 
-    let mut absolute = fs::canonicalize(fixture.dir.path()).unwrap();
+    let mut absolute = fs::canonicalize(&fixture.root).unwrap();
     for _ in 0..depth {
         absolute.push(OsStr::from_bytes(component.to_bytes()));
     }
@@ -2165,7 +2279,7 @@ fn unreadable_terminal() -> bool {
         "overlong absolute fixture: {} bytes returned ENAMETOOLONG",
         absolute.to_bytes().len()
     );
-    fixture.remove();
+    drop(fixture);
     denied
 }
 
