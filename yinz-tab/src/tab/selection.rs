@@ -317,8 +317,7 @@ impl Tab {
         let err_context = || "failed to write selection to clipboard";
 
         let mut output = Output::default();
-        let connected_clients: HashSet<ClientId> =
-            { self.connected_clients.borrow().iter().copied().collect() };
+        let connected_clients: HashSet<ClientId> = self.connected_clients.to_set();
         output.add_clients(&connected_clients, self.link_handler.clone(), None);
         let client_ids = connected_clients.iter().copied();
         let record = yinz_bus::plugins::ClipboardHistoryEntry {

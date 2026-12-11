@@ -87,6 +87,7 @@ use crate::panes::PaneEnvironment;
 use crate::panes::PaneId;
 use crate::panes::PaneManagerContext;
 use crate::panes::PaneUpdate;
+use crate::panes::TabClientSet;
 use crate::panes::TiledPanes;
 use crate::plugins::PluginInstruction;
 use crate::pty::ClientTabIndexOrPaneId;
@@ -365,14 +366,18 @@ pub struct Tab {
     suppressed_panes: SuppressedPanes,
     pane_tabs: BTreeMap<yinz_types::pane_tabs::PaneTabsId, pane_tabs::PaneTabs>,
     stacked_pane_list: Rc<Cell<bool>>,
-    reserved_top_rows: Rc<RefCell<HashMap<PaneId, usize>>>,
     stack_lists: HashMap<StackListId, StackList>,
     stack_list_of_member: HashMap<PaneId, StackListId>,
     next_stack_list_id: StackListId,
     stack_list_session_is_mirrored: bool,
     max_panes: Option<usize>,
-    viewport: Rc<Cell<Viewport>>, // includes all non-UI panes
-    display_area: Rc<Cell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
+    /// Every pane in the tab except the ui panes. Created here and shared with the pane
+    /// collections, `SwapLayouts` and `LayoutApplier`; written only by `TiledPanes::resize` and
+    /// `LayoutApplier::offset_viewport`, which follow `display_area`.
+    viewport: Rc<Cell<Viewport>>,
+    /// Every pane in the tab, including ui panes such as the status bar and tab bar in the
+    /// default layout. Shared like `viewport`, with the same two writers.
+    display_area: Rc<Cell<Size>>,
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
     kitty_image_store: Rc<RefCell<KittyImageStore>>,
@@ -382,10 +387,13 @@ pub struct Tab {
     should_clear_display_before_rendering: bool,
     // A true value also clears the host terminal, including margins outside this tab.
     client_repaints: HashMap<ClientId, bool>,
-    mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,
+    /// Each connected client's mode. Only the tab writes it; the pane collections read it when
+    /// the tab passes it to their `render`.
+    mode_info: HashMap<ClientId, ModeInfo>,
     default_mode_info: ModeInfo,
     pub style: Style,
-    connected_clients: Rc<RefCell<HashSet<ClientId>>>,
+    /// Only the tab adds and removes clients; the pane collections hold read-only views.
+    connected_clients: TabClientSet,
     pane_frame_style: PaneFrameStyle,
     auto_layout: bool,
     tab_group_count: usize,
@@ -394,6 +402,10 @@ pub struct Tab {
     /// by client so one client's drag can neither move nor end another's. Only pub for the tests.
     pub selecting_with_mouse_in_pane: HashMap<ClientId, PaneId>,
     pane_being_resized_with_mouse: Option<PaneResizeState>,
+    /// The tab's OSC 8 hyperlinks. Created here and handed to every pane's `Grid`, which writes
+    /// a link as it parses one (`grid/osc.rs`, `grid.rs`, `grid/migration.rs`); read by
+    /// `Output` when it renders a link (`selection.rs`). Real shared mutable state, so it stays
+    /// a `RefCell`.
     link_handler: Rc<RefCell<LinkHandler>>,
     clipboard_provider: ClipboardProvider,
     /// The pane the layout marked `focus=true`, where a client joining an otherwise
@@ -567,31 +579,22 @@ impl Tab {
             name
         };
 
-        let mut connected_clients = HashSet::new();
-        if let Some(client_id) = client_id {
-            connected_clients.insert(client_id);
-        }
+        let connected_clients = TabClientSet::new(client_id);
         let initial_size = display_area;
         let viewport: Viewport = display_area.into();
         let viewport = Rc::new(Cell::new(viewport));
         let display_area = Rc::new(Cell::new(display_area));
-        let connected_clients = Rc::new(RefCell::new(connected_clients));
-        let mode_info = Rc::new(RefCell::new(
-            client_id
-                .map(|client_id| (client_id, default_mode_info.clone()))
-                .into_iter()
-                .collect(),
-        ));
-        let reserved_top_rows: Rc<RefCell<HashMap<PaneId, usize>>> =
-            Rc::new(RefCell::new(HashMap::new()));
+        let mode_info = client_id
+            .map(|client_id| (client_id, default_mode_info.clone()))
+            .into_iter()
+            .collect();
         let fullscreen_covers_ui = Rc::new(Cell::new(false));
 
         let manager_context = PaneManagerContext {
             display_area: display_area.clone(),
             viewport: viewport.clone(),
-            connected_clients: connected_clients.clone(),
+            connected_clients: connected_clients.view(),
             connected_clients_in_app: connected_clients_in_app.clone(),
-            mode_info: mode_info.clone(),
             character_cell_size: character_cell_size.clone(),
             default_mode_info: default_mode_info.clone(),
             style,
@@ -602,7 +605,6 @@ impl Tab {
         let tiled_panes = TiledPanes::new(
             manager_context.clone(),
             stacked_resize.clone(),
-            reserved_top_rows.clone(),
             fullscreen_covers_ui.clone(),
             pane_frame_style,
             os_api.clone(),
@@ -637,7 +639,6 @@ impl Tab {
             suppressed_panes: HashMap::new(),
             pane_tabs: BTreeMap::new(),
             stacked_pane_list,
-            reserved_top_rows,
             stack_lists: HashMap::new(),
             stack_list_of_member: HashMap::new(),
             next_stack_list_id: 0,
@@ -833,8 +834,7 @@ impl Tab {
     }
     pub fn rename_session(&mut self, new_session_name: SessionName) -> Result<()> {
         {
-            let mode_infos = &mut self.mode_info.borrow_mut();
-            for mode_info in mode_infos.values_mut() {
+            for mode_info in self.mode_info.values_mut() {
                 mode_info.session_name = Some(new_session_name.clone());
             }
             self.default_mode_info.session_name = Some(new_session_name);
@@ -843,11 +843,11 @@ impl Tab {
     }
     pub fn update_input_modes(&mut self) -> Result<()> {
         // this updates only this tab's plugins with the client's input mode
-        let mode_infos = self.mode_info.borrow();
+        let mode_infos = &self.mode_info;
         let mut plugin_updates = vec![];
         let currently_marking_pane_group = self.currently_marking_pane_group.borrow();
         let tab_plugin_ids = self.get_plugin_ids_including_suppressed();
-        for client_id in self.connected_clients.borrow().iter() {
+        for client_id in &self.connected_clients.to_vec() {
             let mut mode_info = mode_infos
                 .get(client_id)
                 .unwrap_or(&self.default_mode_info)
@@ -928,8 +928,7 @@ impl Tab {
         BTreeMap::new()
     }
     pub fn emit_hint_text_if_changed(&mut self) -> Result<()> {
-        let connected_clients: Vec<ClientId> =
-            self.connected_clients.borrow().iter().copied().collect();
+        let connected_clients: Vec<ClientId> = self.connected_clients.to_vec();
         let mut plugin_updates = vec![];
         for client_id in connected_clients {
             let hint_text = self.resolve_hint_text(client_id);
@@ -1114,8 +1113,7 @@ impl Tab {
         }
     }
     pub fn emit_active_pane_scroll_if_changed(&mut self) -> Result<()> {
-        let connected_clients: Vec<ClientId> =
-            self.connected_clients.borrow().iter().copied().collect();
+        let connected_clients: Vec<ClientId> = self.connected_clients.to_vec();
         let mut plugin_updates = vec![];
         for client_id in connected_clients {
             let active_pane_scroll = self.resolve_active_pane_scroll(client_id);
@@ -1147,7 +1145,7 @@ impl Tab {
         let has_own_place = self.tiled_panes.get_active_pane_id(client_id).is_some()
             || self.floating_panes.active_pane_id(client_id).is_some()
             || self.overlay_panes.active_pane_id(client_id).is_some();
-        let departed = if self.connected_clients.borrow().is_empty() && !has_own_place {
+        let departed = if self.connected_clients.is_empty() && !has_own_place {
             self.departed_focus
         } else {
             DepartedFocus::default()
@@ -1169,7 +1167,7 @@ impl Tab {
             self.overlay_panes
                 .focus_pane_for_joining_client(overlay_to_focus, client_id);
         }
-        let other_clients_exist_in_tab = { !self.connected_clients.borrow().is_empty() };
+        let other_clients_exist_in_tab = !self.connected_clients.is_empty();
         // Focus first, registration second, and in that order on purpose: the pane a joining
         // client is put on is read from the clients already here
         // (`TiledPanes::first_active_pane_id` asks `connected_clients` who is first), so a
@@ -1223,8 +1221,8 @@ impl Tab {
         // back, so the next sweep left it naming a tab that no longer existed. Nothing repairs
         // either state short of a reattach. A client with no pane to be focused on simply has
         // none; `TiledPanes::insert_pane` focuses it when a pane arrives.
-        self.connected_clients.borrow_mut().insert(client_id);
-        self.mode_info.borrow_mut().insert(
+        self.connected_clients.insert(client_id);
+        self.mode_info.insert(
             client_id,
             mode_info.unwrap_or_else(|| self.default_mode_info.clone()),
         );
@@ -1288,7 +1286,7 @@ impl Tab {
     }
 
     fn repair_focus_after_pane_removal(&mut self) {
-        let clients: Vec<_> = self.connected_clients.borrow().iter().copied().collect();
+        let clients: Vec<_> = self.connected_clients.to_vec();
         for client in clients {
             self.ensure_selectable_focus(client)
                 .context("failed to repair focus after pane removal")
@@ -1297,7 +1295,7 @@ impl Tab {
     }
 
     pub fn change_mode_info(&mut self, mode_info: ModeInfo, client_id: ClientId) {
-        self.mode_info.borrow_mut().insert(client_id, mode_info);
+        self.mode_info.insert(client_id, mode_info);
     }
 
     pub fn add_multiple_clients(
@@ -1307,14 +1305,12 @@ impl Tab {
         for (client_id, client_mode_info) in client_ids_to_mode_infos {
             self.add_client(client_id, None)
                 .context("failed to add clients")?;
-            self.mode_info
-                .borrow_mut()
-                .insert(client_id, client_mode_info);
+            self.mode_info.insert(client_id, client_mode_info);
         }
         Ok(())
     }
     pub fn remove_client(&mut self, client_id: ClientId) {
-        let was_connected = self.connected_clients.borrow().contains(&client_id);
+        let was_connected = self.connected_clients.contains(&client_id);
         let was_dimmed = self.dimmed_clients.contains(&client_id);
         let changed: Vec<_> = self
             .pane_tabs
@@ -1331,8 +1327,8 @@ impl Tab {
         }
         // The entry goes, as `drain_single_client` does: `add_client` supplies a fresh
         // `ModeInfo` on reattach, and one left behind per detach lived as long as the tab.
-        self.mode_info.borrow_mut().remove(&client_id);
-        self.connected_clients.borrow_mut().remove(&client_id);
+        self.mode_info.remove(&client_id);
+        self.connected_clients.remove(&client_id);
         self.client_repaints.remove(&client_id);
         self.mouse_help_text_visible.remove(&client_id);
         self.mouse_last_pane_id.remove(&client_id);
@@ -1350,8 +1346,7 @@ impl Tab {
     ) -> Vec<(ClientId, ModeInfo)> {
         // None => all clients
         let mut client_ids_to_mode_infos = vec![];
-        let clients_to_drain = clients_to_drain
-            .unwrap_or_else(|| self.connected_clients.borrow().iter().copied().collect());
+        let clients_to_drain = clients_to_drain.unwrap_or_else(|| self.connected_clients.to_vec());
         for client_id in clients_to_drain {
             client_ids_to_mode_infos.push(self.drain_single_client(client_id));
         }
@@ -1361,10 +1356,9 @@ impl Tab {
         self.remember_departing_focus(client_id);
         let client_mode_info = self
             .mode_info
-            .borrow_mut()
             .remove(&client_id)
             .unwrap_or_else(|| self.default_mode_info.clone());
-        self.connected_clients.borrow_mut().remove(&client_id);
+        self.connected_clients.remove(&client_id);
         self.client_repaints.remove(&client_id);
         // The client's later mouse events go to its new tab, so the release that would end a
         // drag it started here never arrives.
@@ -1373,13 +1367,13 @@ impl Tab {
         (client_id, client_mode_info)
     }
     pub fn has_no_connected_clients(&self) -> bool {
-        self.connected_clients.borrow().is_empty()
+        self.connected_clients.is_empty()
     }
     /// Whether this tab counts `client_id` among the clients it renders for and routes input
     /// to. The other half of `Screen::active_tab_ids`: a client that names this tab and is not
     /// in here gets no output and no input handling.
     pub fn has_connected_client(&self, client_id: &ClientId) -> bool {
-        self.connected_clients.borrow().contains(client_id)
+        self.connected_clients.contains(client_id)
     }
     pub fn pane_id_is_floating(&self, pane_id: &PaneId) -> bool {
         self.floating_panes.panes_contain(pane_id)
@@ -1634,7 +1628,7 @@ impl Tab {
 
         let focused_pane_ids: HashSet<PaneId> = self
             .connected_clients
-            .borrow()
+            .to_vec()
             .iter()
             .filter_map(|c_id| self.get_active_pane_id(*c_id))
             .collect();
@@ -1869,10 +1863,8 @@ impl Tab {
     /// Note where a leaving client was, if it is the last client here, for the next to join.
     /// Every tab is asked, so one the client is not in keeps what it has.
     pub fn remember_departing_focus(&mut self, client_id: ClientId) {
-        let last_here = {
-            let clients = self.connected_clients.borrow();
-            clients.len() == 1 && clients.contains(&client_id)
-        };
+        let last_here =
+            self.connected_clients.len() == 1 && self.connected_clients.contains(&client_id);
         if last_here {
             self.departed_focus = DepartedFocus {
                 overlay: self.overlay_panes.active_pane_id(client_id),
@@ -2326,8 +2318,7 @@ impl Tab {
     fn update_active_panes_in_pty_thread(&self) -> Result<()> {
         // this is a bit hacky and we should ideally not keep this state in two different places at
         // some point
-        let connected_clients: Vec<ClientId> =
-            { self.connected_clients.borrow().iter().copied().collect() };
+        let connected_clients: Vec<ClientId> = self.connected_clients.to_vec();
         for client_id in connected_clients {
             self.senders
                 .send_to_pty(PtyInstruction::UpdateActivePane(
@@ -3525,9 +3516,8 @@ impl Tab {
         if were_shown {
             let tiled_clients: Vec<_> = self
                 .connected_clients
-                .borrow()
-                .iter()
-                .copied()
+                .to_vec()
+                .into_iter()
                 .filter(|client_id| {
                     self.get_active_pane_id(*client_id)
                         .is_some_and(|pane_id| self.tiled_panes.panes_contain(&pane_id))
@@ -4258,7 +4248,7 @@ impl Tab {
         self.display_area.get()
     }
     pub fn get_client_input_mode(&self, client_id: ClientId) -> Option<InputMode> {
-        self.mode_info.borrow().get(&client_id).map(|m| m.mode)
+        self.mode_info.get(&client_id).map(|m| m.mode)
     }
     pub fn query_mouse_hover_pane_id(&self) -> HashMap<ClientId, PaneId> {
         self.mouse_hover_pane_id.clone()
@@ -4448,8 +4438,7 @@ impl Tab {
         }
 
         // 6. Every client's active pane exists and is selectable.
-        let connected_clients: Vec<ClientId> =
-            self.connected_clients.borrow().iter().copied().collect();
+        let connected_clients: Vec<ClientId> = self.connected_clients.to_vec();
         for client_id in connected_clients {
             if let Some(pane_id) = self.get_active_pane_id(client_id) {
                 let pane = self.get_pane_with_id(pane_id).unwrap_or_else(|| {

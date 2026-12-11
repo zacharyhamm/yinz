@@ -211,7 +211,7 @@ impl Tab {
             self.floating_panes
                 .move_focus(
                     client_id,
-                    &self.connected_clients.borrow().iter().copied().collect(),
+                    &self.connected_clients.to_set(),
                     &Direction::Left,
                 )
                 .with_context(err_context)
@@ -250,7 +250,7 @@ impl Tab {
                 .floating_panes
                 .move_focus(
                     client_id,
-                    &self.connected_clients.borrow().iter().copied().collect(),
+                    &self.connected_clients.to_set(),
                     &Direction::Down,
                 )
                 .with_context(err_context)?;
@@ -294,11 +294,7 @@ impl Tab {
         let moved = if self.floating_panes.panes_are_visible() {
             let moved = self
                 .floating_panes
-                .move_focus(
-                    client_id,
-                    &self.connected_clients.borrow().iter().copied().collect(),
-                    &Direction::Up,
-                )
+                .move_focus(client_id, &self.connected_clients.to_set(), &Direction::Up)
                 .with_context(err_context)?;
             Ok(moved || self.move_focus_within_stack_list(client_id, false, true))
         } else if !self.has_selectable_panes() {
@@ -336,7 +332,7 @@ impl Tab {
             self.floating_panes
                 .move_focus(
                     client_id,
-                    &self.connected_clients.borrow().iter().copied().collect(),
+                    &self.connected_clients.to_set(),
                     &Direction::Right,
                 )
                 .with_context(err_context)

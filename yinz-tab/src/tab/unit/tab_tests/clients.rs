@@ -126,15 +126,12 @@ fn removing_a_client_forgets_its_mode_info() {
     );
     let joining = crate::ClientId::new(2);
     tab.add_client(joining, None).unwrap();
-    assert!(
-        tab.mode_info.borrow().contains_key(&joining),
-        "precondition"
-    );
+    assert!(tab.mode_info.contains_key(&joining), "precondition");
 
     tab.remove_client(joining);
 
     assert!(
-        !tab.mode_info.borrow().contains_key(&joining),
+        !tab.mode_info.contains_key(&joining),
         "a detached client's ModeInfo used to stay in the tab for the session's life"
     );
     assert!(!tab.has_connected_client(&joining));

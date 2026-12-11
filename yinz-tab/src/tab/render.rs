@@ -162,7 +162,7 @@ impl Tab {
             self.pane_tabs.insert(transfer.tabs.info.id, transfer.tabs);
             self.suppressed_panes.extend(transfer.children);
         }
-        let client = self.connected_clients.borrow().iter().next().copied();
+        let client = self.connected_clients.first();
         if let Some(client) = client {
             let pending: Vec<_> = self
                 .get_all_pane_ids()
@@ -473,6 +473,7 @@ impl Tab {
                     &self.mouse_help_text_visible,
                     self.mouse_scroll_resize,
                     &same_worktree_panes,
+                    &self.mode_info,
                 )
                 .with_context(err_context)?;
             self.render_stack_list_headers(output, client_id_override, false)
@@ -531,6 +532,7 @@ impl Tab {
                 self.mouse_scroll_resize,
                 &same_worktree_panes,
                 &stack_list_header_rows,
+                &self.mode_info,
             )?;
         }
         if self.has_floating_panes_to_render() {
@@ -547,6 +549,7 @@ impl Tab {
                 self.mouse_scroll_resize,
                 z_index_offset,
                 &same_worktree_panes,
+                &self.mode_info,
             )?;
         }
         Ok(())
@@ -624,7 +627,7 @@ impl Tab {
     pub(super) fn clients_in_frame(&self, client_id_override: Option<ClientId>) -> Vec<ClientId> {
         match client_id_override {
             Some(client_id) => vec![client_id],
-            None => self.connected_clients.borrow().iter().copied().collect(),
+            None => self.connected_clients.to_vec(),
         }
     }
     fn hide_cursor_and_clear_display_as_needed(
@@ -646,7 +649,7 @@ impl Tab {
             if client_id_override.is_none()
                 || self
                     .connected_clients
-                    .borrow()
+                    .to_vec()
                     .iter()
                     .all(|client| connected_clients.contains(client))
             {

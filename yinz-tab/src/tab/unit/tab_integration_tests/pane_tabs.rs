@@ -1394,7 +1394,7 @@ fn clients_can_return_to_conversation_while_panel_load_is_pending_or_failed() {
                 tab.pane_tab_loaded(info.id, 1, generation, Err("load failed".into()))
                     .unwrap();
             }
-            tab.connected_clients.borrow_mut().insert(other);
+            tab.connected_clients.insert(other);
             tab.focus_pane_with_id(terminal, false, false, other)
                 .unwrap();
             assert_eq!(tab.pane_tabs_info(info.id).unwrap().active, 1);
@@ -1432,7 +1432,7 @@ fn terminal_and_panel_tabs_retain_terminal_through_switch_transfer_and_close() {
         before - 1
     );
     let other = ClientId::new(2);
-    tab.connected_clients.borrow_mut().insert(other);
+    tab.connected_clients.insert(other);
     tab.focus_pane_with_id(terminal, false, false, other)
         .unwrap();
     tab.select_pane_tab(info.id, 1, client).unwrap();
@@ -1441,7 +1441,7 @@ fn terminal_and_panel_tabs_retain_terminal_through_switch_transfer_and_close() {
         0,
         "another client owns Conversation"
     );
-    tab.connected_clients.borrow_mut().remove(&other);
+    tab.connected_clients.remove(&other);
     tab.select_pane_tab(info.id, 1, client).unwrap();
     let generation = receiver
         .try_iter()
@@ -1584,7 +1584,7 @@ fn panel_dismissal_preserves_another_clients_panel_during_tiled_navigation() {
             None,
         )
         .unwrap();
-        tab.connected_clients.borrow_mut().insert(other);
+        tab.connected_clients.insert(other);
         let panel = add_agents_panel(&mut tab, companion_active, other);
         assert_eq!(tab.get_active_pane_id(client), Some(tiled));
         assert_eq!(tab.get_active_pane_id(other), Some(panel));
@@ -1615,7 +1615,7 @@ fn panel_dismissal_finishes_when_floating_panes_are_hidden_closed_or_extracted()
             tab.focus_pane_with_id(floating, false, false, client)
                 .unwrap();
             let unrelated = PaneId::Plugin(PluginId::new(101));
-            tab.connected_clients.borrow_mut().insert(other);
+            tab.connected_clients.insert(other);
             tab.new_pane(
                 unrelated,
                 None,
@@ -1748,7 +1748,7 @@ fn panel_dismissal_waits_for_the_last_client_on_any_container_member() {
                 } else {
                     panel
                 };
-                tab.connected_clients.borrow_mut().insert(other);
+                tab.connected_clients.insert(other);
                 tab.focus_pane_with_id(protected, true, false, other)
                     .unwrap();
                 assert_eq!(tab.get_active_pane_id(client), Some(panel));
@@ -1812,7 +1812,7 @@ fn panel_dismissal_ignores_another_clients_unrelated_overlay_focus() {
         let tiled = PaneId::Terminal(TerminalId::new(1));
         let panel = add_agents_panel(&mut tab, companion_active, client);
         let unrelated = PaneId::Plugin(PluginId::new(101));
-        tab.connected_clients.borrow_mut().insert(other);
+        tab.connected_clients.insert(other);
         tab.new_pane(
             unrelated,
             None,

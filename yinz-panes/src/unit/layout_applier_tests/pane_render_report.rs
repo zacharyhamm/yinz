@@ -44,7 +44,7 @@ fn geom(x: usize, cols: usize) -> PaneGeom {
 }
 
 struct Managers {
-    clients: Rc<RefCell<HashSet<ClientId>>>,
+    clients: TabClientSet,
     tiled: TiledPanes,
     floating: FloatingPanes,
     overlays: OverlayPanes,
@@ -62,13 +62,15 @@ impl Managers {
             rows: size.rows,
             cols: size.cols,
         }));
-        let clients = Rc::new(RefCell::new(HashSet::from(CLIENTS)));
+        let mut clients = TabClientSet::new(None);
+        for client in CLIENTS {
+            clients.insert(client);
+        }
         let mut in_app = AttachedClients::default();
         for client in CLIENTS {
             in_app.insert(client);
         }
         let in_app = Rc::new(RefCell::new(in_app));
-        let mode_info = Rc::new(RefCell::new(HashMap::new()));
         let cell_size = Rc::new(RefCell::new(None));
         let covers_ui = Rc::new(Cell::new(false));
         let senders = ThreadSenders::default().silently_fail_on_send();
@@ -77,9 +79,8 @@ impl Managers {
         let context = PaneManagerContext {
             display_area,
             viewport,
-            connected_clients: clients.clone(),
+            connected_clients: clients.view(),
             connected_clients_in_app: in_app,
-            mode_info,
             character_cell_size: cell_size,
             default_mode_info: ModeInfo::default(),
             style: Style::default(),
@@ -90,7 +91,6 @@ impl Managers {
         let mut tiled = TiledPanes::new(
             context.clone(),
             Rc::new(Cell::new(false)),
-            Rc::new(RefCell::new(HashMap::new())),
             covers_ui.clone(),
             PaneFrameStyle::Full,
             os_api.box_clone(),
@@ -114,10 +114,9 @@ impl Managers {
         let (floater, floater_pane) = terminal(3, geom(10, 30));
         floating.add_pane(floater, floater_pane);
 
-        // The overlays have their own mode-info and cell-size cells and are not mirrored.
+        // The overlays have their own cell-size cell and are not mirrored.
         let mut overlays = OverlayPanes::new(
             PaneManagerContext {
-                mode_info: Rc::new(RefCell::new(HashMap::new())),
                 character_cell_size: Rc::new(RefCell::new(None)),
                 session_is_mirrored: false,
                 ..context
@@ -163,6 +162,7 @@ impl Managers {
                 &help,
                 false,
                 &worktree,
+                &HashMap::new(),
             )
             .unwrap();
         self.floating
@@ -174,6 +174,7 @@ impl Managers {
                 &help,
                 false,
                 &worktree,
+                &HashMap::new(),
                 &HashMap::new(),
             )
             .unwrap();
@@ -187,6 +188,7 @@ impl Managers {
                 false,
                 0,
                 &worktree,
+                &HashMap::new(),
             )
             .unwrap();
         PANE_CONTENTS_READS.get()
@@ -241,7 +243,9 @@ fn pane_render_report_reads_no_pane_contents_unless_collected() {
 #[test]
 fn pane_render_report_reads_no_pane_contents_on_a_tab_without_clients() {
     let mut managers = Managers::new();
-    managers.clients.borrow_mut().clear();
+    for client in CLIENTS {
+        managers.clients.remove(&client);
+    }
     let mut output = output_for_clients();
     output.set_collect_pane_render_report(true);
     assert_eq!(

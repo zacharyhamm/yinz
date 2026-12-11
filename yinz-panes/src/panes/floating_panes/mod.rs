@@ -1,5 +1,5 @@
 pub mod floating_pane_grid;
-use yinz_types::data::PaneInfo;
+use yinz_types::data::{ModeInfo, PaneInfo};
 use yinz_types::geometry::{Direction, FloatingPaneCoordinates, ResizeStrategy};
 use yinz_types::position::Position;
 
@@ -53,6 +53,7 @@ pub struct FloatingPanes {
     // initial_position,
     // last_position)
     window_title: Option<String>,
+    /// Written by the tab's `TiledPanes` when a fullscreen pane covers the ui; read here only.
     fullscreen_covers_ui: Rc<Cell<bool>>,
     fullscreen_pane_id: Option<PaneId>,
     floating_fullscreen_covers_ui: bool,
@@ -426,10 +427,10 @@ impl FloatingPanes {
         self.show_panes = should_show_floating_panes;
         if should_show_floating_panes {
             self.active_panes
-                .focus_all_panes(&self.panes, &self.context.connected_clients.borrow());
+                .focus_all_panes(&self.panes, &self.context.connected_clients.to_set());
         } else {
             self.active_panes
-                .unfocus_all_panes(&self.panes, &self.context.connected_clients.borrow());
+                .unfocus_all_panes(&self.panes, &self.context.connected_clients.to_set());
         }
     }
     /// Which clients have this pane focused. Needed when a pane leaves this collection for
@@ -663,17 +664,12 @@ impl FloatingPanes {
         mouse_scroll_resize: bool,
         same_worktree_panes: &HashMap<ClientId, HashSet<PaneId>>,
         stack_list_header_rows: &HashMap<PaneId, usize>,
+        client_modes: &HashMap<ClientId, ModeInfo>,
     ) -> Result<()> {
         let err_context = || "failed to render output";
         let connected_clients: Vec<ClientId> = match client_id_override {
             Some(client_id) => vec![client_id],
-            None => self
-                .context
-                .connected_clients
-                .borrow()
-                .iter()
-                .copied()
-                .collect(),
+            None => self.context.connected_clients.to_vec(),
         };
         let active_panes = if self.all_panes_are_visible() {
             self.active_panes.clone_active_panes()
@@ -740,7 +736,7 @@ impl FloatingPanes {
                 .map(|index| index + 1);
             let mut active_panes = active_panes.clone();
             let multiplayer = self.context.connected_clients_in_app.borrow().snapshot();
-            active_panes.retain(|c_id, _| self.context.connected_clients.borrow().contains(c_id));
+            active_panes.retain(|c_id, _| self.context.connected_clients.contains(c_id));
             let pane_is_selectable = pane.selectable();
             let show_help_text = active_panes.iter().any(|(client_id, pane_id)| {
                 pane_id == &pane.pid() && help_text_visible.get(client_id).copied().unwrap_or(false)
@@ -790,8 +786,7 @@ impl FloatingPanes {
                         .get(client_id)
                         .is_some_and(|panes| panes.contains(kind)),
                 );
-                let mode_info = self.context.mode_info.borrow();
-                let client_mode_info = mode_info
+                let client_mode_info = client_modes
                     .get(client_id)
                     .unwrap_or(&self.context.default_mode_info);
                 let client_mode = client_mode_info.mode;
@@ -1492,13 +1487,7 @@ impl FloatingPanes {
         if !self.pane_is_selectable(&pane_id) {
             return;
         }
-        let connected_clients: Vec<ClientId> = self
-            .context
-            .connected_clients
-            .borrow()
-            .iter()
-            .copied()
-            .collect();
+        let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
         for client_id in connected_clients {
             self.active_panes.insert(client_id, pane_id, &self.panes);
         }
@@ -1674,7 +1663,7 @@ impl FloatingPanes {
     }
     pub fn focus_pane_for_joining_client(&mut self, client_id: ClientId) {
         let focused_by_others = {
-            let connected_clients = self.context.connected_clients.borrow();
+            let connected_clients = &self.context.connected_clients;
             self.active_panes
                 .iter()
                 .filter(|(id, _)| **id != client_id && connected_clients.contains(id))
@@ -1873,7 +1862,7 @@ impl FloatingPanes {
     }
     pub fn reapply_pane_focus(&mut self) {
         let focused_by_connected_client = {
-            let connected_clients = self.context.connected_clients.borrow();
+            let connected_clients = &self.context.connected_clients;
             self.active_panes
                 .iter()
                 .filter(|(id, _)| connected_clients.contains(id))

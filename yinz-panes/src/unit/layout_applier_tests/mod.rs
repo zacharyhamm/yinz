@@ -2,7 +2,7 @@ use crate::layout_applier::LayoutApplier;
 use crate::os_input_output::AsyncReader;
 use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
-use crate::panes::{FloatingPanes, PaneManagerContext, TiledPanes};
+use crate::panes::{FloatingPanes, PaneManagerContext, TabClientSet, TiledPanes};
 use crate::panes::{LinkHandler, PaneId};
 use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
@@ -187,10 +187,8 @@ fn create_layout_applier_fixtures(
     let os_api = Box::new(FakeInputOutput {});
 
     // Create TiledPanes
-    let connected_clients_set = Rc::new(RefCell::new(HashSet::from([client_id])));
-    let mode_info = Rc::new(RefCell::new(HashMap::new()));
+    let connected_clients_set = TabClientSet::new(Some(client_id));
     let stacked_resize = Rc::new(Cell::new(false));
-    let reserved_top_rows = Rc::new(RefCell::new(HashMap::new()));
     let fullscreen_covers_ui = Rc::new(Cell::new(false));
     let session_is_mirrored = true;
     let draw_pane_frames = PaneFrameStyle::Full;
@@ -199,9 +197,8 @@ fn create_layout_applier_fixtures(
     let manager_context = PaneManagerContext {
         display_area: display_area.clone(),
         viewport: viewport.clone(),
-        connected_clients: connected_clients_set,
+        connected_clients: connected_clients_set.view(),
         connected_clients_in_app: connected_clients.clone(),
-        mode_info,
         character_cell_size: character_cell_size.clone(),
         default_mode_info,
         style,
@@ -212,7 +209,6 @@ fn create_layout_applier_fixtures(
     let tiled_panes = TiledPanes::new(
         manager_context.clone(),
         stacked_resize,
-        reserved_top_rows,
         fullscreen_covers_ui.clone(),
         draw_pane_frames,
         os_api.box_clone(),
@@ -318,10 +314,8 @@ fn create_layout_applier_fixtures_with_receivers(
     let os_api = Box::new(FakeInputOutput {});
 
     // Create TiledPanes
-    let connected_clients_set = Rc::new(RefCell::new(HashSet::from([client_id])));
-    let mode_info = Rc::new(RefCell::new(HashMap::new()));
+    let connected_clients_set = TabClientSet::new(Some(client_id));
     let stacked_resize = Rc::new(Cell::new(false));
-    let reserved_top_rows = Rc::new(RefCell::new(HashMap::new()));
     let fullscreen_covers_ui = Rc::new(Cell::new(false));
     let session_is_mirrored = true;
     let draw_pane_frames = PaneFrameStyle::Full;
@@ -330,9 +324,8 @@ fn create_layout_applier_fixtures_with_receivers(
     let manager_context = PaneManagerContext {
         display_area: display_area.clone(),
         viewport: viewport.clone(),
-        connected_clients: connected_clients_set,
+        connected_clients: connected_clients_set.view(),
         connected_clients_in_app: connected_clients.clone(),
-        mode_info,
         character_cell_size: character_cell_size.clone(),
         default_mode_info,
         style,
@@ -343,7 +336,6 @@ fn create_layout_applier_fixtures_with_receivers(
     let tiled_panes = TiledPanes::new(
         manager_context.clone(),
         stacked_resize,
-        reserved_top_rows,
         fullscreen_covers_ui.clone(),
         draw_pane_frames,
         os_api.box_clone(),

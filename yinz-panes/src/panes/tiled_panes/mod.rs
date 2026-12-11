@@ -37,7 +37,7 @@ use yinz_types::{
     pane_size::{Constraint, Offset, PaneGeom, Size, Viewport},
 };
 use {
-    yinz_types::data::PaneInfo, yinz_types::input::command::RunCommand,
+    yinz_types::data::ModeInfo, yinz_types::data::PaneInfo, yinz_types::input::command::RunCommand,
     yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
     yinz_types::input::options::PaneFrameStyle,
 };
@@ -115,11 +115,15 @@ pub struct TiledPanes {
     panes: BTreeMap<PaneId, Box<dyn Pane>>,
     context: PaneManagerContext,
     stacked_resize: Rc<Cell<bool>>,
-    reserved_top_rows: Rc<RefCell<HashMap<PaneId, usize>>>,
+    /// Rows above each visible stack-list member that its stack-list header takes. The tab
+    /// decides them; only this collection reads them, in its frames and render.
+    reserved_top_rows: HashMap<PaneId, usize>,
     active_panes: ActivePanes,
     pane_frame_style: PaneFrameStyle,
     panes_to_hide: HashSet<PaneId>,
     fullscreen_is_active: Option<PaneId>,
+    /// Written here, read by the tab's `FloatingPanes` to keep floating panes off a
+    /// fullscreen pane that covers the ui.
     fullscreen_covers_ui: Rc<Cell<bool>>,
     window_title: Option<String>,
     client_id_to_boundaries: HashMap<ClientId, Boundaries>,
@@ -149,7 +153,6 @@ impl TiledPanes {
     pub fn new(
         context: PaneManagerContext,
         stacked_resize: Rc<Cell<bool>>,
-        reserved_top_rows: Rc<RefCell<HashMap<PaneId, usize>>>,
         fullscreen_covers_ui: Rc<Cell<bool>>,
         pane_frame_style: PaneFrameStyle,
         os_api: Box<dyn ServerOsApi>,
@@ -158,7 +161,7 @@ impl TiledPanes {
             panes: BTreeMap::new(),
             context,
             stacked_resize,
-            reserved_top_rows,
+            reserved_top_rows: HashMap::new(),
             active_panes: ActivePanes::new(&os_api),
             pane_frame_style,
             panes_to_hide: HashSet::new(),
@@ -362,13 +365,10 @@ impl TiledPanes {
         let context = PaneManagerContext {
             display_area: Rc::new(Cell::new(self.context.display_area.get())),
             viewport: Rc::new(Cell::new(self.context.viewport.get())),
-            connected_clients: Rc::new(RefCell::new(
-                self.context.connected_clients.borrow().clone(),
-            )),
+            connected_clients: self.context.connected_clients.detached(),
             connected_clients_in_app: Rc::new(RefCell::new(
                 self.context.connected_clients_in_app.borrow().clone(),
             )),
-            mode_info: Rc::new(RefCell::new(self.context.mode_info.borrow().clone())),
             character_cell_size: self.context.character_cell_size.clone(),
             default_mode_info: self.context.default_mode_info.clone(),
             style: self.context.style,
@@ -379,13 +379,13 @@ impl TiledPanes {
         let mut scratch = Self::new(
             context,
             self.stacked_resize.clone(),
-            Rc::new(RefCell::new(self.reserved_top_rows.borrow().clone())),
             Rc::new(Cell::new(self.fullscreen_covers_ui.get())),
             self.pane_frame_style,
             os_api,
         );
         scratch.panes = panes;
         scratch.active_panes = self.active_panes.clone();
+        scratch.reserved_top_rows = self.reserved_top_rows.clone();
         scratch
     }
 
@@ -980,7 +980,7 @@ impl TiledPanes {
         let reserved_top_rows = if self.fullscreen_is_active.is_some() {
             HashMap::new()
         } else {
-            self.reserved_top_rows.borrow().clone()
+            self.reserved_top_rows.clone()
         };
         FrameContext {
             draws_full_frames,
@@ -1248,13 +1248,7 @@ impl TiledPanes {
         }
     }
     pub fn focus_pane_for_all_clients(&mut self, pane_id: PaneId) {
-        let connected_clients: Vec<ClientId> = self
-            .context
-            .connected_clients
-            .borrow()
-            .iter()
-            .copied()
-            .collect();
+        let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
         for client_id in connected_clients {
             if self
                 .panes
@@ -1283,13 +1277,7 @@ impl TiledPanes {
         }
     }
     pub fn focus_pane_for_all_clients_in_stack(&mut self, pane_id: PaneId, stack_id: usize) {
-        let connected_clients: Vec<ClientId> = self
-            .context
-            .connected_clients
-            .borrow()
-            .iter()
-            .copied()
-            .collect();
+        let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
         let pane_ids_in_stack = {
             StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
                 .pane_ids_in_stack(stack_id)
@@ -1318,13 +1306,7 @@ impl TiledPanes {
         self.reapply_pane_frames();
     }
     pub fn reapply_pane_focus(&mut self) {
-        let connected_clients: Vec<ClientId> = self
-            .context
-            .connected_clients
-            .borrow()
-            .iter()
-            .copied()
-            .collect();
+        let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
         let mut stack_ids_to_pane_ids_to_expand = vec![];
         for client_id in connected_clients {
             match &self.active_panes.get(&client_id).copied() {
@@ -1369,13 +1351,7 @@ impl TiledPanes {
             .expand_pane(&pane_id)
         {
             Ok(all_panes_in_stack) => {
-                let connected_clients: Vec<ClientId> = self
-                    .context
-                    .connected_clients
-                    .borrow()
-                    .iter()
-                    .copied()
-                    .collect();
+                let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
                 for client_id in connected_clients {
                     if let Some(focused_pane_id_for_client) =
                         self.active_panes.get(&client_id).copied()
@@ -1432,13 +1408,7 @@ impl TiledPanes {
         self.active_panes.insert(client_id, pane_id, &self.panes);
         if self.context.session_is_mirrored {
             // move all clients
-            let connected_clients: Vec<ClientId> = self
-                .context
-                .connected_clients
-                .borrow()
-                .iter()
-                .copied()
-                .collect();
+            let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
             for client_id in connected_clients {
                 self.active_panes.insert(client_id, pane_id, &self.panes);
             }
@@ -1488,13 +1458,27 @@ impl TiledPanes {
         self.active_panes.clear(&self.panes);
         self.reset_boundaries();
     }
+    /// Reserve `rows` above `pane_id` for its stack-list header. Only records the rows: the
+    /// caller reapplies frames when it is ready to.
+    pub fn set_reserved_top_rows(&mut self, pane_id: PaneId, rows: usize) {
+        self.reserved_top_rows.insert(pane_id, rows);
+    }
+    /// Release the rows reserved above `pane_id`, if any. Only records the change.
+    pub fn clear_reserved_top_rows(&mut self, pane_id: &PaneId) {
+        self.reserved_top_rows.remove(pane_id);
+    }
+    /// Carry the rows reserved above `old` over to `new`, for a pane whose id changed. Only
+    /// records the change.
+    pub fn move_reserved_top_rows(&mut self, old: &PaneId, new: PaneId) {
+        if let Some(rows) = self.reserved_top_rows.remove(old) {
+            self.reserved_top_rows.insert(new, rows);
+        }
+    }
     pub fn first_active_pane_id(&self) -> Option<PaneId> {
         self.context
             .connected_clients
-            .borrow()
-            .iter()
-            .next()
-            .and_then(|first_client_id| self.active_panes.get(first_client_id).copied())
+            .first()
+            .and_then(|first_client_id| self.active_panes.get(&first_client_id).copied())
     }
     pub fn focused_pane_id(&self, client_id: ClientId) -> Option<PaneId> {
         self.active_panes.get(&client_id).copied()
@@ -1562,18 +1546,13 @@ impl TiledPanes {
         help_text_visible: &HashMap<ClientId, bool>,
         mouse_scroll_resize: bool,
         same_worktree_panes: &HashMap<ClientId, HashSet<PaneId>>,
+        client_modes: &HashMap<ClientId, ModeInfo>,
     ) -> Result<()> {
         let err_context = || "failed to render tiled panes";
 
         let connected_clients: Vec<ClientId> = match client_id_override {
             Some(client_id) => vec![client_id],
-            None => self
-                .context
-                .connected_clients
-                .borrow()
-                .iter()
-                .copied()
-                .collect(),
+            None => self.context.connected_clients.to_vec(),
         };
         let multiplayer = self.context.connected_clients_in_app.borrow().snapshot();
         let boundary_viewport = self.boundary_viewport();
@@ -1584,7 +1563,7 @@ impl TiledPanes {
             self.active_panes
                 .iter()
                 .filter(|(client_id, _)| {
-                    self.context.connected_clients.borrow().contains(client_id)
+                    self.context.connected_clients.contains(client_id)
                         || client_id_override == Some(**client_id)
                 })
                 .map(|(client_id, pane_id)| (*client_id, *pane_id))
@@ -1641,7 +1620,10 @@ impl TiledPanes {
                 let reserved_rows_for_pane = if self.fullscreen_is_active.is_some() {
                     0
                 } else {
-                    { self.reserved_top_rows.borrow().get(&pane.pid()).copied() }.unwrap_or(0)
+                    self.reserved_top_rows
+                        .get(&pane.pid())
+                        .copied()
+                        .unwrap_or(0)
                 };
                 let visible_member_frame_override = if reserved_rows_for_pane > 0 {
                     let mut geom = pane.render_geom();
@@ -1681,8 +1663,7 @@ impl TiledPanes {
                             .get(client_id)
                             .is_some_and(|panes| panes.contains(kind)),
                     );
-                    let mode_info = self.context.mode_info.borrow();
-                    let client_mode_info = mode_info
+                    let client_mode_info = client_modes
                         .get(client_id)
                         .unwrap_or(&self.context.default_mode_info);
                     let client_mode = client_mode_info.mode;
@@ -3388,11 +3369,11 @@ impl TiledPanes {
     }
     pub fn unfocus_all_panes(&mut self) {
         self.active_panes
-            .unfocus_all_panes(&self.panes, &self.context.connected_clients.borrow());
+            .unfocus_all_panes(&self.panes, &self.context.connected_clients.to_set());
     }
     pub fn focus_all_panes(&mut self) {
         self.active_panes
-            .focus_all_panes(&self.panes, &self.context.connected_clients.borrow());
+            .focus_all_panes(&self.panes, &self.context.connected_clients.to_set());
     }
     pub fn drain(&mut self) -> BTreeMap<PaneId, Box<dyn Pane>> {
         self.unset_fullscreen();
@@ -3488,7 +3469,7 @@ impl TiledPanes {
             .new_stack(root_pane_id, pane_count_in_stack)
     }
     fn is_connected(&self, client_id: &ClientId) -> bool {
-        self.context.connected_clients.borrow().contains(client_id)
+        self.context.connected_clients.contains(client_id)
     }
     pub fn stacked_pane_ids_under_and_over_flexible_panes(
         &mut self,

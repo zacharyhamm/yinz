@@ -258,7 +258,7 @@ impl Tab {
                 .tabs
                 .get(info.active)
                 .is_some_and(|slot| slot.terminal_id.is_some())
-            && self.connected_clients.borrow().iter().any(|other| {
+            && self.connected_clients.to_vec().iter().any(|other| {
                 *other != client && self.get_active_pane_id(*other) == Some(info.pane_id)
             })
         {

@@ -3,7 +3,7 @@ use super::*;
 impl Tab {
     pub fn update_tab_groups(&mut self, enabled: bool) -> Result<()> {
         self.default_mode_info.tab_groups = Some(enabled);
-        for mode in self.mode_info.borrow_mut().values_mut() {
+        for mode in self.mode_info.values_mut() {
             mode.tab_groups = Some(enabled);
         }
         self.sync_tab_bar_height()

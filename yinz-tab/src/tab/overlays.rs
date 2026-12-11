@@ -191,7 +191,7 @@ impl Tab {
             .any(|id| !self.pane_is_overlay(*id) && !self.suppressed_panes.contains_key(id));
         let focused: Vec<_> = self
             .connected_clients
-            .borrow()
+            .to_vec()
             .iter()
             .filter_map(|client| {
                 self.get_active_pane_id(*client)
@@ -377,7 +377,7 @@ impl Tab {
             return false;
         }
         let groups = self.current_pane_group.borrow().clone_inner();
-        let clients = self.connected_clients.borrow();
+        let clients = self.connected_clients.to_vec();
         // Group colors take precedence over overrides in both frames and shared boundaries.
         let frame_can_pulse = clients
             .iter()
@@ -523,14 +523,12 @@ impl Tab {
             }
         }
         self.connected_clients
-            .borrow()
-            .iter()
-            .copied()
+            .to_vec()
+            .into_iter()
             .chain(client_id_override)
             .any(|client_id| {
                 let mode = self
                     .mode_info
-                    .borrow()
                     .get(&client_id)
                     .unwrap_or(&self.default_mode_info)
                     .mode;
@@ -697,9 +695,8 @@ impl Tab {
             let titles = self.pane_tab_title_presentations(&info);
             let visible = self
                 .connected_clients
-                .borrow()
-                .iter()
-                .copied()
+                .to_vec()
+                .into_iter()
                 .chain(client_id_override)
                 .any(|client| {
                     yinz_panes::pane_tabs::bar_cells_with_titles(

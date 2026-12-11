@@ -12,6 +12,7 @@ use yinz_types::{
     pane_size::{Offset, PaneGeom, Size, Viewport},
 };
 use {
+    yinz_types::data::ModeInfo,
     yinz_types::data::OverlayKind,
     yinz_types::data::OverlayPlacement,
     yinz_types::data::PaneInfo,
@@ -456,10 +457,10 @@ impl OverlayPanes {
         // the new tab's pane keeps them. A break or a tab close done while the client is still
         // here keeps its focus, and an explicit focus once the container lands wins either way.
         let arrival_focus = {
-            let connected_clients = self.context.connected_clients.borrow();
+            let connected_clients = &self.context.connected_clients;
             self.active_panes
                 .iter()
-                .filter(|(client, id)| members.contains(id) && connected_clients.contains(*client))
+                .filter(|(client, id)| members.contains(id) && connected_clients.contains(client))
                 .map(|(client, id)| (*client, *id))
                 .collect()
         };
@@ -919,13 +920,7 @@ impl OverlayPanes {
         if !self.may_be_focused(&pane_id) {
             return;
         }
-        let connected_clients: Vec<ClientId> = self
-            .context
-            .connected_clients
-            .borrow()
-            .iter()
-            .copied()
-            .collect();
+        let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
         for client_id in connected_clients {
             self.note_modal_return(client_id, self.active_pane_id(client_id), pane_id);
             self.active_panes.insert(client_id, pane_id, &self.panes);
@@ -1818,18 +1813,13 @@ impl OverlayPanes {
         mouse_scroll_resize: bool,
         z_index_offset: usize,
         same_worktree_panes: &HashMap<ClientId, HashSet<PaneId>>,
+        client_modes: &HashMap<ClientId, ModeInfo>,
     ) -> Result<()> {
         let err_context = || "failed to render overlays";
 
         let connected_clients: Vec<ClientId> = match client_id_override {
             Some(client_id) => vec![client_id],
-            None => self
-                .context
-                .connected_clients
-                .borrow()
-                .iter()
-                .copied()
-                .collect(),
+            None => self.context.connected_clients.to_vec(),
         };
 
         let mut active_panes = self.active_panes.clone_active_panes();
@@ -1859,15 +1849,14 @@ impl OverlayPanes {
         let session_is_mirrored = self.context.session_is_mirrored;
         let dimmed_clients = self.context.dimmed_clients.clone();
         let default_mode_info = self.context.default_mode_info.clone();
-        let client_modes: HashMap<ClientId, _> = connected_clients
+        let rendered_modes: HashMap<ClientId, _> = connected_clients
             .iter()
             .map(|client_id| {
-                let mode_info = self.context.mode_info.borrow();
-                let mode = mode_info.get(client_id).unwrap_or(&default_mode_info);
+                let mode = client_modes.get(client_id).unwrap_or(&default_mode_info);
                 (*client_id, (mode.mode, mode.session_name.clone()))
             })
             .collect();
-        active_panes.retain(|c_id, _| self.context.connected_clients.borrow().contains(c_id));
+        active_panes.retain(|c_id, _| self.context.connected_clients.contains(c_id));
 
         let fullscreen: HashSet<PaneId> = self.fullscreen_pane_ids().into_iter().collect();
         for container_id in self.visible_containers() {
@@ -1934,7 +1923,7 @@ impl OverlayPanes {
                             .get(client_id)
                             .is_some_and(|panes| panes.contains(&pane_id)),
                     );
-                    let (client_mode, session_name) = client_modes
+                    let (client_mode, session_name) = rendered_modes
                         .get(client_id)
                         .map(|(mode, session)| (*mode, session.as_ref()))
                         .unwrap_or((

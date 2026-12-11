@@ -11,6 +11,7 @@ pub mod overlay_panes;
 mod pane_environment;
 mod pane_update;
 mod plugin_pane;
+mod tab_clients;
 pub mod terminal_pane;
 mod tiled_panes;
 
@@ -27,6 +28,7 @@ pub use pane_update::{PaneCollection, PaneUpdate};
 pub use plugin_pane::*;
 pub use selection::Selection;
 pub use sixel::*;
+pub use tab_clients::*;
 pub use terminal_character::*;
 pub use terminal_pane::*;
 pub use tiled_panes::*;

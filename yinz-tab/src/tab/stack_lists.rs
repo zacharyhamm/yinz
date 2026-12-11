@@ -255,9 +255,8 @@ impl Tab {
         if member_count <= 1 {
             self.dissolve_stack_list(stack_list_id);
         } else {
-            self.reserved_top_rows
-                .borrow_mut()
-                .insert(visible, member_count + 1);
+            self.tiled_panes
+                .set_reserved_top_rows(visible, member_count + 1);
             self.tiled_panes.reapply_pane_frames();
             self.resize_stack_list_hidden_members(stack_list_id);
         }
@@ -323,7 +322,7 @@ impl Tab {
         if let Some(list) = self.stack_lists.get_mut(&stack_list_id) {
             list.visible = target_member;
         }
-        self.reserved_top_rows.borrow_mut().remove(&current_visible);
+        self.tiled_panes.clear_reserved_top_rows(&current_visible);
         if let Some(client_id) = client_id {
             if self.floating_panes.panes_contain(&target_member) {
                 self.floating_panes.focus_pane(target_member, client_id);
@@ -415,7 +414,7 @@ impl Tab {
                 Some(target) => target,
                 None => {
                     self.dissolve_stack_list(stack_list_id);
-                    self.reserved_top_rows.borrow_mut().remove(&id);
+                    self.tiled_panes.clear_reserved_top_rows(&id);
                     return StackListRemoval::DissolvedInPlace;
                 },
             };
@@ -438,7 +437,7 @@ impl Tab {
                 self.replace_visible_tiled_list_member(id, target_box)
             };
             self.stack_list_of_member.remove(&id);
-            self.reserved_top_rows.borrow_mut().remove(&id);
+            self.tiled_panes.clear_reserved_top_rows(&id);
             if let Some(list) = self.stack_lists.get_mut(&stack_list_id) {
                 list.members.retain(|m| *m != id);
                 list.visible = promote_target;
@@ -457,7 +456,7 @@ impl Tab {
                 suppressed.restored_by = None;
             }
             self.stack_list_of_member.remove(&id);
-            self.reserved_top_rows.borrow_mut().remove(&id);
+            self.tiled_panes.clear_reserved_top_rows(&id);
             if let Some(substitute_member) = substitute_member {
                 self.stack_list_of_member
                     .insert(substitute_member, stack_list_id);
@@ -497,12 +496,7 @@ impl Tab {
                 swapped_visible_member = true;
             }
         }
-        {
-            let mut reserved = self.reserved_top_rows.borrow_mut();
-            if let Some(reserved_rows) = reserved.remove(&old_id) {
-                reserved.insert(new_id, reserved_rows);
-            }
-        }
+        self.tiled_panes.move_reserved_top_rows(&old_id, new_id);
         if swapped_visible_member {
             self.refresh_or_dissolve_stack_list(stack_list_id);
             self.set_force_render();
@@ -526,10 +520,9 @@ impl Tab {
         members: &[PaneId],
     ) {
         self.stack_lists.remove(&stack_list_id);
-        let mut reserved = self.reserved_top_rows.borrow_mut();
         for member in members {
             self.stack_list_of_member.remove(member);
-            reserved.remove(member);
+            self.tiled_panes.clear_reserved_top_rows(member);
         }
     }
     fn degroupify(&mut self, stack_list_id: StackListId) {
@@ -802,9 +795,8 @@ impl Tab {
         // Limit output recipients above, but retain everyone's focus in the header state.
         let active_panes: HashMap<ClientId, PaneId> = self
             .connected_clients
-            .borrow()
-            .iter()
-            .copied()
+            .to_vec()
+            .into_iter()
             .chain(client_id_override)
             .filter_map(|c| {
                 let pane = if floating {
@@ -816,7 +808,7 @@ impl Tab {
             })
             .collect();
         let client_modes: Vec<(ClientId, InputMode)> = {
-            let mode_info = self.mode_info.borrow();
+            let mode_info = &self.mode_info;
             connected_clients
                 .iter()
                 .map(|c| {
