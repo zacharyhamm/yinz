@@ -117,9 +117,10 @@ A failed reservation for a callback reply leaves the body unread, so the child
 retires before reading another `Call`. The parent transport migration is
 tracked in #526.
 
-The opt-in `yinz_plugin_protocol::supervisor` module (#512) owns the direct
-child and its original process group on Linux and macOS. It spawns a supplied
-command and hands three owned nonblocking pipes to the caller. It confirms exit
+On Linux and macOS, enable the `process-supervisor` Cargo feature on
+`yinz-plugin-protocol` to use its `supervisor` module (#512). The module owns
+the direct child and its original process group, spawns a supplied command and
+hands three owned nonblocking pipes to the caller. It confirms exit
 without reaping, makes the final saved-group signal attempt while the child
 identity is still reserved, then reaps. Setup failures preserve the initiating
 error and provide a cleanup retry owner when needed. Steel adopts the owner in

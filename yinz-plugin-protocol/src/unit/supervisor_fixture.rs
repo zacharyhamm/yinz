@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 pub(super) const EXIT: i32 = 37;
 pub(super) const FALLBACK_EXIT: i32 = 93;
-pub(super) const READY: &str = "printf '%s\\n' \"$$\" >&9 || exit 94";
+pub(super) const READY: &str = "printf '%s\\n' \"$$\" >&\"$YINZ_TEST_RUNNER_READY_FD\" || exit 94";
 pub(super) const GATE_LOOP: &str = r#"
-while IFS= read -r request <&8; do
+while IFS= read -r request <&"$YINZ_TEST_RUNNER_CONTROL_FD"; do
     case "$request" in
-        ping) printf 'pong\n' >&9 || exit 94 ;;
+        ping) printf 'pong\n' >&"$YINZ_TEST_RUNNER_READY_FD" || exit 94 ;;
         exit) exit 37 ;;
         *) exit 94 ;;
     esac
@@ -506,19 +506,20 @@ struct Gates {
 
 impl Gates {
     fn arm(command: &mut Command, deadline: Instant) -> Self {
-        const CONTROL: RawFd = 8;
-        const READY: RawFd = 9;
         let (child_control, control) = io::pipe().unwrap();
         let (ready, child_ready) = io::pipe().unwrap();
-        // Use high CLOEXEC descriptors so dup2 cannot clobber either source.
-        let sources = (
+        let child_fds = (
             duplicate_high(&child_control).unwrap(),
             duplicate_high(&child_ready).unwrap(),
         );
-        let control_src = sources.0.as_raw_fd();
-        let ready_src = sources.1.as_raw_fd();
-        // The Gates own both source descriptors until spawn returns. The hook
-        // only uses async-signal-safe operations and opens exactly the child ends.
+        let control_fd = child_fds.0.as_raw_fd();
+        let ready_fd = child_fds.1.as_raw_fd();
+        command
+            .env("YINZ_TEST_RUNNER_CONTROL_FD", control_fd.to_string())
+            .env("YINZ_TEST_RUNNER_READY_FD", ready_fd.to_string());
+        // Gates reserve both descriptors until spawn returns. Clearing
+        // CLOEXEC in the child keeps their numbers and leaves Rust's own
+        // spawn descriptors and the parent gate ends alone.
         unsafe {
             command.pre_exec(move || {
                 let mut action: libc::sigaction = std::mem::zeroed();
@@ -537,15 +538,15 @@ impl Gates {
                     return Err(io::Error::from_raw_os_error(blocked));
                 }
                 libc::alarm(90);
-                syscall(libc::dup2(control_src, CONTROL))?;
-                syscall(libc::dup2(ready_src, READY))?;
+                syscall(libc::fcntl(control_fd, libc::F_SETFD, 0))?;
+                syscall(libc::fcntl(ready_fd, libc::F_SETFD, 0))?;
                 Ok(())
             });
         }
         Self {
             ready,
             control: Some(control),
-            child_fds: Some(sources),
+            child_fds: Some(child_fds),
             deadline,
         }
     }
@@ -723,7 +724,7 @@ pub(super) struct Independent {
 }
 
 impl Independent {
-    pub fn spawn(path: &Path, group: Option<libc::pid_t>, deadline: Instant) -> Self {
+    pub fn spawn(path: &Path, group: Option<libc::pid_t>, deadline: Instant) -> io::Result<Self> {
         let mut command = Command::new(path);
         let gates = Gates::arm(&mut command, deadline);
         let child = command
@@ -731,8 +732,7 @@ impl Independent {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .spawn()?;
         let mut fixture = Self {
             child,
             gates,
@@ -741,7 +741,7 @@ impl Independent {
         fixture.gates.close_child_copies();
         let reported = fixture.gates.ready_pid();
         enroll_live(reported, fixture.pid(), group);
-        fixture
+        Ok(fixture)
     }
 
     pub fn pid(&self) -> libc::pid_t {

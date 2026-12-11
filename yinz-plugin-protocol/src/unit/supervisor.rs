@@ -32,6 +32,33 @@ fn retired(status: ProcessStatus) -> Retirement {
     report
 }
 
+fn assert_stored_stages(stored: &Retirement, original: &Retirement) {
+    for (stored, original) in [
+        (&stored.initial_group, &original.initial_group),
+        (&stored.direct, &original.direct),
+        (&stored.final_group, &original.final_group),
+    ] {
+        match (stored, original) {
+            (SignalOutcome::Failed(stored), SignalOutcome::Failed(original)) => {
+                assert!(Arc::ptr_eq(stored, original));
+            },
+            _ => assert_eq!(
+                std::mem::discriminant(stored),
+                std::mem::discriminant(original)
+            ),
+        }
+    }
+    match (&stored.confirmation, &original.confirmation) {
+        (Confirmation::Failed(stored), Confirmation::Failed(original)) => {
+            assert!(Arc::ptr_eq(stored, original));
+        },
+        (stored, original) => assert_eq!(
+            std::mem::discriminant(stored),
+            std::mem::discriminant(original)
+        ),
+    }
+}
+
 fn spawn_on_gate(
     mut command: Command,
     deadline: Instant,
@@ -173,11 +200,21 @@ mod process {
     use super::*;
 
     #[test]
+    fn independent_gate_preserves_missing_executable_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        let error = Independent::spawn(&temp.path().join("missing"), None, deadline)
+            .err()
+            .expect("the missing executable must fail during spawn");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    #[test]
     fn terminal_child_reserves_original_group_through_final_signal() {
         let temp = tempfile::tempdir().unwrap();
         let path = warm_gate(temp.path());
         let deadline = deadline();
-        let mut sentinel = Independent::spawn(&path, None, deadline);
+        let mut sentinel = Independent::spawn(&path, None, deadline).unwrap();
         let (
             fixture,
             SpawnedRunner {
@@ -193,7 +230,7 @@ mod process {
             },
         );
         let pid = fixture.pid();
-        let mut member = Independent::spawn(&path, Some(pid), deadline);
+        let mut member = Independent::spawn(&path, Some(pid), deadline).unwrap();
         fixture.require_live_member(member.pid());
         fixture.request_exit();
         assert_eq!(
@@ -210,6 +247,9 @@ mod process {
                 ObservationPhase::BeforeSignalAttempt
             )
         );
+        assert!(matches!(report.initial_group, SignalOutcome::Skipped));
+        assert!(matches!(report.direct, SignalOutcome::Skipped));
+        assert!(matches!(report.confirmation, Confirmation::Exited));
         assert!(matches!(report.final_group, SignalOutcome::Sent));
         assert_eq!(member.reap().signal(), Some(libc::SIGKILL));
         assert_reaped(pid);
@@ -239,7 +279,7 @@ mod process {
         for stored in [retired(supervisor.status().unwrap()), supervisor.retire()] {
             assert_eq!(reaped(&stored), reaped(&report));
             assert_eq!(stored.observation, report.observation);
-            assert!(matches!(stored.final_group, SignalOutcome::Sent));
+            assert_stored_stages(&stored, &report);
         }
         drop(supervisor);
         assert!(fixture.context.take_trace().is_empty());
@@ -251,7 +291,7 @@ mod process {
     fn cached_wait_status_cannot_satisfy_final_guard_after_early_reap() {
         let temp = tempfile::tempdir().unwrap();
         let path = warm_gate(temp.path());
-        let mut fixture = Independent::spawn(&path, None, deadline());
+        let mut fixture = Independent::spawn(&path, None, deadline()).unwrap();
         let pid = fixture.pid();
         let mut guard = ForwardGuard::default();
         guard.enroll(pid, pid, [SignalStep::FinalGroup], NativeExit::Exited(EXIT));
@@ -879,10 +919,17 @@ mod cleanup {
         assert_eq!(context.take_trace(), [Reap(pid), Reap(pid)]);
         assert_eq!(finished.observation, expected);
         assert_eq!(reaped(&finished).code(), Some(21));
+        for signal in [&finished.initial_group, &finished.direct] {
+            assert!(
+                matches!(signal, SignalOutcome::Failed(error) if error.raw_os_error() == Some(libc::EPERM))
+            );
+        }
+        assert!(matches!(finished.confirmation, Confirmation::Exited));
+        assert!(matches!(finished.final_group, SignalOutcome::Missing));
         for stored in [retired(supervisor.status().unwrap()), supervisor.retire()] {
             assert_eq!(reaped(&stored), reaped(&finished));
             assert_eq!(stored.observation, expected);
-            assert!(matches!(stored.final_group, SignalOutcome::Missing));
+            assert_stored_stages(&stored, &finished);
         }
         drop(supervisor);
         assert!(context.take_trace().is_empty());
@@ -1039,13 +1086,23 @@ mod cleanup {
             assert_eq!(failure.stage, stage);
             assert_eq!(failure.error.raw_os_error(), Some(libc::ECHILD));
             assert_eq!(loss.observation, expected);
+            if stage == Confirm {
+                assert!(matches!(loss.initial_group, SignalOutcome::Sent));
+                assert!(matches!(loss.direct, SignalOutcome::Sent));
+                assert!(matches!(
+                    &loss.confirmation,
+                    Confirmation::Failed(error) if Arc::ptr_eq(error, &failure.error)
+                ));
+                assert!(matches!(loss.final_group, SignalOutcome::Skipped));
+            }
             for stored in [retired(supervisor.status().unwrap()), supervisor.retire()] {
-                let RetirementOutcome::Lost(stored_failure) = stored.outcome else {
+                let RetirementOutcome::Lost(stored_failure) = &stored.outcome else {
                     panic!("{stored:?}")
                 };
                 assert_eq!(stored_failure.stage, stage);
                 assert!(Arc::ptr_eq(&failure.error, &stored_failure.error));
                 assert_eq!(stored.observation, expected);
+                assert_stored_stages(&stored, &loss);
             }
             drop(supervisor);
             assert!(context.take_trace().is_empty());

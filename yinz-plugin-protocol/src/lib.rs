@@ -1,4 +1,8 @@
 //! Runner framing, bare plugin message codecs and compact byte positions.
+//!
+//! Enable the `process-supervisor` Cargo feature on Linux or macOS to use
+//! the `supervisor` module for child and process-group cleanup and owned
+//! nonblocking standard streams.
 
 mod binary_data;
 mod command;
