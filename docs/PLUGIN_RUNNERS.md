@@ -640,12 +640,43 @@ the supplied source path, decoded field, expected form and an AST byte span
 when available. The caller retains the AST. Workspace checks cover the
 validator crate's declared dependencies and its resolved engine-free graph.
 
-#457 owns bounded text parsing and syntax diagnostics. #453 owns opening and
-reading manifest files, filesystem validation and containment. #404 looks up
-and spawns runners, #406 loads plugins and grants permissions, #407 interprets
-provider files, and #420 starts and routes named workers. A build (#408) may
-create the launch target. #406 re-resolves the launch path after the build,
-including when a launch target already existed.
+#457 provides private KDL 4.5.0 identifier and value parsers. Both take the
+original UTF-8 source and an absolute byte cursor. They return decoded scalars
+with half-open original byte ranges or diagnostics at original byte positions.
+The shared source limit is 65,536 bytes inclusive.
+
+#496 owns the public text parser, document framing and contextual diagnostics.
+It checks the shared byte limit before framing and tracks the proposed limits
+of 16 pending slashdash targets and 16 open block comments. For every live or
+disabled entry, first probe the identifier. An identifier error takes precedence
+over looking for equals. On a match with immediate `=`, commit to the
+property value at the very next byte, checking there for forbidden annotations.
+On a recoverable miss or a match without immediate `=`, try a positional
+value at the original cursor. A declaration name requires a match. Resume
+framing at the exact exclusive leaf endpoint and interpret the suffix there,
+including surplus raw closing hashes, separators, comments, newlines and
+continuations. A completed disabled entry supplies separation for one
+following entry. Assemble the live AST with original source spans and pass it
+to #403's validator.
+
+The #457 plan v9 assignment packet (`4a60bbff-34cc-4eed-9984-cadded9765f4`)
+retains the whole-manifest fixtures for #496 in the `manifest-tests` step at
+`planningContext.history[4].plan.steps` (v5). The original responses, including
+unresolved framing, diagnostic and AST-span obligations, remain at
+`planningContext.history[5].plan.revision.responses` (v6). This includes the
+completed and pending slashdash cases at bare and escaped line comments and the
+public committed numeric errors and overflow controls. The signed radix and
+unterminated quote responses are at `planningContext.history[6].plan.revision.responses`
+(v7), and the escape-boundary, trivia-isolation and historical-reference
+responses are at `planningContext.history[7].plan.revision.responses` (v8).
+The v9 `framing-and-budgets` step adds the public suffix and malformed quoted
+identifier regressions.
+
+#453 owns opening and reading manifest files, filesystem validation and
+containment. #404 looks up and spawns runners, #406 loads plugins and grants
+permissions, #407 interprets provider files, and #420 starts and routes named
+workers. A build (#408) may create the launch target. #406 re-resolves the
+launch path after the build, including when a launch target already existed.
 
 ### Configured runner example
 

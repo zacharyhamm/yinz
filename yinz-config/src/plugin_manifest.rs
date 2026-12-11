@@ -6,6 +6,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use yinz_types::data::PermissionType;
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "manifest document framing in #496 will consume the leaves"
+    )
+)]
+mod leaf;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
     pub launch: ManifestLaunch,
@@ -397,6 +406,10 @@ fn is_relative_file(path: &str) -> bool {
         && !path.contains('\0')
         && !matches!(path.rsplit('/').next(), None | Some("" | "." | ".."))
 }
+
+#[cfg(test)]
+#[path = "unit/plugin_manifest_leaf.rs"]
+mod leaf_tests;
 
 #[cfg(test)]
 #[path = "unit/plugin_manifest.rs"]
