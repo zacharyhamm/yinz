@@ -13,10 +13,15 @@ mod text;
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use paths::{
-    discover_manifest_path, ManifestPathAuxiliaryError, ManifestPathDiscovery, ManifestPathField,
-    ManifestPathLinkRole, ManifestPathOperand, ManifestPathOutcome, ManifestPathParent,
-    ManifestPathPhase, ManifestPathStep, NativePathMetadata,
+    discover_manifest_path, ManifestPathAdmissionError, ManifestPathAuxiliaryError,
+    ManifestPathComponent, ManifestPathDeclaration, ManifestPathDiscovery, ManifestPathField,
+    ManifestPathLinkRole, ManifestPathOutcome, ManifestPathParent, ManifestPathPhase,
+    ManifestPathStep, NativePathMetadata,
 };
+
+/// Inclusive limit on the decoded UTF-8 bytes of one path or program declaration.
+/// The text parser has its own input budget. Source labels and argv are outside this limit.
+pub const MAX_MANIFEST_DECLARATION_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
@@ -81,25 +86,49 @@ pub struct ManifestSpan {
 
 /// A manifest diagnostic labeled with the caller's source path.
 /// Syntax diagnostics may refer to disabled declarations or trivia before AST construction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Formatting clips each of the four text fields to 256 original bytes before escaping.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ManifestError {
     pub source_path: PathBuf,
     pub field: String,
     pub expected: &'static str,
     pub detail: String,
     pub span: Option<ManifestSpan>,
+    admission_reason: Option<ManifestPathAdmissionReason>,
+}
+
+impl ManifestError {
+    /// The typed refusal of a decoded path or program, when admission failed.
+    pub fn admission_reason(&self) -> Option<ManifestPathAdmissionReason> {
+        self.admission_reason
+    }
+}
+
+impl fmt::Debug for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestError")
+            .field("source_path", &Excerpt::path(&self.source_path))
+            .field("field", &Excerpt(self.field.as_bytes()))
+            .field("expected", &Excerpt(self.expected.as_bytes()))
+            .field("detail", &Excerpt(self.detail.as_bytes()))
+            .field("span", &self.span)
+            .field("admission_reason", &self.admission_reason)
+            .finish()
+    }
 }
 
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.source_path.display())?;
+        write!(f, "{}", Excerpt::path(&self.source_path))?;
         if let Some(span) = self.span {
             write!(f, " at byte {}", span.byte_offset)?;
         }
         write!(
             f,
             ": {}: {} (expected {})",
-            self.field, self.detail, self.expected
+            Excerpt(self.field.as_bytes()),
+            Excerpt(self.detail.as_bytes()),
+            Excerpt(self.expected.as_bytes())
         )
     }
 }
@@ -143,6 +172,78 @@ impl std::error::Error for ManifestTextError {
     }
 }
 
+struct Excerpt<'a>(&'a [u8]);
+
+impl<'a> Excerpt<'a> {
+    fn path(path: &'a Path) -> Self {
+        Self(path.as_os_str().as_encoded_bytes())
+    }
+
+    fn render(&self, f: &mut fmt::Formatter<'_>, quote: bool) -> fmt::Result {
+        use std::fmt::Write as _;
+        const MAX_BYTES: usize = 256;
+        let truncated = self.0.len() > MAX_BYTES;
+        let prefix = &self.0[..self.0.len().min(MAX_BYTES)];
+        if !quote
+            && !truncated
+            && let Ok(text) = std::str::from_utf8(prefix)
+            && text
+                .chars()
+                .all(|c| c.escape_debug().len() == 1 || matches!(c, '\'' | '"' | '\\'))
+        {
+            return f.write_str(text);
+        }
+        f.write_char('"')?;
+        for byte in prefix.iter().copied().flat_map(std::ascii::escape_default) {
+            f.write_char(char::from(byte))?;
+        }
+        f.write_char('"')?;
+        if truncated {
+            f.write_str(" [truncated]")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Excerpt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.render(f, false)
+    }
+}
+
+impl fmt::Debug for Excerpt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.render(f, true)
+    }
+}
+
+/// Why a decoded path or program declaration was refused before native discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestPathAdmissionReason {
+    TooLong { actual_bytes: usize, limit: usize },
+    EmbeddedNul,
+    MalformedSpelling,
+    ProgramVariantMismatch,
+}
+
+impl fmt::Display for ManifestPathAdmissionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong {
+                actual_bytes,
+                limit,
+            } => {
+                write!(f, "declaration is {actual_bytes} bytes (limit {limit})")
+            },
+            Self::EmbeddedNul => f.write_str("declaration contains NUL"),
+            Self::MalformedSpelling => f.write_str("malformed path or program spelling"),
+            Self::ProgramVariantMismatch => {
+                f.write_str("spelling does not match the program variant")
+            },
+        }
+    }
+}
+
 const RUNNER: &str = r#"runner "<nonempty name>" ("exec" or a configured runner name)"#;
 const EXEC: &str = r#"command "<program>" "<arg>"... for runner "exec""#;
 const CONFIGURED: &str = r#"entrypoint "<relative file path>" for a configured runner"#;
@@ -176,7 +277,8 @@ fn expected_form(field: &str) -> &'static str {
 /// The input may contain up to 65,536 bytes, 16 simultaneously pending slashdash
 /// targets and 16 simultaneously open block comments. Child blocks and type annotations
 /// are forbidden, including in disabled syntax. The caller supplies the source path
-/// for diagnostics. The returned manifest owns its declarations.
+/// for diagnostics. The returned manifest owns its declarations and applies the independent
+/// [decoded declaration limit](MAX_MANIFEST_DECLARATION_BYTES).
 pub fn parse_manifest(
     source_path: &Path,
     source: &str,
@@ -190,6 +292,8 @@ pub fn parse_manifest(
 /// The caller retains ownership and disposal of the AST on success and failure. The manifest and
 /// diagnostic can both outlive the document. Child blocks are rejected without traversing them.
 /// Paths and argv are retained as declarations for later filesystem validation and launch.
+/// Each selected path or program is checked against [MAX_MANIFEST_DECLARATION_BYTES] before
+/// inspecting or copying its decoded spelling.
 pub fn validate_manifest(
     source_path: &Path,
     document: &KdlDocument,
@@ -270,6 +374,7 @@ fn missing(source_path: &Path, field: &str, expected: &'static str) -> ManifestE
         expected,
         detail: "missing required declaration".to_owned(),
         span: None,
+        admission_reason: None,
     }
 }
 
@@ -296,7 +401,24 @@ impl<'a> Declaration<'a> {
             expected: self.expected,
             detail: detail.into(),
             span,
+            admission_reason: None,
         }
+    }
+
+    fn admission_error(
+        &self,
+        entry: &KdlEntry,
+        reason: ManifestPathAdmissionReason,
+        spelling_detail: &'static str,
+    ) -> ManifestError {
+        let detail = match reason {
+            ManifestPathAdmissionReason::EmbeddedNul
+            | ManifestPathAdmissionReason::MalformedSpelling => spelling_detail.to_owned(),
+            _ => reason.to_string(),
+        };
+        let mut diagnostic = self.error(Some(entry), detail);
+        diagnostic.admission_reason = Some(reason);
+        diagnostic
     }
 
     fn incompatible(mut self, expected: &'static str, runner: &str) -> ManifestError {
@@ -362,9 +484,7 @@ impl<'a> Declaration<'a> {
     fn relative_path(&self) -> Result<String, ManifestError> {
         let entry = self.single_entry()?;
         let path = self.argument(entry)?;
-        if !is_relative_file(path) {
-            return Err(self.error(Some(entry), RELATIVE_FILE));
-        }
+        admit_file(path).map_err(|reason| self.admission_error(entry, reason, RELATIVE_FILE))?;
         Ok(path.to_owned())
     }
 
@@ -373,19 +493,20 @@ impl<'a> Declaration<'a> {
             return Err(self.error(None, "missing program"));
         };
         let program = self.argument(program_entry)?;
-        if matches!(program, "" | "." | "..") || program.contains('\0') {
-            return Err(self.error(
-                Some(program_entry),
-                "program must be nonempty, contain no NUL and differ from dot and dot-dot",
-            ));
-        }
-        let program = if program.contains('/') {
-            if !is_relative_file(program) {
-                return Err(self.error(Some(program_entry), RELATIVE_FILE));
-            }
-            ManifestProgram::RelativePath(program.to_owned())
-        } else {
-            ManifestProgram::Lookup(program.to_owned())
+        let kind = admit_program(program, None).map_err(|reason| {
+            let detail = match reason {
+                ManifestPathAdmissionReason::MalformedSpelling
+                    if !matches!(program, "" | "." | "..") =>
+                {
+                    RELATIVE_FILE
+                },
+                _ => "program must be nonempty, contain no NUL and differ from dot and dot-dot",
+            };
+            self.admission_error(program_entry, reason, detail)
+        })?;
+        let program = match kind {
+            ProgramKind::RelativePath => ManifestProgram::RelativePath(program.to_owned()),
+            ProgramKind::Lookup => ManifestProgram::Lookup(program.to_owned()),
         };
         let args = arg_entries
             .iter()
@@ -465,11 +586,58 @@ impl<'a> Declaration<'a> {
     }
 }
 
-fn is_relative_file(path: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramKind {
+    Lookup,
+    RelativePath,
+}
+
+fn check_spelling(spelling: &str) -> Result<(), ManifestPathAdmissionReason> {
+    use ManifestPathAdmissionReason::*;
+    let actual_bytes = spelling.len();
+    if actual_bytes > MAX_MANIFEST_DECLARATION_BYTES {
+        return Err(TooLong {
+            actual_bytes,
+            limit: MAX_MANIFEST_DECLARATION_BYTES,
+        });
+    }
+    if spelling.contains('\0') {
+        return Err(EmbeddedNul);
+    }
+    if matches!(spelling, "" | "." | "..") || spelling.starts_with('/') {
+        return Err(MalformedSpelling);
+    }
+    Ok(())
+}
+
+fn check_file_terminal(spelling: &str) -> Result<(), ManifestPathAdmissionReason> {
     // Inspect the decoded spelling directly. Path components can discard a terminal dot.
-    !path.starts_with('/')
-        && !path.contains('\0')
-        && !matches!(path.rsplit('/').next(), None | Some("" | "." | ".."))
+    if matches!(spelling.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err(ManifestPathAdmissionReason::MalformedSpelling);
+    }
+    Ok(())
+}
+
+fn admit_file(spelling: &str) -> Result<(), ManifestPathAdmissionReason> {
+    check_spelling(spelling)?;
+    check_file_terminal(spelling)
+}
+
+fn admit_program(
+    spelling: &str,
+    expected: Option<ProgramKind>,
+) -> Result<ProgramKind, ManifestPathAdmissionReason> {
+    check_spelling(spelling)?;
+    let kind = if spelling.contains('/') {
+        check_file_terminal(spelling)?;
+        ProgramKind::RelativePath
+    } else {
+        ProgramKind::Lookup
+    };
+    if expected.is_some_and(|expected| expected != kind) {
+        return Err(ManifestPathAdmissionReason::ProgramVariantMismatch);
+    }
+    Ok(kind)
 }
 
 #[cfg(test)]

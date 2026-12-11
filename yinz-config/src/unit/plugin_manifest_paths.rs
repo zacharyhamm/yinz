@@ -1,9 +1,13 @@
 use super::{
     parse_manifest,
-    paths::{discover_with, native_dispatch, Call, NativeResult, Reply, Request},
-    ManifestLaunch, ManifestPathAuxiliaryError as Aux, ManifestPathDiscovery,
+    paths::{
+        discover_relative_with, discover_with, native_dispatch, Call, NativeResult, Reply, Request,
+    },
+    ManifestCommand, ManifestLaunch, ManifestPathAdmissionReason as Reason,
+    ManifestPathAuxiliaryError as Aux, ManifestPathComponent,
+    ManifestPathDeclaration as Declaration,
     ManifestPathField::{self, *},
-    ManifestPathLinkRole, ManifestPathOperand, ManifestPathOutcome as Outcome, ManifestPathParent,
+    ManifestPathLinkRole, ManifestPathOutcome as Outcome, ManifestPathParent,
     ManifestPathPhase::{self, *},
     ManifestPathStep as Step, ManifestProgram, NativePathMetadata as Metadata,
 };
@@ -292,12 +296,7 @@ impl Trace {
         field: ManifestPathField,
         operand: &CStr,
     ) -> Outcome<'a> {
-        run(
-            fixture,
-            field,
-            ManifestPathOperand::Relative(operand),
-            |request| self.dispatch(request),
-        )
+        run(fixture, field, operand, |request| self.dispatch(request))
     }
 
     fn original(&self, operand: &CStr, expected: Observation) {
@@ -312,15 +311,24 @@ impl Trace {
 fn run<'a>(
     anchor: &'a File,
     field: ManifestPathField,
-    operand: ManifestPathOperand<'_>,
+    operand: &CStr,
     dispatch: impl FnMut(Request<'_>) -> NativeResult,
 ) -> Outcome<'a> {
-    let ManifestPathDiscovery {
-        field: returned,
-        outcome,
-    } = discover_with(field, anchor.as_fd(), operand, dispatch);
-    assert_eq!(returned, field);
-    outcome
+    let spelling = operand.to_str().unwrap();
+    let command = ManifestCommand {
+        program: ManifestProgram::RelativePath(spelling.to_owned()),
+        args: Vec::new(),
+    };
+    let label = Path::new("diagnostic-only/plugin.kdl");
+    let declaration = match field {
+        Command => Declaration::command(label, &command),
+        Build => Declaration::build(label, &command),
+        Entrypoint => Declaration::entrypoint(label, spelling),
+        AgentProvider => Declaration::agent_provider(label, spelling),
+    };
+    let result = discover_with(declaration, anchor.as_fd(), dispatch).unwrap();
+    assert_eq!(result.declaration().field(), field);
+    result.outcome
 }
 
 fn full_request(fd: RawFd, name: &CStr) -> Request<'_> {
@@ -404,18 +412,23 @@ fn verify_terminal(attempt: &Attempt, from: RawFd, name: &CStr, expected: Metada
     attempt.genuine(Observation::Metadata(expected));
 }
 
-fn forward(name: &CStr, from: Metadata, to: Metadata) -> Step {
+fn component(name: &CStr, start: usize) -> ManifestPathComponent {
+    let bytes = name.to_bytes();
+    ManifestPathComponent::new(bytes, start..start + bytes.len())
+}
+
+fn forward(name: &CStr, start: usize, from: Metadata, to: Metadata) -> Step {
     Step::Forward {
-        name: name.to_owned(),
+        name: component(name, start),
         from,
         named: to,
         held: to,
     }
 }
 
-fn parent_step(from: Metadata, to: Metadata) -> Step {
+fn parent_step(start: usize, from: Metadata, to: Metadata) -> Step {
     Step::Parent {
-        name: c"..".to_owned(),
+        name: component(c"..", start),
         from,
         to,
     }
@@ -465,21 +478,18 @@ fn original_error(anchor: &File, field: ManifestPathField, operand: &CStr, raw: 
     assert_eq!(held(fd), base);
 }
 
-fn reject_operand(field: ManifestPathField, bad: &CStr) {
+fn reject_operand(bad: &CStr) {
     let (_dir, anchor) = fixture();
     let mut trace = Trace::new(&anchor);
-    let outcome = trace.run(&anchor, field, bad);
+    let outcome = discover_relative_with(anchor.as_fd(), bad, |request| trace.dispatch(request));
     assert!(
         matches!(outcome, Outcome::InvalidRelativeOperand),
         "{outcome:?}"
     );
     assert!(trace.attempts.is_empty());
-    let outcome = run(
-        &anchor,
-        field,
-        ManifestPathOperand::Relative(c"./admitted"),
-        |request| trace.dispatch_with(request, |_, _| Intervention::Fail(libc::ENOENT), |_, _| {}),
-    );
+    let outcome = discover_relative_with(anchor.as_fd(), c"./admitted", |request| {
+        trace.dispatch_with(request, |_, _| Intervention::Fail(libc::ENOENT), |_, _| {})
+    });
     assert!(matches!(
         outcome,
         Outcome::OriginalError {
@@ -500,12 +510,12 @@ fn reject_operand(field: ManifestPathField, bad: &CStr) {
 
 #[test]
 fn portable_reject_empty_operand() {
-    reject_operand(Command, c"");
+    reject_operand(c"");
 }
 
 #[test]
 fn portable_reject_absolute_operand() {
-    reject_operand(Entrypoint, c"/absolute");
+    reject_operand(c"/absolute");
 }
 
 fn field_regular(field: ManifestPathField) {
@@ -566,7 +576,8 @@ field_tests!(
 fn lookup(field: ManifestPathField, manifest: &str) {
     let (dir, anchor) = fixture();
     File::create(dir.path().join("program")).unwrap();
-    let parsed = parse_manifest(Path::new("diagnostic-only/plugin.kdl"), manifest).unwrap();
+    let label = Path::new("diagnostic-only/plugin.kdl");
+    let parsed = parse_manifest(label, manifest).unwrap();
     let command = match field {
         Command => match parsed.launch {
             ManifestLaunch::Exec(command) => command,
@@ -577,11 +588,19 @@ fn lookup(field: ManifestPathField, manifest: &str) {
     };
     assert_eq!(command.program, ManifestProgram::Lookup("program".into()));
     assert_eq!(command.args, ["kept"]);
+    let declaration = match field {
+        Command => Declaration::command(label, &command),
+        Build => Declaration::build(label, &command),
+        _ => unreachable!(),
+    };
     let mut trace = Trace::new(&anchor);
-    let outcome = run(&anchor, field, ManifestPathOperand::Lookup, |request| {
+    let result = discover_with(declaration, anchor.as_fd(), |request| {
         trace.dispatch(request)
-    });
-    assert!(matches!(outcome, Outcome::Lookup));
+    })
+    .unwrap();
+    assert!(matches!(result.outcome, Outcome::Lookup));
+    assert_eq!(result.declaration().field(), field);
+    assert_eq!(result.declaration().args().unwrap(), ["kept"]);
     assert!(trace.attempts.is_empty());
 }
 
@@ -596,6 +615,272 @@ fn portable_build_lookup() {
         Build,
         "runner \"python\"\nentrypoint \"program.py\"\nbuild \"program\" \"kept\"\n",
     );
+}
+
+fn assert_refused(declaration: Declaration<'_>, anchor: &File, expected: Reason) {
+    let mut requests = Vec::new();
+    let error = discover_with(declaration, anchor.as_fd(), |request| {
+        requests.push(RequestRecord::from(request));
+        Err(libc::EIO)
+    })
+    .unwrap_err();
+    assert!(requests.is_empty(), "{requests:?}");
+    assert_eq!(error.reason(), expected);
+    let original = error.declaration();
+    assert_eq!(original.field(), declaration.field());
+    assert_eq!(
+        original.source_path().as_os_str().as_bytes(),
+        declaration.source_path().as_os_str().as_bytes()
+    );
+    assert!(std::ptr::eq(original.spelling(), declaration.spelling()));
+    assert_eq!(original.args(), declaration.args());
+}
+
+#[test]
+fn typed_discovery_rejects_malformed_spellings_before_native_dispatch() {
+    let (_dir, anchor) = fixture();
+    let label = Path::new("./diagnostics//../plugin.kdl");
+    for spelling in [
+        "",
+        "/nested/name",
+        "nested/",
+        "nested/.",
+        "nested/..",
+        "./bad\0name",
+    ] {
+        let command = ManifestCommand {
+            program: ManifestProgram::RelativePath(spelling.into()),
+            args: vec!["kept".into(), "".into()],
+        };
+        let reason = if spelling.contains('\0') {
+            Reason::EmbeddedNul
+        } else {
+            Reason::MalformedSpelling
+        };
+        for declaration in [
+            Declaration::entrypoint(label, spelling),
+            Declaration::agent_provider(label, spelling),
+            Declaration::command(label, &command),
+            Declaration::build(label, &command),
+        ] {
+            assert_refused(declaration, &anchor, reason);
+        }
+    }
+    for spelling in ["", ".", ".."] {
+        let command = ManifestCommand {
+            program: ManifestProgram::Lookup(spelling.into()),
+            args: vec!["kept".into()],
+        };
+        for declaration in [
+            Declaration::command(label, &command),
+            Declaration::build(label, &command),
+        ] {
+            assert_refused(declaration, &anchor, Reason::MalformedSpelling);
+        }
+    }
+}
+
+#[test]
+fn typed_discovery_checks_decoded_byte_limit_before_nul_or_variant() {
+    let (_dir, anchor) = fixture();
+    let label = Path::new("./diagnostics//../plugin.kdl");
+    let padding = "é".repeat(32_766);
+    for (tail, expected_nul, expected_variant) in [
+        ("x", Reason::EmbeddedNul, Reason::ProgramVariantMismatch),
+        (
+            "xx",
+            Reason::TooLong {
+                actual_bytes: 65_537,
+                limit: 65_536,
+            },
+            Reason::TooLong {
+                actual_bytes: 65_537,
+                limit: 65_536,
+            },
+        ),
+    ] {
+        let with_nul = format!("./{padding}\0{tail}");
+        let slash_bearing = format!("./{padding}x{tail}");
+        let slashless = format!("xx{padding}x{tail}");
+        let byte_len = 65_535 + tail.len();
+        assert_eq!(with_nul.len(), byte_len);
+        assert_eq!(slash_bearing.len(), byte_len);
+        assert_eq!(slashless.len(), byte_len);
+        let build = ManifestCommand {
+            program: ManifestProgram::RelativePath(with_nul.clone()),
+            args: vec!["kept".into()],
+        };
+        for declaration in [
+            Declaration::build(label, &build),
+            Declaration::entrypoint(label, &with_nul),
+            Declaration::agent_provider(label, &with_nul),
+        ] {
+            assert_refused(declaration, &anchor, expected_nul);
+        }
+        if byte_len == 65_537 {
+            assert_refused(
+                Declaration::entrypoint(label, &slash_bearing),
+                &anchor,
+                expected_variant,
+            );
+            assert_refused(
+                Declaration::agent_provider(label, &slashless),
+                &anchor,
+                expected_variant,
+            );
+        }
+        for program in [
+            ManifestProgram::Lookup(slash_bearing),
+            ManifestProgram::RelativePath(slashless),
+        ] {
+            let command = ManifestCommand {
+                program,
+                args: vec!["kept".into()],
+            };
+            assert_refused(
+                Declaration::command(label, &command),
+                &anchor,
+                expected_variant,
+            );
+            assert_refused(
+                Declaration::build(label, &command),
+                &anchor,
+                expected_variant,
+            );
+        }
+    }
+
+    let spelling = format!("./{padding}name");
+    assert_eq!(spelling.len(), 65_538);
+    let spelling = &spelling[..65_536];
+    let declaration = Declaration::entrypoint(label, spelling);
+    let mut requests = Vec::new();
+    let result = discover_with(declaration, anchor.as_fd(), |request| {
+        requests.push(RequestRecord::from(request));
+        Err(libc::ENAMETOOLONG)
+    })
+    .unwrap();
+    assert_eq!(result.declaration().spelling(), spelling);
+    assert!(matches!(
+        result.outcome,
+        Outcome::OriginalError {
+            errno: libc::ENAMETOOLONG
+        }
+    ));
+    assert_eq!(
+        requests,
+        [full_request(anchor.as_raw_fd(), &cstr(spelling)).into()]
+    );
+}
+
+#[test]
+fn discovery_views_bound_source_and_spelling_and_omit_argv_and_steps() {
+    use super::{discover_manifest_path, tests::renderings};
+
+    let (dir, anchor) = fixture();
+    let mut label = b"./label-\xff\n".to_vec();
+    label.resize(255, b's');
+    label.extend(b"LSourceTail");
+    let label_path = Path::new(OsStr::from_bytes(&label));
+    let argv = format!("PrivateArgv{}", "a".repeat(7_000));
+
+    fs::create_dir(dir.path().join("d\n")).unwrap();
+    File::create(dir.path().join("okRegularTail")).unwrap();
+    symlink("okRegularTail", dir.path().join("okTerminalTail")).unwrap();
+    symlink(".", dir.path().join("okIntermediateTail")).unwrap();
+
+    let prefix = format!("{}./", "d\n/../".repeat(42));
+    assert_eq!(prefix.len(), 254);
+    for (program, view) in [
+        (
+            ManifestProgram::Lookup(format!("\n{}okLookupTail", "p".repeat(253))),
+            "Lookup",
+        ),
+        (
+            ManifestProgram::RelativePath(format!("{prefix}okRegularTail")),
+            "Regular",
+        ),
+        (
+            ManifestProgram::RelativePath(format!("{prefix}okTerminalTail")),
+            "Terminal",
+        ),
+        (
+            ManifestProgram::RelativePath(format!("{prefix}okIntermediateTail/okRegularTail")),
+            "Intermediate",
+        ),
+    ] {
+        let spelling = match &program {
+            ManifestProgram::Lookup(spelling) | ManifestProgram::RelativePath(spelling) => {
+                spelling.clone()
+            },
+        };
+        assert_eq!(spelling.as_bytes()[255], b'k');
+        let command = ManifestCommand {
+            program,
+            args: vec![argv.clone()],
+        };
+        let result =
+            discover_manifest_path(Declaration::command(label_path, &command), anchor.as_fd())
+                .unwrap();
+        let original = result.declaration();
+        assert_eq!(original.source_path().as_os_str().as_bytes(), label);
+        assert_eq!(original.spelling(), spelling);
+        assert!(std::ptr::eq(
+            original.args().unwrap(),
+            command.args.as_slice()
+        ));
+        assert_eq!(original.args().unwrap(), [argv.as_str()]);
+        match &result.outcome {
+            Outcome::Lookup => assert_eq!(view, "Lookup"),
+            Outcome::Regular { steps, .. } => {
+                assert_eq!(view, "Regular");
+                assert_eq!(steps.len(), 84);
+            },
+            Outcome::LinkHandoff { role, steps, .. } => {
+                assert_eq!(view, format!("{role:?}"));
+                assert_eq!(steps.len(), 84);
+            },
+            other => panic!("expected a successful view, got {other:?}"),
+        }
+        for rendered in renderings(&result).into_iter().chain(renderings(&original)) {
+            assert!(rendered.len() < 5 * 1024, "{}", rendered.len());
+            assert!(rendered.contains(r"\xff\n"), "{rendered}");
+            assert!(rendered.contains("sL\" [truncated]"), "{rendered}");
+            assert!(rendered.contains("ok\" [truncated]"), "{rendered}");
+            assert!(!rendered.contains('\u{fffd}'), "{rendered}");
+            assert!(!rendered.contains("Tail"), "{rendered}");
+            assert!(!rendered.contains("PrivateArgv"), "{rendered}");
+        }
+        for rendered in renderings(&result.outcome) {
+            assert!(rendered.contains(view), "{rendered}");
+            assert!(rendered.len() < 5 * 1024, "{}", rendered.len());
+            for omitted in ["Tail", "d\\n", "Forward", "Parent", "PrivateArgv"] {
+                assert!(!rendered.contains(omitted), "{rendered}");
+            }
+        }
+    }
+
+    let spelling = format!("\0{}okRefusalTail", "p".repeat(253));
+    let command = ManifestCommand {
+        program: ManifestProgram::Lookup(spelling.clone()),
+        args: vec![argv.clone()],
+    };
+    let error = discover_manifest_path(Declaration::command(label_path, &command), anchor.as_fd())
+        .unwrap_err();
+    assert_eq!(error.reason(), Reason::EmbeddedNul);
+    let original = error.declaration();
+    assert_eq!(original.source_path().as_os_str().as_bytes(), label);
+    assert_eq!(original.spelling(), spelling);
+    assert_eq!(original.args().unwrap(), [argv]);
+    for rendered in renderings(&error) {
+        assert!(rendered.len() < 5 * 1024, "{}", rendered.len());
+        assert!(rendered.contains(r"\xff\n"), "{rendered}");
+        assert!(rendered.contains(r"\x00"), "{rendered}");
+        assert!(rendered.contains("sL\" [truncated]"), "{rendered}");
+        assert!(rendered.contains("ok\" [truncated]"), "{rendered}");
+        assert!(!rendered.contains("Tail"), "{rendered}");
+        assert!(!rendered.contains("PrivateArgv"), "{rendered}");
+    }
 }
 
 fn nonregular(anchor: &File, operand: &CStr, expected: Metadata, fields: [ManifestPathField; 2]) {
@@ -740,9 +1025,18 @@ fn chronology(dir: &TempDir, anchor: &File, operand: &CStr) -> usize {
     let reached = verify_forward(&trace.attempts[7..10], up_fd, c"selected", selected);
     verify_terminal(&trace.attempts[10], reached, c"plugin.py", initial);
     let expected = [
-        forward(c"step", base, step),
-        parent_step(step, up),
-        forward(c"selected", up, selected),
+        forward(c"step", 2, base, step),
+        parent_step(
+            operand.to_bytes().len() - "../selected/plugin.py".len(),
+            step,
+            up,
+        ),
+        forward(
+            c"selected",
+            operand.to_bytes().len() - "selected/plugin.py".len(),
+            up,
+            selected,
+        ),
     ];
     let parent = regular(result, initial, c"plugin.py", &expected);
     assert!(matches!(parent, ManifestPathParent::OwnedReached(_)));
@@ -784,8 +1078,8 @@ fn portable_git_sibling() {
         expected,
         c"plugin.py",
         &[
-            parent_step(base, parent),
-            forward(c"shared", parent, shared),
+            parent_step(0, base, parent),
+            forward(c"shared", 3, parent, shared),
         ],
     );
     assert_eq!(held(reached.as_fd().as_raw_fd()), shared);
@@ -811,36 +1105,34 @@ fn portable_explicit_parent_same_identity() {
     assert_ne!(up, base);
     let operand = c"../shared/plugin.py";
     let mut trace = Trace::new(&anchor);
-    let result = run(
-        &anchor,
-        Build,
-        ManifestPathOperand::Relative(operand),
-        |request| {
-            trace.dispatch_with(
-                request,
-                |request, prefix| {
-                    if prefix.len() == 3 {
-                        assert_eq!(
-                            prefix[2].request,
-                            open_request(fd, ParentSearchOpen, c"..").into()
-                        );
-                        assert_eq!(request, stat_request(prefix[2].opened(), ParentHeldStat));
-                        // Supply the caller's actual identity as the controlled observation.
-                        assert_eq!(held(fd), base);
-                        Intervention::ReplaceMetadata(base)
-                    } else {
-                        Intervention::Native
-                    }
-                },
-                |_, _| {},
-            )
-        },
-    );
+    let result = run(&anchor, Build, operand, |request| {
+        trace.dispatch_with(
+            request,
+            |request, prefix| {
+                if prefix.len() == 3 {
+                    assert_eq!(
+                        prefix[2].request,
+                        open_request(fd, ParentSearchOpen, c"..").into()
+                    );
+                    assert_eq!(request, stat_request(prefix[2].opened(), ParentHeldStat));
+                    // Supply the caller's actual identity as the controlled observation.
+                    assert_eq!(held(fd), base);
+                    Intervention::ReplaceMetadata(base)
+                } else {
+                    Intervention::Native
+                }
+            },
+            |_, _| {},
+        )
+    });
     let reached = regular(
         result,
         expected,
         c"plugin.py",
-        &[parent_step(base, base), forward(c"shared", base, shared)],
+        &[
+            parent_step(0, base, base),
+            forward(c"shared", 3, base, shared),
+        ],
     );
     trace.original(operand, Observation::Metadata(expected));
     assert_eq!(trace.attempts.len(), 8);
@@ -893,7 +1185,7 @@ fn link_handoff(
         assert_eq!(actual_name.as_c_str(), name);
         assert_eq!(
             steps,
-            [parent_step(base, up), forward(c"links", up, reached)]
+            [parent_step(0, base, up), forward(c"links", 3, up, reached)]
         );
         trace.original(operand, Observation::Metadata(expected));
         assert_eq!(trace.attempts.len(), 8);
@@ -1028,54 +1320,49 @@ fn portable_prepared_cstr_nonutf8_names() {
     assert_eq!(named_stat(absolute_file), expected);
     let operand = c"./raw-\xff//./plugin-\xfe.py";
     let mut trace = Trace::new(&anchor);
-    let outcome = run(
-        &anchor,
-        Entrypoint,
-        ManifestPathOperand::Relative(operand),
-        |request| {
-            trace.dispatch_with(
-                request,
-                |request, prefix| {
-                    let fd = anchor.as_raw_fd();
-                    let replacement = match prefix.len() {
-                        0 => {
-                            assert_eq!(request, full_request(fd, operand));
-                            Some(c"./ascii-directory//./ascii-plugin.py")
-                        },
-                        1 => {
-                            assert_eq!(request, stat_request(fd, BaseHeldStat));
-                            None
-                        },
-                        2 => {
-                            assert_eq!(request, named_request(fd, ForwardNamedStat, raw_dir));
-                            Some(ascii_dir)
-                        },
-                        3 => {
-                            assert_eq!(request, open_request(fd, ForwardSearchOpen, raw_dir));
-                            Some(ascii_dir)
-                        },
-                        4 => {
-                            assert_eq!(request, stat_request(prefix[3].opened(), ForwardHeldStat));
-                            None
-                        },
-                        5 => {
-                            assert_eq!(
-                                request,
-                                named_request(prefix[3].opened(), TerminalNamedStat, raw_file)
-                            );
-                            Some(ascii_file)
-                        },
-                        _ => panic!("unexpected request: {request:?}"),
-                    };
-                    match replacement {
-                        Some(replacement) if mapped => Intervention::Substitute(replacement),
-                        _ => Intervention::Native,
-                    }
-                },
-                |_, _| {},
-            )
-        },
-    );
+    let outcome = discover_relative_with(anchor.as_fd(), operand, |request| {
+        trace.dispatch_with(
+            request,
+            |request, prefix| {
+                let fd = anchor.as_raw_fd();
+                let replacement = match prefix.len() {
+                    0 => {
+                        assert_eq!(request, full_request(fd, operand));
+                        Some(c"./ascii-directory//./ascii-plugin.py")
+                    },
+                    1 => {
+                        assert_eq!(request, stat_request(fd, BaseHeldStat));
+                        None
+                    },
+                    2 => {
+                        assert_eq!(request, named_request(fd, ForwardNamedStat, raw_dir));
+                        Some(ascii_dir)
+                    },
+                    3 => {
+                        assert_eq!(request, open_request(fd, ForwardSearchOpen, raw_dir));
+                        Some(ascii_dir)
+                    },
+                    4 => {
+                        assert_eq!(request, stat_request(prefix[3].opened(), ForwardHeldStat));
+                        None
+                    },
+                    5 => {
+                        assert_eq!(
+                            request,
+                            named_request(prefix[3].opened(), TerminalNamedStat, raw_file)
+                        );
+                        Some(ascii_file)
+                    },
+                    _ => panic!("unexpected request: {request:?}"),
+                };
+                match replacement {
+                    Some(replacement) if mapped => Intervention::Substitute(replacement),
+                    _ => Intervention::Native,
+                }
+            },
+            |_, _| {},
+        )
+    });
     trace.original(operand, Observation::Metadata(expected));
     assert_eq!(trace.attempts.len(), 6);
     let child = verify_forward(&trace.attempts[2..5], anchor.as_raw_fd(), raw_dir, named);
@@ -1084,7 +1371,7 @@ fn portable_prepared_cstr_nonutf8_names() {
         outcome,
         expected,
         raw_file,
-        &[forward(raw_dir, base, named)],
+        &[forward(raw_dir, 2, base, named)],
     );
     assert_eq!(reached.as_fd().as_raw_fd(), child);
     assert_eq!(held(child), named);
@@ -1211,7 +1498,7 @@ fn within_ceiling(baseline: &Inventory, sample: &Inventory) -> bool {
 struct Fault {
     index: usize,
     phase: ManifestPathPhase,
-    component: Option<&'static CStr>,
+    component: Option<(&'static CStr, usize)>,
     errno: i32,
 }
 
@@ -1220,13 +1507,13 @@ impl Fault {
         match self.phase {
             BaseHeldStat => stat_request(anchor, self.phase),
             ParentSearchOpen | ForwardSearchOpen => {
-                open_request(prefix[3].opened(), self.phase, self.component.unwrap())
+                open_request(prefix[3].opened(), self.phase, self.component.unwrap().0)
             },
             ParentHeldStat | ForwardHeldStat => {
                 stat_request(prefix.last().unwrap().opened(), self.phase)
             },
             ForwardNamedStat | TerminalNamedStat => {
-                named_request(prefix[3].opened(), self.phase, self.component.unwrap())
+                named_request(prefix[3].opened(), self.phase, self.component.unwrap().0)
             },
         }
     }
@@ -1240,7 +1527,7 @@ impl Fault {
         }
     }
 
-    fn verify(&self, outcome: Outcome<'_>, trace: &Trace, original: Metadata) {
+    fn verify(&self, outcome: Outcome<'_>, trace: &Trace, operand: &CStr, original: Metadata) {
         let Outcome::AuxiliaryError {
             initial_selection,
             error,
@@ -1249,11 +1536,18 @@ impl Fault {
             panic!("expected reached auxiliary error, got {outcome:?}");
         };
         assert_eq!(initial_selection, original);
+        if let Aux::Io {
+            component: Some(component),
+            ..
+        } = &error
+        {
+            assert_eq!(&operand.to_bytes()[component.range()], component.as_bytes());
+        }
         assert_eq!(
             error,
             Aux::Io {
                 phase: self.phase,
-                component: self.component.map(CStr::to_owned),
+                component: self.component.map(|(name, start)| component(name, start)),
                 errno: self.errno,
             }
         );
@@ -1285,19 +1579,14 @@ fn sampled_run<'a>(
     let mut trace = Trace::new(anchor);
     let mut at_acquisition = Vec::new();
     let mut at_last_request = Inventory::new();
-    let outcome = run(
-        anchor,
-        field,
-        ManifestPathOperand::Relative(operand),
-        |request| {
-            trace.dispatch_with(request, &before, |attempt, _| {
-                at_last_request = census.inventory();
-                if matches!(attempt.returned, Some(Observation::Directory(_))) {
-                    at_acquisition.push(at_last_request.clone());
-                }
-            })
-        },
-    );
+    let outcome = run(anchor, field, operand, |request| {
+        trace.dispatch_with(request, &before, |attempt, _| {
+            at_last_request = census.inventory();
+            if matches!(attempt.returned, Some(Observation::Directory(_))) {
+                at_acquisition.push(at_last_request.clone());
+            }
+        })
+    });
     (
         outcome,
         SampledTrace {
@@ -1358,7 +1647,7 @@ fn forward_io(census: Census, fault: Fault, field: ManifestPathField, operand: &
         fault.inject(fd, request, prefix)
     });
     let trace = &sampled.trace;
-    fault.verify(outcome, trace, initial);
+    fault.verify(outcome, trace, operand, initial);
     verify_selection(trace, operand, initial, base);
     let prior_fd = verify_forward(&trace.attempts[2..5], fd, c"prior", prior);
     let mut acquired = vec![(prior_fd, prior)];
@@ -1390,7 +1679,7 @@ fn portable_named_forward_stat_io() {
             Fault {
                 index: 5,
                 phase: ForwardNamedStat,
-                component: Some(c"child"),
+                component: Some((c"child", 8)),
                 errno: libc::EIO,
             },
             Entrypoint,
@@ -1407,7 +1696,7 @@ fn portable_forward_search_open_io() {
             Fault {
                 index: 6,
                 phase: ForwardSearchOpen,
-                component: Some(c"child"),
+                component: Some((c"child", 8)),
                 errno: libc::ELOOP,
             },
             AgentProvider,
@@ -1424,13 +1713,67 @@ fn portable_held_child_stat_io() {
             Fault {
                 index: 7,
                 phase: ForwardHeldStat,
-                component: Some(c"child"),
+                component: Some((c"child", 8)),
                 errno: libc::EIO,
             },
             Command,
             c"./prior/child/plugin.py",
         );
     });
+}
+
+#[test]
+fn portable_later_identical_component_retains_its_range_after_held_stat_failure() {
+    isolated(
+        "portable_later_identical_component_retains_its_range_after_held_stat_failure",
+        |census| {
+            let (dir, anchor) = fixture();
+            fs::create_dir_all(dir.path().join("d/d")).unwrap();
+            File::create(dir.path().join("d/d/name")).unwrap();
+            let fd = anchor.as_raw_fd();
+            let base = held(fd);
+            let first = named_stat(dir.path().join("d"));
+            let second = named_stat(dir.path().join("d/d"));
+            let original = named_stat(dir.path().join("d/d/name"));
+            let operand = c"./d//./d/name";
+            assert_eq!(witness_stat(fd, Some(operand), 0), Ok(original));
+            assert_eq!(&operand.to_bytes()[2..3], b"d");
+            assert_eq!(&operand.to_bytes()[7..8], b"d");
+
+            let fault = Fault {
+                index: 7,
+                phase: ForwardHeldStat,
+                component: Some((c"d", 7)),
+                errno: libc::EIO,
+            };
+            let baseline = census.inventory();
+            let (outcome, sampled) =
+                sampled_run(&census, &anchor, Command, operand, |request, prefix| {
+                    fault.inject(fd, request, prefix)
+                });
+            let trace = &sampled.trace;
+            fault.verify(outcome, trace, operand, original);
+            verify_selection(trace, operand, original, base);
+            let first_fd = verify_forward(&trace.attempts[2..5], fd, c"d", first);
+            assert_eq!(
+                trace.attempts[5].request,
+                named_request(first_fd, ForwardNamedStat, c"d").into()
+            );
+            trace.attempts[5].genuine(Observation::Metadata(second));
+            assert_eq!(
+                trace.attempts[6].request,
+                open_request(first_fd, ForwardSearchOpen, c"d").into()
+            );
+            let second_fd = trace.attempts[6].opened();
+            trace.attempts[6].genuine(Observation::Directory(second_fd));
+            sampled.verify_slots(
+                &census,
+                &baseline,
+                &[(first_fd, first), (second_fd, second)],
+            );
+            assert_eq!(held(fd), base);
+        },
+    );
 }
 
 #[test]
@@ -1441,7 +1784,7 @@ fn portable_terminal_named_stat_io() {
             Fault {
                 index: 5,
                 phase: TerminalNamedStat,
-                component: Some(c"plugin.py"),
+                component: Some((c"plugin.py", 8)),
                 errno: libc::ENOENT,
             },
             Build,
@@ -1469,7 +1812,7 @@ fn parent_io(census: Census, fault: Fault, field: ManifestPathField) {
         fault.inject(fd, request, prefix)
     });
     let trace = &sampled.trace;
-    fault.verify(outcome, trace, original);
+    fault.verify(outcome, trace, operand, original);
     trace.original(operand, Observation::Metadata(original));
     let mut acquired = Vec::new();
     if fault.phase != BaseHeldStat {
@@ -1518,7 +1861,7 @@ fn portable_parent_search_open_io() {
             Fault {
                 index: 5,
                 phase: ParentSearchOpen,
-                component: Some(c".."),
+                component: Some((c"..", 7)),
                 errno: libc::EACCES,
             },
             Command,
@@ -1534,7 +1877,7 @@ fn portable_parent_held_stat_io() {
             Fault {
                 index: 6,
                 phase: ParentHeldStat,
-                component: Some(c".."),
+                component: Some((c"..", 7)),
                 errno: libc::EIO,
             },
             Build,
@@ -1612,8 +1955,8 @@ fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
         initial,
         c"plugin.py",
         &[
-            forward(c"prior", base, prior),
-            forward(c"child", prior, named),
+            forward(c"prior", 2, base, prior),
+            forward(c"child", 8, prior, named),
         ],
     );
     assert_eq!(held(parent.as_fd().as_raw_fd()), named);
@@ -1658,7 +2001,7 @@ fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
     assert_eq!(
         error,
         Aux::ForwardDisagreement {
-            component: c"child".to_owned(),
+            component: component(c"child", 8),
             named: compared_named,
             held: compared_held,
         }
@@ -1739,7 +2082,7 @@ fn terminal_disagreement(census: Census, conflict: Conflict) {
         ordinary,
         initial,
         c"plugin.py",
-        &[forward(c"prior", base, prior)],
+        &[forward(c"prior", 2, base, prior)],
     );
     assert_eq!(held(parent.as_fd().as_raw_fd()), prior);
     drop(parent);
@@ -1770,7 +2113,7 @@ fn terminal_disagreement(census: Census, conflict: Conflict) {
     assert_eq!(
         error,
         Aux::TerminalDisagreement {
-            component: c"plugin.py".to_owned(),
+            component: component(c"plugin.py", 8),
             named: comparison
         }
     );
@@ -1992,50 +2335,45 @@ fn deep_discovery(census: &Census, depth: usize, check_headroom: bool) {
     let mut acquisitions = 0;
     let mut headroom_checks = 0;
     let mut trace = Trace::new(&anchor);
-    let outcome = run(
-        &anchor,
-        Entrypoint,
-        ManifestPathOperand::Relative(&operand),
-        |request| {
-            trace.dispatch_with(
-                request,
-                |_, _| Intervention::Native,
-                |attempt, _| {
-                    if let Some(Observation::Directory(acquired)) = attempt.returned {
-                        acquisitions += 1;
-                        let live = census.inventory();
-                        assert!(within_ceiling(&baseline, &live));
-                        let new = new_directories(&baseline, &live);
-                        assert_eq!(new[&acquired], fixture.intermediates[acquisitions - 1]);
-                        peak = peak.max(new.len());
-                        if check_headroom && new.len() == FD_CEILING && headroom_checks == 0 {
-                            let unrelated = tempfile::tempdir().unwrap();
-                            // Keep the caller opens live simultaneously while both discovery slots are live.
-                            let caller_fds: Vec<_> = (0..CALLER_HEADROOM)
-                                .map(|_| File::open(unrelated.path()).unwrap())
-                                .collect();
-                            let probe = census.inventory();
-                            assert_eq!(probe.len(), live.len() + CALLER_HEADROOM);
-                            for caller in &caller_fds {
-                                assert_eq!(probe[&caller.as_raw_fd()], path_stat(unrelated.path()));
-                            }
-                            drop(caller_fds);
-                            assert_eq!(census.inventory(), live);
-                            headroom_checks += 1;
+    let outcome = run(&anchor, Entrypoint, &operand, |request| {
+        trace.dispatch_with(
+            request,
+            |_, _| Intervention::Native,
+            |attempt, _| {
+                if let Some(Observation::Directory(acquired)) = attempt.returned {
+                    acquisitions += 1;
+                    let live = census.inventory();
+                    assert!(within_ceiling(&baseline, &live));
+                    let new = new_directories(&baseline, &live);
+                    assert_eq!(new[&acquired], fixture.intermediates[acquisitions - 1]);
+                    peak = peak.max(new.len());
+                    if check_headroom && new.len() == FD_CEILING && headroom_checks == 0 {
+                        let unrelated = tempfile::tempdir().unwrap();
+                        // Keep the caller opens live simultaneously while both discovery slots are live.
+                        let caller_fds: Vec<_> = (0..CALLER_HEADROOM)
+                            .map(|_| File::open(unrelated.path()).unwrap())
+                            .collect();
+                        let probe = census.inventory();
+                        assert_eq!(probe.len(), live.len() + CALLER_HEADROOM);
+                        for caller in &caller_fds {
+                            assert_eq!(probe[&caller.as_raw_fd()], path_stat(unrelated.path()));
                         }
+                        drop(caller_fds);
+                        assert_eq!(census.inventory(), live);
+                        headroom_checks += 1;
                     }
-                },
-            )
-        },
-    );
+                }
+            },
+        )
+    });
     assert_eq!(peak, FD_CEILING);
     assert_eq!(acquisitions, depth);
     assert_eq!(headroom_checks, usize::from(check_headroom));
 
     let mut expected_steps = Vec::new();
     let mut from = base;
-    for &to in &fixture.intermediates {
-        expected_steps.push(forward(c"d", from, to));
+    for (index, &to) in fixture.intermediates.iter().enumerate() {
+        expected_steps.push(forward(c"d", index * 2, from, to));
         from = to;
     }
     let parent = regular(outcome, expected, c"plugin.py", &expected_steps);
@@ -2211,7 +2549,7 @@ fn search_only_forward() -> bool {
         result,
         expected,
         c"plugin.py",
-        &[forward(c"search-only", base, reached)],
+        &[forward(c"search-only", 2, base, reached)],
     );
     trace.original(operand, Observation::Metadata(expected));
     assert_eq!(trace.attempts.len(), 6);

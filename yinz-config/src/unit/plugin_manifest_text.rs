@@ -174,6 +174,56 @@ fn enforces_the_inclusive_utf8_byte_limit_before_framing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn public_text_diagnostics_escape_raw_labels_and_clip_on_original_byte_boundaries() {
+    use super::tests::renderings;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let mut raw_label = b"./raw-\xfe\n".to_vec();
+    raw_label.resize(255, b's');
+    raw_label.extend(b"QSourceTail");
+    let label = Path::new(OsStr::from_bytes(&raw_label));
+    for (offset, escaped_suffix) in [
+        (254, r#"\xc3\xa9" [truncated]"#),
+        (255, r#"\xc3" [truncated]"#),
+    ] {
+        let field = format!("{}éFieldTail", "f".repeat(offset));
+        for (suffix, is_syntax) in [(" /-", true), (" \"value\"", false)] {
+            let text = format!("\"{field}\"{suffix}");
+            let error = parse_manifest(label, &text).unwrap_err();
+            let diagnostic = match &error {
+                ManifestTextError::Syntax {
+                    diagnostic, line, ..
+                } => {
+                    assert!(is_syntax);
+                    assert_eq!(*line, 1);
+                    diagnostic
+                },
+                ManifestTextError::Validation(diagnostic) => {
+                    assert!(!is_syntax);
+                    diagnostic
+                },
+            };
+            assert_eq!(diagnostic.source_path.as_os_str().as_bytes(), raw_label);
+            assert_eq!(diagnostic.field, field);
+            assert_eq!(diagnostic.admission_reason(), None);
+            for rendered in renderings(&error).into_iter().chain(renderings(diagnostic)) {
+                assert!(rendered.len() <= 5 * 1024);
+                assert!(rendered.contains(r"\xfe\n"), "{rendered}");
+                assert!(rendered.contains("sQ\" [truncated]"), "{rendered}");
+                assert!(rendered.contains(escaped_suffix), "{rendered}");
+                assert!(!rendered.contains("SourceTail"), "{rendered}");
+                assert!(!rendered.contains("FieldTail"), "{rendered}");
+                assert!(!rendered.contains('\u{fffd}'), "{rendered}");
+                if offset == 255 {
+                    assert!(!rendered.contains(r"\xa9"), "{rendered}");
+                }
+            }
+        }
+    }
+}
+
 fn block_comment(depth: usize) -> String {
     format!("{}pad{}", "/* ".repeat(depth), " */".repeat(depth))
 }

@@ -41,18 +41,21 @@ fn parse_manifest_public_api() {
 #[test]
 fn discover_manifest_path_public_api() {
     use std::{
-        ffi::CString,
         fs::{self, File, Metadata},
+        ops::Range,
         os::{
             fd::{AsFd, AsRawFd},
             unix::fs::{symlink, MetadataExt},
         },
     };
     use yinz_config::plugin_manifest::{
-        discover_manifest_path, ManifestPathField as Field, ManifestPathLinkRole as Link,
-        ManifestPathOperand as Operand, ManifestPathOutcome as Outcome, ManifestPathStep as Step,
-        NativePathMetadata,
+        discover_manifest_path, ManifestCommand, ManifestPathAdmissionError,
+        ManifestPathAdmissionReason, ManifestPathComponent, ManifestPathDeclaration as Declaration,
+        ManifestPathField as Field, ManifestPathLinkRole as Link, ManifestPathOutcome as Outcome,
+        ManifestPathParent, ManifestPathStep as Step, NativePathMetadata,
     };
+
+    const LABEL: &str = "./diagnostics//../plugin.kdl";
 
     fn assert_native(value: NativePathMetadata, witness: &Metadata) {
         // POSIX mode bits above the permission and special bits encode the file type.
@@ -67,18 +70,91 @@ fn discover_manifest_path_public_api() {
         assert_eq!(value.inode, witness.ino());
     }
 
-    fn relative(program: &ManifestProgram) -> &str {
-        match program {
-            ManifestProgram::RelativePath(path) => path,
-            other => panic!("expected a parsed relative path, got {other:?}"),
-        }
+    fn exec(launch: &ManifestLaunch) -> &ManifestCommand {
+        let ManifestLaunch::Exec(command) = launch else {
+            panic!("expected an exec launch, got {launch:?}");
+        };
+        command
     }
 
     fn entrypoint(launch: &ManifestLaunch) -> &str {
-        match launch {
-            ManifestLaunch::Configured { entrypoint, .. } => entrypoint,
-            other => panic!("expected a configured launch, got {other:?}"),
+        let ManifestLaunch::Configured { entrypoint, .. } = launch else {
+            panic!("expected a configured launch, got {launch:?}");
+        };
+        entrypoint
+    }
+
+    fn declaration_matches(
+        actual: Declaration<'_>,
+        field: Field,
+        field_name: &str,
+        spelling: &str,
+        args: Option<&[&str]>,
+    ) {
+        assert_eq!(actual.field(), field);
+        assert_eq!(actual.field().as_kdl_name(), field_name);
+        assert_eq!(
+            actual.source_path().as_os_str().as_encoded_bytes(),
+            LABEL.as_bytes()
+        );
+        assert_eq!(actual.spelling(), spelling);
+        assert_eq!(
+            actual
+                .args()
+                .map(|args| args.iter().map(String::as_str).collect::<Vec<_>>())
+                .as_deref(),
+            args
+        );
+    }
+
+    fn assert_component(
+        actual: &ManifestPathComponent,
+        spelling: &str,
+        range: Range<usize>,
+        bytes: &[u8],
+    ) {
+        assert_eq!(actual.range(), range);
+        assert_eq!(&spelling.as_bytes()[actual.range()], bytes);
+        assert_eq!(actual.as_bytes(), bytes);
+        assert_eq!(actual.as_c_str().to_bytes(), bytes);
+    }
+
+    fn assert_walk(
+        steps: &[Step],
+        spelling: &str,
+        base: &Metadata,
+        expected: &[(Range<usize>, &[u8], &Metadata)],
+    ) {
+        assert_eq!(steps.len(), expected.len());
+        let mut before = base;
+        for (step, (range, bytes, after)) in steps.iter().zip(expected) {
+            let name = match step {
+                Step::Forward {
+                    name,
+                    from,
+                    named,
+                    held,
+                } => {
+                    assert_ne!(*bytes, b"..");
+                    assert_native(*from, before);
+                    assert_native(*named, after);
+                    assert_native(*held, after);
+                    name
+                },
+                Step::Parent { name, from, to } => {
+                    assert_eq!(*bytes, b"..");
+                    assert_native(*from, before);
+                    assert_native(*to, after);
+                    name
+                },
+            };
+            assert_component(name, spelling, range.clone(), bytes);
+            before = after;
         }
+    }
+
+    fn identity(stat: &Metadata) -> (u64, u64) {
+        (stat.dev(), stat.ino())
     }
 
     fn live_stat(parent: &impl AsFd) -> Metadata {
@@ -87,89 +163,184 @@ fn discover_manifest_path_public_api() {
             .unwrap()
     }
 
-    fn assert_same_object(left: &Metadata, right: &Metadata) {
-        assert_eq!((left.dev(), left.ino()), (right.dev(), right.ino()));
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("local");
     let repo = dir.path().join("repo");
     let tools = repo.join("tools");
     let shared = repo.join("shared");
-    let links = repo.join("links");
+    let nested = tools.join("nested");
     fs::create_dir_all(local.join("target/release")).unwrap();
-    for path in [&tools, &shared, &links] {
-        fs::create_dir_all(path).unwrap();
-    }
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(tools.join("é")).unwrap();
+    fs::create_dir(&shared).unwrap();
     fs::write(local.join("target/release/my-plugin"), "").unwrap();
     fs::write(tools.join("plugin.py"), "tools").unwrap();
     fs::write(shared.join("plugin.py"), "shared").unwrap();
-    symlink("../shared", links.join("hop")).unwrap();
-    symlink("../shared/plugin.py", links.join("plugin-link.py")).unwrap();
+    fs::write(shared.join("name"), "shared").unwrap();
+    fs::write(nested.join("name"), "nested").unwrap();
+    symlink("../../shared", nested.join("hop")).unwrap();
+    symlink("../../shared/name", nested.join("name-link")).unwrap();
 
-    let label = Path::new("./diagnostics/../plugin.kdl");
+    let label = LABEL.to_owned();
+    let source = Path::new(&label);
     let local_text = r#"
 runner "exec"
 command "./target/release/my-plugin" "--mode" "stdio"
 build "cargo" "build" "--release" "--bin" "my-plugin"
 "#;
-    let tools_text = "runner \"python\"\nentrypoint \"./plugin.py\"\n";
+    let tools_text = "runner \"python\"\nentrypoint \"plugin.py\"\n";
     fs::write(local.join("plugin.kdl"), local_text).unwrap();
     fs::write(tools.join("plugin.kdl"), tools_text).unwrap();
     let local_fd = File::open(&local).unwrap();
     let tools_fd = File::open(&tools).unwrap();
+    let local_stat = local_fd.metadata().unwrap();
     let tools_stat = tools_fd.metadata().unwrap();
-    let repo_stat = fs::metadata(&repo).unwrap();
-    let shared_stat = fs::metadata(&shared).unwrap();
-    let links_stat = fs::metadata(&links).unwrap();
+    let repo_stat = File::open(&repo).unwrap().metadata().unwrap();
+    let shared_stat = File::open(&shared).unwrap().metadata().unwrap();
+    let nested_stat = File::open(&nested).unwrap().metadata().unwrap();
+    let first_stat = File::open(tools.join("é")).unwrap().metadata().unwrap();
+    let target_stat = File::open(local.join("target"))
+        .unwrap()
+        .metadata()
+        .unwrap();
+    let release_stat = File::open(local.join("target/release"))
+        .unwrap()
+        .metadata()
+        .unwrap();
 
-    let local_manifest = parse_manifest(label, local_text).unwrap();
-    let ManifestLaunch::Exec(command) = &local_manifest.launch else {
-        panic!("expected local exec launch");
-    };
+    let local_manifest = parse_manifest(source, local_text).unwrap();
+    let command = exec(&local_manifest.launch);
     let build = local_manifest.build.as_ref().unwrap();
     assert_eq!(build.program, ManifestProgram::Lookup("cargo".into()));
-    let lookup = discover_manifest_path(Field::Build, local_fd.as_fd(), Operand::Lookup);
-    assert_eq!(lookup.field, Field::Build);
-    assert!(matches!(lookup.outcome, Outcome::Lookup));
-    let tools_manifest = parse_manifest(label, tools_text).unwrap();
+    let lookup = {
+        let local_base = File::open(&local).unwrap();
+        let result =
+            discover_manifest_path(Declaration::build(source, build), local_base.as_fd()).unwrap();
+        assert!(matches!(result.outcome, Outcome::Lookup));
+        result.declaration()
+    };
+    declaration_matches(
+        lookup,
+        Field::Build,
+        "build",
+        "cargo",
+        Some(&["build", "--release", "--bin", "my-plugin"]),
+    );
+
+    let lookup_manifest =
+        parse_manifest(source, "runner \"exec\"\ncommand \"demo\" \"kept\"\n").unwrap();
+    let result = discover_manifest_path(
+        Declaration::command(source, exec(&lookup_manifest.launch)),
+        tools_fd.as_fd(),
+    )
+    .unwrap();
+    assert!(matches!(result.outcome, Outcome::Lookup));
+    declaration_matches(
+        result.declaration(),
+        Field::Command,
+        "command",
+        "demo",
+        Some(&["kept"]),
+    );
+
+    let tools_manifest = parse_manifest(source, tools_text).unwrap();
     let sibling_manifest = parse_manifest(
-        label,
+        source,
         "runner \"python\"\nentrypoint \"../shared/plugin.py\"\n",
     )
     .unwrap();
-    for (field, anchor, spelling, terminal, expected_path, expected_parent, expected_steps) in [
+    let unicode_manifest = parse_manifest(
+        source,
+        "runner \"python\"\nentrypoint \"./é//./../nested/name\"\n",
+    )
+    .unwrap();
+    let regular_walk: &[(Range<usize>, &[u8], &Metadata)] = &[
+        (2..4, "é".as_bytes(), &first_stat),
+        (8..10, b"..", &tools_stat),
+        (11..17, b"nested", &nested_stat),
+    ];
+    for (
+        declaration,
+        field,
+        field_name,
+        spelling,
+        args,
+        anchor,
+        base,
+        path,
+        reached,
+        walk,
+        terminal_range,
+        terminal,
+    ) in [
         (
+            Declaration::command(source, command),
             Field::Command,
+            "command",
+            "./target/release/my-plugin",
+            Some(["--mode", "stdio"].as_slice()),
             &local_fd,
-            relative(&command.program),
-            c"my-plugin",
+            &local_stat,
             local.join("target/release/my-plugin"),
-            local.join("target/release"),
-            2,
+            &release_stat,
+            [
+                (2..8, b"target".as_slice(), &target_stat),
+                (9..16, b"release".as_slice(), &release_stat),
+            ]
+            .as_slice(),
+            17..26,
+            b"my-plugin".as_slice(),
         ),
         (
+            Declaration::entrypoint(source, entrypoint(&tools_manifest.launch)),
             Field::Entrypoint,
+            "entrypoint",
+            "plugin.py",
+            None,
             &tools_fd,
-            entrypoint(&tools_manifest.launch),
-            c"plugin.py",
+            &tools_stat,
             tools.join("plugin.py"),
-            tools.clone(),
-            0,
+            &tools_stat,
+            &[],
+            0..9,
+            b"plugin.py".as_slice(),
         ),
         (
+            Declaration::entrypoint(source, entrypoint(&sibling_manifest.launch)),
             Field::Entrypoint,
+            "entrypoint",
+            "../shared/plugin.py",
+            None,
             &tools_fd,
-            entrypoint(&sibling_manifest.launch),
-            c"plugin.py",
+            &tools_stat,
             shared.join("plugin.py"),
-            shared.clone(),
-            2,
+            &shared_stat,
+            [
+                (0..2, b"..".as_slice(), &repo_stat),
+                (3..9, b"shared".as_slice(), &shared_stat),
+            ]
+            .as_slice(),
+            10..19,
+            b"plugin.py".as_slice(),
+        ),
+        (
+            Declaration::entrypoint(source, entrypoint(&unicode_manifest.launch)),
+            Field::Entrypoint,
+            "entrypoint",
+            "./é//./../nested/name",
+            None,
+            &tools_fd,
+            &tools_stat,
+            nested.join("name"),
+            &nested_stat,
+            regular_walk,
+            18..22,
+            b"name".as_slice(),
         ),
     ] {
-        let prepared = CString::new(spelling).unwrap();
-        let result = discover_manifest_path(field, anchor.as_fd(), Operand::Relative(&prepared));
-        assert_eq!(result.field, field);
+        let result = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
+        let original = result.declaration();
+        declaration_matches(original, field, field_name, spelling, args);
         let Outcome::Regular {
             initial_selection,
             named,
@@ -180,87 +351,79 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         else {
             panic!("expected regular outcome, got {:?}", result.outcome);
         };
-        assert_eq!(name.as_c_str(), terminal);
-        assert_eq!(steps.len(), expected_steps);
-        assert_native(initial_selection, &fs::metadata(&expected_path).unwrap());
-        assert_native(named, &fs::symlink_metadata(&expected_path).unwrap());
+        assert_walk(&steps, original.spelling(), base, walk);
+        assert_component(&name, original.spelling(), terminal_range, terminal);
+        assert_native(initial_selection, &fs::metadata(&path).unwrap());
+        assert_native(named, &fs::symlink_metadata(&path).unwrap());
         let live = live_stat(&parent);
-        assert_same_object(&live, &fs::metadata(&expected_parent).unwrap());
-        if expected_parent == shared {
-            assert_ne!(
-                (live.dev(), live.ino()),
-                (tools_stat.dev(), tools_stat.ino())
+        assert_eq!(identity(&live), identity(reached));
+        if steps.is_empty() {
+            assert!(
+                matches!(parent, ManifestPathParent::BorrowedBase(fd) if fd.as_raw_fd() == anchor.as_raw_fd())
             );
-            let [Step::Parent { name, from, to }, Step::Forward {
-                name: sibling,
-                named,
-                held,
-                ..
-            }] = steps.as_slice()
-            else {
-                panic!("expected native parent and sibling steps, got {steps:?}");
-            };
-            assert_eq!(name.as_c_str(), c"..");
-            assert_eq!(sibling.as_c_str(), c"shared");
-            assert_native(*from, &tools_stat);
-            assert_native(*to, &repo_stat);
-            assert_native(*named, &shared_stat);
-            assert_native(*held, &live);
-        } else if expected_parent == tools {
-            assert_eq!(parent.as_fd().as_raw_fd(), tools_fd.as_raw_fd());
+        } else {
+            assert!(matches!(parent, ManifestPathParent::OwnedReached(_)));
+            assert_ne!(identity(&live), identity(base));
         }
         drop(parent);
-        assert_same_object(&anchor.metadata().unwrap(), &live_stat(anchor));
+        assert_eq!(identity(&live_stat(anchor)), identity(base));
     }
-    assert_ne!(
-        fs::metadata(tools.join("plugin.py")).unwrap().ino(),
-        fs::metadata(shared.join("plugin.py")).unwrap().ino(),
-    );
 
-    let intermediate_exec = parse_manifest(
-        label,
-        "runner \"exec\"\ncommand \"../links/hop/plugin.py\" \"kept\"\n",
-    )
-    .unwrap();
-    let ManifestLaunch::Exec(intermediate_command) = &intermediate_exec.launch else {
-        panic!("expected intermediate-link exec launch");
-    };
-    let intermediate_provider = parse_manifest(label, "runner \"python\"\nentrypoint \"./plugin.py\"\nagent-provider \"../links/hop/plugin.py\"\n").unwrap();
-    let terminal = parse_manifest(label, "runner \"python\"\nentrypoint \"../links/plugin-link.py\"\nbuild \"../links/plugin-link.py\" \"kept\"\n").unwrap();
-    let terminal_build = terminal.build.as_ref().unwrap();
-    for (field, role, operand, component) in [
+    let intermediate = parse_manifest(source, "runner \"exec\"\ncommand \"./é//./../nested/hop/name\" \"kept\"\nagent-provider \"./é//./../nested/hop/name\"\n").unwrap();
+    let terminal = parse_manifest(source, "runner \"python\"\nentrypoint \"./é//./../nested/name-link\"\nbuild \"./é//./../nested/name-link\" \"kept\"\n").unwrap();
+    for (declaration, field, field_name, spelling, args, link_role, range, name_bytes, link_path) in [
         (
+            Declaration::command(source, exec(&intermediate.launch)),
             Field::Command,
+            "command",
+            "./é//./../nested/hop/name",
+            Some(["kept"].as_slice()),
             Link::Intermediate,
-            relative(&intermediate_command.program),
-            c"hop",
+            18..21,
+            b"hop".as_slice(),
+            nested.join("hop"),
         ),
         (
+            Declaration::agent_provider(source, intermediate.agent_provider.as_deref().unwrap()),
             Field::AgentProvider,
+            "agent-provider",
+            "./é//./../nested/hop/name",
+            None,
             Link::Intermediate,
-            intermediate_provider.agent_provider.as_deref().unwrap(),
-            c"hop",
+            18..21,
+            b"hop".as_slice(),
+            nested.join("hop"),
         ),
         (
+            Declaration::build(source, terminal.build.as_ref().unwrap()),
             Field::Build,
+            "build",
+            "./é//./../nested/name-link",
+            Some(["kept"].as_slice()),
             Link::Terminal,
-            relative(&terminal_build.program),
-            c"plugin-link.py",
+            18..27,
+            b"name-link".as_slice(),
+            nested.join("name-link"),
         ),
         (
+            Declaration::entrypoint(source, entrypoint(&terminal.launch)),
             Field::Entrypoint,
+            "entrypoint",
+            "./é//./../nested/name-link",
+            None,
             Link::Terminal,
-            entrypoint(&terminal.launch),
-            c"plugin-link.py",
+            18..27,
+            b"name-link".as_slice(),
+            nested.join("name-link"),
         ),
     ] {
-        let prepared = CString::new(operand).unwrap();
-        let result = discover_manifest_path(field, tools_fd.as_fd(), Operand::Relative(&prepared));
-        assert_eq!(result.field, field);
+        let result = discover_manifest_path(declaration, tools_fd.as_fd()).unwrap();
+        let original = result.declaration();
+        declaration_matches(original, field, field_name, spelling, args);
         let Outcome::LinkHandoff {
+            role,
             initial_selection,
             named,
-            role: actual_role,
             name,
             steps,
             parent,
@@ -268,67 +431,60 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         else {
             panic!("expected link handoff, got {:?}", result.outcome);
         };
-        assert_eq!(actual_role, role);
-        assert_eq!(name.as_c_str(), component);
-        let witness = fs::symlink_metadata(links.join(component.to_str().unwrap())).unwrap();
-        assert!(witness.is_symlink());
-        assert_native(named, &witness);
-        assert_native(
-            initial_selection,
-            &fs::metadata(tools.join(operand)).unwrap(),
-        );
-        let [Step::Parent {
-            name: up,
-            from: tools_observed,
-            to: repo_observed,
-        }, Step::Forward {
-            name: forward,
-            from: from_repo,
-            named: named_links,
-            held: held_links,
-        }] = steps.as_slice()
-        else {
-            panic!("expected ordered parent and links steps, got {steps:?}");
-        };
-        assert_eq!(up.as_c_str(), c"..");
-        assert_eq!(forward.as_c_str(), c"links");
-        assert_native(*tools_observed, &tools_stat);
-        assert_native(*repo_observed, &repo_stat);
-        assert_native(*from_repo, &repo_stat);
-        assert_native(*named_links, &links_stat);
+        assert_eq!(role, link_role);
+        assert_walk(&steps, original.spelling(), &tools_stat, regular_walk);
+        assert_component(&name, original.spelling(), range, name_bytes);
+        let selected = fs::metadata(shared.join("name")).unwrap();
+        assert_native(initial_selection, &selected);
+        assert_native(named, &fs::symlink_metadata(link_path).unwrap());
         let live = live_stat(&parent);
-        assert_native(*held_links, &live);
-        assert_same_object(&live, &links_stat);
-        assert_ne!(
-            (live.dev(), live.ino()),
-            (tools_stat.dev(), tools_stat.ino())
-        );
-        assert_ne!(
-            (live.dev(), live.ino()),
-            (shared_stat.dev(), shared_stat.ino())
-        );
+        assert_eq!(identity(&live), identity(&nested_stat));
+        assert_ne!(identity(&live), identity(&tools_stat));
+        assert_ne!(identity(&live), identity(&shared_stat));
+        assert_ne!(identity(&live), identity(&selected));
+        assert!(matches!(parent, ManifestPathParent::OwnedReached(_)));
         drop(parent);
-        assert_same_object(&tools_fd.metadata().unwrap(), &tools_stat);
+        assert_eq!(identity(&live_stat(&tools_fd)), identity(&tools_stat));
     }
 
     let missing =
-        parse_manifest(label, "runner \"python\"\nentrypoint \"./missing.py\"\n").unwrap();
-    let operand = CString::new(entrypoint(&missing.launch)).unwrap();
+        parse_manifest(source, "runner \"python\"\nentrypoint \"./missing.py\"\n").unwrap();
     let result = discover_manifest_path(
-        Field::Entrypoint,
+        Declaration::entrypoint(source, entrypoint(&missing.launch)),
         tools_fd.as_fd(),
-        Operand::Relative(&operand),
+    )
+    .unwrap();
+    declaration_matches(
+        result.declaration(),
+        Field::Entrypoint,
+        "entrypoint",
+        "./missing.py",
+        None,
     );
-    assert_eq!(result.field, Field::Entrypoint);
     let witness = fs::metadata(tools.join("./missing.py")).unwrap_err();
     assert!(
         matches!(result.outcome, Outcome::OriginalError { errno } if Some(errno) == witness.raw_os_error())
     );
-    assert_eq!(operand.as_c_str(), c"./missing.py");
-    assert_eq!(command.args, ["--mode", "stdio"]);
-    assert_eq!(build.args, ["build", "--release", "--bin", "my-plugin"]);
-    assert_eq!(intermediate_command.args, ["kept"]);
-    assert_eq!(terminal_build.args, ["kept"]);
+
+    let malformed = ManifestCommand {
+        program: ManifestProgram::RelativePath("./nested/.".to_owned()),
+        args: vec!["kept".to_owned()],
+    };
+    let error: ManifestPathAdmissionError<'_> = {
+        let base = File::open(&tools).unwrap();
+        discover_manifest_path(Declaration::command(source, &malformed), base.as_fd()).unwrap_err()
+    };
+    assert_eq!(
+        error.reason(),
+        ManifestPathAdmissionReason::MalformedSpelling
+    );
+    declaration_matches(
+        error.declaration(),
+        Field::Command,
+        "command",
+        "./nested/.",
+        Some(&["kept"]),
+    );
     assert_eq!(
         fs::read_to_string(local.join("plugin.kdl")).unwrap(),
         local_text
@@ -337,7 +493,6 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         fs::read_to_string(tools.join("plugin.kdl")).unwrap(),
         tools_text
     );
-    assert_same_object(&tools_fd.metadata().unwrap(), &tools_stat);
 }
 
 #[test]

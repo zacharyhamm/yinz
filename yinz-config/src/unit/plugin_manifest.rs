@@ -36,6 +36,246 @@ fn span_of(input: &str, spelling: &str) -> Option<ManifestSpan> {
     })
 }
 
+fn declaration_node(field: &str, spelling: String) -> KdlNode {
+    let mut node = KdlNode::new(field);
+    node.set_span(25..45);
+    let mut entry = KdlEntry::new(spelling);
+    entry.set_span(30..42);
+    node.entries_mut().push(entry);
+    node
+}
+
+#[test]
+fn oversized_incompatible_launch_operands_keep_the_field_node_diagnostic() {
+    let spelling = format!("./x{}", "é".repeat(32_767));
+    assert_eq!(spelling.len(), 65_537);
+    for (input, field, expected, detail) in [
+        (
+            "runner \"python\"\nentrypoint \"plugin.py\"",
+            "command",
+            r#"entrypoint "<relative file path>" for a configured runner"#,
+            r#"incompatible with runner "python""#,
+        ),
+        (
+            EXEC_MANIFEST,
+            "entrypoint",
+            r#"command "<program>" "<arg>"... for runner "exec""#,
+            r#"incompatible with runner "exec""#,
+        ),
+    ] {
+        let mut document = parsed(input);
+        document
+            .nodes_mut()
+            .push(declaration_node(field, spelling.clone()));
+        let error = validate_manifest(Path::new(SOURCE), &document).unwrap_err();
+        assert_diagnostic(
+            &error,
+            field,
+            expected,
+            Some(ManifestSpan {
+                byte_offset: 25,
+                byte_len: 20,
+            }),
+        );
+        assert_eq!(error.detail, detail);
+        assert_eq!(error.admission_reason(), None);
+    }
+}
+
+#[test]
+fn constructed_ast_admits_exact_decoded_byte_boundary_for_each_path_field() {
+    use ManifestPathAdmissionReason::*;
+    for (field, prefix) in [
+        ("command", "xx"),
+        ("command", "./"),
+        ("build", "xx"),
+        ("build", "./"),
+        ("entrypoint", "./"),
+        ("agent-provider", "./"),
+    ] {
+        for (tail, len, reason) in [
+            ("x", 65_535, None),
+            ("xx", 65_536, None),
+            (
+                "xxx",
+                65_537,
+                Some(TooLong {
+                    actual_bytes: 65_537,
+                    limit: 65_536,
+                }),
+            ),
+            (
+                "x\0x",
+                65_537,
+                Some(TooLong {
+                    actual_bytes: 65_537,
+                    limit: 65_536,
+                }),
+            ),
+            (
+                "xx/",
+                65_537,
+                Some(TooLong {
+                    actual_bytes: 65_537,
+                    limit: 65_536,
+                }),
+            ),
+            ("\0x", 65_536, Some(EmbeddedNul)),
+            ("x/", 65_536, Some(MalformedSpelling)),
+        ] {
+            let spelling = format!("{prefix}{}{tail}", "é".repeat(32_766));
+            assert_eq!(spelling.len(), len);
+            let input = match field {
+                "command" => "runner \"exec\"",
+                "entrypoint" => "runner \"python\"",
+                _ => EXEC_MANIFEST,
+            };
+            let mut document = parsed(input);
+            document
+                .nodes_mut()
+                .push(declaration_node(field, spelling.clone()));
+            let result = validate_manifest(Path::new(SOURCE), &document);
+            if let Some(reason) = reason {
+                let diagnostic = result.unwrap_err();
+                assert_diagnostic(
+                    &diagnostic,
+                    field,
+                    expected_form(field),
+                    Some(ManifestSpan {
+                        byte_offset: 30,
+                        byte_len: 12,
+                    }),
+                );
+                assert_eq!(diagnostic.admission_reason(), Some(reason));
+                continue;
+            }
+            let manifest = result.unwrap();
+            let as_program = || {
+                if prefix == "./" {
+                    ManifestProgram::RelativePath(spelling.clone())
+                } else {
+                    ManifestProgram::Lookup(spelling.clone())
+                }
+            };
+            match field {
+                "command" => assert_eq!(
+                    manifest.launch,
+                    ManifestLaunch::Exec(ManifestCommand {
+                        program: as_program(),
+                        args: Vec::new()
+                    })
+                ),
+                "build" => assert_eq!(manifest.build.unwrap().program, as_program()),
+                "entrypoint" => assert_eq!(
+                    manifest.launch,
+                    ManifestLaunch::Configured {
+                        runner: "python".into(),
+                        entrypoint: spelling.clone()
+                    }
+                ),
+                "agent-provider" => {
+                    assert_eq!(manifest.agent_provider.as_deref(), Some(spelling.as_str()))
+                },
+                _ => unreachable!(),
+            }
+            if len == 65_536 {
+                let text = format!("{input}\n{field} \"{spelling}\"\n");
+                assert!(matches!(
+                    parse_manifest(Path::new(SOURCE), &text),
+                    Err(ManifestTextError::Syntax { diagnostic, .. }) if diagnostic.field == "document" && diagnostic.admission_reason().is_none()
+                ));
+            }
+        }
+    }
+}
+
+pub(super) fn renderings(value: &(impl fmt::Display + fmt::Debug)) -> [String; 3] {
+    [
+        format!("{value}"),
+        format!("{value:?}"),
+        format!("{value:#?}"),
+    ]
+}
+
+#[test]
+fn all_diagnostic_text_fields_are_clipped_before_escaping() {
+    use std::error::Error;
+
+    const EXPECTED_BYTES: [u8; 6 * 1024] = {
+        let mut bytes = [1; 6 * 1024];
+        bytes[255] = b'E';
+        bytes[256] = b'Z';
+        bytes
+    };
+    const EXPECTED: &str = match std::str::from_utf8(&EXPECTED_BYTES) {
+        Ok(value) => value,
+        Err(_) => panic!("expected UTF-8 fixture"),
+    };
+    let mut diagnostic = invalid("runner \"exec\"");
+    diagnostic.expected = EXPECTED;
+    let validation = ManifestTextError::Validation(diagnostic.clone());
+    for rendered in renderings(&diagnostic)
+        .into_iter()
+        .chain(renderings(&validation))
+    {
+        assert!(rendered.len() <= 5 * 1024);
+        assert!(rendered.contains(r#"\x01E" [truncated]"#));
+        assert!(!rendered.contains("EZ"));
+    }
+    let nested = validation
+        .source()
+        .unwrap()
+        .downcast_ref::<ManifestError>()
+        .unwrap();
+    assert_eq!(nested.expected, EXPECTED);
+    assert_eq!(diagnostic.expected.as_bytes(), EXPECTED_BYTES);
+
+    let source = format!("{}SSourceTail", "\u{2}".repeat(255));
+    let field = format!("{}FFieldTail", "\u{3}".repeat(255));
+    let detail = format!("{}DDetailTail", "\u{4}".repeat(255));
+    diagnostic.source_path = PathBuf::from(&source);
+    diagnostic.field.clone_from(&field);
+    diagnostic.detail.clone_from(&detail);
+    let validation = ManifestTextError::Validation(diagnostic.clone());
+    let syntax = ManifestTextError::Syntax {
+        diagnostic: diagnostic.clone(),
+        line: 2,
+        column: 9,
+    };
+    for rendered in renderings(&diagnostic)
+        .into_iter()
+        .chain(renderings(&validation))
+        .chain(renderings(&syntax))
+    {
+        assert!(rendered.len() <= 5 * 1024, "{}", rendered.len());
+        for included in [
+            r#"\x01E" [truncated]"#,
+            r#"\x02S" [truncated]"#,
+            r#"\x03F" [truncated]"#,
+            r#"\x04D" [truncated]"#,
+        ] {
+            assert!(rendered.contains(included));
+        }
+        for excluded in ["SourceTail", "FieldTail", "DetailTail", "EZ"] {
+            assert!(!rendered.contains(excluded));
+        }
+    }
+    for wrapper in [&validation, &syntax] {
+        let nested = wrapper
+            .source()
+            .unwrap()
+            .downcast_ref::<ManifestError>()
+            .unwrap();
+        assert_eq!(
+            nested.source_path.as_os_str().as_encoded_bytes(),
+            source.as_bytes()
+        );
+        assert_eq!(nested.field, field);
+        assert_eq!(nested.detail, detail);
+        assert_eq!(nested.expected, EXPECTED);
+    }
+}
+
 #[test]
 fn complete_manifest_outlives_ast() {
     let document = parsed(

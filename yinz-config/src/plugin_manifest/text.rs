@@ -336,6 +336,7 @@ impl Framer<'_> {
                 field: field.unwrap_or(DOCUMENT_FIELD).to_owned(),
                 expected: field.map_or(DOCUMENT_FORM, expected_form),
                 detail: detail.into(),
+                admission_reason: None,
                 span: Some(ManifestSpan {
                     byte_offset: span.start,
                     byte_len: span.len(),

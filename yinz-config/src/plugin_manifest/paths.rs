@@ -1,8 +1,14 @@
+use super::{
+    admit_file, admit_program, Excerpt, ManifestCommand, ManifestPathAdmissionReason,
+    ManifestProgram, ProgramKind,
+};
 use std::{
     ffi::{CStr, CString},
-    io,
+    fmt, io,
     mem::MaybeUninit,
+    ops::Range,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    path::Path,
 };
 
 /// The declaration that supplied the operand.
@@ -14,11 +20,174 @@ pub enum ManifestPathField {
     AgentProvider,
 }
 
-/// A program lookup or a prepared, NUL-terminated native path.
-#[derive(Debug, Clone, Copy)]
-pub enum ManifestPathOperand<'a> {
-    Lookup,
-    Relative(&'a CStr),
+impl ManifestPathField {
+    pub fn as_kdl_name(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Build => "build",
+            Self::Entrypoint => "entrypoint",
+            Self::AgentProvider => "agent-provider",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DeclarationOperand<'a> {
+    Program(&'a ManifestCommand),
+    File(&'a str),
+}
+
+/// Exact decoded spelling and its source label. The label is used for diagnostics.
+/// Command and build declarations also borrow the original argv.
+#[derive(Clone, Copy)]
+pub struct ManifestPathDeclaration<'a> {
+    field: ManifestPathField,
+    source_path: &'a Path,
+    operand: DeclarationOperand<'a>,
+}
+
+impl<'a> ManifestPathDeclaration<'a> {
+    pub fn command(source_path: &'a Path, command: &'a ManifestCommand) -> Self {
+        Self {
+            field: ManifestPathField::Command,
+            source_path,
+            operand: DeclarationOperand::Program(command),
+        }
+    }
+
+    pub fn build(source_path: &'a Path, command: &'a ManifestCommand) -> Self {
+        Self {
+            field: ManifestPathField::Build,
+            source_path,
+            operand: DeclarationOperand::Program(command),
+        }
+    }
+
+    pub fn entrypoint(source_path: &'a Path, path: &'a str) -> Self {
+        Self {
+            field: ManifestPathField::Entrypoint,
+            source_path,
+            operand: DeclarationOperand::File(path),
+        }
+    }
+
+    pub fn agent_provider(source_path: &'a Path, path: &'a str) -> Self {
+        Self {
+            field: ManifestPathField::AgentProvider,
+            source_path,
+            operand: DeclarationOperand::File(path),
+        }
+    }
+
+    pub fn field(&self) -> ManifestPathField {
+        self.field
+    }
+
+    pub fn source_path(&self) -> &'a Path {
+        self.source_path
+    }
+
+    pub fn spelling(&self) -> &'a str {
+        match self.operand {
+            DeclarationOperand::Program(command) => match &command.program {
+                ManifestProgram::Lookup(spelling) | ManifestProgram::RelativePath(spelling) => {
+                    spelling
+                },
+            },
+            DeclarationOperand::File(spelling) => spelling,
+        }
+    }
+
+    pub fn args(&self) -> Option<&'a [String]> {
+        match self.operand {
+            DeclarationOperand::Program(command) => Some(&command.args),
+            DeclarationOperand::File(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ManifestPathDeclaration<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {} {}",
+            Excerpt::path(self.source_path),
+            self.field.as_kdl_name(),
+            Excerpt(self.spelling().as_bytes())
+        )
+    }
+}
+
+impl fmt::Debug for ManifestPathDeclaration<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestPathDeclaration")
+            .field("field", &self.field)
+            .field("source_path", &Excerpt::path(self.source_path))
+            .field("spelling", &Excerpt(self.spelling().as_bytes()))
+            .finish()
+    }
+}
+
+/// A refused declaration, with its original spelling, label and argument slice still available.
+#[derive(Debug)]
+pub struct ManifestPathAdmissionError<'a> {
+    declaration: ManifestPathDeclaration<'a>,
+    reason: ManifestPathAdmissionReason,
+}
+
+impl<'a> ManifestPathAdmissionError<'a> {
+    pub fn declaration(&self) -> ManifestPathDeclaration<'a> {
+        self.declaration
+    }
+
+    pub fn reason(&self) -> ManifestPathAdmissionReason {
+        self.reason
+    }
+}
+
+impl fmt::Display for ManifestPathAdmissionError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.declaration, self.reason)
+    }
+}
+
+impl std::error::Error for ManifestPathAdmissionError<'_> {}
+
+/// A native component and its half-open byte range in the original decoded spelling.
+#[derive(PartialEq, Eq)]
+pub struct ManifestPathComponent {
+    name: CString,
+    range: Range<usize>,
+}
+
+impl ManifestPathComponent {
+    pub(super) fn new(bytes: &[u8], range: Range<usize>) -> Self {
+        Self {
+            // The bytes came from the non-NUL portion of a CStr.
+            name: CString::new(bytes).expect("native path component contains no NUL"),
+            range,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.name.to_bytes()
+    }
+
+    pub fn as_c_str(&self) -> &CStr {
+        &self.name
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+}
+
+impl fmt::Debug for ManifestPathComponent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestPathComponent")
+            .field("range", &self.range)
+            .finish()
+    }
 }
 
 /// Common native metadata observed by one stat operation.
@@ -33,13 +202,13 @@ pub struct NativePathMetadata {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ManifestPathStep {
     Forward {
-        name: CString,
+        name: ManifestPathComponent,
         from: NativePathMetadata,
         named: NativePathMetadata,
         held: NativePathMetadata,
     },
     Parent {
-        name: CString,
+        name: ManifestPathComponent,
         from: NativePathMetadata,
         to: NativePathMetadata,
     },
@@ -83,23 +252,24 @@ pub enum ManifestPathPhase {
 pub enum ManifestPathAuxiliaryError {
     Io {
         phase: ManifestPathPhase,
-        component: Option<CString>,
+        component: Option<ManifestPathComponent>,
         errno: i32,
     },
     ForwardDisagreement {
-        component: CString,
+        component: ManifestPathComponent,
         named: NativePathMetadata,
         held: NativePathMetadata,
     },
     TerminalDisagreement {
-        component: CString,
+        component: ManifestPathComponent,
         named: NativePathMetadata,
     },
 }
 
-#[derive(Debug)]
 pub enum ManifestPathOutcome<'a> {
     Lookup,
+    /// The internal native operand guard refused an empty or absolute C string.
+    /// The public declaration API rejects these spellings during admission.
     InvalidRelativeOperand,
     OriginalError {
         errno: i32,
@@ -110,7 +280,7 @@ pub enum ManifestPathOutcome<'a> {
     Regular {
         initial_selection: NativePathMetadata,
         named: NativePathMetadata,
-        name: CString,
+        name: ManifestPathComponent,
         steps: Vec<ManifestPathStep>,
         parent: ManifestPathParent<'a>,
     },
@@ -118,7 +288,7 @@ pub enum ManifestPathOutcome<'a> {
         initial_selection: NativePathMetadata,
         named: NativePathMetadata,
         role: ManifestPathLinkRole,
-        name: CString,
+        name: ManifestPathComponent,
         steps: Vec<ManifestPathStep>,
         parent: ManifestPathParent<'a>,
     },
@@ -128,70 +298,172 @@ pub enum ManifestPathOutcome<'a> {
     },
 }
 
+impl fmt::Debug for ManifestPathOutcome<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lookup => f.write_str("Lookup"),
+            Self::InvalidRelativeOperand => f.write_str("InvalidRelativeOperand"),
+            Self::OriginalError { errno } => f
+                .debug_struct("OriginalError")
+                .field("errno", errno)
+                .finish(),
+            Self::Nonregular { initial_selection } => f
+                .debug_struct("Nonregular")
+                .field("initial_selection", initial_selection)
+                .finish(),
+            Self::Regular {
+                initial_selection,
+                named,
+                name,
+                steps,
+                ..
+            } => f
+                .debug_struct("Regular")
+                .field("initial_selection", initial_selection)
+                .field("named", named)
+                .field("range", &name.range())
+                .field("step_count", &steps.len())
+                .finish(),
+            Self::LinkHandoff {
+                initial_selection,
+                named,
+                role,
+                name,
+                steps,
+                ..
+            } => f
+                .debug_struct("LinkHandoff")
+                .field("initial_selection", initial_selection)
+                .field("named", named)
+                .field("role", role)
+                .field("range", &name.range())
+                .field("step_count", &steps.len())
+                .finish(),
+            Self::AuxiliaryError {
+                initial_selection,
+                error,
+            } => f
+                .debug_struct("AuxiliaryError")
+                .field("initial_selection", initial_selection)
+                .field("error", error)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Display for ManifestPathOutcome<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// The admitted declaration and the outcome of discovery. The declaration can be retained
+/// independently of the outcome and the caller's base descriptor.
 #[derive(Debug)]
-pub struct ManifestPathDiscovery<'a> {
-    pub field: ManifestPathField,
-    pub outcome: ManifestPathOutcome<'a>,
+pub struct ManifestPathDiscovery<'decl, 'fd> {
+    declaration: ManifestPathDeclaration<'decl>,
+    pub outcome: ManifestPathOutcome<'fd>,
+}
+
+impl<'decl> ManifestPathDiscovery<'decl, '_> {
+    pub fn declaration(&self) -> ManifestPathDeclaration<'decl> {
+        self.declaration
+    }
+}
+
+impl fmt::Display for ManifestPathDiscovery<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.declaration, self.outcome)
+    }
 }
 
 /// Discover an existing declaration from the caller's held manifest-parent directory.
 ///
-/// The caller prepares and retains the operand and owns the base descriptor. A lookup-only
-/// program returns without examining the base or consulting PATH. An admitted path first goes
-/// unchanged to a followed native metadata lookup. The result keeps the supplied field and
-/// distinguishes that lookup's error or nonregular selection from subsequent observations.
-/// Auxiliary errors preserve the original regular selection alongside their own evidence.
+/// Admission checks the decoded byte length against [super::MAX_MANIFEST_DECLARATION_BYTES]
+/// before scanning or copying the spelling. A lookup-only program returns without examining
+/// the base or consulting PATH. An admitted path first goes unchanged to a followed native
+/// metadata lookup, subject to native limits. Its errno or nonregular selection takes
+/// precedence over subsequent observations. Auxiliary errors preserve the initial regular
+/// selection alongside their own evidence.
 ///
-/// The ordered steps and one-name metadata carry native name bytes. The returned parent borrows
-/// the exact base when discovery made no directory transition and owns the reached directory
-/// otherwise. A link handoff stops at the first named link. These metadata tuples and live handles
-/// describe point-in-time observations for later link traversal, containment and validation.
-pub fn discover_manifest_path<'a>(
-    field: ManifestPathField,
-    manifest_parent: BorrowedFd<'a>,
-    operand: ManifestPathOperand<'_>,
-) -> ManifestPathDiscovery<'a> {
-    discover_with(field, manifest_parent, operand, native_dispatch)
+/// Component ranges index the original decoded UTF-8 bytes, including any skipped separators
+/// and dots in that spelling. The parent borrows the exact base when discovery made no directory
+/// transition and owns the reached directory otherwise. A link handoff stops at the first named
+/// link. These metadata tuples and live handles describe point-in-time observations for later
+/// link traversal, containment and validation. Views format at most 256 bytes of each text input
+/// before escaping and omit argv and the component chronology.
+pub fn discover_manifest_path<'decl, 'fd>(
+    declaration: ManifestPathDeclaration<'decl>,
+    manifest_parent: BorrowedFd<'fd>,
+) -> Result<ManifestPathDiscovery<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
+    discover_with(declaration, manifest_parent, native_dispatch)
 }
 
-pub(super) fn discover_with<'a>(
-    field: ManifestPathField,
-    base: BorrowedFd<'a>,
-    operand: ManifestPathOperand<'_>,
-    mut dispatch: impl FnMut(Request<'_>) -> NativeResult,
-) -> ManifestPathDiscovery<'a> {
-    use ManifestPathOutcome::*;
-    let outcome = match operand {
-        ManifestPathOperand::Lookup => Lookup,
-        ManifestPathOperand::Relative(path)
-            if matches!(path.to_bytes().first(), None | Some(b'/')) =>
-        {
-            InvalidRelativeOperand
-        },
-        ManifestPathOperand::Relative(path) => {
-            match dispatch(Request {
-                fd: base.as_raw_fd(),
-                phase: None,
-                call: Call::StatAt {
-                    name: path,
-                    flags: 0,
-                },
-            })
-            .map(Reply::metadata)
-            {
-                Err(errno) => OriginalError { errno },
-                Ok(initial_selection) if initial_selection.file_type != libc::S_IFREG => {
-                    Nonregular { initial_selection }
-                },
-                Ok(initial_selection) => walk(base, path, initial_selection, &mut dispatch)
-                    .unwrap_or_else(|error| AuxiliaryError {
-                        initial_selection,
-                        error,
-                    }),
+pub(super) fn discover_with<'decl, 'fd>(
+    declaration: ManifestPathDeclaration<'decl>,
+    base: BorrowedFd<'fd>,
+    dispatch: impl FnMut(Request<'_>) -> NativeResult,
+) -> Result<ManifestPathDiscovery<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
+    let refused = |reason| ManifestPathAdmissionError {
+        declaration,
+        reason,
+    };
+    let spelling = declaration.spelling();
+    match declaration.operand {
+        DeclarationOperand::Program(command) => {
+            let expected = match command.program {
+                ManifestProgram::Lookup(_) => ProgramKind::Lookup,
+                ManifestProgram::RelativePath(_) => ProgramKind::RelativePath,
+            };
+            if admit_program(spelling, Some(expected)).map_err(refused)? == ProgramKind::Lookup {
+                return Ok(ManifestPathDiscovery {
+                    declaration,
+                    outcome: ManifestPathOutcome::Lookup,
+                });
             }
         },
-    };
-    ManifestPathDiscovery { field, outcome }
+        DeclarationOperand::File(_) => admit_file(spelling).map_err(refused)?,
+    }
+    let path =
+        CString::new(spelling).map_err(|_| refused(ManifestPathAdmissionReason::EmbeddedNul))?;
+    Ok(ManifestPathDiscovery {
+        declaration,
+        outcome: discover_relative_with(base, &path, dispatch),
+    })
+}
+
+pub(super) fn discover_relative_with<'a>(
+    base: BorrowedFd<'a>,
+    path: &CStr,
+    mut dispatch: impl FnMut(Request<'_>) -> NativeResult,
+) -> ManifestPathOutcome<'a> {
+    use ManifestPathOutcome::*;
+    if matches!(path.to_bytes().first(), None | Some(b'/')) {
+        return InvalidRelativeOperand;
+    }
+    match dispatch(Request {
+        fd: base.as_raw_fd(),
+        phase: None,
+        call: Call::StatAt {
+            name: path,
+            flags: 0,
+        },
+    })
+    .map(Reply::metadata)
+    {
+        Err(errno) => OriginalError { errno },
+        Ok(initial_selection) if initial_selection.file_type != libc::S_IFREG => {
+            Nonregular { initial_selection }
+        },
+        Ok(initial_selection) => {
+            walk(base, path, initial_selection, &mut dispatch).unwrap_or_else(|error| {
+                AuxiliaryError {
+                    initial_selection,
+                    error,
+                }
+            })
+        },
+    }
 }
 
 fn walk<'a>(
@@ -207,12 +479,19 @@ fn walk<'a>(
         .metadata();
     let mut steps = Vec::new();
 
-    let mut components = path.to_bytes().split(|byte| *byte == b'/');
+    let bytes = path.to_bytes();
+    let mut components = bytes.split(|byte| *byte == b'/');
     // A followed regular selection has an ordinary last component. Reserve it for the
     // terminal comparison and walk the preceding components in native order.
     let terminal = components.next_back().unwrap_or_default();
-    for bytes in components.filter(|bytes| !matches!(*bytes, b"" | b".")) {
-        let name = component_name(bytes);
+    let mut start = 0;
+    for bytes in components {
+        let range = start..start + bytes.len();
+        start = range.end + 1;
+        if matches!(bytes, b"" | b".") {
+            continue;
+        }
+        let name = ManifestPathComponent::new(bytes, range);
         let from = current;
         if bytes == b".." {
             let (name, (reached, to)) = observe_component(name, |name| {
@@ -269,7 +548,8 @@ fn walk<'a>(
         parent = ManifestPathParent::OwnedReached(reached);
     }
 
-    let (name, named) = observe_component(component_name(terminal), |name| {
+    let terminal = ManifestPathComponent::new(terminal, bytes.len() - terminal.len()..bytes.len());
+    let (name, named) = observe_component(terminal, |name| {
         named_stat(dispatch, parent.as_fd(), name, TerminalNamedStat)
     })?;
     if named.file_type == libc::S_IFLNK {
@@ -297,16 +577,11 @@ fn walk<'a>(
     })
 }
 
-fn component_name(bytes: &[u8]) -> CString {
-    // The bytes came from the non-NUL portion of a CStr.
-    CString::new(bytes).expect("native path component contains no NUL")
-}
-
 fn observe_component<T>(
-    name: CString,
+    name: ManifestPathComponent,
     observe: impl FnOnce(&CStr) -> Result<T, AuxiliaryIo>,
-) -> Result<(CString, T), ManifestPathAuxiliaryError> {
-    match observe(&name) {
+) -> Result<(ManifestPathComponent, T), ManifestPathAuxiliaryError> {
+    match observe(name.as_c_str()) {
         Ok(observation) => Ok((name, observation)),
         Err(error) => Err(error.with_component(Some(name))),
     }
@@ -357,7 +632,10 @@ struct AuxiliaryIo {
 }
 
 impl AuxiliaryIo {
-    fn with_component(self, component: Option<CString>) -> ManifestPathAuxiliaryError {
+    fn with_component(
+        self,
+        component: Option<ManifestPathComponent>,
+    ) -> ManifestPathAuxiliaryError {
         ManifestPathAuxiliaryError::Io {
             phase: self.phase,
             component,
