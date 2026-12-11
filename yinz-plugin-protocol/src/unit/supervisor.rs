@@ -467,11 +467,16 @@ mod setup {
         assert_eq!(report.observation, error.cleanup.observation);
         fixture.check_guard(|guard| {
             let forwarded = guard.forwarded.last().unwrap().error;
+            // Darwin can return EPERM when the group holds only the terminal child.
             for final_group in [&error.cleanup.final_group, &report.final_group] {
-                match final_group {
-                    SignalOutcome::Sent => assert_eq!(forwarded, None),
-                    SignalOutcome::Missing => assert_eq!(forwarded, Some(libc::ESRCH)),
-                    _ => panic!("unexpected final attempt: {final_group:?}"),
+                match (forwarded, final_group) {
+                    (None, SignalOutcome::Sent) | (Some(libc::ESRCH), SignalOutcome::Missing) => {},
+                    (Some(errno), SignalOutcome::Failed(error)) if errno != libc::ESRCH => {
+                        assert_eq!(error.raw_os_error(), Some(errno));
+                    },
+                    _ => panic!(
+                        "final group outcome {final_group:?} did not match native errno {forwarded:?}"
+                    ),
                 }
             }
         });
