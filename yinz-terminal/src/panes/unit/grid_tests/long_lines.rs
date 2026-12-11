@@ -5,10 +5,13 @@
 //! and over. `append` takes its column offset from the receiver's cached width, which is what
 //! keeps a long line linear rather than quadratic, so these tests check that the merged line
 //! keeps its cells, OSC 133 markers, placeholder marks and palette ownership in place, and that
-//! no row's cached width goes stale along the way. Nothing here measures time.
+//! no row's cached width goes stale along the way. Scrolls that move many rows split such a line
+//! once for the whole move, so they must leave the grid exactly as single-row scrolls do. Nothing
+//! here measures time.
 use super::*;
-use crate::panes::grid::Osc133MarkerKind;
+use crate::panes::grid::{Osc133MarkerKind, RowsScrolled};
 use crate::panes::kitty_test_support::{diacritic, PLACEHOLDER};
+use crate::panes::Selection;
 use yinz_types::agent::theme::*;
 
 const WIDE: [char; 2] = ['你', '界'];
@@ -347,4 +350,341 @@ fn reflowing_a_long_line_keeps_it_intact() {
             assert_width_caches_are_honest(&grid, &context);
         }
     }
+}
+
+/// A needle the fixtures place across row boundaries of the plain long line, and that nothing
+/// else in them spells.
+const NEEDLE: &str = "qzq";
+
+/// One plain line of `cells` letters without `q` or `z`, with [`NEEDLE`] written at each of
+/// `needles_at`.
+fn plain_line(cells: usize, needles_at: &[usize]) -> String {
+    let letters: Vec<char> = ('a'..='y').filter(|c| *c != 'q').collect();
+    let mut line: Vec<char> = (0..cells).map(|i| letters[i % letters.len()]).collect();
+    for &at in needles_at {
+        line.splice(at..at + NEEDLE.len(), NEEDLE.chars());
+    }
+    line.into_iter().collect()
+}
+
+/// Text on the short lines that carry an image, so a test can check that each image stays on
+/// its line.
+const PICTURED: [(u32, &str); 2] = [(1, "pictured above"), (3, "pictured below")];
+
+/// A kitty grid holding an image on a short line, the long fixture line, a plain long line with
+/// an image placed partway through it and needles that straddle wrap boundaries, another image
+/// on a short line, then short lines. Two calls build identical grids.
+fn scrolling_fixture(rows: usize, columns: usize) -> Grid {
+    let (mut grid, _store) = new_kitty_grid(rows, columns);
+    let mut vte_parser = vte::Parser::new();
+    let mut interceptor = KittyApcInterceptor::new();
+    let (long, _) = long_line(1200);
+    let plain = plain_line(
+        columns * 25,
+        &[columns * 3 + columns - 1, columns * 20 + columns - 2],
+    );
+    let (plain_head, plain_tail) = plain.split_at(columns * 11 + 5);
+    let image = |id: u32| {
+        kitty_apc(
+            &format!("a=T,f=24,s=20,v=20,i={id},C=1"),
+            &rgb_raster(20, 20),
+        )
+    };
+    let mut content: Vec<u8> = b"top line\r\n".to_vec();
+    content.extend(image(PICTURED[0].0));
+    content.extend(format!("{}\r\n", PICTURED[0].1).as_bytes());
+    content.extend(long.as_bytes());
+    content.extend(b"\r\n");
+    content.extend(plain_head.as_bytes());
+    content.extend(image(2));
+    content.extend(plain_tail.as_bytes());
+    content.extend(b"\r\n");
+    content.extend(image(PICTURED[1].0));
+    content.extend(format!("{}\r\n", PICTURED[1].1).as_bytes());
+    content.extend(SHORT_LINES.join("\r\n").as_bytes());
+    feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, &content);
+    grid
+}
+
+#[derive(Debug, PartialEq)]
+struct RowState {
+    text: String,
+    canonical: bool,
+    width: usize,
+    markers: Vec<(usize, Osc133MarkerKind)>,
+    placeholder_columns: Vec<usize>,
+    palette_columns: Vec<usize>,
+}
+
+fn row_state(row: &Row) -> RowState {
+    let width = row.width();
+    RowState {
+        text: row.columns.iter().map(|cell| cell.character).collect(),
+        canonical: row.is_canonical,
+        width,
+        markers: row
+            .osc133_markers
+            .iter()
+            .map(|marker| (marker.column, marker.kind))
+            .collect(),
+        placeholder_columns: row
+            .placeholder_marks
+            .iter()
+            .map(|mark| mark.column)
+            .collect(),
+        palette_columns: (0..width)
+            .filter(|&column| row.palettes.at(column).is_some())
+            .collect(),
+    }
+}
+
+/// Everything a scroll moves, for comparing two grids.
+#[derive(Debug, PartialEq)]
+struct ScrollState {
+    lines_above: Vec<RowState>,
+    viewport: Vec<RowState>,
+    lines_below: Vec<RowState>,
+    scrollback_buffer_lines: usize,
+    is_scrolled: bool,
+    selection: Selection,
+    search_selections: Vec<Selection>,
+    active_search_selection: Option<Selection>,
+    /// Image id, placement id, pixel rectangle and vertical anchor of each kitty placement.
+    placements: Vec<(u32, u32, String, String)>,
+}
+
+fn scroll_state(grid: &mut Grid) -> ScrollState {
+    let placements = grid
+        .kitty_placements()
+        .iter()
+        .map(|placement| {
+            (
+                placement.image_id,
+                placement.placement_id,
+                format!("{:?}", placement.display_rect),
+                format!("{:?}", placement.vertical_anchor),
+            )
+        })
+        .collect();
+    ScrollState {
+        lines_above: grid.lines_above.iter().map(row_state).collect(),
+        viewport: grid.viewport.iter().map(row_state).collect(),
+        lines_below: grid.lines_below.iter().map(row_state).collect(),
+        scrollback_buffer_lines: grid.scrollback_buffer_lines,
+        is_scrolled: grid.is_scrolled,
+        selection: grid.selection,
+        search_selections: grid.search_results.selections.clone(),
+        active_search_selection: grid.search_results.active,
+        placements,
+    }
+}
+
+/// Each image placed on a short line must sit on the row holding that line's text, wherever
+/// the rows are: scrollback, viewport or below it.
+fn assert_images_stay_on_their_lines(grid: &mut Grid, context: &str) {
+    let cell_height = 20;
+    for (image_id, text) in PICTURED {
+        let text_row = all_rows(grid)
+            .position(|row| row_text(row) == text)
+            .unwrap_or_else(|| panic!("{context}: the line {text:?} is gone"));
+        let image_row = grid
+            .kitty_placements()
+            .iter()
+            .find(|placement| placement.image_id == image_id)
+            .unwrap_or_else(|| panic!("{context}: image {image_id} is gone"))
+            .display_rect
+            .y
+            .div_euclid(cell_height);
+        assert_eq!(
+            image_row, text_row as isize,
+            "{context}: image {image_id} left its line {text:?}"
+        );
+    }
+}
+
+fn assert_same_scroll_state(batched: &mut Grid, stepped: &mut Grid, context: &str) {
+    assert_images_stay_on_their_lines(batched, context);
+    let (batched, stepped) = (scroll_state(batched), scroll_state(stepped));
+    assert!(
+        batched == stepped,
+        "{context}: a multi-row scroll left the grid unlike single-row scrolls\n\
+         batched: {batched:#?}\nstepped: {stepped:#?}"
+    );
+}
+
+/// Twin grids, each with `needle` set and a finished text selection.
+fn scrolling_twins(needle: &str) -> (Grid, Grid) {
+    let (rows, columns) = (6, 20);
+    let mut twins = [
+        scrolling_fixture(rows, columns),
+        scrolling_fixture(rows, columns),
+    ];
+    for grid in &mut twins {
+        grid.search_results.needle = needle.to_string();
+        grid.selection.start(Position::new(1, 2));
+        grid.selection.end(Position::new(3, 4));
+    }
+    let [batched, stepped] = twins;
+    (batched, stepped)
+}
+
+/// Page, half-page, prompt and auto-scroll moves and scrolling to the bottom move many rows in
+/// one call, which splits each logical line once. They must leave the rows, scrollback count,
+/// selections, search results and kitty placements exactly as that many single-row scrolls do.
+#[test]
+fn multi_row_scrolls_leave_the_grid_as_single_row_scrolls_do() {
+    const COUNTS: [usize; 9] = [1, 2, 3, 5, 8, 13, 21, 34, 55];
+    for needle in ["", NEEDLE] {
+        let (mut batched, mut stepped) = scrolling_twins(needle);
+        assert!(
+            batched.lines_above.len() >= 3,
+            "fixture: lines in scrollback"
+        );
+        assert_eq!(
+            batched.kitty_placement_count(),
+            3,
+            "fixture: every image placed"
+        );
+        assert_same_scroll_state(&mut batched, &mut stepped, "printed");
+
+        let mut moves = 0;
+        for count in COUNTS.iter().cycle().copied() {
+            if batched.lines_above.is_empty() {
+                break;
+            }
+            batched.move_viewport_up(count);
+            for _ in 0..count {
+                stepped.scroll_up_one_line();
+            }
+            moves += 1;
+            let context = format!("needle {needle:?}, up move {moves} of {count} rows");
+            assert_same_scroll_state(&mut batched, &mut stepped, &context);
+        }
+        assert!(
+            moves >= 5,
+            "fixture: the scroll up should take several moves"
+        );
+        assert!(
+            stepped.lines_above.is_empty(),
+            "needle {needle:?}: both at the top"
+        );
+
+        let mut moves = 0;
+        for count in COUNTS.iter().rev().cycle().copied() {
+            if batched.lines_below.is_empty() {
+                break;
+            }
+            batched.move_viewport_down(count);
+            for _ in 0..count {
+                stepped.scroll_down_one_line();
+            }
+            moves += 1;
+            let context = format!("needle {needle:?}, down move {moves} of {count} rows");
+            assert_same_scroll_state(&mut batched, &mut stepped, &context);
+        }
+        assert!(
+            !batched.is_scrolled,
+            "needle {needle:?}: back at the bottom"
+        );
+
+        // Scrolling the whole scrollback in one call each way, as scroll-to-top and
+        // reset_viewport do.
+        let rows_above = batched.scrollback_buffer_lines;
+        batched.move_viewport_up(rows_above + 10);
+        for _ in 0..rows_above + 10 {
+            stepped.scroll_up_one_line();
+        }
+        assert_same_scroll_state(&mut batched, &mut stepped, "scrolled to the top at once");
+        batched.reset_viewport();
+        while stepped.is_scrolled {
+            stepped.scroll_down_one_line();
+        }
+        assert_same_scroll_state(&mut batched, &mut stepped, "reset to the bottom at once");
+    }
+}
+
+/// The scroll a search makes in one call, stopping at the first row that brings a match, the
+/// way search used to step a row at a time.
+fn step_until_match(grid: &mut Grid, up: bool) -> RowsScrolled {
+    let mut scrolled = RowsScrolled::default();
+    while !scrolled.found_search_match
+        && !(if up {
+            grid.lines_above.is_empty()
+        } else {
+            grid.lines_below.is_empty()
+        })
+    {
+        scrolled.steps += 1;
+        scrolled.found_search_match = if up {
+            grid.scroll_up_one_line()
+        } else {
+            grid.scroll_down_one_line()
+        };
+    }
+    scrolled
+}
+
+/// A search scrolls row by row until a row brings a match, and back again on a miss. Doing that
+/// in one call must stop on the same row, find the same matches, including ones that run on past
+/// a wrap boundary into rows still split below the viewport, and leave the same grid.
+#[test]
+fn searching_through_a_long_line_stops_where_single_row_steps_stop() {
+    let (mut batched, mut stepped) = scrolling_twins(NEEDLE);
+    for (up, find) in [(true, "first match up"), (true, "second match up")] {
+        let scrolled = batched.scroll_up_rows(usize::MAX, true);
+        assert_eq!(scrolled, step_until_match(&mut stepped, up), "{find}");
+        assert!(scrolled.found_search_match, "{find}: the needle is there");
+        let top = row_text(&batched.viewport[0]);
+        assert!(
+            top.ends_with('q') || top.ends_with("qz"),
+            "{find}: the match starts at the end of the top row: {:?}",
+            viewport_texts(&batched)
+        );
+        assert_same_scroll_state(&mut batched, &mut stepped, find);
+    }
+
+    let scrolled = batched.scroll_up_rows(usize::MAX, true);
+    assert_eq!(scrolled, step_until_match(&mut stepped, true), "miss");
+    assert!(!scrolled.found_search_match && batched.lines_above.is_empty());
+    assert_same_scroll_state(&mut batched, &mut stepped, "missed up to the top");
+    let back = batched.scroll_down_rows(scrolled.steps, false);
+    assert_eq!(back.steps, scrolled.steps, "scrolled back as far");
+    for _ in 0..scrolled.steps {
+        stepped.scroll_down_one_line();
+    }
+    assert_same_scroll_state(&mut batched, &mut stepped, "scrolled back after the miss");
+
+    batched.move_viewport_up(usize::MAX);
+    stepped.move_viewport_up(usize::MAX);
+    for find in ["first match down", "second match down"] {
+        let scrolled = batched.scroll_down_rows(usize::MAX, true);
+        assert_eq!(scrolled, step_until_match(&mut stepped, false), "{find}");
+        assert!(scrolled.found_search_match, "{find}: the needle is there");
+        let bottom = row_text(batched.viewport.back().unwrap());
+        assert!(
+            bottom.ends_with('q') || bottom.ends_with("qz"),
+            "{find}: the match starts at the end of the bottom row and runs on below it: {:?}",
+            viewport_texts(&batched)
+        );
+        assert_same_scroll_state(&mut batched, &mut stepped, find);
+    }
+}
+
+/// Search, end to end: searching up from the bottom lands on the last match in one call.
+#[test]
+fn search_up_finds_a_match_inside_a_long_line() {
+    let mut grid = scrolling_fixture(6, 20);
+    grid.set_search_string(NEEDLE);
+    grid.search_up();
+    let active = grid
+        .search_results
+        .active
+        .expect("searching up should find the needle in the plain long line");
+    assert!(grid.is_scrolled);
+    let top = row_text(&grid.viewport[active.start.line() as usize]);
+    assert!(
+        top.ends_with("qz"),
+        "the active match should start where the needle was written: {:?}",
+        viewport_texts(&grid)
+    );
 }

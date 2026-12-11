@@ -393,11 +393,12 @@ impl SearchResult {
         found_something
     }
 
-    pub(crate) fn move_up(
+    /// `rows_below` are the rows after the viewport, top first.
+    pub(crate) fn move_up<'a>(
         &mut self,
         amount: usize,
         viewport: &VecDeque<Row>,
-        lines_below: &VecDeque<Row>,
+        rows_below: impl Iterator<Item = &'a Row>,
         grid_height: usize,
         grid_width: usize,
     ) -> bool {
@@ -413,7 +414,7 @@ impl SearchResult {
         if !self.needle.is_empty()
             && let Some(row) = viewport.back()
         {
-            let tail: Vec<&Row> = lines_below.iter().take_while(|r| !r.is_canonical).collect();
+            let tail: Vec<&Row> = rows_below.take_while(|r| !r.is_canonical).collect();
             let selections = self.search_row(viewport.len() - 1, row, &tail, grid_width);
             for selection in selections {
                 // We are only interested in results that start in the this new row
@@ -583,38 +584,26 @@ impl Grid {
         }
     }
 
-    fn search_reached_opposite_end(&mut self, dir: SearchDirection) -> bool {
-        match dir {
-            SearchDirection::Up => self.lines_above.is_empty(),
-            SearchDirection::Down => self.lines_below.is_empty(),
-        }
-    }
-
     fn search_viewport_move(&mut self, dir: SearchDirection) -> bool {
         // We need to move the viewport
-        let mut rows = 0;
-        let mut found_something = false;
-
         // We might loose the current selection, if we can't find anything
         let current_active_selection = self.search_results.active;
-        while !found_something && !self.search_reached_opposite_end(dir) {
-            rows += 1;
-            found_something = match dir {
-                SearchDirection::Up => self.scroll_up_one_line(),
-                SearchDirection::Down => self.scroll_down_one_line(),
-            };
-        }
+        // Scroll row by row until a row brings a match or the scrollback ends, in one run so a
+        // long line is split once.
+        let scrolled = match dir {
+            SearchDirection::Up => self.scroll_up_rows(usize::MAX, true),
+            SearchDirection::Down => self.scroll_down_rows(usize::MAX, true),
+        };
+        let found_something = scrolled.found_search_match;
 
         if found_something {
             self.search_adjust_to_new_selection(dir);
         } else {
             // We didn't find something, so we scroll back to the start
-            for _ in 0..rows {
-                match dir {
-                    SearchDirection::Up => self.scroll_down_one_line(),
-                    SearchDirection::Down => self.scroll_up_one_line(),
-                };
-            }
+            match dir {
+                SearchDirection::Up => self.scroll_down_rows(scrolled.steps, false),
+                SearchDirection::Down => self.scroll_up_rows(scrolled.steps, false),
+            };
             self.search_results.active = current_active_selection;
         }
         found_something
@@ -631,9 +620,7 @@ impl Grid {
                 if let Some(last) = self.search_results.selections.last() {
                     let distance = (last.end.line() - last.start.line()) as usize;
                     if distance < self.height {
-                        for _ in 0..distance {
-                            self.scroll_down_one_line();
-                        }
+                        self.scroll_down_rows(distance, false);
                     }
                 }
                 self.search_results.move_active_selection_to_next();
@@ -647,7 +634,7 @@ impl Grid {
         let current_active_selection = self.search_results.active;
         // UP
         // Go to the opposite end (bottom when searching up and top when searching down)
-        let mut rows = self.move_viewport_to_opposite_end(dir);
+        let rows = self.move_viewport_to_opposite_end(dir);
 
         // We are at the bottom or top. Maybe we found already something there
         // If not, scroll back again, until we find something
@@ -658,13 +645,13 @@ impl Grid {
 
         // We didn't find anything at the opposing end of the scrollbuffer, so we scroll back until we find something
         if !found_something {
-            while rows >= 0 && !found_something {
-                rows -= 1;
-                found_something = match dir {
-                    SearchDirection::Up => self.scroll_up_one_line(),
-                    SearchDirection::Down => self.scroll_down_one_line(),
-                };
+            // Up to rows + 1 rows, stopping at the first that brings a match.
+            let rows = rows.saturating_add(1);
+            found_something = match dir {
+                SearchDirection::Up => self.scroll_up_rows(rows, true),
+                SearchDirection::Down => self.scroll_down_rows(rows, true),
             }
+            .found_search_match;
         }
         if found_something {
             self.search_results.active = match dir {
@@ -672,9 +659,8 @@ impl Grid {
                 SearchDirection::Down => {
                     // We need to scroll until the found item is at the top
                     if let Some(first) = self.search_results.selections.first() {
-                        for _ in 0..first.start.line() {
-                            self.scroll_down_one_line();
-                        }
+                        let rows = usize::try_from(first.start.line()).unwrap_or_default();
+                        self.scroll_down_rows(rows, false);
                     }
                     self.search_results.selections.first().cloned()
                 },
@@ -686,24 +672,12 @@ impl Grid {
         }
     }
 
-    fn move_viewport_to_opposite_end(&mut self, dir: SearchDirection) -> isize {
-        let mut rows = 0;
+    fn move_viewport_to_opposite_end(&mut self, dir: SearchDirection) -> usize {
         match dir {
-            SearchDirection::Up => {
-                // Go to the bottom
-                while !self.lines_below.is_empty() {
-                    rows += 1;
-                    self.scroll_down_one_line();
-                }
-            },
-            SearchDirection::Down => {
-                // Go to the top
-                while !self.lines_above.is_empty() {
-                    rows += 1;
-                    self.scroll_up_one_line();
-                }
-            },
+            // Go to the bottom
+            SearchDirection::Up => self.scroll_down_rows(usize::MAX, false).steps,
+            // Go to the top
+            SearchDirection::Down => self.scroll_up_rows(usize::MAX, false).steps,
         }
-        rows
     }
 }

@@ -1962,18 +1962,16 @@ impl Pane for TerminalPane {
         const MAX_LINES_PER_STEP: usize = 10;
         if cursor_at_the_bottom {
             let overshoot = to.line.get().unsigned_abs();
-            for _ in 0..overshoot.clamp(1, MAX_LINES_PER_STEP) {
-                // Past the end of the scrollback this is a no-op; the bool it returns is
-                // about search results, not about whether it scrolled.
-                self.grid.scroll_up_one_line();
-            }
+            // One multi-row scroll, not one per row, so a long line is split once per step.
+            // Past the end of the scrollback this stops early.
+            self.grid
+                .move_viewport_up(overshoot.clamp(1, MAX_LINES_PER_STEP));
             self.selection_scrolled_at = time::Instant::now();
             self.set_should_render(true);
         } else if cursor_at_the_top {
             let overshoot = (to.line.get() as usize).saturating_sub(self.grid.height) + 1;
-            for _ in 0..overshoot.clamp(1, MAX_LINES_PER_STEP) {
-                self.grid.scroll_down_one_line();
-            }
+            self.grid
+                .move_viewport_down(overshoot.clamp(1, MAX_LINES_PER_STEP));
             self.selection_scrolled_at = time::Instant::now();
             self.set_should_render(true);
         } else if cursor_in_the_middle {

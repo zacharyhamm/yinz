@@ -300,51 +300,107 @@ fn transfer_rows_from_lines_above_to_viewport(
     count: usize,
     max_viewport_width: usize,
 ) -> usize {
-    let mut next_lines: Vec<Row> = vec![];
-    let mut lines_added_to_viewport: isize = 0;
-    loop {
-        if lines_added_to_viewport as usize == count {
-            break;
-        }
-        if next_lines.is_empty() {
-            match lines_above.pop_back() {
-                Some(next_line) => {
-                    let mut top_non_canonical_rows_in_dst = get_top_non_canonical_rows(viewport);
-                    let merged_row_count = top_non_canonical_rows_in_dst.len();
-                    lines_added_to_viewport -= merged_row_count as isize;
-                    next_lines.push(next_line);
-                    next_lines.append(&mut top_non_canonical_rows_in_dst);
-                    next_lines =
-                        Row::from_rows(next_lines).split_to_rows_of_length(max_viewport_width);
-                    if next_lines.is_empty() {
-                        // no more lines at lines_above, the line we popped was probably empty
-                        break;
-                    }
-                    let row_count_delta = next_lines.len() as isize - 1 - merged_row_count as isize;
-                    if row_count_delta > 0 {
-                        kitty_grid.split_line_start_into_rows(
-                            lines_above.len(),
-                            row_count_delta as usize,
-                        );
-                    } else if row_count_delta < 0 {
-                        kitty_grid.merge_rows_into_line_start(
-                            lines_above.len(),
-                            row_count_delta.unsigned_abs(),
-                        );
-                    }
-                },
-                None => break, // no more rows
-            }
-        }
-        viewport.push_front(next_lines.pop().unwrap());
-        lines_added_to_viewport += 1;
-    }
-    if !next_lines.is_empty() {
-        kitty_grid.merge_rows_into_line_start(lines_above.len(), next_lines.len() - 1);
-        let excess_row = Row::from_rows(next_lines);
-        bounded_push(lines_above, sixel_grid, kitty_grid, excess_row);
-    }
+    let mut rows_above = RowsFromLinesAbove::default();
+    let lines_added_to_viewport = rows_above.transfer_to_viewport(
+        lines_above,
+        viewport,
+        kitty_grid,
+        count,
+        max_viewport_width,
+    );
+    rows_above.return_to_lines_above(lines_above, sixel_grid, kitty_grid);
     usize::try_from(lines_added_to_viewport).unwrap_or_default()
+}
+
+/// The display rows of the logical line that is coming down out of `lines_above`, split once.
+///
+/// Scrollback keeps a logical line as one merged `Row`. Moving it into the viewport splits it into
+/// display rows and merges what is left back, which costs the length of the line. A scroll that
+/// moves many rows keeps one of these for its whole run, so it splits each line once instead of
+/// once per row: crossing a long line costs its length, not its length times its row count.
+/// `return_to_lines_above` must run before anything else reads `lines_above`.
+#[derive(Default)]
+struct RowsFromLinesAbove {
+    /// Split rows still above the viewport, top first.
+    rows: Vec<Row>,
+}
+
+impl RowsFromLinesAbove {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Pushes rows onto the top of the viewport until it has grown by `count` rows, splitting the
+    /// next logical line of `lines_above` when the current one runs out. A logical line that
+    /// continues at the top of the viewport is merged with those rows before it is split. Returns
+    /// how much the viewport grew, which is negative when merged rows outnumber pushed ones.
+    fn transfer_to_viewport(
+        &mut self,
+        lines_above: &mut VecDeque<Row>,
+        viewport: &mut VecDeque<Row>,
+        kitty_grid: &mut KittyGrid,
+        count: usize,
+        max_viewport_width: usize,
+    ) -> isize {
+        let mut lines_added_to_viewport: isize = 0;
+        loop {
+            if lines_added_to_viewport as usize == count {
+                break;
+            }
+            if self.rows.is_empty() {
+                match lines_above.pop_back() {
+                    Some(next_line) => {
+                        let mut top_non_canonical_rows_in_dst =
+                            get_top_non_canonical_rows(viewport);
+                        let merged_row_count = top_non_canonical_rows_in_dst.len();
+                        lines_added_to_viewport -= merged_row_count as isize;
+                        let mut next_lines = vec![next_line];
+                        next_lines.append(&mut top_non_canonical_rows_in_dst);
+                        self.rows =
+                            Row::from_rows(next_lines).split_to_rows_of_length(max_viewport_width);
+                        if self.rows.is_empty() {
+                            // no more lines at lines_above, the line we popped was probably empty
+                            break;
+                        }
+                        let row_count_delta =
+                            self.rows.len() as isize - 1 - merged_row_count as isize;
+                        if row_count_delta > 0 {
+                            kitty_grid.split_line_start_into_rows(
+                                lines_above.len(),
+                                row_count_delta as usize,
+                            );
+                        } else if row_count_delta < 0 {
+                            kitty_grid.merge_rows_into_line_start(
+                                lines_above.len(),
+                                row_count_delta.unsigned_abs(),
+                            );
+                        }
+                    },
+                    None => break, // no more rows
+                }
+            }
+            if let Some(row) = self.rows.pop() {
+                viewport.push_front(row);
+            }
+            lines_added_to_viewport += 1;
+        }
+        lines_added_to_viewport
+    }
+
+    /// Merges the rows that stayed above the viewport back into one logical line in
+    /// `lines_above`.
+    fn return_to_lines_above(
+        self,
+        lines_above: &mut VecDeque<Row>,
+        sixel_grid: &mut SixelGrid,
+        kitty_grid: &mut KittyGrid,
+    ) {
+        if !self.rows.is_empty() {
+            kitty_grid.merge_rows_into_line_start(lines_above.len(), self.rows.len() - 1);
+            let excess_row = Row::from_rows(self.rows);
+            bounded_push(lines_above, sixel_grid, kitty_grid, excess_row);
+        }
+    }
 }
 
 fn transfer_rows_from_viewport_to_lines_above(
@@ -385,43 +441,96 @@ fn transfer_rows_from_viewport_to_lines_above(
     transferred_rows_count
 }
 
-fn transfer_rows_from_lines_below_to_viewport(
-    lines_below: &mut VecDeque<Row>,
-    viewport: &mut VecDeque<Row>,
-    count: usize,
-    max_viewport_width: usize,
-) {
-    let mut next_lines: Vec<Row> = vec![];
-    for _ in 0..count {
-        let mut lines_pulled_from_viewport = 0;
-        if next_lines.is_empty() {
-            if !lines_below.is_empty() {
-                let mut top_non_canonical_rows_in_lines_below =
-                    get_top_non_canonical_rows(lines_below);
-                if !top_non_canonical_rows_in_lines_below.is_empty() {
-                    let mut canonical_line = get_bottom_canonical_row_and_wraps(viewport);
-                    lines_pulled_from_viewport += canonical_line.len();
-                    canonical_line.append(&mut top_non_canonical_rows_in_lines_below);
-                    next_lines =
-                        Row::from_rows(canonical_line).split_to_rows_of_length(max_viewport_width);
-                } else {
-                    let canonical_row = get_top_canonical_row_and_wraps(lines_below);
-                    next_lines =
-                        Row::from_rows(canonical_row).split_to_rows_of_length(max_viewport_width);
-                }
-            } else {
-                break; // no more rows
+/// The display rows of the logical line that is coming up out of `lines_below`, split once.
+///
+/// The counterpart of [`RowsFromLinesAbove`] for scrolling down: one scroll keeps it for its whole
+/// run, and `return_to_lines_below` merges what was not shown back into one row at the front of
+/// `lines_below`, where a single-row scroll used to leave it after every row. Until then
+/// `lines_below` lacks that row; `stand_in` is what code reading the grid's shape sees instead.
+#[derive(Default)]
+struct RowsFromLinesBelow {
+    /// Split rows still below the viewport, bottom first, so the next one is at the end.
+    rows: Vec<Row>,
+}
+
+impl RowsFromLinesBelow {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The first rows still below the viewport merged into one row, the way
+    /// `return_to_lines_below` would merge all of them, holding at least `cells` cells if there
+    /// are that many. A search that starts on the bottom row of the viewport reads no further
+    /// into the rows after it than its needle is long, plus one character of lookahead, so this
+    /// row stands in for the whole merged remainder without copying it.
+    fn merged_head(&self, cells: usize) -> Option<Row> {
+        let mut head = Vec::new();
+        let mut held = 0;
+        for row in self.rows.iter().rev() {
+            if held >= cells && !head.is_empty() {
+                break;
             }
+            held += row.columns.len();
+            head.push(row.clone());
         }
-        for _ in 0..(lines_pulled_from_viewport + 1) {
-            if !next_lines.is_empty() {
-                viewport.push_back(next_lines.remove(0));
+        (!head.is_empty()).then(|| Row::from_rows(head))
+    }
+
+    /// An empty row in place of the one `return_to_lines_below` would put at the front of
+    /// `lines_below`: it has the same canonical flag and occupies the same single row, which is
+    /// all the kitty row accounting reads.
+    fn stand_in(&self) -> Option<Row> {
+        let top = self.rows.last()?;
+        let mut stand_in = Row::new();
+        stand_in.is_canonical = top.is_canonical;
+        Some(stand_in)
+    }
+
+    /// Pushes `count` rows onto the bottom of the viewport, splitting the next logical line of
+    /// `lines_below` when the current one runs out. A logical line that continues from the bottom
+    /// of the viewport is merged with those rows before it is split.
+    fn transfer_to_viewport(
+        &mut self,
+        lines_below: &mut VecDeque<Row>,
+        viewport: &mut VecDeque<Row>,
+        count: usize,
+        max_viewport_width: usize,
+    ) {
+        for _ in 0..count {
+            let mut lines_pulled_from_viewport = 0;
+            if self.rows.is_empty() {
+                if !lines_below.is_empty() {
+                    let mut top_non_canonical_rows_in_lines_below =
+                        get_top_non_canonical_rows(lines_below);
+                    self.rows = if !top_non_canonical_rows_in_lines_below.is_empty() {
+                        let mut canonical_line = get_bottom_canonical_row_and_wraps(viewport);
+                        lines_pulled_from_viewport += canonical_line.len();
+                        canonical_line.append(&mut top_non_canonical_rows_in_lines_below);
+                        Row::from_rows(canonical_line).split_to_rows_of_length(max_viewport_width)
+                    } else {
+                        let canonical_row = get_top_canonical_row_and_wraps(lines_below);
+                        Row::from_rows(canonical_row).split_to_rows_of_length(max_viewport_width)
+                    };
+                    self.rows.reverse();
+                } else {
+                    break; // no more rows
+                }
+            }
+            for _ in 0..(lines_pulled_from_viewport + 1) {
+                if let Some(row) = self.rows.pop() {
+                    viewport.push_back(row);
+                }
             }
         }
     }
-    if !next_lines.is_empty() {
-        let excess_row = Row::from_rows(next_lines);
-        lines_below.push_front(excess_row);
+
+    /// Merges the rows that stayed below the viewport back into one row at the front of
+    /// `lines_below`.
+    fn return_to_lines_below(mut self, lines_below: &mut VecDeque<Row>) {
+        if !self.rows.is_empty() {
+            self.rows.reverse();
+            lines_below.push_front(Row::from_rows(self.rows));
+        }
     }
 }
 
@@ -588,6 +697,15 @@ enum RegionRowsScrolled {
     IntoScrollback,
     Discarded,
     Nothing,
+}
+
+/// What [`Grid::scroll_up_rows`] or [`Grid::scroll_down_rows`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowsScrolled {
+    /// Rows the viewport moved.
+    pub(crate) steps: usize,
+    /// Whether the last row scrolled into view started a search match.
+    pub(crate) found_search_match: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1717,24 +1835,45 @@ impl Grid {
     }
 
     pub fn scroll_up_one_line(&mut self) -> bool {
-        let mut found_something = false;
-        if !self.lines_above.is_empty() && self.viewport.len() == self.height {
+        self.scroll_up_rows(1, false).found_search_match
+    }
+    pub fn scroll_down_one_line(&mut self) -> bool {
+        self.scroll_down_rows(1, false).found_search_match
+    }
+    /// Scrolls the viewport up by at most `count` rows, one row per step, and stops early when the
+    /// scrollback runs out. With `stop_at_search_match` it also stops after the first step whose
+    /// new top row holds a search match.
+    ///
+    /// Each step does what a single-row scroll does, but a logical line coming out of scrollback
+    /// is split once for the whole run instead of being split and merged back on every step, so a
+    /// multi-row scroll through a long line costs that line's length once.
+    pub(crate) fn scroll_up_rows(
+        &mut self,
+        count: usize,
+        stop_at_search_match: bool,
+    ) -> RowsScrolled {
+        let mut scrolled = RowsScrolled::default();
+        let mut rows_above = RowsFromLinesAbove::default();
+        while scrolled.steps < count
+            && (!self.lines_above.is_empty() || !rows_above.is_empty())
+            && self.viewport.len() == self.height
+        {
+            let Some(line_to_push_down) = self.viewport.pop_back() else {
+                break;
+            };
             self.is_scrolled = true;
-            let line_to_push_down = self.viewport.pop_back().unwrap();
             self.lines_below.push_front(line_to_push_down);
 
-            let transferred_rows_height = transfer_rows_from_lines_above_to_viewport(
+            let transferred_rows_height = rows_above.transfer_to_viewport(
                 &mut self.lines_above,
                 &mut self.viewport,
-                &mut self.sixel_grid,
                 &mut self.kitty_grid,
                 1,
                 self.width,
             );
-            self.kitty_invalidate_anchors();
             self.scrollback_buffer_lines = self
                 .scrollback_buffer_lines
-                .saturating_sub(transferred_rows_height);
+                .saturating_sub(usize::try_from(transferred_rows_height).unwrap_or_default());
 
             self.selection.move_down(1);
             if let Some(copied_text_selection) = self.copied_text_selection.as_mut() {
@@ -1744,20 +1883,47 @@ impl Grid {
                 command_output_flash.move_down(1);
             }
             // Move all search-selections down one line as well
-            found_something =
+            scrolled.found_search_match =
                 self.search_results
                     .move_down(1, &self.viewport, self.height, self.width);
+            scrolled.steps += 1;
+            if stop_at_search_match && scrolled.found_search_match {
+                break;
+            }
+        }
+        rows_above.return_to_lines_above(
+            &mut self.lines_above,
+            &mut self.sixel_grid,
+            &mut self.kitty_grid,
+        );
+        if scrolled.steps > 0 {
+            // A single-row scroll settles the placements below the viewport and marks the anchors
+            // stale after every row. Between rows of one run nothing reads the anchors, and each
+            // row's split and merge leave the rows below the viewport where the settle expects
+            // them, so doing it once gives the same placements.
+            self.kitty_invalidate_anchors();
         }
         self.output_buffer.update_all_lines();
-        found_something
+        scrolled
     }
-    pub fn scroll_down_one_line(&mut self) -> bool {
-        let mut found_something = false;
-        if !self.lines_below.is_empty()
+    /// Scrolls the viewport down by at most `count` rows, one row per step, and stops early at
+    /// the bottom. With `stop_at_search_match` it also stops after the first step whose new
+    /// bottom row starts a search match. Like [`Self::scroll_up_rows`], a logical line coming out
+    /// of `lines_below` is split once for the whole run.
+    pub(crate) fn scroll_down_rows(
+        &mut self,
+        count: usize,
+        stop_at_search_match: bool,
+    ) -> RowsScrolled {
+        let mut scrolled = RowsScrolled::default();
+        let mut rows_below = RowsFromLinesBelow::default();
+        while scrolled.steps < count
+            && (!self.lines_below.is_empty() || !rows_below.is_empty())
             && self.viewport.len() == self.height
-            && !self.viewport.is_empty()
         {
-            let mut line_to_push_up = self.viewport.pop_front().unwrap();
+            let Some(mut line_to_push_up) = self.viewport.pop_front() else {
+                break;
+            };
 
             self.scrollback_buffer_lines +=
                 calculate_row_display_height(line_to_push_up.width(), self.width);
@@ -1795,13 +1961,26 @@ impl Grid {
                     .saturating_sub(dropped_line_height);
             }
 
-            transfer_rows_from_lines_below_to_viewport(
+            rows_below.transfer_to_viewport(
                 &mut self.lines_below,
                 &mut self.viewport,
                 1,
                 self.width,
             );
-            self.kitty_invalidate_anchors();
+            // Settling the placements below the viewport compares the rows below the viewport
+            // with the previous frame, so it stays eager after every row as in a single-row
+            // scroll. The kitty accounting counts the rows below the viewport, so the merged row a
+            // single-row scroll would have left in `lines_below` is stood in for while it is still
+            // split. The anchors are only marked stale here; a dropped scrollback line leaves them
+            // stale too, and they are derived before anything reads them.
+            match rows_below.stand_in() {
+                Some(stand_in) => {
+                    self.lines_below.push_front(stand_in);
+                    self.kitty_invalidate_anchors();
+                    self.lines_below.pop_front();
+                },
+                None => self.kitty_invalidate_anchors(),
+            }
 
             self.selection.move_up(1);
             if let Some(copied_text_selection) = self.copied_text_selection.as_mut() {
@@ -1810,20 +1989,32 @@ impl Grid {
             if let Some(command_output_flash) = self.command_output_flash.as_mut() {
                 command_output_flash.move_up(1);
             }
-            // Move all search-selections up one line as well
-            found_something = self.search_results.move_up(
+            // Move all search-selections up one line as well. A match can run on into the rows
+            // that are still split below the viewport, which a single-row scroll would have left
+            // merged at the front of lines_below.
+            let merged_rows_below = if self.search_results.needle.is_empty() {
+                None
+            } else {
+                rows_below.merged_head(self.search_results.needle.chars().count() + 1)
+            };
+            scrolled.found_search_match = self.search_results.move_up(
                 1,
                 &self.viewport,
-                &self.lines_below,
+                merged_rows_below.iter().chain(self.lines_below.iter()),
                 self.height,
                 self.width,
             );
             self.output_buffer.update_all_lines();
+            scrolled.steps += 1;
+            if stop_at_search_match && scrolled.found_search_match {
+                break;
+            }
         }
+        rows_below.return_to_lines_below(&mut self.lines_below);
         if self.lines_below.is_empty() {
             self.is_scrolled = false;
         }
-        found_something
+        scrolled
     }
     pub fn force_change_size(&mut self, new_rows: usize, new_columns: usize) {
         // this is an ugly hack - it's here because sometimes we need to change_size to the
@@ -2637,24 +2828,19 @@ impl Grid {
             .chain(&self.lines_below))
     }
     pub fn move_viewport_up(&mut self, count: usize) {
-        for _ in 0..count {
-            self.scroll_up_one_line();
-        }
+        self.scroll_up_rows(count, false);
         self.output_buffer.update_all_lines();
     }
     pub fn move_viewport_down(&mut self, count: usize) {
-        for _ in 0..count {
-            self.scroll_down_one_line();
-        }
+        self.scroll_down_rows(count, false);
         self.output_buffer.update_all_lines();
     }
     pub fn reset_viewport(&mut self) {
         let max_lines_to_scroll = scrollback::limit() * 2; // while not very elegant, this can prevent minor bugs from becoming showstoppers by sticking the whole app display in an endless loop
-        let mut lines_scrolled = 0;
         let should_clear_output_buffer = self.is_scrolled;
-        while self.is_scrolled && lines_scrolled < max_lines_to_scroll {
-            self.scroll_down_one_line();
-            lines_scrolled += 1;
+        if self.is_scrolled {
+            // Stops at the bottom, where scrolling down clears is_scrolled.
+            self.scroll_down_rows(max_lines_to_scroll, false);
         }
         if should_clear_output_buffer {
             self.output_buffer.update_all_lines();
