@@ -950,3 +950,5 @@ fn inventory_replies_are_bare_and_default_the_older_flag() {
     );
     assert!(serde_json::from_value::<Inventory>(json!({"Inventory": fallback})).is_err());
 }
+
+mod launch_replies;

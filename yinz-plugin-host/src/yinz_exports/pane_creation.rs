@@ -885,9 +885,11 @@ pub(super) fn open_command_pane_in_place_of_pane_id(
     value(pane_id)
 }
 
-/// Load a plugin in place of `pane_id`, which lends the new pane its slot: it comes back
-/// when the plugin pane closes, however that happens. Waits for the pane to be placed, so a
-/// missing or suppressed target, or an instance that already exists, rejects the command.
+/// Load a plugin in place of `pane_id` and return its Plugin identity. A missing or
+/// suppressed target or a matching running or loading instance rejects the command.
+/// If a pane is placed, the target lends its slot and returns when the plugin pane closes.
+/// An ordinary headless load leaves the target in its slot. A fresh resolving Git load
+/// can return the identity before declaration or placement and report failure separately.
 pub(super) fn open_plugin_pane_in_place_of_pane_id(
     env: &mut PluginEnv,
     pane_id: PaneId,

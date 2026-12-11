@@ -52,7 +52,9 @@ type Permission =
 
 type PermissionStatus = "Granted" | "Denied";
 
-type PaneId = { Terminal: number } | { Plugin: number };
+type TerminalPaneId = { Terminal: number };
+type PluginPaneId = { Plugin: number };
+type PaneId = TerminalPaneId | PluginPaneId;
 
 type PipeSource = { Cli: string } | { Plugin: number } | "Keybind";
 
@@ -257,20 +259,20 @@ interface CommandReplies {
   ListNotifications: NotificationInfo[];
   NewTab: number | null; NewTabUnfocused: number | null; NewTabsWithLayout: number[]; NewTabsWithLayoutInfo: number[];
   FocusOrCreateTab: number | null; BreakPanesToNewTab: number | null; BreakPanesToTabWithIndex: number | null; BreakPanesToTabWithId: number | null;
-  NewTiledPaneInTab: PaneId | null; OpenFile: PaneId | null; OpenFileFloating: PaneId | null; OpenFileInPlace: PaneId | null;
-  OpenFileNearPlugin: PaneId | null; OpenFileFloatingNearPlugin: PaneId | null; OpenFileInPlaceOfPlugin: PaneId | null;
-  OpenTerminal: PaneId | null; OpenTerminalFloating: PaneId | null; OpenTerminalInPlace: PaneId | null;
-  OpenTerminalNearPlugin: PaneId | null; OpenTerminalFloatingNearPlugin: PaneId | null; OpenTerminalInPlaceOfPlugin: PaneId | null;
-  OpenTerminalPaneInPlaceOfPaneId: PaneId | null; OpenEditPaneInPlaceOfPaneId: PaneId | null;
-  OpenCommandPane: PaneId | null; OpenCommandPaneFloating: PaneId | null; OpenCommandPaneInPlace: PaneId | null; OpenCommandPaneBackground: PaneId | null;
+  NewTiledPaneInTab: TerminalPaneId | null; OpenFile: TerminalPaneId | null; OpenFileFloating: TerminalPaneId | null; OpenFileInPlace: TerminalPaneId | null;
+  OpenFileNearPlugin: TerminalPaneId | null; OpenFileFloatingNearPlugin: TerminalPaneId | null; OpenFileInPlaceOfPlugin: TerminalPaneId | null;
+  OpenTerminal: TerminalPaneId | null; OpenTerminalFloating: TerminalPaneId | null; OpenTerminalInPlace: TerminalPaneId | null;
+  OpenTerminalNearPlugin: TerminalPaneId | null; OpenTerminalFloatingNearPlugin: TerminalPaneId | null; OpenTerminalInPlaceOfPlugin: TerminalPaneId | null;
+  OpenTerminalPaneInPlaceOfPaneId: TerminalPaneId | null; OpenEditPaneInPlaceOfPaneId: TerminalPaneId | null;
+  OpenCommandPane: TerminalPaneId | null; OpenCommandPaneFloating: TerminalPaneId | null; OpenCommandPaneInPlace: TerminalPaneId | null; OpenCommandPaneBackground: TerminalPaneId | null;
   PaneTabs: PaneTabsInfo | null;
   CreateMultipane: MultipaneInfo; UpdateMultipane: MultipaneInfo; ReplaceMultipaneChild: MultipaneInfo;
-  OpenCommandPaneNearPlugin: PaneId | null; OpenCommandPaneOverlay: PaneId | null; OpenCommandPaneFloatingNearPlugin: PaneId | null;
-  OpenCommandPaneInPlaceOfPlugin: PaneId | null; OpenCommandPaneInPlaceOfPaneId: PaneId | null; OpenPluginPaneFloating: PaneId | null;
-  OpenPluginPaneInPlaceOfPaneId: PaneId;
+  OpenCommandPaneNearPlugin: TerminalPaneId | null; OpenCommandPaneOverlay: TerminalPaneId | null; OpenCommandPaneFloatingNearPlugin: TerminalPaneId | null;
+  OpenCommandPaneInPlaceOfPlugin: TerminalPaneId | null; OpenCommandPaneInPlaceOfPaneId: TerminalPaneId | null; OpenPluginPaneFloating: PluginPaneId | null;
+  OpenPluginPaneInPlaceOfPaneId: PluginPaneId;
   RegisterAgentProvider: AgentProvider[]; GetAgentProviders: AgentProvider[];
-  OpenCommandPaneInGitCheckoutNearPlugin: PaneId | null; SpawnAgent: SpawnedAgent;
-  RestartAgentPane: {pane_id: PaneId; session_id: string | null; command: string[]};
+  OpenCommandPaneInGitCheckoutNearPlugin: TerminalPaneId; SpawnAgent: SpawnedAgent;
+  RestartAgentPane: {pane_id: TerminalPaneId; session_id: string | null; command: [string, ...string[]]};
   OpenCommandPaneInNewTab: PaneInNewTab; OpenPluginPaneInNewTab: PaneInNewTab; OpenEditorPaneInNewTab: PaneInNewTab;
   InspectConfiguration: ConfigurationSnapshot; EditConfiguration: ConfigurationSnapshot;
   GetSessionInventory: SessionInventory; SwitchSessionDestination: SessionSwitchReply;
@@ -491,7 +493,7 @@ interface AgentSpawnSpec {
   resume?: string | null; hooks?: boolean | null; reuse?: boolean | null; reuse_prompt?: string | null; allow_outside_worktree?: boolean | null;
 }
 
-interface SpawnedAgent {pane_id: PaneId; branch: string | null; cwd: string | null;}
+interface SpawnedAgent {pane_id: TerminalPaneId; branch: string | null; cwd: string | null;}
 
 interface AgentEvent {pane_id: number; kind: string; hook: string; session_id: string | null; state: AgentState | null; detail: string | null; prompt: string | null; last_message: string | null; tool_name: string | null; cwd: string | null; raw: string;}
 
@@ -792,15 +794,68 @@ alias directory takes precedence. If `cwd` is omitted or null, relative file URL
 and foreground plugins use the calling plugin's directory; background plugins
 keep the session's default directory unless the alias specifies one.
 
+## Pane and agent launch replies
+
+File, terminal, and ordinary command launch replies carry a bare
+`{"Terminal": id}` or null. This includes `NewTiledPaneInTab`, which opens one
+terminal in an existing tab. The PTY allocates the terminal identity even when a
+plugin is the launch origin or replacement target. An ID can also identify a
+held pane or a pane whose command failed.
+
+Bare null means the reply carries no affected pane ID. Direct near-plugin
+commands can queue the launch before a bounded completion wait, so an
+unconfirmed wait can return null while the launch is still pending. The
+explicit terminal, edit, and command `…InPlaceOfPaneId` handlers report
+completion errors as guest errors. The builtin source-based
+`OpenCommandPaneNearPlugin` path also reports launch errors that way.
+`OpenCommandPaneInGitCheckoutNearPlugin` requires a Terminal ID for success
+and reports failure, including a missing ID, as a guest error.
+
+`OpenPluginPaneFloating` returns a bare `{"Plugin": id}` or null.
+`OpenPluginPaneInPlaceOfPaneId` requires a bare Plugin ID for success.
+For a fresh floating or explicit in-place Git load that needs repository
+resolution, the plugin pane ledger attaches the allocated ID to the `Show`
+completion and sends it to the screen with `PluginResolving`. The screen
+acknowledges the launch while repository preparation, declaration, and any
+placement are still pending. A later load failure is reported separately.
+
+A floating launch first looks for a [configured overlay slot](PLUGINS.md#overlay-plugin-tabs)
+matching the plugin location. A slot with a recorded ID can return it
+immediately, retaining its configuration and coordinates. An unloaded slot
+uses its stored descriptor. When the group is first created, the launch
+configuration can be merged into the descriptor for the first selected slot.
+The first slot and later unloaded slots use `LoadPaneTab` with a `Placed`
+request. Once the plugin thread schedules repository work, it can send
+`PaneTabLoaded` with the allocated identity. The screen can then complete the
+launch before Git preparation, declaration, or initialization finishes. A
+returned ID can later name a failed slot or become unusable if the slot is
+retired. A slot that fails or closes and supplies no affected ID yields null.
+
+`SpawnAgent` returns exactly `pane_id`, `branch`, and `cwd`. The Terminal ID
+is required. Both other keys are present and independently nullable, and a
+populated `cwd` is a display string. `RestartAgentPane` returns exactly
+`pane_id`, `session_id`, and `command`. It requires a Terminal ID and an
+explicit nullable `session_id`. The nonempty `command` starts with the
+effective executable, followed by its arguments in order. The host reports
+launch and restart errors through the existing guest error channel.
+
+Rust consumers can project these successes with `yinz_plugin_protocol::LaunchReply`,
+`encode_launch_reply`, and `decode_launch_reply`, using the actual command
+selector. The generic reply codec continues to treat them as opaque JSON.
+
 ## Headless plugins
 
 A plugin without a [pane declaration](PLUGIN_SDK.md#pane-declaration) has no pane.
 Commands that need the calling plugin's own pane are refused with a Scheme error:
 `'<command>' needs the plugin's own pane, but <plugin> declares no pane; add
 (yinz-declare-pane) at the top level of its entry file`. The SDK reference lists them.
-Commands that open a headless plugin succeed with `{"Plugin": id}`. That ID addresses
-the plugin for `MessageToPlugin`. Focusing it has no effect, and closing it unloads
-the plugin. `plugins list --running --json` reports `pane` with the same meaning as
+An ordinary open that completes with a running headless plugin returns
+`{"Plugin": id}`. That ID addresses the running plugin for `MessageToPlugin`.
+Focusing it has no effect, and closing it unloads the plugin. An ordinary
+in-place headless open leaves the target in its slot. A configured floating
+slot requires a declaration. Without one, the host retires the slot and
+unloads the plugin. Its reply follows the [overlay completion rules](#pane-and-agent-launch-replies).
+`plugins list --running --json` reports `pane` with the same meaning as
 `PluginInfo.pane`.
 
 ## Pane slots
@@ -839,16 +894,19 @@ whether that pane was lent or not. To close a whole stack, close its bottom pane
 For example, `CloseTerminalPane` on `A` closes `A`, `P`, and `C`. A slot lent
 before a session warp arrives as an ordinary suppression.
 
-`OpenPluginPaneInPlaceOfPaneId` requires `OpenTerminalsOrPlugins`, the permission
-for opening plugin panes and for the other `…InPlaceOfPaneId` commands.
-It loads `plugin_url` with `configuration` in place of `pane_id` and lends it
-the slot. The command is refused when the
-target holds no slot, before anything loads. It is also refused when an instance
-with that URL and configuration is running or loading. In that case, focus or close
-the existing instance, or use a distinct configuration. The reply is the new
-plugin pane's id after the pane is placed. `context` is reserved; plugin panes do
-not echo it. A plugin that declares no pane runs headless: the target keeps its
-slot, and the reply is the plugin's id.
+`OpenPluginPaneInPlaceOfPaneId` and `OpenTerminalPaneInPlaceOfPaneId` require
+`OpenTerminalsOrPlugins`. `OpenEditPaneInPlaceOfPaneId` requires `OpenFiles`, and
+`OpenCommandPaneInPlaceOfPaneId` requires `RunCommands`.
+
+`OpenPluginPaneInPlaceOfPaneId` loads `plugin_url` with `configuration` in place
+of `pane_id` and borrows the target's slot when a pane is placed. The command
+is refused when the target holds no slot or an instance with that URL and
+configuration is running or loading. For an existing instance, focus or close
+it, or use a distinct configuration. Success returns the new Plugin identity.
+A fresh resolving Git load can return it before declaration or placement as
+described under [launch replies](#pane-and-agent-launch-replies). `context` is
+reserved and plugin panes do not echo it. An ordinary headless load still
+returns the Plugin identity and leaves the target in place.
 
 ## Data watch delivery
 
@@ -884,10 +942,11 @@ same refusal as `PaneInfo.restart_error`. Resume requires a remembered session
 id. Providers that cannot resume with a prompt return an error. Prompts must
 fit in 1 MiB and contain no NUL bytes.
 
-The reply contains the pane id (`{"Terminal":7}`), selected session id
-(null for fresh), and executable plus argv. It confirms that the screen accepted
-the restart for PTY spawning. It does not wait for provider startup. Inspect the
-pane before retrying after a transport timeout. `context` is echoed in
+The reply contains `pane_id` (`{"Terminal":7}`), `session_id` (null for fresh),
+and `command` (the executable followed by its ordered arguments). It confirms
+that the screen accepted the restart for PTY spawning. Provider startup
+follows asynchronously. Inspect the pane before retrying after a transport
+timeout. `context` is echoed in
 `CommandPaneExited` to the calling plugin. Close the hook plugin with `CloseSelf`
 after success to reveal the running agent.
 

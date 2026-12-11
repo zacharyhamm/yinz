@@ -137,7 +137,8 @@ pub fn route_action(
             | Action::NewFloatingPluginPane { .. }
             | Action::NewInPlacePluginPane { .. }
     );
-    // Creation completes when its pane is placed, however long startup takes.
+    // Wait for the operation's completion however long startup takes. A plugin launch
+    // can report its identity while resolving, through an overlay slot, or when headless.
     // Blocking panes retain their separate command-exit/unblock-condition wait.
     let mut wait_forever = creates_pane || creates_group;
 

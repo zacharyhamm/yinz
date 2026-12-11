@@ -1,4 +1,5 @@
 use super::*;
+use std::{path::Path, process::Command};
 
 #[test]
 fn launch_transaction_legacy_request_digests_are_stable() {
@@ -1205,6 +1206,201 @@ fn launch_transaction_plugin_spawn_preserves_origin_and_legacy_response() {
         assert_eq!(
             origin.context[yinz_types::data::AGENT_PANE_CONTEXT],
             "codex"
+        );
+    }
+}
+
+#[test]
+fn spawn_agent_current_directory_serializes_null_branch_and_resolved_cwd() {
+    const CHILD_ROOT: &str = "YINZ_TEST_SPAWN_AGENT_DETACHED_ROOT";
+    const TEST: &str = "yinz_exports::launch_transaction::tests::spawn_agent_current_directory_serializes_null_branch_and_resolved_cwd";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        assert_detached_spawn_reply(Path::new(&root));
+        return;
+    }
+
+    // The exact child test and all Git processes it starts share private settings.
+    let root = tempfile::tempdir().expect("create SpawnAgent fixture root");
+    let root_path = root.path().canonicalize().expect("resolve fixture root");
+    let trace = root_path.join("dispatch-trace.jsonl");
+    let mut child = Command::new(std::env::current_exe().expect("find test binary"));
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            child.env_remove(name);
+        }
+    }
+    let output = child
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD_ROOT, &root_path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .expect("run exact SpawnAgent child test");
+    assert!(
+        output.status.success() && trace.is_file(),
+        "SpawnAgent child exited with {}, trace exists: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        trace.is_file(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn assert_detached_spawn_reply(root: &Path) {
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).expect("create detached checkout directory");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&checkout)
+            .env_remove("GIT_TRACE2_EVENT")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("run git {args:?}: {error}"))
+    };
+    for args in [
+        &["init", "-b", "main", "--template="][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+        &["checkout", "--detach", "HEAD"],
+    ] {
+        let output = git(args);
+        assert!(
+            output.status.success(),
+            "git {args:?} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    let branch = git(&["symbolic-ref", "--quiet", "HEAD"]);
+    assert!(
+        branch.status.code() == Some(1) && branch.stdout.is_empty(),
+        "expected detached HEAD, got {}: {}{}",
+        branch.status,
+        String::from_utf8_lossy(&branch.stdout),
+        String::from_utf8_lossy(&branch.stderr),
+    );
+    let checkout = checkout.canonicalize().expect("resolve detached checkout");
+
+    let host = Host::new(false, true, false);
+    let mut env = crate::test_env::test_env();
+    env.senders = host.senders.clone();
+    env.data_access = Arc::new(DataAccess::sqlite(root));
+    env.plugin_cwd = checkout.clone();
+    *env.permissions.lock().unwrap() = Some(std::collections::HashSet::from([
+        yinz_types::data::PermissionType::RunCommands,
+    ]));
+    let reply = super::super::run_plugin_command(
+        &mut env,
+        yinz_types::data::PluginCommand::SpawnAgent {
+            spec: yinz_types::agent::AgentSpawnSpec {
+                command: Some("/usr/bin/true".into()),
+                allow_outside_worktree: Some(true),
+                ..Default::default()
+            },
+            source_directory: None,
+            cwd: None,
+            name: None,
+            context: Default::default(),
+            start_suppressed: false,
+        },
+    )
+    .expect("dispatch granted SpawnAgent");
+
+    // Capture dispatch's Git evidence before the independent parser call emits its own trace.
+    let trace = std::fs::read_to_string(root.join("dispatch-trace.jsonl"))
+        .expect("read dispatch Git trace");
+    assert_checkout_lookup(&trace, &checkout);
+    let worktree = super::super::agent_launch::worktree_at(&checkout, &checkout)
+        .expect("query detached checkout")
+        .expect("match detached checkout");
+    assert_eq!(
+        worktree
+            .path
+            .canonicalize()
+            .expect("resolve matched checkout"),
+        checkout,
+    );
+    assert_eq!(worktree.branch, None);
+    assert_eq!(
+        reply.expect_json(),
+        serde_json::json!({
+            "pane_id": {"Terminal": 0},
+            "branch": null,
+            "cwd": checkout.display().to_string(),
+        }),
+    );
+}
+
+fn assert_checkout_lookup(trace: &str, checkout: &Path) {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    enum Event {
+        Start {
+            sid: String,
+            argv: Vec<String>,
+        },
+        Exit {
+            sid: String,
+            code: i32,
+        },
+        #[serde(other)]
+        Other,
+    }
+    let events: Vec<Event> = trace
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            serde_json::from_str(line).unwrap_or_else(|error| {
+                panic!("invalid Git trace line {}: {error}: {line}", index + 1)
+            })
+        })
+        .collect();
+    let checkout = checkout.to_str().expect("checkout path in Git trace");
+    for args in [
+        &["worktree", "list", "--porcelain", "-z"][..],
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    ] {
+        let expected = ["git", "-C", checkout]
+            .into_iter()
+            .chain(args.iter().copied());
+        let (start, sid) = events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| match event {
+                Event::Start { sid, argv }
+                    if argv.iter().map(String::as_str).eq(expected.clone()) =>
+                {
+                    Some((index, sid))
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing dispatch start for git -C {checkout:?} {args:?}"));
+        let code = events[start + 1..].iter().find_map(|event| match event {
+            Event::Exit { sid: exited, code } if exited == sid => Some(*code),
+            _ => None,
+        });
+        assert_eq!(
+            code,
+            Some(0),
+            "dispatch exit for git -C {checkout:?} {args:?}"
         );
     }
 }

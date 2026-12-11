@@ -23,12 +23,21 @@ as `OpenPluginPaneFloating` use the same launch handling. Unloaded tabs load whe
 selected and use the normal permission checks. No separate overlay command is required.
 Explicit layout panes, explicit destination tabs, background loads, and pane
 replacements keep their requested placement. Plugins outside the list launch normally.
-A plugin that declares no pane runs headless wherever it is launched; see
-[Panes are declared](#panes-are-declared).
 
 The first launch merges explicit plugin configuration into the requested tab. Later
 launches select tabs without changing the group's configuration. Caller cwd and
 terminal metadata are captured when the group is created and retained for lazy tabs.
+
+When `OpenPluginPaneFloating` matches a configured slot by plugin location,
+it can immediately return the slot's existing Plugin ID with its existing
+configuration and coordinates. The first slot and later unloaded slots load
+through the pane tab's placement request. The slot can acknowledge a Plugin
+ID while Git preparation, declaration, or initialization is still pending.
+A later failure or retirement can make that ID unusable. If a slot fails
+or closes without an affected ID in its completion, the command returns bare
+null. A configured slot requires a pane declaration and is retired with the
+plugin unloaded when the declaration is absent. See the
+[protocol launch replies](PLUGIN_PROTOCOL.md#pane-and-agent-launch-replies).
 
 Reloading configuration leaves an existing group's descriptors and running plugins
 unchanged. Hiding and revealing the group preserves it. Close the group and launch
@@ -175,8 +184,8 @@ A plugin gets a pane only when its entrypoint declares one with a literal top-le
 The second form declares a pane unless the load configuration maps the key to exactly that value.
 Use one form, once. See the [SDK reference](PLUGIN_SDK.md#pane-declaration) for the rules.
 
-A plugin without a declaration runs headless. It never has a pane record: it is absent
-from `ListPanes`, `PaneUpdate`, the floating layer, and saved layouts. It never receives
+An ordinary open of a plugin without a declaration runs it headless. It has no pane record
+and is absent from `ListPanes`, `PaneUpdate`, the floating layer, and saved layouts. It never receives
 `render`, `Resize`, or `PluginTick`. It still receives subscribed events, pipes, plugin
 requests, permission prompts, and hooks, but not the events tied to a pane: `Key`, `Mouse`,
 `PastedText`, and `Visible` never arrive, even when subscribed. `InterceptKeyPresses`
@@ -185,8 +194,8 @@ delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane 
 | Launch | Declared | Undeclared |
 |---|---|---|
 | `load_plugins`, `plugins start`, background `LoadNewPlugin`, headless hooks, pickers | Hidden pane record | No pane; events arrive by subscription |
-| `LaunchPlugin`, `yinz plugin --`, `New*PluginPane`, foreground `LoadNewPlugin`, `start-or-reload-plugin` | Pane as requested | Headless; succeeds and prints `<location> runs headless: it declares no pane`, then `plugin_N` on the last line |
-| `LaunchOrFocusPlugin` | Focus or launch | Reuses a running headless instance and sends it a private `launch_or_focus` pipe message; replaces one that failed or crashed; else starts headless |
+| `LaunchPlugin`, `yinz plugin --`, `New*PluginPane`, foreground `LoadNewPlugin`, `start-or-reload-plugin` outside configured overlay slot selection | Pane as requested | Headless; succeeds and prints `<location> runs headless: it declares no pane`, then `plugin_N` on the last line |
+| `LaunchOrFocusPlugin` outside configured overlay slot selection | Focus or launch | Reuses a running headless instance and sends it a private `launch_or_focus` pipe message; replaces one that failed or crashed; else starts headless |
 | `yinz pipe --plugin`, keybind pipes, plugin messages to a missing destination | Floating, unfocused | Headless; the message is delivered |
 | `ReplacePane` hooks, in-place opens | In place | Headless; the target pane stays, even with `--close-replaced-pane` |
 | Layouts, new tabs, resurrection, pane tabs, multipane children | The layout slot | Slot removed, one notification per location, plugin unloaded |
@@ -198,8 +207,11 @@ A script that reads the ID a launch prints should take the last line: a headless
 prints its note first.
 
 A load failure before the declaration is known creates no pane. This covers unreadable
-source, an unresolved alias, a failed clone, and an invalid declaration. A foreground
-launch fails its command and notifies the acting client. A layout slot shows the error.
+source, an unresolved alias, a failed clone, and an invalid declaration. An ordinary
+foreground load reports the failure to the acting client and fails any pending
+launch completion. A fresh Git launch can already have returned a Plugin identity
+through `PluginResolving`. In that case, a later failure is reported separately.
+A layout slot shows the error.
 A multipane child's slot is removed instead, as for an undeclared child: the other child
 stays in the container's place as its only pane, and the multipane ends.
 A background start records it in runtime status and the log. A declared plugin shows later
