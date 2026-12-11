@@ -85,7 +85,7 @@ impl Grid {
                     // are untouched, per "the other commands to erase text must have no effect on
                     // graphics".
                     self.kitty_grid.drop_scrollback_rows(dropped_rows);
-                    self.kitty_reanchor_all_from_pixels();
+                    self.kitty_invalidate_anchors();
                 }
             };
         } else if c == 'H' || c == 'f' {

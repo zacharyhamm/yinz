@@ -1,5 +1,5 @@
 use super::*;
-use crate::panes::kitty_graphics::KittyImageChunk;
+use crate::panes::kitty_graphics::{KittyImageChunk, KittyVerticalAnchor};
 use std::collections::HashSet;
 
 #[test]
@@ -2567,4 +2567,232 @@ fn unlocked_render_releases_mutated_pixels_in_the_alternate_grid() {
             .3;
         assert_kitty_host_pixels(&session, updated, 2);
     }
+}
+
+/// Feeds `count` lines through the parser, every third one long enough to autowrap, so both the
+/// bottom line feed and the autowrap scroll move rows into the scrollback.
+fn kitty_feed_scrolling_output(
+    grid: &mut Grid,
+    vte_parser: &mut vte::Parser,
+    interceptor: &mut KittyApcInterceptor,
+    count: usize,
+) {
+    for line in 0..count {
+        let text = if line % 3 == 0 {
+            format!("\r\nlong-{}-{}", line, "w".repeat(grid.width * 2))
+        } else {
+            format!("\r\nline-{}", line)
+        };
+        feed_kitty_bytes(grid, vte_parser, interceptor, text.as_bytes());
+    }
+}
+
+#[test]
+fn kitty_anchors_rebuild_lazily_never_on_line_feeds_or_scrollback_scrolls() {
+    let (mut grid, _kitty_image_store, mut vte_parser, mut interceptor) =
+        kitty_wrapped_scrollback_setup(45);
+    let rebuilds_before = grid.kitty_grid.anchor_rebuilds();
+
+    kitty_feed_scrolling_output(&mut grid, &mut vte_parser, &mut interceptor, 3000);
+    assert!(
+        grid.lines_above.len() > 2500,
+        "the output must build deep scrollback for this test to be meaningful"
+    );
+    for _ in 0..40 {
+        grid.scroll_up_one_line();
+    }
+    for _ in 0..40 {
+        grid.scroll_down_one_line();
+    }
+
+    assert_eq!(
+        grid.kitty_grid.placement_count(),
+        1,
+        "the placement must still be alive in the scrollback"
+    );
+    assert_eq!(
+        grid.kitty_grid.anchor_rebuilds(),
+        rebuilds_before,
+        "line feeds, autowrap scrolls and scrollback scrolls must not walk the grid's canonical lines"
+    );
+    assert!(grid.kitty_grid.anchors_stale());
+
+    let anchor = grid.kitty_placements()[0].vertical_anchor;
+    assert_eq!(
+        grid.kitty_grid.anchor_rebuilds(),
+        rebuilds_before + 1,
+        "observing the placements rederives the anchors exactly once"
+    );
+    assert_eq!(
+        Some(anchor.canonical_line),
+        kitty_marker_canonical_line_index(&grid),
+        "the rederived anchor must be the marker's canonical line"
+    );
+    assert_eq!(anchor.offset_px_from_line_start, 0);
+    assert_eq!(
+        Some(kitty_image_absolute_cell_row(&mut grid)),
+        kitty_marker_absolute_cell_row(&grid)
+    );
+    assert_eq!(
+        grid.kitty_grid.anchor_rebuilds(),
+        rebuilds_before + 1,
+        "fresh anchors are not rederived again"
+    );
+}
+
+#[test]
+fn kitty_anchors_rebuild_lazily_from_stale_state_through_front_eviction_and_reflow() {
+    let (mut grid, _kitty_image_store) = new_kitty_grid(5, 20);
+    let mut vte_parser = vte::Parser::new();
+    let mut interceptor = KittyApcInterceptor::new();
+    let scroll_buffer_size = crate::panes::scrollback::limit();
+    for _ in 0..(scroll_buffer_size + grid.height) {
+        grid.add_canonical_line();
+    }
+    // A wrapped line just above the marker, so the reflows below change the row it starts on.
+    let wrapped_line = format!("{}\r\n", "A".repeat(45));
+    feed_kitty_bytes(
+        &mut grid,
+        &mut vte_parser,
+        &mut interceptor,
+        wrapped_line.as_bytes(),
+    );
+    feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"MARKER\r");
+    feed_kitty_bytes(
+        &mut grid,
+        &mut vte_parser,
+        &mut interceptor,
+        &kitty_apc("a=T,f=24,s=20,v=20,i=1,C=1", &rgb_raster(20, 20)),
+    );
+    let rebuilds_before = grid.kitty_grid.anchor_rebuilds();
+    let front_drops_before = grid.kitty_grid.front_drops();
+
+    // Evicts rows from the front of the full scroll buffer while the anchors are stale, then
+    // scrolls back and forth through the scrollback.
+    kitty_feed_scrolling_output(&mut grid, &mut vte_parser, &mut interceptor, 200);
+    for _ in 0..30 {
+        grid.scroll_up_one_line();
+    }
+    for _ in 0..30 {
+        grid.scroll_down_one_line();
+    }
+    assert!(
+        grid.kitty_grid.front_drops() > front_drops_before,
+        "the output must evict rows from the front of the scroll buffer"
+    );
+    assert_eq!(grid.kitty_grid.anchor_rebuilds(), rebuilds_before);
+    assert!(grid.kitty_grid.anchors_stale());
+
+    for (rows, columns) in [(5, 13), (5, 20), (7, 9), (5, 20)] {
+        grid.change_size(rows, columns);
+        assert_eq!(
+            grid.kitty_placement_count(),
+            1,
+            "the placement must survive the resize to {}x{}",
+            rows,
+            columns
+        );
+        assert_eq!(
+            Some(grid.kitty_placements()[0].vertical_anchor.canonical_line),
+            kitty_marker_canonical_line_index(&grid),
+            "the anchor must resolve to the marker line after the resize to {}x{}",
+            rows,
+            columns
+        );
+        assert_eq!(
+            Some(kitty_image_absolute_cell_row(&mut grid)),
+            kitty_marker_absolute_cell_row(&grid),
+            "the image must stay on its marker line after the resize to {}x{}",
+            rows,
+            columns
+        );
+    }
+}
+
+/// The stale flag lives on the `KittyGrid` the alternate screen swaps out, so rederiving the
+/// alternate screen's anchors must leave the primary screen's flag set. Leaving the alternate
+/// screen always resizes, which rederives the primary anchors whatever owns the flag, so only the
+/// stashed state can show the ownership; the resize afterwards is a smoke test.
+#[test]
+fn kitty_anchors_rebuild_lazily_per_screen_across_the_alternate_screen() {
+    let (mut grid, _kitty_image_store, mut vte_parser, mut interceptor) =
+        kitty_wrapped_scrollback_setup(45);
+    kitty_feed_scrolling_output(&mut grid, &mut vte_parser, &mut interceptor, 50);
+    assert!(grid.kitty_grid.anchors_stale());
+
+    feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[?1049h");
+    feed_kitty_bytes(
+        &mut grid,
+        &mut vte_parser,
+        &mut interceptor,
+        &kitty_apc("a=T,f=24,s=20,v=20,i=2,C=1", &rgb_raster(20, 20)),
+    );
+    assert_eq!(grid.kitty_placements().len(), 1);
+    assert!(!grid.kitty_grid.anchors_stale());
+    let primary_kitty_grid = &grid
+        .alternate_screen_state
+        .as_ref()
+        .expect("the alternate screen must be active")
+        .kitty_grid;
+    assert!(
+        primary_kitty_grid.anchors_stale(),
+        "rederiving the alternate screen's anchors must not clear the primary screen's stale flag"
+    );
+    assert_eq!(primary_kitty_grid.placement_count(), 1);
+
+    feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[?1049l");
+    grid.change_size(5, 13);
+    assert_eq!(grid.kitty_placement_count(), 1);
+    assert_eq!(
+        Some(grid.kitty_placements()[0].vertical_anchor.canonical_line),
+        kitty_marker_canonical_line_index(&grid)
+    );
+    assert_eq!(
+        Some(kitty_image_absolute_cell_row(&mut grid)),
+        kitty_marker_absolute_cell_row(&grid),
+        "the primary screen's image must stay on its marker line"
+    );
+}
+
+/// `ESC[3J` can leave a viewport made only of continuation rows, so there is no canonical line
+/// start to anchor to. The anchors are then derived against the top of the grid, which is the
+/// line `change_size` makes of the first viewport row, and the placement keeps its pixel offset
+/// from that line's start, like any placement inside a wrapped line.
+#[test]
+fn kitty_anchors_rebuild_lazily_when_erased_scrollback_leaves_no_line_start() {
+    let (mut grid, _kitty_image_store) = new_kitty_grid(5, 20);
+    let mut vte_parser = vte::Parser::new();
+    let mut interceptor = KittyApcInterceptor::new();
+    feed_kitty_bytes(
+        &mut grid,
+        &mut vte_parser,
+        &mut interceptor,
+        "A".repeat(190).as_bytes(),
+    );
+    feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[3;1H");
+    feed_kitty_bytes(
+        &mut grid,
+        &mut vte_parser,
+        &mut interceptor,
+        &kitty_apc("a=T,f=24,s=20,v=20,i=1,C=1", &rgb_raster(20, 20)),
+    );
+    feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[3J");
+    assert!(grid.lines_above.is_empty());
+    assert!(
+        grid.viewport.iter().all(|row| !row.is_canonical),
+        "the viewport must hold only continuation rows for this test to be meaningful"
+    );
+    assert!(grid.kitty_grid.anchors_stale());
+
+    grid.change_size(5, 10);
+
+    assert_eq!(grid.kitty_placement_count(), 1);
+    assert_eq!(
+        grid.kitty_placements()[0].vertical_anchor,
+        KittyVerticalAnchor {
+            canonical_line: 0,
+            offset_px_from_line_start: 40,
+        }
+    );
+    assert_eq!(kitty_image_absolute_cell_row(&mut grid), 2);
 }

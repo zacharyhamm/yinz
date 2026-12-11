@@ -49,6 +49,9 @@ pub struct KittyPlacement {
     pub variant_key: ScaledImageKey,
     pub cell_offset: (u32, u32),
     pub z_index: i32,
+    /// Derived lazily from `display_rect.y`, which stays authoritative between resizes. Scrolling
+    /// only marks the anchors stale ([`KittyGrid::mark_anchors_stale`]); the terminal grid
+    /// rederives them before it reads them. Read it only after the owning grid has done so.
     pub vertical_anchor: KittyVerticalAnchor,
     /// Derived from unicode placeholder cells rather than from a placement command, and therefore
     /// rebuilt wholesale from the grid on every refresh. The cells *are* the placement, so erasing
@@ -192,6 +195,12 @@ pub struct KittyGrid {
     front_drops: u64,
     merged_rows: u64,
     split_rows: u64,
+    /// Every placement's `vertical_anchor` is out of date and must be rederived from its pixel
+    /// position before anything reads it. Kept here rather than on the terminal grid because the
+    /// alternate screen swaps the whole `KittyGrid`, so the flag travels with the placements it
+    /// describes.
+    anchors_stale: bool,
+    anchor_rebuilds: u64,
     commands_handled: u64,
     previous_cell_size: Option<SizeInPixels>,
     completed_frame_keys: HashSet<(InternalImageId, Option<ScaledImageKey>)>,
@@ -286,6 +295,8 @@ impl KittyGrid {
             front_drops: 0,
             merged_rows: 0,
             split_rows: 0,
+            anchors_stale: false,
+            anchor_rebuilds: 0,
             commands_handled: 0,
             previous_cell_size,
             completed_frame_keys: HashSet::new(),
@@ -306,6 +317,25 @@ impl KittyGrid {
     }
     pub fn split_rows(&self) -> u64 {
         self.split_rows
+    }
+    pub fn mark_anchors_stale(&mut self) {
+        self.anchors_stale = true;
+    }
+    pub fn anchors_stale(&self) -> bool {
+        self.anchors_stale
+    }
+    /// The terminal grid has rederived every placement's anchor from its pixel position.
+    pub fn note_anchors_rebuilt(&mut self) {
+        self.anchors_stale = false;
+        self.anchor_rebuilds += 1;
+    }
+    /// How many times the anchors were rederived by walking the grid's canonical lines.
+    pub fn anchor_rebuilds(&self) -> u64 {
+        self.anchor_rebuilds
+    }
+    /// Nothing is left to anchor, so there is nothing to rederive.
+    pub fn clear_anchors_stale(&mut self) {
+        self.anchors_stale = false;
     }
     pub fn placements(&self) -> &[KittyPlacement] {
         &self.placements
@@ -1633,12 +1663,19 @@ impl KittyGrid {
             }
         }
     }
+    // The three anchor-maintenance helpers below do nothing while the anchors are stale: every
+    // anchor is rederived from pixels before it is read, so maintaining one would be wasted work.
     pub fn has_placement_anchored_to_first_canonical_line(&self) -> bool {
-        self.placements
-            .iter()
-            .any(|placement| placement.vertical_anchor.canonical_line == 0)
+        !self.anchors_stale
+            && self
+                .placements
+                .iter()
+                .any(|placement| placement.vertical_anchor.canonical_line == 0)
     }
     pub fn drop_first_canonical_anchor_line(&mut self, first_canonical_row: usize) {
+        if self.anchors_stale {
+            return;
+        }
         let cell_height = match *self.character_cell_size.borrow() {
             Some(cell) => cell.height as isize,
             None => return,
@@ -1654,6 +1691,9 @@ impl KittyGrid {
         }
     }
     pub fn insert_canonical_anchor_line_at_front(&mut self) {
+        if self.anchors_stale {
+            return;
+        }
         for placement in self.placements.iter_mut() {
             placement.vertical_anchor.canonical_line += 1;
         }

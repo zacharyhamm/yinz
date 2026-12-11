@@ -1646,23 +1646,44 @@ impl Grid {
         self.kitty_grid
             .settle_placements_below_the_viewport(rows_below_the_viewport)
     }
-    fn kitty_reanchor_all_from_pixels(&mut self) {
+    /// Rows moved, so every placement's canonical-line anchor may be out of date. Pixel positions
+    /// stay authoritative and are already adjusted by whatever moved the rows, so the anchors are
+    /// only marked stale here and rederived by [`Self::kitty_ensure_anchors`] when something
+    /// reads them. That keeps line feeds and scrollback scrolling from walking the whole grid.
+    ///
+    /// Settling placements below the viewport compares the previous rows-below frame with the
+    /// current one, so it has to stay eager at every call site.
+    fn kitty_invalidate_anchors(&mut self) {
         self.kitty_settle_placements_below_the_viewport();
+        if self.kitty_grid.placement_count() > 0 {
+            self.kitty_grid.mark_anchors_stale();
+        }
+    }
+    /// Rederive every placement's anchor from its pixel position if the anchors are stale. Run
+    /// before anything reads `vertical_anchor`.
+    fn kitty_ensure_anchors(&mut self) {
+        if !self.kitty_grid.anchors_stale() {
+            return;
+        }
         if self.kitty_grid.placement_count() == 0 {
+            self.kitty_grid.clear_anchors_stale();
             return;
         }
         let cell_height = match *self.character_cell_size.borrow() {
             Some(cell) => cell.height as isize,
+            // Without a cell size there is no pixel row to derive from; stay stale until the host
+            // supplies one.
             None => return,
         };
+        // An empty list (a viewport made only of continuation rows after `ESC[3J`) anchors every
+        // placement to the top of the grid: line 0 at row 0, offset by its pixel row. That is the
+        // canonical line `change_size` makes of the first viewport row when the width changes.
         let starts = self.kitty_canonical_line_starts();
-        if starts.is_empty() {
-            return;
-        }
         for placement in self.kitty_grid.placements_mut() {
             placement.vertical_anchor =
                 Self::kitty_anchor_from_pixel_y(placement.display_rect.y, cell_height, &starts);
         }
+        self.kitty_grid.note_anchors_rebuilt();
     }
     fn kitty_reproject_all_from_anchor(&mut self) {
         let rows_below_the_viewport = self.kitty_rows_below_the_viewport();
@@ -1675,6 +1696,12 @@ impl Grid {
             Some(cell) => cell.height as isize,
             None => return,
         };
+        // `change_size` derives the anchors from the pre-reflow pixels before it rewraps any row.
+        // Deriving them here, from post-reflow pixels, would be wrong.
+        debug_assert!(
+            !self.kitty_grid.anchors_stale(),
+            "kitty anchors must be derived before the reflow that reprojects them"
+        );
         let starts = self.kitty_canonical_line_starts();
         let line_count = starts.len();
         self.kitty_grid
@@ -1704,7 +1731,7 @@ impl Grid {
                 1,
                 self.width,
             );
-            self.kitty_reanchor_all_from_pixels();
+            self.kitty_invalidate_anchors();
             self.scrollback_buffer_lines = self
                 .scrollback_buffer_lines
                 .saturating_sub(transferred_rows_height);
@@ -1774,7 +1801,7 @@ impl Grid {
                 1,
                 self.width,
             );
-            self.kitty_reanchor_all_from_pixels();
+            self.kitty_invalidate_anchors();
 
             self.selection.move_up(1);
             if let Some(copied_text_selection) = self.copied_text_selection.as_mut() {
@@ -1819,7 +1846,7 @@ impl Grid {
     pub fn character_cell_size_possibly_changed(&mut self) {
         self.sixel_grid.character_cell_size_possibly_changed();
         self.kitty_grid.character_cell_size_possibly_changed();
-        self.kitty_reanchor_all_from_pixels();
+        self.kitty_invalidate_anchors();
     }
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
         // Do nothing if this pane hasn't been given a proper size yet
@@ -1839,6 +1866,10 @@ impl Grid {
         self.selection.reset();
         self.command_output_flash = None;
         self.character_cell_size_possibly_changed();
+        // The only functional reader of the anchors is the reprojection at the end of this
+        // resize. Derive them now, from the pixels, starts and cell height the rewrap is about to
+        // change.
+        self.kitty_ensure_anchors();
         let cursors = if new_columns != self.width {
             self.horizontal_tabstops = create_horizontal_tabstops(new_columns);
             // Erasing scrollback can leave the viewport starting in a wrapped line. Its
@@ -2133,7 +2164,7 @@ impl Grid {
             y_offset,
         );
         if self.kitty_settle_placements_below_the_viewport() {
-            self.kitty_reanchor_all_from_pixels();
+            self.kitty_invalidate_anchors();
         }
         let kitty_image_chunks = self.kitty_grid.viewport_kitty_chunks(
             self.height,
@@ -2808,7 +2839,7 @@ impl Grid {
             );
             self.kitty_grid
                 .note_rows_below_the_viewport_shifted(la_delta);
-            self.kitty_reanchor_all_from_pixels();
+            self.kitty_invalidate_anchors();
         }
     }
     fn scroll_region_up_at_bottom(&mut self, new_row: Row, offset_hyperlinks: bool) {
@@ -2884,7 +2915,7 @@ impl Grid {
                 .with_bg_color(scroll_bg)
                 .with_agent_theme(Some(self.agent_theme.clone()));
             self.scroll_region_up_at_bottom(new_row, false);
-            self.kitty_reanchor_all_from_pixels();
+            self.kitty_invalidate_anchors();
             return true;
         }
         if self.viewport.len() <= self.cursor.y + 1 {
@@ -3088,7 +3119,7 @@ impl Grid {
         for row in self.viewport.range_mut(start..end) {
             row.is_canonical = true;
         }
-        self.kitty_reanchor_all_from_pixels();
+        self.kitty_invalidate_anchors();
     }
     pub fn replace_characters_in_line_after_cursor(&mut self, replace_with: TerminalCharacter) {
         if let Some(row) = self.viewport.get_mut(self.cursor.y) {
@@ -3624,7 +3655,7 @@ impl Grid {
             count,
             self.width,
         );
-        self.kitty_reanchor_all_from_pixels();
+        self.kitty_invalidate_anchors();
 
         self.scrollback_buffer_lines =
             subtract_isize_from_usize(self.scrollback_buffer_lines, transferred_rows_count);
@@ -3851,20 +3882,11 @@ impl Grid {
                 // Virtual placements have no cursor anchor. Retain their source and requested
                 // dimensions even before the host has supplied pixel geometry.
                 let cursor_px = self.current_cursor_pixel_coordinates().unwrap_or((0, 0));
-                let vertical_anchor = if let Some(cell) = cell {
-                    let placement_top_px = (cursor_px.1
-                        + std::cmp::min(command.cell_offset_y as usize, cell.height - 1))
-                        as isize;
-                    Self::kitty_anchor_from_pixel_y(
-                        placement_top_px,
-                        cell.height as isize,
-                        &self.kitty_canonical_line_starts(),
-                    )
-                } else {
-                    KittyVerticalAnchor {
-                        canonical_line: 0,
-                        offset_px_from_line_start: 0,
-                    }
+                // A placeholder: the invalidation below marks the new placement's anchor stale,
+                // and it is derived from its pixel position before anything reads it.
+                let vertical_anchor = KittyVerticalAnchor {
+                    canonical_line: 0,
+                    offset_px_from_line_start: 0,
                 };
                 let dest_cells = self.kitty_grid.place(
                     pane_image_id,
@@ -3884,7 +3906,7 @@ impl Grid {
                 } else {
                     KittyApcEffect::Unchanged
                 };
-                self.kitty_reanchor_all_from_pixels();
+                self.kitty_invalidate_anchors();
                 self.render_full_viewport();
                 self.mark_for_rerender();
                 return Ok((
@@ -3912,6 +3934,7 @@ impl Grid {
     }
     pub fn kitty_placements(&mut self) -> &[KittyPlacement] {
         self.kitty_refresh_placeholder_placements();
+        self.kitty_ensure_anchors();
         self.kitty_grid.placements()
     }
 
