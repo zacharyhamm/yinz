@@ -307,7 +307,7 @@ impl Screen {
             .palette
             .command_palettes
             .get_mut(&client)
-            .filter(|state| state.agents.opening == opening && state.widget.view == view)
+            .filter(|state| state.agents.opening == opening && state.widget.view() == view)
         else {
             return;
         };
@@ -344,7 +344,7 @@ impl Screen {
             .agents
             .prompt_picker
             .as_ref()
-            .is_some_and(|picker| picker.view != state.widget.view)
+            .is_some_and(|picker| picker.view != state.widget.view())
         {
             state.agents.prompt_picker = None;
             return;
@@ -444,10 +444,10 @@ impl Screen {
             || matches!(&action, AgentAction::NewProject { .. } | AgentAction::CreateProject if !values.is_empty());
         state.agents.step += 1;
         let active = Arc::new(AtomicBool::new(true));
-        state.agents.pending = Some((state.widget.view, active.clone(), action.clone()));
-        state.widget.busy = !matches!(action, AgentAction::History(ref a) if !matches!(a, yinz_bus::command_palette::HistoryAction::Resume { .. }));
+        state.agents.pending = Some((state.widget.view(), active.clone(), action.clone()));
+        state.widget.set_busy(!matches!(action, AgentAction::History(ref a) if !matches!(a, yinz_bus::command_palette::HistoryAction::Resume { .. })));
         // Background history polls must leave submission errors visible.
-        if state.widget.busy {
+        if state.widget.busy() {
             state.widget.clear_error();
         }
         let prompt = state.agents.prompt_pending();
@@ -501,7 +501,7 @@ impl Screen {
         {
             state.agents.cancel();
             state.agents.submitted = false;
-            state.widget.busy = false;
+            state.widget.set_busy(false);
             super::notify(
                 &self.core.bus.senders,
                 format!("Could not request agent action: {error}"),
@@ -522,7 +522,7 @@ impl Screen {
         if *outcome == Outcome::Cancel && state.agents.pending() {
             let prompt = state.agents.prompt_pending();
             state.agents.cancel();
-            state.widget.busy = false;
+            state.widget.set_busy(false);
             if state.agents.submitted {
                 state.widget.set_error(
                     "Stopped waiting; launch may still complete. Inspect agents before retrying."
@@ -567,7 +567,7 @@ impl Screen {
                 .pending
                 .as_ref()
                 .is_some_and(|(view, active, _)| {
-                    *view == state.widget.view && active.load(Ordering::Acquire)
+                    *view == state.widget.view() && active.load(Ordering::Acquire)
                 })
         {
             return;
@@ -591,11 +591,11 @@ impl Screen {
         };
         let prompt = state.agents.prompt_pending();
         state.agents.cancel();
-        state.widget.busy = false;
+        state.widget.set_busy(false);
         match reply {
             Ok(AgentReply::Prompted(response)) => {
                 if response.outcome == AgentOutcome::Ok {
-                    if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view) {
+                    if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) {
                         browser.clear_prompt();
                     }
                     if !state.widget.agent_prompt_sent() {
@@ -752,7 +752,7 @@ impl crate::screen::CommandPaletteController {
         let Some(state) = self
             .command_palettes
             .get_mut(&client)
-            .filter(|state| state.agents.opening == opening && state.widget.view == view)
+            .filter(|state| state.agents.opening == opening && state.widget.view() == view)
         else {
             return;
         };

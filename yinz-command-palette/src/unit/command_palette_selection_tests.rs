@@ -45,7 +45,7 @@ fn drag_copies_visible_unicode_in_either_direction_and_highlights_whole_glyphs()
         (offset(start, 3), start, "界e\u{301}"),
     ] {
         let mut selection = PaletteSelection::default();
-        selection.start(&layout, palette.view, &chunks, from);
+        selection.start(&layout, palette.frame.view, &chunks, from);
         selection.extend(to);
         assert_eq!(selection.release(to), None);
         assert_eq!(selection.selected_text().as_deref(), Some(expected));
@@ -69,12 +69,12 @@ fn multiline_selection_excludes_frames_and_trailing_padding_and_clamps_outside()
     let start = locate(&chunks, "alpha");
     let end = offset(locate(&chunks, "beta"), 4);
     let mut selection = PaletteSelection::default();
-    selection.start(&layout, palette.view, &chunks, start);
+    selection.start(&layout, palette.frame.view, &chunks, start);
     selection.extend(end);
     selection.release(end);
     // Compact Markdown renders adjacent paragraphs without a spacer row.
     assert_eq!(selection.selected_text().as_deref(), Some("alpha\nbeta"));
-    selection.start(&layout, palette.view, &chunks, start);
+    selection.start(&layout, palette.frame.view, &chunks, start);
     selection.extend(Position::new(i32::MAX, u16::MAX));
     selection.release(Position::new(i32::MAX, u16::MAX));
     let text = selection.selected_text().unwrap();
@@ -90,9 +90,9 @@ fn refresh_preserves_text_selection_but_content_geometry_or_view_changes_cancel_
         let start = locate(&chunks, "alpha");
         let end = offset(start, 5);
         let mut selection = PaletteSelection::default();
-        selection.start(&layout, palette.view, &chunks, start);
+        selection.start(&layout, palette.frame.view, &chunks, start);
         selection.extend(end);
-        let mut view = palette.view;
+        let mut view = palette.frame.view;
         match change {
             "style" => chunks[0].terminal_characters[0].styles = Default::default(),
             "text" => {
@@ -121,11 +121,11 @@ fn clicks_controls_and_cancelled_gestures_never_select_text() {
     let (palette, layout, chunks) = fixture("alpha", 50);
     let position = locate(&chunks, "alpha");
     let mut selection = PaletteSelection::default();
-    selection.start(&layout, palette.view, &chunks, position);
+    selection.start(&layout, palette.frame.view, &chunks, position);
     assert_eq!(selection.release(position), Some(position));
     assert!(selection.selected_text().is_none());
     for control in [false, true] {
-        selection.start(&layout, palette.view, &chunks, position);
+        selection.start(&layout, palette.frame.view, &chunks, position);
         if control {
             selection.capture_control();
         } else {
@@ -142,7 +142,7 @@ fn dragging_back_to_the_anchor_inside_a_wide_character_leaves_no_selection() {
     let (palette, layout, chunks) = fixture("alpha 界 beta", 50);
     let start = offset(locate(&chunks, "界"), 1);
     let mut selection = PaletteSelection::default();
-    selection.start(&layout, palette.view, &chunks, start);
+    selection.start(&layout, palette.frame.view, &chunks, start);
     selection.extend(offset(start, 4));
     assert!(selection.selected_text().is_some());
     assert_eq!(selection.release(start), None);
@@ -181,7 +181,7 @@ fn selections_work_on_small_borderless_surfaces() {
     assert_eq!(layout.border, 0);
     let start = locate(&chunks, "界");
     let mut selection = PaletteSelection::default();
-    selection.start(&layout, palette.view, &chunks, start);
+    selection.start(&layout, palette.frame.view, &chunks, start);
     selection.release(offset(start, 2));
     assert_eq!(selection.selected_text().as_deref(), Some("界"));
 }

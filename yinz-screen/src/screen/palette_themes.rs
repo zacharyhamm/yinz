@@ -151,7 +151,7 @@ impl Screen {
         let request = uuid::Uuid::new_v4();
         preview.saving = Some(request);
         if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-            state.widget.busy = true;
+            state.widget.set_busy(true);
         }
         if let Err(error) =
             self.core
@@ -209,7 +209,7 @@ impl Screen {
                     self.repaint_theme(original).non_fatal();
                 }
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.widget.busy = false;
+                    state.widget.set_busy(false);
                     state.widget.set_error(error);
                 }
             },

@@ -227,7 +227,7 @@ impl Screen {
         if let Some(state) = self.palette.command_palettes.get_mut(&client_id)
             && let Some(id) = state
                 .widget
-                .agent_presentations
+                .agent_presentations()
                 .iter()
                 .find_map(|(id, agent)| agent.focused.then(|| id.clone()))
         {
@@ -331,7 +331,7 @@ impl Screen {
         state.selection.clear();
         state.agents.save_form(&state.widget);
         let before = (
-            state.widget.view,
+            state.widget.view(),
             state.widget.query().to_owned(),
             state.widget.is_root(),
         );
@@ -348,12 +348,12 @@ impl Screen {
         };
         let changed = before
             != (
-                state.widget.view,
+                state.widget.view(),
                 state.widget.query().to_owned(),
                 state.widget.is_root(),
             );
         let query_changed = before.1 != state.widget.query();
-        let history_query_changed = query_changed && before.0 == state.widget.view;
+        let history_query_changed = query_changed && before.0 == state.widget.view();
         if changed {
             self.refresh_palette_history(client_id, history_query_changed);
             self.refresh_plugin_palette(client_id, query_changed);
@@ -403,13 +403,13 @@ impl Screen {
         let mut layout = state
             .widget
             .layout_with_arrow_fonts(surface, self.core.arrow_fonts);
-        if state.quota_image.is_some() && state.quota_view == state.widget.view {
+        if state.quota_image.is_some() && state.quota_view == state.widget.view() {
             layout.use_quota_image();
         }
         let chunks = state.widget.chunks(&layout, &self.core.style);
         state
             .selection
-            .reconcile(&layout, state.widget.view, &chunks);
+            .reconcile(&layout, state.widget.view(), &chunks);
         if event.wheel_up || event.wheel_down {
             state.selection.clear();
             state.widget.scroll(event.wheel_down);
@@ -430,14 +430,14 @@ impl Screen {
             } else if event.left {
                 if state.widget.mouse_control(&layout, event.position) {
                     state.selection.capture_control();
-                    if !state.widget.busy {
+                    if !state.widget.busy() {
                         let outcome = state.widget.click(&layout, event.position);
                         self.handle_palette_outcome(client_id, outcome);
                     }
                 } else {
                     state
                         .selection
-                        .start(&layout, state.widget.view, &chunks, event.position);
+                        .start(&layout, state.widget.view(), &chunks, event.position);
                 }
                 if !self.palette.command_palettes.contains_key(&client_id) {
                     self.palette
@@ -456,7 +456,7 @@ impl Screen {
         } else if event.event_type == MouseEventType::Release && state.selection.captures_mouse() {
             let click = state.selection.release(event.position);
             if let Some(position) = click {
-                if !state.widget.busy {
+                if !state.widget.busy() {
                     let outcome = state.widget.click(&layout, position);
                     self.handle_palette_outcome(client_id, outcome);
                 }
@@ -479,13 +479,13 @@ impl Screen {
         let mut layout = state
             .widget
             .layout_with_arrow_fonts(surface, self.core.arrow_fonts);
-        if state.quota_image.is_some() && state.quota_view == state.widget.view {
+        if state.quota_image.is_some() && state.quota_view == state.widget.view() {
             layout.use_quota_image();
         }
         let chunks = state.widget.chunks(&layout, &self.core.style);
         state
             .selection
-            .reconcile(&layout, state.widget.view, &chunks);
+            .reconcile(&layout, state.widget.view(), &chunks);
         let text = state.selection.selected_text();
         let tab_id = state.context.tab_id;
         if let Some(text) = text
@@ -603,9 +603,9 @@ impl Screen {
             } else {
                 None
             };
-            if state.quota_view != state.widget.view {
+            if state.quota_view != state.widget.view() {
                 state.quota_image = None;
-                state.quota_view = state.widget.view;
+                state.quota_view = state.widget.view();
             }
             // The codec places rasters within one pane. Use the palette's text meter
             // when its tab-level placement crosses a pane frame.
@@ -654,7 +654,7 @@ impl Screen {
             if !watcher {
                 state
                     .selection
-                    .reconcile(&layout, state.widget.view, &chunks);
+                    .reconcile(&layout, state.widget.view(), &chunks);
             }
             state.selection.highlight(&mut chunks, &self.core.style);
             let cursor = state
@@ -1029,27 +1029,30 @@ impl Screen {
             client,
             &self.core.bus.senders,
         );
-        state.widget.agent_metadata = live.iter().map(|a| (a.id(), a.metadata.clone())).collect();
+        state
+            .widget
+            .set_agent_metadata(live.iter().map(|a| (a.id(), a.metadata.clone())).collect());
         let focused_pane = self.get_active_pane_id(&client);
-        state.widget.agent_presentations = live
-            .iter()
-            .filter_map(|agent| {
-                agent.presentation().map(|mut presentation| {
-                    presentation.focused = agent.session == self.core.session_name
-                        && Some(agent.pane.id) == focused_pane;
-                    presentation.hook_flash = agent.session == self.core.session_name
-                        && self
-                            .agents
-                            .agent_hook_is_flashing(&agent.pane, self.frame_now());
-                    if let Some(labels) = state.agents.labels.get(&agent.id()) {
-                        presentation.project.clone_from(&labels.project);
-                        presentation.branch.clone_from(&labels.branch);
-                        presentation.last_reply.clone_from(&labels.last_reply);
-                    }
-                    (agent.id(), presentation)
+        state.widget.set_agent_presentations(
+            live.iter()
+                .filter_map(|agent| {
+                    agent.presentation().map(|mut presentation| {
+                        presentation.focused = agent.session == self.core.session_name
+                            && Some(agent.pane.id) == focused_pane;
+                        presentation.hook_flash = agent.session == self.core.session_name
+                            && self
+                                .agents
+                                .agent_hook_is_flashing(&agent.pane, self.frame_now());
+                        if let Some(labels) = state.agents.labels.get(&agent.id()) {
+                            presentation.project.clone_from(&labels.project);
+                            presentation.branch.clone_from(&labels.branch);
+                            presentation.last_reply.clone_from(&labels.last_reply);
+                        }
+                        (agent.id(), presentation)
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+        );
         live.sort_by(|left, right| {
             left.order(&state.agents.labels)
                 .cmp(&right.order(&state.agents.labels))
@@ -1435,8 +1438,7 @@ impl Screen {
                     .and_then(|state| state.current.clone());
                 state
                     .widget
-                    .current_project
-                    .clone_from(&state.context.current_project);
+                    .set_current_project(state.context.current_project.clone());
                 let entries = self.palette_entries(pane, tab, client, &mut state);
                 state
                     .widget

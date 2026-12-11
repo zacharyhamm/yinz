@@ -183,17 +183,27 @@ pub struct PluginSection {
 
 #[derive(Default)]
 pub struct CommandPalette {
-    pub view: u64,
-    pub busy: bool,
-    pub pending: bool,
+    /// The view on screen. Views it was pushed over wait in `frames`, innermost last.
+    frame: PaletteFrame,
+    frames: Vec<PaletteFrame>,
+    current_project: Option<String>,
+    matcher: Matcher,
+}
+
+/// One palette view: its query, entries, selection and mode. Pushing a view saves the current
+/// frame whole, and going back restores it.
+#[derive(Default)]
+struct PaletteFrame {
+    view: u64,
+    busy: bool,
+    pending: bool,
     result_width: Cell<usize>,
-    pub agent_metadata:
-        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
-    pub agent_presentations: std::collections::BTreeMap<String, AgentPresentation>,
-    pub metadata: Option<String>,
-    pub description: String,
-    pub columns: Vec<yinz_types::command_palette::Column>,
-    pub table_cells: std::collections::BTreeMap<String, Vec<String>>,
+    agent_metadata: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    agent_presentations: std::collections::BTreeMap<String, AgentPresentation>,
+    metadata: Option<String>,
+    description: String,
+    columns: Vec<yinz_types::command_palette::Column>,
+    table_cells: std::collections::BTreeMap<String, Vec<String>>,
     table_top_entry: RefCell<Option<String>>,
     description_offset: Cell<usize>,
     description_rows: Cell<usize>,
@@ -203,7 +213,6 @@ pub struct CommandPalette {
     metadata_focus: u8,
     metadata_rows: Cell<usize>,
     metadata_total: Cell<usize>,
-    history: Vec<CommandPalette>,
     native_entries: Vec<Entry>,
     sections: Vec<PluginSection>,
     worktree_creation: Option<(String, String, Vec<String>)>,
@@ -212,7 +221,6 @@ pub struct CommandPalette {
     text_offset: usize,
     text_rows: Cell<usize>,
     page_rows: Cell<usize>,
-    pub current_project: Option<String>,
     input: TextInput,
     selected: usize,
     selected_status: Option<usize>,
@@ -221,7 +229,6 @@ pub struct CommandPalette {
     entries: Vec<Entry>,
     entry_sections: Vec<Option<usize>>,
     matches: Vec<usize>,
-    matcher: Matcher,
     picker: Option<EntryKind>,
     saved_search: Vec<(Option<EntryKind>, TextInput, Option<String>)>,
     form: Option<Form>,
@@ -302,7 +309,7 @@ impl CommandPalette {
                 .zip(y.checked_sub(origin_y))
                 .is_some_and(|(x, y)| agent.mouse_control(x, y));
         }
-        if let Some(form) = &self.form {
+        if let Some(form) = &self.frame.form {
             if !(layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
                 return false;
             }
@@ -332,7 +339,7 @@ impl CommandPalette {
             };
             return (left..(left + inline(label).text.width()).min(right)).contains(&x);
         }
-        self.text.is_none()
+        self.frame.text.is_none()
             && y == layout.input_y
             && (layout.rect.x + layout.border + 2
                 ..layout.rect.x + layout.rect.cols.saturating_sub(layout.border))
@@ -341,7 +348,7 @@ impl CommandPalette {
 
     /// Transient UI state, separate from the history reply and pane manifest.
     pub fn set_agent_header_flash(&mut self, live_id: Option<String>, flash: bool) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().live_id = live_id;
             agent.get_mut().hook_flash = flash;
         }
@@ -355,7 +362,7 @@ impl CommandPalette {
     ) -> bool {
         let layout = self.layout_with_arrow_fonts(surface, arrow_fonts);
         if let Some(agent_layout) = &layout.agent {
-            return self.agent.as_ref().is_some_and(|agent| {
+            return self.frame.agent.as_ref().is_some_and(|agent| {
                 let agent = agent.borrow();
                 agent.shows_header()
                     && agent
@@ -368,19 +375,19 @@ impl CommandPalette {
                         .is_some_and(|line| line.text.starts_with('●'))
             });
         }
-        if self.form.is_some() || self.text.is_some() {
+        if self.frame.form.is_some() || self.frame.text.is_some() {
             return false;
         }
         layout.result_rows.iter().any(|row| {
             let ResultRow::Entry(index, line) = row else {
                 return false;
             };
-            let entry = &self.entries[self.matches[*index]];
+            let entry = &self.frame.entries[self.frame.matches[*index]];
             flashing_ids.contains(&entry.id)
                 && self.agent_presentation(*index).is_some_and(|agent| {
                     agent
                         .lines(
-                            self.result_width.get(),
+                            self.frame.result_width.get(),
                             self.entry_line_limit(*index, layout.options_rows),
                         )
                         .get(*line)
@@ -396,15 +403,16 @@ impl CommandPalette {
         actions: Vec<Entry>,
         status: String,
     ) {
-        self.metadata = None;
+        self.frame.metadata = None;
         let agent = self
+            .frame
             .agent
             .get_or_insert_with(|| RefCell::new(agent::AgentView::new(header.clone())));
         agent
             .get_mut()
-            .search_mode(!self.input.get_text().is_empty());
-        agent.get_mut().newest =
-            self.input.get_text().is_empty() && !actions.iter().any(|a| a.id.ends_with(":newer"));
+            .search_mode(!self.frame.input.get_text().is_empty());
+        agent.get_mut().newest = self.frame.input.get_text().is_empty()
+            && !actions.iter().any(|a| a.id.ends_with(":newer"));
         agent.get_mut().update(header, events, actions, status);
     }
     pub fn refresh_agent_title(
@@ -413,7 +421,7 @@ impl CommandPalette {
         project: String,
         branch: String,
     ) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             let header = &mut agent.get_mut().header;
             header.task.clone_from(&pane.title);
             if let Some(presentation) = AgentPresentation::from_pane(&pane) {
@@ -443,12 +451,12 @@ impl CommandPalette {
         }
     }
     pub fn set_agent_usage(&mut self, usage: yinz_types::agent::control::ProviderUsage) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().header.usage = Some(usage);
         }
     }
     pub fn open_agent_reader(&mut self, header: String, markdown: String, tool: String) {
-        let agent = self.agent.get_or_insert_with(|| {
+        let agent = self.frame.agent.get_or_insert_with(|| {
             RefCell::new(agent::AgentView::new(
                 yinz_bus::command_palette::HistoryHeader {
                     name: String::new(),
@@ -463,57 +471,62 @@ impl CommandPalette {
         agent.get_mut().reader(header, markdown, tool);
     }
     pub fn agent_following(&self) -> bool {
-        self.agent.as_ref().is_some_and(|a| a.borrow().following)
+        self.frame
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.borrow().following)
     }
     pub fn agent_prompt_text(&self) -> Option<String> {
-        self.agent
+        self.frame
+            .agent
             .as_ref()
             .and_then(|agent| agent.borrow().prompt_text().map(str::to_owned))
     }
     pub fn set_agent_prompt(&mut self, text: &str) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().set_prompt(text);
         }
     }
     pub fn agent_prompt_sent(&mut self) -> bool {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().prompt_sent();
-            self.error = None;
+            self.frame.error = None;
             true
         } else {
             false
         }
     }
     pub fn agent_first_revision(&self) -> Option<u64> {
-        self.agent
+        self.frame
+            .agent
             .as_ref()
             .and_then(|a| a.borrow().first_revision())
     }
     pub fn agent_page_request(&mut self, following: bool) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().page_request(following);
         }
     }
     pub fn agent_retarget_run(&mut self) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().retarget_run();
         }
     }
     pub fn select_agent_revision(&mut self, revision: u64) {
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().select_revision(revision);
         }
     }
     pub fn scroll(&mut self, down: bool) {
-        if self.busy {
+        if self.frame.busy {
             return;
         }
-        if let Some(agent) = &mut self.agent {
+        if let Some(agent) = &mut self.frame.agent {
             agent.get_mut().scroll(down, 3);
             return;
         }
         // Wheel input must not edit form fields or capture a key binding.
-        if self.form.is_some() {
+        if self.frame.form.is_some() {
             return;
         }
         let key = KeyWithModifier::new(if down { BareKey::Down } else { BareKey::Up });
@@ -526,9 +539,11 @@ impl CommandPalette {
     /// Wrapped entries contribute only one ID; headings and status rows contribute none.
     pub fn visible_entry_ids(&self) -> Vec<&str> {
         let mut ids = Vec::new();
-        for row in self.visible_result_rows(self.page_rows.get(), self.result_width.get()) {
+        for row in
+            self.visible_result_rows(self.frame.page_rows.get(), self.frame.result_width.get())
+        {
             if let ResultRow::Entry(index, _) = row {
-                let id = self.entries[self.matches[index]].id.as_str();
+                let id = self.frame.entries[self.frame.matches[index]].id.as_str();
                 if ids.last().copied() != Some(id) {
                     ids.push(id);
                 }
@@ -538,12 +553,14 @@ impl CommandPalette {
     }
 
     pub fn action_label(&self, id: &str) -> String {
-        self.form
+        self.frame
+            .form
             .as_ref()
             .filter(|form| form.id == id)
             .map(|form| form.title.clone())
             .or_else(|| {
-                self.entries
+                self.frame
+                    .entries
                     .iter()
                     .find(|entry| entry.id == id)
                     .map(|entry| entry.label.clone())
@@ -553,7 +570,7 @@ impl CommandPalette {
     }
 
     pub fn update_form_values(&mut self, values: &[String]) {
-        if let Some(form) = &mut self.form {
+        if let Some(form) = &mut self.frame.form {
             for (field, value) in form.fields.iter_mut().zip(values) {
                 if let FieldValue::Text(input) = &mut field.value {
                     *input = TextInput::new(value.clone());
@@ -563,7 +580,7 @@ impl CommandPalette {
     }
 
     pub fn form_values(&self) -> Option<(&str, Vec<String>)> {
-        self.form.as_ref().map(|form| {
+        self.frame.form.as_ref().map(|form| {
             (
                 form.id.as_str(),
                 form.fields.iter().map(Field::text_value).collect(),
@@ -572,49 +589,49 @@ impl CommandPalette {
     }
 
     pub fn query(&self) -> &str {
-        self.input.get_text()
+        self.frame.input.get_text()
     }
 
     pub fn is_root(&self) -> bool {
-        self.view == 0 && self.picker.is_none() && self.form.is_none()
+        self.frame.view == 0 && self.frame.picker.is_none() && self.frame.form.is_none()
     }
 
     fn is_compact(&self) -> bool {
         self.is_root()
             && self.query().is_empty()
-            && !self.browsing
-            && self.metadata.is_none()
-            && self.description.is_empty()
-            && self.text.is_none()
-            && self.agent.is_none()
+            && !self.frame.browsing
+            && self.frame.metadata.is_none()
+            && self.frame.description.is_empty()
+            && self.frame.text.is_none()
+            && self.frame.agent.is_none()
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
-        if self.view != 0 || self.native_entries == entries {
+        if self.frame.view != 0 || self.frame.native_entries == entries {
             return;
         }
-        self.native_entries = entries;
+        self.frame.native_entries = entries;
         self.rebuild_entries();
     }
 
     pub fn set_sections(&mut self, sections: Vec<PluginSection>) {
-        if self.sections == sections {
+        if self.frame.sections == sections {
             return;
         }
-        self.sections = sections;
+        self.frame.sections = sections;
         self.rebuild_entries();
     }
 
     /// Show freshly ranked results from the top, whatever row the last ranking had selected.
     pub fn set_ranked_section(&mut self, section: PluginSection) {
-        self.table_top_entry.get_mut().take();
-        self.selection_explicit = false;
-        self.selected = 0;
+        self.frame.table_top_entry.get_mut().take();
+        self.frame.selection_explicit = false;
+        self.frame.selected = 0;
         self.set_sections(vec![section]);
     }
 
     pub fn set_section_status(&mut self, status: Option<String>) {
-        if let Some(section) = self.sections.first_mut() {
+        if let Some(section) = self.frame.sections.first_mut() {
             section.status = status;
             self.rebuild_entries();
         }
@@ -622,134 +639,238 @@ impl CommandPalette {
 
     fn rebuild_entries(&mut self) {
         let selected = self
+            .frame
             .matches
-            .get(self.selected)
-            .filter(|_| self.selection_explicit)
-            .map(|i| self.entries[*i].id.clone());
-        self.entries = self
+            .get(self.frame.selected)
+            .filter(|_| self.frame.selection_explicit)
+            .map(|i| self.frame.entries[*i].id.clone());
+        self.frame.entries = self
+            .frame
             .native_entries
             .iter()
-            .chain(self.sections.iter().flat_map(|s| &s.entries))
+            .chain(self.frame.sections.iter().flat_map(|s| &s.entries))
             .cloned()
             .collect();
-        self.entry_sections = std::iter::repeat_n(None, self.native_entries.len())
+        self.frame.entry_sections = std::iter::repeat_n(None, self.frame.native_entries.len())
             .chain(
-                self.sections
+                self.frame
+                    .sections
                     .iter()
                     .enumerate()
                     .flat_map(|(i, section)| std::iter::repeat_n(Some(i), section.entries.len())),
             )
             .collect();
         self.rematch();
-        let selected =
-            selected.and_then(|id| self.matches.iter().position(|i| self.entries[*i].id == id));
-        self.selection_explicit = selected.is_some();
-        self.selected = selected.unwrap_or(0);
+        let selected = selected.and_then(|id| {
+            self.frame
+                .matches
+                .iter()
+                .position(|i| self.frame.entries[*i].id == id)
+        });
+        self.frame.selection_explicit = selected.is_some();
+        self.frame.selected = selected.unwrap_or(0);
         self.normalize_region_selection();
     }
 
     pub fn push_view(&mut self, id: u64, title: String) {
-        let mut history = std::mem::take(&mut self.history);
-        let mut previous = std::mem::take(self);
+        let mut previous = std::mem::replace(
+            &mut self.frame,
+            PaletteFrame {
+                view: id,
+                title: Some(title),
+                ..PaletteFrame::default()
+            },
+        );
         previous.busy = false;
         previous.pending = false;
-        self.current_project.clone_from(&previous.current_project);
-        history.push(previous);
-        self.history = history;
-        self.view = id;
-        self.title = Some(title);
+        self.frames.push(previous);
     }
 
     pub fn open_text(&mut self, text: String) {
-        self.text = Some(text);
+        self.frame.text = Some(text);
     }
 
     pub fn reset_to_root(&mut self) {
-        while self.view != 0 {
-            self.busy = false;
-            self.pending = false;
+        while self.frame.view != 0 {
+            self.frame.busy = false;
+            self.frame.pending = false;
             self.back();
         }
-        self.busy = false;
-        self.pending = false;
+        self.frame.busy = false;
+        self.frame.pending = false;
     }
 
     pub fn select_id(&mut self, id: &str) {
-        if let Some(index) = self.matches.iter().position(|i| self.entries[*i].id == id) {
-            self.selected = index;
-            self.selected_status = None;
-            self.selection_explicit = true;
+        if let Some(index) = self
+            .frame
+            .matches
+            .iter()
+            .position(|i| self.frame.entries[*i].id == id)
+        {
+            self.frame.selected = index;
+            self.frame.selected_status = None;
+            self.frame.selection_explicit = true;
         }
     }
 
     pub fn set_query(&mut self, query: String) {
-        self.input = TextInput::new(query);
+        self.frame.input = TextInput::new(query);
         self.rematch_query();
     }
 
     pub fn clear_searches(&mut self) {
+        self.clear_view_search();
+        // Each saved view rematches its own entries, so bring it forward for the clear.
+        for index in 0..self.frames.len() {
+            std::mem::swap(&mut self.frame, &mut self.frames[index]);
+            self.clear_view_search();
+            std::mem::swap(&mut self.frame, &mut self.frames[index]);
+        }
+    }
+
+    fn clear_view_search(&mut self) {
         self.set_query(String::new());
-        for (_, input, selected) in &mut self.saved_search {
+        for (_, input, selected) in &mut self.frame.saved_search {
             *input = TextInput::default();
             *selected = None;
         }
-        for previous in &mut self.history {
-            previous.clear_searches();
-        }
+    }
+
+    /// The view's id; 0 is the native root list.
+    pub fn view(&self) -> u64 {
+        self.frame.view
+    }
+
+    pub fn busy(&self) -> bool {
+        self.frame.busy
+    }
+
+    pub fn set_busy(&mut self, busy: bool) {
+        self.frame.busy = busy;
+    }
+
+    pub fn pending(&self) -> bool {
+        self.frame.pending
+    }
+
+    pub fn set_pending(&mut self, pending: bool) {
+        self.frame.pending = pending;
+    }
+
+    pub fn agent_metadata(
+        &self,
+    ) -> &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+        &self.frame.agent_metadata
+    }
+
+    pub fn set_agent_metadata(
+        &mut self,
+        metadata: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    ) {
+        self.frame.agent_metadata = metadata;
+    }
+
+    pub fn agent_presentations(&self) -> &std::collections::BTreeMap<String, AgentPresentation> {
+        &self.frame.agent_presentations
+    }
+
+    pub fn set_agent_presentations(
+        &mut self,
+        presentations: std::collections::BTreeMap<String, AgentPresentation>,
+    ) {
+        self.frame.agent_presentations = presentations;
+    }
+
+    /// Detail text shown between the description and the results, or a confirmation's title.
+    pub fn metadata(&self) -> Option<&str> {
+        self.frame.metadata.as_deref()
+    }
+
+    pub fn set_metadata(&mut self, metadata: Option<String>) {
+        self.frame.metadata = metadata;
+    }
+
+    pub fn description(&self) -> &str {
+        &self.frame.description
+    }
+
+    pub fn set_description(&mut self, description: String) {
+        self.frame.description = description;
+    }
+
+    /// Table columns and each entry's cells; empty columns show a plain list.
+    pub fn set_table(
+        &mut self,
+        columns: Vec<yinz_types::command_palette::Column>,
+        cells: std::collections::BTreeMap<String, Vec<String>>,
+    ) {
+        self.frame.columns = columns;
+        self.frame.table_cells = cells;
+    }
+
+    pub fn current_project(&self) -> Option<&str> {
+        self.current_project.as_deref()
+    }
+
+    pub fn set_current_project(&mut self, project: Option<String>) {
+        self.current_project = project;
     }
 
     pub fn theme_picker(&self) -> bool {
-        self.picker == Some(EntryKind::Theme)
+        self.frame.picker == Some(EntryKind::Theme)
     }
 
     pub fn agent_picker(&self) -> bool {
-        self.picker == Some(EntryKind::Agent)
+        self.frame.picker == Some(EntryKind::Agent)
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
-        if self.selected_status.is_some() {
+        if self.frame.selected_status.is_some() {
             return None;
         }
-        self.matches
-            .get(self.selected)
-            .map(|i| &self.entries[*i])
+        self.frame
+            .matches
+            .get(self.frame.selected)
+            .map(|i| &self.frame.entries[*i])
             .filter(|entry| self.in_focused_region(entry))
     }
 
     fn in_focused_region(&self, entry: &Entry) -> bool {
-        self.metadata.is_none()
-            || (self.metadata_focus != 0
-                && entry.id.contains("event:") == (self.metadata_focus == 1))
+        self.frame.metadata.is_none()
+            || (self.frame.metadata_focus != 0
+                && entry.id.contains("event:") == (self.frame.metadata_focus == 1))
     }
 
     fn normalize_region_selection(&mut self) {
-        if self.metadata.is_none() || self.metadata_focus == 0 {
+        if self.frame.metadata.is_none() || self.frame.metadata_focus == 0 {
             return;
         }
         if self.selected_entry().is_none() {
-            self.selected = self
+            self.frame.selected = self
+                .frame
                 .matches
                 .iter()
-                .position(|i| self.in_focused_region(&self.entries[*i]))
-                .unwrap_or(self.matches.len());
+                .position(|i| self.in_focused_region(&self.frame.entries[*i]))
+                .unwrap_or(self.frame.matches.len());
         }
-        self.selected_status = None;
+        self.frame.selected_status = None;
     }
 
     fn ranked_root_search(&self) -> bool {
-        self.is_root() && !self.input.get_text().trim().is_empty()
+        self.is_root() && !self.frame.input.get_text().trim().is_empty()
     }
 
     /// Configure the worktree view's creation row and navigation rows hidden during search.
     pub fn set_worktree_creation(&mut self, id: String, navigation: Vec<String>) {
-        if let Some(entry) = self.entries.iter().find(|entry| entry.id == id) {
-            self.worktree_creation = Some((id, entry.label.clone(), navigation));
+        if let Some(entry) = self.frame.entries.iter().find(|entry| entry.id == id) {
+            self.frame.worktree_creation = Some((id, entry.label.clone(), navigation));
             self.rematch();
         }
     }
 
     pub fn worktree_creation_values(&self, id: &str) -> Vec<String> {
         if self
+            .frame
             .worktree_creation
             .as_ref()
             .is_some_and(|(create, _, _)| create == id)
@@ -762,23 +883,24 @@ impl CommandPalette {
     }
 
     fn rematch(&mut self) {
-        let worktree_search = self.worktree_creation.is_some() && !self.query().trim().is_empty();
-        if let Some((id, label, _)) = &self.worktree_creation {
+        let worktree_search =
+            self.frame.worktree_creation.is_some() && !self.query().trim().is_empty();
+        if let Some((id, label, _)) = &self.frame.worktree_creation {
             let label = if worktree_search {
                 escape_literal(&format!("Create worktree ‘{}’", self.query()))
             } else {
                 label.clone()
             };
-            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == *id) {
+            if let Some(entry) = self.frame.entries.iter_mut().find(|entry| entry.id == *id) {
                 entry.label = label;
             }
         }
         let agent_query = yinz_bus::command_palette::query::AgentQuery::parse(
-            self.input.get_text(),
+            self.frame.input.get_text(),
             yinz_bus::command_palette::query::LIVE_FIELDS,
         );
         let pattern = Pattern::new(
-            self.input.get_text(),
+            self.frame.input.get_text(),
             CaseMatching::Ignore,
             Normalization::Smart,
             AtomKind::Fuzzy,
@@ -790,19 +912,20 @@ impl CommandPalette {
             AtomKind::Fuzzy,
         );
         if (self.is_root() || self.agent_picker())
-            && self.form.is_none()
+            && self.frame.form.is_none()
             && let Err(error) = &agent_query
         {
-            self.error = Some(error.clone());
+            self.frame.error = Some(error.clone());
         }
         let ranked_root_search = self.ranked_root_search();
         let mut buffer = Vec::new();
         let mut matches: Vec<_> = self
+            .frame
             .entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                self.picker.map_or(
+                self.frame.picker.map_or(
                     !matches!(
                         entry.kind,
                         EntryKind::Theme
@@ -822,7 +945,7 @@ impl CommandPalette {
                 )
             })
             .filter_map(|(index, entry)| {
-                if let Some((create, _, navigation)) = &self.worktree_creation {
+                if let Some((create, _, navigation)) = &self.frame.worktree_creation {
                     if worktree_search {
                         if entry.id == *create {
                             return Some((index, 0));
@@ -834,10 +957,10 @@ impl CommandPalette {
                         return Some((index, 0));
                     }
                 }
-                if self.picker == Some(EntryKind::Agent) && entry.id == "agent-filters" {
+                if self.frame.picker == Some(EntryKind::Agent) && entry.id == "agent-filters" {
                     return Some((index, u32::MAX));
                 }
-                let section = self.entry_sections[index].map(|i| &self.sections[i]);
+                let section = self.frame.entry_sections[index].map(|i| &self.frame.sections[i]);
                 let semantic = section.is_some_and(|s| s.semantic);
                 if semantic && !ranked_root_search {
                     return Some((index, 0));
@@ -845,6 +968,7 @@ impl CommandPalette {
                 let pattern = if entry.kind == EntryKind::Agent {
                     let query = agent_query.as_ref().ok()?;
                     if !self
+                        .frame
                         .agent_metadata
                         .get(&entry.id)
                         .is_some_and(|m| query.matches(m))
@@ -858,7 +982,8 @@ impl CommandPalette {
                 std::iter::once(&inline(&entry.label).text)
                     .chain(entry.aliases.iter())
                     .chain(
-                        self.agent_presentations
+                        self.frame
+                            .agent_presentations
                             .get(&entry.id)
                             .filter(|_| entry.kind == EntryKind::Agent)
                             .into_iter()
@@ -878,7 +1003,7 @@ impl CommandPalette {
         // Keep the agent slots so other kinds retain their ranking and placement.
         let mut ordered_agents: Vec<_> = matches
             .iter()
-            .filter(|(index, _)| self.entries[*index].kind == EntryKind::Agent)
+            .filter(|(index, _)| self.frame.entries[*index].kind == EntryKind::Agent)
             .copied()
             .collect();
         if let Ok(query) = &agent_query
@@ -886,14 +1011,14 @@ impl CommandPalette {
         {
             ordered_agents.sort_by_cached_key(|(index, score)| {
                 std::cmp::Reverse((
-                    self.agent_exact_location_match(&self.entries[*index], &query.text),
+                    self.agent_exact_location_match(&self.frame.entries[*index], &query.text),
                     *score,
                 ))
             });
         }
         matches.sort_by_key(|(index, score)| {
-            let section = self.entry_sections[*index];
-            let group = match self.entries[*index].kind {
+            let section = self.frame.entry_sections[*index];
+            let group = match self.frame.entries[*index].kind {
                 EntryKind::Plugin if ranked_root_search && *score > 0 => 0,
                 EntryKind::Plugin => 3 + section.unwrap_or(0),
                 EntryKind::Session => 1,
@@ -906,10 +1031,10 @@ impl CommandPalette {
             )
         });
         let mut ordered_agents = ordered_agents.into_iter();
-        self.matches = matches
+        self.frame.matches = matches
             .into_iter()
             .map(|(index, _)| {
-                if self.entries[index].kind == EntryKind::Agent {
+                if self.frame.entries[index].kind == EntryKind::Agent {
                     ordered_agents.next().map_or(index, |(index, _)| index)
                 } else {
                     index
@@ -917,18 +1042,24 @@ impl CommandPalette {
             })
             .collect();
         if worktree_search
-            && let Some((create, _, _)) = &self.worktree_creation
+            && let Some((create, _, _)) = &self.frame.worktree_creation
             && let Some(position) = self
+                .frame
                 .matches
                 .iter()
-                .position(|i| self.entries[*i].id == *create)
+                .position(|i| self.frame.entries[*i].id == *create)
         {
-            let index = self.matches.remove(position);
-            self.matches.push(index);
+            let index = self.frame.matches.remove(position);
+            self.frame.matches.push(index);
         }
-        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
-        self.selected_status = if self.matches.is_empty() && self.picker.is_none() {
-            self.sections
+        self.frame.selected = self
+            .frame
+            .selected
+            .min(self.frame.matches.len().saturating_sub(1));
+        self.frame.selected_status = if self.frame.matches.is_empty() && self.frame.picker.is_none()
+        {
+            self.frame
+                .sections
                 .iter()
                 .position(|section| section.status.is_some())
         } else {
@@ -938,8 +1069,8 @@ impl CommandPalette {
 
     fn agent_exact_location_match(&self, entry: &Entry, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        let metadata = self.agent_metadata.get(&entry.id);
-        let presentation = self.agent_presentations.get(&entry.id);
+        let metadata = self.frame.agent_metadata.get(&entry.id);
+        let presentation = self.frame.agent_presentations.get(&entry.id);
         metadata
             .into_iter()
             .flat_map(|metadata| [metadata.get("project"), metadata.get("directory")])
@@ -960,14 +1091,17 @@ impl CommandPalette {
     pub fn open_picker(&mut self, kind: EntryKind) {
         let selected = self
             .selected_entry()
-            .filter(|_| self.selection_explicit)
+            .filter(|_| self.frame.selection_explicit)
             .map(|entry| entry.id.clone());
-        self.saved_search
-            .push((self.picker, std::mem::take(&mut self.input), selected));
-        self.picker = Some(kind);
-        self.selection_explicit = false;
-        self.selected = 0;
-        self.error = None;
+        self.frame.saved_search.push((
+            self.frame.picker,
+            std::mem::take(&mut self.frame.input),
+            selected,
+        ));
+        self.frame.picker = Some(kind);
+        self.frame.selection_explicit = false;
+        self.frame.selected = 0;
+        self.frame.error = None;
         self.rematch();
     }
 
@@ -984,52 +1118,56 @@ impl CommandPalette {
             .collect::<Vec<_>>()
             .join("\n\n");
         if !help.trim().is_empty() {
-            self.metadata = Some(help);
+            self.frame.metadata = Some(help);
         }
-        self.form = Some(form);
-        self.error = None;
+        self.frame.form = Some(form);
+        self.frame.error = None;
     }
 
     pub fn clear_error(&mut self) {
-        self.error = None;
+        self.frame.error = None;
     }
 
     pub fn set_error(&mut self, error: String) {
-        self.error = Some(error);
+        self.frame.error = Some(error);
     }
 
     pub fn back(&mut self) -> Outcome {
-        self.error = None;
-        if self.theme_picker() && self.form.is_some() {
+        self.frame.error = None;
+        if self.theme_picker() && self.frame.form.is_some() {
             return Outcome::Cancel;
         }
-        if self.busy || (self.pending && !self.is_root()) {
+        if self.frame.busy || (self.frame.pending && !self.is_root()) {
             return Outcome::Cancel;
         }
         if self
+            .frame
             .agent
             .as_mut()
-            .is_some_and(|agent| agent.get_mut().back(&mut self.input))
+            .is_some_and(|agent| agent.get_mut().back(&mut self.frame.input))
         {
             return Outcome::None;
         }
-        if let Some(mut previous) = self.history.pop() {
-            previous.history = std::mem::take(&mut self.history);
-            *self = previous;
+        if let Some(previous) = self.frames.pop() {
+            self.frame = previous;
             return Outcome::None;
         }
-        if self.form.take().is_some() {
-            self.metadata = None;
+        if self.frame.form.take().is_some() {
+            self.frame.metadata = None;
             return Outcome::None;
         }
-        if let Some((picker, input, selected)) = self.saved_search.pop() {
-            self.input = input;
-            self.picker = picker;
+        if let Some((picker, input, selected)) = self.frame.saved_search.pop() {
+            self.frame.input = input;
+            self.frame.picker = picker;
             self.rematch();
-            let selected =
-                selected.and_then(|id| self.matches.iter().position(|i| self.entries[*i].id == id));
-            self.selection_explicit = selected.is_some();
-            self.selected = selected.unwrap_or(0);
+            let selected = selected.and_then(|id| {
+                self.frame
+                    .matches
+                    .iter()
+                    .position(|i| self.frame.entries[*i].id == id)
+            });
+            self.frame.selection_explicit = selected.is_some();
+            self.frame.selected = selected.unwrap_or(0);
             Outcome::None
         } else {
             Outcome::Dismiss
@@ -1037,8 +1175,9 @@ impl CommandPalette {
     }
 
     pub fn handle_key(&mut self, key: KeyWithModifier) -> Outcome {
-        if !self.busy
+        if !self.frame.busy
             && let Some(field) = self
+                .frame
                 .form
                 .as_mut()
                 .and_then(|f| f.fields.get_mut(f.selected))
@@ -1075,11 +1214,13 @@ impl CommandPalette {
         if key.bare_key == BareKey::Esc {
             return self.back();
         }
-        if self.busy {
+        if self.frame.busy {
             return Outcome::None;
         }
-        if let Some(agent) = &mut self.agent {
-            return agent.get_mut().key(&key, self.view, &mut self.input);
+        if let Some(agent) = &mut self.frame.agent {
+            return agent
+                .get_mut()
+                .key(&key, self.frame.view, &mut self.frame.input);
         }
         let key = match key.bare_key {
             BareKey::Char('n') if key.has_only_modifiers(&[KeyModifier::Ctrl]) => {
@@ -1090,14 +1231,15 @@ impl CommandPalette {
             },
             _ => key,
         };
-        if !self.description.is_empty()
+        if !self.frame.description.is_empty()
             && key.has_only_modifiers(&[KeyModifier::Alt])
             && matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown)
         {
-            let page = self.description_rows.get().max(1);
-            let end = self.description_total.get().saturating_sub(page);
-            let offset = self.description_offset.get().min(end);
-            self.description_offset
+            let page = self.frame.description_rows.get().max(1);
+            let end = self.frame.description_total.get().saturating_sub(page);
+            let offset = self.frame.description_offset.get().min(end);
+            self.frame
+                .description_offset
                 .set(if key.bare_key == BareKey::PageDown {
                     offset.saturating_add(page).min(end)
                 } else {
@@ -1105,8 +1247,11 @@ impl CommandPalette {
                 });
             return Outcome::None;
         }
-        if self.form.is_none() && self.metadata.is_some() && key.bare_key == BareKey::Tab {
-            self.metadata_focus = (self.metadata_focus
+        if self.frame.form.is_none()
+            && self.frame.metadata.is_some()
+            && key.bare_key == BareKey::Tab
+        {
+            self.frame.metadata_focus = (self.frame.metadata_focus
                 + if key.has_modifiers(&[KeyModifier::Shift]) {
                     2
                 } else {
@@ -1116,26 +1261,36 @@ impl CommandPalette {
             self.normalize_region_selection();
             return Outcome::None;
         }
-        if self.form.is_none() && self.metadata.is_some() && self.metadata_focus == 0 {
-            let page = self.metadata_rows.get().max(1);
-            self.metadata_offset = self
+        if self.frame.form.is_none()
+            && self.frame.metadata.is_some()
+            && self.frame.metadata_focus == 0
+        {
+            let page = self.frame.metadata_rows.get().max(1);
+            self.frame.metadata_offset = self
+                .frame
                 .metadata_offset
-                .min(self.metadata_total.get().saturating_sub(page));
+                .min(self.frame.metadata_total.get().saturating_sub(page));
             match key.bare_key {
-                BareKey::Up => self.metadata_offset = self.metadata_offset.saturating_sub(1),
-                BareKey::Down => self.metadata_offset = self.metadata_offset.saturating_add(1),
-                BareKey::PageUp => self.metadata_offset = self.metadata_offset.saturating_sub(page),
-                BareKey::PageDown => {
-                    self.metadata_offset = self.metadata_offset.saturating_add(page)
+                BareKey::Up => {
+                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_sub(1)
                 },
-                BareKey::Home => self.metadata_offset = 0,
-                BareKey::End => self.metadata_offset = usize::MAX,
+                BareKey::Down => {
+                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_add(1)
+                },
+                BareKey::PageUp => {
+                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_sub(page)
+                },
+                BareKey::PageDown => {
+                    self.frame.metadata_offset = self.frame.metadata_offset.saturating_add(page)
+                },
+                BareKey::Home => self.frame.metadata_offset = 0,
+                BareKey::End => self.frame.metadata_offset = usize::MAX,
                 _ => {},
             }
             return Outcome::None;
         }
-        if self.form.is_none()
-            && self.metadata.is_some()
+        if self.frame.form.is_none()
+            && self.frame.metadata.is_some()
             && matches!(
                 key.bare_key,
                 BareKey::Up
@@ -1152,14 +1307,18 @@ impl CommandPalette {
                 return Outcome::None;
             }
             let region: Vec<_> = self
+                .frame
                 .matches
                 .iter()
                 .enumerate()
-                .filter(|(_, i)| self.in_focused_region(&self.entries[**i]))
+                .filter(|(_, i)| self.in_focused_region(&self.frame.entries[**i]))
                 .map(|(position, _)| position)
                 .collect();
             if !region.is_empty() {
-                let current = region.iter().position(|i| *i == self.selected).unwrap_or(0);
+                let current = region
+                    .iter()
+                    .position(|i| *i == self.frame.selected)
+                    .unwrap_or(0);
                 let next = match key.bare_key {
                     BareKey::Up => current.saturating_sub(1),
                     BareKey::Down => current.saturating_add(1),
@@ -1167,25 +1326,27 @@ impl CommandPalette {
                     BareKey::End => region.len() - 1,
                     _ => current,
                 };
-                self.selection_explicit = true;
-                self.selected = region[next.min(region.len() - 1)];
-                self.selected_status = None;
+                self.frame.selection_explicit = true;
+                self.frame.selected = region[next.min(region.len() - 1)];
+                self.frame.selected_status = None;
             }
             return Outcome::None;
         }
-        if self.text.is_some() {
-            let page = self.page_rows.get().max(1);
-            let end = self.text_rows.get().saturating_sub(page);
-            self.text_offset = self.text_offset.min(end);
+        if self.frame.text.is_some() {
+            let page = self.frame.page_rows.get().max(1);
+            let end = self.frame.text_rows.get().saturating_sub(page);
+            self.frame.text_offset = self.frame.text_offset.min(end);
             match key.bare_key {
-                BareKey::Up => self.text_offset = self.text_offset.saturating_sub(1),
-                BareKey::Down => self.text_offset = (self.text_offset + 1).min(end),
-                BareKey::PageUp => self.text_offset = self.text_offset.saturating_sub(page),
-                BareKey::PageDown => {
-                    self.text_offset = self.text_offset.saturating_add(page).min(end)
+                BareKey::Up => self.frame.text_offset = self.frame.text_offset.saturating_sub(1),
+                BareKey::Down => self.frame.text_offset = (self.frame.text_offset + 1).min(end),
+                BareKey::PageUp => {
+                    self.frame.text_offset = self.frame.text_offset.saturating_sub(page)
                 },
-                BareKey::Home => self.text_offset = 0,
-                BareKey::End => self.text_offset = end,
+                BareKey::PageDown => {
+                    self.frame.text_offset = self.frame.text_offset.saturating_add(page).min(end)
+                },
+                BareKey::Home => self.frame.text_offset = 0,
+                BareKey::End => self.frame.text_offset = end,
                 _ => {},
             }
             return Outcome::None;
@@ -1196,16 +1357,17 @@ impl CommandPalette {
         {
             return Outcome::None;
         }
-        if let Some(form) = &mut self.form {
+        if let Some(form) = &mut self.frame.form {
             if form.confirmation && matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
-                let page = self.metadata_rows.get().max(1);
-                self.metadata_offset = self
+                let page = self.frame.metadata_rows.get().max(1);
+                self.frame.metadata_offset = self
+                    .frame
                     .metadata_offset
-                    .min(self.metadata_total.get().saturating_sub(page));
-                self.metadata_offset = if key.bare_key == BareKey::PageDown {
-                    self.metadata_offset.saturating_add(page)
+                    .min(self.frame.metadata_total.get().saturating_sub(page));
+                self.frame.metadata_offset = if key.bare_key == BareKey::PageDown {
+                    self.frame.metadata_offset.saturating_add(page)
                 } else {
-                    self.metadata_offset.saturating_sub(page)
+                    self.frame.metadata_offset.saturating_sub(page)
                 };
                 return Outcome::None;
             }
@@ -1215,9 +1377,9 @@ impl CommandPalette {
             }) = form.fields.get_mut(form.selected)
                 && matches!(key.bare_key, BareKey::Char(_) | BareKey::Backspace)
             {
-                self.choice_input.handle_key(key);
+                self.frame.choice_input.handle_key(key);
                 let pattern = Pattern::new(
-                    self.choice_input.get_text(),
+                    self.frame.choice_input.get_text(),
                     CaseMatching::Ignore,
                     Normalization::Smart,
                     AtomKind::Fuzzy,
@@ -1241,7 +1403,7 @@ impl CommandPalette {
                 key.bare_key,
                 BareKey::Up | BareKey::Down | BareKey::Tab | BareKey::Enter
             ) {
-                self.choice_input = TextInput::default();
+                self.frame.choice_input = TextInput::default();
             }
             match key.bare_key {
                 BareKey::Up => form.selected = (form.selected + form.rows() - 1) % form.rows(),
@@ -1263,7 +1425,7 @@ impl CommandPalette {
                                         || options.maximum.is_some_and(|max| v > max)
                                 })
                             {
-                                self.error = Some(format!(
+                                self.frame.error = Some(format!(
                                     "{}: enter a whole number within the displayed bounds",
                                     field.label
                                 ));
@@ -1316,7 +1478,7 @@ impl CommandPalette {
                     if key.has_no_modifiers()
                         || matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) =>
                 {
-                    self.browsing = true;
+                    self.frame.browsing = true;
                     if let Some(row) = self.result_rows(1).first() {
                         self.select_row(row);
                     }
@@ -1362,9 +1524,9 @@ impl CommandPalette {
                 }
             },
             _ => {
-                let before = self.input.get_text().to_owned();
-                self.input.handle_key(key);
-                if self.input.get_text() != before {
+                let before = self.frame.input.get_text().to_owned();
+                self.frame.input.handle_key(key);
+                if self.frame.input.get_text() != before {
                     self.rematch_query();
                 }
             },
@@ -1373,17 +1535,22 @@ impl CommandPalette {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        if self.busy
-            || self.text.is_some()
-            || self.agent.as_ref().is_some_and(|a| a.borrow().is_reader())
+        if self.frame.busy
+            || self.frame.text.is_some()
+            || self
+                .frame
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.borrow().is_reader())
         {
             return;
         }
-        if let Some(agent) = &mut self.agent {
-            agent.get_mut().insert_text(&mut self.input, text);
+        if let Some(agent) = &mut self.frame.agent {
+            agent.get_mut().insert_text(&mut self.frame.input, text);
             return;
         }
         if let Some(field) = self
+            .frame
             .form
             .as_mut()
             .and_then(|f| f.fields.get_mut(f.selected))
@@ -1401,7 +1568,7 @@ impl CommandPalette {
             .chars()
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        if let Some(form) = &mut self.form {
+        if let Some(form) = &mut self.frame.form {
             if let Some(Field {
                 value: FieldValue::Text(input),
                 ..
@@ -1410,35 +1577,36 @@ impl CommandPalette {
                 input.insert_text(&text);
             }
         } else {
-            self.input.insert_text(&text);
+            self.frame.input.insert_text(&text);
             self.rematch_query();
         }
     }
 
     fn rematch_query(&mut self) {
-        self.table_top_entry.get_mut().take();
+        self.frame.table_top_entry.get_mut().take();
         if self.is_root() {
-            self.browsing = false;
+            self.frame.browsing = false;
         }
-        self.selection_explicit = false;
-        self.selected = 0;
-        self.error = None;
+        self.frame.selection_explicit = false;
+        self.frame.selected = 0;
+        self.frame.error = None;
         self.rematch();
         self.normalize_region_selection();
     }
 
     fn selection(&self) -> usize {
-        self.form
+        self.frame
+            .form
             .as_ref()
-            .map_or(self.selected, |form| form.selected)
+            .map_or(self.frame.selected, |form| form.selected)
     }
 
     fn row_selected(&self, row: &ResultRow) -> bool {
         match row {
             ResultRow::Entry(index, _) => {
-                self.selected_entry().is_some() && *index == self.selected
+                self.selected_entry().is_some() && *index == self.frame.selected
             },
-            ResultRow::Status(section, _) => self.selected_status == Some(*section),
+            ResultRow::Status(section, _) => self.frame.selected_status == Some(*section),
             ResultRow::Heading(_) | ResultRow::Divider => false,
         }
     }
@@ -1446,43 +1614,43 @@ impl CommandPalette {
     fn select_row(&mut self, row: &ResultRow) {
         match row {
             ResultRow::Entry(index, _) => {
-                self.selection_explicit = true;
-                self.selected = *index;
-                self.selected_status = None;
+                self.frame.selection_explicit = true;
+                self.frame.selected = *index;
+                self.frame.selected_status = None;
             },
-            ResultRow::Status(section, _) => self.selected_status = Some(*section),
+            ResultRow::Status(section, _) => self.frame.selected_status = Some(*section),
             ResultRow::Heading(_) | ResultRow::Divider => (),
         }
     }
 
     fn result_rows(&self, capacity: usize) -> Vec<ResultRow> {
-        if capacity == 0 || self.form.is_some() || self.text.is_some() {
+        if capacity == 0 || self.frame.form.is_some() || self.frame.text.is_some() {
             return vec![];
         }
         let mut rows = Vec::new();
         let mut previous = (None, None);
-        for (index, entry_index) in self.matches.iter().enumerate() {
-            let entry = &self.entries[*entry_index];
-            let section = self.entry_sections[*entry_index];
+        for (index, entry_index) in self.frame.matches.iter().enumerate() {
+            let entry = &self.frame.entries[*entry_index];
+            let section = self.frame.entry_sections[*entry_index];
             if entry.kind == EntryKind::Plugin && !self.ranked_root_search() {
                 continue;
             }
             let label = if let Some(section) = section {
-                Some(self.sections[section].title.as_str())
-            } else if self.picker == Some(EntryKind::Session) {
+                Some(self.frame.sections[section].title.as_str())
+            } else if self.frame.picker == Some(EntryKind::Session) {
                 match entry.kind {
                     EntryKind::Session => Some("Live sessions"),
                     EntryKind::ExitedSession => Some("Exited sessions"),
                     _ => None,
                 }
-            } else if self.picker.is_none() {
+            } else if self.frame.picker.is_none() {
                 entry.kind.parent_label()
             } else {
                 None
             };
             if (section, label) != previous
                 && capacity >= 2
-                && self.columns.is_empty()
+                && self.frame.columns.is_empty()
                 && let Some(label) = label
             {
                 rows.push(ResultRow::Heading(label.into()));
@@ -1506,22 +1674,23 @@ impl CommandPalette {
             rows.push(ResultRow::Entry(index, 0));
             previous = (section, label);
         }
-        if self.picker.is_none() {
-            for (section_index, section) in self.sections.iter().enumerate() {
+        if self.frame.picker.is_none() {
+            for (section_index, section) in self.frame.sections.iter().enumerate() {
                 let entries: Vec<_> = self
+                    .frame
                     .matches
                     .iter()
                     .enumerate()
                     .filter(|(_, entry)| {
                         !self.ranked_root_search()
-                            && self.entry_sections[**entry] == Some(section_index)
+                            && self.frame.entry_sections[**entry] == Some(section_index)
                     })
                     .map(|(index, _)| ResultRow::Entry(index, 0))
                     .collect();
                 if entries.is_empty() && section.status.is_none() {
                     continue;
                 }
-                if capacity >= 2 && self.columns.is_empty() {
+                if capacity >= 2 && self.frame.columns.is_empty() {
                     rows.push(ResultRow::Heading(section.title.clone()));
                 }
                 rows.extend(entries);
@@ -1536,7 +1705,7 @@ impl CommandPalette {
     /// Allocate in terminal cells. Collapse gaps first, then shrink preferred
     /// metadata widths so a flexible subject retains a useful share of the row.
     fn table_widths(&self, width: usize) -> (Vec<usize>, usize) {
-        let count = self.columns.len();
+        let count = self.frame.columns.len();
         if count == 0 {
             return (vec![], 0);
         }
@@ -1545,8 +1714,13 @@ impl CommandPalette {
         if available == 0 {
             return (vec![0; count], gap);
         }
-        let mut widths: Vec<_> = self.columns.iter().map(|c| c.width.unwrap_or(1)).collect();
-        let flexible = self.columns.iter().position(|c| c.width.is_none());
+        let mut widths: Vec<_> = self
+            .frame
+            .columns
+            .iter()
+            .map(|c| c.width.unwrap_or(1))
+            .collect();
+        let flexible = self.frame.columns.iter().position(|c| c.width.is_none());
         if let Some(index) = flexible {
             widths[index] = (available / 3).max(1);
         }
@@ -1594,6 +1768,7 @@ impl CommandPalette {
     fn table_lines(&self, cells: &[String], width: usize, max_lines: usize) -> Vec<MdLine> {
         let (widths, gap) = self.table_widths(width);
         let columns: Vec<Vec<String>> = self
+            .frame
             .columns
             .iter()
             .zip(&widths)
@@ -1646,9 +1821,9 @@ impl CommandPalette {
 
     fn entry_lines(&self, index: usize, width: usize, max_lines: usize) -> Vec<MdLine> {
         use unicode_width::UnicodeWidthStr;
-        let entry = &self.entries[self.matches[index]];
-        if !self.columns.is_empty()
-            && let Some(cells) = self.table_cells.get(&entry.id)
+        let entry = &self.frame.entries[self.frame.matches[index]];
+        if !self.frame.columns.is_empty()
+            && let Some(cells) = self.frame.table_cells.get(&entry.id)
         {
             return self.table_lines(cells, width.saturating_sub(2), max_lines);
         }
@@ -1683,14 +1858,14 @@ impl CommandPalette {
     }
 
     fn agent_presentation(&self, index: usize) -> Option<&AgentPresentation> {
-        let entry = &self.entries[self.matches[index]];
+        let entry = &self.frame.entries[self.frame.matches[index]];
         (entry.kind == EntryKind::Agent)
-            .then(|| self.agent_presentations.get(&entry.id))
+            .then(|| self.frame.agent_presentations.get(&entry.id))
             .flatten()
     }
 
     fn has_visible_focus_marker(&self, layout: &CommandPaletteLayout) -> bool {
-        if self.form.is_some() || self.text.is_some() || self.metadata.is_some() {
+        if self.frame.form.is_some() || self.frame.text.is_some() || self.frame.metadata.is_some() {
             return false;
         }
         layout.result_rows.iter().enumerate().any(|(row, result)| {
@@ -1713,31 +1888,38 @@ impl CommandPalette {
 
     fn entry_line_limit(&self, index: usize, capacity: usize) -> usize {
         let heading = usize::from(self.entry_heading(index).is_some());
-        let entry = &self.entries[self.matches[index]];
-        let limit = if self.table_cells.contains_key(&entry.id) && !self.columns.is_empty() {
-            self.columns.iter().map(|c| c.max_lines).max().unwrap_or(1)
-        } else if self.agent_presentation(index).is_some() {
-            5
-        } else {
-            2
-        };
+        let entry = &self.frame.entries[self.frame.matches[index]];
+        let limit =
+            if self.frame.table_cells.contains_key(&entry.id) && !self.frame.columns.is_empty() {
+                self.frame
+                    .columns
+                    .iter()
+                    .map(|c| c.max_lines)
+                    .max()
+                    .unwrap_or(1)
+            } else if self.agent_presentation(index).is_some() {
+                5
+            } else {
+                2
+            };
         capacity.saturating_sub(heading).clamp(1, limit)
     }
 
     fn entry_heading(&self, index: usize) -> Option<String> {
-        if !self.columns.is_empty() {
+        if !self.frame.columns.is_empty() {
             return None;
         }
-        let entry = &self.entries[self.matches[index]];
+        let entry = &self.frame.entries[self.frame.matches[index]];
         if entry.kind == EntryKind::Plugin {
-            self.entry_sections[self.matches[index]].map(|i| self.sections[i].title.clone())
-        } else if self.picker == Some(EntryKind::Session) {
+            self.frame.entry_sections[self.frame.matches[index]]
+                .map(|i| self.frame.sections[i].title.clone())
+        } else if self.frame.picker == Some(EntryKind::Session) {
             match entry.kind {
                 EntryKind::Session => Some("Live sessions".into()),
                 EntryKind::ExitedSession => Some("Exited sessions".into()),
                 _ => None,
             }
-        } else if self.picker.is_none() {
+        } else if self.frame.picker.is_none() {
             entry.kind.parent_label().map(String::from)
         } else {
             None
@@ -1762,15 +1944,16 @@ impl CommandPalette {
 
     fn page_selection(&mut self, down: bool) {
         let capacity = self
+            .frame
             .page_rows
             .get()
-            .saturating_sub(usize::from(!self.columns.is_empty()))
+            .saturating_sub(usize::from(!self.frame.columns.is_empty()))
             .max(1);
-        let mut rows = self.wrapped_result_rows(capacity, self.result_width.get());
-        if self.metadata.is_some() {
+        let mut rows = self.wrapped_result_rows(capacity, self.frame.result_width.get());
+        if self.frame.metadata.is_some() {
             rows.retain(|row| {
                 matches!(row, ResultRow::Entry(index, _)
-                if self.in_focused_region(&self.entries[self.matches[*index]]))
+                if self.in_focused_region(&self.frame.entries[self.frame.matches[*index]]))
             });
         }
         if rows.is_empty() {
@@ -1808,10 +1991,11 @@ impl CommandPalette {
     }
 
     fn visible_result_rows(&self, capacity: usize, width: usize) -> Vec<ResultRow> {
-        if self.columns.is_empty() || capacity < 2 {
+        if self.frame.columns.is_empty() || capacity < 2 {
             return self.visible_result_body(capacity, width);
         }
         let headers = self
+            .frame
             .columns
             .iter()
             .map(|c| c.header.clone())
@@ -1837,12 +2021,12 @@ impl CommandPalette {
             .unwrap_or(0);
         let first_fitting = (selected + 1).saturating_sub(capacity);
         let mut start = first_fitting;
-        if !self.columns.is_empty() && rows.len() > capacity {
-            let anchor = self.table_top_entry.borrow();
+        if !self.frame.columns.is_empty() && rows.len() > capacity {
+            let anchor = self.frame.table_top_entry.borrow();
             if let Some(anchor) = anchor.as_deref()
                 && let Some(top) = rows.iter().position(|row| {
                     matches!(row, ResultRow::Entry(index, 0)
-                        if self.entries[self.matches[*index]].id == anchor)
+                        if self.frame.entries[self.frame.matches[*index]].id == anchor)
                 })
             {
                 let selected_first = match rows[selected] {
@@ -1854,11 +2038,11 @@ impl CommandPalette {
             }
         }
         let sticky_heading = |start: usize| {
-            if !self.columns.is_empty() {
+            if !self.frame.columns.is_empty() {
                 return None;
             }
             if let Some(ResultRow::Status(section, _)) = rows.get(start) {
-                return Some(self.sections[*section].title.clone());
+                return Some(self.frame.sections[*section].title.clone());
             }
             let Some(ResultRow::Entry(index, _)) = rows.get(start) else {
                 return None;
@@ -1933,16 +2117,16 @@ impl CommandPalette {
         surface: Viewport,
         arrow_fonts: bool,
     ) -> CommandPaletteLayout {
-        let expanded = !self.columns.is_empty()
-            || self.metadata.is_some()
-            || !self.description.is_empty()
-            || self.text.is_some()
-            || self.agent.is_some();
+        let expanded = !self.frame.columns.is_empty()
+            || self.frame.metadata.is_some()
+            || !self.frame.description.is_empty()
+            || self.frame.text.is_some()
+            || self.frame.agent.is_some();
         let cols = surface.cols.min(if expanded { 110 } else { 74 });
         let fit_results = !self.is_compact()
-            && self.form.is_none()
-            && self.text.is_none()
-            && self.agent.is_none();
+            && self.frame.form.is_none()
+            && self.frame.text.is_none()
+            && self.frame.agent.is_none();
         let max_rows = if fit_results {
             (surface.rows * 3 / 5).max(1).min(surface.rows)
         } else {
@@ -1956,16 +2140,17 @@ impl CommandPalette {
         };
         let border =
             usize::from(cols >= 3 && (max_rows >= 4 || (max_rows == 3 && self.is_compact())));
-        let description_lines = if self.description.is_empty() {
+        let description_lines = if self.frame.description.is_empty() {
             vec![]
         } else {
             md::render(
-                &self.description,
+                &self.frame.description,
                 cols.saturating_sub(2 * border),
                 Options::compact(),
             )
         };
         let mut metadata_lines = self
+            .frame
             .metadata
             .as_ref()
             .map(|text| md::render(text, cols.saturating_sub(2 * border), Options::compact()))
@@ -1979,7 +2164,7 @@ impl CommandPalette {
                 .max(1)
                 .min(content_end.saturating_sub(description_y).saturating_sub(1))
                 .min(description_lines.len());
-            let metadata_height = if self.metadata.is_some() {
+            let metadata_height = if self.frame.metadata.is_some() {
                 rows.saturating_sub(7 + description_height).min(rows / 3)
             } else {
                 0
@@ -1993,11 +2178,11 @@ impl CommandPalette {
             let (description_rows, metadata_rows, capacity) = content_heights(max_rows);
             let required = self
                 .wrapped_result_rows(
-                    capacity.saturating_sub(usize::from(!self.columns.is_empty())),
+                    capacity.saturating_sub(usize::from(!self.frame.columns.is_empty())),
                     cols.saturating_sub(2 * border),
                 )
                 .len()
-                .saturating_add(usize::from(!self.columns.is_empty()))
+                .saturating_add(usize::from(!self.frame.columns.is_empty()))
                 .max(1);
             let metadata_rows = metadata_rows.min(metadata_lines.len());
             (max_rows.min(6)..=max_rows)
@@ -2021,24 +2206,26 @@ impl CommandPalette {
         let input_y = rect.y + border;
         let footer_y = (rows >= 5).then_some(rect.y + rows.saturating_sub(border + 1));
         let description_y = input_y + 1 + usize::from(rows >= 6);
-        self.description_total.set(description_lines.len());
-        self.description_rows.set(description_height);
+        self.frame.description_total.set(description_lines.len());
+        self.frame.description_rows.set(description_height);
         let offset = self
+            .frame
             .description_offset
             .get()
             .min(description_lines.len().saturating_sub(description_height));
-        self.description_offset.set(offset);
+        self.frame.description_offset.set(offset);
         let description_lines = description_lines
             .into_iter()
             .skip(offset)
             .take(description_height)
             .collect::<Vec<_>>();
         let metadata_y = description_y + description_lines.len();
-        self.metadata_total.set(metadata_lines.len());
+        self.frame.metadata_total.set(metadata_lines.len());
         let offset = self
+            .frame
             .metadata_offset
             .min(metadata_lines.len().saturating_sub(metadata_height));
-        self.metadata_rows.set(metadata_height);
+        self.frame.metadata_rows.set(metadata_height);
         metadata_lines = metadata_lines
             .into_iter()
             .skip(offset)
@@ -2046,41 +2233,45 @@ impl CommandPalette {
             .collect();
         let options_y = metadata_y + metadata_height;
         let text_lines = self
+            .frame
             .text
             .as_ref()
             .map(|text| md::render(text, cols.saturating_sub(2 * border), Options::compact()))
             .unwrap_or_default();
-        self.text_rows.set(text_lines.len());
-        self.page_rows.set(options_rows);
-        self.result_width.set(cols.saturating_sub(2 * border));
+        self.frame.text_rows.set(text_lines.len());
+        self.frame.page_rows.set(options_rows);
+        self.frame.result_width.set(cols.saturating_sub(2 * border));
         let offset = self
+            .frame
             .text_offset
             .min(text_lines.len().saturating_sub(options_rows));
-        let result_rows = self.visible_result_rows(options_rows, self.result_width.get());
-        if !self.columns.is_empty()
+        let result_rows = self.visible_result_rows(options_rows, self.frame.result_width.get());
+        if !self.frame.columns.is_empty()
             && let Some(id) = result_rows.iter().find_map(|row| match row {
-                ResultRow::Entry(index, 0) => Some(&self.entries[self.matches[*index]].id),
+                ResultRow::Entry(index, 0) => {
+                    Some(&self.frame.entries[self.frame.matches[*index]].id)
+                },
                 _ => None,
             })
         {
-            let mut anchor = self.table_top_entry.borrow_mut();
+            let mut anchor = self.frame.table_top_entry.borrow_mut();
             if anchor.as_ref() != Some(id) {
                 *anchor = Some(id.clone());
             }
         }
-        let result_overflow = if footer_y.is_some() && self.agent.is_none() {
+        let result_overflow = if footer_y.is_some() && self.frame.agent.is_none() {
             self.result_overflow(&result_rows)
         } else {
             None
         };
         CommandPaletteLayout {
-            agent: self.agent.as_ref().map(|a| {
+            agent: self.frame.agent.as_ref().map(|a| {
                 a.borrow_mut().layout(
                     rect,
                     border,
-                    &self.input,
-                    self.error.as_deref(),
-                    self.busy || self.pending,
+                    &self.frame.input,
+                    self.frame.error.as_deref(),
+                    self.frame.busy || self.frame.pending,
                     arrow_fonts,
                 )
             }),
@@ -2095,7 +2286,9 @@ impl CommandPalette {
             options_rows,
             first_option: (self.selection() + 1).saturating_sub(options_rows),
             footer_y,
-            picker_heading_y: (self.picker.is_some() && self.form.is_none() && rows >= 6)
+            picker_heading_y: (self.frame.picker.is_some()
+                && self.frame.form.is_none()
+                && rows >= 6)
                 .then_some(input_y + 1),
             result_rows,
             result_overflow,
@@ -2114,7 +2307,7 @@ impl CommandPalette {
         if !layout.rect.contains(position.column(), y) {
             return Outcome::None;
         }
-        if let (Some(agent), Some(agent_layout)) = (&mut self.agent, &layout.agent) {
+        if let (Some(agent), Some(agent_layout)) = (&mut self.frame.agent, &layout.agent) {
             let content = CellRect {
                 x: layout.rect.x + layout.border + agent_layout.padding,
                 y: layout.rect.y + layout.border,
@@ -2131,26 +2324,28 @@ impl CommandPalette {
                 agent_layout,
                 position.column() - content.x,
                 y - content.y,
-                &mut self.input,
+                &mut self.frame.input,
             );
         }
         if (layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
             let index = layout.first_option + y - layout.options_y;
-            if let Some(form) = &mut self.form {
+            if let Some(form) = &mut self.frame.form {
                 if index < form.rows() {
                     form.selected = index;
                 }
             } else if let Some(row) = layout.result_rows.get(y - layout.options_y) {
                 self.select_row(row);
-                if self.metadata.is_some()
+                if self.frame.metadata.is_some()
                     && let ResultRow::Entry(index, _) = row
                 {
-                    self.metadata_focus =
-                        if self.entries[self.matches[*index]].id.contains("event:") {
-                            1
-                        } else {
-                            2
-                        };
+                    self.frame.metadata_focus = if self.frame.entries[self.frame.matches[*index]]
+                        .id
+                        .contains("event:")
+                    {
+                        1
+                    } else {
+                        2
+                    };
                 }
             }
         }
@@ -2159,7 +2354,7 @@ impl CommandPalette {
 
     pub fn cursor(&self, layout: &CommandPaletteLayout) -> Option<(usize, usize)> {
         if let Some(agent) = &layout.agent {
-            return (!self.busy)
+            return (!self.frame.busy)
                 .then_some(agent.cursor)
                 .flatten()
                 .map(|(x, y)| {
@@ -2170,13 +2365,15 @@ impl CommandPalette {
                 });
         }
         if layout.rect.is_empty()
-            || self.text.is_some()
-            || self.busy
-            || (self.form.is_none() && self.metadata.is_some() && self.metadata_focus == 0)
+            || self.frame.text.is_some()
+            || self.frame.busy
+            || (self.frame.form.is_none()
+                && self.frame.metadata.is_some()
+                && self.frame.metadata_focus == 0)
         {
             return None;
         }
-        if let Some(form) = &self.form {
+        if let Some(form) = &self.frame.form {
             let field = form.fields.get(form.selected)?;
             let FieldValue::Text(input) = &field.value else {
                 return None;
@@ -2200,8 +2397,8 @@ impl CommandPalette {
     fn input_line(&self, layout: &CommandPaletteLayout) -> (String, usize) {
         viewport(
             "> ",
-            self.input.get_text(),
-            self.input.get_cursor_position(),
+            self.frame.input.get_text(),
+            self.frame.input.get_cursor_position(),
             layout.rect.cols.saturating_sub(2 * layout.border),
         )
     }
@@ -2242,10 +2439,10 @@ impl CommandPalette {
                         format!(
                             "╭{}╮",
                             fit(
-                                &if self.form.as_ref().is_some_and(|f| f.confirmation) {
+                                &if self.frame.form.as_ref().is_some_and(|f| f.confirmation) {
                                     " Confirm · PgUp/PgDn scroll details ".into()
-                                } else if self.metadata.is_some() && self.form.is_none() {
-                                    format!(" Agent info · {} ", ["Metadata", "Timeline", "Actions"][self.metadata_focus as usize])
+                                } else if self.frame.metadata.is_some() && self.frame.form.is_none() {
+                                    format!(" Agent info · {} ", ["Metadata", "Timeline", "Actions"][self.frame.metadata_focus as usize])
                                 } else {
                                     format!(" Do · Project: {} ", self.current_project.as_deref().unwrap_or("None"))
                                 },
@@ -2260,10 +2457,10 @@ impl CommandPalette {
                 } else {
                     let (text, styles) = if y == layout.input_y {
                         (
-                            self.form.as_ref().map_or_else(
+                            self.frame.form.as_ref().map_or_else(
                                 || {
-                                    if self.text.is_some() {
-                                        self.title.clone().unwrap_or_default()
+                                    if self.frame.text.is_some() {
+                                        self.frame.title.clone().unwrap_or_default()
                                     } else {
                                         self.input_line(layout).0
                                     }
@@ -2274,7 +2471,7 @@ impl CommandPalette {
                         )
                     } else if Some(y) == layout.picker_heading_y {
                         (
-                            self.picker
+                            self.frame.picker
                                 .and_then(EntryKind::parent_label)
                                 .unwrap_or_default()
                                 .into(),
@@ -2282,43 +2479,43 @@ impl CommandPalette {
                         )
                     } else if Some(y) == layout.footer_y {
                         (
-                            self.error.clone().unwrap_or_else(|| {
-                                let help = if self.busy {
+                            self.frame.error.clone().unwrap_or_else(|| {
+                                let help = if self.frame.busy {
                                     "Working…  Esc Cancel"
-                                } else if self.form.as_ref().is_some_and(|f| f.confirmation) {
+                                } else if self.frame.form.as_ref().is_some_and(|f| f.confirmation) {
                                     "↑↓ Select  Enter Choose  PgUp/PgDn Details  Esc Back"
-                                } else if self.metadata.is_some() && self.form.is_none() {
+                                } else if self.frame.metadata.is_some() && self.frame.form.is_none() {
                                     "Tab Metadata/Timeline/Actions · ↑↓ PgUp/PgDn · Enter Open · Esc Back"
-                                } else if self.text.is_some() {
+                                } else if self.frame.text.is_some() {
                                     "↑↓ Scroll  PgUp/PgDn Page  Home/End  Esc Back"
-                                } else if self.form.is_some() && self.metadata.is_some() {
+                                } else if self.frame.form.is_some() && self.frame.metadata.is_some() {
                                     "Tab/↑↓ Fields  Enter Submit  PgUp/PgDn Details  Esc Back"
-                                } else if self.form.is_some() {
+                                } else if self.frame.form.is_some() {
                                     "Tab/↑↓/Ctrl+n/p Fields  Enter Submit  Esc Back"
                                 } else if self.selected_entry().is_some_and(|entry| entry.kind == EntryKind::Agent) {
                                     "↑↓ Select · Enter Info · Ctrl+Enter Focus · Esc Back"
                                 } else if self.theme_picker() {
                                     "↑↓ Preview · Enter Save · Esc Back"
-                                } else if self.picker.is_some() || self.view != 0 {
+                                } else if self.frame.picker.is_some() || self.frame.view != 0 {
                                     "↑↓/Ctrl+n/p Select  Enter Choose  Esc Back"
                                 } else {
                                     "↑↓/Ctrl+n/p Select  Enter Choose  Esc Close"
                                 };
-                                let help = if !self.busy && self.description_total.get() > layout.description_lines.len() {
+                                let help = if !self.frame.busy && self.frame.description_total.get() > layout.description_lines.len() {
                                     format!("Alt+PgUp/Dn Desc {}–{}/{} · {help}",
-                                        self.description_offset.get() + 1,
-                                        self.description_offset.get() + layout.description_lines.len(),
-                                        self.description_total.get())
+                                        self.frame.description_offset.get() + 1,
+                                        self.frame.description_offset.get() + layout.description_lines.len(),
+                                        self.frame.description_total.get())
                                 } else {
                                     help.into()
                                 };
-                                let help = if !self.busy && let Some((above, below)) = layout.result_overflow {
+                                let help = if !self.frame.busy && let Some((above, below)) = layout.result_overflow {
                                     format!("↑ {above} above · ↓ {below} below · {help}")
                                 } else {
                                     help
                                 };
                                 let legend = " · ⌖ focused pane";
-                                if !self.busy && self.has_visible_focus_marker(layout)
+                                if !self.frame.busy && self.has_visible_focus_marker(layout)
                                     && terminal_width(&help) + terminal_width(legend) <= width
                                 {
                                     format!("{help}{legend}")
@@ -2326,7 +2523,7 @@ impl CommandPalette {
                                     help
                                 }
                             }),
-                            if self.error.is_some() {
+                            if self.frame.error.is_some() {
                                 fill.clone()
                             } else {
                                 heading.clone()
@@ -2335,27 +2532,27 @@ impl CommandPalette {
                     } else if (layout.description_y..layout.metadata_y).contains(&y) {
                         ({ markdown = layout.description_lines.get(y - layout.description_y).cloned().unwrap_or_default(); markdown.text.clone() }, heading.clone())
                     } else if (layout.metadata_y..layout.options_y).contains(&y) {
-                        ({ markdown = layout.metadata_lines.get(y - layout.metadata_y).cloned().unwrap_or_default(); markdown.text.clone() }, if self.metadata_focus == 0 { fill.clone() } else { heading.clone() })
+                        ({ markdown = layout.metadata_lines.get(y - layout.metadata_y).cloned().unwrap_or_default(); markdown.text.clone() }, if self.frame.metadata_focus == 0 { fill.clone() } else { heading.clone() })
                     } else if (layout.options_y..layout.options_y + layout.options_rows)
                         .contains(&y)
                     {
                         let row = layout.result_rows.get(y - layout.options_y);
-                        let index = if self.form.is_some() {
+                        let index = if self.frame.form.is_some() {
                             layout.first_option + y - layout.options_y
                         } else if let Some(ResultRow::Entry(index, _)) = row {
                             *index
                         } else {
                             usize::MAX
                         };
-                        let is_selected = if self.form.is_some() {
+                        let is_selected = if self.frame.form.is_some() {
                             index == self.selection()
                         } else {
                             row.is_some_and(|row| self.row_selected(row))
                         };
-                        let text = if self.text.is_some() {
+                        let text = if self.frame.text.is_some() {
                             markdown = layout.text_lines.get(y - layout.options_y).cloned().unwrap_or_default();
                             markdown.text.clone()
-                        } else if let Some(form) = &self.form {
+                        } else if let Some(form) = &self.frame.form {
                             if let Some(field) = form.fields.get(index) {
                                 match &field.value {
                                     FieldValue::Text(input) => {
@@ -2370,7 +2567,7 @@ impl CommandPalette {
                                     },
                                     FieldValue::Choice { .. } => {
                                         markdown = inline(&field.label);
-                                        format!("{}: ‹ {} ›{}", markdown.text, field.text_value(), if is_selected && !self.choice_input.get_text().is_empty() { format!(" (search: {})", self.choice_input.get_text()) } else { String::new() })
+                                        format!("{}: ‹ {} ›{}", markdown.text, field.text_value(), if is_selected && !self.frame.choice_input.get_text().is_empty() { format!(" (search: {})", self.frame.choice_input.get_text()) } else { String::new() })
                                     },
                                 }
                             } else if form.confirmation && index == form.fields.len() {
@@ -2386,13 +2583,13 @@ impl CommandPalette {
                             ResultRow::Heading(label) | ResultRow::Status(_, label),
                         ) = row
                         {
-                            markdown = if !self.columns.is_empty() && matches!(row, Some(ResultRow::Heading(_))) { MdLine::plain(label) } else { inline(label) };
+                            markdown = if !self.frame.columns.is_empty() && matches!(row, Some(ResultRow::Heading(_))) { MdLine::plain(label) } else { inline(label) };
                             markdown.text.clone()
                         } else if let Some(ResultRow::Divider) = row {
                             "─".repeat(width)
                         } else if let Some(ResultRow::Entry(index, line)) = row {
                             use unicode_width::UnicodeWidthStr;
-                            let entry = &self.entries[self.matches[*index]];
+                            let entry = &self.frame.entries[self.frame.matches[*index]];
                             let shortcut = take_columns(&entry.shortcut, width.saturating_sub(3));
                             let label_width = width.saturating_sub(shortcut.width() + usize::from(!shortcut.is_empty()));
                             let remaining = layout.result_rows.len() - (y - layout.options_y);
@@ -2416,12 +2613,12 @@ impl CommandPalette {
                             } else {
                                 label
                             }
-                        } else if self.matches.is_empty()
+                        } else if self.frame.matches.is_empty()
                             && y == layout.options_y
-                                + usize::from(!self.columns.is_empty() && layout.options_rows >= 2)
+                                + usize::from(!self.frame.columns.is_empty() && layout.options_rows >= 2)
                         {
-                            if self.picker == Some(EntryKind::Project)
-                                && !self.entries.iter().any(|e| e.kind == EntryKind::Project)
+                            if self.frame.picker == Some(EntryKind::Project)
+                                && !self.frame.entries.iter().any(|e| e.kind == EntryKind::Project)
                             {
                                 "No projects".into()
                             } else {
@@ -2446,8 +2643,8 @@ impl CommandPalette {
                     } else {
                         (String::new(), fill.clone())
                     };
-                    let text = if (y == layout.input_y && (self.form.is_some() || self.text.is_some()))
-                        || (Some(y) == layout.footer_y && self.error.is_some()) {
+                    let text = if (y == layout.input_y && (self.frame.form.is_some() || self.frame.text.is_some()))
+                        || (Some(y) == layout.footer_y && self.frame.error.is_some()) {
                         markdown = inline(&text);
                         markdown.text.clone()
                     } else { text };

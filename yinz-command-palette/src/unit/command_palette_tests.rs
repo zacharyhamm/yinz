@@ -16,19 +16,19 @@ fn wheel_moves_list_selection_and_clamps_without_editing_query() {
     );
     palette.insert_text("Item");
     palette.scroll(true);
-    assert_eq!(palette.selected, 3);
-    palette.busy = true;
+    assert_eq!(palette.frame.selected, 3);
+    palette.frame.busy = true;
     palette.scroll(true);
-    assert_eq!(palette.selected, 3);
-    palette.busy = false;
+    assert_eq!(palette.frame.selected, 3);
+    palette.frame.busy = false;
     for _ in 0..10 {
         palette.scroll(true);
     }
-    assert_eq!(palette.selected, 11);
+    assert_eq!(palette.frame.selected, 11);
     for _ in 0..10 {
         palette.scroll(false);
     }
-    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.frame.selected, 0);
     assert_eq!(palette.query(), "Item");
     palette.insert_text("missing");
     palette.scroll(true);
@@ -65,9 +65,10 @@ fn palette() -> CommandPalette {
 
 fn ids(palette: &CommandPalette) -> Vec<&str> {
     palette
+        .frame
         .matches
         .iter()
-        .map(|index| palette.entries[*index].id.as_str())
+        .map(|index| palette.frame.entries[*index].id.as_str())
         .collect()
 }
 
@@ -110,14 +111,14 @@ fn overflow_footer_tracks_navigation_in_root_picker_and_nested_lists() {
     for (view, hidden) in [("root", 13), ("picker", 13), ("nested", 14)] {
         let mut palette = overflow_palette(20);
         if view == "picker" {
-            let mut entries = palette.native_entries.clone();
+            let mut entries = palette.frame.native_entries.clone();
             for entry in &mut entries {
                 entry.kind = EntryKind::Pane;
             }
             palette.set_entries(entries);
             palette.open_picker(EntryKind::Pane);
         } else if view == "nested" {
-            let mut entries = palette.native_entries.clone();
+            let mut entries = palette.frame.native_entries.clone();
             for entry in &mut entries {
                 entry.kind = EntryKind::Plugin;
             }
@@ -155,7 +156,7 @@ fn overflow_footer_refreshes_after_filter_updates_and_resize() {
         rows: 20,
         ..Default::default()
     };
-    let mut entries = palette.native_entries.clone();
+    let mut entries = palette.frame.native_entries.clone();
     for entry in &mut entries[..10] {
         entry.aliases.push("keep".into());
     }
@@ -230,10 +231,10 @@ fn overflow_footer_excludes_headings_and_provider_statuses() {
     // The trailing heading is suppressed; only two entries are visible.
     assert_eq!(layout.result_rows.len(), 6);
     assert!(footer(&palette, &layout).contains("↑ 0 above · ↓ 6 below"));
-    palette.selected = 4;
+    palette.frame.selected = 4;
     let layout = palette.layout(surface);
     assert!(footer(&palette, &layout).contains("↑ 3 above · ↓ 3 below"));
-    palette.selected_status = Some(7);
+    palette.frame.selected_status = Some(7);
     let layout = palette.layout(Viewport { rows: 9, ..surface });
     assert!(layout
         .result_rows
@@ -246,7 +247,7 @@ fn overflow_footer_excludes_headings_and_provider_statuses() {
 #[test]
 fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
     let mut palette = overflow_palette(20);
-    palette.description = "Detail  \n".repeat(20);
+    palette.frame.description = "Detail  \n".repeat(20);
     let surface = Viewport {
         cols: 110,
         rows: 20,
@@ -267,7 +268,7 @@ fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
         ..surface
     });
     assert!(footer(&palette, &narrower).contains("↑ 0 above"));
-    palette.busy = true;
+    palette.frame.busy = true;
     assert!(footer(&palette, &layout).contains("Working…  Esc Cancel"));
     assert!(!footer(&palette, &layout).contains("above"));
     palette.set_error("Validation error".into());
@@ -299,8 +300,8 @@ fn overflow_footer_is_absent_without_a_footer_and_in_forms_and_text_readers() {
     let layout = palette.layout(surface);
     assert_eq!(layout.result_overflow, None);
     assert!(!footer(&palette, &layout).contains("above"));
-    palette.form = None;
-    palette.text = Some("Text  \n".repeat(40));
+    palette.frame.form = None;
+    palette.frame.text = Some("Text  \n".repeat(40));
     let layout = palette.layout(surface);
     assert_eq!(layout.result_overflow, None);
     assert!(!footer(&palette, &layout).contains("above"));
@@ -337,8 +338,8 @@ fn picker_headings_remain_visible_with_no_matches() {
             );
         }
         key(&mut palette, BareKey::Esc);
-        assert!(palette.picker.is_none());
-        assert_eq!(palette.input.get_text(), "");
+        assert!(palette.frame.picker.is_none());
+        assert_eq!(palette.frame.input.get_text(), "");
     }
 }
 
@@ -363,8 +364,8 @@ fn grouped_results_preserve_order_and_share_scrolled_click_geometry() {
         rows: 24,
         ..Default::default()
     };
-    for selected in 0..palette.matches.len() {
-        assert_eq!(palette.selected, selected);
+    for selected in 0..palette.frame.matches.len() {
+        assert_eq!(palette.frame.selected, selected);
         let layout = palette.layout(surface);
         let lines = rendered_lines(&palette, &layout);
         let mut parent = None;
@@ -382,12 +383,12 @@ fn grouped_results_preserve_order_and_share_scrolled_click_geometry() {
                         &layout,
                         Position::new((layout.options_y + row) as i32, layout.rect.x as u16 + 2),
                     );
-                    assert_eq!(palette.selected, selected);
+                    assert_eq!(palette.frame.selected, selected);
                 },
                 ResultRow::Status(_, _) => panic!("native entries have no plugin status"),
                 ResultRow::Divider => panic!("non-agent entries have no divider"),
                 ResultRow::Entry(index, _) => {
-                    let kind = palette.entries[palette.matches[*index]].kind;
+                    let kind = palette.frame.entries[palette.frame.matches[*index]].kind;
                     if let Some(label) = kind.parent_label() {
                         assert_eq!(parent, Some(label));
                     } else {
@@ -407,11 +408,15 @@ fn grouped_results_preserve_order_and_share_scrolled_click_geometry() {
                 );
                 assert_eq!(
                     palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-                    Outcome::Activate(palette.entries[palette.matches[*index]].id.clone())
+                    Outcome::Activate(
+                        palette.frame.entries[palette.frame.matches[*index]]
+                            .id
+                            .clone()
+                    )
                 );
             }
         }
-        palette.selected = selected;
+        palette.frame.selected = selected;
         key(&mut palette, BareKey::Down);
     }
 }
@@ -419,7 +424,7 @@ fn grouped_results_preserve_order_and_share_scrolled_click_geometry() {
 #[test]
 fn headings_fit_small_surfaces_and_keep_the_selected_result_visible() {
     let mut palette = palette();
-    palette.selected = 2;
+    palette.frame.selected = 2;
     for picker in [None, Some(EntryKind::Pane)] {
         if let Some(kind) = picker {
             palette.open_picker(kind);
@@ -439,7 +444,7 @@ fn headings_fit_small_surfaces_and_keep_the_selected_result_visible() {
                 }
                 if layout.options_rows > 0 {
                     assert!(layout.result_rows.iter().any(
-                        |row| matches!(row, ResultRow::Entry(index, _) if *index == palette.selected)
+                        |row| matches!(row, ResultRow::Entry(index, _) if *index == palette.frame.selected)
                     ));
                 }
                 if let Some((x, y)) = palette.cursor(&layout) {
@@ -460,13 +465,13 @@ fn fuzzy_ranking_aliases_unicode_and_empty_queries() {
         palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
         Outcome::Activate("new".into())
     );
-    palette.input.set_text("console".into());
+    palette.frame.input.set_text("console".into());
     palette.rematch();
     assert_eq!(ids(&palette), ["pane"]);
-    palette.input.set_text("日語".into());
+    palette.frame.input.set_text("日語".into());
     palette.rematch();
     assert_eq!(ids(&palette), ["pane"]);
-    palette.input.set_text("unmatched".into());
+    palette.frame.input.set_text("unmatched".into());
     palette.rematch();
     assert!(ids(&palette).is_empty());
     key(&mut palette, BareKey::Enter);
@@ -475,7 +480,7 @@ fn fuzzy_ranking_aliases_unicode_and_empty_queries() {
         entry("exact", "np", EntryKind::Command),
         entry("tie", "np", EntryKind::Command),
     ]);
-    palette.input.set_text("np".into());
+    palette.frame.input.set_text("np".into());
     palette.rematch();
     assert_eq!(ids(&palette), ["exact", "tie", "gap"]);
 }
@@ -502,7 +507,7 @@ fn agent_search_prioritizes_exact_projects_and_worktrees_over_fuzzy_scores() {
             let mut entry = entry(id, title, EntryKind::Agent);
             entry.aliases = vec![format!("{project} {directory}")];
             entries.push(entry);
-            palette.agent_metadata.insert(
+            palette.frame.agent_metadata.insert(
                 id.into(),
                 std::collections::BTreeMap::from([
                     ("project".into(), project.into()),
@@ -515,7 +520,7 @@ fn agent_search_prioritizes_exact_projects_and_worktrees_over_fuzzy_scores() {
             ("branch", "yinz", "swamp"),
             ("display-project", "swamp", "feature"),
         ] {
-            palette.agent_presentations.insert(
+            palette.frame.agent_presentations.insert(
                 id.into(),
                 AgentPresentation {
                     project: project.into(),
@@ -533,7 +538,7 @@ fn agent_search_prioritizes_exact_projects_and_worktrees_over_fuzzy_scores() {
             );
         }
         palette.set_entries(entries);
-        palette.picker = picker;
+        palette.frame.picker = picker;
         for query in ["swamp", " SwAmP ", "swamp state:idle"] {
             palette.set_query(query.into());
             let found = ids(&palette);
@@ -576,9 +581,9 @@ fn picker_restores_search_and_updates_preserve_stable_selection() {
     assert_eq!(ids(&palette), ["pane"]);
     palette.insert_text("console");
     key(&mut palette, BareKey::Esc);
-    assert_eq!(palette.input.get_text(), "new");
+    assert_eq!(palette.frame.input.get_text(), "new");
     assert_eq!(palette.selected_entry().unwrap().id, "tab");
-    let mut entries = palette.entries.clone();
+    let mut entries = palette.frame.entries.clone();
     entries.insert(0, entry("first", "New first", EntryKind::Command));
     palette.set_entries(entries);
     assert_eq!(palette.selected_entry().unwrap().id, "tab");
@@ -628,17 +633,17 @@ fn clearing_searches_preserves_forms_and_navigation_without_restoring_old_querie
     assert_eq!(palette.query(), "");
     assert_eq!(ids(&palette), ["first", "second"]);
     assert_eq!(palette.selected_entry().unwrap().id, "first");
-    assert!(!palette.selection_explicit);
+    assert!(!palette.frame.selection_explicit);
     key(&mut palette, BareKey::Esc);
-    assert_eq!(palette.view, 1);
+    assert_eq!(palette.frame.view, 1);
     assert_eq!(palette.query(), "");
     assert_eq!(
         palette.form_values(),
         Some(("submit", vec!["retained".into(), "Floating".into()]))
     );
-    assert_eq!(palette.form.as_ref().unwrap().selected, 1);
+    assert_eq!(palette.frame.form.as_ref().unwrap().selected, 1);
     key(&mut palette, BareKey::Esc);
-    assert_eq!(palette.view, 0);
+    assert_eq!(palette.frame.view, 0);
     assert_eq!(palette.query(), "");
     assert_eq!(ids(&palette), ["new", "tab"]);
     assert_eq!(palette.selected_entry().unwrap().id, "new");
@@ -649,8 +654,8 @@ fn clearing_searches_preserves_forms_and_navigation_without_restoring_old_querie
     assert!(palette.is_root());
     assert_eq!(palette.query(), "");
     assert_eq!(ids(&palette), ["new", "tab", "pane"]);
-    assert_eq!(palette.selected, 0);
-    assert!(!palette.selection_explicit);
+    assert_eq!(palette.frame.selected, 0);
+    assert!(!palette.frame.selection_explicit);
 }
 
 #[test]
@@ -695,11 +700,11 @@ fn forms_edit_navigate_preserve_search_and_only_submit_from_button() {
         palette.handle_key(KeyWithModifier::new(BareKey::Tab).with_shift_modifier()),
         Outcome::None
     );
-    assert_eq!(palette.form.as_ref().unwrap().selected, 1);
+    assert_eq!(palette.frame.form.as_ref().unwrap().selected, 1);
     key(&mut palette, BareKey::Up);
-    assert_eq!(palette.form.as_ref().unwrap().selected, 0);
+    assert_eq!(palette.frame.form.as_ref().unwrap().selected, 0);
     key(&mut palette, BareKey::Esc);
-    assert_eq!(palette.input.get_text(), "new");
+    assert_eq!(palette.frame.input.get_text(), "new");
 }
 
 #[test]
@@ -724,7 +729,7 @@ fn confirmation_defaults_to_cancel_and_requires_explicit_selection() {
             );
         } else {
             key(&mut palette, BareKey::Enter);
-            assert!(palette.form.is_none());
+            assert!(palette.frame.form.is_none());
         }
     }
 }
@@ -756,15 +761,15 @@ fn clicking_uses_scrolled_geometry() {
 fn editor_keys_unicode_and_paste() {
     let mut palette = CommandPalette::default();
     palette.insert_text("日本\n\ttext\u{2003}more\x1b");
-    assert_eq!(palette.input.get_text(), "日本  text more");
+    assert_eq!(palette.frame.input.get_text(), "日本  text more");
     palette.handle_key(KeyWithModifier::new(BareKey::Char('w')).with_ctrl_modifier());
-    assert_eq!(palette.input.get_text(), "日本  text ");
+    assert_eq!(palette.frame.input.get_text(), "日本  text ");
     key(&mut palette, BareKey::Home);
     key(&mut palette, BareKey::Right);
     key(&mut palette, BareKey::Delete);
-    assert_eq!(palette.input.get_text(), "日  text ");
+    assert_eq!(palette.frame.input.get_text(), "日  text ");
     key(&mut palette, BareKey::Char('界'));
-    assert_eq!(palette.input.get_text(), "日界  text ");
+    assert_eq!(palette.frame.input.get_text(), "日界  text ");
     let layout = palette.layout(Viewport {
         cols: 80,
         rows: 24,
@@ -772,7 +777,7 @@ fn editor_keys_unicode_and_paste() {
     });
     assert_eq!(palette.cursor(&layout), Some((10, 3)));
     palette.handle_key(KeyWithModifier::new(BareKey::Char('n')).with_alt_modifier());
-    assert_eq!(palette.input.get_text(), "日界  text ");
+    assert_eq!(palette.frame.input.get_text(), "日界  text ");
 }
 
 #[test]
@@ -821,6 +826,7 @@ fn compact_root_ignores_activation_until_navigation_reveals_results() {
 fn compact_root_ignores_agent_focus_until_results_are_visible() {
     let mut palette = CommandPalette::default();
     palette
+        .frame
         .agent_metadata
         .insert("agent".into(), Default::default());
     palette.set_entries(vec![entry("agent", "Agent", EntryKind::Agent)]);
@@ -952,7 +958,7 @@ fn expanded_palettes_with_three_rows_keep_selected_results_visible() {
     ] {
         let mut palette = palette();
         prepare(&mut palette);
-        for _ in 0..palette.matches.len() {
+        for _ in 0..palette.frame.matches.len() {
             let layout = palette.layout(Viewport {
                 cols: 80,
                 rows: 5,
@@ -1054,8 +1060,8 @@ fn control_navigation_matches_arrows_in_results_and_forms() {
         (previous.clone(), 1),
     ] {
         assert_eq!(palette.handle_key(key), Outcome::None);
-        assert_eq!(palette.selected, selected);
-        assert_eq!(palette.input.get_text(), "");
+        assert_eq!(palette.frame.selected, selected);
+        assert_eq!(palette.frame.input.get_text(), "");
     }
     palette.open_form(Form::new(
         "form".into(),
@@ -1065,11 +1071,11 @@ fn control_navigation_matches_arrows_in_results_and_forms() {
         false,
     ));
     palette.handle_key(next);
-    assert_eq!(palette.form.as_ref().unwrap().selected, 1);
+    assert_eq!(palette.frame.form.as_ref().unwrap().selected, 1);
     palette.handle_key(previous);
-    assert_eq!(palette.form.as_ref().unwrap().selected, 0);
+    assert_eq!(palette.frame.form.as_ref().unwrap().selected, 0);
     assert_eq!(
-        palette.form.as_ref().unwrap().fields[0].text_value(),
+        palette.frame.form.as_ref().unwrap().fields[0].text_value(),
         "original"
     );
 }
@@ -1102,7 +1108,7 @@ fn shortcuts_remain_visible_beside_long_unicode_labels() {
 fn shortcuts_are_subtle_on_selected_and_unselected_rows() {
     let mut palette = palette();
     palette.set_query(" ".into());
-    for entry in &mut palette.entries {
+    for entry in &mut palette.frame.entries {
         entry.shortcut = "Ctrl n".into();
     }
     for rows in [3, 24] {
@@ -1137,7 +1143,7 @@ fn shortcuts_are_subtle_on_selected_and_unselected_rows() {
 fn semantic_spaces_have_a_background_but_alignment_padding_does_not() {
     let mut palette = palette();
     palette.set_query(" ".into());
-    for entry in &mut palette.entries {
+    for entry in &mut palette.frame.entries {
         entry.shortcut = "Ctrl n".into();
         entry.description = "界".repeat(80);
     }
@@ -1219,8 +1225,8 @@ fn session_picker_groups_search_results_and_keeps_selection_on_refresh() {
         rows: 24,
         ..Default::default()
     };
-    for selected in 0..palette.matches.len() {
-        palette.selected = selected;
+    for selected in 0..palette.frame.matches.len() {
+        palette.frame.selected = selected;
         let layout = palette.layout(surface);
         let lines = rendered_lines(&palette, &layout);
         let mut group = None;
@@ -1233,16 +1239,17 @@ fn session_picker_groups_search_results_and_keeps_selection_on_refresh() {
                         &layout,
                         Position::new((layout.options_y + row) as i32, layout.rect.x as u16 + 2),
                     );
-                    assert_eq!(palette.selected, selected);
+                    assert_eq!(palette.frame.selected, selected);
                 },
                 ResultRow::Status(_, _) => panic!("native entries have no plugin status"),
                 ResultRow::Entry(index, _) => {
-                    let expected =
-                        if palette.entries[palette.matches[*index]].kind == EntryKind::Session {
-                            "Live sessions"
-                        } else {
-                            "Exited sessions"
-                        };
+                    let expected = if palette.frame.entries[palette.frame.matches[*index]].kind
+                        == EntryKind::Session
+                    {
+                        "Live sessions"
+                    } else {
+                        "Exited sessions"
+                    };
                     assert_eq!(group, Some(expected));
                     palette.click(
                         &layout,
@@ -1250,16 +1257,20 @@ fn session_picker_groups_search_results_and_keeps_selection_on_refresh() {
                     );
                     assert_eq!(
                         palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-                        Outcome::Activate(palette.entries[palette.matches[*index]].id.clone())
+                        Outcome::Activate(
+                            palette.frame.entries[palette.frame.matches[*index]]
+                                .id
+                                .clone()
+                        )
                     );
-                    palette.selected = selected;
+                    palette.frame.selected = selected;
                 },
                 ResultRow::Divider => panic!("session entries have no divider"),
             }
         }
     }
     let selected = palette.selected_entry().unwrap().id.clone();
-    let mut entries = palette.entries.clone();
+    let mut entries = palette.frame.entries.clone();
     entries.reverse();
     for entry in &mut entries {
         entry.description = "updated age".into();
@@ -1283,7 +1294,7 @@ fn project_picker_restores_search_and_clips_unicode_in_every_view() {
     palette.current_project = Some(name.clone());
     let mut project = entry("project", &name, EntryKind::Project);
     project.description = "Current".into();
-    let mut entries = palette.native_entries.clone();
+    let mut entries = palette.frame.native_entries.clone();
     entries.push(project);
     palette.set_entries(entries);
     palette.insert_text("New");
@@ -1307,11 +1318,11 @@ fn project_picker_restores_search_and_clips_unicode_in_every_view() {
         assert!(unicode_width::UnicodeWidthStr::width(line.as_str()) <= 80);
     }
     key(&mut palette, BareKey::Esc);
-    assert_eq!(palette.input.get_text(), "New");
+    assert_eq!(palette.frame.input.get_text(), "New");
     assert_eq!(palette.selected_entry().unwrap().id, selected);
     palette.open_picker(EntryKind::Project);
     assert_eq!(palette.back(), Outcome::None);
-    assert_eq!(palette.input.get_text(), "New");
+    assert_eq!(palette.frame.input.get_text(), "New");
     palette.open_form(Form::new("form".into(), "Form".into(), vec![], "OK", false));
     assert!(rendered_lines(&palette, &palette.layout(surface))[0].contains("Project: 日本"));
     palette.back();
@@ -1404,7 +1415,7 @@ fn provider_statuses_are_reachable_and_never_activate_entries() {
                 (1, &previous),
                 (0, &previous),
             ] {
-                assert_eq!(palette.selected_status, Some(section));
+                assert_eq!(palette.frame.selected_status, Some(section));
                 assert!(palette.selected_entry().is_none());
                 assert_eq!(
                     palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
@@ -1442,9 +1453,9 @@ fn provider_statuses_are_reachable_and_never_activate_entries() {
                 assert_eq!(palette.handle_key(key.clone()), Outcome::None);
             }
             if entry_count == 0 {
-                assert_eq!(palette.selected_status, Some(0));
+                assert_eq!(palette.frame.selected_status, Some(0));
             } else {
-                assert_eq!(palette.selected_status, None);
+                assert_eq!(palette.frame.selected_status, None);
                 assert_eq!(
                     palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
                     Outcome::Activate((entry_count - 1).to_string())
@@ -1479,11 +1490,11 @@ fn provider_status_focus_shares_mouse_geometry_and_survives_view_history() {
     key(&mut palette, BareKey::Down);
     assert_eq!(palette.selected_entry().unwrap().id, "first");
     key(&mut palette, BareKey::Down);
-    assert_eq!(palette.selected_status, Some(0));
+    assert_eq!(palette.frame.selected_status, Some(0));
     key(&mut palette, BareKey::Down);
     assert_eq!(palette.selected_entry().unwrap().id, "second");
     key(&mut palette, BareKey::Down);
-    assert_eq!(palette.selected_status, Some(1));
+    assert_eq!(palette.frame.selected_status, Some(1));
     let layout = palette.layout(surface);
     for (row, result) in layout.result_rows.iter().enumerate() {
         palette.click(
@@ -1494,45 +1505,49 @@ fn provider_status_focus_shares_mouse_geometry_and_survives_view_history() {
             ResultRow::Entry(index, _) => {
                 assert_eq!(
                     palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-                    Outcome::Activate(palette.entries[palette.matches[*index]].id.clone())
+                    Outcome::Activate(
+                        palette.frame.entries[palette.frame.matches[*index]]
+                            .id
+                            .clone()
+                    )
                 );
             },
             ResultRow::Status(section, _) => {
-                assert_eq!(palette.selected_status, Some(*section));
+                assert_eq!(palette.frame.selected_status, Some(*section));
                 key(&mut palette, BareKey::Enter);
             },
             ResultRow::Heading(_) | ResultRow::Divider => {},
         }
     }
-    assert_eq!(palette.selected_status, Some(1));
-    palette.set_sections(palette.sections.clone());
-    assert_eq!(palette.selected_status, Some(1));
+    assert_eq!(palette.frame.selected_status, Some(1));
+    palette.set_sections(palette.frame.sections.clone());
+    assert_eq!(palette.frame.selected_status, Some(1));
     palette.push_view(1, "Nested".into());
     palette.back();
-    assert_eq!(palette.selected_status, Some(1));
+    assert_eq!(palette.frame.selected_status, Some(1));
     key(&mut palette, BareKey::Enter);
 
-    let mut sections = palette.sections.clone();
+    let mut sections = palette.frame.sections.clone();
     sections[0]
         .entries
         .insert(0, entry("inserted", "Inserted", EntryKind::Plugin));
     sections[1].status = None;
     palette.set_sections(sections);
-    assert_eq!(palette.selected_status, None);
+    assert_eq!(palette.frame.selected_status, None);
     assert_eq!(palette.selected_entry().unwrap().id, "second");
     key(&mut palette, BareKey::Up);
-    assert_eq!(palette.selected_status, Some(0));
+    assert_eq!(palette.frame.selected_status, Some(0));
     palette.insert_text("Second");
-    assert_eq!(palette.selected_status, None);
+    assert_eq!(palette.frame.selected_status, None);
     assert_eq!(palette.selected_entry().unwrap().id, "second");
     key(&mut palette, BareKey::Down);
     assert_eq!(palette.selected_entry().unwrap().id, "inserted");
     key(&mut palette, BareKey::Down);
     assert_eq!(palette.selected_entry().unwrap().id, "first");
     key(&mut palette, BareKey::Down);
-    assert_eq!(palette.selected_status, Some(0));
+    assert_eq!(palette.frame.selected_status, Some(0));
     palette.open_picker(EntryKind::Pane);
-    assert_eq!(palette.selected_status, None);
+    assert_eq!(palette.frame.selected_status, None);
     key(&mut palette, BareKey::Enter);
 }
 
@@ -1549,7 +1564,7 @@ fn plugin_form_history_busy_and_text_scroll() {
     ));
     palette.insert_text("retained");
     key(&mut palette, BareKey::Tab);
-    palette.busy = true;
+    palette.frame.busy = true;
     assert_eq!(
         palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
         Outcome::None
@@ -1559,7 +1574,7 @@ fn plugin_form_history_busy_and_text_scroll() {
         palette.handle_key(KeyWithModifier::new(BareKey::Esc)),
         Outcome::Cancel
     );
-    palette.busy = false;
+    palette.frame.busy = false;
     palette.push_view(2, "Output".into());
     palette.open_text((0..50).map(|i| format!("Row {i}\n")).collect());
     let surface = Viewport {
@@ -1578,9 +1593,9 @@ fn plugin_form_history_busy_and_text_scroll() {
         .iter()
         .any(|s| s.contains("Row 49")));
     key(&mut palette, BareKey::Up);
-    assert!(palette.text_offset < 50);
+    assert!(palette.frame.text_offset < 50);
     key(&mut palette, BareKey::Home);
-    assert_eq!(palette.text_offset, 0);
+    assert_eq!(palette.frame.text_offset, 0);
     palette.back();
     assert_eq!(
         palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
@@ -1594,15 +1609,15 @@ fn plugin_form_history_busy_and_text_scroll() {
 #[test]
 fn root_discovery_dismisses_but_nested_discovery_and_execution_cancel() {
     let mut palette = palette();
-    palette.pending = true;
+    palette.frame.pending = true;
     assert_eq!(palette.back(), Outcome::Dismiss);
-    palette.busy = true;
+    palette.frame.busy = true;
     assert_eq!(palette.back(), Outcome::Cancel);
-    palette.busy = false;
+    palette.frame.busy = false;
     palette.push_view(1, "Nested".into());
-    palette.pending = true;
+    palette.frame.pending = true;
     assert_eq!(palette.back(), Outcome::Cancel);
-    palette.pending = false;
+    palette.frame.pending = false;
     assert_eq!(palette.back(), Outcome::None);
     assert!(palette.is_root());
 }
@@ -1654,19 +1669,22 @@ fn nested_warp_pickers_restore_search_selection_and_hide_destinations_at_root() 
 #[test]
 fn live_agent_filters_refresh_selection_and_control_enter() {
     let mut palette = CommandPalette {
-        agent_metadata: std::collections::BTreeMap::from([
-            (
-                "one".into(),
-                std::collections::BTreeMap::from([
-                    ("state".into(), "idle".into()),
-                    ("directory".into(), "/work/café space".into()),
-                ]),
-            ),
-            (
-                "two".into(),
-                std::collections::BTreeMap::from([("state".into(), "busy".into())]),
-            ),
-        ]),
+        frame: PaletteFrame {
+            agent_metadata: std::collections::BTreeMap::from([
+                (
+                    "one".into(),
+                    std::collections::BTreeMap::from([
+                        ("state".into(), "idle".into()),
+                        ("directory".into(), "/work/café space".into()),
+                    ]),
+                ),
+                (
+                    "two".into(),
+                    std::collections::BTreeMap::from([("state".into(), "busy".into())]),
+                ),
+            ]),
+            ..Default::default()
+        },
         ..Default::default()
     };
     palette.set_entries(vec![
@@ -1680,7 +1698,7 @@ fn live_agent_filters_refresh_selection_and_control_enter() {
         Outcome::FocusAgent("one".into())
     );
     palette.push_view(99, "Agent info".into());
-    palette.metadata = Some((0..100).map(|n| format!("日本語 {n}\n")).collect());
+    palette.frame.metadata = Some((0..100).map(|n| format!("日本語 {n}\n")).collect());
     for cols in 0..15 {
         for rows in 0..15 {
             let layout = palette.layout(Viewport {
@@ -1698,6 +1716,7 @@ fn live_agent_filters_refresh_selection_and_control_enter() {
     assert_eq!(palette.query(), "state:idle directory:\"café space\"");
     assert_eq!(ids(&palette), ["one"]);
     palette
+        .frame
         .agent_metadata
         .get_mut("one")
         .unwrap()
@@ -1712,13 +1731,16 @@ fn live_agent_filters_refresh_selection_and_control_enter() {
 #[test]
 fn agent_info_empty_timeline_cannot_activate_resume() {
     let mut palette = CommandPalette {
-        metadata: Some("Archived run".into()),
+        frame: PaletteFrame {
+            metadata: Some("Archived run".into()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     palette.set_entries(vec![entry("resume", "Resume", EntryKind::Command)]);
     key(&mut palette, BareKey::Enter);
     key(&mut palette, BareKey::Tab);
-    assert_eq!(palette.metadata_focus, 1);
+    assert_eq!(palette.frame.metadata_focus, 1);
     for key_code in [
         BareKey::Up,
         BareKey::Down,
@@ -1729,7 +1751,7 @@ fn agent_info_empty_timeline_cannot_activate_resume() {
     ] {
         key(&mut palette, key_code);
         assert!(palette.selected_entry().is_none());
-        assert_eq!(palette.selected, palette.matches.len());
+        assert_eq!(palette.frame.selected, palette.frame.matches.len());
         assert!(!palette
             .result_rows(10)
             .iter()
@@ -1754,7 +1776,10 @@ fn agent_info_empty_timeline_cannot_activate_resume() {
 #[test]
 fn agent_info_refresh_and_mouse_selection_respect_regions() {
     let mut palette = CommandPalette {
-        metadata: Some("Archived run".into()),
+        frame: PaletteFrame {
+            metadata: Some("Archived run".into()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let sections = |events: &[&str]| {
@@ -1781,7 +1806,7 @@ fn agent_info_refresh_and_mouse_selection_respect_regions() {
     );
     palette.set_sections(sections(&[]));
     palette.set_query("another search".into());
-    assert_eq!(palette.metadata_focus, 1);
+    assert_eq!(palette.frame.metadata_focus, 1);
     assert!(palette.selected_entry().is_none());
     key(&mut palette, BareKey::Enter);
     palette.set_sections(sections(&["event:3"]));
@@ -1805,7 +1830,9 @@ fn agent_info_refresh_and_mouse_selection_respect_regions() {
             .result_rows
             .iter()
             .position(|row| match row {
-                ResultRow::Entry(index, _) => palette.entries[palette.matches[*index]].id == id,
+                ResultRow::Entry(index, _) => {
+                    palette.frame.entries[palette.frame.matches[*index]].id == id
+                },
                 _ => false,
             })
             .unwrap();
@@ -1813,7 +1840,7 @@ fn agent_info_refresh_and_mouse_selection_respect_regions() {
             &layout,
             Position::new((layout.options_y + row) as i32, layout.rect.x as u16 + 2),
         );
-        assert_eq!(palette.metadata_focus, focus);
+        assert_eq!(palette.frame.metadata_focus, focus);
         assert_eq!(
             palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
             Outcome::Activate(id.into())
@@ -1981,14 +2008,17 @@ fn plugin_palette_scores_interleave_with_native_and_preserve_ties_and_geometry()
                 }
             })
             .collect();
-        assert_eq!(indices, (0..palette.matches.len()).collect::<Vec<_>>());
+        assert_eq!(
+            indices,
+            (0..palette.frame.matches.len()).collect::<Vec<_>>()
+        );
         assert!(rows
             .iter()
             .any(|r| matches!(r, ResultRow::Status(1, status) if status == "Loading…")));
         for height in [8, 12, 24] {
-            for selected in 0..palette.matches.len() {
-                palette.selected = selected;
-                palette.selected_status = None;
+            for selected in 0..palette.frame.matches.len() {
+                palette.frame.selected = selected;
+                palette.frame.selected_status = None;
                 let layout = palette.layout(Viewport {
                     cols: 80,
                     rows: height,
@@ -2003,10 +2033,14 @@ fn plugin_palette_scores_interleave_with_native_and_preserve_ties_and_geometry()
                     match result {
                         ResultRow::Heading(title) => heading = Some(title.as_str()),
                         ResultRow::Entry(index, _) => {
-                            if let Some(section) = palette.entry_sections[palette.matches[*index]]
+                            if let Some(section) =
+                                palette.frame.entry_sections[palette.frame.matches[*index]]
                                 && layout.result_rows.len() > 1
                             {
-                                assert_eq!(heading, Some(palette.sections[section].title.as_str()));
+                                assert_eq!(
+                                    heading,
+                                    Some(palette.frame.sections[section].title.as_str())
+                                );
                             }
                             palette.click(
                                 &layout,
@@ -2018,20 +2052,22 @@ fn plugin_palette_scores_interleave_with_native_and_preserve_ties_and_geometry()
                             assert_eq!(
                                 palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
                                 Outcome::Activate(
-                                    palette.entries[palette.matches[*index]].id.clone()
+                                    palette.frame.entries[palette.frame.matches[*index]]
+                                        .id
+                                        .clone()
                                 )
                             );
                         },
                         _ => (),
                     }
                 }
-                palette.selected = selected;
-                palette.selected_status = None;
+                palette.frame.selected = selected;
+                palette.frame.selected_status = None;
                 key(&mut palette, BareKey::Down);
             }
         }
         palette.select_id("a-high");
-        let mut sections = palette.sections.clone();
+        let mut sections = palette.frame.sections.clone();
         sections[2]
             .entries
             .push(entry("dynamic-new", "New result", EntryKind::Plugin));
@@ -2184,7 +2220,7 @@ fn wrapped_results_share_selection_clicks_and_scroll_geometry() {
                 ..Default::default()
             };
             for selected in 0..5 {
-                palette.selected = selected;
+                palette.frame.selected = selected;
                 let layout = palette.layout(surface);
                 assert!(layout.result_rows.len() <= layout.options_rows);
                 if layout.options_rows == 0 {
@@ -2238,7 +2274,7 @@ fn wrapped_results_share_selection_clicks_and_scroll_geometry() {
                             &layout,
                             Position::new(y as i32, (layout.rect.x + layout.border) as u16),
                         );
-                        assert_eq!(palette.selected, *index);
+                        assert_eq!(palette.frame.selected, *index);
                         assert_eq!(
                             palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
                             Outcome::Activate(index.to_string())
@@ -2270,21 +2306,21 @@ fn page_navigation_counts_wrapped_rows() {
     let layout = palette.layout(surface);
     assert_eq!(layout.options_rows, 4);
     key(&mut palette, BareKey::Down);
-    assert_eq!(palette.selected, 1);
+    assert_eq!(palette.frame.selected, 1);
     key(&mut palette, BareKey::Up);
-    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.frame.selected, 0);
     key(&mut palette, BareKey::PageDown);
-    assert_eq!(palette.selected, 1);
+    assert_eq!(palette.frame.selected, 1);
     key(&mut palette, BareKey::PageUp);
-    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.frame.selected, 0);
     key(&mut palette, BareKey::PageUp);
-    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.frame.selected, 0);
     key(&mut palette, BareKey::PageDown);
-    assert_eq!(palette.selected, 1);
+    assert_eq!(palette.frame.selected, 1);
     key(&mut palette, BareKey::PageDown);
-    assert_eq!(palette.selected, 2);
+    assert_eq!(palette.frame.selected, 2);
     key(&mut palette, BareKey::PageUp);
-    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.frame.selected, 0);
 }
 
 #[test]
@@ -2307,6 +2343,7 @@ fn all_result_kinds_wrap_in_root_and_picker_views() {
         let mut palette = CommandPalette::default();
         palette.set_query(" ".into());
         palette
+            .frame
             .agent_metadata
             .insert("result".into(), Default::default());
         let result = entry(
@@ -2326,14 +2363,14 @@ fn all_result_kinds_wrap_in_root_and_picker_views() {
         }
         for picker in [None, Some(kind)] {
             if kind == EntryKind::Plugin && picker.is_some() {
-                let sections = palette.sections.clone();
+                let sections = palette.frame.sections.clone();
                 palette.push_view(1, "Provider".into());
                 palette.set_sections(sections);
             } else {
-                palette.picker = picker;
+                palette.frame.picker = picker;
                 palette.rematch();
             }
-            if palette.matches.is_empty() {
+            if palette.frame.matches.is_empty() {
                 assert!(picker.is_none(), "{kind:?}");
                 continue;
             }
@@ -2406,7 +2443,7 @@ fn wrapped_shortcuts_and_descriptions_share_the_available_columns() {
     assert!(lines[first + 1].contains("    charlie delt…"));
     assert!(!lines[first + 1].contains("Ctrl n"));
     assert!(!lines.iter().any(|line| line.contains("body snippet")));
-    palette.entries[0].label = "Alpha bravo charlie".into();
+    palette.frame.entries[0].label = "Alpha bravo charlie".into();
     assert_eq!(
         texts(&palette.entry_lines(0, 24, 2)),
         vec!["Alpha bravo", "  charlie — body snippet"]
@@ -2436,7 +2473,7 @@ fn page_navigation_moves_past_two_line_results_without_a_section_heading() {
     assert_eq!(palette.layout(surface).options_rows, 2);
     for selected in [1, 2] {
         key(&mut palette, BareKey::PageDown);
-        assert_eq!(palette.selected, selected);
+        assert_eq!(palette.frame.selected, selected);
         let layout = palette.layout(surface);
         assert_eq!(layout.result_rows.len(), 2);
         assert!(layout
@@ -2445,13 +2482,16 @@ fn page_navigation_moves_past_two_line_results_without_a_section_heading() {
             .all(|row| palette.row_selected(row)));
     }
     key(&mut palette, BareKey::PageUp);
-    assert_eq!(palette.selected, 1);
+    assert_eq!(palette.frame.selected, 1);
 }
 
 #[test]
 fn wrapped_history_pages_stay_in_the_focused_region() {
     let mut palette = CommandPalette {
-        metadata: Some("Run history".into()),
+        frame: PaletteFrame {
+            metadata: Some("Run history".into()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     palette.set_sections(vec![PluginSection {
@@ -2546,7 +2586,7 @@ fn late_results_select_best_until_navigation_and_reset_on_query_change() {
         key(&mut palette, BareKey::Down);
         let chosen = palette.selected_entry().unwrap().id.clone();
         key(&mut palette, BareKey::Left);
-        let mut updated = palette.sections.clone();
+        let mut updated = palette.frame.sections.clone();
         updated[0].status = Some("updated".into());
         palette.set_sections(updated);
         assert_eq!(palette.selected_entry().unwrap().id, chosen);
@@ -2579,7 +2619,7 @@ fn late_results_restore_intent_and_resume_automatic_selection_after_removal() {
                 palette.push_view(1, "Nested".into());
             }
             palette.back();
-            let mut entries = palette.native_entries.clone();
+            let mut entries = palette.frame.native_entries.clone();
             entries.insert(0, entry("best", "new", EntryKind::Command));
             palette.set_entries(entries.clone());
             assert_eq!(
@@ -2613,11 +2653,11 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
     ));
     palette.insert_text("one\ntwo\tthree");
     assert_eq!(
-        palette.form.as_ref().unwrap().fields[0].text_value(),
+        palette.frame.form.as_ref().unwrap().fields[0].text_value(),
         "one\ntwo\tthree"
     );
     palette.handle_key(KeyWithModifier::new(BareKey::Enter).with_shift_modifier());
-    assert!(palette.form.as_ref().unwrap().fields[0]
+    assert!(palette.frame.form.as_ref().unwrap().fields[0]
         .text_value()
         .ends_with('\n'));
     let mut field = Field::text("Key", "");
@@ -2637,7 +2677,7 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
         palette.handle_key(KeyWithModifier::new(BareKey::Esc)),
         Outcome::None
     );
-    assert!(!palette.form.as_ref().unwrap().fields[0]
+    assert!(!palette.frame.form.as_ref().unwrap().fields[0]
         .text_value()
         .is_empty());
     let mut field = Field::text("Opacity", "101");
@@ -2659,7 +2699,7 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
         palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
         Outcome::None
     );
-    assert!(palette.error.as_ref().unwrap().contains("Opacity"));
+    assert!(palette.frame.error.as_ref().unwrap().contains("Opacity"));
 }
 
 #[test]
@@ -2684,9 +2724,9 @@ fn configuration_forms_keep_the_cursor_when_help_is_visible() {
             rows: 24,
             ..Default::default()
         };
-        assert!(palette.metadata.is_some());
+        assert!(palette.frame.metadata.is_some());
         assert!(palette.cursor(&palette.layout(surface)).is_some(), "{kind}");
-        palette.form = None;
+        palette.frame.form = None;
         assert!(palette.cursor(&palette.layout(surface)).is_none());
     }
 }
@@ -2697,7 +2737,8 @@ fn view_descriptions_wrap_without_changing_list_navigation_or_leaking_on_back() 
         for cols in [32, 80] {
             let mut palette = palette();
             palette.push_view(1, "Settings".into());
-            palette.description = "Choose which corner of the screen shows notifications.".into();
+            palette.frame.description =
+                "Choose which corner of the screen shows notifications.".into();
             if form {
                 let mut number = Field::text("Timeout", "10");
                 number.input_options = Some(yinz_types::command_palette::InputOptions {
@@ -2724,7 +2765,7 @@ fn view_descriptions_wrap_without_changing_list_navigation_or_leaking_on_back() 
                 palette.insert_text("Edit");
             }
             assert!(
-                palette.metadata.is_none(),
+                palette.frame.metadata.is_none(),
                 "empty input help needs no details area"
             );
             let layout = palette.layout(Viewport {
@@ -2750,11 +2791,11 @@ fn view_descriptions_wrap_without_changing_list_navigation_or_leaking_on_back() 
                 ));
             }
             palette.push_view(2, "Next".into());
-            assert!(palette.description.is_empty());
+            assert!(palette.frame.description.is_empty());
             key(&mut palette, BareKey::Esc);
-            assert!(palette.description.starts_with("Choose which corner"));
+            assert!(palette.frame.description.starts_with("Choose which corner"));
             key(&mut palette, BareKey::Esc);
-            assert!(palette.description.is_empty());
+            assert!(palette.frame.description.is_empty());
         }
     }
 }
@@ -2764,7 +2805,7 @@ fn overflowing_view_descriptions_scroll_without_changing_actions_or_forms() {
     for form in [false, true] {
         let mut palette = palette();
         palette.push_view(1, "Clipboard access".into());
-        palette.description = "Allow any pane program, including remote programs, to read the clipboard through OSC 52 without asking.".into();
+        palette.frame.description = "Allow any pane program, including remote programs, to read the clipboard through OSC 52 without asking.".into();
         if form {
             palette.open_form(Form::new(
                 "edit".into(),
@@ -2810,19 +2851,19 @@ fn overflowing_view_descriptions_scroll_without_changing_actions_or_forms() {
                 assert!(text.contains("Alt+PgUp/Dn Desc 2–4/4"));
             } else {
                 assert!(text.contains("↑ 0 above · ↓ 1 below · Alt+"));
-                assert_eq!(palette.description_offset.get(), 1);
+                assert_eq!(palette.frame.description_offset.get(), 1);
             }
             assert!(layout.options_rows > 0);
         }
         if form {
             assert_eq!(palette.form_values().unwrap().1, ["unchanged"]);
-            assert_eq!(palette.form.as_ref().unwrap().selected, 0);
+            assert_eq!(palette.frame.form.as_ref().unwrap().selected, 0);
         } else {
             assert_eq!(palette.selected_entry().unwrap().id, "edit");
         }
 
         palette.push_view(2, "Next".into());
-        assert_eq!(palette.description_offset.get(), 0);
+        assert_eq!(palette.frame.description_offset.get(), 0);
         key(&mut palette, BareKey::Esc);
         assert!(rendered_lines(&palette, &palette.layout(surface))
             .join("\n")
@@ -2836,13 +2877,13 @@ fn overflowing_view_descriptions_scroll_without_changing_actions_or_forms() {
         }
         key(&mut palette, BareKey::Down);
         if form {
-            assert_eq!(palette.form.as_ref().unwrap().selected, 1);
+            assert_eq!(palette.frame.form.as_ref().unwrap().selected, 1);
         } else {
             assert_eq!(palette.selected_entry().unwrap().id, "reset");
         }
         key(&mut palette, BareKey::Esc);
-        assert!(palette.description.is_empty());
-        assert_eq!(palette.description_offset.get(), 0);
+        assert!(palette.frame.description.is_empty());
+        assert_eq!(palette.frame.description_offset.get(), 0);
     }
 }
 
@@ -2851,7 +2892,7 @@ fn short_surfaces_keep_controls_visible_with_descriptions() {
     for rows in [5, 6] {
         for form in [false, true] {
             let mut palette = palette();
-            palette.description = "Choose a value.".into();
+            palette.frame.description = "Choose a value.".into();
             let labels = if form {
                 palette.open_form(Form::new(
                     "edit".into(),
@@ -2887,7 +2928,7 @@ fn short_surfaces_keep_controls_visible_with_descriptions() {
 #[test]
 fn description_scrolling_clamps_on_resize_and_fits_short_surfaces() {
     let mut palette = palette();
-    palette.description = "one  \ntwo  \nthree  \nfour  \nfive".into();
+    palette.frame.description = "one  \ntwo  \nthree  \nfour  \nfive".into();
     for rows in 0..=10 {
         let surface = Viewport {
             x: 3,
@@ -2926,14 +2967,15 @@ fn description_scrolling_clamps_on_resize_and_fits_short_surfaces() {
         texts(&layout.description_lines),
         ["one", "two", "three", "four", "five"]
     );
-    assert_eq!(palette.description_offset.get(), 0);
+    assert_eq!(palette.frame.description_offset.get(), 0);
     assert!(!rendered_lines(&palette, &layout)
         .join("\n")
         .contains("Alt+PgUp/Dn"));
     palette.handle_key(KeyWithModifier::new(BareKey::PageDown).with_alt_modifier());
-    assert_eq!(palette.description_offset.get(), 0);
+    assert_eq!(palette.frame.description_offset.get(), 0);
 
-    palette.description = "A description that wraps across several lines at narrow widths.".into();
+    palette.frame.description =
+        "A description that wraps across several lines at narrow widths.".into();
     let narrow = Viewport {
         cols: 12,
         rows: 10,
@@ -2946,9 +2988,9 @@ fn description_scrolling_clamps_on_resize_and_fits_short_surfaces() {
     let layout = palette.layout(large);
     assert_eq!(
         texts(&layout.description_lines),
-        [palette.description.clone()]
+        [palette.frame.description.clone()]
     );
-    assert_eq!(palette.description_offset.get(), 0);
+    assert_eq!(palette.frame.description_offset.get(), 0);
 }
 
 #[test]
@@ -2964,8 +3006,8 @@ fn description_scrolling_preserves_metadata_navigation_and_message_priority() {
                 true,
             ));
         }
-        palette.description = (1..=12).map(|i| format!("Description {i}  \n")).collect();
-        palette.metadata = Some((1..=12).map(|i| format!("Detail {i}  \n")).collect());
+        palette.frame.description = (1..=12).map(|i| format!("Description {i}  \n")).collect();
+        palette.frame.metadata = Some((1..=12).map(|i| format!("Detail {i}  \n")).collect());
         let surface = Viewport {
             cols: 80,
             rows: 24,
@@ -2973,24 +3015,24 @@ fn description_scrolling_preserves_metadata_navigation_and_message_priority() {
         };
         palette.layout(surface);
         key(&mut palette, BareKey::PageDown);
-        let metadata_offset = palette.metadata_offset;
+        let metadata_offset = palette.frame.metadata_offset;
         assert!(metadata_offset > 0);
         palette.handle_key(KeyWithModifier::new(BareKey::PageDown).with_alt_modifier());
         let layout = palette.layout(surface);
-        assert_eq!(palette.metadata_offset, metadata_offset);
-        assert!(palette.description_offset.get() > 0);
-        let description_offset = palette.description_offset.get();
+        assert_eq!(palette.frame.metadata_offset, metadata_offset);
+        assert!(palette.frame.description_offset.get() > 0);
+        let description_offset = palette.frame.description_offset.get();
         key(&mut palette, BareKey::PageUp);
-        assert_eq!(palette.metadata_offset, 0);
-        assert_eq!(palette.description_offset.get(), description_offset);
+        assert_eq!(palette.frame.metadata_offset, 0);
+        assert_eq!(palette.frame.description_offset.get(), description_offset);
 
-        palette.busy = true;
+        palette.frame.busy = true;
         palette.handle_key(KeyWithModifier::new(BareKey::PageUp).with_alt_modifier());
-        assert_eq!(palette.description_offset.get(), description_offset);
+        assert_eq!(palette.frame.description_offset.get(), description_offset);
         let text = rendered_lines(&palette, &layout).join("\n");
         assert!(text.contains("Working…"));
         assert!(!text.contains("Alt+PgUp/Dn"));
-        palette.busy = false;
+        palette.frame.busy = false;
         palette.set_error("Validation error".into());
         let text = rendered_lines(&palette, &layout).join("\n");
         assert!(text.contains("Validation error"));
@@ -3001,7 +3043,7 @@ fn description_scrolling_preserves_metadata_navigation_and_message_priority() {
 #[test]
 fn description_scroll_shortcuts_remain_capturable_as_form_values() {
     let mut palette = palette();
-    palette.description = "one\ntwo\nthree\nfour".into();
+    palette.frame.description = "one\ntwo\nthree\nfour".into();
     let mut field = Field::text("Key", "");
     field.input_options = Some(yinz_types::command_palette::InputOptions {
         kind: "key".into(),
@@ -3023,7 +3065,7 @@ fn description_scroll_shortcuts_remain_capturable_as_form_values() {
     let shortcut = KeyWithModifier::new(BareKey::PageDown).with_alt_modifier();
     palette.handle_key(shortcut.clone());
     assert_eq!(palette.form_values().unwrap().1, [shortcut.to_string()]);
-    assert_eq!(palette.description_offset.get(), 0);
+    assert_eq!(palette.frame.description_offset.get(), 0);
 }
 
 #[test]
@@ -3054,7 +3096,7 @@ fn result_height_tracks_content_updates_and_viewport_cap() {
     assert!(layout
         .result_rows
         .iter()
-        .any(|row| matches!(row, ResultRow::Entry(i, _) if *i == palette.selected)));
+        .any(|row| matches!(row, ResultRow::Entry(i, _) if *i == palette.frame.selected)));
     surface.rows = 23;
     assert_eq!(palette.layout(surface).rect.rows, 13);
     palette.set_query("result 39".into());
@@ -3086,8 +3128,8 @@ fn result_height_counts_headings_wrapping_and_details() {
     assert_eq!(layout.rect.rows, 10);
     assert_eq!(layout.result_rows.len(), 5);
     assert_eq!(layout.options_rows, 5);
-    palette.description = "Choose a **result**".into();
-    palette.metadata = Some("**Details**".into());
+    palette.frame.description = "Choose a **result**".into();
+    palette.frame.metadata = Some("**Details**".into());
     let layout = palette.layout(surface);
     assert_eq!(texts(&layout.description_lines), ["Choose a result"]);
     assert_eq!(texts(&layout.metadata_lines), ["Details"]);
@@ -3187,7 +3229,10 @@ fn markdown_results_share_styles_search_and_activation_for_all_providers() {
 #[test]
 fn markdown_form_labels_leave_values_literal_and_cursor_aligned() {
     let mut palette = CommandPalette {
-        description: "# Instructions\n\nUse **care**.".into(),
+        frame: PaletteFrame {
+            description: "# Instructions\n\nUse **care**.".into(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut field = Field::text("**名前**", "**literal**");
@@ -3332,7 +3377,7 @@ fn worktree_search_offers_creation_after_matches_and_restores_navigation() {
         );
     }
     palette.push_view(2, "Other view".into());
-    assert!(palette.worktree_creation.is_none());
+    assert!(palette.frame.worktree_creation.is_none());
     assert_eq!(palette.back(), Outcome::None);
     assert_eq!(ids(&palette), ["create"]);
     assert_eq!(
@@ -3349,40 +3394,43 @@ fn worktree_search_offers_creation_after_matches_and_restores_navigation() {
         assert!(palette.worktree_creation_values("create").is_empty());
     }
     assert_eq!(palette.back(), Outcome::None);
-    assert!(palette.worktree_creation.is_none());
+    assert!(palette.frame.worktree_creation.is_none());
 }
 
 fn table_palette() -> CommandPalette {
     use yinz_types::command_palette::Column;
     let mut palette = CommandPalette {
-        view: 1,
-        columns: vec![
-            Column {
-                header: "Issue".into(),
-                width: Some(8),
-                max_lines: 1,
-            },
-            Column {
-                header: "Type".into(),
-                width: Some(8),
-                max_lines: 1,
-            },
-            Column {
-                header: "Subject".into(),
-                width: None,
-                max_lines: 3,
-            },
-            Column {
-                header: "Submitter".into(),
-                width: Some(12),
-                max_lines: 1,
-            },
-            Column {
-                header: "Updated (UTC)".into(),
-                width: Some(16),
-                max_lines: 1,
-            },
-        ],
+        frame: PaletteFrame {
+            view: 1,
+            columns: vec![
+                Column {
+                    header: "Issue".into(),
+                    width: Some(8),
+                    max_lines: 1,
+                },
+                Column {
+                    header: "Type".into(),
+                    width: Some(8),
+                    max_lines: 1,
+                },
+                Column {
+                    header: "Subject".into(),
+                    width: None,
+                    max_lines: 3,
+                },
+                Column {
+                    header: "Submitter".into(),
+                    width: Some(12),
+                    max_lines: 1,
+                },
+                Column {
+                    header: "Updated (UTC)".into(),
+                    width: Some(16),
+                    max_lines: 1,
+                },
+            ],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let entries = (0..12)
@@ -3395,7 +3443,7 @@ fn table_palette() -> CommandPalette {
         })
         .collect::<Vec<_>>();
     for row in &entries {
-        palette.table_cells.insert(row.id.clone(), vec!["123".into(), "Feature".into(),
+        palette.frame.table_cells.insert(row.id.clone(), vec!["123".into(), "Feature".into(),
             "日本語 e\u{301} 🦀 a very long subject that wraps across three lines and continues far beyond the available space with more words to truncate".repeat(3),
             "Zoë 雪".into(), "2026-10-29 12:00".into()]);
     }
@@ -3445,22 +3493,26 @@ fn table_unicode_headers_and_cells_align_in_emitted_chunks() {
         for width in [1, 2, 5, 10] {
             for max_lines in [1, 3] {
                 let mut palette = CommandPalette {
-                    view: 1,
-                    columns: vec![
-                        Column {
-                            header: text.into(),
-                            width: Some(width),
-                            max_lines,
-                        },
-                        Column {
-                            header: "TAIL".into(),
-                            width: Some(4),
-                            max_lines: 1,
-                        },
-                    ],
+                    frame: PaletteFrame {
+                        view: 1,
+                        columns: vec![
+                            Column {
+                                header: text.into(),
+                                width: Some(width),
+                                max_lines,
+                            },
+                            Column {
+                                header: "TAIL".into(),
+                                width: Some(4),
+                                max_lines: 1,
+                            },
+                        ],
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 palette
+                    .frame
                     .table_cells
                     .insert("row".into(), vec![text.into(), "TAIL".into()]);
                 palette.set_sections(vec![PluginSection {
@@ -3565,13 +3617,16 @@ fn table_width_allocation_preserves_largest_first_shrinking() {
                 })
                 .collect();
             let palette = CommandPalette {
-                columns,
+                frame: PaletteFrame {
+                    columns,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             for width in (0..65).chain([100, 512, 8192]) {
                 assert_eq!(
                     palette.table_widths(width),
-                    original_widths(&palette.columns, width),
+                    original_widths(&palette.frame.columns, width),
                     "preferred {preferred:?}, flexible {flexible}, width {width}"
                 );
             }
@@ -3582,10 +3637,10 @@ fn table_width_allocation_preserves_largest_first_shrinking() {
 #[test]
 fn table_empty_filter_shows_message_below_header_or_without_header_on_short_surfaces() {
     let mut palette = table_palette();
-    palette.sections[0].semantic = false;
-    palette.description = "First line  \nSecond line".into();
+    palette.frame.sections[0].semantic = false;
+    palette.frame.description = "First line  \nSecond line".into();
     palette.set_query("unmatched".into());
-    assert!(palette.matches.is_empty());
+    assert!(palette.frame.matches.is_empty());
     let mut with_header = false;
     let mut without_header = false;
     for rows in 1..=35 {
@@ -3624,8 +3679,8 @@ fn table_empty_filter_shows_message_below_header_or_without_header_on_short_surf
 #[test]
 fn table_headers_scroll_with_whole_actions_and_original_activation() {
     let mut palette = table_palette();
-    palette.page_rows.set(8);
-    palette.result_width.set(90);
+    palette.frame.page_rows.set(8);
+    palette.frame.result_width.set(90);
     for _ in 0..8 {
         key(&mut palette, BareKey::Down);
     }
@@ -3633,7 +3688,7 @@ fn table_headers_scroll_with_whole_actions_and_original_activation() {
     assert!(matches!(&rows[0], ResultRow::Heading(header) if header.contains("Subject")));
     assert!(rows
         .iter()
-        .any(|r| matches!(r, ResultRow::Entry(i, 0) if *i == palette.selected)));
+        .any(|r| matches!(r, ResultRow::Entry(i, 0) if *i == palette.frame.selected)));
     assert_eq!(rows.iter().filter(|r| palette.row_selected(r)).count(), 3);
     let selected = palette.selected_entry().unwrap().id.clone();
     let visible = palette.visible_entry_ids();
@@ -3647,11 +3702,11 @@ fn table_headers_scroll_with_whole_actions_and_original_activation() {
         palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
         Outcome::Activate(selected)
     );
-    let before = palette.selected;
+    let before = palette.frame.selected;
     palette.page_selection(true);
-    assert!(palette.selected > before);
+    assert!(palette.frame.selected > before);
     palette.page_selection(false);
-    assert!(palette.selected <= before);
+    assert!(palette.frame.selected <= before);
     for capacity in 1..10 {
         let rows = palette.visible_result_rows(capacity, 9);
         assert!(rows.len() <= capacity);
@@ -3664,14 +3719,14 @@ fn table_headers_scroll_with_whole_actions_and_original_activation() {
         .collect::<Vec<_>>();
     palette.scroll(false);
     assert_ne!(palette.visible_entry_ids(), before);
-    palette.page_rows.set(0);
+    palette.frame.page_rows.set(0);
     assert!(palette.visible_entry_ids().is_empty());
 }
 
 #[test]
 fn table_selection_scrolls_only_past_the_viewport_edges() {
     let mut palette = table_palette();
-    palette.columns[2].max_lines = 1;
+    palette.frame.columns[2].max_lines = 1;
     let surface = Viewport {
         cols: 92,
         rows: 20,
@@ -3684,27 +3739,27 @@ fn table_selection_scrolls_only_past_the_viewport_edges() {
     for selected in 1..=5 {
         key(&mut palette, BareKey::Down);
         palette.layout(surface);
-        assert_eq!(palette.selected, selected);
+        assert_eq!(palette.frame.selected, selected);
         assert_eq!(palette.visible_entry_ids(), initial);
     }
     key(&mut palette, BareKey::Down);
     palette.layout(surface);
-    assert_eq!(palette.selected, 6);
+    assert_eq!(palette.frame.selected, 6);
     assert_eq!(palette.visible_entry_ids(), scrolled);
 
     palette.scroll(false);
     palette.layout(surface);
-    assert_eq!(palette.selected, 3);
+    assert_eq!(palette.frame.selected, 3);
     assert_eq!(palette.visible_entry_ids(), scrolled);
     for selected in (1..=2).rev() {
         key(&mut palette, BareKey::Up);
         palette.layout(surface);
-        assert_eq!(palette.selected, selected);
+        assert_eq!(palette.frame.selected, selected);
         assert_eq!(palette.visible_entry_ids(), scrolled);
     }
     key(&mut palette, BareKey::Down);
     palette.layout(surface);
-    assert_eq!(palette.selected, 2);
+    assert_eq!(palette.frame.selected, 2);
     assert_eq!(palette.visible_entry_ids(), scrolled);
     key(&mut palette, BareKey::Up);
     palette.layout(surface);
@@ -3712,15 +3767,15 @@ fn table_selection_scrolls_only_past_the_viewport_edges() {
 
     key(&mut palette, BareKey::Up);
     palette.layout(surface);
-    assert_eq!(palette.selected, 0);
+    assert_eq!(palette.frame.selected, 0);
     assert_eq!(palette.visible_entry_ids(), initial);
 }
 
 #[test]
 fn growing_table_viewport_shows_preceding_actions_at_the_end() {
     let mut palette = table_palette();
-    palette.columns[2].max_lines = 1;
-    let mut section = palette.sections[0].clone();
+    palette.frame.columns[2].max_lines = 1;
+    let mut section = palette.frame.sections[0].clone();
     section.entries.truncate(8);
     palette.set_sections(vec![section]);
     palette.select_id("row-7");
@@ -3783,7 +3838,7 @@ fn table_scroll_keeps_the_whole_selected_wrapped_row_visible() {
 #[test]
 fn table_scroll_preserves_the_anchor_across_source_updates_and_back_navigation() {
     let mut palette = table_palette();
-    palette.columns[2].max_lines = 1;
+    palette.frame.columns[2].max_lines = 1;
     let surface = Viewport {
         cols: 92,
         rows: 20,
@@ -3797,7 +3852,7 @@ fn table_scroll_preserves_the_anchor_across_source_updates_and_back_navigation()
     key(&mut palette, BareKey::Up);
     palette.layout(surface);
 
-    let mut section = palette.sections[0].clone();
+    let mut section = palette.frame.sections[0].clone();
     section.entries.remove(0);
     palette.set_sections(vec![section]);
     assert_eq!(palette.selected_entry().unwrap().id, "row-6");
@@ -3821,7 +3876,7 @@ fn table_mouse_geometry_and_selection_survive_small_surfaces() {
     for cols in [0, 1, 2, 3, 5, 9, 24, 64, 110] {
         for rows in [0, 1, 3, 4, 5, 6, 8, 12, 24, 40] {
             for selected in [0, 5, 11, 12] {
-                palette.selected = selected;
+                palette.frame.selected = selected;
                 let layout = palette.layout(Viewport {
                     cols,
                     rows,
@@ -3860,10 +3915,14 @@ fn table_mouse_geometry_and_selection_survive_small_surfaces() {
                                 (layout.rect.x + layout.border) as u16,
                             ),
                         );
-                        assert_eq!(palette.selected, *index);
+                        assert_eq!(palette.frame.selected, *index);
                         assert_eq!(
                             palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-                            Outcome::Activate(palette.entries[palette.matches[*index]].id.clone())
+                            Outcome::Activate(
+                                palette.frame.entries[palette.frame.matches[*index]]
+                                    .id
+                                    .clone()
+                            )
                         );
                     }
                 }
@@ -3890,20 +3949,20 @@ fn shown(palette: &mut CommandPalette) -> String {
 }
 
 fn view_of(palette: &CommandPalette) -> u64 {
-    palette.view
+    palette.view()
 }
 
 fn busy_of(palette: &CommandPalette) -> bool {
-    palette.busy
+    palette.busy()
 }
 
 fn pending_of(palette: &CommandPalette) -> bool {
-    palette.pending
+    palette.pending()
 }
 
 fn set_busy_and_pending(palette: &mut CommandPalette, busy: bool, pending: bool) {
-    palette.busy = busy;
-    palette.pending = pending;
+    palette.set_busy(busy);
+    palette.set_pending(pending);
 }
 
 fn history_palette() -> CommandPalette {

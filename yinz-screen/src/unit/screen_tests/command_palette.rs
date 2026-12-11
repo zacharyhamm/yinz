@@ -84,7 +84,7 @@ fn palette_drag_uses_clipboard_setting_and_explicit_copy_including_busy_views() 
                 .get_mut(&CLIENT)
                 .unwrap()
                 .widget_mut()
-                .busy = busy;
+                .set_busy(busy);
             let renders = screen_wired_to_server(&mut screen);
             let mut grid = grid_for_render_snapshot(SIZE);
             render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
@@ -4354,16 +4354,16 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
         let mut grid = grid_for_render_snapshot(SIZE);
         let check = |screen: &Screen, client, expected: &str| {
             let widget = screen.palette.command_palettes[&client].widget();
-            assert_eq!(widget.agent_presentations.len(), 4);
+            assert_eq!(widget.agent_presentations().len(), 4);
             let marked = widget
-                .agent_presentations
+                .agent_presentations()
                 .iter()
                 .filter(|(_, p)| p.focused)
                 .collect::<Vec<_>>();
             assert_eq!(marked.len(), 1);
             assert_eq!(marked[0].1.pane_id, expected);
             assert_eq!(
-                widget.agent_metadata[marked[0].0]["session"],
+                widget.agent_metadata()[marked[0].0]["session"],
                 screen.core.session_name.as_str()
             );
         };
@@ -4374,9 +4374,9 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
             if picker {
                 let widget = screen.palette.command_palettes[&client].widget();
                 let selected = &widget.selected_entry().unwrap().id;
-                assert!(widget.agent_presentations[selected].focused);
+                assert!(widget.agent_presentations()[selected].focused);
                 assert!(widget.agent_picker());
-                assert!(widget.metadata.is_none(), "keep the agent list open");
+                assert!(widget.metadata().is_none(), "keep the agent list open");
             }
         }
         // Refresh uses current focus, rather than the pane captured on opening.
@@ -4389,16 +4389,16 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
         if picker {
             let widget = screen.palette.command_palettes[&CLIENT].widget();
             let selected = &widget.selected_entry().unwrap().id;
-            assert_eq!(widget.agent_presentations[selected].pane_id, "1");
+            assert_eq!(widget.agent_presentations()[selected].pane_id, "1");
             // Reopening clears the search and selects the newly focused agent.
             screen.command_palette_handles_input(&None, b"stale search", false, CLIENT);
             screen.open_agents(CLIENT);
             let widget = screen.palette.command_palettes[&CLIENT].widget();
             let selected = &widget.selected_entry().unwrap().id;
             assert!(widget.query().is_empty());
-            assert!(widget.agent_presentations[selected].focused);
+            assert!(widget.agent_presentations()[selected].focused);
             assert!(widget.agent_picker());
-            assert!(widget.metadata.is_none());
+            assert!(widget.metadata().is_none());
         }
         screen
             .core
@@ -4410,7 +4410,7 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
         assert!(!frame.contains('⌖'), "{frame}");
         assert!(screen.palette.command_palettes[&CLIENT]
             .widget()
-            .agent_presentations
+            .agent_presentations()
             .values()
             .all(|p| !p.focused));
         if picker {
@@ -6251,7 +6251,7 @@ fn history_workers_picker_case(live: bool) {
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(frame.contains("Worker message"), "{frame}");
     if live {
-        let worker_view = screen.palette.command_palettes[&CLIENT].widget().view;
+        let worker_view = screen.palette.command_palettes[&CLIENT].widget().view();
         loop {
             let (instruction, _) = ticks.recv_timeout(Duration::from_secs(5)).unwrap();
             if let ScreenInstruction::CommandPalette(tick @ Instruction::HistoryTick { view, .. }) =
@@ -6391,7 +6391,7 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
         screen.plugin_palette_instruction(reply(&child, history));
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert_eq!(frame.contains("Focus"), keeps_live, "{action:?}: {frame}");
-        let view = screen.palette.command_palettes[&CLIENT].widget().view;
+        let view = screen.palette.command_palettes[&CLIENT].widget().view();
         // A successful live reply schedules generation 1; an archived view stays at 0.
         for generation in 0..=1 {
             screen.plugin_palette_instruction(Instruction::HistoryTick {
@@ -8729,16 +8729,16 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
         palette_key(&mut screen, BareKey::Tab);
     }
     screen.command_palette_handles_input(&None, b"my draft", false, CLIENT);
-    let agent_view = widget(&screen).view;
+    let agent_view = widget(&screen).view();
 
     // Esc from the picker returns to the untouched draft, even with the list still loading.
     ctrl_r(&mut screen);
     let load = next();
     assert!(matches!(load.action, AgentAction::PromptLibrary));
     assert_eq!(widget(&screen).query(), "my draft");
-    assert_eq!(load.step, widget(&screen).view);
+    assert_eq!(load.step, widget(&screen).view());
     palette_key(&mut screen, BareKey::Esc);
-    assert_eq!(widget(&screen).view, agent_view);
+    assert_eq!(widget(&screen).view(), agent_view);
     assert_eq!(draft(&screen).as_deref(), Some("my draft"));
     let oversized = "a".repeat(2_600);
     let prompts: Arc<[PromptRecord]> = ["newest", "fix\nthe build", "fix the tests", &oversized]
@@ -8754,7 +8754,7 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
         view: load.step,
         prompts: Ok(prompts.clone()),
     });
-    assert_eq!(widget(&screen).view, agent_view);
+    assert_eq!(widget(&screen).view(), agent_view);
 
     ctrl_r(&mut screen);
     let load = loop {
@@ -8783,7 +8783,7 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
     assert_eq!(widget(&screen).query(), oversized);
     assert!(widget(&screen).selected_entry().is_none());
     palette_key(&mut screen, BareKey::Enter);
-    assert_ne!(widget(&screen).view, agent_view);
+    assert_ne!(widget(&screen).view(), agent_view);
 
     screen.command_palette_handles_input(
         &Some(KeyWithModifier::new(BareKey::Char('u')).with_ctrl_modifier()),
@@ -8839,7 +8839,7 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
     screen.command_palette_handles_input(&None, b"!", false, CLIENT);
     let newer = next_matches();
     palette_key(&mut screen, BareKey::Enter);
-    assert_ne!(widget(&screen).view, agent_view);
+    assert_ne!(widget(&screen).view(), agent_view);
     assert_eq!(draft(&screen), None);
     screen.plugin_palette_instruction(newer);
     screen.plugin_palette_instruction(Instruction::PromptLibraryMatches {
@@ -8852,7 +8852,7 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
 
     // Enter fills the draft, line breaks intact, and returns to the prompt without sending.
     palette_key(&mut screen, BareKey::Enter);
-    assert_eq!(widget(&screen).view, agent_view);
+    assert_eq!(widget(&screen).view(), agent_view);
     assert_eq!(draft(&screen).as_deref(), Some("fix\nthe build"));
     // Polling restarts for the agent view, and only the next Enter submits.
     let poll = next();

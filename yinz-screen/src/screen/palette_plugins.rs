@@ -139,8 +139,8 @@ impl CommandPaletteState {
                 results.status = None;
             }
         }
-        self.widget.busy = false;
-        self.widget.pending = false;
+        self.widget.set_busy(false);
+        self.widget.set_pending(false);
     }
 
     fn release(
@@ -163,12 +163,11 @@ impl CommandPaletteState {
     }
 
     fn sections(&mut self, registry: &Registry) {
-        if self.agents.owns_view(self.widget.view) {
+        if self.agents.owns_view(self.widget.view()) {
             return;
         }
-        self.widget.columns.clear();
-        self.widget.table_cells.clear();
-        if let Some(nested) = self.plugins.views.get(&self.widget.view) {
+        self.widget.set_table(vec![], Default::default());
+        if let Some(nested) = self.plugins.views.get(&self.widget.view()) {
             if let View::Actions {
                 title,
                 actions,
@@ -177,20 +176,22 @@ impl CommandPaletteState {
                 ..
             } = &nested.display
             {
-                self.widget.columns = columns.clone();
-                self.widget.table_cells = actions
-                    .iter()
-                    .filter_map(|a| {
-                        a.cells
-                            .as_ref()
-                            .map(|cells| (entry_id(&nested.provider, &a.id), cells.clone()))
-                    })
-                    .collect();
+                self.widget.set_table(
+                    columns.clone(),
+                    actions
+                        .iter()
+                        .filter_map(|a| {
+                            a.cells
+                                .as_ref()
+                                .map(|cells| (entry_id(&nested.provider, &a.id), cells.clone()))
+                        })
+                        .collect(),
+                );
                 self.widget.set_sections(vec![PluginSection {
                     title: title.clone(),
                     entries: entries(&nested.provider, actions),
                     semantic: source.is_some(),
-                    status: if self.widget.pending {
+                    status: if self.widget.pending() {
                         Some("Loading…".into())
                     } else {
                         actions.is_empty().then(|| "No actions".into())
@@ -238,11 +239,11 @@ impl CommandPaletteState {
         let scope = Scope {
             registration: provider.1.clone(),
             opening: self.plugins.opening,
-            view: self.widget.view,
+            view: self.widget.view(),
             revision: self.plugins.revision,
         };
         let viewport = source.as_ref().and_then(|_| {
-            let nested = self.plugins.views.get(&self.widget.view)?;
+            let nested = self.plugins.views.get(&self.widget.view())?;
             let View::Actions { actions, .. } = &nested.display else {
                 return None;
             };
@@ -324,8 +325,8 @@ impl CommandPaletteState {
             execution: is_execution,
             label,
         });
-        self.widget.busy = is_execution;
-        self.widget.pending = !is_execution;
+        self.widget.set_busy(is_execution);
+        self.widget.set_pending(!is_execution);
     }
 }
 
@@ -361,7 +362,7 @@ impl Screen {
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
-        if state.agents.owns_view(state.widget.view) || state.agents.pending() {
+        if state.agents.owns_view(state.widget.view()) || state.agents.pending() {
             return;
         }
         state.cancel_requests(&self.core.bus.senders, client);
@@ -371,7 +372,7 @@ impl Screen {
             .views
             .keys()
             .copied()
-            .filter(|view| *view > state.widget.view)
+            .filter(|view| *view > state.widget.view())
             .collect();
         for view in discarded {
             if let Some(nested) = state.plugins.views.remove(&view) {
@@ -385,7 +386,7 @@ impl Screen {
                 );
             }
         }
-        let dynamic = if let Some(nested) = state.plugins.views.get(&state.widget.view) {
+        let dynamic = if let Some(nested) = state.plugins.views.get(&state.widget.view()) {
             matches!(
                 &nested.display,
                 View::Actions {
@@ -410,7 +411,7 @@ impl Screen {
         } else {
             false
         };
-        state.widget.pending = dynamic;
+        state.widget.set_pending(dynamic);
         state.sections(&self.palette.palette_providers);
         if !dynamic {
             return;
@@ -450,7 +451,7 @@ impl Screen {
                     source: Some(source),
                     ..
                 },
-        }) = state.plugins.views.get(&state.widget.view)
+        }) = state.plugins.views.get(&state.widget.view())
         {
             vec![(provider.clone(), Some(source.clone()))]
         } else if state.widget.is_root() {
@@ -493,7 +494,7 @@ impl Screen {
             Outcome::Submit { id, values } => (id, Some(values)),
             _ => return false,
         };
-        let activation = if let Some(nested) = state.plugins.views.get(&state.widget.view) {
+        let activation = if let Some(nested) = state.plugins.views.get(&state.widget.view()) {
             match &nested.display {
                 View::Actions { actions, .. } => actions
                     .iter()
@@ -546,9 +547,9 @@ impl Screen {
                 })
         };
         let Some((provider, handle, values, label)) = activation else {
-            return state.widget.view != 0;
+            return state.widget.view() != 0;
         };
-        if state.widget.busy
+        if state.widget.busy()
             || self
                 .palette
                 .palette_providers
@@ -601,9 +602,9 @@ impl Screen {
                     .get(&client)
                     .is_some_and(|state| {
                         state.plugins.opening == scope.opening
-                            && state.widget.view == scope.view
+                            && state.widget.view() == scope.view
                             && state.plugins.revision == scope.revision
-                            && !state.widget.busy
+                            && !state.widget.busy()
                     })
                 {
                     self.refresh_plugin_palette(client, false);
@@ -761,7 +762,7 @@ impl Screen {
                             .filter(|(client, state)| {
                                 owning_client.is_none_or(|owner| owner == **client)
                                     && state.widget.is_root()
-                                    && !state.widget.busy
+                                    && !state.widget.busy()
                             })
                             .map(|(client, _)| *client)
                             .collect();
@@ -893,14 +894,17 @@ impl Screen {
                     );
                     false
                 });
-                state.widget.busy =
-                    state.agents.pending() || state.plugins.pending.iter().any(|p| p.execution);
-                state.widget.pending = state.plugins.pending.iter().any(|p| !p.execution)
-                    || state
-                        .plugins
-                        .results
-                        .values()
-                        .any(|r| r.status.as_deref() == Some("Loading…"));
+                state.widget.set_busy(
+                    state.agents.pending() || state.plugins.pending.iter().any(|p| p.execution),
+                );
+                state.widget.set_pending(
+                    state.plugins.pending.iter().any(|p| !p.execution)
+                        || state
+                            .plugins
+                            .results
+                            .values()
+                            .any(|r| r.status.as_deref() == Some("Loading…")),
+                );
             }
             state.sections(&self.palette.palette_providers);
         }
@@ -1034,8 +1038,10 @@ impl Screen {
                 result = Err(error);
             }
         }
-        state.widget.busy = false;
-        state.widget.pending = state.plugins.pending.iter().any(|p| !p.execution);
+        state.widget.set_busy(false);
+        state
+            .widget
+            .set_pending(state.plugins.pending.iter().any(|p| !p.execution));
         if pending.execution {
             if let Ok(reply @ Reply::Actions { .. }) = &result {
                 state.release(&self.core.bus.senders, client, &pending.provider, reply);
@@ -1080,7 +1086,7 @@ impl Screen {
                     if let Some(Nested {
                         display: View::Form { fields, .. },
                         ..
-                    }) = state.plugins.views.get(&state.widget.view)
+                    }) = state.plugins.views.get(&state.widget.view())
                     {
                         state.widget.update_form_values(
                             &fields
@@ -1103,12 +1109,12 @@ impl Screen {
                         | View::Text { title, .. } => title.clone(),
                     };
                     state.widget.push_view(id, title.clone());
-                    state.widget.description = match &view {
+                    state.widget.set_description(match &view {
                         View::Actions { description, .. } | View::Form { description, .. } => {
                             description.clone()
                         },
                         View::Text { .. } => String::new(),
-                    };
+                    });
                     match &view {
                         View::Form {
                             fields,
@@ -1172,7 +1178,7 @@ impl Screen {
                                 .map(|a| (a.handle.clone(), a.label.clone()))
                                 .collect();
                             if *confirmation {
-                                state.widget.metadata = Some(form.title.clone());
+                                state.widget.set_metadata(Some(form.title.clone()));
                             }
                             state.widget.open_form(form);
                         },

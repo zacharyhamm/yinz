@@ -288,7 +288,7 @@ impl Screen {
             state
                 .agents
                 .browsers
-                .get(&state.widget.view)
+                .get(&state.widget.view())
                 .is_some_and(|browser| browser.live.is_some())
         }) {
             return;
@@ -296,7 +296,7 @@ impl Screen {
         let live = self.live_palette_agents();
         let flashing = self.flashing_palette_agent_ids(self.frame_now());
         for state in self.palette.command_palettes.values_mut() {
-            let Some(browser) = state.agents.browsers.get_mut(&state.widget.view) else {
+            let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
                 continue;
             };
             let Some(old) = &browser.live else {
@@ -594,7 +594,7 @@ impl Screen {
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
-        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view) else {
+        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
             return;
         };
         let mut continuation = None;
@@ -725,7 +725,7 @@ impl Screen {
                 }
                 browser.rows.clear();
                 for row in rows {
-                    let id = format!("history:{}:{}", state.widget.view, row.id);
+                    let id = format!("history:{}:{}", state.widget.view(), row.id);
                     let event = matches!(
                         row.action,
                         HistoryAction::Event { .. } | HistoryAction::Hit { .. }
@@ -769,7 +769,7 @@ impl Screen {
                     ));
                 }
                 for r in rows {
-                    let id = format!("history:{}:{}", state.widget.view, r.id);
+                    let id = format!("history:{}:{}", state.widget.view(), r.id);
                     browser.rows.insert(id.clone(), r.action);
                     entries.push(entry(id, r.label, r.description));
                 }
@@ -800,7 +800,7 @@ impl Screen {
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
-        let view = state.widget.view;
+        let view = state.widget.view();
         let Some(browser) = state.agents.browsers.get_mut(&view) else {
             return;
         };
@@ -830,7 +830,7 @@ impl Screen {
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
-        let view = state.widget.view;
+        let view = state.widget.view();
         let Some(browser) = state.agents.browsers.get_mut(&view) else {
             return;
         };
@@ -895,7 +895,7 @@ impl Screen {
             && state
                 .agents
                 .browsers
-                .get(&state.widget.view)
+                .get(&state.widget.view())
                 .is_some_and(|browser| {
                     matches!(
                         browser.action,
@@ -906,14 +906,14 @@ impl Screen {
             return;
         }
         state.agents.cancel();
-        state.widget.busy = false;
-        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view) else {
+        state.widget.set_busy(false);
+        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
             return;
         };
         if !query_changed {
             if browser.live.is_some() {
                 let opening = state.agents.opening;
-                let view = state.widget.view;
+                let view = state.widget.view();
                 let generation = browser.generation;
                 self.palette_history_tick(client, opening, view, generation);
             } else if let Some(action) = browser.continuation.clone() {
@@ -985,7 +985,7 @@ impl Screen {
     ) {
         let live = self.live_palette_agents();
         let Some(state) = self.palette.command_palettes.get_mut(&client).filter(|s| {
-            s.agents.opening == opening && s.widget.view == view && !s.agents.pending()
+            s.agents.opening == opening && s.widget.view() == view && !s.agents.pending()
         }) else {
             return;
         };
@@ -1142,7 +1142,7 @@ impl Screen {
             if let Some(action) = state
                 .agents
                 .browsers
-                .get_mut(&state.widget.view)
+                .get_mut(&state.widget.view())
                 .and_then(|browser| browser.prompt_action(&self.core.session_name, values))
             {
                 // A background history request may still be pending while composing.
@@ -1169,7 +1169,7 @@ impl Screen {
             self.palette.open_agent_filters(client);
             return true;
         }
-        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view) else {
+        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
             return false;
         };
         if id == "history-focus" {
@@ -1264,7 +1264,7 @@ impl crate::screen::CommandPaletteController {
             usage.observed_at_ms = old.observed_at_ms;
         }
         browser.usage = Some(usage.clone());
-        if state.widget.view == view {
+        if state.widget.view() == view {
             state.widget.set_agent_usage(usage);
         }
     }
@@ -1273,7 +1273,7 @@ impl crate::screen::CommandPaletteController {
             return;
         };
         state.agents.cancel();
-        let archive = state.agents.browsers.contains_key(&state.widget.view);
+        let archive = state.agents.browsers.contains_key(&state.widget.view());
         let fields = if archive { ARCHIVE_FIELDS } else { LIVE_FIELDS };
         let query = match AgentQuery::parse(state.widget.query(), fields) {
             Ok(q) => q,

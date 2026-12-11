@@ -37,9 +37,10 @@ fn palette(count: usize) -> CommandPalette {
         .map(|i| {
             let id = format!("agent:{i}");
             palette
+                .frame
                 .agent_metadata
                 .insert(id.clone(), Default::default());
-            palette.agent_presentations.insert(
+            palette.frame.agent_presentations.insert(
                 id.clone(),
                 AgentPresentation {
                     project: "**project**".into(),
@@ -70,12 +71,12 @@ fn grouped_palette(picker: bool, states: &[AgentState]) -> CommandPalette {
     let mut palette = palette(states.len());
     for (i, state) in states.iter().enumerate() {
         let id = format!("agent:{i}");
-        let presentation = palette.agent_presentations.get_mut(&id).unwrap();
+        let presentation = palette.frame.agent_presentations.get_mut(&id).unwrap();
         presentation.state = *state;
         presentation.project.clear();
         presentation.branch.clear();
         presentation.activity.clear();
-        palette.agent_metadata.get_mut(&id).unwrap().insert(
+        palette.frame.agent_metadata.get_mut(&id).unwrap().insert(
             "state".into(),
             match state {
                 AgentState::Busy => "busy",
@@ -169,13 +170,13 @@ fn agent_divider_separates_adjacent_working_and_idle_groups_after_filtering() {
             assert_eq!(divider_count(&palette.result_rows(20)), 0, "{query}");
         }
         // A fuzzy match can remove agents within both groups without losing the boundary.
-        let mut entries = palette.native_entries.clone();
+        let mut entries = palette.frame.native_entries.clone();
         entries[0].aliases.push("subset".into());
         entries[3].aliases.push("subset".into());
         palette.set_entries(entries);
         palette.set_query("subset".into());
         let rows = palette.result_rows(20);
-        assert_eq!(palette.matches.len(), 2);
+        assert_eq!(palette.frame.matches.len(), 2);
         assert_eq!(divider_count(&rows), 1);
         assert!(matches!(rows.last(), Some(ResultRow::Entry(1, 0))));
 
@@ -196,7 +197,7 @@ fn agent_divider_separates_adjacent_working_and_idle_groups_after_filtering() {
 #[test]
 fn agent_divider_does_not_cross_other_root_search_results() {
     let mut palette = grouped_palette(false, &[AgentState::Busy, AgentState::Idle]);
-    let mut entries = palette.native_entries.clone();
+    let mut entries = palette.frame.native_entries.clone();
     entries.insert(
         1,
         Entry {
@@ -211,9 +212,10 @@ fn agent_divider_does_not_cross_other_root_search_results() {
     palette.set_entries(entries);
     assert_eq!(
         palette
+            .frame
             .matches
             .iter()
-            .map(|i| palette.entries[*i].id.as_str())
+            .map(|i| palette.frame.entries[*i].id.as_str())
             .collect::<Vec<_>>(),
         ["agent:0", "command", "agent:1"]
     );
@@ -250,21 +252,24 @@ fn agent_divider_refreshes_with_live_states_and_counts_toward_height() {
         }
         // Presentations can change even when set_entries has no new labels to rebuild.
         palette
+            .frame
             .agent_presentations
             .get_mut("agent:2")
             .unwrap()
             .state = AgentState::Busy;
-        palette.set_entries(palette.native_entries.clone());
+        palette.set_entries(palette.frame.native_entries.clone());
         let working = palette.layout(surface);
         assert_eq!(divider_count(&working.result_rows), 0);
         assert_eq!(working.rect.rows + 1, mixed.rect.rows);
         assert_eq!(palette.selected_entry().unwrap().id, "agent:1");
         palette
+            .frame
             .agent_presentations
             .get_mut("agent:1")
             .unwrap()
             .state = AgentState::Idle;
         palette
+            .frame
             .agent_presentations
             .get_mut("agent:2")
             .unwrap()
@@ -286,8 +291,8 @@ fn agent_divider_is_never_selected_or_orphaned_in_short_and_scrolled_views() {
     for picker in [false, true] {
         let mut palette = grouped_palette(picker, &[Busy, Waiting, Idle, Idle, Exited]);
         // A one-row page lands on the divider in both directions.
-        palette.page_rows.set(1);
-        palette.result_width.set(80);
+        palette.frame.page_rows.set(1);
+        palette.frame.result_width.set(80);
         palette.select_id("agent:1");
         palette.handle_key(KeyWithModifier::new(BareKey::PageDown));
         assert_eq!(palette.selected_entry().unwrap().id, "agent:2");
@@ -295,7 +300,7 @@ fn agent_divider_is_never_selected_or_orphaned_in_short_and_scrolled_views() {
         assert_eq!(palette.selected_entry().unwrap().id, "agent:1");
         for wrapped in [false, true] {
             if wrapped {
-                for presentation in palette.agent_presentations.values_mut() {
+                for presentation in palette.frame.agent_presentations.values_mut() {
                     presentation.activity =
                         "An activity that wraps across several lines in a narrow palette".into();
                 }
@@ -496,8 +501,8 @@ fn live_agent_last_reply_coexists_with_activity_focus_and_selection_in_both_list
         palette.set_query("alias".into());
         palette.select_id("agent:1");
         let selected = palette.selected_entry().unwrap().id.clone();
-        let matches = palette.matches.clone();
-        for (id, presentation) in &mut palette.agent_presentations {
+        let matches = palette.frame.matches.clone();
+        for (id, presentation) in &mut palette.frame.agent_presentations {
             presentation.focused = id == "agent:1";
             presentation.last_reply = Some(AgentReplyPreview {
                 text: "**reply** 雪".into(),
@@ -527,10 +532,10 @@ fn live_agent_last_reply_coexists_with_activity_focus_and_selection_in_both_list
                     assert!(!lines[0].text.contains("reply"));
                 }
             }
-            assert_eq!(palette.matches, matches);
+            assert_eq!(palette.frame.matches, matches);
             assert_eq!(palette.selected_entry().unwrap().id, selected);
         }
-        let presentation = &palette.agent_presentations["agent:1"];
+        let presentation = &palette.frame.agent_presentations["agent:1"];
         let lines = presentation.lines(80, 5);
         assert!(lines.iter().any(|line| line.text.contains("⌖ [42]")));
         assert!(lines
@@ -670,6 +675,7 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
     for picker in [false, true] {
         let mut palette = grouped_palette(picker, &[AgentState::Busy; 2]);
         palette
+            .frame
             .agent_presentations
             .get_mut("agent:0")
             .unwrap()
@@ -712,6 +718,7 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
         assert!(!footer.contains("⌖ focused pane"));
         palette = grouped_palette(picker, &[AgentState::Busy; 20]);
         palette
+            .frame
             .agent_presentations
             .get_mut("agent:0")
             .unwrap()
@@ -724,7 +731,7 @@ fn focused_agent_marker_and_legend_follow_visibility_independently_of_selection(
         assert!(!render(&palette, surface).0.contains('⌖'));
         palette.set_query("alias".into());
         palette.select_id("agent:0");
-        palette.error = Some("An error".into());
+        palette.frame.error = Some("An error".into());
         assert!(render(&palette, surface).1.contains("An error"));
         assert!(!render(&palette, surface).1.contains("⌖ focused pane"));
     }
@@ -744,7 +751,7 @@ fn live_agent_rendering_matches_panel_emphasis_and_selected_theme() {
         (AgentState::Waiting, '!', "needs input", Some(1)),
         (AgentState::Idle, '○', "idle", None),
     ] {
-        palette.agent_presentations.insert(
+        palette.frame.agent_presentations.insert(
             "agent:0".into(),
             AgentPresentation {
                 project: "**project**".into(),
@@ -870,7 +877,11 @@ fn live_agent_rendering_matches_panel_emphasis_and_selected_theme() {
 fn live_agents_wrap_without_losing_words_and_cap_main_before_activity() {
     let mut palette = palette(1);
     assert_eq!(palette.entry_line_limit(0, 20), 5);
-    let presentation = palette.agent_presentations.get_mut("agent:0").unwrap();
+    let presentation = palette
+        .frame
+        .agent_presentations
+        .get_mut("agent:0")
+        .unwrap();
     presentation.project = "project".into();
     presentation.branch = "topic".into();
     presentation.provider = "codex".into();
@@ -902,6 +913,7 @@ fn live_agents_wrap_without_losing_words_and_cap_main_before_activity() {
         ]
     );
     palette
+        .frame
         .agent_presentations
         .get_mut("agent:0")
         .unwrap()
@@ -917,7 +929,11 @@ fn live_agents_wrap_without_losing_words_and_cap_main_before_activity() {
             "  abcdefghijklmnop"
         ]
     );
-    let presentation = palette.agent_presentations.get_mut("agent:0").unwrap();
+    let presentation = palette
+        .frame
+        .agent_presentations
+        .get_mut("agent:0")
+        .unwrap();
     presentation.provider = "provider with a name longer than four whole display lines".into();
     let lines = palette.entry_lines(0, 13, 5);
     assert_eq!(lines.len(), 5);
@@ -1010,9 +1026,10 @@ fn live_agent_continuations_share_click_navigation_scroll_and_refresh_identity()
             }
         }
         palette.select_id("agent:2");
-        let mut entries = palette.native_entries.clone();
+        let mut entries = palette.frame.native_entries.clone();
         entries.swap(0, 2);
         palette
+            .frame
             .agent_presentations
             .get_mut("agent:2")
             .unwrap()
@@ -1044,13 +1061,13 @@ fn live_agents_rank_by_relevance_and_preserve_selection_across_refreshes() {
         if !picker {
             palette.back();
         }
-        let mut entries = palette.native_entries.clone();
+        let mut entries = palette.frame.native_entries.clone();
         // The last agent has the strongest match; the first two match less directly.
         entries[0].label = "a long unrelated phrase followed by z".into();
         entries[1].label = "a shorter z".into();
         entries[2].label = "az".into();
         for (index, entry) in entries.iter().enumerate() {
-            palette.agent_metadata.insert(
+            palette.frame.agent_metadata.insert(
                 entry.id.clone(),
                 std::collections::BTreeMap::from([
                     ("provider".into(), "codex".into()),
@@ -1073,19 +1090,23 @@ fn live_agents_rank_by_relevance_and_preserve_selection_across_refreshes() {
         palette.set_query("provider:codex az".into());
         let ids = |palette: &CommandPalette| {
             palette
+                .frame
                 .matches
                 .iter()
-                .map(|i| palette.entries[*i].id.as_str())
+                .map(|i| palette.frame.entries[*i].id.as_str())
                 .filter(|id| id.starts_with("agent:"))
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(&palette), ["agent:2", "agent:1", "agent:0"]);
         if picker {
-            assert_eq!(palette.entries[palette.matches[0]].id, "agent-filters");
+            assert_eq!(
+                palette.frame.entries[palette.frame.matches[0]].id,
+                "agent-filters"
+            );
         }
         palette.select_id("agent:1");
-        let mut entries = palette.native_entries.clone();
+        let mut entries = palette.frame.native_entries.clone();
         entries.swap(0, 1);
         palette.set_entries(entries);
         assert_eq!(ids(&palette), ["agent:2", "agent:1", "agent:0"]);
@@ -1102,7 +1123,9 @@ fn live_agents_rank_by_relevance_and_preserve_selection_across_refreshes() {
                     continue;
                 }
                 continuations += 1;
-                let id = palette.entries[palette.matches[*index]].id.clone();
+                let id = palette.frame.entries[palette.frame.matches[*index]]
+                    .id
+                    .clone();
                 palette.click(
                     &layout,
                     Position::new(
