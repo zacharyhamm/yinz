@@ -90,6 +90,7 @@ pub struct Hook {
     callback: RefCell<Box<Callback>>,
     pub final_chunk: Cell<usize>,
     pub clock: Cell<Option<Instant>>,
+    pub control: Cell<Option<(Instant, Option<ExchangeError>)>>,
 }
 impl Default for Hook {
     fn default() -> Self {
@@ -97,6 +98,7 @@ impl Default for Hook {
             callback: RefCell::new(Box::new(|_, _| Action::Pass)),
             final_chunk: Cell::new(CHUNK),
             clock: Cell::default(),
+            control: Cell::default(),
         }
     }
 }
@@ -254,6 +256,8 @@ fn spawn_with(
     command
         .args(["-I", "-S", "-c", WORKER])
         .env("EXCHANGE_SOCKET", fd.to_string());
+    let gated_group = config.gated_group;
+    let parent_group = unsafe { libc::getpgrp() };
     let guard = Fixture::arm(
         &mut command,
         Instant::now() + Duration::from_secs(8),
@@ -263,7 +267,15 @@ fn spawn_with(
     // The socket remains owned across spawn. Only the child inherits it.
     unsafe {
         command.pre_exec(move || {
-            libc::alarm(seconds);
+            let remaining = libc::alarm(seconds);
+            if gated_group {
+                if remaining == 0 || seconds == 0 || libc::getpgrp() != parent_group {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -273,6 +285,9 @@ fn spawn_with(
     let registration = register(&guard.context);
     let peer = constructor(command, FrameCodec::new(cap));
     drop(registration);
+    if let Err(SetupError::Spawn(error)) = &peer {
+        panic!("spawn exchange fixture: {error}");
+    }
     let (control, ack) = guard.gates();
     let worker = Rc::new(Worker {
         pid: guard.pid(),
@@ -491,6 +506,7 @@ impl Trace {
                 "diagnosed"
             },
             Event::Poll(streams, fds, ms, deadline) => {
+                assert_eq!(streams.len(), fds.len());
                 assert!((1..=10).contains(&ms));
                 self.deadlines.push(deadline);
                 assert!(Instant::now() < deadline + Duration::from_secs(1));
@@ -512,6 +528,7 @@ impl Trace {
                 "poll"
             },
             Event::Polled(streams, fds, result) => {
+                assert_eq!(streams.len(), fds.len());
                 let last = self.polls.last_mut().unwrap();
                 assert_eq!(last.0, streams);
                 last.2 = result;

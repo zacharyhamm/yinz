@@ -227,8 +227,15 @@ impl ProcessSupervisor {
     pub fn spawn(mut command: Command) -> Result<SpawnedRunner, SetupError> {
         #[cfg(test)]
         let fixture = fixture::registered();
+        #[cfg(not(test))]
+        command.process_group(0);
+        // The opt-in exchange worker creates its group only after arming
+        // its lifetime bound. std's group setter runs before pre_exec.
+        #[cfg(test)]
+        if !fixture.as_ref().is_some_and(fixture::Context::gated_group) {
+            command.process_group(0);
+        }
         let child = command
-            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

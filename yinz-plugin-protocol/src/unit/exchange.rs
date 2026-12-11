@@ -1,7 +1,10 @@
 use super::fixture::*;
 use super::*;
 use crate::supervisor::{
-    fixture::{assert_reaped, Config, Independent, Operation, EXIT, GATE_LOOP, READY},
+    fixture::{
+        assert_consumed, assert_private_running, assert_reaped, assert_reserved_exit, Config,
+        GuardRefusal, Independent, NativeWait, Operation, EXIT, GATE_LOOP, READY,
+    },
     *,
 };
 use std::{cell::Cell, error::Error, os::unix::process::ExitStatusExt, rc::Rc, time::Duration};
@@ -870,7 +873,22 @@ fn neutral_eof_and_epipe_wait_preserve_causes() {
             exit(wait(&c));
             c.exited();
         }
-        ordered(&mut c);
+        let ready = c.trace();
+        assert!(c.x.cursor.ready() && c.x.inbound_error().is_none());
+        assert_eq!(c.receive().unwrap(), FIRST);
+        assert_eq!(c.trace(), ready);
+        assert_eq!(ready.stdout(), wire(FIRST).len());
+        readable(&c.x);
+        assert_eq!(c.receive().unwrap(), NEXT);
+        assert_eq!(c.trace().stdout(), pair().len());
+        finish(&mut c);
+        c.refused();
+        let exhausted = c.trace();
+        assert!(c.x.output.is_none() && c.x.inbound_error().is_none());
+        assert_eq!(exhausted.native, ready.native);
+        assert_eq!(exhausted.diagnostics, ready.diagnostics);
+        assert_eq!(exhausted.polls, ready.polls);
+        assert!(c.x.diagnostics().is_empty() && c.x.diagnostic_error().is_none());
     }
 }
 
@@ -909,6 +927,395 @@ fn neutral_closure_empty_wait_rechecks_live_controls() {
     assert_eq!(t.results, [Ok(0)]);
     assert_eq!(t.diagnostics.len(), 1);
     assert_eq!(t.diagnostics[0].2, Ok(0));
+}
+
+fn gated_case(config: Config) -> Case {
+    let c = Case::new(Config {
+        gated_group: true,
+        ..config
+    });
+    c.w.close(0);
+    assert_private_running(c.w.pid);
+    c
+}
+
+fn assert_broken_input(x: &FrameExchange, w: &Worker, t: &Trace) {
+    assert!(x.input.is_none() && x.output.is_some() && x.stderr.is_some());
+    assert!(x.terminal().is_none() && !t.retired && t.closure);
+    assert_eq!(t.injected, 0);
+    assert_eq!(t.writes, [(0, HEADER_LEN)]);
+    assert_eq!(t.written, [Err(libc::EPIPE)]);
+    assert_eq!(t.accepted(), 0);
+    assert!(t.order.ends_with(&["write", "written", "closure"]));
+    assert!(t.reads.is_empty() && t.polls.is_empty());
+    assert_eq!(
+        t.native,
+        [Operation::Observe(WaitStage::Status, w.pid, false)]
+    );
+    w.guard.context.assert_waits(
+        &[NativeWait::Observe(WaitStage::Status, w.pid, Ok(None))],
+        false,
+    );
+    assert_private_running(w.pid);
+}
+
+#[test]
+fn neutral_epipe_opt_in_owner_unwind_rescues_child() {
+    use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
+
+    struct UnwindAtClosure;
+    let mut c = gated_case(Config {
+        steps: vec![],
+        ..Config::cleanup_live()
+    });
+    let worker = c.w.clone();
+    let weak = Rc::downgrade(&worker);
+    let at_gate = weak.clone();
+    c.on(move |x, w, _, t, event| {
+        if let Closure = event {
+            assert_broken_input(x, w, t);
+            // Outer witness, Case and its installed callback.
+            assert_eq!(at_gate.strong_count(), 3);
+            panic_any(UnwindAtClosure);
+        }
+        Pass
+    });
+    let panic = catch_unwind(AssertUnwindSafe(move || {
+        let mut owned = c;
+        let _ = owned.send(NEXT);
+    }))
+    .unwrap_err();
+    assert!(panic.is::<UnwindAtClosure>());
+    assert_eq!(Rc::strong_count(&worker), 1);
+
+    // FrameExchange and its supervisor have unwound. Both control
+    // writers still belong to the last Worker and its Fixture.
+    let pid = worker.pid;
+    let context = worker.guard.context.clone();
+    assert_eq!(
+        context.take_trace(),
+        [
+            Operation::Observe(WaitStage::RetirementEntry, pid, false),
+            Operation::Signal(SignalStep::InitialGroup, -pid, libc::SIGKILL),
+            Operation::Signal(SignalStep::Direct, pid, libc::SIGKILL),
+            Operation::Observe(WaitStage::Confirmation, pid, false),
+        ]
+    );
+    context.assert_waits(
+        &[
+            NativeWait::Observe(WaitStage::Status, pid, Ok(None)),
+            NativeWait::Observe(WaitStage::RetirementEntry, pid, Ok(None)),
+            NativeWait::Observe(WaitStage::Confirmation, pid, Ok(None)),
+        ],
+        false,
+    );
+    worker.guard.check_guard(|guard| {
+        assert_eq!(guard.refusal, Some(GuardRefusal::Step));
+        assert!(guard.forwarded.is_empty());
+    });
+    assert_private_running(pid);
+    drop(worker);
+    assert!(weak.upgrade().is_none());
+    context.assert_rescued(pid);
+    assert!(context.take_trace().is_empty());
+}
+
+fn assert_prefix(x: &FrameExchange, committed: usize) {
+    let header = committed.min(HEADER_LEN);
+    assert_eq!(x.cursor.used, header);
+    assert_eq!(x.cursor.header[..header], wire(FIRST)[..header]);
+    assert_eq!(
+        x.cursor.length,
+        (header == HEADER_LEN).then_some(FIRST.len())
+    );
+    assert_eq!(x.cursor.body, FIRST[..committed - header]);
+    assert!(!x.cursor.ready() && x.inbound_error().is_none());
+}
+
+fn assert_closure_waits(c: &Case, interrupted: bool) {
+    let pid = c.w.pid;
+    let log = c.trace();
+    assert_eq!((log.injected, log.retries), (0, 0));
+    let mut waits: Vec<_> = (0..log.running)
+        .map(|_| NativeWait::Observe(WaitStage::Status, pid, Ok(None)))
+        .collect();
+    let exit = if interrupted {
+        NativeExit::Signaled(libc::SIGKILL)
+    } else {
+        NativeExit::Exited(EXIT)
+    };
+    if interrupted {
+        assert_eq!(log.running, log.status);
+        waits.push(NativeWait::Observe(
+            WaitStage::RetirementEntry,
+            pid,
+            Ok(None),
+        ));
+        waits.push(NativeWait::Observe(
+            WaitStage::Confirmation,
+            pid,
+            Ok(Some(exit)),
+        ));
+    } else {
+        assert_eq!(log.running + 1, log.status);
+        for stage in [WaitStage::Status, WaitStage::RetirementEntry] {
+            waits.push(NativeWait::Observe(stage, pid, Ok(Some(exit))));
+        }
+    }
+    let RetirementOutcome::Reaped(status) = c.terminal().retirement.outcome else {
+        panic!("missing production reap")
+    };
+    waits.push(NativeWait::Reap(pid, Ok(status)));
+    c.w.guard.context.assert_waits(&waits, true);
+    assert_consumed(pid);
+    // Also compare ordered operations, selectors, actual signal errno,
+    // observation phase and the consuming status against the expected exit.
+    c.reaped(exit);
+}
+
+#[test]
+fn neutral_epipe_empty_boundary_exit() {
+    empty_send(0, false);
+}
+
+#[test]
+fn neutral_epipe_empty_header_exit() {
+    empty_send(2, false);
+}
+
+#[test]
+fn neutral_epipe_empty_body_exit() {
+    empty_send(HEADER_LEN + 2, false);
+}
+
+#[test]
+fn neutral_epipe_empty_interrupt() {
+    empty_send(HEADER_LEN + 2, true);
+}
+
+fn assert_closure_checkpoint(x: &FrameExchange, t: &Trace, deadline: Instant, tripped: bool) {
+    // Sample the lazy status fallback, distinct from wait's entry check.
+    let control = x.hook.control.take();
+    if t.closure && matches!(t.order.as_slice(), [.., "running", _]) {
+        let (checked, due) = control.unwrap();
+        assert_eq!(checked, deadline);
+        if tripped {
+            Due::Token.check(&due.unwrap());
+        } else {
+            assert!(due.is_none());
+        }
+    } else {
+        assert!(control.is_none());
+    }
+    if x.stderr.is_none() {
+        // From the live stderr EOF on, even an interrupted poll must
+        // pass through exactly one checkpoint before another admission.
+        assert!(x.input.is_none() && x.output.is_none());
+        assert!(
+            matches!(
+                t.order.as_slice(),
+                [.., "diagnostic", "diagnosed"]
+                    | [.., "diagnosed" | "polled", "status"]
+                    | [.., "status", "running" | "observed"]
+                    | [.., "running", "poll"]
+                    | [.., "poll", "polled"]
+                    | [.., "running" | "observed", "retire"]
+            ),
+            "{:?}",
+            t.order
+        );
+    }
+}
+
+// The worker stays parked through both live EOFs and two real empty
+// timeouts. The second timeout is the only gate that can end the wait.
+fn empty_send(prefix: usize, interrupt: bool) {
+    const LATE: &[u8] = b"late diagnostics";
+    let mut c = gated_case(if interrupt {
+        Config::cleanup_live()
+    } else {
+        natural()
+    });
+    let deadline = future();
+    let retired = Rc::new(std::cell::RefCell::new(None));
+    let capture = retired.clone();
+    let mut inbound = None;
+    let mut sent_late = false;
+    let mut ticks = 0;
+    let mut tripped = None;
+    c.on(move |x, w, token, t, event| {
+        assert!(x.terminal().is_none() && x.diagnostic_error().is_none());
+        assert_eq!(t.injected, 0);
+        assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5));
+        if t.closure {
+            assert!(x.input.is_none());
+        }
+        if ticks < 2 || interrupt {
+            assert_private_running(w.pid);
+        }
+        assert_closure_checkpoint(x, t, deadline, tripped.is_some());
+        if t.results.last() == Some(&Ok(0)) && !matches!(event, ReadResult(_)) {
+            assert!(x.output.is_none());
+            if prefix == 0 {
+                assert!(x.inbound_error().is_none());
+            } else {
+                let error = x.inbound_error().unwrap();
+                truncated(error, prefix < HEADER_LEN);
+                same(inbound.get_or_insert_with(|| error.clone()), error);
+            }
+        }
+        match event {
+            Write(0, bytes) => {
+                assert!(x.input.is_some() && !t.closure);
+                assert_eq!(bytes, &wire(NEXT)[..HEADER_LEN]);
+            },
+            Written(0, Err(libc::EPIPE)) => assert!(x.input.is_some()),
+            Closure => {
+                assert_broken_input(x, w, t);
+                if prefix > 0 {
+                    w.out(&wire(FIRST)[..prefix]);
+                }
+                w.close(1);
+            },
+            Read(_) => {
+                assert!(t.closure && !sent_late);
+                assert_prefix(x, t.stdout());
+            },
+            Committed(_) => {
+                assert!(t.stdout() <= prefix);
+                assert_prefix(x, t.stdout());
+            },
+            ReadResult(Ok(0)) => {
+                assert_eq!(t.stdout(), prefix);
+                assert_prefix(x, prefix);
+            },
+            ReadResult(Ok(_) | Err(libc::EINTR)) | Decode | Reserve(_) => {},
+            Diagnostic(false, _) => {},
+            DiagnosticResult(false, Err(errno))
+                if errno == libc::EAGAIN || errno == libc::EINTR => {},
+            DiagnosticResult(false, Ok(n)) => {
+                assert!(sent_late && x.output.is_none());
+                assert_eq!(x.diagnostics(), &LATE[..t.stderr()]);
+                if n == 0 {
+                    assert!(x.stderr.is_none());
+                    assert_eq!(x.diagnostics(), LATE);
+                } else if x.diagnostics() == LATE {
+                    assert!(x.stderr.is_some());
+                    w.close(2);
+                }
+            },
+            Status => {},
+            Observed(Ok(status)) => {
+                if ticks == 2 && !interrupt {
+                    assert!(matches!(
+                        status,
+                        ProcessStatus::Exited(ExitObservation {
+                            exit: NativeExit::Exited(EXIT),
+                            phase: ObservationPhase::BeforeSignalAttempt,
+                        })
+                    ));
+                } else {
+                    assert!(matches!(status, ProcessStatus::Running));
+                }
+            },
+            Poll(streams, fds, ms, original) => {
+                assert_eq!((ms, original), (10, deadline));
+                assert!(t.order.ends_with(&["status", "running", "poll"]));
+                assert!(ticks < 2 && x.output.is_none());
+                assert_eq!(t.results.last(), Some(&Ok(0)));
+                if x.stderr.is_some() {
+                    assert_eq!(streams, [PipeStream::Stderr]);
+                    assert_eq!(fds.len(), 1);
+                    if !sent_late {
+                        assert!(x.diagnostics().is_empty());
+                        w.err(LATE);
+                        sent_late = true;
+                    }
+                } else {
+                    assert!(streams.is_empty() && fds.is_empty());
+                    assert_eq!(t.diagnostics.last().unwrap().2, Ok(0));
+                    assert_eq!(x.diagnostics(), LATE);
+                }
+            },
+            Polled([PipeStream::Stderr], [fd], result) => {
+                assert!(t.order.ends_with(&["poll", "polled"]));
+                let pipe = x.stderr.as_ref().unwrap();
+                assert_eq!((fd.fd, fd.events), (pipe.as_raw_fd(), libc::POLLIN));
+                if result != Err(libc::EINTR) {
+                    assert_eq!(result, Ok(1));
+                    assert_ne!(fd.revents & libc::POLLIN, 0);
+                }
+            },
+            Polled([], [], Err(libc::EINTR)) => {},
+            Polled([], [], Ok(0)) => {
+                ticks += 1;
+                if ticks == 2 {
+                    assert_private_running(w.pid);
+                    if interrupt {
+                        tripped = Some(Instant::now());
+                        token.clone().interrupt();
+                    } else {
+                        w.request("exit");
+                        assert_reserved_exit(w.pid, EXIT);
+                    }
+                }
+            },
+            Retire(primary, Some(decision)) => {
+                assert_eq!(ticks, 2);
+                assert_eq!(
+                    t.native,
+                    vec![Operation::Observe(WaitStage::Status, w.pid, false); t.status]
+                );
+                assert!(x.output.is_none() && x.stderr.is_none());
+                epipe(primary);
+                if interrupt {
+                    assert!(tripped.unwrap().elapsed() < Duration::from_secs(5));
+                    assert!(t
+                        .order
+                        .ends_with(&["polled", "status", "running", "retire"]));
+                    Due::Token.check(decision);
+                } else {
+                    assert!(t
+                        .order
+                        .ends_with(&["polled", "status", "observed", "retire"]));
+                    exit(decision);
+                }
+                capture.replace(Some((primary.clone(), inbound.clone())));
+            },
+            other => panic!("unexpected closure event {other:?}"),
+        }
+        Pass
+    });
+
+    broken(&mut c, deadline);
+    let (primary, inbound) = retired.take().unwrap();
+    same(&primary, &c.terminal().primary);
+    match &inbound {
+        Some(sticky) => same(sticky, c.x.inbound_error().unwrap()),
+        None => assert!(c.x.inbound_error().is_none()),
+    }
+    if interrupt {
+        Due::Token.check(wait(&c));
+    } else {
+        exit(wait(&c));
+    }
+    assert_closure_waits(&c, interrupt);
+    for _ in 0..2 {
+        c.refused();
+        let error = c.stored();
+        same(&primary, &c.terminal().primary);
+        if prefix == 0 {
+            assert!(c.x.inbound_error().is_none());
+            same(&primary, &error);
+        } else {
+            let sticky = inbound.as_ref().unwrap();
+            assert!(!std::ptr::eq(frame(sticky), frame(&primary)));
+            same(sticky, c.x.inbound_error().unwrap());
+            same(sticky, &error);
+        }
+        assert_eq!(c.x.diagnostics(), LATE);
+        assert!(c.x.diagnostic_error().is_none());
+    }
 }
 
 #[test]

@@ -618,7 +618,14 @@ impl FrameExchange {
         let mut blocked = false;
         loop {
             self.drain(false);
-            if let Some(error) = self.status().or_else(|| controls.due()) {
+            if let Some(error) = self.status().or_else(|| {
+                let due = controls.due();
+                #[cfg(test)]
+                self.hook
+                    .control
+                    .set(Some((controls.deadline, due.clone())));
+                due
+            }) {
                 return error;
             }
             if let Some(error) = &self.diagnostic_error {

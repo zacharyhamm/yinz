@@ -87,6 +87,8 @@ struct Real {
     gates: Gates,
     pid: Option<libc::pid_t>,
     wait_released: bool,
+    waits: Vec<NativeWait>,
+    rescues: Vec<io::Result<Rescue>>,
     observe_fault: Option<(WaitStage, i32)>,
     config: Config,
     initial_pipes: Vec<(RawFd, PipeIdentity)>,
@@ -96,6 +98,7 @@ struct Real {
 
 #[derive(Debug)]
 pub(crate) struct Config {
+    pub gated_group: bool,
     pub steps: Vec<SignalStep>,
     pub terminal: NativeExit,
     pub disjoint_group: Option<libc::pid_t>,
@@ -108,6 +111,7 @@ pub(crate) struct Config {
 impl Config {
     pub fn terminal(exit: NativeExit) -> Self {
         Self {
+            gated_group: false,
             steps: vec![SignalStep::FinalGroup],
             terminal: exit,
             disjoint_group: None,
@@ -146,6 +150,42 @@ impl Context {
         std::mem::take(&mut self.lock().trace)
     }
 
+    pub(super) fn gated_group(&self) -> bool {
+        matches!(&self.lock().mode, Mode::Real(real) if real.config.gated_group)
+    }
+
+    pub(crate) fn assert_waits(&self, expected: &[NativeWait], released: bool) {
+        let state = self.lock();
+        let Mode::Real(real) = &state.mode else {
+            unreachable!()
+        };
+        assert!(real.config.gated_group && real.gates.control.is_some());
+        assert_eq!(real.waits, expected);
+        assert_eq!(real.wait_released, released);
+        assert!(real.rescues.is_empty());
+    }
+
+    pub(crate) fn assert_rescued(&self, pid: libc::pid_t) {
+        let state = self.lock();
+        let Mode::Real(real) = &state.mode else {
+            unreachable!()
+        };
+        assert!(real.gates.control.is_none());
+        assert!(real.guard.forwarded.is_empty());
+        assert_eq!(real.guard.refusal, Some(GuardRefusal::Step));
+        let [Ok(rescue)] = real.rescues.as_slice() else {
+            panic!("expected one successful rescue, got {:?}", real.rescues);
+        };
+        assert!(real.wait_released);
+        assert_eq!(rescue.event.pid, pid);
+        assert_eq!(rescue.event.code, libc::CLD_EXITED);
+        assert_eq!(rescue.event.status, FALLBACK_EXIT);
+        assert_eq!(rescue.waited, pid);
+        assert!(libc::WIFEXITED(rescue.status));
+        assert_eq!(libc::WEXITSTATUS(rescue.status), FALLBACK_EXIT);
+        assert_eq!(rescue.after, libc::ECHILD);
+    }
+
     pub(super) fn after_spawn(&self, child: &Child) {
         let pid = child.id() as libc::pid_t;
         let mut state = self.lock();
@@ -159,7 +199,13 @@ impl Context {
             panic!("injected unwind before enrollment");
         }
         let reported_pid = real.gates.ready_pid();
-        let pgid = enroll_live(reported_pid, pid, None);
+        let pgid = if real.config.gated_group {
+            assert_eq!(reported_pid, pid);
+            assert_private_running(pid);
+            pid
+        } else {
+            enroll_live(reported_pid, pid, None)
+        };
         assert_ne!(Some(pgid), real.config.disjoint_group);
         real.guard.enroll(
             pid,
@@ -240,6 +286,16 @@ impl Context {
                     return Err(io::Error::from_raw_os_error(errno));
                 }
                 let event = wait_event(pid, blocking);
+                if real.config.gated_group {
+                    real.waits.push(NativeWait::Observe(
+                        stage,
+                        pid,
+                        event
+                            .as_ref()
+                            .map_err(errno)
+                            .and_then(|e| e.checked_exit(pid)),
+                    ));
+                }
                 if stage == WaitStage::RetirementEntry && !real.initial_pipes.is_empty() {
                     real.live_on_entry = Some(event.as_ref().is_ok_and(|event| event.empty()));
                 }
@@ -268,6 +324,12 @@ impl Context {
                     return Err(io::Error::from_raw_os_error(libc::EIO));
                 }
                 let status = child.wait();
+                if real.config.gated_group {
+                    real.waits.push(NativeWait::Reap(
+                        child.id() as libc::pid_t,
+                        status.as_ref().copied().map_err(errno),
+                    ));
+                }
                 real.wait_released = status.is_ok()
                     || status
                         .as_ref()
@@ -298,7 +360,25 @@ pub(super) fn send_signal(
             step,
             selector,
             signal,
-            |pid| retry_interrupted(|| wait_event(pid, false)),
+            |pid| {
+                if !real.config.gated_group {
+                    return retry_interrupted(|| wait_event(pid, false));
+                }
+                if real.wait_released || real.pid != Some(pid) {
+                    return Err(io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                let event = peek(pid, probe_bound())?;
+                let exit = event
+                    .checked_exit(pid)
+                    .map_err(io::Error::from_raw_os_error)?;
+                // Only the direct attempt may race the initial group signal.
+                if (step == SignalStep::InitialGroup && exit.is_some())
+                    || exit.is_some_and(|exit| exit != real.config.terminal)
+                {
+                    return Err(io::Error::other("unexpected child state before signal"));
+                }
+                Ok(event)
+            },
             native_signal,
         ),
     }
@@ -424,7 +504,7 @@ impl ForwardGuard {
             return Ok(witness);
         }
         if witness
-            .terminal_exit(enrollment.pid)
+            .checked_exit(enrollment.pid)
             .ok()
             .flatten()
             .is_some_and(|exit| step != SignalStep::FinalGroup || exit == enrollment.terminal)
@@ -435,10 +515,154 @@ impl ForwardGuard {
     }
 }
 
+// Results alongside the operation trace, captured before the supervisor
+// interprets a wait or builds its retirement report.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NativeWait {
+    Observe(WaitStage, libc::pid_t, Result<Option<NativeExit>, i32>),
+    Reap(libc::pid_t, Result<ExitStatus, i32>),
+}
+
+fn errno(error: &io::Error) -> i32 {
+    error.raw_os_error().unwrap_or(-1)
+}
+
 impl WaitEvent {
+    fn checked_exit(self, pid: libc::pid_t) -> Result<Option<NativeExit>, i32> {
+        match self.code {
+            0 if self.pid == 0 && self.status == 0 => Ok(None),
+            libc::CLD_EXITED if self.pid == pid => Ok(Some(NativeExit::Exited(self.status))),
+            libc::CLD_KILLED | libc::CLD_DUMPED if self.pid == pid => {
+                Ok(Some(NativeExit::Signaled(self.status)))
+            },
+            _ => Err(libc::EINVAL),
+        }
+    }
+
     fn empty(self) -> bool {
         self.pid == 0 && self.code == 0
     }
+}
+
+fn probe_bound() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+// Keep the exchange fixture's oracle independent of wait_event and its
+// decoder. Only the supervisor can consume while it owns the direct child.
+fn peek(pid: libc::pid_t, until: Instant) -> io::Result<WaitEvent> {
+    if pid <= 1 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    while Instant::now() < until {
+        // Some kernels leave the no-event record untouched. Clear it on
+        // every attempt, including after EINTR.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if info.si_signo == 0 && info.si_code == 0 {
+            return Ok(WaitEvent {
+                pid: 0,
+                code: 0,
+                status: 0,
+            });
+        }
+        if info.si_signo != libc::SIGCHLD {
+            return Err(io::Error::other("expected SIGCHLD"));
+        }
+        // SIGCHLD selects the child fields in siginfo.
+        let event = WaitEvent {
+            pid: unsafe { info.si_pid() },
+            code: info.si_code,
+            status: unsafe { info.si_status() },
+        };
+        if event
+            .checked_exit(pid)
+            .map_err(io::Error::from_raw_os_error)?
+            .is_none()
+        {
+            return Err(io::Error::other("empty SIGCHLD record"));
+        }
+        return Ok(event);
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+pub(crate) fn assert_private_running(pid: libc::pid_t) {
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+    assert_ne!(unsafe { libc::getpgrp() }, pid);
+    assert!(peek(pid, probe_bound()).unwrap().empty());
+}
+
+pub(crate) fn assert_consumed(pid: libc::pid_t) {
+    assert_eq!(
+        peek(pid, probe_bound()).unwrap_err().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+fn reserved_exit(pid: libc::pid_t, until: Instant) -> io::Result<WaitEvent> {
+    loop {
+        let event = peek(pid, until)?;
+        if !event.empty() {
+            return Ok(event);
+        }
+        std::thread::yield_now();
+    }
+}
+
+pub(crate) fn assert_reserved_exit(pid: libc::pid_t, code: i32) {
+    let event = reserved_exit(pid, probe_bound()).unwrap();
+    assert_eq!(
+        (event.pid, event.code, event.status),
+        (pid, libc::CLD_EXITED, code)
+    );
+}
+
+#[derive(Debug)]
+struct Rescue {
+    event: WaitEvent,
+    waited: libc::pid_t,
+    status: i32,
+    after: i32,
+}
+
+// Called only after owner unwind and closure of both control writers.
+// Consume even an unexpected verified exit, retaining both results for
+// the outer assertion. Never panic from Drop on a wait failure.
+fn rescue(pid: libc::pid_t, released: &mut bool) -> io::Result<Rescue> {
+    let until = probe_bound();
+    let event = reserved_exit(pid, until)?;
+    while Instant::now() < until {
+        let mut status = 0;
+        match syscall(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }) {
+            Ok(0) => std::thread::yield_now(),
+            Ok(waited) if waited == pid => {
+                *released = true;
+                let after = match peek(pid, until) {
+                    Err(error) => error.raw_os_error().ok_or(error)?,
+                    Ok(_) => return Err(io::Error::other("child still waitable after rescue")),
+                };
+                return Ok(Rescue {
+                    event,
+                    waited,
+                    status,
+                    after,
+                });
+            },
+            Ok(_) => return Err(io::Error::other("rescue returned the wrong PID")),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -676,6 +900,8 @@ impl Fixture {
                     gates,
                     pid: None,
                     wait_released: false,
+                    waits: Vec::new(),
+                    rescues: Vec::new(),
                     observe_fault: None,
                     config,
                     initial_pipes: Vec::new(),
@@ -766,6 +992,16 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if self.context.gated_group() {
+            self.with_real(|real| {
+                real.gates.end();
+                if let Some(pid) = real.pid.filter(|_| !real.wait_released) {
+                    let result = rescue(pid, &mut real.wait_released);
+                    real.rescues.push(result);
+                }
+            });
+            return;
+        }
         let _ = self.fallback_reap();
     }
 }
