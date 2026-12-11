@@ -38,7 +38,7 @@ impl PickOptions {
                     .any(|root| root.is_empty() || root.contains('\0'))
         }) {
             let message = if allow_multiple_roots {
-                "roots must contain at least one nonempty path without NUL"
+                "roots must be a nonempty list and each entry must be nonempty and NUL-free"
             } else {
                 "roots must contain exactly one nonempty starting path without NUL"
             };

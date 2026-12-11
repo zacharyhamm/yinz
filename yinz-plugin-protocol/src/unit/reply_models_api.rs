@@ -245,6 +245,7 @@ fn scoped_pick_request_legacy_contract() {
         r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":true,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
         r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":false,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
         r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"recursive":null,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
+        r#"{"options":{"kind":"file","roots":["/legacy/src","other","/legacy/src","./vendor"],"extensions":["rs","tar.gz"],"hidden":true,"timeoutMs":18446744073709551615},"cwd":"/legacy"}"#,
     ] {
         let decoded =
             decode_pick_request_reply(&request, serde_json::from_str(literal).unwrap()).unwrap();
@@ -299,6 +300,28 @@ fn scoped_pick_request_legacy_contract() {
         current_bytes,
     );
 
+    let mixed_roots = serde_json::from_str(
+        r#"{"options":{"kind":"file","roots":["/legacy/src",""],"recursive":true},"cwd":"/legacy"}"#,
+    )
+    .unwrap();
+    let error = decode_pick_request_reply(&request, mixed_roots).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "validating Pick(Request) success reply: roots must be a nonempty list and each entry must be nonempty and NUL-free"
+    );
+
+    let assert_invalid_options = |options| {
+        let mut wire = json!({"options": options, "cwd": "/legacy"});
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+        wire["options"]["recursive"] = json!(true);
+        assert!(
+            decode_pick_request_reply(&request, wire.clone()).is_err(),
+            "{wire}"
+        );
+    };
     for roots in [
         json!([]),
         json!("path"),
@@ -307,28 +330,16 @@ fn scoped_pick_request_legacy_contract() {
         json!(["valid", "invalid\0path"]),
         json!(["valid", 7]),
     ] {
-        let wire = json!({"options": {"kind": "file", "roots": roots, "recursive": true}, "cwd": "/legacy"});
-        assert!(
-            decode_pick_request_reply(&request, wire.clone()).is_err(),
-            "{wire}"
-        );
+        assert_invalid_options(json!({"kind": "file", "roots": roots}));
     }
     for extensions in [json!("rs"), json!([true])]
         .into_iter()
         .chain(INVALID_PICK_EXTENSIONS.map(|extension| json!([extension])))
     {
-        let wire = json!({"options": {"kind": "file", "extensions": extensions, "recursive": true}, "cwd": "/legacy"});
-        assert!(
-            decode_pick_request_reply(&request, wire.clone()).is_err(),
-            "{wire}"
-        );
+        assert_invalid_options(json!({"kind": "file", "extensions": extensions}));
     }
     for extensions in [json!([]), json!(["rs"])] {
-        let wire = json!({"options": {"kind": "directory", "extensions": extensions, "recursive": true}, "cwd": "/legacy"});
-        assert!(
-            decode_pick_request_reply(&request, wire.clone()).is_err(),
-            "{wire}"
-        );
+        assert_invalid_options(json!({"kind": "directory", "extensions": extensions}));
     }
     for timeout in [
         "-1",
