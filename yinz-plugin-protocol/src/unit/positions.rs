@@ -101,3 +101,58 @@ fn malformed_data_apply_does_not_select_or_modify_a_direct_slot() {
     assert!(command_field(&mut generic).is_none());
     assert_eq!(generic, original);
 }
+
+#[test]
+fn event_and_reply_paths_select_only_canonical_slots_for_steel() {
+    use crate::{is_event_byte_path, is_reply_byte_path};
+    use yinz_types::data::CommandType::*;
+
+    let parts = |path: &str| {
+        path.split('/')
+            .skip(1)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for (path, selected) in [
+        ("/RunCommandResult/1", true),
+        ("/RunCommandResult/2", true),
+        ("/RunCommandResult/01", false),
+        ("/RunCommandResult/3/Blob", false),
+        ("/WebRequestResult/2", true),
+        ("/PaneOutput/data", true),
+        ("/RunCommandOutput/data", true),
+        ("/WebRequestStreamChunk/chunk", true),
+        ("/PluginDataChanged/rows/rows/01/2/Blob", true),
+        ("/PluginDataChanged/rows/1/0/0/Blob", false),
+        ("/PluginDataChanged/rows/rows/0/text/Blob", false),
+        ("/UserAction/0/Write/bytes", false),
+        ("/ActionComplete/0/Write/bytes", false),
+        ("/InitialKeybinds/0/1/0/1/0/Write/bytes", false),
+        ("/ModeUpdate/keybinds/0/1/0/1/0/Write/bytes", false),
+    ] {
+        assert_eq!(is_event_byte_path(&parts(path)), selected, "{path}");
+    }
+    for (kind, path, selected) in [
+        (FsRead, "", true),
+        (FsRead, "/0", false),
+        (GetPaneGitProbe, "/metadata", true),
+        (GetPaneGitProbe, "/config", true),
+        (GetPaneGitProbe, "/3", false),
+        (GetPaneGitProbe, "/4", false),
+        (DataFetch, "/rows/01/2/Blob", true),
+        (DataFetch, "/1/0/0/Blob", false),
+        (DataWatch, "/rows/rows/0/0/Blob", true),
+        (DataWatch, "/1/rows/0/0/Blob", false),
+        (DataWatch, "/rows/1/0/0/Blob", false),
+        (DataCatalog, "/0/def/attrs/01/default/Blob", true),
+        (DataCatalog, "/0/2/2/0/6/Blob", false),
+        (DataCatalog, "/0/def/attrs/1/default/Text", false),
+        (GetPluginIds, "", false),
+    ] {
+        assert_eq!(
+            is_reply_byte_path(&kind, &parts(path)),
+            selected,
+            "{kind}/{path}"
+        );
+    }
+}

@@ -824,3 +824,172 @@ fn command_aggregate_byte_budget_counts_all_compact_leaves() {
         }
     }
 }
+
+#[test]
+fn bare_data_fetch_preserves_numeric_object_row_key() {
+    let mut runtime = Runtime::new(|command| {
+        assert_eq!(command, json!({"DataFetch":{}}));
+        Ok(
+            json!({"columns":["blob"],"rows":{"01":[{"Blob":{"$yinz-bytes":"AID/"}}]},
+            "truncated":false,"next_cursor":null}),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        runtime
+            .eval(
+                r#"
+        (define fetched (yinz-command (hash "DataFetch" (hash))))
+        (define blob (hash-ref (car (hash-ref (hash-ref fetched "rows") "01")) "Blob"))
+        (list (bytevector? blob) (bytes-length blob) (bytes->list blob))
+    "#
+            )
+            .unwrap()
+            .values
+            .last()
+            .unwrap(),
+        "(#true 3 (0 128 255))"
+    );
+}
+
+#[test]
+fn shared_codec_values_keep_scheme_bytevectors_lists_hashes_and_null() {
+    use yinz_plugin_protocol::{encode_event, encode_reply, SuccessReply};
+    use yinz_types::data::{CommandType, Event, PaneGitProbe};
+
+    let kind = CommandType::GetPaneGitProbe;
+    let named = encode_reply(
+        &kind,
+        SuccessReply::GetPaneGitProbe(Some(PaneGitProbe {
+            host: "remote".into(),
+            cwd: "/src".into(),
+            exit_code: Some(128),
+            metadata: vec![0, 128, 255],
+            config: vec![255, 0],
+        })),
+    )
+    .unwrap();
+    let pending = encode_reply(&kind, SuccessReply::GetPaneGitProbe(None)).unwrap();
+    let mut git = [
+        named,
+        json!(["remote", "/src", 128, [0, 128, 255], [255, 0]]),
+        pending,
+    ]
+    .into_iter();
+    let mut runtime = Runtime::new(move |cmd| {
+        if cmd.get("GetPaneGitProbe").is_some() {
+            Ok(git.next().unwrap())
+        } else if cmd.get("FsRead").is_some() {
+            Ok(json!([0, 128, 255]))
+        } else {
+            encode_reply(
+                &CommandType::GetPluginIds,
+                SuccessReply::Json(json!({"$yinz-bytes":"%%%","array":[0,255]})),
+            )
+        }
+    })
+    .unwrap();
+    for (code, result) in [
+        (
+            r#"(let* ((probe (yinz-command (hash "GetPaneGitProbe" (hash))))
+                   (metadata (hash-ref probe "metadata")) (config (hash-ref probe "config")))
+              (list (bytevector? metadata) (bytevector? config)
+                    (bytes->list metadata) (bytes->list config)))"#,
+            "(#true #true (0 128 255) (255 0))",
+        ),
+        (
+            r#"(let* ((probe (yinz-command (hash "GetPaneGitProbe" (hash))))
+                   (metadata (list-ref probe 3)) (config (list-ref probe 4)))
+              (list (list? metadata) (list? config) metadata config))"#,
+            "(#true #true (0 128 255) (255 0))",
+        ),
+        (
+            r#"(json-null? (yinz-command (hash "GetPaneGitProbe" (hash))))"#,
+            "#true",
+        ),
+        (
+            r#"(let ((data (yinz-command (hash "FsRead" (hash)))))
+              (list (bytevector? data) (bytes->list data)))"#,
+            "(#true (0 128 255))",
+        ),
+        (
+            r#"(let ((ordinary (yinz-command "GetPluginIds")))
+              (list (string=? (hash-ref ordinary "$yinz-bytes") "%%%")
+                    (list? (hash-ref ordinary "array")) (hash-ref ordinary "array")))"#,
+            "(#true #true (0 255))",
+        ),
+    ] {
+        assert_eq!(runtime.eval(code).unwrap().values, [result]);
+    }
+    runtime
+        .eval("(define seen #f) (define (update event) (set! seen event) #f)")
+        .unwrap();
+    runtime
+        .update(
+            encode_event(&Event::RunCommandResult(
+                Some(4),
+                vec![0, 128, 255],
+                vec![255, 0],
+                Default::default(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime
+            .eval(
+                r#"(let* ((reply (hash-ref seen "RunCommandResult"))
+        (out (list-ref reply 1)) (err (list-ref reply 2)))
+        (list (bytevector? out) (bytevector? err) (bytes->list out) (bytes->list err)))"#
+            )
+            .unwrap()
+            .values,
+        ["(#true #true (0 128 255) (255 0))"]
+    );
+}
+
+#[test]
+fn large_git_reply_inbound_aggregate_boundary() {
+    use yinz_plugin_protocol::{encode_reply, SuccessReply};
+    use yinz_types::data::{CommandType, PaneGitProbe};
+
+    for extra in [0, 1] {
+        let half = binary::MAX_BYTES / 2;
+        let wire = encode_reply(
+            &CommandType::GetPaneGitProbe,
+            SuccessReply::GetPaneGitProbe(Some(PaneGitProbe {
+                host: "remote".into(),
+                cwd: "/src".into(),
+                exit_code: Some(128),
+                metadata: vec![128; half],
+                config: vec![255; half + extra],
+            })),
+        )
+        .unwrap();
+        let mut once = Some(wire);
+        let mut runtime = Runtime::new(move |cmd| {
+            assert_eq!(cmd, json!({"GetPaneGitProbe":{}}));
+            Ok(once.take().unwrap())
+        })
+        .unwrap();
+        let result = runtime.eval(
+            r#"
+            (let* ((reply (yinz-command (hash "GetPaneGitProbe" (hash))))
+                   (metadata (hash-ref reply "metadata")) (config (hash-ref reply "config")))
+              (list (bytevector? metadata) (bytevector? config) (bytes-length metadata)
+                    (bytes-length config) (bytes-ref metadata 0) (bytes-ref metadata 33554431)
+                    (bytes-ref config 0) (bytes-ref config 33554431)))
+        "#,
+        );
+        if extra == 0 {
+            assert_eq!(
+                result.unwrap().values,
+                ["(#true #true 33554432 33554432 128 128 255 255)"]
+            );
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("binary payload exceeds 64 MiB"), "{error}");
+            assert_eq!(runtime.eval("(+ 1 2)").unwrap().values, ["3"]);
+        }
+    }
+}

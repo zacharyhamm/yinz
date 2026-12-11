@@ -5,11 +5,12 @@ use crate::response::{value, DecodedResponse};
 use crate::PluginInstruction;
 use std::collections::BTreeSet;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_plugin_protocol::{encode_reply, SuccessReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_storage::plugin_data_store;
 use yinz_types::data::{
-    validate_namespace, DataEntityInfo, DataError, EntityDef, Event, EventType, FetchRequest,
-    Mutation, PermissionType, WatchMode, SHARED_NAMESPACE_PREFIX,
+    validate_namespace, CommandType, DataEntityInfo, DataError, EntityDef, Event, EventType,
+    FetchRequest, Mutation, PermissionType, WatchMode, SHARED_NAMESPACE_PREFIX,
 };
 use yinz_types::internal_ids::DataWatchId;
 
@@ -115,7 +116,8 @@ pub(super) fn data_fetch(env: &mut PluginEnv, request: FetchRequest) -> Result<D
     match resolve_fetch_namespace(env, &request)
         .and_then(|namespace| env.data_access.plugin_data().fetch(&namespace, &request))
     {
-        Ok(rows) => crate::binary_data::rows(&rows).map(DecodedResponse::Json),
+        Ok(rows) => encode_reply(&CommandType::DataFetch, SuccessReply::DataFetch(rows))
+            .map(DecodedResponse::Json),
         Err(e) => Err(anyhow!("{e}")),
     }
 }
@@ -134,7 +136,11 @@ pub(super) fn data_catalog(
     namespace: Option<String>,
 ) -> Result<DecodedResponse> {
     match catalog_entities(env, namespace) {
-        Ok(entities) => crate::binary_data::catalog(entities).map(DecodedResponse::Json),
+        Ok(entities) => encode_reply(
+            &CommandType::DataCatalog,
+            SuccessReply::DataCatalog(entities),
+        )
+        .map(DecodedResponse::Json),
         Err(e) => Err(anyhow!("{e}")),
     }
 }
@@ -201,10 +207,8 @@ pub(super) fn data_watch(
                 .lock()
                 .unwrap()
                 .insert(EventType::PluginDataChanged);
-            Ok(DecodedResponse::Json(serde_json::json!({
-                "watch_id": handle.watch_id,
-                "rows": crate::binary_data::rows(&handle.rows)?,
-            })))
+            encode_reply(&CommandType::DataWatch, SuccessReply::DataWatch(handle))
+                .map(DecodedResponse::Json)
         },
         Err(e) => Err(anyhow!("{e}")),
     }

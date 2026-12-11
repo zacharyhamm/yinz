@@ -524,8 +524,8 @@ pub(super) fn get_pane_git_probe(
     let response = await_pane_git_probe_response(env, pane_id, receiver);
 
     match response {
-        GetPaneGitProbeResponse::Ok(probe) => crate::response::git_probe(probe),
-        GetPaneGitProbeResponse::Pending => value(()),
+        GetPaneGitProbeResponse::Ok(probe) => crate::response::git_probe(Some(probe)),
+        GetPaneGitProbeResponse::Pending => crate::response::git_probe(None),
         GetPaneGitProbeResponse::Err(error) => Err(anyhow!(error)),
     }
 }

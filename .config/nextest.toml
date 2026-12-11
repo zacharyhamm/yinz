@@ -82,9 +82,10 @@ priority = 50
 fail-fast = false
 slow-timeout = { period = "15s", terminate-after = 4 }
 
-# A 64 MiB numeric byte array occupies several GiB as an owned JSON Value.
+# Full-size binary codec fixtures allocate large buffers. A 64 MiB numeric byte array
+# can occupy several GiB as an owned JSON Value.
 [[profile.unit.overrides]]
-filter = 'package(yinz-plugin-protocol) & test(/^legacy_wire_tests::large_/)'
+filter = '(package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|event_tests|reply_tests)::large_/)) | (package(yinz-steel) & test(=binary_tests::large_git_reply_inbound_aggregate_boundary))'
 threads-required = "num-test-threads"
 priority = 100
 

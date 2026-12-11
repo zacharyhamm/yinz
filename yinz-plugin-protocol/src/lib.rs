@@ -1,17 +1,30 @@
-//! Wire decoding and compact byte positions for bare Yinz plugin commands.
+//! Wire codecs and compact byte positions for bare Yinz plugin commands, events and replies.
 
+mod binary_data;
 mod command;
+mod event;
 mod positions;
+mod reply;
 
 pub use command::decode_command;
-pub use positions::is_compact_command_byte_path;
+pub use event::{decode_event, encode_event};
+pub use positions::{
+    has_typed_reply, is_compact_command_byte_path, is_event_byte_path, is_reply_byte_path,
+};
+pub use reply::{decode_reply, encode_reply, SuccessReply};
 
 #[cfg(test)]
 #[path = "unit/command.rs"]
 mod command_tests;
+#[cfg(test)]
+#[path = "unit/event.rs"]
+mod event_tests;
 #[cfg(test)]
 #[path = "unit/legacy_wire.rs"]
 mod legacy_wire_tests;
 #[cfg(test)]
 #[path = "unit/positions.rs"]
 mod positions_tests;
+#[cfg(test)]
+#[path = "unit/reply.rs"]
+mod reply_tests;

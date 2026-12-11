@@ -11,6 +11,8 @@ pub use yinz_plugin_protocol::decode_command;
 use anyhow::Result;
 use serde_json::Value;
 use steel::rvals::SteelVal;
+use yinz_plugin_protocol::{has_typed_reply, is_event_byte_path, is_reply_byte_path};
+use yinz_types::data::CommandType;
 
 pub use yinz_types::compact_bytes::{MARKER, MAX_BYTES};
 
@@ -27,50 +29,22 @@ pub(crate) fn reply(command: &Value, value: &Value) -> Result<SteelVal> {
         .get("__yinz_runtime")
         .and_then(|value| value.get("command"))
         .unwrap_or(command);
-    let name = command
+    let kind = command
         .as_object()
         .and_then(|command| command.keys().next())
-        .map(String::as_str);
-    match name {
-        Some("FsRead") => crate::bridge::to_typed(value, |path| path.is_empty()),
-        Some("GetPaneGitProbe") => crate::bridge::to_typed(
-            value,
-            |path| matches!(path, [field] if field == "metadata" || field == "config"),
-        ),
-        Some("DataFetch") => crate::bridge::to_typed(value, rows_byte_path),
-        Some("DataWatch") => crate::bridge::to_typed(value, |path| {
-            path.first().is_some_and(|key| key == "rows") && rows_byte_path(&path[1..])
-        }),
-        Some("DataCatalog") => crate::bridge::to_typed(value, catalog_byte_path),
+        .and_then(|name| name.parse::<CommandType>().ok());
+    match kind {
+        Some(kind) if has_typed_reply(&kind) => {
+            crate::bridge::to_typed(value, |path| is_reply_byte_path(&kind, path))
+        },
         _ => crate::to_scheme(value),
     }
 }
 
 pub(crate) fn event(value: &Value) -> Result<SteelVal> {
-    crate::bridge::to_typed(value, |path| match path {
-        [event, field] => match event.as_str() {
-            "PaneOutput" | "RunCommandOutput" => field == "data",
-            "WebRequestStreamChunk" => field == "chunk",
-            "RunCommandResult" => field == "1" || field == "2",
-            "WebRequestResult" => field == "2",
-            _ => false,
-        },
-        [event, rows, rest @ ..] if event == "PluginDataChanged" && rows == "rows" => {
-            rows_byte_path(rest)
-        },
-        _ => false,
-    })
+    crate::bridge::to_typed(value, is_event_byte_path)
 }
 
-fn rows_byte_path(path: &[String]) -> bool {
-    matches!(path, [rows, row, column, blob] if rows == "rows" && index(row) && index(column) && blob == "Blob")
-}
-fn index(value: &str) -> bool {
-    value.parse::<usize>().is_ok()
-}
-fn catalog_byte_path(path: &[String]) -> bool {
-    matches!(path, [entity, def, attrs, attr, default, blob] if index(entity) && def == "def" && attrs == "attrs" && index(attr) && default == "default" && blob == "Blob")
-}
 pub(crate) fn decode_utf8(value: SteelVal) -> Result<String> {
     match value {
         SteelVal::ByteVector(bytes) => bytes.with_bytes(|bytes| {

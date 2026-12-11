@@ -28,10 +28,16 @@ fn steel_data_values_conflict_rollback_watch_disposal_and_namespace_persistence(
             (yinz-data-define "shared:steel_sdk" shared)
             (yinz-data-apply "shared:steel_sdk" (list
               (yinz-data-put "shared_item" (hash "text" "shared from Scheme") (hash "uid" "shared"))))
-            (yinz-data-define json-null (data-definition "items"
+            (define items (data-definition "items"
               (list (list "n" "Int") (list "r" "Real") (list "text" "Text") (list "json" "Json")
                 (list "blob" "Blob") (list "flag" "Bool") (list "nullable" "Text")
                 (list "host_id" "Text") (list "yinz_session_name" "Text"))))
+            (yinz-data-define json-null (hash-insert items "attrs"
+              (map (lambda (attr)
+                (if (equal? (hash-ref attr "name") "blob")
+                  (hash-insert attr "default" (hash "Blob" (bytes 255 128 0)))
+                  attr))
+                (hash-ref items "attrs"))))
             (define values (list
               (list "n" (hash "Int" 9223372036854775807)) (list "r" (hash "Real" 1.0))
               (list "text" (hash "Text" "hello")) (list "json" (hash "Text" "{\"nested\":[1,true]}"))
@@ -53,8 +59,14 @@ fn steel_data_values_conflict_rollback_watch_disposal_and_namespace_persistence(
             (assert-data (equal? (data-value first "blob") (bytes 0 128 255)))
             (assert-data (equal? (data-value first "host_id") "author-host"))
             (assert-data (equal? (data-value first "yinz_session_name") "author-session"))
-            (assert-data (not (null? (filter (lambda (entry) (equal? (hash-ref (hash-ref entry "def") "name") "items"))
-              (yinz-command (hash "DataCatalog" (hash "namespace" json-null)))))))
+            (define catalog-items (filter (lambda (entry) (equal? (hash-ref (hash-ref entry "def") "name") "items"))
+              (yinz-command (hash "DataCatalog" (hash "namespace" json-null)))))
+            (assert-data (not (null? catalog-items)))
+            (define blob-attr (car (filter (lambda (attr) (equal? (hash-ref attr "name") "blob"))
+              (hash-ref (hash-ref (car catalog-items) "def") "attrs"))))
+            (define default-blob (hash-ref (hash-ref blob-attr "default") "Blob"))
+            (assert-data (bytevector? default-blob))
+            (assert-data (equal? (bytes->list default-blob) '(255 128 0)))
             (define (rename text revision)
               (data-update "items" row-filter (list (list "text" (hash "Text" text))) revision))
             (yinz-data-apply json-null (list (rename "second author" (data-value second "rev"))))

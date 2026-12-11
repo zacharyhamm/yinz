@@ -725,7 +725,10 @@ fn dispatch_command(
         }
     })? {
         DecodedResponse::Json(value) => Ok(value),
-        DecodedResponse::Bytes(bytes) => yinz_steel::binary::encode(&bytes),
+        DecodedResponse::Bytes(bytes) => yinz_plugin_protocol::encode_reply(
+            &command_type,
+            yinz_plugin_protocol::SuccessReply::FsRead(bytes),
+        ),
     }
 }
 

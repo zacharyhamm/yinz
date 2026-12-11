@@ -55,22 +55,24 @@ pub fn to_scheme(value: &Value) -> Result<SteelVal> {
     )
 }
 
-pub(crate) fn to_typed(value: &Value, binary: fn(&[String]) -> bool) -> Result<SteelVal> {
+pub(crate) fn to_typed(value: &Value, binary: impl Fn(&[String]) -> bool) -> Result<SteelVal> {
     encode(
         value,
         0,
         &mut Budget::new(MAX_INPUT_ITEMS, MAX_INPUT_BYTES),
         &mut Vec::new(),
-        Some(binary),
+        Some(&binary),
     )
 }
+
+type BytePath<'a> = &'a dyn Fn(&[String]) -> bool;
 
 fn encode(
     value: &Value,
     depth: usize,
     budget: &mut Budget,
     path: &mut Vec<String>,
-    binary: Option<fn(&[String]) -> bool>,
+    binary: Option<BytePath<'_>>,
 ) -> Result<SteelVal> {
     budget.visit(depth, 0)?;
     if binary.is_some_and(|binary| binary(path)) {

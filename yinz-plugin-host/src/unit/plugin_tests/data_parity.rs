@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex,
     },
 };
+use yinz_plugin_protocol::{encode_reply, SuccessReply};
 use yinz_storage::plugin_data_store::{PluginDataStore, SqlitePluginDataBackend};
 use yinz_types::data::*;
 use yinz_types::internal_ids::DataWatchId;
@@ -93,9 +94,11 @@ impl DataHost {
                     .store
                     .fetch(&self.namespace(request.namespace.as_deref()), request);
                 match result {
-                    Ok(rows) => crate::binary_data::rows(&rows)
-                        .map(crate::response::DecodedResponse::Json)
-                        .map_err(|e| e.to_string()),
+                    Ok(rows) => {
+                        encode_reply(&CommandType::DataFetch, SuccessReply::DataFetch(rows))
+                            .map(crate::response::DecodedResponse::Json)
+                            .map_err(|e| e.to_string())
+                    },
                     Err(error) => Err(error.to_string()),
                 }
             },
@@ -132,7 +135,7 @@ impl DataHost {
                     Ok(rows) => {
                         watches.insert(watch_id, (request.clone(), rows.clone()));
                         json_reply(
-                            serde_json::json!({"watch_id":watch_id,"rows":crate::binary_data::rows(&rows).unwrap()}),
+                            serde_json::json!({"watch_id":watch_id,"rows":encode_reply(&CommandType::DataFetch, SuccessReply::DataFetch(rows)).unwrap()}),
                         )
                     },
                     Err(error) => Err(error.to_string()),

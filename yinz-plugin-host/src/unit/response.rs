@@ -10,7 +10,7 @@ fn remote_git_probe_keeps_large_metadata_and_config_compact() {
         metadata: vec![255; 200_001],
         config: vec![0; 200_001],
     };
-    let value = git_probe(probe.clone()).unwrap().expect_json();
+    let value = git_probe(Some(probe.clone())).unwrap().expect_json();
     assert_eq!(value["host"], "remote");
     assert_eq!(value["cwd"], "/project");
     assert_eq!(value["exit_code"], 128);

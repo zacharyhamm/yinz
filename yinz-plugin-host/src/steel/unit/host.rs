@@ -664,6 +664,12 @@ fn unload_mailbox_drains_replies_under_their_original_attachments() {
           (when (hash-contains? event "CustomMessage")
             (yinz-then (yinz-run-command (hash "command" (list "/usr/bin/true")))
               (lambda (reply)
+                (define stdout (hash-ref reply "stdout"))
+                (define stderr (hash-ref reply "stderr"))
+                (unless (and (bytevector? stdout) (bytevector? stderr)
+                             (equal? (bytes->list stdout) (if (= count 0) '(0 128 255) '(254 3)))
+                             (equal? (bytes->list stderr) (if (= count 0) '(129 1) '(7 240 0))))
+                  (error "wrong unload reply bytes"))
                 (yinz-command (hash "ShowCursor" (list 2 3)))
                 (set! count (+ count 1))
                 (when (= count 2) (yinz-resolve! finished #t))))) #f)
@@ -675,7 +681,10 @@ fn unload_mailbox_drains_replies_under_their_original_attachments() {
     )
     .unwrap();
     plugin.load(&BTreeMap::new(), true).unwrap();
-    for client in [old, replacement] {
+    for (client, stdout, stderr) in [
+        (old, vec![0, 128, 255], vec![129, 1]),
+        (replacement, vec![254, 3], vec![7, 240, 0]),
+    ] {
         senders.session.register_attachment(client);
         plugin.env_mut().client_id = client;
         plugin
@@ -704,7 +713,7 @@ fn unload_mailbox_drains_replies_under_their_original_attachments() {
                 id,
                 client,
                 Some(generation),
-                Event::RunCommandResult(Some(0), vec![], vec![], context),
+                Event::RunCommandResult(Some(0), stdout, stderr, context),
             ))
             .unwrap();
     }
@@ -1351,4 +1360,310 @@ fn callback_rejects_attachment_and_cancellation_before_decoding() {
     );
     assert!(!uncancelled.cancel_tripped.load(Ordering::Acquire));
     assert_eq!(uncancelled.client_id, original);
+}
+
+#[test]
+fn raw_binary_replies_and_watch_event_keep_compact_wire() {
+    use yinz_storage::{data_access::DataAccess, plugin_data_store::private_namespace};
+    use yinz_types::{
+        data::{
+            ApplyReport, AttrDef, AttrKind, DataEntityInfo, DataRows, DataValue, EntityDef,
+            FetchRequest, Mutation, Pred, WatchMode,
+        },
+        internal_ids::{DataRowId, DataWatchId},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("bytes.bin"), [0, 128, 255]).unwrap();
+    let mut env = env();
+    env.plugin_cwd = root.path().to_owned();
+    env.data_access = Arc::new(DataAccess::sqlite(root.path()));
+    assert!(!env.plugin_config.is_builtin());
+    env.set_permissions([PermissionType::ReadFiles, PermissionType::PluginData].into());
+    let generation = next_generation().unwrap();
+    env.generation = Some(generation);
+    let _mailbox = PluginReplies::new(generation);
+    let plugin = crate::PluginId::new(42);
+    let actor = crate::ClientId::new(8);
+    env.plugin_id = plugin;
+    env.client_id = actor;
+    assert_ne!(actor, env.owner_client_id);
+    let (send, observe) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(send));
+    let call =
+        |env: &mut PluginEnv, cmd: PluginCommand| dispatch(env, serde_json::to_value(cmd).unwrap());
+
+    assert_eq!(
+        call(
+            &mut env,
+            PluginCommand::FsRead {
+                path: "/host/bytes.bin".into(),
+                max_bytes: None,
+                offset: None
+            }
+        )
+        .unwrap(),
+        json!({"$yinz-bytes": "AID/"}),
+    );
+
+    let own = env.data_owner.to_string();
+    let own_namespace = private_namespace(&own);
+    let foreign = "file:///foreign.scm";
+    let shared = "file:///shared.scm";
+    let shared_namespace = "shared:wire";
+    let definition = |name, bytes| {
+        EntityDef::new(name, 2)
+            .attr(AttrDef::new("blob", AttrKind::Blob).default(DataValue::Blob(bytes)))
+    };
+    let own_def = definition("payloads", vec![0, 128, 255]);
+    let foreign_def = definition("foreign_payloads", vec![255, 1]);
+    let shared_def = definition("shared_payloads", vec![255, 128, 0]);
+    call(
+        &mut env,
+        PluginCommand::DataDefineEntity {
+            namespace: None,
+            def: own_def.clone(),
+            allow_destructive: false,
+        },
+    )
+    .unwrap();
+    let store = env.data_access.plugin_data();
+    let foreign_namespace = private_namespace(foreign);
+    store
+        .define_entity(&foreign_namespace, foreign, &foreign_def, false)
+        .unwrap();
+    store
+        .define_entity(shared_namespace, shared, &shared_def, false)
+        .unwrap();
+    assert_eq!(
+        store.catalog(Some(&foreign_namespace)).unwrap(),
+        [DataEntityInfo {
+            namespace: foreign_namespace,
+            owner_plugin: foreign.into(),
+            def: foreign_def,
+        }]
+    );
+    assert_eq!(store.catalog(None).unwrap().len(), 3);
+
+    let expected_entry = |namespace: &str, owner: &str, def: &EntityDef, base64: &str| {
+        let mut entry = json!({"namespace":namespace,"owner_plugin":owner,"def":def});
+        entry["def"]["attrs"][0]["default"]["Blob"] = json!({"$yinz-bytes":base64});
+        entry
+    };
+    let own_wire = expected_entry(&own_namespace, &own, &own_def, "AID/");
+    let shared_wire = expected_entry(shared_namespace, shared, &shared_def, "/4AA");
+    let catalog = |env: &mut PluginEnv, namespace: Option<&str>| {
+        call(
+            env,
+            PluginCommand::DataCatalog {
+                namespace: namespace.map(str::to_owned),
+            },
+        )
+    };
+    assert_eq!(catalog(&mut env, None).unwrap(), json!([own_wire]));
+    let denied = catalog(&mut env, Some(shared_namespace)).unwrap_err();
+    assert!(denied.is::<crate::response::GuestError>());
+    assert!(denied
+        .to_string()
+        .contains("needs the SharedPluginData permission"));
+    env.set_permissions(
+        [
+            PermissionType::ReadFiles,
+            PermissionType::PluginData,
+            PermissionType::SharedPluginData,
+        ]
+        .into(),
+    );
+    let mut entries = catalog(&mut env, None).unwrap().as_array().unwrap().clone();
+    entries.sort_by(|a, b| a["def"]["name"].as_str().cmp(&b["def"]["name"].as_str()));
+    assert_eq!(entries, [own_wire, shared_wire.clone()]);
+    assert_eq!(
+        catalog(&mut env, Some(shared_namespace)).unwrap(),
+        json!([shared_wire])
+    );
+
+    let rows = [
+        vec![0, 128, 255],
+        vec![255, 128, 0],
+        vec![128, 255, 0],
+        vec![127, 0, 255],
+    ];
+    let markers = ["AID/", "/4AA", "gP8A", "fwD/"];
+    let report: ApplyReport = serde_json::from_value(
+        call(
+            &mut env,
+            PluginCommand::DataApply {
+                namespace: None,
+                mutations: rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| {
+                        Mutation::put("payloads")
+                            .uid(format!("row-{index}"))
+                            .set("blob", DataValue::Blob(bytes.clone()))
+                            .build()
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report.rows_written, 4);
+    let ids: [DataRowId; 4] = report.ids.try_into().unwrap();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    let page_wire = |start: usize| {
+        json!({
+            "columns": ["id","blob"], "truncated": true, "next_cursor": ids[start + 1],
+            "rows": ([start, start + 1].map(|i| json!([{"Int":ids[i]}, {"Blob":{"$yinz-bytes":markers[i]}}]))),
+        })
+    };
+    let request = FetchRequest::entity("payloads")
+        .select(["id", "blob"])
+        .limit(2);
+    assert_eq!(
+        call(
+            &mut env,
+            PluginCommand::DataFetch {
+                request: request.clone()
+            }
+        )
+        .unwrap(),
+        page_wire(0)
+    );
+    let watch = call(
+        &mut env,
+        PluginCommand::DataWatch {
+            request,
+            mode: WatchMode::Rows,
+        },
+    )
+    .unwrap();
+    let watch_id: DataWatchId = serde_json::from_value(watch["watch_id"].clone()).unwrap();
+    assert_eq!(watch, json!({"watch_id":watch_id, "rows":page_wire(0)}));
+    assert_eq!(
+        env.watch_generations.lock().unwrap().get(&watch_id),
+        Some(&generation)
+    );
+    assert!(env
+        .subscriptions
+        .lock()
+        .unwrap()
+        .contains(&EventType::PluginDataChanged));
+
+    let deletion = call(
+        &mut env,
+        PluginCommand::DataApply {
+            namespace: None,
+            mutations: vec![Mutation::delete("payloads", Pred::eq("id", ids[0]))],
+        },
+    )
+    .unwrap();
+    assert_eq!(deletion["rows_deleted"], 1);
+    let instruction = observe.recv_timeout(Duration::from_secs(5)).unwrap().0;
+    let PluginInstruction::PluginReply(recipient, client, recorded_generation, event, reply) =
+        instruction
+    else {
+        panic!("expected a generation-scoped mailbox reply");
+    };
+    assert_eq!(
+        (recipient, client, recorded_generation),
+        (plugin, actor, generation)
+    );
+    assert_eq!(
+        event,
+        Event::PluginDataChanged {
+            watch_id,
+            truncated: true,
+            rows: DataRows {
+                columns: vec!["id".into(), "blob".into()],
+                rows: [1, 2]
+                    .into_iter()
+                    .map(|i| vec![ids[i].into(), DataValue::Blob(rows[i].clone())])
+                    .collect(),
+                truncated: true,
+                next_cursor: Some(ids[2]),
+            },
+        }
+    );
+    assert_eq!(reply.claim(), Some((actor, event.clone())));
+    assert!(reply.claim().is_none());
+    assert_eq!(
+        crate::event::event_to_json(&event).unwrap(),
+        json!({"PluginDataChanged": {
+            "watch_id":watch_id, "rows":page_wire(1), "truncated":true,
+        }})
+    );
+}
+
+#[test]
+fn raw_git_probe_reply_preserves_success_pending_and_error() {
+    use yinz_bus::pty::PtyInstruction;
+    use yinz_types::data::{GetPaneGitProbeResponse, PaneGitProbe};
+
+    const FAILURE: &str = "injected git probe failure: fixture host disappeared";
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    for (response, expected) in [
+        (
+            GetPaneGitProbeResponse::Ok(PaneGitProbe {
+                host: "remote.example".into(),
+                cwd: "/repo".into(),
+                exit_code: Some(128),
+                metadata: vec![0, 128, 255],
+                config: vec![255, 128, 0],
+            }),
+            Ok(
+                json!({"host":"remote.example", "cwd":"/repo", "exit_code":128,
+            "metadata":{"$yinz-bytes":"AID/"}, "config":{"$yinz-bytes":"/4AA"}}),
+            ),
+        ),
+        (GetPaneGitProbeResponse::Pending, Ok(Value::Null)),
+        (GetPaneGitProbeResponse::Err(FAILURE.into()), Err(FAILURE)),
+    ] {
+        let deadline = Duration::from_secs(5);
+        let (send, requests) = channels::unbounded();
+        let (ready, started) = channels::bounded(1);
+        env.senders.to_pty = Some(SenderWithContext::new(send));
+        thread::scope(|scope| {
+            let responder = scope.spawn(move || {
+                ready.send_timeout((), deadline).unwrap();
+                let PtyInstruction::GetPaneGitProbe {
+                    pane_id,
+                    cwd,
+                    refresh_token,
+                    response_channel,
+                } = requests.recv_timeout(deadline).unwrap().0
+                else {
+                    panic!("expected Git probe instruction");
+                };
+                response_channel.send_timeout(response, deadline).unwrap();
+                (pane_id, cwd, refresh_token)
+            });
+            started.recv_timeout(deadline).unwrap();
+            let result = dispatch(
+                &mut env,
+                json!({"GetPaneGitProbe": {
+                    "pane_id":{"Terminal":7}, "cwd":"/requested", "refresh_token":"refresh-1",
+                }}),
+            );
+            env.senders.to_pty.take();
+            assert_eq!(
+                responder.join().unwrap(),
+                (
+                    "terminal_7".parse().unwrap(),
+                    "/requested".into(),
+                    Some("refresh-1".into())
+                )
+            );
+            match expected {
+                Ok(expected) => assert_eq!(result.unwrap(), expected),
+                Err(expected) => {
+                    let error = result.unwrap_err();
+                    assert!(error.is::<crate::response::GuestError>(), "{error:#}");
+                    assert_eq!(error.to_string(), expected);
+                },
+            }
+        });
+    }
 }

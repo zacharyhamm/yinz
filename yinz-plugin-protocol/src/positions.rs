@@ -1,4 +1,6 @@
+use anyhow::{Context, Result};
 use serde_json::Value;
+use yinz_types::data::CommandType;
 
 enum Field {
     Key(&'static str),
@@ -54,7 +56,7 @@ fn action_slot(tag: &str) -> Option<ActionSlot> {
     })
 }
 
-fn tagged_payload(value: &mut Value) -> Option<(&str, &mut Value)> {
+pub(crate) fn tagged_payload(value: &mut Value) -> Option<(&str, &mut Value)> {
     let object = value.as_object_mut()?;
     if object.len() != 1 {
         return None;
@@ -176,4 +178,219 @@ fn data_command_byte_path(path: &[String]) -> bool {
         },
         _ => false,
     }
+}
+
+/// Event and reply paths describe canonical output and, where serde accepts a
+/// positional struct, an additional Rust input path. Steel sees only the
+/// canonical spelling, with its existing string-based array index matching.
+#[derive(Clone, Copy)]
+enum Segment {
+    Key(&'static str),
+    StructField(&'static str, usize),
+    TupleIndex(usize, &'static str),
+    Each,
+}
+
+impl Segment {
+    fn matches(self, part: &str) -> bool {
+        match self {
+            Self::Key(key) | Self::StructField(key, _) | Self::TupleIndex(_, key) => key == part,
+            Self::Each => index(part),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Slot {
+    CommandStdout,
+    CommandStderr,
+    WebBody,
+    PaneOutput,
+    CommandOutput,
+    WebChunk,
+    RowBlob,
+    CatalogDefault,
+    FileContents,
+    GitMetadata,
+    GitConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Location {
+    slot: Slot,
+    indices: [usize; 2],
+}
+
+impl Location {
+    pub(crate) fn fixed(slot: Slot) -> Self {
+        Self::repeated(slot, 0, 0)
+    }
+
+    pub(crate) fn repeated(slot: Slot, outer: usize, inner: usize) -> Self {
+        Self {
+            slot,
+            indices: [outer, inner],
+        }
+    }
+}
+
+pub(crate) struct Descriptor {
+    slot: Slot,
+    prefix: &'static [Segment],
+    path: &'static [Segment],
+}
+
+use Segment::{Each, Key, StructField, TupleIndex};
+
+const fn at(slot: Slot, path: &'static [Segment]) -> Descriptor {
+    Descriptor {
+        slot,
+        prefix: &[],
+        path,
+    }
+}
+
+const ROW_BLOB: &[Segment] = &[StructField("rows", 1), Each, Each, Key("Blob")];
+
+const fn row_blob(prefix: &'static [Segment]) -> Descriptor {
+    Descriptor {
+        slot: Slot::RowBlob,
+        prefix,
+        path: ROW_BLOB,
+    }
+}
+
+pub(crate) const EVENT_SLOTS: &[Descriptor] = &[
+    at(
+        Slot::CommandStdout,
+        &[Key("RunCommandResult"), TupleIndex(1, "1")],
+    ),
+    at(
+        Slot::CommandStderr,
+        &[Key("RunCommandResult"), TupleIndex(2, "2")],
+    ),
+    at(
+        Slot::WebBody,
+        &[Key("WebRequestResult"), TupleIndex(2, "2")],
+    ),
+    at(Slot::PaneOutput, &[Key("PaneOutput"), Key("data")]),
+    at(Slot::CommandOutput, &[Key("RunCommandOutput"), Key("data")]),
+    at(
+        Slot::WebChunk,
+        &[Key("WebRequestStreamChunk"), Key("chunk")],
+    ),
+    row_blob(&[Key("PluginDataChanged"), Key("rows")]),
+];
+
+const FETCH_SLOTS: &[Descriptor] = &[row_blob(&[])];
+const WATCH_SLOTS: &[Descriptor] = &[row_blob(&[StructField("rows", 1)])];
+const CATALOG_SLOTS: &[Descriptor] = &[at(
+    Slot::CatalogDefault,
+    &[
+        Each,
+        StructField("def", 2),
+        StructField("attrs", 2),
+        Each,
+        StructField("default", 6),
+        Key("Blob"),
+    ],
+)];
+const GIT_SLOTS: &[Descriptor] = &[
+    at(Slot::GitMetadata, &[StructField("metadata", 3)]),
+    at(Slot::GitConfig, &[StructField("config", 4)]),
+];
+const FILE_SLOTS: &[Descriptor] = &[at(Slot::FileContents, &[])];
+
+pub(crate) fn reply_slots(kind: &CommandType) -> &'static [Descriptor] {
+    match kind {
+        CommandType::FsRead => FILE_SLOTS,
+        CommandType::DataFetch => FETCH_SLOTS,
+        CommandType::DataWatch => WATCH_SLOTS,
+        CommandType::DataCatalog => CATALOG_SLOTS,
+        CommandType::GetPaneGitProbe => GIT_SLOTS,
+        _ => &[],
+    }
+}
+
+impl Descriptor {
+    fn segments(&self) -> impl Iterator<Item = Segment> + Clone {
+        self.prefix.iter().chain(self.path).copied()
+    }
+
+    fn matches(&self, path: &[String]) -> bool {
+        path.len() == self.prefix.len() + self.path.len()
+            && self
+                .segments()
+                .zip(path)
+                .all(|(segment, part)| segment.matches(part))
+    }
+}
+
+/// Whether a canonical path in a bare event is delivered as bytes.
+pub fn is_event_byte_path(path: &[String]) -> bool {
+    EVENT_SLOTS.iter().any(|slot| slot.matches(path))
+}
+
+/// Whether a success reply to this command has typed byte positions.
+pub fn has_typed_reply(kind: &CommandType) -> bool {
+    !reply_slots(kind).is_empty()
+}
+
+/// Whether a canonical path in a bare success reply is delivered as bytes.
+pub fn is_reply_byte_path(kind: &CommandType, path: &[String]) -> bool {
+    reply_slots(kind).iter().any(|slot| slot.matches(path))
+}
+
+/// Visit exactly the typed leaves present in an owned JSON projection. The
+/// surrounding model is validated by serde after extraction.
+pub(crate) fn visit_slots(
+    value: &mut Value,
+    descriptors: &[Descriptor],
+    positional: bool,
+    mut visit: impl FnMut(Location, &mut Value) -> Result<()>,
+) -> Result<()> {
+    for descriptor in descriptors {
+        walk(
+            value,
+            descriptor.segments(),
+            positional,
+            Location::fixed(descriptor.slot),
+            0,
+            &mut visit,
+        )
+        .with_context(|| format!("binary slot {:?}", descriptor.slot))?;
+    }
+    Ok(())
+}
+
+fn walk(
+    value: &mut Value,
+    mut path: impl Iterator<Item = Segment> + Clone,
+    positional: bool,
+    mut location: Location,
+    depth: usize,
+    visit: &mut impl FnMut(Location, &mut Value) -> Result<()>,
+) -> Result<()> {
+    let Some(segment) = path.next() else {
+        return visit(location, value);
+    };
+    let child = match segment {
+        Key(key) => value.get_mut(key),
+        StructField(_, index) if positional && value.is_array() => value.get_mut(index),
+        StructField(key, _) => value.get_mut(key),
+        TupleIndex(index, _) => value.get_mut(index),
+        Each => {
+            if let Some(items) = value.as_array_mut() {
+                for (index, item) in items.iter_mut().enumerate() {
+                    location.indices[depth] = index;
+                    walk(item, path.clone(), positional, location, depth + 1, visit)?;
+                }
+            }
+            return Ok(());
+        },
+    };
+    if let Some(child) = child {
+        walk(child, path, positional, location, depth, visit)?;
+    }
+    Ok(())
 }

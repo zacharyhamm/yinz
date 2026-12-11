@@ -1,5 +1,6 @@
 //! Guest-visible replies to synchronous Steel host commands.
 use serde::Serialize;
+use yinz_plugin_protocol::{encode_reply, SuccessReply};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{CommandType, LayoutParsingError, PermissionType};
 
@@ -50,14 +51,12 @@ pub(crate) fn value<T: Serialize>(from: T) -> Result<DecodedResponse> {
         .context("yinz's answer could not be serialized")
 }
 
-pub(crate) fn git_probe(probe: yinz_types::data::PaneGitProbe) -> Result<DecodedResponse> {
-    Ok(DecodedResponse::Json(serde_json::json!({
-        "host": probe.host,
-        "cwd": probe.cwd,
-        "exit_code": probe.exit_code,
-        "metadata": yinz_steel::binary::encode(&probe.metadata)?,
-        "config": yinz_steel::binary::encode(&probe.config)?,
-    })))
+pub(crate) fn git_probe(probe: Option<yinz_types::data::PaneGitProbe>) -> Result<DecodedResponse> {
+    encode_reply(
+        &CommandType::GetPaneGitProbe,
+        SuccessReply::GetPaneGitProbe(probe),
+    )
+    .map(DecodedResponse::Json)
 }
 
 /// Direct host callers receive command-specific denials. The Steel dispatcher reports

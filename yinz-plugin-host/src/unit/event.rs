@@ -1,5 +1,7 @@
 use super::*;
-use yinz_types::data::{PaneContents, PaneId};
+use serde_json::json;
+use std::collections::BTreeMap;
+use yinz_types::data::{Event, PaneContents, PaneId};
 use yinz_types::internal_ids::{PluginId, TerminalId};
 
 #[test]

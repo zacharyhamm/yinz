@@ -4,8 +4,9 @@ This document is the design contract for the plugin-runners program (#388).
 The [typed manifest validator](#manifest) and the
 [widget dependency boundary](#rust-widgets-in-a-runner) are in place. Issue #390
 extracts the command decoder and compact command byte positions into the
-engine-free `yinz-plugin-protocol` crate. The event and synchronous-reply codecs
-belong to #456, and the typed command encoder belongs to #458.
+engine-free `yinz-plugin-protocol` crate. Issue #456 adds the bare event and
+synchronous success-reply codecs. The host uses their writers, and Steel shares
+their typed byte positions. The typed command encoder belongs to #458.
 
 Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
 describes the current Steel runtime. The runner-author walk-through and examples
@@ -103,7 +104,7 @@ Applied in [Runners](#runners).
 |---|---|
 | A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. | **Decision** |
 | stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
-| Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker, subject to the command inventory below. An ordinary JSON object with the same key stays unchanged. #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
+| Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
 | Limits are values the host advertises in `Hello`. v1 defaults are today's values: maximum frame 96 MiB, stderr bound 64 KiB, call deadline 30 s. A runner must not send a frame larger than the advertised maximum; the host treats one as a failed call. | **Decision** |
 | Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
 | Exact JSON encoding of each frame (tagging, field case) comes from the typed schema. The field names in this document are normative. | **Open** (default: serde externally tagged enums, as today; settled by #399) |
@@ -146,17 +147,73 @@ separator]`. Both item forms can appear in the same list. The outer
 Steel charges an item per array byte, and the command reader rejects even a
 valid marker at these Action leaves. `KeyWithModifier` also accepts
 `[bare_key, key_modifiers]` in a keybinding or at `Write.key_with_modifier`.
-`ContextMenuRequested` and the click context in `ContextMenuItemSelected`
-omit item actions.
 
-Compact markers and typed Blob fields have an inclusive 64 MiB decoded
-payload limit. Direct legacy byte arrays use ordinary serde byte validation.
+For commands, compact markers and typed Blob fields have an inclusive 64 MiB
+decoded payload limit. Direct legacy byte arrays use ordinary serde byte validation.
 The `FsWrite.contents` reader also accepts UTF-8 text. Steel's live command
 bridge separately limits nesting to depth 64, counts up to 4,194,304 item
 visits and caps aggregate charged bytes at 64 MiB. A bytevector costs four
 charged bytes per byte, and metadata also counts toward the byte limit.
 The bare command decoder can therefore accept a payload larger than the
 bridge can send.
+
+**Implemented (#456)** · The bare event and success-reply codecs use the
+following compact positions. The Rust readers accept both a single-key
+`{"$yinz-bytes": base64}` object and a legacy numeric array at each typed byte
+position. Other fields follow their existing serde shapes.
+
+| Event | Compact positions |
+|---|---|
+| `RunCommandResult` | `[1]` (stdout), `[2]` (stderr) |
+| `WebRequestResult` | `[2]` (body) |
+| `PaneOutput`, `RunCommandOutput` | `data` |
+| `WebRequestStreamChunk` | `chunk` |
+| `PluginDataChanged` | `rows.rows[*][*].Blob` |
+
+`PaneRenderReport` uses canonical `terminal_N` and `plugin_N` keys, including
+when both kinds share a number. Payload-free events stay string tags.
+`ContextMenuRequested` and the click context in `ContextMenuItemSelected` omit
+item actions. The reader defaults omitted actions to an empty list. Action
+byte fields use numeric arrays in `UserAction[0]`, `ActionComplete[0]`,
+`InitialKeybinds[*][1][*][1][*]` and `ModeUpdate.keybinds[*][1][*][1][*]`,
+including actions wrapped in `SkipConfirm.action`.
+
+| Reply command | Compact positions in the bare success |
+|---|---|
+| `FsRead` | The whole value |
+| `DataFetch` | `rows[*][*].Blob` |
+| `DataWatch` (initial handle) | `rows.rows[*][*].Blob` |
+| `DataCatalog` | `[*].def.attrs[*].default.Blob` |
+| `GetPaneGitProbe` | `metadata`, `config`. Pending is `null`. |
+
+The caller supplies the reply's `CommandType`. Some bare values are valid for
+several commands. For example, `[]` means empty legacy bytes for `FsRead` and
+an empty catalog for `DataCatalog`. Other commands pass their success values
+through as ordinary JSON. Host errors and worker framing have their own
+delivery paths.
+
+The Rust readers also accept serde's positional forms for ordinary nested
+structs, mixed with named forms as needed. `DataRows.rows` and the initial
+watch handle's `rows` can each occur at index 1. In catalog entries,
+`DataEntityInfo.def`, `EntityDef.attrs` and `AttrDef.default` can occur at
+indices 2, 2 and 6. Positional Git replies carry metadata and config at
+indices 3 and 4. Tagged event struct payloads use objects. Steel converts
+the canonical paths in the tables to bytevectors. A positional Git reply
+through a bare callback retains Scheme lists for its byte arrays. At
+wildcards Steel keeps its existing string-path matching, which also selects
+numeric object keys like `"01"` in a bare callback. The Rust reader requires
+actual arrays at wildcards.
+
+The bare codecs have an inclusive 64 MiB decoded byte budget per event or
+success reply, including legacy arrays. A Git reply has 64 MiB per field.
+Steel separately charges all incoming binary fields against one 64 MiB
+aggregate budget. `FsRead` produces at most 8 MiB, and the worker limits a
+frame to 96 MiB of encoded JSON.
+
+The host uses the event writer for parent updates, named workers and replies
+drained during unload. Steel retains its existing Scheme hashes, lists and
+`json-null`, including ordinary objects that resemble markers. The runner
+transport and generated SDK schema remain with their owning issues.
 
 Frame kinds:
 
@@ -763,7 +820,7 @@ owning issue.
 | `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
-| Event and synchronous-reply byte positions | `yinz-steel/src/binary.rs`, `yinz-plugin-host/src/event.rs` | Extract the event and reply codecs | #456 | **Decision** |
+| Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |
 | Typed command encoding | `yinz-plugin-types/src/data.rs` and existing serde adapters | Add a typed encoder that matches the command decoder wire | #458 | **Decision** |
 | Untyped `DecodedResponse` | `yinz-plugin-host/src/response.rs` | Replaced by typed replies | #398 | **Decision** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |

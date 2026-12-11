@@ -1,6 +1,6 @@
 [package]
 name = "yinz-plugin-protocol"
-description = "Engine-free Yinz plugin command wire decoding"
+description = "Engine-free Yinz plugin wire codecs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

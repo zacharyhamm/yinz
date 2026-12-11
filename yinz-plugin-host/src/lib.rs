@@ -10,7 +10,6 @@ mod compilation_worker;
 mod permissions;
 #[doc(hidden)]
 pub use compilation_worker::run_compilation_worker;
-mod binary_data;
 mod event;
 mod host_bridge;
 mod steel;
