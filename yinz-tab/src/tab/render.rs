@@ -236,7 +236,7 @@ impl Tab {
                 suppressed.pane.invalidate_frame(client_id);
             }
         }
-        let display = *self.display_area.borrow();
+        let display = self.display_area.get();
         self.pending_render_damage.push(CellRect {
             x: 0,
             y: 0,
@@ -358,7 +358,7 @@ impl Tab {
 
         let current_pane_group: HashMap<ClientId, Vec<PaneId>> =
             { self.current_pane_group.borrow().clone_inner() };
-        let display = *self.display_area.borrow();
+        let display = self.display_area.get();
         let repaints_whole_tab = self.pending_render_damage.contains(&CellRect {
             x: 0,
             y: 0,

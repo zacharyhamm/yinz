@@ -1008,7 +1008,7 @@ fn caption_changes_wake_a_watcher_and_idle_frames_resume_pacing() {
 #[test]
 fn watcher_replays_display_clear_created_during_stack_list_rendering() {
     let mut paced = screen_with_backlog();
-    *paced.screen.core.stacked_pane_list.borrow_mut() = false;
+    paced.screen.core.stacked_pane_list.set(false);
     let collapsed = PaneId::Terminal(TerminalId::new(1));
     let tab = paced.screen.get_active_tab_mut(CLIENT).unwrap();
     tab.new_stacked_pane(
@@ -1046,7 +1046,7 @@ fn watcher_replays_display_clear_created_during_stack_list_rendering() {
         .is_fixed());
 
     // The regular render adopts the classic stack and consumes its new clear flag.
-    *paced.screen.core.stacked_pane_list.borrow_mut() = true;
+    paced.screen.core.stacked_pane_list.set(true);
     paced_render(&mut paced.screen);
     assert!(paced.screen.core.tabs[&TabId::new(0)].pane_is_hidden_stack_list_member(&collapsed));
     let frames = rendered_by_client(&paced.to_server);
@@ -1115,7 +1115,7 @@ fn a_clear_on_another_tab_does_not_clear_the_watcher() {
 fn collapsed_stack_titles_wake_watchers_without_losing_hidden_content() {
     for stack_list in [false, true] {
         let mut paced = screen_with_backlog();
-        *paced.screen.core.stacked_pane_list.borrow_mut() = stack_list;
+        paced.screen.core.stacked_pane_list.set(stack_list);
         let collapsed = PaneId::Terminal(TerminalId::new(1));
         paced
             .screen

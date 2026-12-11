@@ -282,7 +282,7 @@ fn existing_pane_layout_preflight_refusal_preserves_panes_and_geometry() {
     collect_unload_plugin_messages(&plugin_receiver);
 
     let (replacement, _) = parse_kdl_layout(r#"layout { pane; }"#);
-    let geometry = yinz_types::pane_size::PaneGeom::from(&*display_area.borrow());
+    let geometry = yinz_types::pane_size::PaneGeom::from(&display_area.get());
     let positions = replacement
         .position_panes_in_space(&geometry, Some(3), false, false)
         .unwrap();

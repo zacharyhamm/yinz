@@ -1,6 +1,6 @@
 //! The environment `TiledPanes`, `FloatingPanes` and `OverlayPanes` share.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -20,8 +20,8 @@ use crate::{thread_bus::ThreadSenders, ClientId};
 /// its own copy, as it did before they were gathered here.
 #[derive(Clone)]
 pub struct PaneManagerContext {
-    pub display_area: Rc<RefCell<Size>>,
-    pub viewport: Rc<RefCell<Viewport>>,
+    pub display_area: Rc<Cell<Size>>,
+    pub viewport: Rc<Cell<Viewport>>,
     pub connected_clients: Rc<RefCell<HashSet<ClientId>>>,
     pub connected_clients_in_app: Rc<RefCell<AttachedClients>>,
     pub mode_info: Rc<RefCell<HashMap<ClientId, ModeInfo>>>,

@@ -39,7 +39,7 @@ mod pending_events;
 
 use crate::ui::loading_indication::DOT_PERIOD;
 use crate::ui::notification::{ENTER_DURATION, ENTER_EASING};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -754,8 +754,8 @@ struct ScreenCore {
     client_pixel_dimensions: HashMap<ClientId, PixelDimensions>,
     client_cell_pixel_sizes: HashMap<ClientId, Option<SizeInPixels>>,
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-    stacked_resize: Rc<RefCell<bool>>,
-    stacked_pane_list: Rc<RefCell<bool>>,
+    stacked_resize: Rc<Cell<bool>>,
+    stacked_pane_list: Rc<Cell<bool>>,
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
     kitty_image_store: Rc<RefCell<KittyImageStore>>,
     kitty_host_capabilities: Rc<RefCell<HashMap<ClientId, bool>>>,
@@ -1547,8 +1547,8 @@ impl Screen {
                 client_pixel_dimensions: HashMap::new(),
                 client_cell_pixel_sizes: HashMap::new(),
                 character_cell_size,
-                stacked_resize: Rc::new(RefCell::new(stacked_resize)),
-                stacked_pane_list: Rc::new(RefCell::new(stacked_pane_list)),
+                stacked_resize: Rc::new(Cell::new(stacked_resize)),
+                stacked_pane_list: Rc::new(Cell::new(stacked_pane_list)),
                 sixel_image_store: Rc::new(RefCell::new(SixelImageStore::default())),
                 kitty_image_store: Rc::new(RefCell::new(KittyImageStore::default())),
                 kitty_host_capabilities: Rc::new(RefCell::new(HashMap::new())),

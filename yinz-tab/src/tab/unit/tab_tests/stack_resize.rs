@@ -40,8 +40,8 @@ fn a_resize_a_stack_cannot_fit_leaves_the_panes_where_they_were() {
         before,
         "a refused layout must not move or resize any pane"
     );
-    let viewport = *tab.viewport.borrow();
-    let display_area = *tab.display_area.borrow();
+    let viewport = tab.viewport.get();
+    let display_area = tab.display_area.get();
     assert_eq!(
         display_area.rows, 2,
         "the display area describes the screen"
@@ -63,10 +63,10 @@ fn a_resize_after_a_refused_one_lays_the_stack_out_in_the_new_size() {
     let after = tiled_pane_geoms(&tab);
     let stack_rows: usize = after.iter().map(|(_, geom)| geom.rows.as_usize()).sum();
     assert_eq!(stack_rows, 10, "the stack fills the ten rows it was given");
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     assert_eq!(
         viewport.rows, 10,
         "the viewport must not carry the refused resize's delta into the next one"
     );
-    assert_eq!(tab.display_area.borrow().rows, 10);
+    assert_eq!(tab.display_area.get().rows, 10);
 }

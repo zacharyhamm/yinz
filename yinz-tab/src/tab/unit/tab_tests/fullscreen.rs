@@ -456,7 +456,7 @@ pub fn no_ui_fullscreen_downgrades_to_regular_fullscreen() {
         )
         .unwrap();
     }
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     tab.toggle_active_pane_no_ui_fullscreen(crate::ClientId::new(1));
     assert!(
         tab.is_fullscreen_active() && tab.fullscreen_covers_ui(),

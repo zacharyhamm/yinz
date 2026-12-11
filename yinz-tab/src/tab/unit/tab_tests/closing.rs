@@ -141,7 +141,7 @@ fn middle_replacement_exit_preserves_restoration_and_explicit_chain_destruction(
                 let successor = PaneId::Terminal(TerminalId::new(3));
                 let neighbor = PaneId::Terminal(TerminalId::new(4));
                 if stacked {
-                    *tab.stacked_pane_list.borrow_mut() = true;
+                    tab.stacked_pane_list.set(true);
                     tab.new_pane(
                         neighbor,
                         None,

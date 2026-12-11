@@ -4720,7 +4720,7 @@ fn moving_within_a_stack_list_releases_a_dismissible_overlay() {
     let size = Size { cols: 80, rows: 20 };
     let mut screen = create_non_mirrored_screen(size);
     new_tab(&mut screen, 1, TabId::new(0));
-    *screen.core.stacked_pane_list.borrow_mut() = true;
+    screen.core.stacked_pane_list.set(true);
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).expect("TEST");
     for pane_id in [
         PaneId::Terminal(crate::TerminalId::new(2)),

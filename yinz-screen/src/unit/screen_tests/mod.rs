@@ -2028,7 +2028,7 @@ fn screen_with_a_stack_list() -> Screen {
     // terminal 9, so that a member left behind in this tab cannot be mistaken
     // for a pane that was always here
     new_tab(&mut screen, 9, TabId::new(1));
-    *screen.core.stacked_pane_list.borrow_mut() = true;
+    screen.core.stacked_pane_list.set(true);
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).expect("TEST");
     for pane_id in [
         PaneId::Terminal(crate::TerminalId::new(2)),

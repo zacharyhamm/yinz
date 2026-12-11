@@ -266,7 +266,7 @@ fn same_worktree_titles_cross_tiled_and_floating_layers_and_stack_lists() {
                 scene.add(3, NewPanePlacement::default());
                 scene.focus(1, CLIENT);
             }
-            *scene.screen.core.stacked_pane_list.borrow_mut() = stacked;
+            scene.screen.core.stacked_pane_list.set(stacked);
             scene.add(
                 2,
                 if stacked {

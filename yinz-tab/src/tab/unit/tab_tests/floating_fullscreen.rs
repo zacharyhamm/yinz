@@ -3,7 +3,7 @@ use super::*;
 #[test]
 pub fn toggle_floating_pane_fullscreen_expands_over_viewport() {
     let mut tab = create_tab_with_two_floating_panes();
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     let active_pane_id = tab
         .floating_panes
         .active_pane_id(crate::ClientId::new(1))
@@ -39,7 +39,7 @@ pub fn toggle_floating_pane_fullscreen_expands_over_viewport() {
 #[test]
 pub fn toggle_floating_pane_no_ui_fullscreen_covers_whole_display() {
     let mut tab = create_tab_with_two_floating_panes();
-    let display_area = *tab.display_area.borrow();
+    let display_area = tab.display_area.get();
     let active_pane_id = tab
         .floating_panes
         .active_pane_id(crate::ClientId::new(1))
@@ -123,7 +123,7 @@ pub fn regular_floating_fullscreen_switches_to_no_ui() {
 #[test]
 pub fn floating_no_ui_fullscreen_downgrades_to_regular_fullscreen() {
     let mut tab = create_tab_with_two_floating_panes();
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     let active_pane_id = tab
         .floating_panes
         .active_pane_id(crate::ClientId::new(1))
@@ -183,7 +183,7 @@ pub fn floating_fullscreen_on_lone_floating_pane() {
         None,
     )
     .unwrap();
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
 
     tab.toggle_active_pane_fullscreen(crate::ClientId::new(1));
 
@@ -428,7 +428,7 @@ pub fn resize_whole_tab_while_floating_fullscreen_preserves_regular() {
         tab.is_fullscreen_active() && !tab.fullscreen_covers_ui(),
         "Regular floating fullscreen preserved across resize"
     );
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     let geom = floating_pane_geom(&tab, active_pane_id);
     assert_eq!(
         geom.cols.as_usize(),
@@ -563,7 +563,7 @@ pub fn opening_scrollback_editor_on_fullscreen_floating_pane_retargets_fullscree
     // geometry to fall back to when fullscreen is toggled off.
     let client_id = ClientId::new(1);
     let mut tab = create_tab_with_two_floating_panes();
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     let active_pane_id = tab
         .floating_panes
         .active_pane_id(client_id)

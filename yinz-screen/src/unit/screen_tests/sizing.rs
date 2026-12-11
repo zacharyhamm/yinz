@@ -1597,7 +1597,7 @@ fn hidden_stack_member_resize_send_failure_retries_inside_a_screen_transaction()
     screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(jobs));
     screen.core.bus.senders.should_silently_fail = false;
     new_tab(&mut screen, 1, tab);
-    *screen.core.stacked_pane_list.borrow_mut() = true;
+    screen.core.stacked_pane_list.set(true);
     {
         let tab = screen.core.tabs.get_mut(&tab).unwrap();
         tab.new_pane(

@@ -344,7 +344,7 @@ fn an_overlay_is_expanded_over_the_screen_by_id() {
         !tab.is_fullscreen_active(),
         "and the tab's own layout is not collapsed to one pane by it"
     );
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     let expanded = tab
         .overlay_panes
         .get(&overlay_pane_id)

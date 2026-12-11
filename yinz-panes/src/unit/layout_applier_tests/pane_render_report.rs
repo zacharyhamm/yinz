@@ -55,8 +55,8 @@ impl Managers {
     /// overlay, all seen by two clients.
     fn new() -> Self {
         let size = Size { cols: 80, rows: 20 };
-        let display_area = Rc::new(RefCell::new(size));
-        let viewport = Rc::new(RefCell::new(Viewport {
+        let display_area = Rc::new(Cell::new(size));
+        let viewport = Rc::new(Cell::new(Viewport {
             x: 0,
             y: 0,
             rows: size.rows,
@@ -70,7 +70,7 @@ impl Managers {
         let in_app = Rc::new(RefCell::new(in_app));
         let mode_info = Rc::new(RefCell::new(HashMap::new()));
         let cell_size = Rc::new(RefCell::new(None));
-        let covers_ui = Rc::new(RefCell::new(false));
+        let covers_ui = Rc::new(Cell::new(false));
         let senders = ThreadSenders::default().silently_fail_on_send();
         let os_api: Box<dyn ServerOsApi> = Box::new(FakeInputOutput {});
 
@@ -89,7 +89,7 @@ impl Managers {
         };
         let mut tiled = TiledPanes::new(
             context.clone(),
-            Rc::new(RefCell::new(false)),
+            Rc::new(Cell::new(false)),
             Rc::new(RefCell::new(HashMap::new())),
             covers_ui.clone(),
             PaneFrameStyle::Full,

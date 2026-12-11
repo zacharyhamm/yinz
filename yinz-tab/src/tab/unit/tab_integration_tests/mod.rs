@@ -37,7 +37,7 @@ use {
 use crate::os_input_output::AsyncReader;
 use crate::pty_writer::PtyWriteInstruction;
 use interprocess::local_socket::Stream as LocalSocketStream;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use yinz_ipc::ipc::IpcReceiverWithContext;
@@ -252,7 +252,7 @@ fn create_new_tab(size: Size, default_mode: ModeInfo) -> Tab {
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -276,7 +276,7 @@ fn create_new_tab(size: Size, default_mode: ModeInfo) -> Tab {
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -355,8 +355,8 @@ fn create_new_tab_with_stacked_pane_list(
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
-    let stacked_pane_list = Rc::new(RefCell::new(stacked_pane_list));
+    let stacked_resize = Rc::new(Cell::new(true));
+    let stacked_pane_list = Rc::new(Cell::new(stacked_pane_list));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -457,7 +457,7 @@ fn create_new_tab_without_pane_frames(size: Size, default_mode: ModeInfo) -> Tab
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -481,7 +481,7 @@ fn create_new_tab_without_pane_frames(size: Size, default_mode: ModeInfo) -> Tab
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -571,7 +571,7 @@ fn create_new_tab_with_swap_layouts(
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(stacked_resize));
+    let stacked_resize = Rc::new(Cell::new(stacked_resize));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -595,7 +595,7 @@ fn create_new_tab_with_swap_layouts(
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -682,7 +682,7 @@ fn create_new_tab_with_os_api(size: Size, default_mode: ModeInfo, os_api: &FakeI
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -706,7 +706,7 @@ fn create_new_tab_with_os_api(size: Size, default_mode: ModeInfo, os_api: &FakeI
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -777,7 +777,7 @@ fn create_new_tab_with_layout(size: Size, default_mode: ModeInfo, layout: &str) 
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -804,7 +804,7 @@ fn create_new_tab_with_layout(size: Size, default_mode: ModeInfo, layout: &str) 
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -891,7 +891,7 @@ fn create_new_tab_with_mock_pty_writer(
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -915,7 +915,7 @@ fn create_new_tab_with_mock_pty_writer(
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -994,7 +994,7 @@ fn create_new_tab_with_sixel_support(
         width: 8,
         height: 21,
     })));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -1017,7 +1017,7 @@ fn create_new_tab_with_sixel_support(
         size,
         character_cell_size,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -1333,7 +1333,7 @@ fn create_new_tab_with_plugin_receiver_and_os(
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -1357,7 +1357,7 @@ fn create_new_tab_with_plugin_receiver_and_os(
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -1436,7 +1436,7 @@ fn create_new_tab_with_screen_receiver(
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
     let copy_options = CopyOptions::default();
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
@@ -1453,7 +1453,7 @@ fn create_new_tab_with_screen_receiver(
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,

@@ -1,5 +1,5 @@
 use crate::panes::FloatingPanes;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use yinz_types::pane_size::{PaneGeom, Size};
@@ -20,7 +20,7 @@ pub struct SwapLayouts {
     applied_tiled_layout: Option<TiledLayoutSelection>,
     is_floating_damaged: bool,
     is_tiled_damaged: bool,
-    display_area: Rc<RefCell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
+    display_area: Rc<Cell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
 }
 
 impl SwapLayouts {
@@ -78,7 +78,7 @@ impl SwapLayouts {
     }
     pub fn new(
         swap_layouts: (Vec<SwapTiledLayout>, Vec<SwapFloatingLayout>),
-        display_area: Rc<RefCell<Size>>,
+        display_area: Rc<Cell<Size>>,
     ) -> Self {
         let display_area = display_area.clone();
         SwapLayouts {
@@ -323,7 +323,7 @@ impl SwapLayouts {
     }
     fn tiled_layout_fits_display(&self, layout: &TiledPaneLayout, pane_count: usize) -> bool {
         let focus_layout_if_not_focused = true;
-        let display_area = PaneGeom::from(&*self.display_area.borrow());
+        let display_area = PaneGeom::from(&self.display_area.get());
         layout
             .position_panes_in_space(
                 &display_area,

@@ -7,7 +7,7 @@ use crate::panes::{LinkHandler, PaneId, TerminalPane};
 use crate::thread_bus::ThreadSenders;
 use crate::PtyWriteInstruction;
 use interprocess::local_socket::Stream as LocalSocketStream;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use yinz_bus::os_input_output::{
@@ -189,9 +189,9 @@ fn overlay_panes_with(
     cols: usize,
     rows: usize,
     tab_viewport: Viewport,
-) -> (OverlayPanes, Rc<RefCell<Size>>) {
-    let display_area = Rc::new(RefCell::new(Size { cols, rows }));
-    let viewport = Rc::new(RefCell::new(tab_viewport));
+) -> (OverlayPanes, Rc<Cell<Size>>) {
+    let display_area = Rc::new(Cell::new(Size { cols, rows }));
+    let viewport = Rc::new(Cell::new(tab_viewport));
     let panes = OverlayPanes::new(
         PaneManagerContext {
             display_area: display_area.clone(),
@@ -303,10 +303,10 @@ fn reapplying_coordinates_re_resolves_against_the_surface_as_it_is_now() {
     );
 
     // the terminal grows 80 -> 120; a 60%-wide overlay is 60% of what the screen is *now*
-    *display_area.borrow_mut() = Size {
+    display_area.set(Size {
         cols: 120,
         rows: 20,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
     assert_eq!(
         panes
@@ -1094,10 +1094,10 @@ fn a_dragged_overlay_stays_where_it_was_dropped_when_the_surface_grows() {
     panes.stop_moving_pane_with_mouse(target);
     let dropped_at = xy(&panes, 1);
 
-    *display_area.borrow_mut() = Size {
+    display_area.set(Size {
         cols: 120,
         rows: 40,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
 
     assert_eq!(
@@ -1509,10 +1509,10 @@ fn a_resize_writes_the_new_size_back_into_the_overlay_s_coordinates() {
 
     // the terminal grows 80 -> 120. An untouched 60%-wide overlay would re-resolve to 72; this
     // one keeps the size the user gave it
-    *display_area.borrow_mut() = Size {
+    display_area.set(Size {
         cols: 120,
         rows: 20,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
     assert_eq!(
         size(&panes, 1),
@@ -1554,10 +1554,10 @@ fn a_resize_from_the_upper_left_pins_the_position_as_well_as_the_size() {
     assert_eq!(xy(&panes, 1), (start_x - 5, start_y - 2));
     assert_eq!(size(&panes, 1), (53, 12));
 
-    *display_area.borrow_mut() = Size {
+    display_area.set(Size {
         cols: 120,
         rows: 40,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
     assert_eq!(xy(&panes, 1), (start_x - 5, start_y - 2));
     assert_eq!(size(&panes, 1), (53, 12));
@@ -2084,10 +2084,10 @@ fn a_hidden_overlay_is_still_re_resolved_against_a_new_surface() {
     );
     panes.hide_pane(PaneId::Terminal(crate::TerminalId::new(1)));
 
-    *display_area.borrow_mut() = Size {
+    display_area.set(Size {
         rows: 40,
         cols: 160,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
     panes.show_pane(PaneId::Terminal(crate::TerminalId::new(1)));
 
@@ -2511,10 +2511,10 @@ fn a_resize_releases_an_overlay_nobody_ever_placed() {
     add_awaiting_placement(&mut panes, 1);
     assert!(panes.rendered_pane_ids().is_empty());
 
-    *display_area.borrow_mut() = Size {
+    display_area.set(Size {
         cols: 100,
         rows: 30,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
 
     assert_eq!(
@@ -2747,14 +2747,14 @@ fn the_way_back_is_the_rectangle_the_coordinates_always_said() {
     // the no-UI keystroke, whose area is the surface itself, so that growing the surface under
     // it is the whole of the change
     panes.toggle_pane_no_ui_fullscreen(PaneId::Terminal(crate::TerminalId::new(1)));
-    *panes.context.display_area.borrow_mut() = Size {
+    panes.context.display_area.set(Size {
         cols: 120,
         rows: 40,
-    };
-    *untouched.context.display_area.borrow_mut() = Size {
+    });
+    untouched.context.display_area.set(Size {
         cols: 120,
         rows: 40,
-    };
+    });
     panes.reapply_coordinates().expect("TEST");
     untouched.reapply_coordinates().expect("TEST");
     assert_eq!(
@@ -3320,13 +3320,13 @@ fn multipane_divider_and_fullscreen_preserve_requested_ratio_through_tiny_surfac
         panes.toggle_pane_fullscreen(children[1]);
         for rows in 0..5 {
             for cols in 0..5 {
-                *panes.context.display_area.borrow_mut() = Size { rows, cols };
-                *panes.context.viewport.borrow_mut() = Viewport {
+                panes.context.display_area.set(Size { rows, cols });
+                panes.context.viewport.set(Viewport {
                     x: 0,
                     y: 0,
                     rows,
                     cols,
-                };
+                });
                 panes.reapply_coordinates().expect("TEST");
                 assert_eq!(panes.multipane_info(&children[0]).unwrap().split, split);
                 for child in children {
@@ -3336,16 +3336,16 @@ fn multipane_divider_and_fullscreen_preserve_requested_ratio_through_tiny_surfac
                 }
             }
         }
-        *panes.context.display_area.borrow_mut() = Size {
+        panes.context.display_area.set(Size {
             rows: 40,
             cols: 120,
-        };
-        *panes.context.viewport.borrow_mut() = Viewport {
+        });
+        panes.context.viewport.set(Viewport {
             x: 0,
             y: 0,
             rows: 40,
             cols: 120,
-        };
+        });
         panes.reapply_coordinates().expect("TEST");
         panes.unset_fullscreen();
         assert_eq!(panes.outer_geom(children[0]), Some(outer));
@@ -3511,13 +3511,13 @@ fn multipane_renders_each_clients_focused_title_and_keeps_chrome_on_tiny_surface
         panes.toggle_pane_fullscreen(children[0]);
         for rows in 0..5 {
             for cols in 0..5 {
-                *panes.context.display_area.borrow_mut() = Size { rows, cols };
-                *panes.context.viewport.borrow_mut() = Viewport {
+                panes.context.display_area.set(Size { rows, cols });
+                panes.context.viewport.set(Viewport {
                     x: 0,
                     y: 0,
                     rows,
                     cols,
-                };
+                });
                 panes.reapply_coordinates().expect("TEST");
                 let rendered = render(&mut panes);
                 if rows > 0 && cols > 0 {

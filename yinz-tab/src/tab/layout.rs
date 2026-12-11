@@ -306,7 +306,7 @@ impl Tab {
         client_id: Option<ClientId>,
     ) -> Result<()> {
         self.reserved_layout_slot = false;
-        let viewport = *self.viewport.borrow();
+        let viewport = self.viewport.get();
         let mut geom = yinz_types::pane_size::PaneGeom::from(&yinz_types::pane_size::Size {
             rows: viewport.rows,
             cols: viewport.cols,
@@ -335,7 +335,7 @@ impl Tab {
             },
         }
         self.tiled_panes.reapply_pane_frames();
-        let display_area = *self.display_area.borrow();
+        let display_area = self.display_area.get();
         // as in `relayout_tiled_panes`, so that the layout passes through the constraint system
         self.tiled_panes.resize(display_area).non_fatal();
         // The base layout declares the tab bar's configured height; one tab group wants less.
@@ -489,7 +489,7 @@ impl Tab {
 
     fn finish_tiled_relayout(&mut self) -> Result<()> {
         self.tiled_panes.reapply_pane_frames();
-        let display_area = *self.display_area.borrow();
+        let display_area = self.display_area.get();
         // we do this so that the new swap layout has a chance to pass through the constraint system
         self.tiled_panes.resize(display_area).non_fatal();
         // The layout may have restored the tab bar's configured height. Settle its

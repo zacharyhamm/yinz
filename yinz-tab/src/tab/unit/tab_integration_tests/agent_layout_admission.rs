@@ -329,7 +329,7 @@ fn controller_worker_stack_occupies_one_slot_through_layout_changes_and_closure(
         // worker slot. In particular the third column cannot come from splitting the controller.
         let mut tab = default_tab();
         let mut reference = default_tab();
-        *tab.stacked_pane_list.borrow_mut() = list_mode;
+        tab.stacked_pane_list.set(list_mode);
         for t in [&mut tab, &mut reference] {
             select_swap_layout(t, "three-columns");
             ordinary_pane(t, agent(2));
@@ -747,7 +747,7 @@ fn ordinary_stack_members_match_individually_when_admitting_a_worker() {
             "#,
             2,
         );
-        *tab.stacked_pane_list.borrow_mut() = list_mode;
+        tab.stacked_pane_list.set(list_mode);
         tab.sync_stacked_pane_list_mode();
         let client = ClientId::new(1);
         let controller = tab.get_active_pane_id(client).unwrap();
@@ -799,7 +799,7 @@ fn a_controller_close_releases_its_workers_before_the_close_relayout() {
             "#,
             2,
         );
-        *tab.stacked_pane_list.borrow_mut() = list_mode;
+        tab.stacked_pane_list.set(list_mode);
         tab.sync_stacked_pane_list_mode();
         worker(&mut tab, SHELL, agent(3));
         assert_active_layout(&tab, "columns");
@@ -903,7 +903,7 @@ fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
         "#,
             1,
         );
-        *tab.stacked_pane_list.borrow_mut() = true;
+        tab.stacked_pane_list.set(true);
         worker(&mut tab, SHELL, agent(2));
         tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
         assert!(!tab.tiled_panes.has_room_for_new_pane());
@@ -1104,7 +1104,7 @@ fn hidden_editor_close_preserves_the_selected_ordinary_stack_member() {
         "layout { pane stacked=true { pane expanded=true focus=true; pane; pane; }; }",
         3,
     );
-    *tab.stacked_pane_list.borrow_mut() = true;
+    tab.stacked_pane_list.set(true);
     tab.sync_stacked_pane_list_mode();
     let client = ClientId::new(1);
     tab.replace_active_pane_with_editor_pane(agent(4), client)

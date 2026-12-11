@@ -22,7 +22,7 @@ use yinz_types::position::Position;
 
 impl Tab {
     pub fn stacked_pane_list_is_active(&self) -> bool {
-        *self.stacked_pane_list.borrow()
+        self.stacked_pane_list.get()
     }
     pub fn pane_is_stack_list_member(&self, pane_id: &PaneId) -> bool {
         self.stack_list_of_member.contains_key(pane_id)

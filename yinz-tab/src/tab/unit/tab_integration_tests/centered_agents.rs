@@ -1986,7 +1986,7 @@ fn compound_resize_preserves_success_when_corner_adjustment_rounds_to_zero() {
     tab.max_agent_width = 80;
     mark_agent(&mut tab, corner);
     draw(&mut tab);
-    assert_eq!(tab.viewport.borrow().cols, 16);
+    assert_eq!(tab.viewport.get().cols, 16);
     let pane = tab.get_pane_with_id(corner).unwrap();
     assert!(pane.render_width().is_none());
     assert_eq!((pane.current_geom().x, pane.current_geom().y), (8, 20));
@@ -2170,7 +2170,7 @@ fn capped_agent_resize_with_side_chrome_uses_displayed_columns() {
         .resize_pane_with_strategies(agent, &[strategy], (0.01, 0.0))
         .unwrap());
     assert_eq!(tab.get_pane_with_id(agent).unwrap().current_geom(), before);
-    let movement = tab.viewport.borrow().cols / 20;
+    let movement = tab.viewport.get().cols / 20;
     tab.resize_pane_with_id(strategy, agent).unwrap();
     for _ in 0..2 {
         draw(&mut tab);
@@ -3145,8 +3145,8 @@ fn centered_agent_over_chrome_keeps_displayed_anchor_on_resize() {
             for chrome in [0, 2] {
                 tab.set_pane_selectable(PaneId::Terminal(TerminalId::new(chrome)), false);
             }
-            assert_eq!(tab.viewport.borrow().y, 1);
-            assert_eq!(tab.viewport.borrow().rows, 28);
+            assert_eq!(tab.viewport.get().y, 1);
+            assert_eq!(tab.viewport.get().rows, 28);
             tab.new_pane(
                 id,
                 None,
@@ -3838,8 +3838,8 @@ fn fullscreen_gutters_and_waiting_pulses_respect_side_ui_and_occlusion() {
                 for chrome in [0, 2] {
                     tab.set_pane_selectable(PaneId::Terminal(TerminalId::new(chrome)), false);
                 }
-                assert_eq!(tab.viewport.borrow().x, 30);
-                assert_eq!(tab.viewport.borrow().cols, 60);
+                assert_eq!(tab.viewport.get().x, 30);
+                assert_eq!(tab.viewport.get().cols, 60);
                 tab.set_pane_frames(style);
                 let id = PaneId::Terminal(TerminalId::new(if floating { 3 } else { 1 }));
                 if floating {

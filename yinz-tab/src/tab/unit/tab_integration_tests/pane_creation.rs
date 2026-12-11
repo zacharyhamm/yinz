@@ -287,7 +287,7 @@ fn pane_creation_characterization() {
                             assert_eq!(
                                 pane.position_and_size(),
                                 crate::panes::floating_panes::floating_pane_grid::half_size_middle_geom(
-                                    &tab.viewport.borrow(),
+                                    &tab.viewport.get(),
                                     0
                                 )
                             );

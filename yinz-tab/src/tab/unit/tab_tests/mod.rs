@@ -24,7 +24,7 @@ use {yinz_types::data::NewPanePlacement, yinz_types::data::OverlayPlacement};
 
 use crate::os_input_output::AsyncReader;
 use interprocess::local_socket::Stream as LocalSocketStream;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use yinz_ipc::ipc::IpcReceiverWithContext;
@@ -203,7 +203,7 @@ fn create_new_tab_with_senders(size: Size, stacked_resize: bool, senders: Thread
     let session_is_mirrored = true;
     let mut connected_clients = AttachedClients::default();
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(stacked_resize));
+    let stacked_resize = Rc::new(Cell::new(stacked_resize));
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
@@ -229,7 +229,7 @@ fn create_new_tab_with_senders(size: Size, stacked_resize: bool, senders: Thread
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -295,7 +295,7 @@ fn create_new_tab_with_layout(size: Size, layout: TiledPaneLayout) -> Tab {
     let session_is_mirrored = true;
     let mut connected_clients = AttachedClients::default();
     let character_cell_info = Rc::new(RefCell::new(None));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     connected_clients.insert(client_id);
     let connected_clients = Rc::new(RefCell::new(connected_clients));
     let terminal_emulator_colors = Rc::new(RefCell::new(Palette::default()));
@@ -321,7 +321,7 @@ fn create_new_tab_with_layout(size: Size, layout: TiledPaneLayout) -> Tab {
         size,
         character_cell_info,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -399,7 +399,7 @@ fn create_new_tab_with_cell_size(
     let copy_options = CopyOptions::default();
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
     let terminal_emulator_color_codes = Rc::new(RefCell::new(HashMap::new()));
-    let stacked_resize = Rc::new(RefCell::new(true));
+    let stacked_resize = Rc::new(Cell::new(true));
     let current_pane_group = Rc::new(RefCell::new(PaneGroups::new(ThreadSenders {
         context: Some(crate::test_context()),
         ..Default::default()
@@ -419,7 +419,7 @@ fn create_new_tab_with_cell_size(
         size,
         character_cell_size,
         stacked_resize,
-        Rc::new(RefCell::new(false)),
+        Rc::new(Cell::new(false)),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,

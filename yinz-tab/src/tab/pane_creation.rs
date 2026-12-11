@@ -731,9 +731,9 @@ impl Tab {
             }
             let show_pane = self.tiled_panes.get_panes().next().is_none();
             let geom = if show_pane {
-                PaneGeom::from(&*self.display_area.borrow())
+                PaneGeom::from(&self.display_area.get())
             } else {
-                half_size_middle_geom(&self.viewport.borrow(), 0)
+                half_size_middle_geom(&self.viewport.get(), 0)
             };
             pane.set_geom(geom);
             resize_pty!(pane, self.os_api, self.senders, self.character_cell_size).non_fatal();
@@ -787,7 +787,7 @@ impl Tab {
     /// so that it looks right the moment something takes it back out.
     pub(super) fn park_new_pane(&mut self, mut new_pane: Box<dyn Pane>) -> Result<()> {
         let err_context = || "failed to park new pane".to_string();
-        let viewport = { *self.viewport.borrow() };
+        let viewport = self.viewport.get();
         let new_pane_geom = half_size_middle_geom(&viewport, 0);
         new_pane.set_active_at(Instant::now());
         new_pane.set_geom(new_pane_geom);

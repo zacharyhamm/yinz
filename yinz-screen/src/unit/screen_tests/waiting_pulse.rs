@@ -77,7 +77,7 @@ fn pair(
     let (mut screen, jobs) = screen_with_background_jobs(SIZE);
     set_readable_ribbon_colors(&mut screen);
     new_tab(&mut screen, if floating { 0 } else { 1 }, TAB);
-    *screen.core.stacked_pane_list.borrow_mut() = list;
+    screen.core.stacked_pane_list.set(list);
     screen.core.terminal_emulator_colors.borrow_mut().fg = PaletteColor::Rgb((100, 150, 200));
     let tab = screen.core.tabs.get_mut(&TAB).unwrap();
     tab.set_pane_frames(style);
@@ -1057,7 +1057,7 @@ fn waiting_pulse_counts_exterior_shared_boundaries_when_the_pane_is_covered() {
 fn waiting_pulse_counts_only_the_hidden_stack_members_header() {
     for floating in [false, true] {
         let (mut screen, jobs) = pair(floating, false, false, PaneFrameStyle::Full);
-        *screen.core.stacked_pane_list.borrow_mut() = true;
+        screen.core.stacked_pane_list.set(true);
         let tab = screen.core.tabs.get_mut(&TAB).unwrap();
         tab.restore_warp_relationships(
             &[WAITING, FOCUSED],

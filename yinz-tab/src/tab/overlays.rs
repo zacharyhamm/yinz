@@ -443,9 +443,9 @@ impl Tab {
         let gutter_outer = if (is_tiled && self.tiled_panes.fullscreen_covers_ui())
             || (floating_gutters && self.floating_panes.fullscreen_covers_ui())
         {
-            (*self.display_area.borrow()).into()
+            self.display_area.get().into()
         } else {
-            *self.viewport.borrow()
+            self.viewport.get()
         };
         let has_gutters = !self.pane_frame_style.draws_full_frames()
             && pane.max_content_width() > 0

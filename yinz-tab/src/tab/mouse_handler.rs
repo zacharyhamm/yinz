@@ -7,7 +7,7 @@ use yinz_types::internal_ids::ContextMenuRequestId;
 #[cfg(test)]
 use yinz_types::internal_ids::{PluginId, TerminalId};
 use yinz_types::mouse::{MouseEvent, MouseEventType};
-use yinz_types::pane_size::PaneGeom;
+use yinz_types::pane_size::{PaneGeom, Viewport};
 use yinz_types::position::Position;
 use {yinz_types::data::ContextMenuContext, yinz_types::data::ContextMenuLink};
 
@@ -913,9 +913,11 @@ impl MouseHandler {
     ) -> Result<()> {
         let err_context = || format!("failed to resize tiled pane {pane_id:?}");
 
-        let viewport = tab.viewport.borrow();
-        let viewport_cols = viewport.cols;
-        let viewport_rows = viewport.rows;
+        let Viewport {
+            cols: viewport_cols,
+            rows: viewport_rows,
+            ..
+        } = tab.viewport.get();
 
         let change_by_percent = (
             if viewport_cols > 0 {
@@ -934,7 +936,6 @@ impl MouseHandler {
             .tiled_panes
             .resize_pane_with_strategies(pane_id, strategies, change_by_percent)
             .with_context(err_context)?;
-        drop(viewport);
         tab.update_agent_pane_widths().with_context(err_context)?;
 
         if resized {

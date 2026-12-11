@@ -95,7 +95,7 @@ use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
 use crate::thread_bus::ThreadSenders;
 use crate::ClientId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -364,15 +364,15 @@ pub struct Tab {
     overlay_panes: OverlayPanes,
     suppressed_panes: SuppressedPanes,
     pane_tabs: BTreeMap<yinz_types::pane_tabs::PaneTabsId, pane_tabs::PaneTabs>,
-    stacked_pane_list: Rc<RefCell<bool>>,
+    stacked_pane_list: Rc<Cell<bool>>,
     reserved_top_rows: Rc<RefCell<HashMap<PaneId, usize>>>,
     stack_lists: HashMap<StackListId, StackList>,
     stack_list_of_member: HashMap<PaneId, StackListId>,
     next_stack_list_id: StackListId,
     stack_list_session_is_mirrored: bool,
     max_panes: Option<usize>,
-    viewport: Rc<RefCell<Viewport>>, // includes all non-UI panes
-    display_area: Rc<RefCell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
+    viewport: Rc<Cell<Viewport>>, // includes all non-UI panes
+    display_area: Rc<Cell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
     kitty_image_store: Rc<RefCell<KittyImageStore>>,
@@ -525,8 +525,8 @@ impl Tab {
         name: String,
         display_area: Size,
         character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-        stacked_resize: Rc<RefCell<bool>>,
-        stacked_pane_list: Rc<RefCell<bool>>,
+        stacked_resize: Rc<Cell<bool>>,
+        stacked_pane_list: Rc<Cell<bool>>,
         sixel_image_store: Rc<RefCell<SixelImageStore>>,
         kitty_image_store: Rc<RefCell<KittyImageStore>>,
         os_api: Box<dyn ServerOsApi>,
@@ -573,8 +573,8 @@ impl Tab {
         }
         let initial_size = display_area;
         let viewport: Viewport = display_area.into();
-        let viewport = Rc::new(RefCell::new(viewport));
-        let display_area = Rc::new(RefCell::new(display_area));
+        let viewport = Rc::new(Cell::new(viewport));
+        let display_area = Rc::new(Cell::new(display_area));
         let connected_clients = Rc::new(RefCell::new(connected_clients));
         let mode_info = Rc::new(RefCell::new(
             client_id
@@ -584,7 +584,7 @@ impl Tab {
         ));
         let reserved_top_rows: Rc<RefCell<HashMap<PaneId, usize>>> =
             Rc::new(RefCell::new(HashMap::new()));
-        let fullscreen_covers_ui = Rc::new(RefCell::new(false));
+        let fullscreen_covers_ui = Rc::new(Cell::new(false));
 
         let manager_context = PaneManagerContext {
             display_area: display_area.clone(),
@@ -2265,7 +2265,7 @@ impl Tab {
         self.pending_render_damage.extend_from_slice(damage);
     }
     pub fn set_force_render(&mut self) {
-        let display_area = *self.display_area.borrow();
+        let display_area = self.display_area.get();
         self.pending_render_damage.clear();
         self.pending_render_damage.push(CellRect {
             x: 0,
@@ -3314,7 +3314,7 @@ impl Tab {
             format!("failed to determine if position {point:?} is inside viewport")
         })?;
 
-        let viewport = self.viewport.borrow();
+        let viewport = self.viewport.get();
         Ok(line >= viewport.y
             && column >= viewport.x
             && line < viewport.y + viewport.rows
@@ -4252,10 +4252,10 @@ impl Tab {
         Ok(())
     }
     pub fn get_viewport(&self) -> Viewport {
-        *self.viewport.borrow()
+        self.viewport.get()
     }
     pub fn get_display_area(&self) -> Size {
-        *self.display_area.borrow()
+        self.display_area.get()
     }
     pub fn get_client_input_mode(&self, client_id: ClientId) -> Option<InputMode> {
         self.mode_info.borrow().get(&client_id).map(|m| m.mode)

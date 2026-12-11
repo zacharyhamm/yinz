@@ -1191,7 +1191,7 @@ impl Tab {
         };
         if self.is_pending && self.tiled_panes.get_panes().next().is_none() {
             // Later arrivals need usable geometry to split before the initial layout lands.
-            pane.set_geom(PaneGeom::from(&*self.display_area.borrow()));
+            pane.set_geom(PaneGeom::from(&self.display_area.get()));
         }
         pane.set_active_at(Instant::now());
         let not_placed = if separate {
@@ -1422,7 +1422,7 @@ impl Tab {
             self.tiled_panes.unset_fullscreen();
         }
         self.dissolve_stack_lists_for_classic_mutation();
-        let focused_member = if should_focus || !*self.stacked_pane_list.borrow() {
+        let focused_member = if should_focus || !self.stacked_pane_list.get() {
             None
         } else {
             let mut members = self.tiled_panes.pane_ids_in_stack_of_pane_id(&root_pane_id);

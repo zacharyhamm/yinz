@@ -19,7 +19,7 @@ use crate::{
     thread_bus::ThreadSenders,
     ClientId, NotificationEnd,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use yinz_types::pane_size::{PaneGeom, Size, SizeInPixels, Viewport};
@@ -31,11 +31,11 @@ use {
 };
 
 pub struct LayoutApplier<'a> {
-    viewport: Rc<RefCell<Viewport>>, // includes all non-UI panes
+    viewport: Rc<Cell<Viewport>>, // includes all non-UI panes
     senders: ThreadSenders,
     connected_clients: Rc<RefCell<AttachedClients>>,
     style: Style,
-    display_area: Rc<RefCell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
+    display_area: Rc<Cell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
     tiled_panes: &'a mut TiledPanes,
     floating_panes: &'a mut FloatingPanes,
     pane_frame_style: PaneFrameStyle,
@@ -209,11 +209,11 @@ impl LayoutPane {
 
 impl<'a> LayoutApplier<'a> {
     pub fn new(
-        viewport: &Rc<RefCell<Viewport>>,
+        viewport: &Rc<Cell<Viewport>>,
         senders: &ThreadSenders,
         connected_clients: &Rc<RefCell<AttachedClients>>,
         style: &Style,
-        display_area: &Rc<RefCell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
+        display_area: &Rc<Cell<Size>>, // includes all panes (including eg. the status bar and tab bar in the default layout)
         tiled_panes: &'a mut TiledPanes,
         floating_panes: &'a mut FloatingPanes,
         pane_frame_style: PaneFrameStyle,
@@ -343,7 +343,7 @@ impl<'a> LayoutApplier<'a> {
             .map(|(_, pane)| LayoutPane::existing(pane.as_ref()))
             .collect();
         let mut positions = vec![];
-        let mut viewport = *self.viewport.borrow();
+        let mut viewport = self.viewport.get();
         if let Some(layout) = layout {
             positions = self.flatten_layout(layout, None)?;
             let mut remaining_positions = positions.clone();
@@ -428,7 +428,7 @@ impl<'a> LayoutApplier<'a> {
                 }
             }
             tiled.sort_by_key(|pane| pane.id);
-            viewport = (*self.display_area.borrow()).into();
+            viewport = self.display_area.get().into();
             let ui_pane_geoms: Vec<_> = tiled
                 .iter()
                 .filter(|pane| {
@@ -1559,7 +1559,7 @@ impl<'a> LayoutApplier<'a> {
             }
         }
 
-        let viewport = *self.viewport.borrow();
+        let viewport = self.viewport.get();
         let mut occupied = vec![];
         let mut placements = vec![];
         for (pane, layout) in panes_to_apply {
@@ -1754,22 +1754,17 @@ impl<'a> LayoutApplier<'a> {
         self.tiled_panes.resize(new_screen_size).non_fatal();
     }
     pub fn offset_viewport(
-        viewport: Rc<RefCell<Viewport>>,
-        display_area: Rc<RefCell<Size>>,
+        viewport: Rc<Cell<Viewport>>,
+        display_area: Rc<Cell<Size>>,
         tiled_panes: &mut TiledPanes,
         pane_frame_style: PaneFrameStyle,
     ) {
-        {
-            // reset viewport before reapplying offset
-            let mut viewport = viewport.borrow_mut();
-            *viewport = (*display_area.borrow()).into();
-        }
+        // reset viewport before reapplying offset
+        viewport.set(display_area.get().into());
         let boundary_geoms = tiled_panes.non_selectable_pane_geoms_inside_viewport();
-        {
-            // curly braces here is so that we free viewport immediately when we're done
-            let mut viewport = viewport.borrow_mut();
-            offset_viewport_for_ui_panes(&mut viewport, &boundary_geoms);
-        }
+        let mut offset = viewport.get();
+        offset_viewport_for_ui_panes(&mut offset, &boundary_geoms);
+        viewport.set(offset);
         tiled_panes.set_pane_frames(pane_frame_style);
     }
     fn adjust_viewport(&mut self) {
@@ -1779,10 +1774,7 @@ impl<'a> LayoutApplier<'a> {
         // disabled by the user) boundaries won't be drawn around these panes
         // geometrically, we can only do this with panes that are on the edges of the
         // screen - so it's mostly a best-effort thing
-        let display_area = {
-            let display_area = self.display_area.borrow();
-            *display_area
-        };
+        let display_area = self.display_area.get();
         self.resize_whole_tab(display_area);
         LayoutApplier::offset_viewport(
             self.viewport.clone(),
@@ -1811,7 +1803,7 @@ impl<'a> LayoutApplier<'a> {
         // for tiled panes we need to take the display area rather than the viewport because the
         // viewport can potentially also be changed
         let (display_area_cols, display_area_rows) = {
-            let display_area = self.display_area.borrow();
+            let display_area = self.display_area.get();
             (display_area.cols, display_area.rows)
         };
 

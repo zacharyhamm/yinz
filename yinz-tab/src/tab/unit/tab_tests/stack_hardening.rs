@@ -286,7 +286,7 @@ fn fixed_height_stack_list_preserves_full_height_after_resize() {
         .unwrap()
         .position_and_size()
         .is_expanded_in_stack());
-    *tab.stacked_pane_list.borrow_mut() = true;
+    tab.stacked_pane_list.set(true);
     tab.sync_stacked_pane_list_mode();
     assert!(tab.pane_is_hidden_stack_list_member(&new));
     assert!(!tab.pane_is_hidden_stack_list_member(&root));

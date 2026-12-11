@@ -75,7 +75,7 @@ fn viewport_after_applying_layout_with_plugins(
             ClientId::new(1),
         )
         .unwrap();
-    let expected = *viewport.borrow();
+    let expected = viewport.get();
     let floating_geom = floating_panes
         .get_panes()
         .next()
@@ -95,7 +95,7 @@ fn viewport_after_applying_layout_with_plugins(
         &mut tiled_panes,
         draw_pane_frames,
     );
-    assert_eq!(*viewport.borrow(), expected);
+    assert_eq!(viewport.get(), expected);
     expected
 }
 

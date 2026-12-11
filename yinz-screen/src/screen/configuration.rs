@@ -210,10 +210,10 @@ impl Screen {
             .default_mode_info
             .update_hide_session_name(hide_session_name);
         {
-            *self.core.stacked_resize.borrow_mut() = stacked_resize;
+            self.core.stacked_resize.set(stacked_resize);
         }
         {
-            *self.core.stacked_pane_list.borrow_mut() = stacked_pane_list;
+            self.core.stacked_pane_list.set(stacked_pane_list);
         }
         if let Some(copy_clipboard) = copy_clipboard {
             self.core.copy_options.clipboard = copy_clipboard;

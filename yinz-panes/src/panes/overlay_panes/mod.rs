@@ -223,7 +223,7 @@ impl OverlayPanes {
         }
     }
     fn surface(&self) -> Viewport {
-        let display_area = *self.context.display_area.borrow();
+        let display_area = self.context.display_area.get();
         Viewport {
             x: 0,
             y: 0,
@@ -1379,7 +1379,7 @@ impl OverlayPanes {
         if covers_ui {
             self.surface()
         } else {
-            *self.context.viewport.borrow()
+            self.context.viewport.get()
         }
     }
     pub fn toggle_pane_fullscreen(&mut self, pane_id: PaneId) -> bool {
@@ -1649,7 +1649,7 @@ impl OverlayPanes {
     }
 
     pub fn geoms_outside_viewport(&self) -> HashMap<PaneId, PaneGeom> {
-        let viewport = *self.context.viewport.borrow();
+        let viewport = self.context.viewport.get();
         self.visible_containers()
             .into_iter()
             .filter_map(|id| {
@@ -1699,7 +1699,7 @@ impl OverlayPanes {
     /// A failed send does not stop the loop: the remaining children still take their geometry.
     pub fn set_pane_frames(&mut self) -> Result<()> {
         let surface = self.surface();
-        let viewport = *self.context.viewport.borrow();
+        let viewport = self.context.viewport.get();
         let mut sent = Ok(());
         for overlay in self.panes.values_mut() {
             let borderless = overlay.borderless();

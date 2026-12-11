@@ -9,7 +9,7 @@ use crate::pty::PtyInstruction;
 use crate::{os_input_output::ServerOsApi, thread_bus::ThreadSenders, ClientId};
 use insta::assert_snapshot;
 use interprocess::local_socket::Stream as LocalSocketStream;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -139,7 +139,7 @@ fn parse_kdl_layout(kdl_str: &str) -> (TiledPaneLayout, Vec<FloatingPaneLayout>)
 fn create_layout_applier_fixtures(
     size: Size,
 ) -> (
-    Rc<RefCell<Viewport>>,
+    Rc<Cell<Viewport>>,
     ThreadSenders,
     Rc<RefCell<SixelImageStore>>,
     Rc<RefCell<LinkHandler>>,
@@ -148,7 +148,7 @@ fn create_layout_applier_fixtures(
     Rc<RefCell<Option<SizeInPixels>>>,
     Rc<RefCell<AttachedClients>>,
     Style,
-    Rc<RefCell<Size>>,
+    Rc<Cell<Size>>,
     TiledPanes,
     FloatingPanes,
     PaneFrameStyle,
@@ -160,7 +160,7 @@ fn create_layout_applier_fixtures(
     bool,
     bool,
 ) {
-    let viewport = Rc::new(RefCell::new(Viewport {
+    let viewport = Rc::new(Cell::new(Viewport {
         x: 0,
         y: 0,
         rows: size.rows,
@@ -182,16 +182,16 @@ fn create_layout_applier_fixtures(
     let connected_clients = Rc::new(RefCell::new(connected_clients_map));
 
     let style = Style::default();
-    let display_area = Rc::new(RefCell::new(size));
+    let display_area = Rc::new(Cell::new(size));
 
     let os_api = Box::new(FakeInputOutput {});
 
     // Create TiledPanes
     let connected_clients_set = Rc::new(RefCell::new(HashSet::from([client_id])));
     let mode_info = Rc::new(RefCell::new(HashMap::new()));
-    let stacked_resize = Rc::new(RefCell::new(false));
+    let stacked_resize = Rc::new(Cell::new(false));
     let reserved_top_rows = Rc::new(RefCell::new(HashMap::new()));
-    let fullscreen_covers_ui = Rc::new(RefCell::new(false));
+    let fullscreen_covers_ui = Rc::new(Cell::new(false));
     let session_is_mirrored = true;
     let draw_pane_frames = PaneFrameStyle::Full;
     let default_mode_info = ModeInfo::default();
@@ -262,7 +262,7 @@ fn create_layout_applier_fixtures(
 fn create_layout_applier_fixtures_with_receivers(
     size: Size,
 ) -> (
-    Rc<RefCell<Viewport>>,
+    Rc<Cell<Viewport>>,
     ThreadSenders,
     Rc<RefCell<SixelImageStore>>,
     Rc<RefCell<LinkHandler>>,
@@ -271,7 +271,7 @@ fn create_layout_applier_fixtures_with_receivers(
     Rc<RefCell<Option<SizeInPixels>>>,
     Rc<RefCell<AttachedClients>>,
     Style,
-    Rc<RefCell<Size>>,
+    Rc<Cell<Size>>,
     TiledPanes,
     FloatingPanes,
     PaneFrameStyle,
@@ -285,7 +285,7 @@ fn create_layout_applier_fixtures_with_receivers(
     Receiver<(PtyInstruction, yinz_types::diagnostics::ErrorContext)>,
     Receiver<(PluginInstruction, yinz_types::diagnostics::ErrorContext)>,
 ) {
-    let viewport = Rc::new(RefCell::new(Viewport {
+    let viewport = Rc::new(Cell::new(Viewport {
         x: 0,
         y: 0,
         rows: size.rows,
@@ -313,16 +313,16 @@ fn create_layout_applier_fixtures_with_receivers(
     let connected_clients = Rc::new(RefCell::new(connected_clients_map));
 
     let style = Style::default();
-    let display_area = Rc::new(RefCell::new(size));
+    let display_area = Rc::new(Cell::new(size));
 
     let os_api = Box::new(FakeInputOutput {});
 
     // Create TiledPanes
     let connected_clients_set = Rc::new(RefCell::new(HashSet::from([client_id])));
     let mode_info = Rc::new(RefCell::new(HashMap::new()));
-    let stacked_resize = Rc::new(RefCell::new(false));
+    let stacked_resize = Rc::new(Cell::new(false));
     let reserved_top_rows = Rc::new(RefCell::new(HashMap::new()));
-    let fullscreen_covers_ui = Rc::new(RefCell::new(false));
+    let fullscreen_covers_ui = Rc::new(Cell::new(false));
     let session_is_mirrored = true;
     let draw_pane_frames = PaneFrameStyle::Full;
     let default_mode_info = ModeInfo::default();
@@ -395,13 +395,13 @@ fn take_pane_state_snapshot(
     tiled_panes: &TiledPanes,
     floating_panes: &FloatingPanes,
     focus_pane_id: &Option<PaneId>,
-    viewport: &Rc<RefCell<Viewport>>,
-    display_area: &Rc<RefCell<Size>>,
+    viewport: &Rc<Cell<Viewport>>,
+    display_area: &Rc<Cell<Size>>,
 ) -> String {
     let mut output = String::new();
 
     // Viewport info
-    let viewport_state = viewport.borrow();
+    let viewport_state = viewport.get();
     writeln!(
         &mut output,
         "VIEWPORT: x={}, y={}, cols={}, rows={}",
@@ -409,7 +409,7 @@ fn take_pane_state_snapshot(
     )
     .unwrap();
 
-    let display_state = display_area.borrow();
+    let display_state = display_area.get();
     writeln!(
         &mut output,
         "DISPLAY: cols={}, rows={}",

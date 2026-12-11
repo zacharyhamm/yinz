@@ -35,7 +35,7 @@ fn a_screen_smaller_than_the_chrome_leaves_the_viewport_inside_it() {
     let mut tab = tab_with_three_rows_of_chrome(size);
     tab.tiled_panes.set_pane_frames(PaneFrameStyle::Titles);
     assert_eq!(
-        *tab.viewport.borrow(),
+        tab.viewport.get(),
         Viewport {
             x: 0,
             y: 1,
@@ -47,7 +47,7 @@ fn a_screen_smaller_than_the_chrome_leaves_the_viewport_inside_it() {
 
     tab.tiled_panes.resize(Size { cols: 80, rows: 2 }).unwrap();
 
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     assert!(
         viewport.y + viewport.rows <= 2,
         "the viewport must stay inside the screen it describes: {viewport:?}"
@@ -56,7 +56,7 @@ fn a_screen_smaller_than_the_chrome_leaves_the_viewport_inside_it() {
         viewport.x + viewport.cols <= 80,
         "the viewport must stay inside the screen it describes: {viewport:?}"
     );
-    assert_eq!(*tab.display_area.borrow(), Size { cols: 80, rows: 2 });
+    assert_eq!(tab.display_area.get(), Size { cols: 80, rows: 2 });
 }
 
 /// The insets survive a resize the screen has room for: that is the arithmetic the signed delta
@@ -76,15 +76,15 @@ fn a_resize_the_screen_has_room_for_keeps_the_chrome_insets() {
         rows: 7,
     };
     assert_eq!(
-        *tab.viewport.borrow(),
+        tab.viewport.get(),
         expected,
         "one row of chrome on top and two on the bottom, in a ten-row screen"
     );
 
-    let display_area = *tab.display_area.borrow();
+    let display_area = tab.display_area.get();
     tab.tiled_panes.resize(display_area).unwrap();
     assert_eq!(
-        *tab.viewport.borrow(),
+        tab.viewport.get(),
         expected,
         "resizing to the size the screen already is must not move the viewport"
     );
@@ -97,7 +97,7 @@ fn a_pane_added_beside_only_chrome_fills_the_viewport() {
     let mut tab = tab_with_three_rows_of_chrome(Size { cols: 80, rows: 20 });
     let content = PaneId::Terminal(crate::TerminalId::new(1));
     let pane = tab.extract_pane(content, true).expect("content pane");
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     assert!(tab.tiled_panes.has_room_for_new_pane());
 
     assert!(tab.tiled_panes.insert_pane(content, pane, None).is_none());
@@ -132,7 +132,7 @@ fn chrome_overlapping_the_viewport_does_not_take_the_full_viewport_shortcut() {
     let mut tab = tab_with_three_rows_of_chrome(Size { cols: 80, rows: 20 });
     let content = PaneId::Terminal(crate::TerminalId::new(1));
     let pane = tab.extract_pane(content, true).expect("content pane");
-    let viewport = *tab.viewport.borrow();
+    let viewport = tab.viewport.get();
     let status_bar = PaneId::Terminal(crate::TerminalId::new(2));
     let status = tab.tiled_panes.get_pane_mut(status_bar).unwrap();
     let mut geom = status.current_geom();

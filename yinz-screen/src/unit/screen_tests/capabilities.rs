@@ -1180,7 +1180,7 @@ fn collapsed_stack_placement_has_usable_startup_geometry_without_changing_conten
         true,
         true,
     );
-    *screen.core.stacked_pane_list.borrow_mut() = false;
+    screen.core.stacked_pane_list.set(false);
     screen.core.pane_frame_style = PaneFrameStyle::Full;
     let tab_id = TabId::new(0);
     screen

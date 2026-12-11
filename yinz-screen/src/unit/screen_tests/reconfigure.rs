@@ -264,8 +264,8 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     assert_eq!(screen.core.default_layout_name, default_layout_name);
     assert_eq!(screen.core.layout_dir, layout_dir);
     assert_eq!(screen.core.auto_layout, auto_layout);
-    assert_eq!(*screen.core.stacked_resize.borrow(), stacked_resize);
-    assert_eq!(*screen.core.stacked_pane_list.borrow(), stacked_pane_list);
+    assert_eq!(screen.core.stacked_resize.get(), stacked_resize);
+    assert_eq!(screen.core.stacked_pane_list.get(), stacked_pane_list);
     assert_eq!(screen.core.agent_double_escape, agent_double_escape);
     assert_eq!(screen.core.advanced_mouse_actions, advanced_mouse_actions);
     assert_eq!(screen.core.mouse_scroll_resize, mouse_scroll_resize);

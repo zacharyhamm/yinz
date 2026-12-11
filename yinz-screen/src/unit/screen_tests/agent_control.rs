@@ -10107,7 +10107,7 @@ fn agent_hide_checks_the_stack_sibling_that_suppression_will_promote() {
                 },
             );
             report(&mut screen, hook("SessionStart"));
-            *screen.core.stacked_pane_list.borrow_mut() = true;
+            screen.core.stacked_pane_list.set(true);
             let tab = screen.tab_containing_pane_mut(PANE).unwrap();
             tab.sync_stacked_pane_list_mode();
             if has_next {
@@ -10328,7 +10328,7 @@ fn agent_show_rejects_suppressed_pane_tabs_without_changing_ownership() {
 fn agent_show_rejects_hidden_stack_members_without_changing_client_focus() {
     let (mut screen, messages, _writes) = setup("codex");
     report(&mut screen, hook("SessionStart"));
-    *screen.core.stacked_pane_list.borrow_mut() = true;
+    screen.core.stacked_pane_list.set(true);
     let visible = PaneId::Terminal(TerminalId::new(8));
     screen
         .tab_containing_pane_mut(PANE)
@@ -13509,7 +13509,7 @@ fn controller_worker_stack_skips_hidden_workers() {
     for remaining_worker in [false, true] {
         for list_mode in [false, true] {
             let (mut screen, _, _) = setup("bash");
-            *screen.core.stacked_pane_list.borrow_mut() = list_mode;
+            screen.core.stacked_pane_list.set(list_mode);
             let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
             let first = PaneId::Terminal(TerminalId::new(88));
             let second = PaneId::Terminal(TerminalId::new(89));
@@ -13575,7 +13575,7 @@ fn worker_stack_anchor_requires_a_tiled_region() {
             Size { cols: 80, rows: 24 },
             placement,
         );
-        *screen.core.stacked_pane_list.borrow_mut() = true;
+        screen.core.stacked_pane_list.set(true);
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         assert_eq!(tab.can_anchor_tiled_stack(PANE), !floating);
         tab.new_pane(
@@ -13611,7 +13611,7 @@ fn controller_worker_stack_preserves_focused_member() {
     for list_mode in [false, true] {
         for focus_worker in [false, true] {
             let (mut screen, _, _) = setup("bash");
-            *screen.core.stacked_pane_list.borrow_mut() = list_mode;
+            screen.core.stacked_pane_list.set(list_mode);
             let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
             let focused = PaneId::Terminal(TerminalId::new(89));
             for id in [88, 89, 90] {
@@ -14340,7 +14340,7 @@ fn launch_transaction_floating_controller_admits_first_worker_in_empty_tiled_lay
             Size { cols: 80, rows: 24 },
             NewPanePlacement::Floating(None),
         );
-        *screen.core.stacked_pane_list.borrow_mut() = list_mode;
+        screen.core.stacked_pane_list.set(list_mode);
         screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
         let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
         assert!(screen.core.tabs[&tab_id].get_tiled_pane_ids().is_empty());
@@ -14493,7 +14493,7 @@ fn launch_transaction_splits_only_controller_stack_in_incident_geometry() {
                 rows: 59,
             },
         );
-        *screen.core.stacked_pane_list.borrow_mut() = list_mode;
+        screen.core.stacked_pane_list.set(list_mode);
         screen.close_pane_explicitly(PaneId::Terminal(TerminalId::new(1)), None);
         let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
         let old = PaneId::Terminal(TerminalId::new(87));
@@ -14621,7 +14621,7 @@ fn launch_transaction_rejected_admission_keeps_layout_and_has_no_hidden_orphan()
 fn launch_transaction_region_survives_root_close_and_hidden_list_members() {
     for list_mode in [false, true] {
         let (mut screen, _, _) = setup("bash");
-        *screen.core.stacked_pane_list.borrow_mut() = list_mode;
+        screen.core.stacked_pane_list.set(list_mode);
         let (first, _) = launch_transaction_worker(&mut screen, 88);
         let (second, result) = launch_transaction_worker(&mut screen, 89);
         assert!(result.error_message.is_none(), "{result:?}");
