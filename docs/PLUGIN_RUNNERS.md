@@ -128,20 +128,21 @@ error and provide a cleanup retry owner when needed. Steel adopts the owner in
 
 The native acceptance matrix (#527) exercises explicit retirement and Drop
 while the leader is live, after a natural exit, and after reading that natural
-exit through public status. On each Linux or macOS host being certified, run
-both commands from the repository root. The first verifies that all six cases
-are runnable and the second exercises the native lifecycle.
+exit through public status. To certify a Linux or macOS host, run this block
+from the repository root. Both commands must succeed. The native run starts
+only after the roster check verifies that all six cases are runnable.
 
 ```sh
 env CARGO_NET_OFFLINE=true python3 -I yinz-plugin-protocol/src/unit/check_supervisor_native_roster.py \
-  'binary(=supervisor_native) & (test(=retire_live) + test(=retire_natural_unobserved) + test(=retire_natural_observed) + test(=drop_live) + test(=drop_natural_unobserved) + test(=drop_natural_observed))'
-
+  'binary(=supervisor_native) & (test(=retire_live) + test(=retire_natural_unobserved) + test(=retire_natural_observed) + test(=drop_live) + test(=drop_natural_unobserved) + test(=drop_natural_observed))' &&
 env CARGO_NET_OFFLINE=true cargo x test -- --locked --offline \
   -p yinz-plugin-protocol --no-default-features \
   --features process-supervisor,test-support --test supervisor_native \
   -E 'binary(=supervisor_native) & (test(=retire_live) + test(=retire_natural_unobserved) + test(=retire_natural_observed) + test(=drop_live) + test(=drop_natural_unobserved) + test(=drop_natural_observed))' \
   --run-ignored default -j 1 --no-tests fail
 ```
+
+For a standalone native run, copy the second command.
 
 Both checks use the `process-supervisor,test-support` features, stable Rust
 and Cargo, cargo-nextest, a worktree-local `target/`, the configured native
