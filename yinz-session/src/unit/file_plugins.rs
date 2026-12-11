@@ -49,10 +49,12 @@ fn discover_manifest_path_public_api() {
         },
     };
     use yinz_config::plugin_manifest::{
-        discover_manifest_path, ManifestCommand, ManifestPathAdmissionError,
-        ManifestPathAdmissionReason, ManifestPathComponent, ManifestPathDeclaration as Declaration,
-        ManifestPathField as Field, ManifestPathLinkRole as Link, ManifestPathOutcome as Outcome,
-        ManifestPathParent, ManifestPathStep as Step, NativePathMetadata,
+        discover_manifest_path, validate_manifest_path, ManifestCommand, ManifestJoinKind,
+        ManifestPathAdmissionError, ManifestPathAdmissionReason, ManifestPathComponent,
+        ManifestPathDeclaration as Declaration, ManifestPathField as Field,
+        ManifestPathLinkRole as Link, ManifestPathOutcome as Outcome, ManifestPathParent,
+        ManifestPathStep as Step, ManifestValidationOutcome as Verdict, NativePathMetadata,
+        ValidationStage,
     };
 
     const LABEL: &str = "./diagnostics//../plugin.kdl";
@@ -195,7 +197,8 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
     let tools_fd = File::open(&tools).unwrap();
     let local_stat = local_fd.metadata().unwrap();
     let tools_stat = tools_fd.metadata().unwrap();
-    let repo_stat = File::open(&repo).unwrap().metadata().unwrap();
+    let repo_fd = File::open(&repo).unwrap();
+    let repo_stat = repo_fd.metadata().unwrap();
     let shared_stat = File::open(&shared).unwrap().metadata().unwrap();
     let nested_stat = File::open(&nested).unwrap().metadata().unwrap();
     let first_stat = File::open(tools.join("é")).unwrap().metadata().unwrap();
@@ -243,6 +246,14 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         Some(&["kept"]),
     );
 
+    for declaration in [lookup, result.declaration()] {
+        assert!(matches!(
+            validate_manifest_path(declaration, tools_fd.as_fd(), repo_fd.as_fd())
+                .unwrap()
+                .outcome,
+            Verdict::Lookup
+        ));
+    }
     let tools_manifest = parse_manifest(source, tools_text).unwrap();
     let sibling_manifest = parse_manifest(
         source,
@@ -338,6 +349,47 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
             b"name".as_slice(),
         ),
     ] {
+        let root = if field == Field::Command {
+            anchor
+        } else {
+            &repo_fd
+        };
+        let validation = validate_manifest_path(declaration, anchor.as_fd(), root.as_fd()).unwrap();
+        declaration_matches(validation.declaration, field, field_name, spelling, args);
+        let Verdict::Confirmed(proof) = validation.outcome else {
+            panic!("{validation}")
+        };
+        assert_native(proof.root, &root.metadata().unwrap());
+        assert_eq!(validation.initial_selection, Some(proof.original.named));
+        assert_native(proof.original.named, &fs::metadata(&path).unwrap());
+        assert_walk(&proof.original.steps, spelling, base, walk);
+        assert_component(
+            &proof.original.terminal,
+            spelling,
+            terminal_range.clone(),
+            terminal,
+        );
+        assert!(proof
+            .joins
+            .iter()
+            .any(|j| j.kind == ManifestJoinKind::TerminalParent
+                && j.stage == ValidationStage::Closing
+                && j.observed == proof.original.terminal_parent));
+        if spelling == "plugin.py" {
+            assert_eq!(proof.recovered.len(), 1);
+            let recovered = &proof.recovered[0];
+            assert_eq!(recovered.name.to_bytes(), b"tools");
+            assert_native(recovered.parent, &repo_stat);
+            assert_native(recovered.child, &tools_stat);
+            for stage in [ValidationStage::Initial, ValidationStage::Closing] {
+                assert!(proof
+                    .joins
+                    .iter()
+                    .any(|j| j.kind == ManifestJoinKind::RecoveredBase
+                        && j.stage == stage
+                        && j.observed == recovered.child));
+            }
+        }
         let result = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
         let original = result.declaration();
         declaration_matches(original, field, field_name, spelling, args);
@@ -417,6 +469,30 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
             nested.join("name-link"),
         ),
     ] {
+        let validation =
+            validate_manifest_path(declaration, tools_fd.as_fd(), repo_fd.as_fd()).unwrap();
+        declaration_matches(validation.declaration, field, field_name, spelling, args);
+        let Verdict::LinkHandoff {
+            named,
+            name,
+            role,
+            steps,
+            parent,
+        } = validation.outcome
+        else {
+            panic!("{validation}")
+        };
+        assert_eq!(role, link_role);
+        assert_component(&name, spelling, range.clone(), name_bytes);
+        assert_native(
+            validation.initial_selection.unwrap(),
+            &fs::metadata(shared.join("name")).unwrap(),
+        );
+        assert_native(named, &fs::symlink_metadata(&link_path).unwrap());
+        assert_walk(&steps, spelling, &tools_stat, regular_walk);
+        assert!(matches!(parent, ManifestPathParent::OwnedReached(_)));
+        assert_eq!(identity(&live_stat(&parent)), identity(&nested_stat));
+        drop(parent);
         let result = discover_manifest_path(declaration, tools_fd.as_fd()).unwrap();
         let original = result.declaration();
         declaration_matches(original, field, field_name, spelling, args);
@@ -447,6 +523,37 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         assert_eq!(identity(&live_stat(&tools_fd)), identity(&tools_stat));
     }
 
+    symlink("plugin.py", tools.join("base-link.py")).unwrap();
+    let link = validate_manifest_path(
+        Declaration::entrypoint(source, "./base-link.py"),
+        tools_fd.as_fd(),
+        repo_fd.as_fd(),
+    )
+    .unwrap();
+    let Verdict::LinkHandoff {
+        role: Link::Terminal,
+        name,
+        steps,
+        parent: ManifestPathParent::BorrowedBase(fd),
+        named,
+    } = &link.outcome
+    else {
+        panic!("{link}")
+    };
+    assert_eq!(fd.as_raw_fd(), tools_fd.as_raw_fd());
+    assert!(steps.is_empty());
+    assert_component(name, "./base-link.py", 2..14, b"base-link.py");
+    assert_native(
+        link.initial_selection.unwrap(),
+        &fs::metadata(tools.join("plugin.py")).unwrap(),
+    );
+    assert_native(
+        *named,
+        &fs::symlink_metadata(tools.join("base-link.py")).unwrap(),
+    );
+    drop(link);
+    assert_eq!(identity(&live_stat(&tools_fd)), identity(&tools_stat));
+
     let missing =
         parse_manifest(source, "runner \"python\"\nentrypoint \"./missing.py\"\n").unwrap();
     let result = discover_manifest_path(
@@ -466,10 +573,38 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         matches!(result.outcome, Outcome::OriginalError { errno } if Some(errno) == witness.raw_os_error())
     );
 
+    let validation =
+        validate_manifest_path(result.declaration(), tools_fd.as_fd(), repo_fd.as_fd()).unwrap();
+    let Verdict::OriginalError(d) = validation.outcome else {
+        panic!("{validation}")
+    };
+    assert_eq!(d.stage, ValidationStage::Initial);
+    assert_eq!(d.errno, witness.raw_os_error());
     let malformed = ManifestCommand {
         program: ManifestProgram::RelativePath("./nested/.".to_owned()),
         args: vec!["kept".to_owned()],
     };
+    let declaration = {
+        let parent = File::open(&tools).unwrap();
+        let refused = validate_manifest_path(
+            Declaration::command(source, &malformed),
+            parent.as_fd(),
+            repo_fd.as_fd(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.reason(),
+            ManifestPathAdmissionReason::MalformedSpelling
+        );
+        refused.declaration()
+    };
+    declaration_matches(
+        declaration,
+        Field::Command,
+        "command",
+        "./nested/.",
+        Some(&["kept"]),
+    );
     let error: ManifestPathAdmissionError<'_> = {
         let base = File::open(&tools).unwrap();
         discover_manifest_path(Declaration::command(source, &malformed), base.as_fd()).unwrap_err()

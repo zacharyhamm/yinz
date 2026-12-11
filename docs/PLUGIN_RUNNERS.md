@@ -874,6 +874,50 @@ owns the reached descriptor after a transition. Auxiliary failures retain the
 original regular type, device and inode alongside the later error or conflicting
 observation.
 
+#522 adds `yinz_config::plugin_manifest::validate_manifest_path` on Linux and
+macOS. Pass the declaration, the held selected manifest directory and the held
+containment root, in that order. For local plugins pass the same descriptor
+twice. For Git plugins keep the selected directory as the lookup base and pass
+the separately pinned repository root last. The validator shares discovery's
+admission, lookup bypass, original selection and initial link handoffs. It
+never opens the terminal for content. An admitted `ManifestPathValidation`
+retains the declaration and any successful initial selection.
+
+For a regular file, the validator records each forward name and native `..`
+in order, even when a later step retraces it. It checks parent relations as
+soon as their predecessors are known. A second initial observation of the
+same name in the same held parent, or a second explicit parent observation
+from the same held child, yields `Insufficient` pending #549. Discovery and
+the independent confirmation passes have no such restriction.
+
+The last observed arrival at the root determines the suffix to walk from it.
+A subsequent departure through its parent can establish `Outside`. When the
+original route never visits the root, a search-only ascent from the selected
+directory checks overlapping parent observations. Reaching a native self-parent
+without reaching the root establishes a separate `Outside` witness. Only an
+ascent that reaches the root needs directory enumeration. A second ascent
+checks the same relations and recovers exact native names one component at
+a time. Each entry is checked against any original binding in that parent
+before filtering for the sought child. An unrelated entry that disappeared
+can be skipped while a match remains possible.
+
+`Confirmed` requires independent traversal from the held root and a closing
+repeat of the unchanged original selection, original walk, recovered prefix,
+rooted endpoint and their joins. The proof retains names, metadata and
+positions without live descriptors. A conflicting observation or loss of a
+relied-on name yields `Contradiction`. Unavailable evidence, including denied
+enumeration or end of stream without a match, yields `Insufficient`. Native
+errors on the whole operand remain `OriginalError` even during closing.
+Diagnostics identify the stage, side, operation, available tuples, native
+errno when present and the original byte range or recovered position.
+
+The proof uses at most three additional directory descriptors and one
+65,536-unit allowance independent of admission. Native attempts, including
+stream adoption and each directory read, and positional comparisons consume
+work. Each open also reserves its release before dispatch. Exhaustion yields
+`Insufficient`. Confirmation describes the observations at validation time.
+Launch re-resolves the path under #406.
+
 These observations describe what each native operation saw at that instant.
 The held manifest directory supplies the lookup base, which can be inside a
 separately pinned Git containment root. Display and Debug clip each diagnostic

@@ -1,0 +1,1179 @@
+//! Point-in-time named confirmation. Only a link handoff keeps a live directory.
+use super::*;
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    os::fd::IntoRawFd,
+    ptr::NonNull,
+};
+use ManifestPathStep as Step;
+use NativePathMetadata as Tuple;
+use ValidationOperation as Op;
+use ValidationReason as Reason;
+use ValidationSide::*;
+use ValidationStage::*;
+
+const WORK_LIMIT: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationStage {
+    Initial,
+    Closing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationSide {
+    Original,
+    Recovery,
+    Rooted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationOperation {
+    WholeStat,
+    BaseHeldStat,
+    RootHeldStat,
+    ForwardNamedStat,
+    ForwardSearchOpen,
+    ForwardHeldStat,
+    ParentSearchOpen,
+    ParentHeldStat,
+    TerminalNamedStat,
+    ReadableOpen,
+    Adopt,
+    Read,
+    EntryNamedStat,
+    Join(ManifestJoinKind),
+}
+
+impl From<ManifestPathPhase> for Op {
+    fn from(phase: ManifestPathPhase) -> Self {
+        use ManifestPathPhase::*;
+        match phase {
+            BaseHeldStat => Self::BaseHeldStat,
+            ForwardNamedStat => Self::ForwardNamedStat,
+            ForwardSearchOpen => Self::ForwardSearchOpen,
+            ForwardHeldStat => Self::ForwardHeldStat,
+            ParentSearchOpen => Self::ParentSearchOpen,
+            ParentHeldStat => Self::ParentHeldStat,
+            TerminalNamedStat => Self::TerminalNamedStat,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationReason {
+    Native,
+    Changed,
+    LostBinding,
+    Exhausted,
+    NoMatchingEntry,
+    RepeatedBinding,
+    RepeatedParent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestJoinKind {
+    OriginalParent,
+    AncestryParent,
+    RecoveredParent,
+    RootArrival,
+    RecoveredRoot,
+    RecoveredBase,
+    TerminalParent,
+}
+
+/// Position in the original walk, counting directory transitions from zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalPosition {
+    pub index: usize,
+    pub component: ManifestPathComponent,
+}
+
+/// The observations available at the operation that stopped the proof.
+/// Positions and scan entry numbers are zero-based. A recovered name need
+/// not have an original position. An unsuccessful syscall supplies no tuple.
+#[derive(Clone)]
+pub struct ManifestPathDiagnostic {
+    pub stage: ValidationStage,
+    pub side: ValidationSide,
+    pub operation: ValidationOperation,
+    pub reason: ValidationReason,
+    pub errno: Option<i32>,
+    pub position: usize,
+    /// First search-only ascent, before any candidate name recovery.
+    pub ancestry_witness: bool,
+    /// Distinguishes the recovered-base walk from the endpoint walk.
+    pub recovered_prefix: bool,
+    /// The relation being named, even when the entry matched an unrelated
+    /// original position in the same directory.
+    pub recovering: Option<ManifestParentRelation>,
+    /// Positive held evidence for a forward binding encountered again in a scan.
+    pub original_held: Option<Tuple>,
+    pub entry: Option<usize>,
+    pub name: Option<CString>,
+    pub original: Option<OriginalPosition>,
+    /// Other original position involved in a repeat or a later named return.
+    pub related: Option<OriginalPosition>,
+    pub from: Option<Tuple>,
+    pub named: Option<Tuple>,
+    pub expected: Option<Tuple>,
+    pub observed: Option<Tuple>,
+    pub comparison: Option<ManifestJoinKind>,
+}
+
+impl fmt::Display for ManifestPathDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} {:?} {:?} at {} {:?} {:?} {:?} ({:?}), expected {:?}, observed {:?}, errno {:?}",
+            self.stage,
+            self.side,
+            self.operation,
+            self.position,
+            self.original,
+            self.related,
+            self.name.as_ref().map(|n| Excerpt(n.to_bytes())),
+            self.reason,
+            self.expected,
+            self.observed,
+            self.errno
+        )
+    }
+}
+
+pub struct ManifestOriginalRoute {
+    pub base: Tuple,
+    pub steps: Vec<Step>,
+    pub terminal_parent: Tuple,
+    pub terminal: ManifestPathComponent,
+    pub named: Tuple,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestParentRelation {
+    pub child: Tuple,
+    pub parent: Tuple,
+}
+
+#[derive(Clone)]
+pub struct ManifestDirectoryEdge {
+    pub name: CString,
+    pub parent: Tuple,
+    pub child: Tuple,
+    pub original: Option<OriginalPosition>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestPathJoin {
+    pub stage: ValidationStage,
+    pub kind: ManifestJoinKind,
+    pub position: usize,
+    pub original_index: Option<usize>,
+    /// The detecting forward position for an earlier explicit parent.
+    pub related_index: Option<usize>,
+    pub recovered_prefix: bool,
+    pub expected: Tuple,
+    pub observed: Tuple,
+}
+
+/// A root arrival is the number of completed original transitions (zero for the base).
+/// Both routes run downward and exclude the separately retained terminal name.
+pub struct ManifestPathProof {
+    pub root: Tuple,
+    pub original: ManifestOriginalRoute,
+    pub arrival: Option<usize>,
+    pub ancestry: Vec<ManifestParentRelation>,
+    pub recovered: Vec<ManifestDirectoryEdge>,
+    pub endpoint: Vec<ManifestDirectoryEdge>,
+    pub joins: Vec<ManifestPathJoin>,
+}
+
+pub enum ManifestOutsideWitness {
+    Departure {
+        arrival: usize,
+        departure: usize,
+    },
+    SelfParent {
+        ancestry: Vec<ManifestParentRelation>,
+    },
+}
+
+pub enum ManifestValidationOutcome<'fd> {
+    Lookup,
+    OriginalError(Box<ManifestPathDiagnostic>),
+    Nonregular,
+    LinkHandoff {
+        named: Tuple,
+        role: ManifestPathLinkRole,
+        name: ManifestPathComponent,
+        steps: Vec<Step>,
+        parent: ManifestPathParent<'fd>,
+    },
+    Insufficient(Box<ManifestPathDiagnostic>),
+    Contradiction(Box<ManifestPathDiagnostic>),
+    Outside {
+        root: Tuple,
+        original: Box<ManifestOriginalRoute>,
+        witness: ManifestOutsideWitness,
+        joins: Vec<ManifestPathJoin>,
+    },
+    Confirmed(Box<ManifestPathProof>),
+}
+
+pub struct ManifestPathValidation<'decl, 'fd> {
+    pub declaration: ManifestPathDeclaration<'decl>,
+    /// Successful followed whole-operand metadata, including nonregular results.
+    pub initial_selection: Option<Tuple>,
+    pub outcome: ManifestValidationOutcome<'fd>,
+}
+
+impl fmt::Display for ManifestPathProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "root {:?}, terminal {:?}, {} transitions, {} recovered, {} endpoint directories, {} joins",
+            self.root,
+            self.original.named,
+            self.original.steps.len(),
+            self.recovered.len(),
+            self.endpoint.len(),
+            self.joins.len()
+        )
+    }
+}
+impl fmt::Display for ManifestValidationOutcome<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lookup => f.write_str("Lookup"),
+            Self::Nonregular => f.write_str("Nonregular"),
+            Self::LinkHandoff { role, name, .. } => {
+                write!(f, "LinkHandoff {role:?} {:?}", name.range())
+            },
+            Self::OriginalError(d) => write!(f, "OriginalError {d}"),
+            Self::Insufficient(d) => write!(f, "Insufficient {d}"),
+            Self::Contradiction(d) => write!(f, "Contradiction {d}"),
+            Self::Outside { witness, .. } => f.write_str(match witness {
+                ManifestOutsideWitness::Departure { .. } => "Outside (departure)",
+                ManifestOutsideWitness::SelfParent { .. } => "Outside (self-parent)",
+            }),
+            Self::Confirmed(proof) => write!(f, "Confirmed {proof}"),
+        }
+    }
+}
+impl fmt::Display for ManifestPathValidation<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {:?} {}",
+            self.declaration, self.initial_selection, self.outcome
+        )
+    }
+}
+
+macro_rules! summary_debug {
+    ($($t:ty),*) => {$(
+        impl fmt::Debug for $t {
+            fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+                fmt::Display::fmt(self,f)
+            }
+        }
+    )*};
+}
+summary_debug!(
+    ManifestPathValidation<'_, '_>,
+    ManifestValidationOutcome<'_>,
+    ManifestPathProof,
+    ManifestPathDiagnostic
+);
+
+type Site = ManifestPathDiagnostic;
+type ProofResult<T> = Result<T, Box<Site>>;
+
+impl Site {
+    fn new(stage: ValidationStage, side: ValidationSide, operation: Op, position: usize) -> Self {
+        Self {
+            stage,
+            side,
+            operation,
+            position,
+            reason: Reason::Native,
+            errno: None,
+            ancestry_witness: false,
+            recovered_prefix: false,
+            recovering: None,
+            original_held: None,
+            entry: None,
+            name: None,
+            original: None,
+            related: None,
+            from: None,
+            named: None,
+            expected: None,
+            observed: None,
+            comparison: None,
+        }
+    }
+
+    fn stop(&self, reason: Reason) -> Box<Self> {
+        Box::new(Self {
+            reason,
+            ..self.clone()
+        })
+    }
+
+    fn io(&self, errno: i32) -> Box<Self> {
+        let lost = match self.operation {
+            Op::ForwardSearchOpen => matches!(errno, libc::ENOENT | libc::ENOTDIR),
+            Op::ForwardNamedStat | Op::TerminalNamedStat | Op::EntryNamedStat => {
+                errno == libc::ENOENT && self.named.is_some()
+            },
+            _ => false,
+        };
+        let mut error = self.stop(if lost {
+            Reason::LostBinding
+        } else {
+            Reason::Native
+        });
+        error.errno = Some(errno);
+        error
+    }
+
+    fn check(&self, expected: Tuple, observed: Tuple) -> ProofResult<()> {
+        if expected != observed {
+            return Err(Box::new(Self {
+                expected: Some(expected),
+                observed: Some(observed),
+                reason: Reason::Changed,
+                ..self.clone()
+            }));
+        }
+        Ok(())
+    }
+}
+
+// Keep substitutions on the boundary of one reached operation. There is no
+// alternate resolver and no way for a public caller to supply evidence.
+pub(in super::super) trait Observations {
+    fn dispatch(&self, _site: &Site, request: Request<'_>) -> NativeResult {
+        native_dispatch(request)
+    }
+    fn comparison(&self, _site: &Site) {}
+    #[cfg(test)]
+    fn adoption_error(&self, _site: &Site, _fd: RawFd) -> Option<i32> {
+        None
+    }
+    fn read(&self, _site: &Site) -> Option<Result<Option<CString>, i32>> {
+        None
+    }
+    #[cfg(test)]
+    fn raw_read_error(&self, _cleared: i32) -> Option<i32> {
+        None
+    }
+    #[cfg(test)]
+    fn adopted(&self, _fd: RawFd, _stream_fd: RawFd) {}
+    fn release(&self, _fd: RawFd, _stream: bool, _before: bool) {}
+}
+struct Native;
+impl Observations for Native {}
+
+struct Proof<'a> {
+    remaining: usize,
+    observations: &'a dyn Observations,
+    joins: Vec<ManifestPathJoin>,
+}
+
+impl<'a> Proof<'a> {
+    fn charge(&mut self, site: &Site, cost: usize) -> ProofResult<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(cost)
+            .ok_or_else(|| site.stop(Reason::Exhausted))?;
+        Ok(())
+    }
+
+    fn request(&mut self, site: &Site, request: Request<'_>) -> ProofResult<Reply> {
+        // Reserve cleanup before opening. An original entry comparison and
+        // its stat are likewise indivisible, including on a failed lookup.
+        let hit = site.operation == Op::EntryNamedStat && site.original.is_some();
+        let reserve = matches!(request.call, Call::OpenAt { .. }) || hit;
+        self.charge(site, 1 + usize::from(reserve))?;
+        let result = self.observations.dispatch(site, request);
+        if hit {
+            self.observations.comparison(site);
+        }
+        result.map_err(|errno| site.io(errno))
+    }
+
+    fn stat(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<Tuple> {
+        self.request(
+            site,
+            Request {
+                fd: fd.as_raw_fd(),
+                phase: None,
+                call,
+            },
+        )
+        .map(Reply::metadata)
+    }
+
+    fn open(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<OwnedFd> {
+        self.request(
+            site,
+            Request {
+                fd: fd.as_raw_fd(),
+                phase: None,
+                call,
+            },
+        )
+        .map(Reply::directory)
+    }
+
+    fn join(
+        &mut self,
+        mut site: Site,
+        kind: ManifestJoinKind,
+        expected: Tuple,
+        observed: Tuple,
+    ) -> ProofResult<()> {
+        site.comparison = Some(kind);
+        site.expected = Some(expected);
+        site.observed = Some(observed);
+        self.charge(&site, 1)?;
+        self.observations.comparison(&site);
+        site.check(expected, observed)?;
+        self.joins.push(ManifestPathJoin {
+            stage: site.stage,
+            kind,
+            position: site.position,
+            original_index: site.original.map(|p| p.index),
+            related_index: site.related.map(|p| p.index),
+            recovered_prefix: site.recovered_prefix,
+            expected,
+            observed,
+        });
+        Ok(())
+    }
+
+    fn stream(&mut self, site: &mut Site, parent: BorrowedFd<'_>) -> ProofResult<Stream<'a>> {
+        site.operation = Op::ReadableOpen;
+        let fd = self.open(
+            site,
+            parent,
+            Call::OpenAt {
+                name: c".",
+                flags: libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            },
+        )?;
+        site.operation = Op::Adopt;
+        let raw = fd.as_raw_fd();
+        let adopted = self.charge(site, 1).and_then(|()| {
+            #[cfg(test)]
+            let injected = self.observations.adoption_error(site, raw);
+            #[cfg(not(test))]
+            let injected: Option<i32> = None;
+            let ptr = if let Some(error) = injected {
+                // SAFETY: the test shim sets only this thread's native errno.
+                unsafe { *errno_slot() = error };
+                std::ptr::null_mut()
+            } else {
+                // SAFETY: fd remains owned until the stream takes it on success.
+                unsafe { libc::fdopendir(raw) }
+            };
+            NonNull::new(ptr).ok_or_else(|| site.io(errno()))
+        });
+        match adopted {
+            Err(error) => {
+                self.observations.release(raw, false, true);
+                drop(fd);
+                self.observations.release(raw, false, false);
+                Err(error)
+            },
+            Ok(dir) => {
+                let stream = Stream {
+                    dir,
+                    fd: fd.into_raw_fd(),
+                    observations: self.observations,
+                };
+                #[cfg(test)]
+                self.observations
+                    .adopted(raw, unsafe { libc::dirfd(dir.as_ptr()) });
+                Ok(stream)
+            },
+        }
+    }
+
+    fn read(&mut self, site: &Site, stream: &Stream<'_>) -> ProofResult<Option<CString>> {
+        self.charge(site, 1)?;
+        self.observations
+            .read(site)
+            .unwrap_or_else(|| stream.native_read())
+            .map_err(|e| site.io(e))
+    }
+}
+
+struct Stream<'a> {
+    dir: NonNull<libc::DIR>,
+    fd: RawFd,
+    observations: &'a dyn Observations,
+}
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        self.observations.release(self.fd, true, true);
+        // SAFETY: this guard uniquely owns the adopted directory stream.
+        unsafe { libc::closedir(self.dir.as_ptr()) };
+        self.observations.release(self.fd, true, false);
+    }
+}
+
+fn errno_slot() -> *mut libc::c_int {
+    // SAFETY: these accessors return the calling thread's errno location.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::__error()
+    }
+}
+
+impl Stream<'_> {
+    fn native_read(&self) -> Result<Option<CString>, i32> {
+        // SAFETY: the current thread's errno slot remains valid through the call.
+        // No tracing, allocations, or even another errno accessor before capture.
+        unsafe {
+            let slot = errno_slot();
+            *slot = 0;
+            // SAFETY: the guard holds the adopted stream until the name is copied.
+            #[cfg(test)]
+            let injected = self.observations.raw_read_error(*slot);
+            #[cfg(not(test))]
+            let injected: Option<i32> = None;
+            let entry = if let Some(error) = injected {
+                *slot = error;
+                std::ptr::null_mut()
+            } else {
+                libc::readdir(self.dir.as_ptr())
+            };
+            if entry.is_null() {
+                let saved = *slot;
+                return if saved == 0 { Ok(None) } else { Err(saved) };
+            }
+            // readdir owns the terminated name until the next stream operation.
+            Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr()).to_owned()))
+        }
+    }
+}
+#[cfg(test)]
+pub(in super::super) fn read_fixture(
+    parent: BorrowedFd<'_>,
+    remaining: usize,
+    observations: &dyn Observations,
+) -> ProofResult<Vec<CString>> {
+    let mut proof = Proof {
+        remaining,
+        observations,
+        joins: Vec::new(),
+    };
+    let mut site = Site::new(Initial, Recovery, Op::ReadableOpen, 0);
+    let stream = proof.stream(&mut site, parent)?;
+    site.operation = Op::Read;
+    let mut names = Vec::new();
+    while let Some(name) = proof.read(&site, &stream)? {
+        names.push(name);
+    }
+    Ok(names)
+}
+
+#[derive(Default)]
+struct Originals {
+    base: Option<Tuple>,
+    bindings: HashMap<Tuple, HashMap<CString, (OriginalPosition, Tuple)>>,
+    parents: HashMap<Tuple, (OriginalPosition, Tuple)>,
+    predecessors: Vec<Tuple>,
+}
+
+impl Originals {
+    fn record(
+        &mut self,
+        proof: &mut Proof<'_>,
+        site: &mut Site,
+        reply: Tuple,
+        selection: Tuple,
+    ) -> ProofResult<()> {
+        let Some(from) = site.from else {
+            self.base = Some(reply);
+            return Ok(());
+        };
+        let position = site.original.as_ref().expect("original component");
+        match site.operation {
+            Op::ParentHeldStat => {
+                match self.parents.entry(from) {
+                    Entry::Occupied(first) => {
+                        site.related = Some(first.get().0.clone());
+                        site.expected = Some(first.get().1);
+                        site.observed = Some(reply);
+                        return Err(site.stop(Reason::RepeatedParent));
+                    },
+                    Entry::Vacant(slot) => {
+                        slot.insert((position.clone(), reply));
+                    },
+                }
+                if let Some(&expected) = self.predecessors.last() {
+                    site.check(expected, reply)?;
+                    if reply != from {
+                        self.predecessors.pop();
+                    }
+                }
+            },
+            Op::ForwardNamedStat | Op::TerminalNamedStat => {
+                let key = position.component.as_c_str().to_owned();
+                match self.bindings.entry(from).or_default().entry(key) {
+                    Entry::Occupied(first) => {
+                        site.related = Some(first.get().0.clone());
+                        site.expected = Some(first.get().1);
+                        site.observed = Some(reply);
+                        return Err(site.stop(Reason::RepeatedBinding));
+                    },
+                    Entry::Vacant(slot) => {
+                        slot.insert((position.clone(), reply));
+                    },
+                }
+                if reply.file_type == libc::S_IFLNK {
+                    return Ok(());
+                }
+                if site.operation == Op::TerminalNamedStat {
+                    site.check(selection, reply)?;
+                } else if reply.file_type != libc::S_IFDIR {
+                    site.observed = Some(reply);
+                    return Err(site.stop(Reason::Changed));
+                } else if let Some((hop, parent)) = self.parents.get(&reply) {
+                    // The later name is independent evidence of the earlier
+                    // hop's predecessor, even if the next open would fail.
+                    let mut overlap = Site::new(Initial, Original, Op::ParentHeldStat, hop.index);
+                    overlap.name = Some(c"..".to_owned());
+                    overlap.original = Some(hop.clone());
+                    overlap.related = Some(position.clone());
+                    overlap.from = Some(reply);
+                    proof.join(overlap, ManifestJoinKind::OriginalParent, from, *parent)?;
+                }
+            },
+            Op::ForwardHeldStat => {
+                site.check(site.named.expect("positive forward name"), reply)?;
+                self.predecessors.push(from);
+            },
+            _ => unreachable!("original metadata phase"),
+        }
+        Ok(())
+    }
+}
+
+impl ManifestOriginalRoute {
+    fn expected(&self, index: usize) -> Tuple {
+        match self.steps.get(index) {
+            Some(Step::Forward { held, .. }) => *held,
+            Some(Step::Parent { to, .. }) => *to,
+            None => self.named,
+        }
+    }
+
+    fn arrival(&self, root: Tuple) -> Option<usize> {
+        (0..=self.steps.len()).rev().find(|&i| {
+            if i == 0 {
+                self.base == root
+            } else {
+                self.expected(i - 1) == root
+            }
+        })
+    }
+}
+
+impl Proof<'_> {
+    fn original<'fd>(
+        &mut self,
+        base: BorrowedFd<'fd>,
+        path: &CStr,
+        selection: Tuple,
+        records: &mut Originals,
+        replay: Option<&ManifestOriginalRoute>,
+    ) -> ProofResult<ManifestPathOutcome<'fd>> {
+        let stage = if replay.is_some() { Closing } else { Initial };
+        walk(base, path, selection, |request, at| {
+            let op = request.phase.expect("original phase").into();
+            let mut site = Site::new(stage, Original, op, at.position);
+            site.from = at.from;
+            site.named = at.named;
+            if let Some(name) = at.name {
+                site.name = Some(name.as_c_str().to_owned());
+                site.original = Some(OriginalPosition {
+                    index: at.position,
+                    component: name.clone(),
+                });
+            }
+            if let Some(route) = replay {
+                site.expected = Some(if at.name.is_none() {
+                    route.base
+                } else {
+                    route.expected(at.position)
+                });
+                if matches!(op, Op::ForwardNamedStat | Op::TerminalNamedStat) {
+                    site.named = site.expected;
+                }
+            }
+            let reply = self.request(&site, request)?;
+            if let Reply::Metadata(tuple) = &reply {
+                if let Some(expected) = site.expected {
+                    site.check(expected, *tuple)?;
+                } else {
+                    records.record(self, &mut site, *tuple, selection)?;
+                }
+            }
+            Ok(reply)
+        })
+    }
+
+    fn ascend(
+        &mut self,
+        base: BorrowedFd<'_>,
+        records: &Originals,
+        root: Tuple,
+    ) -> ProofResult<Vec<ManifestParentRelation>> {
+        let mut cursor = ManifestPathParent::BorrowedBase(base);
+        let mut site = Site::new(Initial, Recovery, Op::BaseHeldStat, 0);
+        site.ancestry_witness = true;
+        let mut child = self.stat(&site, base, Call::Stat)?;
+        site.check(records.base.expect("observed base"), child)?;
+        let mut ancestry = Vec::new();
+        loop {
+            let mut site = Site::new(Initial, Recovery, Op::ParentSearchOpen, ancestry.len());
+            site.ancestry_witness = true;
+            site.from = Some(child);
+            site.name = Some(c"..".to_owned());
+            let up = self.open(&site, cursor.as_fd(), search(c".."))?;
+            site.operation = Op::ParentHeldStat;
+            let parent = self.stat(&site, up.as_fd(), Call::Stat)?;
+            if let Some((hop, expected)) = records.parents.get(&child) {
+                site.original = Some(hop.clone());
+                self.join(site, ManifestJoinKind::AncestryParent, *expected, parent)?;
+            }
+            ancestry.push(ManifestParentRelation { child, parent });
+            if parent == root || parent == child {
+                return Ok(ancestry);
+            }
+            cursor = ManifestPathParent::OwnedReached(up);
+            child = parent;
+        }
+    }
+
+    fn recover(
+        &mut self,
+        base: BorrowedFd<'_>,
+        records: &Originals,
+        route: &mut ManifestPathProof,
+    ) -> ProofResult<()> {
+        let mut cursor = ManifestPathParent::BorrowedBase(base);
+        let site = Site::new(Initial, Recovery, Op::BaseHeldStat, 0);
+        let mut child = self.stat(&site, base, Call::Stat)?;
+        site.check(route.original.base, child)?;
+        for (index, relation) in route.ancestry.iter().enumerate() {
+            let mut site = Site::new(Initial, Recovery, Op::ParentSearchOpen, index);
+            site.from = Some(child);
+            site.name = Some(c"..".to_owned());
+            site.check(relation.child, child)?;
+            let up = self.open(&site, cursor.as_fd(), search(c".."))?;
+            site.operation = Op::ParentHeldStat;
+            let parent = self.stat(&site, up.as_fd(), Call::Stat)?;
+            site.check(relation.parent, parent)?;
+            let name = self.recover_name(up.as_fd(), *relation, index, records)?;
+            route.recovered.push(ManifestDirectoryEdge {
+                parent,
+                child,
+                name,
+                original: None,
+            });
+            cursor = ManifestPathParent::OwnedReached(up);
+            child = parent;
+        }
+        let kind = ManifestJoinKind::RecoveredRoot;
+        self.join(
+            Site::new(Initial, Recovery, Op::Join(kind), route.ancestry.len()),
+            kind,
+            route.root,
+            child,
+        )?;
+        route.recovered.reverse();
+        Ok(())
+    }
+
+    fn recover_name(
+        &mut self,
+        parent: BorrowedFd<'_>,
+        relation: ManifestParentRelation,
+        index: usize,
+        records: &Originals,
+    ) -> ProofResult<CString> {
+        let mut site = Site::new(Initial, Recovery, Op::ReadableOpen, index);
+        site.recovering = Some(relation);
+        site.from = Some(relation.parent);
+        site.expected = Some(relation.child);
+        let stream = self.stream(&mut site, parent)?;
+        site.operation = Op::Read;
+        let bindings = records.bindings.get(&relation.parent);
+        for entry in 0.. {
+            site.entry = Some(entry);
+            let name = self
+                .read(&site, &stream)?
+                .ok_or_else(|| site.stop(Reason::NoMatchingEntry))?;
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let mut probe = site.clone();
+            probe.operation = Op::EntryNamedStat;
+            probe.name = Some(name.clone());
+            if let Some((position, named)) = bindings.and_then(|b| b.get(name.as_c_str())) {
+                probe.original = Some(position.clone());
+                probe.expected = Some(*named);
+                probe.named = Some(*named);
+                // Recovery starts after every original forward was opened
+                // and its held tuple matched the name. A terminal has no fd.
+                if named.file_type == libc::S_IFDIR {
+                    probe.original_held = Some(*named);
+                }
+            }
+            let result = self.stat(&probe, parent, no_follow(&name));
+            let found = match result {
+                Err(e) if probe.named.is_none() && e.errno == Some(libc::ENOENT) => continue,
+                other => other?,
+            };
+            if let Some(expected) = probe.named {
+                probe.check(expected, found)?;
+            }
+            if found != relation.child {
+                continue;
+            }
+            drop(stream);
+            site.name = Some(name.clone());
+            site.named = Some(relation.child);
+            site.operation = Op::ForwardSearchOpen;
+            let reached = self.open(&site, parent, search(&name))?;
+            site.operation = Op::ForwardHeldStat;
+            site.check(
+                relation.child,
+                self.stat(&site, reached.as_fd(), Call::Stat)?,
+            )?;
+            return Ok(name);
+        }
+        unreachable!("bounded stream")
+    }
+}
+
+impl Proof<'_> {
+    // Derive only the endpoint suffix. The full chronology and recovered
+    // prefix remain independent evidence even after a parent pops an edge.
+    fn endpoint(&mut self, route: &mut ManifestPathProof) -> ProofResult<Option<usize>> {
+        route.endpoint.clone_from(&route.recovered);
+        for (index, step) in route
+            .original
+            .steps
+            .iter()
+            .enumerate()
+            .skip(route.arrival.unwrap_or(0))
+        {
+            match step {
+                Step::Forward {
+                    name, from, held, ..
+                } => route.endpoint.push(ManifestDirectoryEdge {
+                    name: name.as_c_str().to_owned(),
+                    parent: *from,
+                    child: *held,
+                    original: Some(OriginalPosition {
+                        index,
+                        component: name.clone(),
+                    }),
+                }),
+                Step::Parent { name, from, to } => {
+                    if from == to {
+                        continue;
+                    }
+                    let Some(edge) = route.endpoint.pop() else {
+                        return Ok(Some(index));
+                    };
+                    if edge.original.is_none() {
+                        let kind = ManifestJoinKind::RecoveredParent;
+                        let mut site =
+                            Site::new(Initial, Recovery, Op::Join(kind), route.endpoint.len());
+                        site.original = Some(OriginalPosition {
+                            index,
+                            component: name.clone(),
+                        });
+                        site.from = Some(*from);
+                        site.name = Some(edge.name);
+                        self.join(site, kind, edge.parent, *to)?;
+                    }
+                },
+            }
+        }
+        Ok(None)
+    }
+
+    fn rooted_walk(
+        &mut self,
+        root: BorrowedFd<'_>,
+        route: &ManifestPathProof,
+        stage: ValidationStage,
+        prefix: bool,
+    ) -> ProofResult<()> {
+        let mut cursor = ManifestPathParent::BorrowedBase(root);
+        let mut parent = route.root;
+        let edges = if prefix {
+            &route.recovered
+        } else {
+            &route.endpoint
+        };
+        for (index, edge) in edges.iter().enumerate() {
+            let mut site = Site::new(stage, Rooted, Op::ForwardNamedStat, index);
+            site.recovered_prefix = prefix;
+            site.original = edge.original.clone();
+            site.name = Some(edge.name.clone());
+            site.expected = Some(edge.child);
+            site.named = Some(edge.child);
+            site.from = Some(parent);
+            let named = self.stat(&site, cursor.as_fd(), no_follow(&edge.name))?;
+            site.check(edge.child, named)?;
+            site.operation = Op::ForwardSearchOpen;
+            let reached = self.open(&site, cursor.as_fd(), search(&edge.name))?;
+            site.operation = Op::ForwardHeldStat;
+            let held = self.stat(&site, reached.as_fd(), Call::Stat)?;
+            site.check(named, held)?;
+            if edge.original.is_none() {
+                site.operation = Op::ParentSearchOpen;
+                site.expected = Some(edge.parent);
+                site.from = Some(held);
+                let up = self.open(&site, reached.as_fd(), search(c".."))?;
+                site.operation = Op::ParentHeldStat;
+                let observed = self.stat(&site, up.as_fd(), Call::Stat)?;
+                site.check(edge.parent, observed)?;
+                self.join(site, ManifestJoinKind::RecoveredParent, parent, observed)?;
+            }
+            cursor = ManifestPathParent::OwnedReached(reached);
+            parent = held;
+        }
+        if prefix {
+            let kind = ManifestJoinKind::RecoveredBase;
+            let mut site = Site::new(stage, Rooted, Op::Join(kind), edges.len());
+            site.recovered_prefix = true;
+            return self.join(site, kind, route.original.base, parent);
+        }
+        let kind = ManifestJoinKind::TerminalParent;
+        let mut site = Site::new(stage, Rooted, Op::Join(kind), edges.len());
+        site.original = Some(OriginalPosition {
+            index: route.original.steps.len(),
+            component: route.original.terminal.clone(),
+        });
+        site.name = Some(route.original.terminal.as_c_str().to_owned());
+        site.from = Some(parent);
+        self.join(site.clone(), kind, route.original.terminal_parent, parent)?;
+        site.operation = Op::TerminalNamedStat;
+        site.named = Some(route.original.named);
+        site.expected = site.named;
+        let terminal = self.stat(
+            &site,
+            cursor.as_fd(),
+            no_follow(route.original.terminal.as_c_str()),
+        )?;
+        site.check(route.original.named, terminal)
+    }
+
+    fn root_join(
+        &mut self,
+        route: &ManifestPathProof,
+        stage: ValidationStage,
+        root: Tuple,
+    ) -> ProofResult<()> {
+        let kind = ManifestJoinKind::RootArrival;
+        let index = route.arrival.unwrap_or(route.ancestry.len());
+        let expected = match route.arrival {
+            Some(0) => route.original.base,
+            Some(i) => route.original.expected(i - 1),
+            None => route.ancestry.last().expect("witnessed root").parent,
+        };
+        self.join(
+            Site::new(stage, Rooted, Op::Join(kind), index),
+            kind,
+            expected,
+            root,
+        )
+    }
+
+    fn rooted(
+        &mut self,
+        root: BorrowedFd<'_>,
+        route: &ManifestPathProof,
+        stage: ValidationStage,
+    ) -> ProofResult<()> {
+        if !route.recovered.is_empty() {
+            self.rooted_walk(root, route, stage, true)?;
+        }
+        self.rooted_walk(root, route, stage, false)
+    }
+
+    fn validate<'fd>(
+        &mut self,
+        base: BorrowedFd<'fd>,
+        root: BorrowedFd<'_>,
+        path: &CStr,
+        initial: &mut Option<Tuple>,
+    ) -> ProofResult<ManifestValidationOutcome<'fd>> {
+        use ManifestValidationOutcome::*;
+        let whole = Site::new(Initial, Original, Op::WholeStat, 0);
+        let selection = self.request(&whole, followed(base, path))?.metadata();
+        *initial = Some(selection);
+        if selection.file_type != libc::S_IFREG {
+            return Ok(Nonregular);
+        }
+        let mut records = Originals::default();
+        let original = match self.original(base, path, selection, &mut records, None)? {
+            ManifestPathOutcome::Regular {
+                steps, name, named, ..
+            } => {
+                let base = records.base.expect("original base");
+                let terminal_parent = match steps.last() {
+                    Some(Step::Forward { held, .. }) => *held,
+                    Some(Step::Parent { to, .. }) => *to,
+                    None => base,
+                };
+                ManifestOriginalRoute {
+                    steps,
+                    base,
+                    terminal: name,
+                    named,
+                    terminal_parent,
+                }
+            },
+            ManifestPathOutcome::LinkHandoff {
+                named,
+                role,
+                name,
+                steps,
+                parent,
+                ..
+            } => {
+                return Ok(LinkHandoff {
+                    named,
+                    role,
+                    name,
+                    steps,
+                    parent,
+                })
+            },
+            _ => unreachable!("component walk after regular selection"),
+        };
+        let held = self.stat(
+            &Site::new(Initial, Rooted, Op::RootHeldStat, 0),
+            root,
+            Call::Stat,
+        )?;
+        let arrival = original.arrival(held);
+        let mut route = ManifestPathProof {
+            original,
+            arrival,
+            root: held,
+            ancestry: Vec::new(),
+            recovered: Vec::new(),
+            endpoint: Vec::new(),
+            joins: Vec::new(),
+        };
+        if arrival.is_none() {
+            route.ancestry = self.ascend(base, &records, held)?;
+            if route.ancestry.last().expect("nonempty ascent").parent != held {
+                return Ok(Outside {
+                    root: held,
+                    original: Box::new(route.original),
+                    witness: ManifestOutsideWitness::SelfParent {
+                        ancestry: route.ancestry,
+                    },
+                    joins: std::mem::take(&mut self.joins),
+                });
+            }
+            self.recover(base, &records, &mut route)?;
+        }
+        self.root_join(&route, Initial, held)?;
+        if let Some(departure) = self.endpoint(&mut route)? {
+            return Ok(Outside {
+                root: held,
+                original: Box::new(route.original),
+                witness: ManifestOutsideWitness::Departure {
+                    arrival: arrival.expect("departure from visited root"),
+                    departure,
+                },
+                joins: std::mem::take(&mut self.joins),
+            });
+        }
+        self.rooted(root, &route, Initial)?;
+
+        let whole = Site::new(Closing, Original, Op::WholeStat, 0);
+        whole.check(
+            selection,
+            self.request(&whole, followed(base, path))?.metadata(),
+        )?;
+        self.original(base, path, selection, &mut records, Some(&route.original))?;
+        let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
+        let observed = self.stat(&closing, root, Call::Stat)?;
+        closing.check(held, observed)?;
+        self.root_join(&route, Closing, observed)?;
+        self.rooted(root, &route, Closing)?;
+        route.joins = std::mem::take(&mut self.joins);
+        Ok(Confirmed(Box::new(route)))
+    }
+}
+
+/// Confirm an existing named regular file at validation time. Supply the selected
+/// manifest directory in both roles for local declarations, or a separately held
+/// repository root for Git. No file content is opened. Only an initial link
+/// handoff borrows or owns a descriptor. Launch requires fresh resolution.
+pub fn validate_manifest_path<'decl, 'fd>(
+    declaration: ManifestPathDeclaration<'decl>,
+    manifest_parent: BorrowedFd<'fd>,
+    containment_root: BorrowedFd<'_>,
+) -> Result<ManifestPathValidation<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
+    validate_with(
+        declaration,
+        manifest_parent,
+        containment_root,
+        WORK_LIMIT,
+        &Native,
+    )
+}
+
+pub(in super::super) fn validate_with<'decl, 'fd>(
+    declaration: ManifestPathDeclaration<'decl>,
+    base: BorrowedFd<'fd>,
+    root: BorrowedFd<'_>,
+    remaining: usize,
+    observations: &dyn Observations,
+) -> Result<ManifestPathValidation<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
+    use ManifestValidationOutcome::*;
+    let mut initial_selection = None;
+    let outcome = match admitted_path(declaration)? {
+        None => Lookup,
+        Some(path) => {
+            let mut proof = Proof {
+                remaining,
+                observations,
+                joins: Vec::new(),
+            };
+            proof
+                .validate(base, root, &path, &mut initial_selection)
+                .unwrap_or_else(|error| match error.reason {
+                    Reason::Native if error.operation == Op::WholeStat => OriginalError(error),
+                    Reason::Changed | Reason::LostBinding => Contradiction(error),
+                    _ => Insufficient(error),
+                })
+        },
+    };
+    Ok(ManifestPathValidation {
+        declaration,
+        initial_selection,
+        outcome,
+    })
+}

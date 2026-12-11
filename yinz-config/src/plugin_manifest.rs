@@ -17,7 +17,7 @@ mod text;
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use paths::{
-    discover_manifest_path, ManifestPathAdmissionError, ManifestPathAuxiliaryError,
+    discover_manifest_path, validation::*, ManifestPathAdmissionError, ManifestPathAuxiliaryError,
     ManifestPathComponent, ManifestPathDeclaration, ManifestPathDiscovery, ManifestPathField,
     ManifestPathLinkRole, ManifestPathOutcome, ManifestPathParent, ManifestPathPhase,
     ManifestPathStep, NativePathMetadata,

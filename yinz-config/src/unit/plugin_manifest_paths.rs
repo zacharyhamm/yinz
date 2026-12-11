@@ -2626,7 +2626,7 @@ fn denied_search() -> bool {
     denied
 }
 
-fn search_only_forward() -> bool {
+fn search_only_forward(census: &Census) -> bool {
     let dir = permission_scratch();
     let target = dir.path().join("search-only");
     fs::create_dir(&target).unwrap();
@@ -2661,6 +2661,10 @@ fn search_only_forward() -> bool {
     verify_terminal(&trace.attempts[5], child, c"plugin.py", expected);
     drop(parent);
     assert_eq!(held(fd), base);
+    let confirmed = Case::new(census, &anchor, &anchor, operand.to_str().unwrap()).control();
+    assert_eq!(confirmed.confirmed().original.named, expected);
+    assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
+    drop(confirmed);
     restriction.restore().unwrap();
     assert_eq!(fs::metadata(&target).unwrap().mode(), saved);
     drop(
@@ -2676,7 +2680,7 @@ fn search_only_forward() -> bool {
     denied
 }
 
-fn unreadable_terminal() -> bool {
+fn unreadable_terminal(census: &Census) -> bool {
     let component = c"ordinary-directory-with-a-long-name-0123456789abcdefgh";
     let depth = libc::PATH_MAX as usize / (component.to_bytes().len() + 1) + 2;
     let fixture = DeepFixture::build(permission_scratch(), depth, component);
@@ -2711,6 +2715,10 @@ fn unreadable_terminal() -> bool {
     verify_terminal(&trace.attempts[2], fd, c"plugin.py", expected);
     drop(parent);
     assert_eq!(held(fd), base);
+    let confirmed = Case::new(census, &fixture.leaf, &fixture.leaf, "./plugin.py").control();
+    assert_eq!(confirmed.confirmed().original.named, expected);
+    assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
+    drop(confirmed);
     restriction.restore().unwrap();
     assert_eq!(restriction.file.metadata().unwrap().mode(), saved);
     drop(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW).unwrap());
@@ -2730,6 +2738,10 @@ fn leave_early(file: &File) -> io::Result<()> {
 
 #[test]
 fn portable_permissions() {
+    isolated("portable_permissions", permission_controls);
+}
+
+fn permission_controls(census: Census) {
     let scratch = permission_scratch();
     let sample = scratch.path().join("restore-on-error");
     let file = File::create(&sample).unwrap();
@@ -2745,8 +2757,12 @@ fn portable_permissions() {
     let strict = std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref() == Ok("1");
     let completions = [
         ("denied directory search", denied_search()),
-        ("unreadable regular terminal", unreadable_terminal()),
-        ("search-only forward directory", search_only_forward()),
+        ("unreadable regular terminal", unreadable_terminal(&census)),
+        (
+            "search-only forward directory",
+            search_only_forward(&census),
+        ),
+        ("required enumeration", unreadable_ancestor(&census)),
     ];
     for (label, completed) in completions {
         eprintln!(
@@ -2767,6 +2783,1845 @@ fn portable_permissions() {
         assert!(
             completions.iter().all(|(_, completed)| *completed),
             "{completions:?}"
+        );
+    }
+}
+
+use super::paths::validation::{
+    read_fixture, validate_with, ManifestDirectoryEdge, ManifestJoinKind as Join,
+    ManifestOutsideWitness as Outside, ManifestPathDiagnostic as Site, ManifestPathProof,
+    ManifestValidationOutcome as Verdict, Observations, ValidationOperation as Op,
+    ValidationReason as Stop,
+    ValidationSide::{self, *},
+    ValidationStage::{self, *},
+};
+use std::cell::{Cell, RefCell};
+
+const LABEL: &str = "./diagnostics//../plugin.kdl";
+const LOCAL: &str = "./prior//./child/plugin.py";
+const POPPED: &str = "../bin/plugin.py";
+const RETURN: &str = "../../repo/tools/plugin.py";
+const DETOUR: &str = "detour/../../../repo/shared/plugin.py";
+const DIRECT: &str = "inside/../../shared/plugin.py";
+const REPEAT_NAME: &str = "prior/../prior/plugin.py";
+const REPEAT_PARENT: &str = "../../branch/tools/../shared/plugin.py";
+const LIMIT: usize = 65_536;
+
+#[derive(Debug)]
+struct Event {
+    site: Site,
+    attempt: Option<Attempt>,
+    comparison: bool,
+}
+impl Event {
+    // Independent count of attempted operations, acquisition reserves and
+    // comparison events. Entry comparisons are recorded after their stat.
+    fn units(&self) -> usize {
+        1 + usize::from(
+            matches!(&self.attempt, Some(a) if matches!(a.request.call, CallRecord::OpenAt(..))),
+        )
+    }
+    fn matches(&self, stage: ValidationStage, side: ValidationSide, op: Op) -> bool {
+        (self.site.stage, self.site.side, self.site.operation) == (stage, side, op)
+    }
+    fn attempt(&self) -> &Attempt {
+        self.attempt.as_ref().unwrap()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Reads {
+    #[default]
+    Real,
+    Team,
+    End,
+    Error,
+    Raw(Option<usize>),
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Fail(i32),
+    Replace(Metadata),
+}
+
+#[derive(Default, Clone, Copy)]
+struct Script {
+    reads: Reads,
+    change: Option<(usize, Change)>,
+    blocked_open: Option<usize>,
+}
+
+// Retain every real acquisition until EBADF is witnessed, even if its raw
+// number is reused in a subsequent traversal. Sample before each new open.
+struct Monitor<'a> {
+    census: &'a Census,
+    baseline: Inventory,
+    active: RefCell<Inventory>,
+    peak: Cell<usize>,
+    acquired: Cell<usize>,
+    released: Cell<usize>,
+    transfers: Cell<usize>,
+    closed: Cell<usize>,
+    dropped: Cell<usize>,
+    releasing: Cell<Option<(RawFd, bool)>>,
+    raw: Cell<usize>,
+    script: Script,
+    events: RefCell<Vec<Event>>,
+    changes: Cell<usize>,
+    masked: Cell<bool>,
+}
+
+impl<'a> Monitor<'a> {
+    fn new(census: &'a Census, script: Script) -> Self {
+        Self {
+            census,
+            script,
+            baseline: census.inventory(),
+            active: RefCell::default(),
+            peak: Cell::default(),
+            acquired: Cell::default(),
+            released: Cell::default(),
+            transfers: Cell::default(),
+            closed: Cell::default(),
+            dropped: Cell::default(),
+            releasing: Cell::default(),
+            raw: Cell::default(),
+            events: RefCell::default(),
+            changes: Cell::default(),
+            masked: Cell::default(),
+        }
+    }
+
+    fn reap(&self) {
+        self.active.borrow_mut().retain(|&fd, identity| {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                assert_eq!(errno(), libc::EBADF);
+                self.released.set(self.released.get() + 1);
+                false
+            } else {
+                assert_eq!(held(fd), *identity);
+                true
+            }
+        });
+    }
+
+    fn acquired(&self, fd: RawFd) {
+        self.acquired.set(self.acquired.get() + 1);
+        assert!(self.active.borrow_mut().insert(fd, held(fd)).is_none());
+        let live = self.census.inventory();
+        let extra = new_directories(&self.baseline, &live);
+        assert_eq!(extra, *self.active.borrow());
+        assert!(extra.len() <= 3);
+        if self.peak.get() < extra.len() {
+            self.peak.set(extra.len());
+            let probes: Vec<_> = (0..CALLER_HEADROOM)
+                .map(|_| File::open(".").unwrap())
+                .collect();
+            assert_eq!(self.census.inventory().len(), live.len() + CALLER_HEADROOM);
+            drop(probes);
+            assert_eq!(self.census.inventory(), live);
+        }
+    }
+
+    fn finish(&self) {
+        self.reap();
+        assert!(self.active.borrow().is_empty());
+        assert_eq!(self.acquired.get(), self.released.get());
+        assert_eq!(self.transfers.get(), self.closed.get());
+        assert_eq!(self.releasing.get(), None);
+        assert!(!self.masked.get());
+        let readable = self
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| {
+                e.site.operation == Op::ReadableOpen
+                    && matches!(e.attempt().returned, Some(Observation::Directory(_)))
+            })
+            .count();
+        assert_eq!(readable, self.closed.get() + self.dropped.get());
+        self.census.restored(&self.baseline, &[]);
+    }
+
+    fn change(&self) -> Option<Change> {
+        let index = self.events.borrow().len();
+        if self.script.blocked_open == Some(index) {
+            self.masked.set(true);
+            return Some(Change::Fail(libc::EACCES));
+        }
+        let (at, change) = self.script.change?;
+        if at != index {
+            return None;
+        }
+        assert_eq!(self.changes.replace(1), 0);
+        Some(change)
+    }
+
+    fn record(&self, site: &Site, attempt: Option<Attempt>, comparison: bool) {
+        let mut events = self.events.borrow_mut();
+        assert!(events.len() < LIMIT);
+        events.push(Event {
+            site: site.clone(),
+            attempt,
+            comparison,
+        });
+    }
+}
+
+impl Observations for Monitor<'_> {
+    fn dispatch(&self, site: &Site, request: Request<'_>) -> NativeResult {
+        self.reap();
+        let current = held(request.fd);
+        let name = site.name.as_deref();
+        match request.call {
+            Call::StatAt { name: n, flags } if site.operation != Op::WholeStat => {
+                assert_eq!(Some(n), name);
+                assert_eq!(flags, NOFOLLOW);
+            },
+            Call::StatAt { flags, .. } => assert_eq!(flags, 0),
+            Call::OpenAt { name: n, flags } => {
+                if site.operation == Op::ReadableOpen {
+                    assert_eq!(
+                        flags,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                    );
+                    assert_eq!(n, c".");
+                } else {
+                    assert_eq!(flags, SEARCH);
+                    if site.operation == Op::ParentSearchOpen {
+                        assert_eq!(n, c"..");
+                    } else {
+                        assert_eq!(Some(n), name);
+                    }
+                }
+            },
+            Call::Stat if matches!(site.operation, Op::ForwardHeldStat | Op::ParentHeldStat) => {
+                let events = self.events.borrow();
+                let previous = events.last().unwrap();
+                assert_eq!(previous.attempt().opened(), request.fd);
+                assert_eq!(previous.site.position, site.position);
+                assert_eq!(previous.site.name, site.name);
+                assert_eq!(self.active.borrow()[&request.fd], current);
+            },
+            Call::Stat => {},
+        }
+        if matches!(site.operation, Op::ForwardSearchOpen) {
+            let events = self.events.borrow();
+            let previous = events.last().unwrap();
+            // Recovered names may have a prepaid original comparison.
+            let named = events
+                .iter()
+                .rev()
+                .find(|e| e.attempt.is_some())
+                .unwrap()
+                .attempt();
+            assert_eq!(named.request.fd, request.fd);
+            assert_eq!(
+                named.request.call,
+                CallRecord::StatAt(name.unwrap().to_owned(), NOFOLLOW)
+            );
+            assert_eq!(named.returned, site.named.map(Observation::Metadata));
+            if site.side == Recovery {
+                assert_eq!(self.closed.get(), self.transfers.get());
+                assert_eq!(previous.site.operation, Op::EntryNamedStat);
+            }
+        }
+        let change = self.change();
+        let mut native = None;
+        let result = if let Some(Change::Fail(raw)) = change {
+            Err(raw)
+        } else {
+            let reply = native_dispatch(request);
+            native = Some(observe(&reply));
+            if let Ok(Reply::Directory(fd)) = &reply {
+                self.acquired(fd.as_raw_fd());
+            }
+            if let Ok(Reply::Metadata(m)) = &reply
+                && request.call == Call::Stat
+            {
+                assert_eq!(*m, current);
+            }
+            if let Some(Change::Replace(tuple)) = change {
+                assert!(matches!(reply,Ok(Reply::Metadata(m)) if m!=tuple));
+                Ok(Reply::Metadata(tuple))
+            } else {
+                reply
+            }
+        };
+        self.record(
+            site,
+            Some(Attempt {
+                request: request.into(),
+                native,
+                returned: Some(observe(&result)),
+            }),
+            false,
+        );
+        result
+    }
+
+    fn comparison(&self, site: &Site) {
+        self.record(site, None, true);
+    }
+
+    fn adoption_error(&self, site: &Site, fd: RawFd) -> Option<i32> {
+        assert_eq!(self.events.borrow().last().unwrap().attempt().opened(), fd);
+        assert_eq!(held(fd), self.active.borrow()[&fd]);
+        let change = self.change();
+        self.record(site, None, false);
+        match change {
+            None => None,
+            Some(Change::Fail(e)) => Some(e),
+            _ => panic!("unexpected adoption script"),
+        }
+    }
+
+    fn adopted(&self, fd: RawFd, stream_fd: RawFd) {
+        assert_eq!(fd, stream_fd);
+        assert_eq!(held(fd), self.active.borrow()[&fd]);
+        self.transfers.set(self.transfers.get() + 1);
+    }
+
+    fn release(&self, fd: RawFd, stream: bool, before: bool) {
+        if before {
+            assert_eq!(self.releasing.replace(Some((fd, stream))), None);
+            assert_eq!(held(fd), self.active.borrow()[&fd]);
+        } else {
+            assert_eq!(self.releasing.take(), Some((fd, stream)));
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+            assert_eq!(errno(), libc::EBADF);
+            self.reap();
+            let count = if stream { &self.closed } else { &self.dropped };
+            count.set(count.get() + 1);
+        }
+    }
+
+    fn read(&self, site: &Site) -> Option<Result<Option<CString>, i32>> {
+        self.record(site, None, false);
+        match self.script.reads {
+            Reads::Team if site.position == 0 => Some(Ok(Some(
+                [c"plugin.py", c"bin", c"nested"][site.entry.unwrap()].to_owned(),
+            ))),
+            Reads::End => Some(Ok(None)),
+            Reads::Error => Some(Err(libc::EIO)),
+            Reads::Raw(_) => {
+                assert!(self.raw.get() < 16);
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    *libc::__errno_location() = libc::ENOENT;
+                }
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    *libc::__error() = libc::ENOENT;
+                }
+                None
+            },
+            _ => None,
+        }
+    }
+
+    fn raw_read_error(&self, cleared: i32) -> Option<i32> {
+        assert_eq!(cleared, 0);
+        let index = self.raw.get();
+        self.raw.set(index + 1);
+        match self.script.reads {
+            Reads::Raw(Some(target)) if index == target => Some(libc::EIO),
+            _ => None,
+        }
+    }
+}
+
+struct Case<'a> {
+    census: &'a Census,
+    base: &'a File,
+    root: &'a File,
+    spelling: &'a str,
+    reads: Reads,
+}
+
+struct Run<'a> {
+    outcome: Verdict<'a>,
+    events: Vec<Event>,
+    changes: usize,
+    peak: usize,
+}
+
+impl Run<'_> {
+    fn confirmed(&self) -> &ManifestPathProof {
+        let Verdict::Confirmed(proof) = &self.outcome else {
+            panic!("{:?}", self.outcome)
+        };
+        assert!(self
+            .events
+            .last()
+            .unwrap()
+            .matches(Closing, Rooted, Op::TerminalNamedStat));
+        for stage in [Initial, Closing] {
+            for side in [Original, Rooted] {
+                assert_eq!(
+                    self.events
+                        .iter()
+                        .filter(|e| e.matches(stage, side, Op::TerminalNamedStat))
+                        .count(),
+                    1
+                );
+            }
+            for join in [Join::RootArrival, Join::TerminalParent] {
+                assert_eq!(
+                    self.events
+                        .iter()
+                        .filter(|e| e.matches(stage, Rooted, Op::Join(join)))
+                        .count(),
+                    1
+                );
+            }
+        }
+        proof
+    }
+
+    fn stop(&self, reason: Stop, errno: Option<i32>) -> &Site {
+        let d = match (&self.outcome, reason) {
+            (
+                Verdict::Insufficient(d),
+                Stop::Native
+                | Stop::Exhausted
+                | Stop::NoMatchingEntry
+                | Stop::RepeatedBinding
+                | Stop::RepeatedParent,
+            )
+            | (Verdict::Contradiction(d), Stop::Changed | Stop::LostBinding)
+            | (Verdict::OriginalError(d), Stop::Native)
+                if matches!(self.outcome, Verdict::OriginalError(_))
+                    == (d.operation == Op::WholeStat && reason == Stop::Native) =>
+            {
+                d
+            },
+            _ => panic!("unexpected {:?}, wanted {reason:?}", self.outcome),
+        };
+        assert_eq!((d.reason, d.errno), (reason, errno));
+        d
+    }
+
+    fn index(
+        &self,
+        stage: ValidationStage,
+        side: ValidationSide,
+        op: Op,
+        name: Option<&CStr>,
+    ) -> usize {
+        self.events
+            .iter()
+            .position(|e| {
+                !e.comparison && e.matches(stage, side, op) && e.site.name.as_deref() == name
+            })
+            .unwrap_or_else(|| panic!("missing {stage:?} {side:?} {op:?} {name:?}"))
+    }
+
+    fn cost(&self, end: usize) -> usize {
+        self.events[..end].iter().map(Event::units).sum()
+    }
+}
+
+impl<'a> Case<'a> {
+    fn new(census: &'a Census, base: &'a File, root: &'a File, spelling: &'a str) -> Self {
+        Self {
+            census,
+            base,
+            root,
+            spelling,
+            reads: Reads::Real,
+        }
+    }
+
+    fn run(&self, limit: usize, change: Option<(usize, Change)>) -> Run<'a> {
+        let script = Script {
+            reads: self.reads,
+            change,
+            blocked_open: None,
+        };
+        self.scripted(limit, script)
+    }
+
+    fn scripted(&self, limit: usize, script: Script) -> Run<'a> {
+        let monitor = Monitor::new(self.census, script);
+        let command = ManifestCommand {
+            program: ManifestProgram::RelativePath(self.spelling.into()),
+            args: vec!["kept".into()],
+        };
+        let result = validate_with(
+            Declaration::command(Path::new(LABEL), &command),
+            self.base.as_fd(),
+            self.root.as_fd(),
+            limit,
+            &monitor,
+        )
+        .unwrap();
+        monitor.finish();
+        assert_eq!(result.declaration.field(), Command);
+        assert_eq!(result.declaration.source_path(), Path::new(LABEL));
+        assert_eq!(result.declaration.spelling(), self.spelling);
+        assert!(std::ptr::eq(
+            result.declaration.args().unwrap(),
+            command.args.as_slice()
+        ));
+        let events = monitor.events.into_inner();
+        let full = cstr(self.spelling);
+        for e in &events {
+            let Some(attempt) = &e.attempt else { continue };
+            if e.site.operation == Op::WholeStat {
+                assert_eq!(
+                    attempt.request,
+                    full_request(self.base.as_raw_fd(), &full).into()
+                );
+            }
+            if e.site.operation == Op::BaseHeldStat {
+                assert_eq!(attempt.request.fd, self.base.as_raw_fd());
+            }
+            if e.site.operation == Op::RootHeldStat {
+                assert_eq!(attempt.request.fd, self.root.as_raw_fd());
+            }
+            if let Some(original) = &e.site.original {
+                assert_eq!(
+                    &self.spelling.as_bytes()[original.component.range()],
+                    original.component.as_bytes()
+                );
+            }
+        }
+        if !events.is_empty() {
+            assert!(events[0].matches(Initial, Original, Op::WholeStat));
+            if let Some(Observation::Metadata(tuple)) = events[0].attempt().returned {
+                assert_eq!(result.initial_selection, Some(tuple));
+                assert_eq!(
+                    witness_stat(self.base.as_raw_fd(), Some(&full), 0),
+                    Ok(tuple)
+                );
+            } else {
+                assert_eq!(result.initial_selection, None);
+            }
+        }
+        Run {
+            outcome: result.outcome,
+            events,
+            changes: monitor.changes.get(),
+            peak: monitor.peak.get(),
+        }
+    }
+
+    fn control(&self) -> Run<'a> {
+        self.run(LIMIT, None)
+    }
+}
+
+fn names(edges: &[ManifestDirectoryEdge]) -> Vec<&CStr> {
+    edges.iter().map(|e| e.name.as_c_str()).collect()
+}
+
+struct Layout {
+    dir: TempDir,
+    repo: File,
+    tools: File,
+    nested: File,
+    unrelated: File,
+    branch: File,
+    selected: File,
+}
+
+impl Layout {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "repo/tools/detour",
+            "repo/inside",
+            "repo/shared",
+            "repo/team/nested",
+            "repo/team/bin",
+            "branch/tools",
+            "branch/shared",
+            "branch/branch",
+            "unrelated",
+            "spare",
+            "shared",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in [
+            "repo/tools",
+            "repo/shared",
+            "repo/team",
+            "repo/team/bin",
+            "repo/team/nested",
+            "branch/branch",
+            "branch/shared",
+            "shared",
+        ] {
+            File::create(root.join(path).join("plugin.py")).unwrap();
+        }
+        let open = |path: &str| File::open(root.join(path)).unwrap();
+        Self {
+            repo: open("repo"),
+            tools: open("repo/tools"),
+            nested: open("repo/team/nested"),
+            unrelated: open("unrelated"),
+            branch: open("branch"),
+            selected: open("branch/tools"),
+            dir,
+        }
+    }
+    fn stat(&self, path: &str) -> Metadata {
+        path_stat(self.dir.path().join(path))
+    }
+    fn team<'a>(&'a self, census: &'a Census, path: &'a str) -> Case<'a> {
+        Case {
+            reads: Reads::Team,
+            ..Case::new(census, &self.nested, &self.repo, path)
+        }
+    }
+}
+
+fn unrelated_outside(run: &Run<'_>, overlap: bool) {
+    let Verdict::Outside {
+        witness: Outside::SelfParent { ancestry },
+        root,
+        joins,
+        ..
+    } = &run.outcome
+    else {
+        panic!("{:?}", run.outcome)
+    };
+    let last = ancestry.last().unwrap();
+    assert_eq!(last.child, last.parent);
+    assert!(ancestry
+        .iter()
+        .all(|e| e.parent != *root && e.child != *root));
+    assert_eq!(
+        joins
+            .iter()
+            .filter(|j| j.kind == Join::AncestryParent)
+            .count(),
+        usize::from(overlap)
+    );
+    assert_eq!(
+        run.events
+            .iter()
+            .filter(|e| !e.comparison && e.matches(Initial, Recovery, Op::ParentHeldStat))
+            .count(),
+        ancestry.len()
+    );
+    assert!(run.events.iter().all(|e| e.site.stage == Initial
+        && (e.site.side == Original
+            || e.site.operation == Op::RootHeldStat
+            || (e.site.ancestry_witness
+                && matches!(
+                    e.site.operation,
+                    Op::BaseHeldStat | Op::ParentHeldStat | Op::ParentSearchOpen
+                )))));
+}
+
+fn assert_replay(run: &Run<'_>) {
+    let proof = run.confirmed();
+    for stage in [Initial, Closing] {
+        let visits: Vec<_> = run
+            .events
+            .iter()
+            .filter(|e| !e.comparison && e.site.side == Original && e.site.stage == stage)
+            .collect();
+        let mut fd = visits[0].attempt().request.fd;
+        visits[0]
+            .attempt()
+            .genuine(Observation::Metadata(proof.original.named));
+        visits[1]
+            .attempt()
+            .genuine(Observation::Metadata(proof.original.base));
+        let mut offset = 2;
+        for (index, step) in proof.original.steps.iter().enumerate() {
+            let (name, to, count) = match step {
+                Step::Forward { name, held, .. } => (name, held, 3),
+                Step::Parent { name, to, .. } => (name, to, 2),
+            };
+            for event in &visits[offset..offset + count] {
+                assert_eq!(event.site.position, index);
+                assert_eq!(event.site.original.as_ref().unwrap().component, *name);
+            }
+            assert_eq!(visits[offset].attempt().request.fd, fd);
+            if count == 3 {
+                visits[offset].attempt().genuine(Observation::Metadata(*to));
+            }
+            offset += count;
+            fd = visits[offset - 2].attempt().opened();
+            visits[offset - 1]
+                .attempt()
+                .genuine(Observation::Metadata(*to));
+        }
+        assert_eq!(visits.len(), offset + 1);
+        verify_terminal(
+            visits[offset].attempt(),
+            fd,
+            proof.original.terminal.as_c_str(),
+            proof.original.named,
+        );
+    }
+}
+
+#[test]
+fn confirmation_native_layouts() {
+    isolated("confirmation_native_layouts", |census| {
+        let tree = Layout::new();
+        let repo = &tree.repo;
+        let tools = &tree.tools;
+        let direct = Case::new(&census, repo, repo, DIRECT).control();
+        let Verdict::Outside {
+            original,
+            witness:
+                Outside::Departure {
+                    arrival: 2,
+                    departure: 2,
+                },
+            ..
+        } = &direct.outcome
+        else {
+            panic!("{:?}", direct.outcome)
+        };
+        assert_eq!(
+            original.steps[1],
+            parent_step(7, tree.stat("repo/inside"), tree.stat("repo"))
+        );
+        assert_eq!(
+            original.steps[2],
+            parent_step(10, tree.stat("repo"), tree.stat(""))
+        );
+        assert_eq!(original.terminal.as_c_str(), c"plugin.py");
+        assert_eq!(original.named, tree.stat("shared/plugin.py"));
+        assert!(direct.events.iter().all(|e| e.site.stage == Initial
+            && (e.site.side == Original
+                || matches!(
+                    e.site.operation,
+                    Op::RootHeldStat | Op::Join(Join::RootArrival)
+                ))));
+        unrelated_outside(
+            &Case::new(&census, tools, &tree.unrelated, "./plugin.py").control(),
+            false,
+        );
+        let outside = Case::new(
+            &census,
+            &tree.selected,
+            &tree.unrelated,
+            "../shared/plugin.py",
+        )
+        .control();
+        unrelated_outside(&outside, true);
+        for side in [Original, Recovery] {
+            let i = outside.index(Initial, side, Op::ParentSearchOpen, Some(c".."));
+            assert_eq!(
+                outside.events[i].attempt().request.fd,
+                tree.selected.as_raw_fd()
+            );
+            outside.events[i + 1]
+                .attempt()
+                .genuine(Observation::Metadata(tree.stat("branch")));
+        }
+        let popped = Case::new(&census, &tree.nested, repo, POPPED).control();
+        assert_replay(&popped);
+        let proof = popped.confirmed();
+        assert_eq!(names(&proof.recovered), [c"team", c"nested"]);
+        assert_eq!(names(&proof.endpoint), [c"team", c"bin"]);
+        for stage in [Initial, Closing] {
+            assert!(proof.joins.iter().any(|j| j.kind == Join::RecoveredBase
+                && j.stage == stage
+                && j.observed == tree.stat("repo/team/nested")));
+            let up = popped.index(stage, Rooted, Op::ParentHeldStat, Some(c"nested"));
+            popped.events[up]
+                .attempt()
+                .genuine(Observation::Metadata(tree.stat("repo/team")));
+        }
+        for (spelling, arrival, suffix) in [
+            ("../../repo/shared/plugin.py", 3, c"shared"),
+            (DETOUR, 5, c"shared"),
+            (RETURN, 3, c"tools"),
+        ] {
+            let run = Case::new(&census, tools, repo, spelling).control();
+            assert_replay(&run);
+            assert!(run.events.iter().all(|e| e.site.side != Recovery));
+            let proof = run.confirmed();
+            assert_eq!(proof.arrival, Some(arrival));
+            assert_eq!(names(&proof.endpoint), [suffix]);
+            let steps = &proof.original.steps;
+            if spelling == DETOUR {
+                assert_eq!(
+                    steps[1],
+                    parent_step(7, tree.stat("repo/tools/detour"), tree.stat("repo/tools"))
+                );
+            }
+            let start = if spelling == DETOUR { 10 } else { 0 };
+            assert_eq!(
+                steps[arrival - 3],
+                parent_step(start, tree.stat("repo/tools"), tree.stat("repo"))
+            );
+            assert_eq!(
+                steps[arrival - 2],
+                parent_step(start + 3, tree.stat("repo"), tree.stat(""))
+            );
+            assert_eq!(
+                steps[arrival - 1],
+                forward(c"repo", start + 6, tree.stat(""), tree.stat("repo"))
+            );
+            if spelling == RETURN {
+                assert_eq!(
+                    steps[3],
+                    forward(c"tools", 11, tree.stat("repo"), tree.stat("repo/tools"))
+                );
+                assert_eq!(proof.original.terminal.range(), 17..26);
+                let hits: Vec<_> = proof
+                    .joins
+                    .iter()
+                    .filter(|j| j.kind == Join::OriginalParent)
+                    .map(|j| (j.original_index, j.observed))
+                    .collect();
+                assert_eq!(
+                    hits,
+                    [(Some(1), tree.stat("")), (Some(0), tree.stat("repo"))]
+                );
+            }
+        }
+        let base = File::open(tree.dir.path()).unwrap();
+        let same = Case::new(&census, &base, &base, "branch/branch/plugin.py").control();
+        assert_replay(&same);
+        let edges = &same.confirmed().endpoint;
+        assert_eq!(names(edges), [c"branch", c"branch"]);
+        assert_ne!(edges[0].parent, edges[1].parent);
+
+        let slash = File::open("/").unwrap();
+        let path = fs::canonicalize(tree.dir.path().join("shared/plugin.py")).unwrap();
+        let spelling = format!("..{}", path.to_str().unwrap());
+        let native = Case::new(&census, &slash, &slash, &spelling).control();
+        assert_replay(&native);
+        assert_eq!(
+            native.confirmed().original.steps[0],
+            parent_step(0, path_stat("/"), path_stat("/"))
+        );
+        assert!(native.events.iter().all(|e| e.site.side != Recovery));
+
+        let component = c"ordinary-directory-with-a-long-name-0123456789abcdefgh";
+        let depth = (libc::PATH_MAX as usize / (component.to_bytes().len() + 1) + 2).max(128);
+        let chain = DeepFixture::build(tempfile::tempdir().unwrap(), depth, component);
+        let root = File::open(&chain.root).unwrap();
+        let mut spelling = [component.to_bytes(), b"/"].concat().repeat(depth);
+        spelling.extend(b"plugin.py");
+        assert!(spelling.len() > libc::PATH_MAX as usize);
+        assert_eq!(
+            witness_stat(root.as_raw_fd(), Some(&cstr(spelling)), 0),
+            Err(libc::ENAMETOOLONG)
+        );
+        let deep = Case::new(&census, &chain.leaf, &root, "./plugin.py").control();
+        assert_eq!(deep.peak, 3);
+        assert_eq!(names(&deep.confirmed().recovered), vec![component; depth]);
+        assert_eq!(
+            deep.confirmed()
+                .recovered
+                .iter()
+                .map(|e| e.child)
+                .collect::<Vec<_>>(),
+            chain.intermediates
+        );
+        for bytes in [b"ascii".as_slice(), b"raw-\xff"] {
+            let path = tree.dir.path().join(OsStr::from_bytes(bytes));
+            if let Err(e) = fs::create_dir(&path) {
+                assert_eq!(bytes, b"raw-\xff");
+                assert_eq!(e.raw_os_error(), Some(libc::EILSEQ));
+                continue;
+            }
+            File::create(path.join("plugin.py")).unwrap();
+            let leaf = File::open(path).unwrap();
+            let run = Case::new(&census, &leaf, &base, "./plugin.py").control();
+            assert_eq!(run.confirmed().recovered[0].name.to_bytes(), bytes);
+        }
+    });
+}
+
+#[test]
+fn confirmation_repeated_original_bindings() {
+    isolated("confirmation_repeated_original_bindings", |census| {
+        let (dir, anchor) = forward_fixture();
+        let tree = Layout::new();
+        for (base, root, spelling, first, second, op, reason) in [
+            (
+                &anchor,
+                &anchor,
+                REPEAT_NAME,
+                0..5,
+                9..14,
+                Op::ForwardNamedStat,
+                Stop::RepeatedBinding,
+            ),
+            (
+                &tree.selected,
+                &tree.branch,
+                REPEAT_PARENT,
+                0..2,
+                19..21,
+                Op::ParentHeldStat,
+                Stop::RepeatedParent,
+            ),
+            (
+                &tree.selected,
+                &tree.selected,
+                REPEAT_PARENT,
+                0..2,
+                19..21,
+                Op::ParentHeldStat,
+                Stop::RepeatedParent,
+            ),
+            (
+                &tree.selected,
+                &tree.unrelated,
+                REPEAT_PARENT,
+                0..2,
+                19..21,
+                Op::ParentHeldStat,
+                Stop::RepeatedParent,
+            ),
+        ] {
+            let run = Case::new(&census, base, root, spelling).control();
+            let d = run.stop(reason, None);
+            assert!(run
+                .events
+                .iter()
+                .all(|e| e.site.side == Original && e.site.stage == Initial));
+            assert_eq!(run.events.last().unwrap().site.operation, op);
+            assert_eq!(d.operation, op);
+            assert_eq!(d.related.as_ref().unwrap().component.range(), first);
+            assert_eq!(d.original.as_ref().unwrap().component.range(), second);
+            assert_eq!(d.from, Some(held(base.as_raw_fd())));
+            let expected = if spelling == REPEAT_NAME {
+                path_stat(dir.path().join("prior"))
+            } else {
+                tree.stat("branch")
+            };
+            assert_eq!((d.expected, d.observed), (Some(expected), Some(expected)));
+            let baseline = census.inventory();
+            let result = super::discover_manifest_path(
+                Declaration::entrypoint(Path::new(LABEL), spelling),
+                base.as_fd(),
+            )
+            .unwrap();
+            let Outcome::Regular {
+                steps,
+                parent,
+                named,
+                ..
+            } = result.outcome
+            else {
+                panic!()
+            };
+            if spelling == REPEAT_NAME {
+                let from = held(base.as_raw_fd());
+                assert_eq!(
+                    steps,
+                    [
+                        forward(c"prior", 0, from, expected),
+                        parent_step(6, expected, from),
+                        forward(c"prior", 9, from, expected)
+                    ]
+                );
+                assert_eq!(held(parent.as_fd().as_raw_fd()), expected);
+            } else {
+                for (i, start) in [(0, 0), (4, 19)] {
+                    assert_eq!(
+                        steps[i],
+                        parent_step(start, tree.stat("branch/tools"), expected)
+                    );
+                }
+            }
+            assert_eq!(
+                witness_stat(parent.as_fd().as_raw_fd(), Some(c"plugin.py"), NOFOLLOW),
+                Ok(named)
+            );
+            drop(parent);
+            census.restored(&baseline, &[]);
+        }
+    });
+}
+
+fn position(site: &Site) -> Option<std::ops::Range<usize>> {
+    site.original.as_ref().map(|p| p.component.range())
+}
+
+fn check_site(actual: &Site, expected: &Site) {
+    assert_eq!(
+        (actual.stage, actual.side, actual.operation),
+        (expected.stage, expected.side, expected.operation)
+    );
+    assert_eq!(
+        (actual.position, actual.entry),
+        (expected.position, expected.entry)
+    );
+    assert_eq!(actual.name, expected.name);
+    assert_eq!(actual.original, expected.original);
+    assert_eq!(actual.from, expected.from);
+    assert_eq!(actual.ancestry_witness, expected.ancestry_witness);
+    assert_eq!(actual.recovered_prefix, expected.recovered_prefix);
+    assert_eq!(actual.recovering, expected.recovering);
+    assert_eq!(actual.original_held, expected.original_held);
+}
+
+impl Case<'_> {
+    // Compare the entire paid prefix, including raw fds and actual syscall
+    // arguments, against the stationary control in the same isolated process.
+    fn fault(&self, control: &Run<'_>, index: usize, change: Change, reason: Stop) -> Site {
+        let target = &control.events[index];
+        let mask =
+            matches!(change, Change::Replace(_)) && target.site.operation == Op::ForwardNamedStat;
+        let run = self.scripted(
+            LIMIT,
+            Script {
+                reads: self.reads,
+                change: Some((index, change)),
+                blocked_open: mask.then_some(index + 1),
+            },
+        );
+        assert_eq!(run.changes, 1);
+        let raw = match change {
+            Change::Fail(e) => Some(e),
+            Change::Replace(_) => None,
+        };
+        let d = run.stop(reason, raw);
+        let hit = target.site.operation == Op::EntryNamedStat && target.site.original.is_some();
+        assert_eq!(run.events.len(), index + 1 + usize::from(hit), "{d:?}");
+        if hit {
+            assert!(run.events.last().unwrap().comparison);
+        }
+        check_site(d, &target.site);
+        for (i, (a, b)) in run.events.iter().zip(&control.events).enumerate() {
+            check_site(&a.site, &b.site);
+            assert_eq!(a.comparison, b.comparison);
+            if let Some(attempt) = &a.attempt {
+                assert_eq!(attempt.request, b.attempt().request);
+                if i != index {
+                    assert_eq!(attempt.native, b.attempt().native);
+                    assert_eq!(attempt.returned, attempt.native);
+                }
+            }
+        }
+        let event = &run.events[index];
+        match change {
+            Change::Replace(m) => {
+                let attempt = event.attempt();
+                assert_eq!(attempt.native, target.attempt().returned);
+                assert_eq!(attempt.returned, Some(Observation::Metadata(m)));
+                assert_eq!(d.observed, Some(m));
+                if let Some(expected) = d.expected {
+                    assert_eq!(attempt.native, Some(Observation::Metadata(expected)));
+                }
+            },
+            Change::Fail(e) => {
+                assert_eq!(d.observed, None);
+                if let Some(attempt) = &event.attempt {
+                    assert_eq!(attempt.returned, Some(Observation::Error(e)));
+                }
+            },
+        }
+        assert_eq!(d.named, target.site.named);
+        d.clone()
+    }
+}
+
+fn early_controls(census: &Census, anchor: &File) {
+    let label = Path::new(LABEL);
+    let monitor = Monitor::new(census, Script::default());
+    let validate = |d| validate_with(d, anchor.as_fd(), anchor.as_fd(), 0, &monitor);
+    let padding = "é".repeat(32768);
+    let lookup = ManifestCommand {
+        program: ManifestProgram::Lookup(padding.clone()),
+        args: Vec::new(),
+    };
+    for d in [
+        Declaration::command(label, &lookup),
+        Declaration::build(label, &lookup),
+    ] {
+        assert!(matches!(validate(d).unwrap().outcome, Verdict::Lookup));
+    }
+    let long = format!("{padding}\0");
+    let oversized = ManifestCommand {
+        program: ManifestProgram::Lookup(long.clone()),
+        args: Vec::new(),
+    };
+    let relative = ManifestCommand {
+        program: ManifestProgram::RelativePath(long.clone()),
+        args: Vec::new(),
+    };
+    for d in [
+        Declaration::entrypoint(label, &long),
+        Declaration::command(label, &oversized),
+        Declaration::build(label, &relative),
+    ] {
+        assert_eq!(
+            validate(d).unwrap_err().reason(),
+            Reason::TooLong {
+                actual_bytes: 65537,
+                limit: 65536
+            }
+        );
+    }
+    assert_eq!(
+        validate(Declaration::entrypoint(label, "/bad"))
+            .unwrap_err()
+            .reason(),
+        Reason::MalformedSpelling
+    );
+    monitor.finish();
+    assert!(monitor.events.borrow().is_empty());
+    let exact = format!("./{}", &padding[2..]);
+    let run = Case::new(census, anchor, anchor, &exact)
+        .run(1, Some((0, Change::Fail(libc::ENAMETOOLONG))));
+    assert_eq!(run.events.len(), 1);
+    assert_eq!(
+        run.stop(Stop::Native, Some(libc::ENAMETOOLONG)).operation,
+        Op::WholeStat
+    );
+    let directory = held(anchor.as_raw_fd());
+    let selected = witness_stat(anchor.as_raw_fd(), Some(c"./prior"), 0).unwrap();
+    nonregular(anchor, c"./prior", selected, [Entrypoint, Command]);
+    let run = Case::new(census, anchor, anchor, "./prior").control();
+    assert_eq!(run.events.len(), 1);
+    assert!(matches!(run.outcome, Verdict::Nonregular));
+    assert_eq!(held(anchor.as_raw_fd()), directory);
+}
+
+fn local_contrasts(census: &Census) {
+    let (dir, base) = forward_fixture();
+    early_controls(census, &base);
+    forward_disagreement(census, ForwardConflict::NamedType);
+    let case = Case::new(census, &base, &base, LOCAL);
+    let control = case.control();
+    assert_replay(&control);
+    let prior = path_stat(dir.path().join("prior"));
+    let child = path_stat(dir.path().join("prior/child"));
+    let other = path_stat(dir.path().join("prior/plugin.py"));
+    let selected = control.confirmed().original.named;
+    assert_ne!(other, selected);
+    for stage in [Initial, Closing] {
+        let whole = control.index(stage, Original, Op::WholeStat, None);
+        for raw in [libc::ENOENT, libc::EACCES, libc::ENOTDIR] {
+            case.fault(&control, whole, Change::Fail(raw), Stop::Native);
+        }
+        if stage == Closing {
+            for tuple in [
+                other,
+                Metadata {
+                    file_type: libc::S_IFDIR,
+                    ..selected
+                },
+            ] {
+                case.fault(&control, whole, Change::Replace(tuple), Stop::Changed);
+            }
+        }
+        for side in [Original, Rooted] {
+            let (name, range, tuple) = if side == Rooted {
+                (c"prior", 2..7, prior)
+            } else {
+                (c"child", 11..16, child)
+            };
+            let named = control.index(stage, side, Op::ForwardNamedStat, Some(name));
+            let at = &control.events[named];
+            assert_eq!(position(&at.site), Some(range.clone()));
+            at.attempt().genuine(Observation::Metadata(tuple));
+            if name == c"prior" {
+                assert_eq!(at.attempt().request.fd, base.as_raw_fd());
+            }
+            let first = stage == Initial && side == Original;
+            let changed = if first {
+                Metadata {
+                    file_type: libc::S_IFREG,
+                    ..tuple
+                }
+            } else {
+                conflicting_identity(tuple, Conflict::Device, 0)
+            };
+            case.fault(&control, named, Change::Replace(changed), Stop::Changed);
+            case.fault(&control, named, Change::Fail(libc::EACCES), Stop::Native);
+            if !first {
+                let lost = case.fault(
+                    &control,
+                    named,
+                    Change::Fail(libc::ENOENT),
+                    Stop::LostBinding,
+                );
+                assert_eq!(lost.named, Some(tuple));
+            }
+            let open = named + 1;
+            assert_eq!(control.events[open].site.operation, Op::ForwardSearchOpen);
+            for raw in [libc::ENOENT, libc::ENOTDIR, libc::EACCES] {
+                let reason = if raw == libc::EACCES {
+                    Stop::Native
+                } else {
+                    Stop::LostBinding
+                };
+                let d = case.fault(&control, open, Change::Fail(raw), reason);
+                assert_eq!(d.named, Some(tuple));
+                assert_eq!(position(&d), Some(range.clone()));
+            }
+            let held = open + 1;
+            assert_eq!(control.events[held].site.operation, Op::ForwardHeldStat);
+            let d = case.fault(
+                &control,
+                held,
+                Change::Replace(conflicting_identity(tuple, Conflict::Device, 0)),
+                Stop::Changed,
+            );
+            assert_eq!(d.named, Some(tuple));
+            assert_eq!(position(&d), Some(range));
+            let terminal = control.index(stage, side, Op::TerminalNamedStat, Some(c"plugin.py"));
+            let t = &control.events[terminal];
+            assert_eq!(position(&t.site), Some(17..26));
+            assert_eq!(t.site.from, Some(child));
+            t.attempt().genuine(Observation::Metadata(selected));
+            case.fault(&control, terminal, Change::Replace(other), Stop::Changed);
+            if !first {
+                case.fault(
+                    &control,
+                    terminal,
+                    Change::Fail(libc::ENOENT),
+                    Stop::LostBinding,
+                );
+                case.fault(&control, terminal, Change::Fail(libc::EACCES), Stop::Native);
+            }
+            if stage == Closing && side == Original {
+                for (index, real) in [(named, child), (terminal, selected)] {
+                    case.fault(
+                        &control,
+                        index,
+                        Change::Replace(Metadata {
+                            file_type: libc::S_IFLNK,
+                            ..real
+                        }),
+                        Stop::Changed,
+                    );
+                }
+            }
+        }
+    }
+    for (spelling, op, name, tuple, range) in [
+        (
+            "./prior/child/plugin.py",
+            Op::ForwardHeldStat,
+            c"child",
+            child,
+            8..13,
+        ),
+        (
+            "./prior/plugin.py",
+            Op::TerminalNamedStat,
+            c"plugin.py",
+            other,
+            8..17,
+        ),
+    ] {
+        let case = Case::new(census, &base, &base, spelling);
+        let control = case.control();
+        let index = control.index(Initial, Original, op, Some(name));
+        let change = if op == Op::ForwardHeldStat {
+            Conflict::Device
+        } else {
+            Conflict::Type
+        };
+        let d = case.fault(
+            &control,
+            index,
+            Change::Replace(conflicting_identity(tuple, change, libc::S_IFDIR)),
+            Stop::Changed,
+        );
+        assert_eq!(position(&d), Some(range));
+    }
+    let fault = Fault {
+        index: 6,
+        phase: ForwardSearchOpen,
+        component: Some((c"child", 11)),
+        errno: libc::ENOENT,
+    };
+    let (outcome, trace) = sampled_run(
+        census,
+        &base,
+        Command,
+        c"./prior//./child/plugin.py",
+        |request, prefix| fault.inject(base.as_raw_fd(), request, prefix),
+    );
+    fault.verify(
+        outcome,
+        &trace.trace,
+        c"./prior//./child/plugin.py",
+        selected,
+    );
+}
+
+fn parent_contrasts(census: &Census, t: &Layout) {
+    let spare = t.stat("spare");
+    for (base, path, child) in [
+        (&t.tools, DETOUR, t.stat("repo/tools/detour")),
+        (&t.repo, DIRECT, t.stat("repo/inside")),
+    ] {
+        let case = Case::new(census, base, &t.repo, path);
+        let control = case.control();
+        for m in [spare, child] {
+            let i = control.index(Initial, Original, Op::ParentHeldStat, Some(c".."));
+            let d = case.fault(&control, i, Change::Replace(m), Stop::Changed);
+            assert_eq!(position(&d), Some(7..9));
+            assert_eq!(d.expected, Some(held(base.as_raw_fd())));
+        }
+        if path == DETOUR {
+            let i = control.index(Closing, Original, Op::ParentHeldStat, Some(c".."));
+            case.fault(&control, i, Change::Replace(spare), Stop::Changed);
+        }
+    }
+    for (base, root, path) in [
+        (&t.tools, &t.repo, RETURN),
+        (&t.selected, &t.unrelated, "../shared/plugin.py"),
+    ] {
+        let case = Case::new(census, base, root, path);
+        let control = case.control();
+        let i = control.index(Initial, Original, Op::ParentHeldStat, Some(c".."));
+        let run = case.run(LIMIT, Some((i, Change::Replace(spare))));
+        assert_eq!(run.changes, 1);
+        let d = run.stop(Stop::Changed, None);
+        assert_eq!(
+            (d.stage, d.operation, position(d), d.from),
+            (
+                Initial,
+                Op::ParentHeldStat,
+                Some(0..2),
+                Some(held(base.as_raw_fd()))
+            )
+        );
+        assert!(run.events.last().unwrap().comparison);
+        assert_eq!(
+            run.events
+                .iter()
+                .filter(|e| e.comparison && e.site.comparison == d.comparison)
+                .count(),
+            1
+        );
+        let genuine = held(if path == RETURN {
+            t.repo.as_raw_fd()
+        } else {
+            t.branch.as_raw_fd()
+        });
+        assert_eq!(
+            run.events[i].attempt().native,
+            Some(Observation::Metadata(genuine))
+        );
+        assert_eq!(
+            run.events[i].attempt().returned,
+            Some(Observation::Metadata(spare))
+        );
+        let previous = &run.events[run.events.len() - 2];
+        if path == RETURN {
+            assert_eq!(d.side, Original);
+            assert_eq!(d.related.as_ref().unwrap().component.range(), 11..16);
+            assert_eq!((d.expected, d.observed), (Some(genuine), Some(spare)));
+            assert_eq!(
+                run.events[i + 1].attempt().request.fd,
+                run.events[i - 1].attempt().opened()
+            );
+            assert!(previous.matches(Initial, Original, Op::ForwardNamedStat));
+            previous
+                .attempt()
+                .genuine(Observation::Metadata(t.stat("repo/tools")));
+            assert_eq!(previous.site.name.as_deref(), Some(c"tools"));
+            assert_eq!(
+                run.events[i + 2].attempt().native,
+                Some(Observation::Metadata(t.stat("")))
+            );
+            assert_eq!(
+                run.events[i + 5].attempt().native,
+                Some(Observation::Metadata(genuine))
+            );
+        } else {
+            assert_eq!(d.side, Recovery);
+            assert_eq!((d.expected, d.observed), (Some(spare), Some(genuine)));
+            assert!(
+                previous.matches(Initial, Recovery, Op::ParentHeldStat)
+                    && previous.site.ancestry_witness
+            );
+            previous.attempt().genuine(Observation::Metadata(genuine));
+            let open = &run.events[run.events.len() - 3];
+            assert_eq!(open.attempt().request.fd, base.as_raw_fd());
+        }
+    }
+}
+
+fn recovery_contrasts(census: &Census, t: &Layout) {
+    let spare = t.stat("spare");
+    let simple = Case::new(census, &t.tools, &t.repo, "./plugin.py");
+    let control = simple.control();
+    control.confirmed();
+    let i = control.index(Initial, Rooted, Op::ForwardNamedStat, Some(c"tools"));
+    assert_eq!(control.events[i].attempt().request.fd, t.repo.as_raw_fd());
+    simple.fault(&control, i, Change::Replace(spare), Stop::Changed);
+    for path in [POPPED, "../plugin.py"] {
+        let case = t.team(census, path);
+        let run = case.control();
+        assert_replay(&run);
+        let p = run.confirmed();
+        let forward = path == POPPED;
+        let team = t.stat("repo/team");
+        let nested = t.stat("repo/team/nested");
+        assert_eq!(p.original.steps[0], parent_step(0, nested, team));
+        assert_eq!(names(&p.recovered), [c"team", c"nested"]);
+        assert_eq!(
+            p.original.named,
+            t.stat(if forward {
+                "repo/team/bin/plugin.py"
+            } else {
+                "repo/team/plugin.py"
+            })
+        );
+        assert_eq!(
+            names(&p.endpoint),
+            if forward {
+                vec![c"team", c"bin"]
+            } else {
+                vec![c"team"]
+            }
+        );
+        let first = run.index(Initial, Recovery, Op::EntryNamedStat, Some(c"plugin.py"));
+        let bin = run.index(Initial, Recovery, Op::EntryNamedStat, Some(c"bin"));
+        let (hit, range, expected) = if forward {
+            (bin, 3..6, t.stat("repo/team/bin"))
+        } else {
+            (first, 3..12, p.original.named)
+        };
+        let probe = &run.events[hit];
+        assert_eq!(probe.site.entry, Some(usize::from(forward)));
+        assert_eq!(probe.site.position, 0);
+        assert_eq!(probe.site.from, Some(team));
+        assert_eq!(probe.site.named, Some(expected));
+        assert_eq!(probe.site.original_held, forward.then_some(expected));
+        assert_eq!(probe.site.recovering, Some(p.ancestry[0]));
+        assert_eq!(position(&probe.site), Some(range));
+        assert!(run.events[hit + 1].comparison);
+        assert_eq!(run.events[hit + 2].site.operation, Op::Read);
+        case.fault(&run, hit, Change::Fail(libc::ENOENT), Stop::LostBinding);
+        case.fault(&run, hit, Change::Fail(libc::EACCES), Stop::Native);
+        if forward {
+            assert_eq!(run.events[first].site.original, None);
+            let skip = case.run(LIMIT, Some((first, Change::Fail(libc::ENOENT))));
+            assert_eq!(skip.changes, 1);
+            assert!(skip.events[hit + 1].comparison);
+            assert_replay(&skip);
+            case.fault(&run, hit, Change::Replace(spare), Stop::Changed);
+            let open = run.index(Initial, Recovery, Op::ForwardSearchOpen, Some(c"nested"));
+            let held = open + 1;
+            assert_eq!(run.events[open - 1].site.operation, Op::EntryNamedStat);
+            run.events[open - 1]
+                .attempt()
+                .genuine(Observation::Metadata(nested));
+            assert_eq!(run.events[held].site.operation, Op::ForwardHeldStat);
+            let d = case.fault(&run, held, Change::Replace(spare), Stop::Changed);
+            assert_eq!((d.entry, d.position, d.original), (Some(2), 0, None));
+            assert_eq!(
+                (d.from, d.expected, d.named),
+                (Some(team), Some(nested), Some(nested))
+            );
+            for raw in [libc::ENOENT, libc::ENOTDIR, libc::EACCES] {
+                case.fault(
+                    &run,
+                    open,
+                    Change::Fail(raw),
+                    if raw == libc::EACCES {
+                        Stop::Native
+                    } else {
+                        Stop::LostBinding
+                    },
+                );
+            }
+            let repeat = run
+                .events
+                .iter()
+                .position(|e| {
+                    e.matches(Initial, Recovery, Op::ParentHeldStat) && !e.site.ancestry_witness
+                })
+                .unwrap();
+            case.fault(&run, repeat, Change::Replace(spare), Stop::Changed);
+            for stage in [Initial, Closing] {
+                let i = run.index(stage, Rooted, Op::ParentHeldStat, Some(c"nested"));
+                assert_eq!(
+                    run.events[i - 1].attempt().request.fd,
+                    run.events[i - 3].attempt().opened()
+                );
+                let d = case.fault(&run, i, Change::Replace(spare), Stop::Changed);
+                assert_eq!(
+                    (d.position, d.original, d.from, d.expected),
+                    (1, None, Some(nested), Some(team))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn confirmation_closing_observations() {
+    isolated("confirmation_closing_observations", |census| {
+        local_contrasts(&census);
+        let tree = Layout::new();
+        parent_contrasts(&census, &tree);
+        recovery_contrasts(&census, &tree);
+    });
+}
+
+fn check_cutoffs(
+    case: &Case<'_>,
+    change: Option<(usize, Change)>,
+    reason: Option<(Stop, Option<i32>)>,
+) {
+    let control = case.run(LIMIT, change);
+    let n = control.cost(control.events.len());
+    let paid = case.run(n, change);
+    assert_eq!(paid.events.len(), control.events.len());
+    assert_eq!(paid.changes, usize::from(change.is_some()));
+    match reason {
+        Some((why, raw)) => {
+            let d = control.stop(why, raw);
+            check_site(paid.stop(why, raw), d);
+        },
+        None if matches!(paid.outcome, Verdict::Outside { .. }) => unrelated_outside(&paid, true),
+        None => {
+            paid.confirmed();
+        },
+    }
+    // Sweep every adjacent boundary. An entry hit prepays the comparison
+    // recorded immediately after it. The other joins pay separately.
+    let mut i = 0;
+    while i < control.events.len() {
+        let event = &control.events[i];
+        let hit = event.site.operation == Op::EntryNamedStat && event.site.original.is_some();
+        if hit {
+            assert!(control.events[i + 1].comparison);
+        }
+        let count = 1 + usize::from(hit);
+        for allowance in control.cost(i)..control.cost(i + count) {
+            let run = case.run(allowance, change);
+            let d = run.stop(Stop::Exhausted, None);
+            assert_eq!(run.events.len(), i, "allowance {allowance} at {d}");
+            check_site(d, &event.site);
+            if event.comparison {
+                assert_eq!(d.comparison, event.site.comparison);
+                assert_eq!(d.expected, event.site.expected);
+                assert_eq!(d.observed, event.site.observed);
+                assert_eq!(d.related, event.site.related);
+            }
+        }
+        i += count;
+    }
+}
+
+#[test]
+fn confirmation_resource_bounds() {
+    isolated("confirmation_resource_bounds", |census| {
+        let tree = Layout::new();
+        let baseline = census.inventory();
+        let four: Vec<_> = (0..4)
+            .map(|_| File::open(tree.dir.path()).unwrap())
+            .collect();
+        assert!(new_directories(&baseline, &census.inventory()).len() > 3);
+        drop(four);
+        census.restored(&baseline, &[]);
+        let case = tree.team(&census, POPPED);
+        let run = case.control();
+        assert_eq!(run.peak, 3);
+        let index = |op, name| run.index(Initial, Recovery, op, name);
+        let first = index(Op::EntryNamedStat, Some(c"plugin.py"));
+        let hit = index(Op::EntryNamedStat, Some(c"bin"));
+        let open = index(Op::ForwardSearchOpen, Some(c"nested"));
+        let held = index(Op::ForwardHeldStat, Some(c"nested"));
+        let adopt = index(Op::Adopt, None);
+        let spare = tree.stat("spare");
+        assert!(run
+            .events
+            .iter()
+            .any(|e| e.site.comparison == Some(Join::AncestryParent)));
+        for witness in [true, false] {
+            for op in [Op::ParentSearchOpen, Op::ParentHeldStat] {
+                assert!(run.events.iter().any(
+                    |e| e.matches(Initial, Recovery, op) && e.site.ancestry_witness == witness
+                ));
+            }
+        }
+        check_cutoffs(&case, None, None);
+        check_cutoffs(&case, Some((first, Change::Fail(libc::ENOENT))), None);
+        for (i, change, why, raw) in [
+            (
+                hit,
+                Change::Fail(libc::ENOENT),
+                Stop::LostBinding,
+                Some(libc::ENOENT),
+            ),
+            (hit, Change::Replace(spare), Stop::Changed, None),
+            (
+                open,
+                Change::Fail(libc::ENOTDIR),
+                Stop::LostBinding,
+                Some(libc::ENOTDIR),
+            ),
+            (held, Change::Replace(spare), Stop::Changed, None),
+            (
+                adopt,
+                Change::Fail(libc::EMFILE),
+                Stop::Native,
+                Some(libc::EMFILE),
+            ),
+        ] {
+            check_cutoffs(&case, Some((i, change)), Some((why, raw)));
+        }
+        for (reads, why, raw) in [
+            (Reads::End, Stop::NoMatchingEntry, None),
+            (Reads::Error, Stop::Native, Some(libc::EIO)),
+        ] {
+            let short = Case {
+                reads,
+                ..tree.team(&census, POPPED)
+            };
+            check_cutoffs(&short, None, Some((why, raw)));
+            assert_eq!(
+                short.control().events.last().unwrap().site.operation,
+                Op::Read
+            );
+        }
+        let terminal = tree.team(&census, "../plugin.py");
+        let hit =
+            terminal
+                .control()
+                .index(Initial, Recovery, Op::EntryNamedStat, Some(c"plugin.py"));
+        check_cutoffs(&terminal, None, None);
+        check_cutoffs(
+            &terminal,
+            Some((hit, Change::Fail(libc::ENOENT))),
+            Some((Stop::LostBinding, Some(libc::ENOENT))),
+        );
+        let returning = Case::new(&census, &tree.tools, &tree.repo, RETURN);
+        check_cutoffs(&returning, None, None);
+        let hop = returning
+            .control()
+            .index(Initial, Original, Op::ParentHeldStat, Some(c".."));
+        check_cutoffs(
+            &returning,
+            Some((hop, Change::Replace(spare))),
+            Some((Stop::Changed, None)),
+        );
+        check_cutoffs(
+            &Case::new(
+                &census,
+                &tree.selected,
+                &tree.unrelated,
+                "../shared/plugin.py",
+            ),
+            None,
+            None,
+        );
+        let (_dir, base) = forward_fixture();
+        check_cutoffs(
+            &Case::new(&census, &base, &base, REPEAT_NAME),
+            None,
+            Some((Stop::RepeatedBinding, None)),
+        );
+        let repeated = Case::new(&census, &tree.selected, &tree.branch, REPEAT_PARENT);
+        assert_eq!(
+            repeated
+                .control()
+                .events
+                .iter()
+                .filter(|e| e.site.comparison == Some(Join::OriginalParent))
+                .count(),
+            2
+        );
+        check_cutoffs(&repeated, None, Some((Stop::RepeatedParent, None)));
+    });
+}
+
+#[test]
+fn confirmation_native_readdir_errno() {
+    isolated("confirmation_native_readdir_errno", |census| {
+        let (dir, base) = fixture();
+        File::create(dir.path().join("known")).unwrap();
+        for error_at in [None, Some(1)] {
+            let read = |limit| {
+                let monitor = Monitor::new(
+                    &census,
+                    Script {
+                        reads: Reads::Raw(error_at),
+                        ..Script::default()
+                    },
+                );
+                let result = read_fixture(base.as_fd(), limit, &monitor);
+                monitor.finish();
+                assert_eq!(monitor.closed.get(), 1);
+                assert_eq!(monitor.dropped.get(), 0);
+                let calls = monitor.raw.get();
+                let events = monitor.events.borrow();
+                assert_eq!(calls + 2, events.len());
+                assert_eq!(events[0].site.operation, Op::ReadableOpen);
+                assert_eq!(events[1].site.operation, Op::Adopt);
+                (result, calls)
+            };
+            let (_, calls) = read(20);
+            assert!((2..=16).contains(&calls));
+            let prefix = 2 + 1 + calls - 1;
+            let (blocked, count) = read(prefix);
+            assert_eq!(count, calls - 1);
+            let d = blocked.unwrap_err();
+            assert_eq!(
+                (d.reason, d.operation, d.errno),
+                (Stop::Exhausted, Op::Read, None)
+            );
+            let (paid, count) = read(prefix + 1);
+            assert_eq!(count, calls);
+            if error_at.is_some() {
+                assert_eq!(calls, 2);
+                let d = paid.unwrap_err();
+                assert_eq!(
+                    (d.reason, d.operation, d.errno),
+                    (Stop::Native, Op::Read, Some(libc::EIO))
+                );
+            } else {
+                let names = paid.unwrap();
+                assert!(names.contains(&c"known".to_owned()));
+                assert_eq!(names.len() + 1, calls);
+            }
+        }
+    });
+}
+
+fn unreadable_ancestor(census: &Census) -> bool {
+    let scratch = permission_scratch();
+    let ancestor = scratch.path().join("repo/team");
+    let nested = ancestor.join("nested");
+    let outside = scratch.path().join("unrelated");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&outside).unwrap();
+    File::create(nested.join("plugin.py")).unwrap();
+    let base = File::open(nested).unwrap();
+    let git = File::open(scratch.path().join("repo")).unwrap();
+    let other = File::open(outside).unwrap();
+    let mut guard = RestrictedMode::new(File::open(&ancestor).unwrap(), 0o100);
+    let readable = || {
+        open_at(
+            guard.file.as_raw_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    let denied = read_denied(readable());
+    if denied {
+        let candidate = Case::new(census, &base, &git, "./plugin.py").control();
+        let d = candidate.stop(Stop::Native, Some(libc::EACCES));
+        assert_eq!(
+            (d.stage, d.side, d.operation),
+            (Initial, Recovery, Op::ReadableOpen)
+        );
+        assert_eq!(d.from, Some(held(guard.file.as_raw_fd())));
+        assert!(candidate
+            .events
+            .last()
+            .unwrap()
+            .matches(Initial, Recovery, Op::ReadableOpen));
+        unrelated_outside(
+            &Case::new(census, &base, &other, "./plugin.py").control(),
+            false,
+        );
+        assert!(read_denied(readable()));
+    }
+    guard.restore().unwrap();
+    drop(File::open(ancestor).unwrap());
+    denied
+}
+
+#[test]
+fn confirmation_views_bound_source_and_spelling_and_omit_argv_and_routes() {
+    use super::{tests::renderings, validate_manifest_path};
+    let (dir, root) = fixture();
+    let nested = dir.path().join("RecoveredSecret");
+    fs::create_dir_all(nested.join("InteriorSecret")).unwrap();
+    File::create(nested.join("InteriorSecret/endpoint")).unwrap();
+    let base = File::open(&nested).unwrap();
+    let mut label = b"./label-\xff\n".to_vec();
+    label.resize(255, b's');
+    label.extend(b"LSourceTail");
+    let source = Path::new(OsStr::from_bytes(&label));
+    let spelling = format!("{}ok/../InteriorSecret/endpoint", "./".repeat(127));
+    fs::create_dir(nested.join("ok")).unwrap();
+    let command = ManifestCommand {
+        program: ManifestProgram::RelativePath(spelling.clone()),
+        args: vec![format!("PrivateArgv{}", "a".repeat(7000))],
+    };
+    let decl = Declaration::command(source, &command);
+    let result = validate_manifest_path(decl, base.as_fd(), root.as_fd()).unwrap();
+    assert_eq!(
+        result.declaration.source_path().as_os_str().as_bytes(),
+        label
+    );
+    assert_eq!(result.declaration.spelling(), spelling);
+    assert_eq!(result.declaration.args().unwrap(), command.args);
+    let Verdict::Confirmed(proof) = &result.outcome else {
+        panic!("{result}")
+    };
+    assert_eq!(names(&proof.recovered), [c"RecoveredSecret"]);
+    assert_eq!(
+        names(&proof.endpoint),
+        [c"RecoveredSecret", c"InteriorSecret"]
+    );
+    assert_eq!(proof.original.steps.len(), 3);
+    for text in renderings(&result) {
+        assert!(
+            text.contains(r"\xff\n")
+                && text.contains("sL\" [truncated]")
+                && text.contains("ok\" [truncated]"),
+            "{text}"
+        );
+    }
+    for text in renderings(&result)
+        .into_iter()
+        .chain(renderings(&result.outcome))
+        .chain(renderings(proof))
+    {
+        assert!(text.len() < 5120);
+        for omitted in [
+            "PrivateArgv",
+            "SourceTail",
+            "RecoveredSecret",
+            "InteriorSecret",
+            "Forward",
+            "TerminalParent",
+        ] {
+            assert!(!text.contains(omitted), "{text}");
+        }
+    }
+    struct Deny;
+    impl Observations for Deny {
+        fn dispatch(&self, site: &Site, r: Request<'_>) -> NativeResult {
+            if site.operation == Op::TerminalNamedStat
+                && site.side == Rooted
+                && site.stage == Closing
+            {
+                Err(libc::EACCES)
+            } else {
+                native_dispatch(r)
+            }
+        }
+    }
+    let refusal = validate_with(decl, base.as_fd(), root.as_fd(), LIMIT, &Deny).unwrap();
+    let Verdict::Insufficient(d) = &refusal.outcome else {
+        panic!("{refusal}")
+    };
+    assert_eq!(d.errno, Some(libc::EACCES));
+    for text in renderings(&refusal)
+        .into_iter()
+        .chain(renderings(&refusal.outcome))
+        .chain(renderings(d))
+    {
+        assert!(
+            text.len() < 5120
+                && text.contains("Closing Rooted TerminalNamedStat")
+                && !text.contains("PrivateArgv"),
+            "{text}"
         );
     }
 }

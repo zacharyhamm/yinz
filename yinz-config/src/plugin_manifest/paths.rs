@@ -11,6 +11,8 @@ use std::{
     path::Path,
 };
 
+pub(super) mod validation;
+
 /// The declaration that supplied the operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestPathField {
@@ -167,7 +169,7 @@ impl fmt::Display for ManifestPathAdmissionError<'_> {
 impl std::error::Error for ManifestPathAdmissionError<'_> {}
 
 /// A native component and its half-open byte range in the original decoded spelling.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ManifestPathComponent {
     name: CString,
     range: Range<usize>,
@@ -204,7 +206,7 @@ impl fmt::Debug for ManifestPathComponent {
 }
 
 /// Common native metadata observed by one stat operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativePathMetadata {
     pub file_type: libc::mode_t,
     pub device: libc::dev_t,
@@ -425,6 +427,19 @@ pub(super) fn discover_with<'decl, 'fd>(
     base: BorrowedFd<'fd>,
     dispatch: impl FnMut(Request<'_>) -> NativeResult,
 ) -> Result<ManifestPathDiscovery<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
+    let outcome = match admitted_path(declaration)? {
+        Some(path) => discover_relative_with(base, &path, dispatch),
+        None => ManifestPathOutcome::Lookup,
+    };
+    Ok(ManifestPathDiscovery {
+        declaration,
+        outcome,
+    })
+}
+
+fn admitted_path(
+    declaration: ManifestPathDeclaration<'_>,
+) -> Result<Option<CString>, ManifestPathAdmissionError<'_>> {
     let refused = |reason| ManifestPathAdmissionError {
         declaration,
         reason,
@@ -437,20 +452,25 @@ pub(super) fn discover_with<'decl, 'fd>(
                 ManifestProgram::RelativePath(_) => ProgramKind::RelativePath,
             };
             if admit_program(spelling, Some(expected)).map_err(refused)? == ProgramKind::Lookup {
-                return Ok(ManifestPathDiscovery {
-                    declaration,
-                    outcome: ManifestPathOutcome::Lookup,
-                });
+                return Ok(None);
             }
         },
         DeclarationOperand::File(_) => admit_file(spelling).map_err(refused)?,
     }
     let path =
         CString::new(spelling).map_err(|_| refused(ManifestPathAdmissionReason::EmbeddedNul))?;
-    Ok(ManifestPathDiscovery {
-        declaration,
-        outcome: discover_relative_with(base, &path, dispatch),
-    })
+    Ok(Some(path))
+}
+
+fn followed<'a>(fd: BorrowedFd<'_>, path: &'a CStr) -> Request<'a> {
+    Request {
+        fd: fd.as_raw_fd(),
+        phase: None,
+        call: Call::StatAt {
+            name: path,
+            flags: 0,
+        },
+    }
 }
 
 pub(super) fn discover_relative_with<'a>(
@@ -462,221 +482,188 @@ pub(super) fn discover_relative_with<'a>(
     if matches!(path.to_bytes().first(), None | Some(b'/')) {
         return InvalidRelativeOperand;
     }
-    match dispatch(Request {
-        fd: base.as_raw_fd(),
-        phase: None,
-        call: Call::StatAt {
-            name: path,
-            flags: 0,
-        },
-    })
-    .map(Reply::metadata)
-    {
+    match dispatch(followed(base, path)).map(Reply::metadata) {
         Err(errno) => OriginalError { errno },
         Ok(initial_selection) if initial_selection.file_type != libc::S_IFREG => {
             Nonregular { initial_selection }
         },
-        Ok(initial_selection) => {
-            walk(base, path, initial_selection, &mut dispatch).unwrap_or_else(|error| {
-                AuxiliaryError {
-                    initial_selection,
-                    error,
+        Ok(initial_selection) => walk(base, path, initial_selection, |request, site| {
+            let phase = request.phase.expect("component operation");
+            let reply = dispatch(request).map_err(|errno| ManifestPathAuxiliaryError::Io {
+                phase,
+                component: site.name.cloned(),
+                errno,
+            })?;
+            if let Reply::Metadata(held) = &reply {
+                if let Some(named) = site.named
+                    && (named != *held || held.file_type != libc::S_IFDIR)
+                {
+                    return Err(ManifestPathAuxiliaryError::ForwardDisagreement {
+                        component: site.name.expect("forward").clone(),
+                        named,
+                        held: *held,
+                    });
                 }
-            })
-        },
+                if phase == ManifestPathPhase::TerminalNamedStat
+                    && held.file_type != libc::S_IFLNK
+                    && *held != initial_selection
+                {
+                    return Err(ManifestPathAuxiliaryError::TerminalDisagreement {
+                        component: site.name.expect("terminal").clone(),
+                        named: *held,
+                    });
+                }
+            }
+            Ok(reply)
+        })
+        .unwrap_or_else(|error| AuxiliaryError {
+            initial_selection,
+            error,
+        }),
     }
 }
 
-fn walk<'a>(
+// Both policies see each result before the next operation or link handoff.
+#[derive(Clone, Copy)]
+struct WalkSite<'a> {
+    position: usize,
+    name: Option<&'a ManifestPathComponent>,
+    from: Option<NativePathMetadata>,
+    named: Option<NativePathMetadata>,
+}
+
+fn walk<'a, E>(
     base: BorrowedFd<'a>,
     path: &CStr,
     initial_selection: NativePathMetadata,
-    dispatch: &mut impl FnMut(Request<'_>) -> NativeResult,
-) -> Result<ManifestPathOutcome<'a>, ManifestPathAuxiliaryError> {
+    mut observe: impl FnMut(Request<'_>, WalkSite<'_>) -> Result<Reply, E>,
+) -> Result<ManifestPathOutcome<'a>, E> {
     use ManifestPathPhase::*;
     let mut parent = ManifestPathParent::BorrowedBase(base);
-    let mut current = auxiliary(dispatch, base, BaseHeldStat, Call::Stat)
-        .map_err(|error| error.with_component(None))?
-        .metadata();
+    let mut current = observe(
+        Request {
+            fd: base.as_raw_fd(),
+            phase: Some(BaseHeldStat),
+            call: Call::Stat,
+        },
+        WalkSite {
+            position: 0,
+            name: None,
+            from: None,
+            named: None,
+        },
+    )?
+    .metadata();
     let mut steps = Vec::new();
 
-    let bytes = path.to_bytes();
-    let mut components = bytes.split(|byte| *byte == b'/');
-    // A followed regular selection has an ordinary last component. Reserve it for the
-    // terminal comparison and walk the preceding components in native order.
-    let terminal = components.next_back().unwrap_or_default();
     let mut start = 0;
-    for bytes in components {
+    for bytes in path.to_bytes().split(|byte| *byte == b'/') {
         let range = start..start + bytes.len();
         start = range.end + 1;
-        if matches!(bytes, b"" | b".") {
+        let last = range.end == path.to_bytes().len();
+        if !last && matches!(bytes, b"" | b".") {
             continue;
         }
         let name = ManifestPathComponent::new(bytes, range);
         let from = current;
-        if bytes == b".." {
-            let (name, (reached, to)) = observe_component(name, |name| {
-                reach(
-                    dispatch,
-                    parent.as_fd(),
+        let mut site = WalkSite {
+            position: steps.len(),
+            name: Some(&name),
+            from: Some(from),
+            named: None,
+        };
+        let fd = parent.as_fd().as_raw_fd();
+        let (open, stat) = if bytes == b".." && !last {
+            (ParentSearchOpen, ParentHeldStat)
+        } else {
+            let phase = if last {
+                TerminalNamedStat
+            } else {
+                ForwardNamedStat
+            };
+            let named = observe(
+                Request {
+                    fd,
+                    phase: Some(phase),
+                    call: no_follow(name.as_c_str()),
+                },
+                site,
+            )?
+            .metadata();
+            if named.file_type == libc::S_IFLNK {
+                return Ok(ManifestPathOutcome::LinkHandoff {
+                    initial_selection,
+                    named,
+                    role: if last {
+                        ManifestPathLinkRole::Terminal
+                    } else {
+                        ManifestPathLinkRole::Intermediate
+                    },
                     name,
-                    ParentSearchOpen,
-                    ParentHeldStat,
-                )
-            })?;
-            steps.push(ManifestPathStep::Parent { name, from, to });
-            current = to;
-            parent = ManifestPathParent::OwnedReached(reached);
-            continue;
-        }
-
-        let (name, named) = observe_component(name, |name| {
-            named_stat(dispatch, parent.as_fd(), name, ForwardNamedStat)
-        })?;
-        if named.file_type == libc::S_IFLNK {
-            return Ok(ManifestPathOutcome::LinkHandoff {
-                initial_selection,
-                named,
-                role: ManifestPathLinkRole::Intermediate,
+                    steps,
+                    parent,
+                });
+            }
+            if last {
+                return Ok(ManifestPathOutcome::Regular {
+                    initial_selection,
+                    named,
+                    name,
+                    steps,
+                    parent,
+                });
+            }
+            site.named = Some(named);
+            (ForwardSearchOpen, ForwardHeldStat)
+        };
+        let reached = observe(
+            Request {
+                fd,
+                phase: Some(open),
+                call: search(name.as_c_str()),
+            },
+            site,
+        )?
+        .directory();
+        current = observe(
+            Request {
+                fd: reached.as_raw_fd(),
+                phase: Some(stat),
+                call: Call::Stat,
+            },
+            site,
+        )?
+        .metadata();
+        steps.push(match site.named {
+            Some(named) => ManifestPathStep::Forward {
                 name,
-                steps,
-                parent,
-            });
-        }
-        let (name, (reached, held)) = observe_component(name, |name| {
-            reach(
-                dispatch,
-                parent.as_fd(),
-                name,
-                ForwardSearchOpen,
-                ForwardHeldStat,
-            )
-        })?;
-        if named != held || held.file_type != libc::S_IFDIR {
-            return Err(ManifestPathAuxiliaryError::ForwardDisagreement {
-                component: name,
+                from,
                 named,
-                held,
-            });
-        }
-        steps.push(ManifestPathStep::Forward {
-            name,
-            from,
-            named,
-            held,
+                held: current,
+            },
+            None => ManifestPathStep::Parent {
+                name,
+                from,
+                to: current,
+            },
         });
-        current = held;
         parent = ManifestPathParent::OwnedReached(reached);
     }
+    unreachable!("followed regular selection has a terminal component")
+}
 
-    let terminal = ManifestPathComponent::new(terminal, bytes.len() - terminal.len()..bytes.len());
-    let (name, named) = observe_component(terminal, |name| {
-        named_stat(dispatch, parent.as_fd(), name, TerminalNamedStat)
-    })?;
-    if named.file_type == libc::S_IFLNK {
-        return Ok(ManifestPathOutcome::LinkHandoff {
-            initial_selection,
-            named,
-            role: ManifestPathLinkRole::Terminal,
-            name,
-            steps,
-            parent,
-        });
-    }
-    if named != initial_selection {
-        return Err(ManifestPathAuxiliaryError::TerminalDisagreement {
-            component: name,
-            named,
-        });
-    }
-    Ok(ManifestPathOutcome::Regular {
-        initial_selection,
-        named,
+fn no_follow(name: &CStr) -> Call<'_> {
+    Call::StatAt {
         name,
-        steps,
-        parent,
-    })
-}
-
-fn observe_component<T>(
-    name: ManifestPathComponent,
-    observe: impl FnOnce(&CStr) -> Result<T, AuxiliaryIo>,
-) -> Result<(ManifestPathComponent, T), ManifestPathAuxiliaryError> {
-    match observe(name.as_c_str()) {
-        Ok(observation) => Ok((name, observation)),
-        Err(error) => Err(error.with_component(Some(name))),
+        flags: libc::AT_SYMLINK_NOFOLLOW,
     }
 }
 
-fn named_stat(
-    dispatch: &mut impl FnMut(Request<'_>) -> NativeResult,
-    parent: BorrowedFd<'_>,
-    name: &CStr,
-    phase: ManifestPathPhase,
-) -> Result<NativePathMetadata, AuxiliaryIo> {
-    auxiliary(
-        dispatch,
-        parent,
-        phase,
-        Call::StatAt {
-            name,
-            flags: libc::AT_SYMLINK_NOFOLLOW,
-        },
-    )
-    .map(Reply::metadata)
-}
-
-fn reach(
-    dispatch: &mut impl FnMut(Request<'_>) -> NativeResult,
-    parent: BorrowedFd<'_>,
-    name: &CStr,
-    open_phase: ManifestPathPhase,
-    stat_phase: ManifestPathPhase,
-) -> Result<(OwnedFd, NativePathMetadata), AuxiliaryIo> {
-    let reached = auxiliary(
-        dispatch,
-        parent,
-        open_phase,
-        Call::OpenAt {
-            name,
-            flags: SEARCH_FLAGS,
-        },
-    )?
-    .directory();
-    let held = auxiliary(dispatch, reached.as_fd(), stat_phase, Call::Stat)?.metadata();
-    Ok((reached, held))
-}
-
-struct AuxiliaryIo {
-    phase: ManifestPathPhase,
-    errno: i32,
-}
-
-impl AuxiliaryIo {
-    fn with_component(
-        self,
-        component: Option<ManifestPathComponent>,
-    ) -> ManifestPathAuxiliaryError {
-        ManifestPathAuxiliaryError::Io {
-            phase: self.phase,
-            component,
-            errno: self.errno,
-        }
+fn search(name: &CStr) -> Call<'_> {
+    Call::OpenAt {
+        name,
+        flags: SEARCH_FLAGS,
     }
-}
-
-fn auxiliary(
-    dispatch: &mut impl FnMut(Request<'_>) -> NativeResult,
-    fd: BorrowedFd<'_>,
-    phase: ManifestPathPhase,
-    call: Call<'_>,
-) -> Result<Reply, AuxiliaryIo> {
-    dispatch(Request {
-        fd: fd.as_raw_fd(),
-        phase: Some(phase),
-        call,
-    })
-    .map_err(|errno| AuxiliaryIo { phase, errno })
 }
 
 #[cfg(target_os = "linux")]
