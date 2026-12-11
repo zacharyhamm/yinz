@@ -1,10 +1,6 @@
 //! Point-in-time named confirmation. Only a link handoff keeps a live directory.
 use super::*;
-use std::{
-    collections::{hash_map::Entry, HashMap},
-    os::fd::IntoRawFd,
-    ptr::NonNull,
-};
+use std::{collections::HashMap, os::fd::IntoRawFd, ptr::NonNull};
 use ManifestPathStep as Step;
 use NativePathMetadata as Tuple;
 use ValidationOperation as Op;
@@ -109,7 +105,7 @@ pub struct ManifestPathDiagnostic {
     /// The relation being named, even when the entry matched an unrelated
     /// original position in the same directory.
     pub recovering: Option<ManifestParentRelation>,
-    /// Positive held evidence for a forward binding encountered again in a scan.
+    /// Held evidence for a completed forward binding encountered again.
     pub original_held: Option<Tuple>,
     pub entry: Option<usize>,
     pub name: Option<CString>,
@@ -430,6 +426,14 @@ impl<'a> Proof<'a> {
         .map(Reply::directory)
     }
 
+    fn compare(&mut self, site: &mut Site, expected: Tuple, observed: Tuple) -> ProofResult<()> {
+        site.expected = Some(expected);
+        site.observed = Some(observed);
+        self.charge(site, 1)?;
+        self.observations.comparison(site);
+        site.check(expected, observed)
+    }
+
     fn join(
         &mut self,
         mut site: Site,
@@ -438,11 +442,7 @@ impl<'a> Proof<'a> {
         observed: Tuple,
     ) -> ProofResult<()> {
         site.comparison = Some(kind);
-        site.expected = Some(expected);
-        site.observed = Some(observed);
-        self.charge(&site, 1)?;
-        self.observations.comparison(&site);
-        site.check(expected, observed)?;
+        self.compare(&mut site, expected, observed)?;
         self.joins.push(ManifestPathJoin {
             stage: site.stage,
             kind,
@@ -587,15 +587,62 @@ pub(in super::super) fn read_fixture(
     Ok(names)
 }
 
+type Occurrences = Vec<(OriginalPosition, Tuple)>;
+
+// Exercise the real ascent with mixed histories that an initial repeat
+// comparison would otherwise reject before reaching the witness.
+#[cfg(test)]
+pub(in super::super) fn ascent_fixture(
+    base: BorrowedFd<'_>,
+    child: Tuple,
+    root: Tuple,
+    hops: Occurrences,
+    observations: &dyn Observations,
+) -> ProofResult<Vec<ManifestParentRelation>> {
+    let records = Originals {
+        base: Some(child),
+        parents: HashMap::from([(child, hops)]),
+        ..Originals::default()
+    };
+    Proof {
+        remaining: WORK_LIMIT,
+        observations,
+        joins: Vec::new(),
+    }
+    .ascend(base, &records, root)
+}
+
 #[derive(Default)]
 struct Originals {
     base: Option<Tuple>,
-    bindings: HashMap<Tuple, HashMap<CString, (OriginalPosition, Tuple)>>,
-    parents: HashMap<Tuple, (OriginalPosition, Tuple)>,
+    bindings: HashMap<Tuple, HashMap<CString, Occurrences>>,
+    parents: HashMap<Tuple, Occurrences>,
     predecessors: Vec<Tuple>,
 }
 
 impl Originals {
+    fn remember(
+        occurrences: &mut Occurrences,
+        proof: &mut Proof<'_>,
+        site: &Site,
+        position: &OriginalPosition,
+        reply: Tuple,
+    ) -> ProofResult<()> {
+        // Every accepted observation agrees with the first. Keep each one
+        // for independent joins with evidence from other parts of the proof.
+        if let Some((first, expected)) = occurrences.first() {
+            let mut repeat = site.clone();
+            repeat.related = Some(first.clone());
+            if site.operation != Op::ParentHeldStat {
+                // A prior name could only be passed after a matching held stat.
+                repeat.original_held = Some(*expected);
+            }
+            proof.compare(&mut repeat, *expected, reply)?;
+        }
+        occurrences.push((position.clone(), reply));
+        Ok(())
+    }
+
     fn record(
         &mut self,
         proof: &mut Proof<'_>,
@@ -610,17 +657,13 @@ impl Originals {
         let position = site.original.as_ref().expect("original component");
         match site.operation {
             Op::ParentHeldStat => {
-                match self.parents.entry(from) {
-                    Entry::Occupied(first) => {
-                        site.related = Some(first.get().0.clone());
-                        site.expected = Some(first.get().1);
-                        site.observed = Some(reply);
-                        return Err(site.stop(Reason::RepeatedParent));
-                    },
-                    Entry::Vacant(slot) => {
-                        slot.insert((position.clone(), reply));
-                    },
-                }
+                Self::remember(
+                    self.parents.entry(from).or_default(),
+                    proof,
+                    site,
+                    position,
+                    reply,
+                )?;
                 if let Some(&expected) = self.predecessors.last() {
                     site.check(expected, reply)?;
                     if reply != from {
@@ -630,34 +673,35 @@ impl Originals {
             },
             Op::ForwardNamedStat | Op::TerminalNamedStat => {
                 let key = position.component.as_c_str().to_owned();
-                match self.bindings.entry(from).or_default().entry(key) {
-                    Entry::Occupied(first) => {
-                        site.related = Some(first.get().0.clone());
-                        site.expected = Some(first.get().1);
-                        site.observed = Some(reply);
-                        return Err(site.stop(Reason::RepeatedBinding));
-                    },
-                    Entry::Vacant(slot) => {
-                        slot.insert((position.clone(), reply));
-                    },
-                }
+                let bindings = self
+                    .bindings
+                    .entry(from)
+                    .or_default()
+                    .entry(key)
+                    .or_default();
+                Self::remember(bindings, proof, site, position, reply)?;
                 if reply.file_type == libc::S_IFLNK {
                     return Ok(());
                 }
                 if site.operation == Op::TerminalNamedStat {
-                    site.check(selection, reply)?;
-                } else if reply.file_type != libc::S_IFDIR {
+                    return site.check(selection, reply);
+                }
+                if reply.file_type != libc::S_IFDIR {
                     site.observed = Some(reply);
                     return Err(site.stop(Reason::Changed));
-                } else if let Some((hop, parent)) = self.parents.get(&reply) {
-                    // The later name is independent evidence of the earlier
-                    // hop's predecessor, even if the next open would fail.
-                    let mut overlap = Site::new(Initial, Original, Op::ParentHeldStat, hop.index);
-                    overlap.name = Some(c"..".to_owned());
-                    overlap.original = Some(hop.clone());
-                    overlap.related = Some(position.clone());
-                    overlap.from = Some(reply);
-                    proof.join(overlap, ManifestJoinKind::OriginalParent, from, *parent)?;
+                }
+                if let Some(hops) = self.parents.get(&reply) {
+                    for (hop, parent) in hops {
+                        // The later name is independent evidence of the earlier
+                        // hop's predecessor, even if the next open would fail.
+                        let mut overlap =
+                            Site::new(Initial, Original, Op::ParentHeldStat, hop.index);
+                        overlap.name = Some(c"..".to_owned());
+                        overlap.original = Some(hop.clone());
+                        overlap.related = Some(position.clone());
+                        overlap.from = Some(reply);
+                        proof.join(overlap, ManifestJoinKind::OriginalParent, from, *parent)?;
+                    }
                 }
             },
             Op::ForwardHeldStat => {
@@ -754,9 +798,16 @@ impl Proof<'_> {
             let up = self.open(&site, cursor.as_fd(), search(c".."))?;
             site.operation = Op::ParentHeldStat;
             let parent = self.stat(&site, up.as_fd(), Call::Stat)?;
-            if let Some((hop, expected)) = records.parents.get(&child) {
-                site.original = Some(hop.clone());
-                self.join(site, ManifestJoinKind::AncestryParent, *expected, parent)?;
+            if let Some(hops) = records.parents.get(&child) {
+                for (hop, expected) in hops {
+                    site.original = Some(hop.clone());
+                    self.join(
+                        site.clone(),
+                        ManifestJoinKind::AncestryParent,
+                        *expected,
+                        parent,
+                    )?;
+                }
             }
             ancestry.push(ManifestParentRelation { child, parent });
             if parent == root || parent == child {
@@ -832,7 +883,11 @@ impl Proof<'_> {
             let mut probe = site.clone();
             probe.operation = Op::EntryNamedStat;
             probe.name = Some(name.clone());
-            if let Some((position, named)) = bindings.and_then(|b| b.get(name.as_c_str())) {
+            let mut matches = bindings
+                .and_then(|b| b.get(name.as_c_str()))
+                .into_iter()
+                .flatten();
+            if let Some((position, named)) = matches.next() {
                 probe.original = Some(position.clone());
                 probe.expected = Some(*named);
                 probe.named = Some(*named);
@@ -848,21 +903,31 @@ impl Proof<'_> {
                 other => other?,
             };
             if let Some(expected) = probe.named {
+                // The stat prepaid only the first binding. Leave that binding
+                // on the probe as context for any independent parent joins.
                 probe.check(expected, found)?;
+                for (position, named) in matches {
+                    let mut binding = probe.clone();
+                    binding.original = Some(position.clone());
+                    self.compare(&mut binding, *named, found)?;
+                }
             }
             // Even a sibling we would skip supplies a predecessor for the
             // directory it names. Reconcile it before reading another entry.
             if found.file_type == libc::S_IFDIR
-                && let Some((hop, saved_parent)) = records.parents.get(&found)
+                && let Some(hops) = records.parents.get(&found)
             {
-                probe.related = probe.original.replace(hop.clone());
+                probe.related = probe.original.take();
                 probe.named = Some(found);
-                self.join(
-                    probe,
-                    ManifestJoinKind::EntryParent,
-                    *saved_parent,
-                    relation.parent,
-                )?;
+                for (hop, saved_parent) in hops {
+                    probe.original = Some(hop.clone());
+                    self.join(
+                        probe.clone(),
+                        ManifestJoinKind::EntryParent,
+                        *saved_parent,
+                        relation.parent,
+                    )?;
+                }
             }
             if found != relation.child {
                 continue;

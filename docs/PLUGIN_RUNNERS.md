@@ -1017,21 +1017,28 @@ retains the declaration and any successful initial selection.
 
 For a regular file, the validator records each forward name and native `..`
 in order, even when a later step retraces it. It checks parent relations as
-soon as their predecessors are known. A second initial observation of the
-same name in the same held parent, or a second explicit parent observation
-from the same held child, yields `Insufficient` pending #549. Discovery and
-the independent confirmation passes have no such restriction.
+soon as their predecessors are known. During the initial walk, each successful
+repeat of an exact name in the same held parent or of `..` from the same held
+child costs one comparison against the first observation. A different type,
+device or inode yields `Contradiction` immediately, even on a discarded
+detour. On agreement, the validator keeps every position and continues with
+the usual opens and held checks.
 
 The last observed arrival at the root determines the suffix to walk from it.
 A subsequent departure through its parent can establish `Outside`. When the
 original route never visits the root, a search-only ascent from the selected
-directory checks overlapping parent observations. Reaching a native self-parent
-without reaching the root establishes a separate `Outside` witness. Only an
-ascent that reaches the root needs directory enumeration. A second ascent
+directory checks every overlapping parent observation before deciding where
+to stop. A native self-parent reached short of the root establishes a
+separate `Outside` witness. Only an ascent that reaches the root needs
+directory enumeration. A second ascent
 checks the same relations and recovers exact native names one component at
-a time. Each entry is checked against any original binding in that parent
-before filtering for the sought child. An unrelated entry that disappeared
-can be skipped while a match remains possible.
+a time. Each entry is checked against every matching original binding in
+that parent and each directory against every recorded parent hop from it
+before filtering for the sought child. Each overlapping position costs a
+separate comparison during the original walk, ascent and name recovery.
+A matching entry stat reserves its first comparison even if the stat fails.
+An unrelated entry that disappeared can be skipped while a match remains
+possible.
 
 `Confirmed` requires independent traversal from the held root and a closing
 repeat of the unchanged original selection, original walk, recovered prefix,
