@@ -1695,7 +1695,11 @@ if mode=="exit":
     stderr("exit",b"exit-fd2")
     os._exit(23)
 if mode=="terminal":
-    stderr("terminal",b"term-\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\nfd2")
+    stderr("terminal-prefix",b"term-")
+    # The host can reap us as soon as it reads the record. Send the suffix
+    # in the same small write and require no receipt after it.
+    terminal=b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\nfd2"
+    assert os.write(2,terminal)==len(terminal)
     hold()
 assert mode=="after"
 stderr("guest",b"guest-fd2\n")
@@ -2076,7 +2080,7 @@ fn named_worker_stderr_source() {
 
 #[test]
 fn steel_stderr_exit_and_terminal() {
-    for mode in ["exit", "terminal"] {
+    for (mode, phase) in [("exit", "exit"), ("terminal", "terminal-prefix")] {
         let peer = SteelPeer::new(mode);
         let mut plugin = peer.start().unwrap();
         let error = plugin
@@ -2096,7 +2100,7 @@ fn steel_stderr_exit_and_terminal() {
             assert_eq!(error.to_string(),"Steel worker CallbackRequest HostCall: serialize Steel worker frame: reserve frame encoding buffer (EncodeReserve): TryReserveError: first\nstderr: term-fd2");
             "term-fd2"
         };
-        peer.reaped(&["rooted", mode]);
+        peer.reaped(&["rooted", phase]);
         peer.check(plugin.generation(), false, &[stderr]);
         plugin.dispose_with_cleanup(false);
         peer.check(plugin.generation(), false, &[stderr]);
