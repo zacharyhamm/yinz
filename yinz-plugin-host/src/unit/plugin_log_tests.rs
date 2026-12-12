@@ -1674,7 +1674,7 @@ finish({"Eval":[]})
 if mode=="old":
     hold()
 if mode=="named-bind":
-    assert request("Call","Invoke")==["yinz-worker-bind",[name]]
+    assert request("Call","BindNamedSteelWorkerToHandler")==name
     fail(mode)
 if mode=="repl":
     for source in ("first","second"):
