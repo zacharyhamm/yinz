@@ -566,7 +566,7 @@ fn steel_headless_hooks_deliver_the_first_payload_after_async_permissions_and_re
             .unwrap()
     };
     let observed = |name: &str| {
-        harness.log.wait_until_described("the detached client's headless Scheme hook changed the tab", Duration::from_secs(20), |log| {
+        harness.log.wait_until_described("the detached client's headless Scheme hook changed the tab", rv::remaining(Duration::from_secs(20)), |log| {
             log.iter().any(|instruction| matches!(instruction, ScreenInstruction::RenameTab { tab: TabTarget::Id(_), name: bytes, .. } if bytes == name.as_bytes())).then_some(())
         }, |log| format!("{log:?}"))
     };
@@ -608,7 +608,7 @@ fn steel_native_compilation_failure_allows_healthy_entrypoints_and_imports_after
         // pane the entry declares.
         harness.log.wait_until(
             "confined compilation failure is reported",
-            Duration::from_secs(40),
+            rv::remaining(Duration::from_secs(40)),
             |log| {
                 log.iter()
                     .any(|instruction| match instruction {
@@ -659,7 +659,7 @@ fn steel_exhaustion_disposes_the_guest_and_reload_recovers_in_a_live_session() {
     harness.rendered("quota guest ready");
     // The worker's one-GiB address-space cap rejects this allocation before physical memory grows.
     harness.event(super::script_harness::release_event());
-    harness.log.wait_until("worker allocation failure is reported", Duration::from_secs(20), |log| {
+    harness.log.wait_until("worker allocation failure is reported", rv::remaining(Duration::from_secs(20)), |log| {
         log.iter().any(|instruction| matches!(instruction,
             ScreenInstruction::UpdatePluginLoadingStage(id, stage) if *id == PLUGIN && stage.is_error())).then_some(())
     });

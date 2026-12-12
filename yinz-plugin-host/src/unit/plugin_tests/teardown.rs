@@ -44,18 +44,22 @@ impl Ends {
         join_plugin_thread(self.thread);
     }
 }
+struct Outputs {
+    plugin: SenderWithContext<PluginInstruction>,
+    screen: SenderWithContext<ScreenInstruction>,
+    server: Option<Sender<(ServerInstruction, ErrorContext)>>,
+}
+
 #[must_use]
 pub(super) struct Teardown {
     pub owner: Owner,
-    plugin: SenderWithContext<PluginInstruction>,
+    outputs: Option<Outputs>,
     id: std::thread::ThreadId,
-    screen: SenderWithContext<ScreenInstruction>,
-    pub server: Option<Sender<(ServerInstruction, ErrorContext)>>,
     pty: SenderWithContext<PtyInstruction>,
     writer: SenderWithContext<PtyWriteInstruction>,
-    pub no_server: bool,
     early: AtomicBool,
     jobs: Option<SenderWithContext<BackgroundJob>>,
+    jobs_required: bool,
     log: Option<Watched<Vec<BackgroundJob>>>,
     proxy: Mutex<Option<SenderWithContext<PluginInstruction>>>,
     pub done: Option<Arc<AtomicBool>>,
@@ -68,16 +72,18 @@ impl Teardown {
         owner.life.handle("plugin", ends.thread);
         Self {
             owner,
-            plugin: ends.plugin,
+            outputs: Some(Outputs {
+                plugin: ends.plugin,
+                screen: ends.screen,
+                server: match ends.server {
+                    Server::Observed(raw) => Some(raw),
+                    Server::Sink(_) => None,
+                },
+            }),
             pty: ends.pty,
             writer: ends.writer,
             id,
-            screen: ends.screen,
-            server: match ends.server {
-                Server::Observed(raw) => Some(raw),
-                Server::Sink(_) => None,
-            },
-            no_server: ends.jobs.is_some(),
+            jobs_required: ends.jobs.is_some(),
             early: AtomicBool::default(),
             jobs: ends.jobs,
             log: None,
@@ -101,18 +107,47 @@ impl Teardown {
         *self.proxy.lock().unwrap() = Some(sender.clone());
         self.observe("proxy", h)
     }
+    pub fn server(&self) -> Sender<(ServerInstruction, ErrorContext)> {
+        self.outputs
+            .as_ref()
+            .unwrap()
+            .server
+            .clone()
+            .expect("observed server")
+    }
+    pub fn discard_server(&mut self) {
+        self.outputs.as_mut().unwrap().server = None;
+    }
     pub fn exit(&self) {
+        if let Some(outputs) = &self.outputs {
+            self.request_exit(outputs);
+        }
+    }
+    fn request_exit(&self, outputs: &Outputs) {
         if !self.early.swap(true, Ordering::Relaxed) {
-            let sent = self.plugin.send_required(PluginInstruction::Exit).is_ok();
+            let sent = outputs
+                .plugin
+                .send_required(PluginInstruction::Exit)
+                .is_ok();
             self.owner.fact(Fact::Send(self.id, "plugin", sent));
             if !sent {
                 self.owner.error("plugin disconnected")
             }
         }
     }
-    pub fn finish(mut self) {
+    pub fn finish(self) {
+        drop(self)
+    }
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
         self.owner.start(Instant::now());
-        // Both dummy receivers have already been dropped by the builders.
+        let Some(outputs) = self.outputs.take() else {
+            self.owner.error("missing shutdown endpoints");
+            return;
+        };
+        // Unused PTY channels are drained by test sinks.
         self.owner.fact(Fact::Send(
             self.id,
             "dummy pty",
@@ -123,8 +158,8 @@ impl Teardown {
             "dummy writer",
             self.writer.send_required(PtyWriteInstruction::Exit).is_ok(),
         ));
-        if !self.no_server {
-            let result = self.server.as_ref().unwrap().send_deadline(
+        if let Some(server) = &outputs.server {
+            let result = server.send_deadline(
                 (
                     ServerInstruction::KillSession,
                     yinz_runtime::errors::get_current_ctx(),
@@ -146,20 +181,21 @@ impl Teardown {
         } else {
             self.owner.mark("no server")
         }
-        self.exit();
-        let sent = self.screen.send_required(ScreenInstruction::Exit).is_ok();
+        self.request_exit(&outputs);
+        let sent = outputs
+            .screen
+            .send_required(ScreenInstruction::Exit)
+            .is_ok();
         self.owner.fact(Fact::Send(self.id, "screen", sent));
         if !sent {
             self.owner.error("screen disconnected")
         }
         let id = self.id;
-        drop(self.server);
-        drop(self.plugin);
-        drop(self.screen);
+        drop(outputs);
         if !self.owner.until(self.owner.by(6), |r| r.settled(id)) {
             self.owner.error("missing plugin join")
         }
-        if let Some(done) = self.done {
+        if let Some(done) = &self.done {
             done.store(true, Ordering::Relaxed);
             self.owner.mark("screen done")
         }
@@ -176,7 +212,12 @@ impl Teardown {
                 .iter()
                 .any(|e| matches!(e,Fact::Spawn(t,name,_) if name==role && r.joined(*t).is_some()))
         };
-        if let Some(proxy) = self.proxy.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(proxy) = self
+            .proxy
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             if !self.owner.until(self.owner.by(9), |r| joined(r, "screen")) {
                 self.owner.error("screen not joined before proxy")
             }
@@ -192,7 +233,11 @@ impl Teardown {
                 self.owner.error("missing proxy Exit")
             }
         }
-        if let Some(log) = self.log {
+        if self.jobs_required {
+            let Some(log) = &self.log else {
+                self.owner.error("missing jobs observer");
+                return;
+            };
             if self
                 .owner
                 .snapshot()
@@ -217,7 +262,7 @@ impl Teardown {
                 self.owner.error("missing jobs observer")
             }
         }
-        self.owner.finish()
+        // Owner drops next and reports only after collecting all remaining joins.
     }
 }
 fn exit_jobs(
@@ -353,17 +398,48 @@ fn teardown_preserves_independent_failures() {
     let w = t.witness();
     assert!(catch_unwind(AssertUnwindSafe(|| t.finish())).is_err());
     let r = w.snapshot();
-    assert_eq!(r.errors, ["jobs disconnected"]);
+    assert_eq!(r.errors, ["jobs disconnected", "missing jobs observer"]);
     assert!(r.disconnected);
-    // The jobs sink is connected, but its expected reader was never registered.
-    let (_sender, _rx, _screen, mut t) = owned_jobs(None, None);
-    let w = t.witness();
-    t.log = Some(Watched::new(vec![]));
-    assert!(catch_unwind(AssertUnwindSafe(|| t.finish())).is_err());
-    assert_eq!(w.snapshot().errors, ["missing jobs observer"]);
+    // A connected sink accepts Exit even when registration was omitted
+    // entirely or only the log was installed without its reader handle.
+    for log_only in [false, true] {
+        let (_sender, rx, _screen, mut t) = owned_jobs(None, None);
+        let w = t.witness();
+        if log_only {
+            t.log = Some(Watched::new(vec![]));
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| t.finish())).is_err());
+        let r = w.snapshot();
+        assert_eq!(r.errors, ["missing jobs observer"]);
+        assert!(r.disconnected && !r.has("terminal jobs Exit"));
+        assert_eq!(r.joined(r.id("plugin")), Some(true));
+        assert!(matches!(rx.try_recv(), Ok((BackgroundJob::Exit, _))));
+    }
     super::batching::submission_failure(false);
 }
 #[test]
 fn teardown_preserves_unrelated_unwind() {
-    super::batching::submission_failure(true)
+    super::batching::submission_failure(true);
+
+    // Fail before a wrapper is constructed or finish can be requested.
+    let (_sender, rx, screen, t) = owned_jobs(None, None);
+    let w = t.witness();
+    let panic = catch_unwind(AssertUnwindSafe(move || {
+        let mut teardown = t;
+        let log = Watched::new(vec![]);
+        teardown.jobs(&log, log_until_disconnect(&log, rx));
+        teardown.observe(
+            "screen",
+            log_until_disconnect(&Watched::new(vec![]), screen),
+        );
+        std::panic::panic_any("early setup assertion")
+    }))
+    .unwrap_err();
+    assert_eq!(*panic.downcast::<&str>().unwrap(), "early setup assertion");
+    let r = w.snapshot();
+    r.clean();
+    assert!(r.has("terminal jobs Exit"));
+    for role in ["plugin", "jobs", "screen"] {
+        assert_eq!(r.joined(r.id(role)), Some(true));
+    }
 }

@@ -66,7 +66,7 @@ fn update_readiness_waits_for_queued_loads_and_reports_failure_to_every_waiter()
     assert!(readiness.poll(&test.bridge));
     for receiver in [receiver, repeated] {
         assert!(receiver
-            .recv()
+            .recv_timeout(rv::default_timeout())
             .unwrap()
             .unwrap_err()
             .contains("startup failed"));
@@ -86,7 +86,10 @@ fn update_readiness_acknowledges_success_without_waiting_for_recurring_jobs() {
     assert!(!readiness.poll(&test.bridge));
     test.bridge.loading_plugins.clear();
     assert!(readiness.poll(&test.bridge));
-    assert_eq!(receiver.recv().unwrap(), Ok(()));
+    assert_eq!(
+        receiver.recv_timeout(rv::default_timeout()).unwrap(),
+        Ok(())
+    );
 }
 
 #[test]
@@ -108,7 +111,7 @@ fn update_readiness_retry_retains_permission_obligation_then_accepts_repaired_lo
             "permission repair must not wait for the load it blocks"
         );
         assert!(receiver
-            .recv()
+            .recv_timeout(rv::default_timeout())
             .unwrap()
             .unwrap_err()
             .contains("requires permissions"));
@@ -128,7 +131,10 @@ fn update_readiness_retry_retains_permission_obligation_then_accepts_repaired_lo
     assert!(!readiness.poll(&test.bridge));
     test.bridge.loading_plugins.clear();
     assert!(readiness.poll(&test.bridge));
-    assert_eq!(receiver.recv().unwrap(), Ok(()));
+    assert_eq!(
+        receiver.recv_timeout(rv::default_timeout()).unwrap(),
+        Ok(())
+    );
 }
 
 thread_local! {
@@ -150,10 +156,8 @@ fn project_resolver_spawn_failure_replies_for_every_requested_project() {
     result.expect("thread creation failure must not panic the plugin host");
 
     let receiver = test.receiver::<ScreenInstruction>();
-    let ScreenInstruction::AgentEventProjects(version, projects) = receiver
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap()
-        .0
+    let ScreenInstruction::AgentEventProjects(version, projects) =
+        receiver.recv_timeout(rv::default_timeout()).unwrap().0
     else {
         panic!("missing project resolution response");
     };
@@ -173,7 +177,7 @@ fn project_resolver_spawn_failure_replies_for_every_requested_project() {
 
     test.bridge.resolve_agent_event_projects(18, vec![], vec![]);
     assert!(matches!(
-        receiver.recv_timeout(yinz_test_support::default_timeout()).unwrap().0,
+        receiver.recv_timeout(rv::default_timeout()).unwrap().0,
         ScreenInstruction::AgentEventProjects(18, projects) if projects.is_empty()
     ));
 }
@@ -243,9 +247,7 @@ impl TestBridge {
                 gate.recv_timeout(yinz_test_support::default_timeout())
                     .unwrap();
             });
-        started
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        started.recv_timeout(rv::default_timeout()).unwrap();
         release
     }
 
@@ -371,9 +373,7 @@ impl TestBridge {
             .execute_for_plugin(plugin_id, move |_, _, _| {
                 send.send(()).unwrap();
             });
-        receive
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        receive.recv_timeout(rv::default_timeout()).unwrap();
     }
 
     fn owner(&mut self) -> &mut rv::Owner {
@@ -383,6 +383,7 @@ impl TestBridge {
         self.collection.owner.as_ref().unwrap().witness.clone()
     }
     fn new() -> Self {
+        let owner = rv::Owner::new();
         let (to_pty, receive_pty) = channels::unbounded();
         let (to_screen, receive_screen) = channels::unbounded();
         let (to_plugin, receive_plugin) = channels::unbounded();
@@ -407,7 +408,6 @@ impl TestBridge {
         let data_dir = tempdir().unwrap();
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data_dir.path()).unwrap();
         let data_access = Arc::new(DataAccess::sqlite(data_dir.path()));
-        let owner = rv::Owner::new();
         let scope = owner.scope();
         let bridge = PluginBridge::new(
             senders,
@@ -472,7 +472,9 @@ impl TestBridge {
             ],
             _dirs: vec![data_dir],
         };
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        started
+            .recv_timeout(rv::remaining(Duration::from_secs(5)))
+            .unwrap();
         test
     }
 }
@@ -601,9 +603,7 @@ fn unloading_a_plugin_does_not_block_pipe_completion_on_an_unrelated_data_operat
             )
             .unwrap();
     });
-    blocked
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
+    blocked.recv_timeout(rv::default_timeout()).unwrap();
     test.bridge.unload_plugin(plugin).unwrap();
     let acknowledgements = test.pipe_acknowledgements();
     release.send(()).unwrap();
@@ -616,7 +616,7 @@ fn unloading_a_plugin_does_not_block_pipe_completion_on_an_unrelated_data_operat
     loop {
         let (instruction, _) = test
             .receiver::<PluginInstruction>()
-            .recv_timeout(yinz_test_support::default_timeout())
+            .recv_timeout(rv::default_timeout())
             .unwrap();
         if matches!(instruction, PluginInstruction::ReleasePluginInstancePipes(id, _) if id == plugin)
         {
@@ -1289,9 +1289,7 @@ fn detached_cached_cli_pipe(loading: bool, unload: bool) {
                 gate.recv_timeout(yinz_test_support::default_timeout())
                     .unwrap();
             });
-        started
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        started.recv_timeout(rv::default_timeout()).unwrap();
         assert_eq!(
             test.bridge
                 .load_plugin(
@@ -1990,9 +1988,7 @@ fn steel_host_folder_changes_report_only_the_active_parent_cwd() {
     let instructions = test.receiver::<PluginInstruction>();
     let pty = test.receiver::<yinz_bus::pty::PtyInstruction>();
     let worker_generation = loop {
-        let (instruction, _) = instructions
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
         if let PluginInstruction::PluginReply(_, _, generation, Event::Timer(_), _) = instruction {
             break generation;
         }
@@ -2066,9 +2062,7 @@ fn steel_host_folder_changes_report_only_the_active_parent_cwd() {
     test.bridge
         .plugin_executor
         .execute_for_plugin(id, move |_, _, _| {
-            blocked
-                .recv_timeout(yinz_test_support::default_timeout())
-                .unwrap();
+            blocked.recv_timeout(rv::default_timeout()).unwrap();
         });
     for generation in [worker_generation, parent_generation] {
         test.bridge
@@ -2178,9 +2172,7 @@ fn attaching_during_startup_keeps_the_queued_plugin_instance() {
         });
     test.bridge.add_client(client).unwrap();
     release.send(()).unwrap();
-    let original = original
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
+    let original = original.recv_timeout(rv::default_timeout()).unwrap();
     test.settle(id);
     let attached = test
         .bridge
@@ -2485,9 +2477,7 @@ fn steel_tagged_output_batch_renders_once_per_client_and_replays_cached_identiti
         .unwrap();
     let instructions = test.receiver::<PluginInstruction>();
     loop {
-        let (instruction, _) = instructions
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
         if matches!(instruction, PluginInstruction::ApplyCachedEvents { .. }) {
             break;
         }
@@ -2683,9 +2673,7 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
             gate.recv_timeout(yinz_test_support::default_timeout())
                 .unwrap();
         });
-    started
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
+    started.recv_timeout(rv::default_timeout()).unwrap();
     test.bridge.remove_client(owner);
     if cached {
         test.bridge.cache_plugin_events(id);
@@ -3027,7 +3015,7 @@ fn shutting_down_cancels_a_plugin_that_is_still_loading() {
         .insert((crate::PluginId::new(7), run_plugin()));
 
     test.bridge
-        .cleanup(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        .cleanup(std::time::Instant::now() + rv::remaining(std::time::Duration::from_secs(1)));
 
     assert_eq!(
         cancellation_marks(&test.bridge),
@@ -3046,7 +3034,7 @@ fn shutting_down_after_screen_exit_cancels_a_plugin_that_is_still_loading() {
         .insert((crate::PluginId::new(7), run_plugin()));
 
     test.bridge
-        .cleanup(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        .cleanup(std::time::Instant::now() + rv::remaining(std::time::Duration::from_secs(1)));
 
     assert_eq!(cancellation_marks(&test.bridge), vec![PluginId::new(7)]);
     assert!(test.bridge.loading_plugins.is_empty());
@@ -3100,7 +3088,9 @@ impl FileEvents {
 
     fn wait(&self, what: &str, predicate: impl Fn() -> bool) {
         self.changes
-            .wait_until(what, Duration::from_secs(30), |_| predicate().then_some(()));
+            .wait_until(what, rv::remaining(Duration::from_secs(30)), |_| {
+                predicate().then_some(())
+            });
     }
 }
 
@@ -3191,9 +3181,11 @@ impl TestBridge {
             false,
             move |_, _, _| *observed.lock() = true,
         );
-        done.wait_until("executor completion", Duration::from_secs(30), |done| {
-            done.then_some(())
-        });
+        done.wait_until(
+            "executor completion",
+            rv::remaining(Duration::from_secs(30)),
+            |done| done.then_some(()),
+        );
     }
 
     fn finish_reload(&mut self, plugin_id: PluginId) {
@@ -3208,7 +3200,7 @@ impl TestBridge {
 
     fn finish_failed_reload(&mut self, plugin: PluginId) {
         let instructions = self.receiver::<PluginInstruction>();
-        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        let deadline = std::time::Instant::now() + rv::default_timeout();
         loop {
             let (instruction, _) = instructions
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
@@ -3274,10 +3266,11 @@ fn temporary_data_lasts_through_before_close_and_cache_survives_shutdown() {
             std::fs::read_to_string(cache.join("saved")).unwrap(),
             "saved by BeforeClose"
         );
-        test.bridge.cleanup(Instant::now() + Duration::from_secs(1));
+        test.bridge
+            .cleanup(Instant::now() + rv::remaining(Duration::from_secs(1)));
         events.wait("final plugin scratch cleanup", || !two_path.exists());
         test.bridge
-            .wait_for_cleanup(Instant::now() + Duration::from_secs(1));
+            .wait_for_cleanup(Instant::now() + rv::remaining(Duration::from_secs(1)));
         assert!(!root.exists());
         assert!(cache.join("saved").exists());
     }
@@ -3366,7 +3359,7 @@ fn overlapping_reloads_retain_data_until_success_failure_or_unload() {
         let response = loop {
             if let ScreenInstruction::PaneTabs { response, .. } = test
                 .receiver::<ScreenInstruction>()
-                .recv_timeout(yinz_test_support::default_timeout())
+                .recv_timeout(rv::default_timeout())
                 .unwrap()
                 .0
             {
@@ -3398,7 +3391,7 @@ fn overlapping_reloads_retain_data_until_success_failure_or_unload() {
         response.send(Ok(None)).unwrap();
         finished.wait_until(
             "overlapping reload completion",
-            yinz_test_support::default_timeout(),
+            rv::default_timeout(),
             |done| done.then_some(()),
         );
         let mut failed = false;
@@ -4226,9 +4219,7 @@ fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
         test.load(context).unwrap();
         let instructions = test.receiver::<PluginInstruction>();
         let worker_generation = loop {
-            let (instruction, _) = instructions
-                .recv_timeout(yinz_test_support::default_timeout())
-                .unwrap();
+            let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
             if let PluginInstruction::PluginReply(_, _, generation, Event::Timer(_), _) =
                 instruction
             {
@@ -4291,9 +4282,7 @@ fn failed_reload_preparation_cleans_up_instances_and_workers_before_recovery() {
         test.bridge.reload_plugin_with_id(plugin).unwrap();
         // Repository preparation runs outside the executor, so wait for its completion message.
         loop {
-            let (instruction, _) = instructions
-                .recv_timeout(yinz_test_support::default_timeout())
-                .unwrap();
+            let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
             if matches!(instruction, PluginInstruction::ApplyCachedEvents { load_id, .. } if test.bridge.load_is_current(plugin, load_id))
             {
                 break;
@@ -4332,7 +4321,8 @@ fn departing_client_releases_its_data_while_another_client_stays() {
     test.bridge.remove_client(ClientId::new(1));
     events.wait("departing client scratch cleanup", || !one_path.exists());
     assert!(two_path.exists());
-    test.bridge.cleanup(Instant::now() + Duration::from_secs(1));
+    test.bridge
+        .cleanup(Instant::now() + rv::remaining(Duration::from_secs(1)));
     events.wait("remaining client scratch cleanup", || !two_path.exists());
 }
 
@@ -4373,9 +4363,11 @@ fn outstanding_work_keeps_data_alive_after_host_drop() {
                 );
             },
         );
-        started.wait_until("work to start", Duration::from_secs(30), |started| {
-            started.then_some(())
-        });
+        started.wait_until(
+            "work to start",
+            rv::remaining(Duration::from_secs(30)),
+            |started| started.then_some(()),
+        );
         let deadline = Instant::now();
         test.bridge.cleanup(deadline);
         test.bridge.wait_for_cleanup(deadline);
@@ -4406,9 +4398,7 @@ fn steel_workers_release_their_shared_temporary_data_after_unload() {
     test.load(context).unwrap();
     let instructions = test.receiver::<PluginInstruction>();
     loop {
-        let (instruction, _) = instructions
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
         if matches!(
             instruction,
             PluginInstruction::PluginReply(_, _, _, Event::Timer(_), _)
@@ -4450,9 +4440,11 @@ fn assert_unload_cancels_queued_reload(failed: bool) {
             });
         },
     );
-    started.wait_until("executor to start", Duration::from_secs(30), |started| {
-        started.then_some(())
-    });
+    started.wait_until(
+        "executor to start",
+        rv::remaining(Duration::from_secs(30)),
+        |started| started.then_some(()),
+    );
     test.bridge.reload_plugin_with_id(PluginId::new(1)).unwrap();
     test.bridge.add_client(ClientId::new(2)).unwrap();
     test.bridge.unload_plugin(PluginId::new(1)).unwrap();
@@ -4472,7 +4464,7 @@ fn assert_unload_cancels_queued_reload(failed: bool) {
     *release.lock() = true;
     done.wait_until(
         "queued reload completion",
-        Duration::from_secs(30),
+        rv::remaining(Duration::from_secs(30)),
         |done| done.then_some(()),
     );
     events.wait("unloaded instance cleanup", || !path.exists());
@@ -4540,9 +4532,11 @@ fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
             });
         },
     );
-    started.wait_until("executor to start", Duration::from_secs(30), |started| {
-        started.then_some(())
-    });
+    started.wait_until(
+        "executor to start",
+        rv::remaining(Duration::from_secs(30)),
+        |started| started.then_some(()),
+    );
     test.bridge.remove_client(ClientId::new(1));
     test.bridge.add_client(ClientId::new(1)).unwrap();
     let done = yinz_test_support::Watched::new(false);
@@ -4554,9 +4548,11 @@ fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
         move |_, _, _| *observed.lock() = true,
     );
     *release.lock() = true;
-    done.wait_until("client cleanup", Duration::from_secs(30), |done| {
-        done.then_some(())
-    });
+    done.wait_until(
+        "client cleanup",
+        rv::remaining(Duration::from_secs(30)),
+        |done| done.then_some(()),
+    );
     assert!(
         !path.exists(),
         "the cancelled instance released its scratch directory"
@@ -5379,7 +5375,7 @@ fn poisoned_plugin_teardown_releases_resources_without_calling_guest_cleanup() {
         .is_err());
 
         test.bridge.unload_plugin(plugin).unwrap();
-        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        let deadline = Instant::now() + rv::default_timeout();
         loop {
             let (instruction, _) = test
                 .receiver::<PluginInstruction>()
@@ -5432,10 +5428,7 @@ fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
                 generation,
                 event @ Event::Timer(_),
                 reply,
-            ) = instructions
-                .recv_timeout(yinz_test_support::default_timeout())
-                .unwrap()
-                .0
+            ) = instructions.recv_timeout(rv::default_timeout()).unwrap().0
             {
                 break (generation, event, reply);
             }
@@ -5470,9 +5463,7 @@ fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
                 done.send(()).unwrap();
             });
         release.send(()).unwrap();
-        finished
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        finished.recv_timeout(rv::default_timeout()).unwrap();
         assert!(test
             .receiver::<ScreenInstruction>()
             .try_iter()
@@ -6537,7 +6528,7 @@ fn permission_callbacks_wait_for_cache_persistence() {
         lock.lock().unwrap();
         locked.send(()).unwrap();
         // A cache lock can outlast a synchronous host query's one-second deadline.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + rv::remaining(std::time::Duration::from_secs(2));
         let mut callback_before_save = false;
         while let Ok((instruction, _)) = screen.recv_deadline(deadline) {
             if matches!(instruction, ScreenInstruction::PluginBytes(_)) {
@@ -6548,9 +6539,7 @@ fn permission_callbacks_wait_for_cache_persistence() {
         lock.unlock().unwrap();
         callback_before_save
     });
-    ready
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
+    ready.recv_timeout(rv::default_timeout()).unwrap();
     test.bridge
         .answer_permissions(token, PermissionStatus::Granted, Some(cache), shutdown)
         .unwrap();
@@ -7584,7 +7573,7 @@ fn picker_ownership_busy_clients_and_startup_cancellation() {
         )
         .unwrap();
     assert!(
-        matches!(test.receiver::<ScreenInstruction>().recv().unwrap().0, ScreenInstruction::RetirePicker { finder: id, pane: Some(_), client } if id == finder && client == first)
+        matches!(test.receiver::<ScreenInstruction>().recv_timeout(rv::default_timeout()).unwrap().0, ScreenInstruction::RetirePicker { finder: id, pane: Some(_), client } if id == finder && client == first)
     );
     assert!(test
         .bridge
@@ -8460,7 +8449,11 @@ fn a_client_attaching_before_the_declaration_is_read_gets_the_declared_surface()
             *observed.lock() = Some(result.is_ok());
         },
     );
-    let loaded = done.wait_until("the first load", Duration::from_secs(30), |done| *done);
+    let loaded = done.wait_until(
+        "the first load",
+        rv::remaining(Duration::from_secs(30)),
+        |done| *done,
+    );
     assert!(loaded, "the first load succeeds");
     let map = test.bridge.plugin_map.lock().unwrap();
     for client in [first, second] {
@@ -8640,7 +8633,7 @@ fn a_client_attaching_during_a_reload_leaves_the_reloads_failure_current() {
     release.send(()).unwrap();
 
     let plugins = test.receiver::<PluginInstruction>();
-    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let deadline = std::time::Instant::now() + rv::default_timeout();
     let (load_id, generation, instance_id, error) = loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match plugins
@@ -8711,7 +8704,9 @@ fn pane_preparation_publishes_before_a_newer_reload_or_retirement() {
         // A rendezvous send parks the older preparation at publication, without taking its message.
         let mut select = channels::Select::new();
         select.recv(&screen);
-        select.ready_timeout(Duration::from_secs(10)).unwrap();
+        select
+            .ready_timeout(rv::remaining(Duration::from_secs(10)))
+            .unwrap();
         drop(select);
         let publication_holds_ledger = panes.try_lock().is_err();
         let newer_panes = panes.clone();
@@ -8725,8 +8720,14 @@ fn pane_preparation_publishes_before_a_newer_reload_or_retirement() {
                 assert!(newer.declare_pane(&senders).unwrap());
             }
         });
-        let added = screen.recv_timeout(Duration::from_secs(10)).unwrap().0;
-        let removed = screen.recv_timeout(Duration::from_secs(10)).unwrap().0;
+        let added = screen
+            .recv_timeout(rv::remaining(Duration::from_secs(10)))
+            .unwrap()
+            .0;
+        let removed = screen
+            .recv_timeout(rv::remaining(Duration::from_secs(10)))
+            .unwrap()
+            .0;
         assert!(first.join().unwrap());
         second.join().unwrap();
         assert!(
@@ -8777,8 +8778,7 @@ impl HeldGuest {
             }
             drop(guard);
         });
-        held.recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        held.recv_timeout(rv::default_timeout()).unwrap();
         Self {
             release,
             outlasted,
@@ -9422,7 +9422,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     let next_call = |test: &TestBridge| loop {
         let (instruction, _) = test
             .receiver::<PluginInstruction>()
-            .recv_timeout(yinz_test_support::default_timeout())
+            .recv_timeout(rv::default_timeout())
             .unwrap();
         if let PluginInstruction::Web(yinz_bus::web::WebInstruction::AgentView(call)) = instruction
         {
@@ -9432,7 +9432,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     let next_snapshot = |test: &TestBridge| loop {
         let (instruction, _) = test
             .receiver::<ScreenInstruction>()
-            .recv_timeout(yinz_test_support::default_timeout())
+            .recv_timeout(rv::default_timeout())
             .unwrap();
         if let ScreenInstruction::WebLiveAgents { reply } = instruction {
             break reply;
@@ -9442,7 +9442,7 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
         loop {
             let (instruction, _) = test
                 .receiver::<PluginInstruction>()
-                .recv_timeout(yinz_test_support::default_timeout())
+                .recv_timeout(rv::default_timeout())
                 .unwrap();
             let (id, client, generation, event, reply) = match instruction {
                 PluginInstruction::PluginEvent(id, client, generation, event) => {
@@ -9511,7 +9511,8 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     assert_eq!(call.generation, Some(replacement));
     release.send(vec![tagged.clone()]).unwrap();
     yinz_bus::global_async_runtime::get_tokio_runtime()
-        .block_on(job)
+        .block_on(async { tokio::time::timeout(rv::default_timeout(), job).await })
+        .expect("native web reply before teardown")
         .unwrap();
     deliver(&mut test, Some("held-generation"));
     assert!(
@@ -9532,7 +9533,8 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     .unwrap();
     next_snapshot(&test).send(vec![tagged.clone()]).unwrap();
     yinz_bus::global_async_runtime::get_tokio_runtime()
-        .block_on(job)
+        .block_on(async { tokio::time::timeout(rv::default_timeout(), job).await })
+        .expect("native web reply before teardown")
         .unwrap();
     deliver(&mut test, None);
     let yinz_types::web::WebReply::Response(response) = new.try_recv().unwrap() else {
@@ -9965,11 +9967,9 @@ fn web_startup_peer_generic_failure_cleanup_and_survivor_requirement() {
                 }));
                 *result.lock() = Some(loader.start_plugin());
             });
-        done.wait_until(
-            "peer batch completed",
-            yinz_test_support::default_timeout(),
-            |v| v.as_ref().map(|_| ()),
-        );
+        done.wait_until("peer batch completed", rv::default_timeout(), |v| {
+            v.as_ref().map(|_| ())
+        });
         let result = done.lock().take().unwrap();
         if pre_registration && lose_primary {
             assert!(result
@@ -10198,9 +10198,7 @@ fn permission_web_admit(test: &mut TestBridge, id: PluginId, client: ClientId) -
     let (shutdown, _) = tokio::sync::mpsc::channel(1);
     let receiver = test.receiver::<PluginInstruction>();
     loop {
-        let (instruction, _) = receiver
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let (instruction, _) = receiver.recv_timeout(rv::default_timeout()).unwrap();
         match instruction {
             PluginInstruction::RequestPermissions {
                 plugin_id,
@@ -10280,7 +10278,7 @@ fn permission_web_completion(test: &mut TestBridge, id: PluginId, client: Client
         }
         let (instruction, _) = test
             .receiver::<PluginInstruction>()
-            .recv_timeout(yinz_test_support::default_timeout())
+            .recv_timeout(rv::default_timeout())
             .unwrap();
         match instruction {
             PluginInstruction::PluginTick(plugin, _, generation) => {
@@ -10501,9 +10499,7 @@ fn web_startup_permission_peer_worker_uses_parent_and_cached_grant_stays_ready()
         .unwrap();
     let instructions = test.receiver::<PluginInstruction>();
     let worker_generation = loop {
-        let (instruction, _) = instructions
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
         match instruction {
             PluginInstruction::PluginTick(plugin, _, generation) => {
                 test.bridge
@@ -10523,9 +10519,7 @@ fn web_startup_permission_peer_worker_uses_parent_and_cached_grant_stays_ready()
     permission_web_send(&mut test, id, ClientId::new(2));
     test.wait_for_executor(id);
     loop {
-        let (instruction, _) = instructions
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let (instruction, _) = instructions.recv_timeout(rv::default_timeout()).unwrap();
         if let PluginInstruction::RequestPermissions {
             plugin_id,
             instance_id,
@@ -10698,8 +10692,7 @@ fn attachment_generation_shared_render_starts_empty_and_keeps_deferred_prints_an
                 send.send(render_plugin_for_clients(plugin, &mut running, &[actor]).unwrap())
                     .unwrap();
             });
-        recv.recv_timeout(yinz_test_support::default_timeout())
-            .unwrap()
+        recv.recv_timeout(rv::default_timeout()).unwrap()
     };
     let cursor = |test: &TestBridge| {
         test.receiver::<ScreenInstruction>()

@@ -102,7 +102,7 @@ impl Harness {
             None,
         );
         let server_log = Watched::new(vec![]);
-        let server_logger = log_until_disconnect(&server_log, server_receiver);
+        teardown.observe("server", log_until_disconnect(&server_log, server_receiver));
         let log = Watched::new(vec![]);
         let logger = match status {
             Some(status) => permissions_and_log_until_disconnect(
@@ -118,9 +118,8 @@ impl Harness {
             ),
             None => log_until_disconnect(&log, receiver),
         };
-        sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
         teardown.observe("screen", logger);
-        teardown.observe("server", server_logger);
+        sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
         // Callers may write imported dependencies before starting the load.
         Self {
             sender,
@@ -174,7 +173,7 @@ impl Harness {
     }
 
     pub(super) fn rendered(&self, text: &str) -> String {
-        render_within(&self.log, text, rv::remaining(default_timeout()))
+        render_within(&self.log, text, default_timeout())
     }
 
     pub(super) fn finish(mut self) -> Vec<ScreenInstruction> {
@@ -203,10 +202,8 @@ impl Drop for Harness {
 
 impl Harness {
     pub(super) fn permission_requests(&self, count: usize) -> Vec<Vec<PermissionType>> {
-        self.log.wait_until(
-            "the next permission prompt",
-            rv::remaining(default_timeout()),
-            |log| {
+        self.log
+            .wait_until("the next permission prompt", default_timeout(), |log| {
                 let requests: Vec<_> = log
                     .iter()
                     .filter_map(|instruction| match instruction {
@@ -217,8 +214,7 @@ impl Harness {
                     })
                     .collect();
                 (requests.len() >= count).then_some(requests)
-            },
-        )
+            })
     }
 
     pub(super) fn answer_permissions(

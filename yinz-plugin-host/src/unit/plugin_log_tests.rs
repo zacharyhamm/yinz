@@ -3,7 +3,7 @@ use crate::background_worker::Workers;
 use crate::reply_verifier as rv;
 use crate::steel::SteelPlugin;
 use crate::test_env::test_env;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use yinz_test_support::Watched;
 use yinz_types::data::CommandType as Cmd;
 use yinz_types::input::git_plugin::GitPlugin;
@@ -202,12 +202,12 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
         worker_env.plugin_config = env.plugin_config.clone();
         worker_env.plugin_cwd = env.plugin_cwd.clone();
         worker_env.resolved_source_path = env.resolved_source_path.clone();
-        let owner = rv::Owner::new();
-        let w = owner.witness.clone();
+        let task = Task::new();
+        let w = task.owner.witness.clone();
         w.watch(&[Cmd::GetPluginIds]);
         let instance = worker_env.instance_id;
-        let workers = Workers::new(0);
-        let scope = owner.scope();
+        let workers = &task.workers;
+        let scope = task.owner.scope();
         workers
             .spawn("task".into(), &source, &path, worker_env, None)
             .unwrap();
@@ -220,7 +220,7 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
         let _plugin = SteelPlugin::new(&source, &path, env, Default::default()).unwrap();
         capture.0.wait_until_described(
             "worker log",
-            std::time::Duration::from_secs(20),
+            rv::remaining(std::time::Duration::from_secs(20)),
             |lines| {
                 lines
                     .iter()
@@ -235,7 +235,7 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
         );
         capture.0.wait_until_described(
             "worker failure diagnostics",
-            std::time::Duration::from_secs(20),
+            rv::remaining(std::time::Duration::from_secs(20)),
             |lines| {
                 [
                     "Plugin worker task failed",
@@ -252,7 +252,7 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
             },
             |lines| format!("{lines:#?}"),
         );
-        stop_task(owner, workers);
+        drop(task);
         let r = w.snapshot();
         r.clean();
         let o = r.one(Cmd::GetPluginIds, "Job");
@@ -404,15 +404,45 @@ fn file_alias_fallback_logs_match_through_cli_and_host() {
     }
 }
 
-fn stop_task(mut owner: rv::Owner, workers: Workers) {
-    owner.start(std::time::Instant::now());
-    owner
-        .life
-        .handle("stop", std::thread::spawn(move || workers.stop()));
-    owner.finish()
+// Register the stopper before spawning the task. Field order closes the
+// only release sender before Owner collects both joins, even during unwind.
+struct Task {
+    _release: crossbeam::channel::Sender<()>,
+    owner: rv::Owner,
+    workers: Arc<Workers>,
+}
+
+impl Task {
+    fn new() -> Self {
+        let owner = rv::Owner::new();
+        let workers = Arc::new(Workers::new(0));
+        let registry = workers.clone();
+        let (release, wait) = crossbeam::channel::bounded(1);
+        owner.life.handle(
+            "stop",
+            std::thread::spawn(move || {
+                let _ = wait.recv();
+                registry.stop();
+            }),
+        );
+        Self {
+            _release: release,
+            owner,
+            workers,
+        }
+    }
 }
 #[test]
 fn reply_verification_standalone_both_faults() {
+    standalone(&rv::BOTH, false);
+}
+
+#[test]
+fn standalone_unwind_collects_live_task_and_mismatch() {
+    standalone(&[rv::Fault::Model], true);
+}
+
+fn standalone(faults: &[rv::Fault], unwind: bool) {
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("task.scm");
@@ -422,7 +452,7 @@ fn reply_verification_standalone_both_faults() {
  (when (and (= (hash-ref ids "plugin_id") 1) (= (hash-ref ids "client_id") 1))
   (yinz-post-plugin "standalone" "checked")))))"#;
     std::fs::write(&path, source).unwrap();
-    for f in rv::BOTH {
+    for &f in faults {
         let mut env = test_env();
         env.plugin_config.path = path.clone();
         env.resolved_source_path = Some(path.clone());
@@ -430,15 +460,15 @@ fn reply_verification_standalone_both_faults() {
         let instance = env.instance_id;
         let (tx, rx) = unbounded();
         env.senders.to_plugin = Some(SenderWithContext::new(tx));
-        let workers = std::sync::Arc::new(Workers::new(0));
+        let mut task = Task::new();
+        let workers = &task.workers;
         env.workers = Some(workers.clone());
-        let owner = rv::Owner::new();
-        let w = owner.witness.clone();
+        let w = task.owner.witness.clone();
         w.inject(f, Cmd::GetPluginIds, |o| {
             o.at("Job") && o.role == "worker:task"
         });
         {
-            let _scope = owner.scope();
+            let _scope = task.owner.scope();
             workers
                 .spawn("task".into(), source, &path, env, None)
                 .unwrap();
@@ -454,13 +484,36 @@ fn reply_verification_standalone_both_faults() {
                     if *p == crate::PluginId::new(1) && *c == client && n == "standalone" && b == "checked"
             )
         };
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        if unwind {
+            let prior = task
+                .owner
+                .wait(|r| r.first.is_some() && !r.checked.is_empty());
+            let worker = prior.id("worker:task");
+            assert_eq!(prior.joined(worker), None);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _task = task;
+                std::panic::panic_any("unrelated task assertion")
+            }))
+            .unwrap_err();
+            assert_eq!(
+                *panic.downcast::<&str>().unwrap(),
+                "unrelated task assertion"
+            );
+            let r = w.snapshot();
+            r.completed();
+            assert_eq!(r.first, prior.first);
+            assert_eq!(r.joined(worker), Some(true));
+            assert_eq!(r.joined(r.id("stop")), Some(true));
+            assert!(r
+                .events
+                .iter()
+                .any(|e| matches!(e, rv::Event::Send(t, "worker exit", true) if *t == worker)));
+            continue;
+        }
+        let end = std::time::Instant::now() + rv::remaining(std::time::Duration::from_secs(10));
         while !marker(&rx.recv_deadline(end).unwrap().0) {}
-        owner
-            .life
-            .handle("stop", std::thread::spawn(move || workers.stop()));
         let panic =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.finish())).unwrap_err();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task))).unwrap_err();
         let r = w.snapshot();
         r.completed();
         let o = r.fault(f, panic);

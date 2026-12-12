@@ -268,15 +268,19 @@ fn steel_reload_disposes_host_watches_and_rejects_their_queued_deliveries() {
     });
     harness.owned().proxy(&to_proxy, proxy);
     harness.load();
-    let old = replies.wait_until("old host watch reply", Duration::from_secs(20), |events| {
-        events.first().cloned()
-    });
+    let old = replies.wait_until(
+        "old host watch reply",
+        rv::remaining(Duration::from_secs(20)),
+        |events| events.first().cloned(),
+    );
     harness.rendered("old changes=0 fences=0");
     std::fs::write(&harness.path, source.replace("\"old\"", "\"new\"")).unwrap();
     harness.reload();
-    let current = replies.wait_until("new host watch reply", Duration::from_secs(20), |events| {
-        events.get(1).cloned()
-    });
+    let current = replies.wait_until(
+        "new host watch reply",
+        rv::remaining(Duration::from_secs(20)),
+        |events| events.get(1).cloned(),
+    );
     harness.rendered("new changes=0 fences=0");
     match (&old, &current) {
         (

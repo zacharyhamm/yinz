@@ -347,6 +347,7 @@ pub(crate) enum Event {
     Unconfirmed(ThreadId),
     Joined(ThreadId, bool, Instant),
     Expired(ThreadId),
+    Released(ThreadId, Instant),
 }
 enum Message {
     Fact(Event),
@@ -680,12 +681,19 @@ pub(crate) fn reap(audit: Audit) {
 // Each nextest test has its own test thread. Successive fixtures on that
 // thread share the same outer bound. Keep a reserve for final reporting.
 thread_local! {
-    static TEST_END: Instant = Instant::now() + Duration::from_secs(57);
+    static TEST_END: std::cell::OnceCell<Instant> = const { std::cell::OnceCell::new() };
 }
 pub(crate) fn remaining(limit: Duration) -> Duration {
     TEST_END.with(|end| {
-        limit.min((*end - Duration::from_secs(12)).saturating_duration_since(Instant::now()))
+        // Shared wait helpers are also used by legacy fixtures without an owner.
+        end.get().map_or(limit, |end| {
+            limit.min((*end - Duration::from_secs(12)).saturating_duration_since(Instant::now()))
+        })
     })
+}
+
+pub(crate) fn default_timeout() -> Duration {
+    remaining(yinz_test_support::default_timeout())
 }
 
 #[must_use]
@@ -707,7 +715,8 @@ pub(crate) struct Owner {
 }
 impl Owner {
     pub fn new() -> Self {
-        let deadline = TEST_END.with(|end| *end);
+        let deadline =
+            TEST_END.with(|end| *end.get_or_init(|| Instant::now() + Duration::from_secs(57)));
         let (tx, messages) = unbounded();
         let (signal, wake) = bounded(1);
         let life = Life {
@@ -960,7 +969,15 @@ impl Owner {
             }
         }
     }
-    pub fn finish(mut self) {
+    pub fn finish(self) {
+        drop(self)
+    }
+}
+
+// The owner is the last line of defense for raw executor fixtures and setup
+// failures. Enclosing guards initiate shutdown before this field is dropped.
+impl Drop for Owner {
+    fn drop(&mut self) {
         if self.producer.is_some() {
             self.drain()
         }
@@ -1018,7 +1035,7 @@ impl Owner {
         if thread::panicking() {
             return;
         }
-        if let Some((_, p)) = self.panics.into_iter().next() {
+        if let Some((_, p)) = std::mem::take(&mut self.panics).into_iter().next() {
             resume_unwind(p)
         }
         if let Some(f) = failure {
@@ -1049,7 +1066,8 @@ impl Gate {
         if self.release.recv_deadline(self.end).is_err() {
             self.life.error("gate escape")
         }
-        self.life.mark("released");
+        self.life
+            .event(Event::Released(thread::current().id(), Instant::now()));
     }
 }
 struct Hold {
@@ -1133,12 +1151,21 @@ impl Report {
         let expiry = index(&|e| matches!(e,Event::Expired(t) if *t==id));
         let observer = index(&|e| matches!(e,Event::Joined(t,true,_) if *t==self.id("observer")));
         let opening = index(&|e| matches!(e, Event::Mark(_, "opening")));
-        let released = index(&|e| matches!(e,Event::Mark(t,"released") if *t==id));
+        let released = index(&|e| matches!(e,Event::Released(t,_) if *t==id));
         let joined = index(&|e| matches!(e,Event::Joined(t,_,_) if *t==id));
         assert!(index(&|e| matches!(e,Event::Started(t,_) if *t==id)) < expiry);
         assert!(index(&|e| matches!(e,Event::Mark(t,"held") if *t==id)) < expiry);
         assert!(
-            expiry < observer && observer < opening && opening < released && released < joined,
+            expiry < observer && observer < opening && opening < released,
+            "{self:?}"
+        );
+        // The release message can still be queued when the join task is ready.
+        // Compare the TLS (or worker) release and native return at their sources.
+        assert!(
+            matches!(
+                (&self.events[released], &self.events[joined]),
+                (Event::Released(_, release), Event::Joined(_, _, returned)) if release <= returned
+            ),
             "{self:?}"
         );
         assert_eq!(
@@ -1166,6 +1193,26 @@ mod tests {
         response::{granted, DecodedResponse},
     };
     use yinz_plugin_protocol::LaunchReply;
+    #[test]
+    fn repeated_owners_reserve_collection_time() {
+        // Start at the setup cutoff without sleeping or shortening teardown.
+        let now = Instant::now();
+        let end = now + Duration::from_secs(12);
+        TEST_END.with(|cell| cell.set(end).unwrap());
+        for _ in 0..2 {
+            let mut owner = Owner::new();
+            assert_eq!(owner.deadline, end);
+            assert!(default_timeout().is_zero());
+            assert!(remaining(Duration::from_secs(30)).is_zero());
+            owner.start(now);
+            assert_eq!(owner.by(6), now + Duration::from_secs(6));
+            assert_eq!(owner.by(12), end);
+            let witness = owner.witness.clone();
+            owner.finish();
+            witness.snapshot().clean();
+        }
+    }
+
     #[test]
     fn model_and_wire_stages_preserve_original() {
         let owner = Owner::new();

@@ -45,7 +45,8 @@ use yinz_types::input::plugins::PluginAliases;
 use yinz_types::pane_size::Size;
 
 use crate::ClientId;
-use yinz_test_support::{default_timeout, Watched};
+use rv::default_timeout;
+use yinz_test_support::Watched;
 
 /// How long a fake screen thread waits for the next event before declaring the test stuck.
 ///
@@ -679,7 +680,7 @@ fn owned_default(
 ) {
     let (s, _, screen, mut t) =
         owned_services(cwd, vars, None, Default::default(), None, None, None, None);
-    t.no_server = true;
+    t.discard_server();
     (s, screen, t)
 }
 fn create_plugin_thread_with_services_and_update(

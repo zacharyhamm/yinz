@@ -152,15 +152,19 @@ fn steel_rpc_reload_ignores_old_replies_before_settling_the_new_call() {
     });
     harness.owned().proxy(&to_proxy, proxy);
     harness.load();
-    let old = replies.wait_until("old RPC reply", Duration::from_secs(20), |events| {
-        events.first().cloned()
-    });
+    let old = replies.wait_until(
+        "old RPC reply",
+        rv::remaining(Duration::from_secs(20)),
+        |events| events.first().cloned(),
+    );
     harness.rendered("old result=waiting fences=0");
     std::fs::write(&harness.path, source.replace("\"old\"", "\"new\"")).unwrap();
     harness.reload();
-    let current = replies.wait_until("replacement RPC reply", Duration::from_secs(20), |events| {
-        events.get(1).cloned()
-    });
+    let current = replies.wait_until(
+        "replacement RPC reply",
+        rv::remaining(Duration::from_secs(20)),
+        |events| events.get(1).cloned(),
+    );
     harness.rendered("new result=waiting fences=0");
     harness.sender.send(old).unwrap();
     harness.event(release_event());
@@ -266,9 +270,11 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
     });
     harness.owned().proxy(&tx, proxy);
     harness.load();
-    let old = replies.wait_until("first completion request", Duration::from_secs(20), |r| {
-        r.first().cloned()
-    });
+    let old = replies.wait_until(
+        "first completion request",
+        rv::remaining(Duration::from_secs(20)),
+        |r| r.first().cloned(),
+    );
     harness.rendered("old completion=waiting fences=0");
     // Grants survive reload, so the replacement proceeds directly to its request.
     let replacement = source.replace("\"old\"", "\"new\"");
@@ -276,7 +282,7 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
     harness.reload();
     let current = replies.wait_until(
         "replacement completion request",
-        Duration::from_secs(20),
+        rv::remaining(Duration::from_secs(20)),
         |r| r.get(1).cloned(),
     );
     harness.rendered("new completion=waiting fences=0");
@@ -395,12 +401,12 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
         CLIENT,
         PermissionStatus::Granted,
     );
+    teardown.observe("screen", logger);
     let rebinds = Watched::new(vec![]);
     let server_logger =
         log_actions_in_thread_struct!(rebinds, ServerInstruction::KillSession, server_receiver, 1);
-    sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
-    teardown.observe("screen", logger);
     teardown.observe("server", server_logger);
+    sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     load(&sender, run_plugin(&path));
     wait_for_render_containing(&log, "registered count=0");
     let registered = rebinds.wait_until(

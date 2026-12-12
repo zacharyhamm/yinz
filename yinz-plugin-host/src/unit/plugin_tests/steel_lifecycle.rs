@@ -810,9 +810,9 @@ fn steel_command_helper_completes_and_reload_rejects_the_old_host_reply() {
         CLIENT,
         PermissionStatus::Granted,
     );
+    teardown.observe("screen", logger);
     let jobs = Watched::new(vec![]);
     teardown.jobs(&jobs, log_until_disconnect(&jobs, jobs_receiver));
-    teardown.observe("screen", logger);
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     let harness = Harness {
         sender,
@@ -1184,18 +1184,15 @@ fn steel_shared_palette_reply_preserves_callback_actor() {
             },
         }))
         .unwrap();
-    h.log.wait_until(
-        "provider response",
-        rv::remaining(default_timeout()),
-        |log| {
+    h.log
+        .wait_until("provider response", default_timeout(), |log| {
             log.iter().any(|i| matches!(
             i,
             ScreenInstruction::CommandPalette(Instruction::Command {
                 owner: sender, client, command: Command::Reply {scope: reply, result: Ok(_)}, ..
             }) if sender == &owner && *client == actor && *reply == scope
         )).then_some(())
-        },
-    );
+        });
     h.finish();
     let r = w.snapshot();
     r.clean();

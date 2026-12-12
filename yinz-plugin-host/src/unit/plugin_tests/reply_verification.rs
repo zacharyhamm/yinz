@@ -587,7 +587,18 @@ fn pinned_executor_join_panic_after_mismatch() {
             "{end:?}"
         );
         if held {
-            end.held(id)
+            end.held(id);
+            // Replay the legal sweep where the ready join beats its queued
+            // release message, retaining the real event timestamps.
+            let mut reordered = end.clone();
+            let release = reordered
+                .events
+                .iter()
+                .position(|e| matches!(e, v::Event::Released(t, _) if *t == id))
+                .unwrap();
+            let event = reordered.events.remove(release);
+            reordered.events.push(event);
+            reordered.held(id)
         } else {
             assert!(!end.events.iter().any(|e| matches!(e, v::Event::Expired(_))))
         }
@@ -611,7 +622,7 @@ fn full_server_kill_session_timeout_after_mismatch() {
     let received = server_log.clone();
     let (paused, ack) = channels::bounded(1);
     let (release, resume) = channels::bounded(1);
-    let server = t.server.clone().unwrap();
+    let server = t.server();
     let reader = t.owner.life.clone();
     t.release = Some(release);
     t.server_limit = Duration::from_millis(100);
@@ -655,9 +666,10 @@ fn full_server_kill_session_timeout_after_mismatch() {
         )
     };
     server
-        .send_timeout(msg("pause".into()), Duration::from_secs(2))
+        .send_timeout(msg("pause".into()), v::remaining(Duration::from_secs(2)))
         .unwrap();
-    ack.recv_timeout(Duration::from_secs(2)).unwrap();
+    ack.recv_timeout(v::remaining(Duration::from_secs(2)))
+        .unwrap();
     for i in 0..50 {
         server.try_send(msg(i.to_string())).unwrap()
     }

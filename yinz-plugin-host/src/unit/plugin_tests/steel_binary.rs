@@ -406,9 +406,9 @@ fn binary_job_harness(source: &str) -> (Harness, Watched<Vec<BackgroundJob>>) {
         ClientId::new(1),
         PermissionStatus::Granted,
     );
+    teardown.observe("screen", logger);
     let jobs = Watched::new(vec![]);
     teardown.jobs(&jobs, log_until_disconnect(&jobs, jobs_receiver));
-    teardown.observe("screen", logger);
     sender
         .send(PluginInstruction::AddClient(ClientId::new(1)))
         .unwrap();

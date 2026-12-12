@@ -47,9 +47,23 @@ fn reply_verification_web_both_faults() {
         restart(Some(fault))
     }
 }
+// Cleanup runs before the bridge releases the executor. The owner must
+// outlive both, including when a load barrier or marker assertion unwinds.
+struct Restart {
+    bridge: PluginBridge,
+    owner: rv::Owner,
+}
+impl Drop for Restart {
+    fn drop(&mut self) {
+        self.owner.start(Instant::now());
+        self.bridge.cleanup(self.owner.by(5));
+    }
+}
+
 fn restart(fault: Option<rv::Fault>) {
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
+    let owner = rv::Owner::new();
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     let source = data.path().join("fixture.scm");
@@ -63,13 +77,12 @@ fn restart(fault: Option<rv::Fault>) {
     )
     .unwrap();
     let (tx, events) = yinz_runtime::channels::unbounded();
-    let owner = rv::Owner::new();
     let w = owner.witness.clone();
     w.watch(&[Cmd::GetPluginIds]);
     let scope = owner.scope();
     let site = yinz_types::web::SiteHandle::default();
     let host = WebHost::new(Some(site.clone()));
-    let mut bridge = PluginBridge::new(
+    let bridge = PluginBridge::new(
         yinz_bus::thread_bus::ThreadSenders {
             context: Some(crate::test_env::test_context()),
             to_plugin: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
@@ -93,6 +106,8 @@ fn restart(fault: Option<rv::Fault>) {
     )
     .unwrap();
     drop(scope);
+    let mut fixture = Restart { bridge, owner };
+    let bridge = &mut fixture.bridge;
     bridge.web = host.clone();
     bridge.add_client(ClientId::new(1)).unwrap();
     let mut requests = WebRequests::new(
@@ -117,8 +132,7 @@ fn restart(fault: Option<rv::Fault>) {
                     send.send(()).unwrap();
                 }
             ));
-            recv.recv_timeout(yinz_test_support::default_timeout())
-                .unwrap();
+            recv.recv_timeout(rv::default_timeout()).unwrap();
             if apply {
                 let (shutdown, _) = tokio::sync::mpsc::channel(1);
                 bridge
@@ -127,9 +141,9 @@ fn restart(fault: Option<rv::Fault>) {
             }
         }
     }
-    requests.activate(&mut bridge, ClientId::new(1));
+    requests.activate(bridge, ClientId::new(1));
     let old = host.target().unwrap();
-    settled(&mut bridge, old);
+    settled(bridge, old);
     let previous_generation = host.selected(old).unwrap();
     let instance = bridge
         .plugin_map
@@ -145,7 +159,7 @@ fn restart(fault: Option<rv::Fault>) {
             o.at("Load") && o.site().plugin != old
         })
     }
-    requests.activate(&mut bridge, ClientId::new(1));
+    requests.activate(bridge, ClientId::new(1));
     assert_eq!(host.target(), Some(old));
     host.failed(
         old,
@@ -154,13 +168,13 @@ fn restart(fault: Option<rv::Fault>) {
         yinz_types::web::ApplicationFailure::Initialization,
     );
     requests.activate_at(
-        &mut bridge,
+        bridge,
         ClientId::new(1),
         Instant::now() + Duration::from_secs(1),
     );
     let new = host.target().unwrap();
     assert_ne!(old, new);
-    settled(&mut bridge, new);
+    settled(bridge, new);
     assert_ne!(host.selected(new).unwrap(), previous_generation);
     assert!(bridge
         .plugin_map
@@ -199,9 +213,7 @@ fn restart(fault: Option<rv::Fault>) {
             (new, client, generation, new.get().to_string())
         ]
     );
-    bridge.cleanup(Instant::now() + Duration::from_secs(5));
-    drop(bridge);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.finish()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(fixture)));
     let r = w.snapshot();
     r.completed();
     assert_eq!(r.checked.len(), 2);

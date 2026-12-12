@@ -117,6 +117,7 @@ impl Harness {
                 }
             })
             .unwrap();
+        teardown.observe("screen", screen_thread);
         // the server channel is bounded, so someone has to keep draining it
         let server_thread = std::thread::Builder::new()
             .name("fake_server_thread".to_string())
@@ -133,7 +134,6 @@ impl Harness {
                 }
             })
             .unwrap();
-        teardown.observe("screen", screen_thread);
         teardown.observe("server", server_thread);
         let _ = to_plugin.send(PluginInstruction::AddClient(client_id));
         Harness {
@@ -439,7 +439,7 @@ pub fn a_batch_that_renders_nothing_still_unblocks_cli_pipes() {
 
     harness.server.wait_until_described(
         "the pipe to be unblocked by a batch that did not render",
-        WAIT,
+        rv::remaining(WAIT),
         |log| {
             log.iter()
                 .any(|instruction| {
@@ -484,7 +484,7 @@ pub fn an_error_mid_batch_still_delivers_the_unblocks_before_it() {
 
     harness.server.wait_until_described(
         "the pipe to be unblocked although the batch's last event raised",
-        WAIT,
+        rv::remaining(WAIT),
         |log| unblocks_of(log, PIPE).then_some(()),
         |log| format!("{log:#?}"),
     );
@@ -517,7 +517,7 @@ pub fn the_last_change_to_a_pipe_in_a_batch_wins() {
     harness.update(vec![(crate::ClientId::new(1), key(UNBLOCK))]);
     harness.server.wait_until_described(
         "the pipe to be released by a later batch",
-        WAIT,
+        rv::remaining(WAIT),
         |log| unblocks_of(log, PIPE).then_some(()),
         |log| format!("{log:#?}"),
     );
@@ -928,19 +928,17 @@ pub fn collapsed_reloads_of_an_unloaded_plugin_are_answered_by_the_add_plugin() 
         ));
     }
 
-    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let deadline = std::time::Instant::now() + rv::default_timeout();
     let mut add_plugins = vec![];
     while std::time::Instant::now() < deadline {
-        let Ok((instruction, _)) =
-            screen_receiver.recv_timeout(std::time::Duration::from_millis(200))
-        else {
+        let Ok((instruction, _)) = screen_receiver.recv_deadline(deadline) else {
             continue;
         };
         if let ScreenInstruction::AddPlugin(..) = instruction {
             add_plugins.push(instruction);
             if add_plugins.len() == 1 {
                 // Give a second `AddPlugin` - a reload that did not collapse - time to show.
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::thread::sleep(rv::remaining(std::time::Duration::from_millis(300)));
                 while let Ok((instruction, _)) = screen_receiver.try_recv() {
                     if let ScreenInstruction::AddPlugin(..) = instruction {
                         add_plugins.push(instruction);
@@ -1000,7 +998,7 @@ pub fn failed_reloads_answer_every_waiter_with_their_error() {
     };
     let answer = |rx: tokio::sync::oneshot::Receiver<ActionCompletionResult>| {
         yinz_bus::global_async_runtime::get_tokio_runtime()
-            .block_on(async { tokio::time::timeout(WAIT, rx).await })
+            .block_on(async { tokio::time::timeout(rv::remaining(WAIT), rx).await })
             .expect("the reload answers its waiter")
             .expect("the handle sends its result")
     };
@@ -1104,7 +1102,7 @@ fn asynchronous_pipe_hold_releases_after_guest_render_output_without_screen_ackn
         &["ReadCliPipes"],
     );
     harness.cli_pipe("async");
-    harness.server.wait_until("asynchronous hold completes", WAIT, |log| {
+    harness.server.wait_until("asynchronous hold completes", rv::remaining(WAIT), |log| {
         log.iter().any(|instruction| matches!(instruction, ServerInstruction::UnblockCliPipeInput(pipe) if pipe == PIPE)).then_some(())
     });
     let outcome: Vec<_> = harness

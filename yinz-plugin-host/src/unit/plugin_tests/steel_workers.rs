@@ -40,9 +40,9 @@ fn steel_worker_permission_grant_retains_the_parents_run_commands_grant() {
         CLIENT,
         PermissionStatus::Granted,
     );
+    teardown.observe("screen", logger);
     let jobs = Watched::new(vec![]);
     teardown.jobs(&jobs, log_until_disconnect(&jobs, jobs_receiver));
-    teardown.observe("screen", logger);
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     let harness = Harness {
         sender,
@@ -1203,7 +1203,7 @@ fn client_timezone_shared_callbacks_deferred_continuations_and_workers_use_actor
         owned_server(Some(directory.path().to_owned()), None);
     let log = Watched::new(vec![]);
     let server_log = Watched::new(vec![]);
-    let server_logger = log_until_disconnect(&server_log, server_receiver);
+    teardown.observe("server", log_until_disconnect(&server_log, server_receiver));
     let logger = std::thread::spawn({
         let log = log.clone();
         move || loop {
@@ -1231,9 +1231,8 @@ fn client_timezone_shared_callbacks_deferred_continuations_and_workers_use_actor
             log.lock().push(event);
         }
     });
-    sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     teardown.observe("screen", logger);
-    teardown.observe("server", server_logger);
+    sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     let harness = Harness {
         sender,
         log,

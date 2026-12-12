@@ -137,10 +137,9 @@ impl Session {
     }
 
     fn wait_for(&self, what: &str, found: impl Fn(&ScreenInstruction) -> bool) {
-        self.log
-            .wait_until(what, rv::remaining(default_timeout()), |log| {
-                log.iter().any(&found).then_some(())
-            });
+        self.log.wait_until(what, default_timeout(), |log| {
+            log.iter().any(&found).then_some(())
+        });
     }
 
     fn logged(&self) -> Vec<String> {

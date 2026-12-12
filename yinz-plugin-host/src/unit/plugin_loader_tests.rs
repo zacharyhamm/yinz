@@ -48,9 +48,7 @@ impl HeldLoad {
                 done.send((result, crate::steel::runtime_count())).unwrap();
             },
         );
-        started
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        started.recv_timeout(rv::default_timeout()).unwrap();
         Self {
             release,
             done: completion,
@@ -63,9 +61,7 @@ impl HeldLoad {
     }
 
     fn wait(self) -> (Result<()>, usize) {
-        self.done
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap()
+        self.done.recv_timeout(rv::default_timeout()).unwrap()
     }
 }
 
@@ -214,9 +210,7 @@ fn unload_during_initialization_cannot_publish_or_resurrect_metadata() {
             move |_, _, _| done.send(crate::steel::runtime_count()).unwrap(),
         ));
         let (loaded, runtimes) = held.finish();
-        let remaining = finished
-            .recv_timeout(yinz_test_support::default_timeout())
-            .unwrap();
+        let remaining = finished.recv_timeout(rv::default_timeout()).unwrap();
         assert!(loaded
             .unwrap_err()
             .to_string()
@@ -293,9 +287,7 @@ fn stale_reload_cannot_dispose_a_newer_runtime() {
                 .unwrap();
         },
     );
-    started
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
+    started.recv_timeout(rv::default_timeout()).unwrap();
     // Repository preparation can enqueue an older reload after a newer load already owns the executor.
     test.bridge.reload_plugin_with_id(id).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -319,9 +311,7 @@ fn stale_reload_cannot_dispose_a_newer_runtime() {
 "#,
     );
     replace.send(context).unwrap();
-    let current = current
-        .recv_timeout(yinz_test_support::default_timeout())
-        .unwrap();
+    let current = current.recv_timeout(rv::default_timeout()).unwrap();
     test.settle(id);
 
     assert!(!current.lock().unwrap().is_disposed());
@@ -622,7 +612,7 @@ fn initial_load_after_owner_attachment_initializes_missing_peers_once() {
         );
         done.wait_until(
             "initial load after attachment",
-            yinz_test_support::default_timeout(),
+            rv::default_timeout(),
             |result| result.as_ref().map(|_| ()),
         );
         done.lock().take().unwrap().unwrap();
@@ -993,7 +983,7 @@ fn poll_update_readiness(test: &TestBridge) -> Option<Result<(), String>> {
         crate::update_quiescence::Readiness::new("operation".into(), &test.bridge, reply);
     readiness
         .poll(&test.bridge)
-        .then(|| receiver.recv().unwrap())
+        .then(|| receiver.recv_timeout(rv::default_timeout()).unwrap())
 }
 
 #[test]

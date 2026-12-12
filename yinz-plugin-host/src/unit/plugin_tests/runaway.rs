@@ -109,9 +109,9 @@ impl RunawayHarness {
             done.clone(),
         );
 
-        teardown.witness().watch(&[Cmd::SetSelectable]);
         teardown.observe("screen", screen_thread);
         teardown.done = Some(done.clone());
+        teardown.witness().watch(&[Cmd::SetSelectable]);
         let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
         let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
             should_float: Some(false),
