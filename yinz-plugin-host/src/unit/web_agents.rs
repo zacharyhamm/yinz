@@ -1058,7 +1058,7 @@ fn web_agents_history_distinguishes_closed_questions_and_live_permissions_from_u
     std::fs::create_dir_all(protocol::socket_dir(sockets)).unwrap();
     let owner = "0123456789ab";
     let listener = UnixListener::bind(protocol::socket_path(sockets, &owner.into())).unwrap();
-    let mut steel = yinz_steel::Runtime::new(|_| panic!("unexpected host command")).unwrap();
+    let mut steel = yinz_steel::Runtime::new(|_, _, _| panic!("unexpected host command")).unwrap();
     let input = json!({
         "command": "printf fixture > fixture.txt",
         "nested": (0..80).fold(json!("leaf"), |value, _| Value::Array(vec![value])),

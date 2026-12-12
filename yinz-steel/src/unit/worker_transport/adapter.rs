@@ -833,7 +833,7 @@ fn start_with(
     let callbacks = p.clone();
     let runtime = WorkerRuntime::spawn_reporting(
         cmd,
-        Box::new(move |_| {
+        Box::new(move |_, _, _| {
             callbacks.record(Event::Callback);
             bail!("unexpected callback")
         }),

@@ -15,7 +15,7 @@ use anyhow::{ensure, Context};
 use yinz_types::compact_bytes;
 
 /// ClientId's normal serialization omits the attachment generation.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actor {
     pub id: u32,
     /// Canonical attachment UUID when the client has an attachment.
@@ -124,7 +124,18 @@ pub(super) enum Operation {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Response {
-    HostCall(Value),
+    // Q, I, P and G are compact JSON lengths of command, client (or
+    // null), permission (or null) and generation. Keep 13+Q for bare
+    // calls. H costs 44+I+P+Q detached, 69+I+P+Q numeric and
+    // 65+I+G+P+Q attached, all within the original scoped admission.
+    #[serde(rename = "HostCall")]
+    BareHostCall(Value),
+    #[serde(rename = "H")]
+    HostCall {
+        actor: Option<Actor>,
+        permission_id: Option<String>,
+        command: Value,
+    },
     Prefix(Arm),
     Finished(#[serde(deserialize_with = "object")] Finished),
 }
@@ -281,6 +292,11 @@ pub(super) trait FrameIo: Send + Sync + 'static {
 
     #[cfg(test)]
     fn setup(&self, _runtime: &mut crate::Runtime) {}
+
+    #[cfg(test)]
+    fn callback_limit(&self) -> usize {
+        MAX_FRAME
+    }
 
     #[cfg(test)]
     fn entering(&self, _request: &Response) {}
@@ -634,10 +650,46 @@ impl Write for Count {
     }
 }
 
-fn json_len(value: &impl Serialize) -> anyhow::Result<usize> {
+fn encoded_len(value: &impl Serialize) -> serde_json::Result<usize> {
     let mut count = Count(0);
-    serde_json::to_writer(&mut count, value).context("measure Steel worker result")?;
+    serde_json::to_writer(&mut count, value)?;
     Ok(count.0)
+}
+
+fn json_len(value: &impl Serialize) -> anyhow::Result<usize> {
+    encoded_len(value).context("measure Steel worker result")
+}
+
+// Charge the original scoped payload before staging the shorter wire form.
+// The bare spelling is unchanged and checked directly by the frame writer.
+pub(super) fn scoped_payload_len(
+    actor: Option<&Actor>,
+    permission_id: &Option<String>,
+    command: &Value,
+) -> serde_json::Result<usize> {
+    let client = actor.map(|a| a.id);
+    let overhead = match actor.and_then(|a| a.generation.as_ref()) {
+        Some(generation) => 85 + encoded_len(generation)?,
+        None => 71,
+    };
+    // Each count saturates at MAX_FRAME + 1, so this sum also fits usize on 32-bit hosts.
+    Ok(overhead + encoded_len(&client)? + encoded_len(permission_id)? + encoded_len(command)?)
+}
+
+impl Response {
+    pub(super) fn check_callback(&self, codec: &FrameCodec) -> Result<(), FrameError> {
+        if let Self::HostCall {
+            actor,
+            permission_id,
+            command,
+        } = self
+        {
+            let len = scoped_payload_len(actor.as_ref(), permission_id, command)
+                .map_err(FrameError::Serialize)?;
+            codec.checked_size(len)?;
+        }
+        Ok(())
+    }
 }
 
 fn marker_len(raw: usize) -> usize {

@@ -759,3 +759,118 @@ fn web_sdk_installed_harness_publication_routes_and_agent_view() {
     .unwrap();
     assert!(report.passed(), "{report:#?}");
 }
+
+pub(super) fn installed_web(plugin: &str, case: &str) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("plugin.scm"), plugin).unwrap();
+    let entry = root.path().join("plugin.test.scm");
+    std::fs::write(&entry, case).unwrap();
+    let report = run(
+        super::super::fixture_data().path(),
+        &entry,
+        &Default::default(),
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(report.passed(), "{report:#?}");
+}
+
+#[test]
+fn detached_web_preserves_scoped_command_budget() {
+    installed_web(
+        r#"
+      (define (nest n action)
+        (if (= n 0) action (nest (- n 1) (hash "SkipConfirm" (hash "action" action)))))
+      (define (yinz-web-dispatch request)
+        (define client (%async-get request "client" json-null))
+        (unless (and (equal? %async-actor client) (equal? %async-client client))
+          (error "wrong web scope"))
+        (define action (nest (hash-ref request "depth") (hash "SearchInput" (hash "input" (bytes 0 128 255)))))
+        (yinz-command (hash "SetContextMenu" (hash "request_id" 13 "items"
+          (list (hash "actions" (list action))))))
+        #f)
+    "#,
+        r#"
+      (test "web scope" (lambda ()
+        (define calls 0)
+        (define (nest n action)
+          (if (= n 0) action (nest (- n 1) (hash "SkipConfirm" (hash "action" action)))))
+        (define expected (hash "request_id" 13 "items" (list (hash "actions"
+          (list (nest 27 (hash "SearchInput" (hash "input" '(0 128 255)))))))))
+        (test-load-plugin "./plugin.scm")
+        (test-stub "SetContextMenu" (lambda (menu)
+          (assert-equal menu expected) (set! calls (+ calls 1)) json-null))
+        (define (check request)
+          (define before calls)
+          (define (send n) (test-web (hash-insert request "depth" n)))
+          (define (verify n)
+            (assert-equal calls (+ before n))
+            (assert-equal (length (test-commands)) calls)
+            (assert-equal (last (test-commands)) (hash "SetContextMenu" expected)))
+          (send 27) (verify 1)
+          (assert-throws (lambda () (send 28)) "JSON bridge nesting exceeds 64")
+          (verify 1)
+          (send 27) (verify 2))
+        (check (hash "id" 1))
+        (check (hash "id" 2 "client" json-null))
+        (check (hash "id" 3 "client" 7))))
+    "#,
+    );
+}
+
+pub(super) fn web_state(plugin: Runtime, capture: Arc<Mutex<Capture>>) -> State {
+    State {
+        sources: Sources {
+            entry: "plugin.scm".into(),
+            root: ".".into(),
+        },
+        capture,
+        plugin: Some(plugin),
+        session: None,
+        started: Instant::now(),
+        pending: String::new(),
+        now: Arc::default(),
+        wall_clock: Arc::default(),
+    }
+}
+
+pub(super) fn assert_default_client(state: &mut State) {
+    for name in ["%async-actor", "%async-client"] {
+        assert_eq!(state.plugin().unwrap().value(name).unwrap(), 1);
+    }
+}
+
+#[test]
+fn web_restores_default_client_after_success_and_error() {
+    let mut plugin = Runtime::new(|_, _, _| panic!("unexpected callback")).unwrap();
+    plugin
+        .eval(
+            r#"
+        (define observed #f)
+        (define (yinz-web-dispatch request)
+          (set! observed (list %async-actor %async-client))
+          (when (hash-ref request "fail") (error "handler failed"))
+          #f)
+    "#,
+        )
+        .unwrap();
+    let mut state = web_state(plugin, Arc::default());
+    for mut request in [json!({}), json!({"client":null}), json!({"client":7})] {
+        for fail in [false, true] {
+            request["fail"] = json!(fail);
+            let result = state.call("web", request.clone());
+            assert_default_client(&mut state);
+            if fail {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("handler failed"), "{error:#}");
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                state.plugin().unwrap().value("observed").unwrap(),
+                json!([request["client"], request["client"]])
+            );
+        }
+    }
+}

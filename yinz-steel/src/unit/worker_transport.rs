@@ -239,7 +239,7 @@ impl Probe {
 }
 
 fn worker() -> WorkerRuntime {
-    WorkerRuntime::new(&super::super::tests::binary(), Ok).unwrap()
+    WorkerRuntime::new(&super::super::tests::binary(), |_, _, command| Ok(command)).unwrap()
 }
 
 fn reaped(pid: u32) {
@@ -310,7 +310,7 @@ fn escaped_value(payload_len: usize, empty_envelope: &str) -> Value {
     Value::String(text)
 }
 
-fn oversized_host_reply(_: Value) -> Result<Value> {
+fn oversized_host_reply(_: Option<Actor>, _: Option<String>, _: Value) -> Result<Value> {
     Ok(escaped_value(PAYLOAD_CAP + 1, r#"{"HostReply":{"Ok":""}}"#))
 }
 
@@ -572,7 +572,7 @@ fn eval_with_observed_wire(
 #[test]
 fn worker_reads_modules_after_confinement_without_callbacks() {
     use super::super::tests::{binary, file_params};
-    let mut worker = WorkerRuntime::new(&binary(), |command| {
+    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| {
         panic!("unexpected host call: {command}")
     })
     .unwrap();
@@ -645,7 +645,7 @@ fn worker_reads_modules_after_confinement_without_callbacks() {
         );
     }
 
-    worker.host = Box::new(|command| {
+    worker.host = Box::new(|_, _, command| {
         if command == "allow" {
             Ok(json!(42))
         } else {
@@ -829,7 +829,7 @@ fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
     scope.mark("echo", 35);
     runtime.host = Box::new({
         let scope = scope.clone();
-        move |value| {
+        move |_, _, value| {
             assert_eq!(value, json!("large reply"));
             scope.mark("callback", 35);
             Ok(json!(text))
@@ -1055,7 +1055,7 @@ fn worker_unix_transport_surface() {
     let _: fn(&UnixProcess) -> Result<Option<std::process::ExitStatus>> = UnixProcess::status;
     let _: fn(&UnixProcess) = UnixProcess::terminate;
     let _: fn(&UnixProcess) -> u32 = UnixProcess::pid;
-    type HostCallback = fn(Value) -> Result<Value>;
+    type HostCallback = fn(Option<Actor>, Option<String>, Value) -> Result<Value>;
     let _: fn(&Path, HostCallback) -> Result<Runtime> = Runtime::new;
     type StderrCallback = fn(&[u8]) -> std::io::Result<()>;
     let _: fn(&Path, HostCallback, StderrCallback) -> Result<Runtime> = Runtime::new_with_stderr;
@@ -1156,4 +1156,103 @@ fn typed_worker_ops_request_boundaries() {
             assert_recovery(&mut worker, pid);
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn scoped_hostcall_preserves_encoded_admission() {
+    use native_fixture::{channels, Pin, Witness, READ};
+    let actor = Actor {
+        id: 2,
+        generation: Some("e28a2613-873e-4ec0-97c9-03904a897cf0".into()),
+    };
+    let menu = |context| json!({"SetContextMenu":{"request_id":13,"items":[{"context":{"label":context}}]}});
+    let exact = menu("a");
+    let limit = 85 + 1 + 38 + 4 + exact.to_string().len();
+    assert_eq!(menu("ab").to_string().len(), exact.to_string().len() + 1);
+    for command in [exact.clone(), menu("ab")] {
+        let scope = crate::bridge::Scope::Scoped {
+            actor: Some(actor.clone()),
+            permission_id: None,
+        };
+        let converted = scope.command(&crate::to_scheme(&command).unwrap()).unwrap();
+        crate::binary::decode_command(converted.clone()).unwrap();
+        assert_eq!(converted, command);
+        let response = Response::HostCall {
+            actor: Some(actor.clone()),
+            permission_id: None,
+            command,
+        };
+        assert!(STEEL_CODEC.encode_json(&response).unwrap().len() - 4 <= limit);
+    }
+    let pin = Pin::open();
+    let until = native_scope::now() + 30_000_000_000;
+    let (control, launch) = channels(pin.image, until, false, None).unwrap();
+    let (mut worker, ack, identity) = launch.launch(None, Some(limit));
+    control.challenge(until);
+    let actual = Witness::receive(&ack, until);
+    let guard = worker.process.1.clone().unwrap();
+    assert!(worker
+        .process
+        .0
+        .inspect(|child| guard.enroll(child, actual == identity && pin.current())));
+    control.send(READ, until);
+    let pid = worker.process_id();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sent = calls.clone();
+    worker.host = Box::new(move |actor, id, command| {
+        sent.lock().unwrap().push((actor, id, command));
+        Ok(Value::Null)
+    });
+    worker
+        .invoke("yinz-async-enter", vec![actor.clone().into_sdk()])
+        .unwrap()
+        .result
+        .unwrap();
+    worker.eval(r#"(define count 0)
+        (define (send text)
+          (set! count (+ count 1))
+          (display "out") (yinz-log "log")
+          (json-null? (yinz-command (hash "SetContextMenu" (hash "request_id" 13 "items" (list (hash "context" (hash "label" text))))))))"#).unwrap().result.unwrap();
+    for (context, total) in [("a", 1), ("ab", 1), ("", 2)] {
+        worker.frames = Some(vec![]);
+        worker.probe = Some(Probe {
+            capture_wire: true,
+            ..Default::default()
+        });
+        let outcome = worker.eval(&format!("(send {context:?})")).unwrap();
+        assert_eq!(outcome.output, "out");
+        assert_eq!(outcome.logs, "log\n");
+        let probe = worker.probe.take().unwrap();
+        let frames = worker.frames.take().unwrap();
+        let tags: Vec<_> = frames.iter().map(|f| f.0).collect();
+        if context == "ab" {
+            let error = format!("{:#}", outcome.result.unwrap_err());
+            assert!(error.contains("serialize Steel worker frame"), "{error}");
+            assert!(!error.contains("Steel worker frame exceeds 96 MiB"));
+            assert_eq!(tags, ["call", "finished"]);
+            assert_eq!(probe.stages.len(), 1);
+            assert_eq!(
+                probe.written,
+                probe.stages[0].frame.as_ref().unwrap().as_slice()
+            );
+        } else {
+            assert_eq!(outcome.result.unwrap(), ["#true"]);
+            assert_eq!(tags, ["call", "callback", "finished"]);
+            assert_eq!(probe.stages.len(), 2);
+            assert_eq!(probe.stages[1].phase, Stage::HostReply);
+            assert_eq!(probe.stages[1].reply_ok, Some(true));
+            assert_eq!(
+                calls.lock().unwrap()[total - 1],
+                (Some(actor.clone()), None, menu(context))
+            );
+        }
+        assert_eq!(calls.lock().unwrap().len(), total);
+        assert_eq!(worker.process_id(), pid);
+    }
+    assert_eq!(worker.value("count").unwrap().result.unwrap(), 3);
+    worker.tick().unwrap().result.unwrap();
+    assert_eq!(worker.process_id(), pid);
+    worker.process.terminate();
+    guard.verify(Cause::Terminate, None);
 }

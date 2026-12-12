@@ -537,7 +537,7 @@ fn configured_base_and_project_read_failures_preserve_worktree() {
 
 #[test]
 fn wrap_preserves_terminal_columns_indentation_and_blank_lines() {
-    let mut runtime = Runtime::new(|_| Ok(Value::Null)).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Ok(Value::Null)).unwrap();
     for (text, width, expected) in [
         ("", 10, vec![""]),
         ("aaa bbb ccc", 7, vec!["aaa bbb", "ccc"]),

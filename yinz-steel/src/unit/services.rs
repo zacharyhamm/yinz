@@ -5,19 +5,18 @@ use std::sync::{
     Arc, Mutex,
 };
 
-type Commands = Arc<Mutex<Vec<Value>>>;
+type Commands = Arc<Mutex<Vec<(Option<u32>, Value)>>>;
 fn runtime(source: &str) -> (Runtime, Commands, Arc<AtomicU64>) {
     let commands = Arc::new(Mutex::new(Vec::new()));
     let sent = commands.clone();
     let now = Arc::new(AtomicU64::new(0));
     let clock = now.clone();
     let mut runtime = Runtime::new_with_clock(
-        move |command| {
-            sent.lock().unwrap().push(command.clone());
-            let wire = command.pointer("/__yinz_runtime/command").unwrap_or(&command);
-            let _: yinz_types::data::PluginCommand = crate::binary::decode_command(wire.clone())
-                .unwrap_or_else(|error| panic!("invalid command {wire}: {error}"));
-            if wire.get("DataWatch").is_some() {
+        move |actor, _, command| {
+            sent.lock().unwrap().push((actor.map(|a| a.id), command.clone()));
+            let _: yinz_types::data::PluginCommand = crate::binary::decode_command(command.clone())
+                .unwrap_or_else(|error| panic!("invalid command {command}: {error}"));
+            if command.get("DataWatch").is_some() {
                 Ok(json!({"watch_id":17,"rows":{"columns":[],"rows":[],"truncated":false,"next_cursor":null}}))
             } else {
                 Ok(Value::Null)
@@ -34,10 +33,7 @@ fn command(commands: &Commands, name: &str) -> Value {
         .lock()
         .unwrap()
         .iter()
-        .find_map(|c| {
-            c.pointer(&format!("/__yinz_runtime/command/{name}"))
-                .cloned()
-        })
+        .find_map(|c| c.1.get(name).cloned())
         .unwrap()
 }
 #[test]
@@ -90,7 +86,8 @@ fn command_streams_restore_origin_and_cancel_the_underlying_subscription() {
             .unwrap()
             .last()
             .unwrap()
-            .pointer("/__yinz_runtime/command/Unsubscribe"),
+            .1
+            .get("Unsubscribe"),
         Some(&json!(["RunCommandResult", "RunCommandOutput"]))
     );
 }
@@ -167,7 +164,7 @@ fn recurring_timers_wait_for_async_callbacks_and_retain_one_subscription() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.pointer("/__yinz_runtime/command/Subscribe") == Some(&json!(["Timer"])))
+            .filter(|c| c.1.pointer("/Subscribe") == Some(&json!(["Timer"])))
             .count(),
         1
     );
@@ -202,10 +199,10 @@ fn data_watch_callbacks_and_disposal_keep_the_owner_and_ignore_late_events() {
     let commands = commands.lock().unwrap();
     let calls: Vec<_> = commands
         .iter()
-        .filter(|c| c.pointer("/__yinz_runtime/command/DataUnwatch").is_some())
+        .filter(|c| c.1.pointer("/DataUnwatch").is_some())
         .collect();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].pointer("/__yinz_runtime/client"), Some(&json!(2)));
+    assert_eq!(calls[0].0, Some(2));
 }
 #[test]
 fn default_keybindings_replace_handlers_and_require_host_keybind_source() {
@@ -276,7 +273,7 @@ fn integer_wire_fields_reject_inexact_scheme_numbers_before_dispatch() {
 #[test]
 fn data_builders_preserve_wire_defaults_tags_and_revision_guards() {
     use yinz_types::plugin_data::{AttrDef, AttrKind, FetchRequest, Mutation, Pred};
-    let mut runtime = Runtime::new(|_| anyhow::bail!("builders are pure")).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| anyhow::bail!("builders are pure")).unwrap();
     runtime.eval(r#"
       (define attr (yinz-data-attr "page" 'int (hash "required" #t "default" 1)))
       (define query (yinz-data-query "position" (hash "filter" (yinz-data-eq "path" "日.pdf") "limit" 1)))
@@ -330,7 +327,7 @@ fn data_builders_preserve_wire_defaults_tags_and_revision_guards() {
 
 #[test]
 fn key_names_use_bare_key_wire_shapes() {
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     for (key, expected) in [
         (json!("PageDown"), "PageDown"),
         (json!({"Char":"日"}), "日"),
@@ -371,11 +368,8 @@ impl HostTimers {
     }
     fn collect(&mut self, commands: &Commands, now: u64) {
         let commands = commands.lock().unwrap();
-        for command in &commands[self.seen..] {
-            if let Some(seconds) = command
-                .pointer("/__yinz_runtime/command/SetTimeout")
-                .and_then(Value::as_f64)
-            {
+        for (_, command) in &commands[self.seen..] {
+            if let Some(seconds) = command.pointer("/SetTimeout").and_then(Value::as_f64) {
                 self.due
                     .push((now as f64 + seconds * 1000.0 + 1e-6).floor() as u64);
                 self.armed += 1;

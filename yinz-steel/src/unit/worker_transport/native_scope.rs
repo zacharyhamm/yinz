@@ -506,7 +506,7 @@ fn own(
         Eof => {
             runtime.host = Box::new({
                 let scope = scope.clone();
-                move |value| {
+                move |_, _, value| {
                     assert_eq!(value, json!("await-531"));
                     scope.mark("host", 35);
                     scope.await_event("release", 45);

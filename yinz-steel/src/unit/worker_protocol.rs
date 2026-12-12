@@ -342,7 +342,7 @@ pub(in crate::worker) fn assert_legacy_wire() {
     let responses = [
         (
             r#"{"HostCall":{"value":42}}"#,
-            Response::HostCall(json!({"value": 42})),
+            Response::BareHostCall(json!({"value": 42})),
         ),
         (
             r#"{"Finished":{"result":{"Err":{"setup":"resolve root","causes":["open","missing"]}},"output":"","logs":""}}"#,
@@ -849,5 +849,103 @@ fn typed_worker_ops_preserve_wire_budgets() {
     for (s, n) in [("", 34), ("\0", 40)] {
         let reply = LegacyReply::Finished(Arm::Ok(Output::Value(json!([s]))));
         assert_eq!(STEEL_CODEC.encode_json(&reply).unwrap().len(), 4 + n);
+    }
+}
+
+#[test]
+fn hostcall_payload_accounting() {
+    let command =
+        json!({"Write":{"$yinz-bytes":"AID/"},"context":{"k\"\\\n":{"$yinz-bytes":"opaque"}}});
+    let q = command.to_string().len();
+    let bare = Response::BareHostCall(command.clone());
+    let encoded = STEEL_CODEC.encode_json(&bare).unwrap();
+    assert_eq!(
+        encoded,
+        legacy_frame(&format!(r#"{{"HostCall":{command}}}"#))
+    );
+    assert_eq!(encoded.len() - 4, 13 + q);
+    let decoded: Response = STEEL_CODEC.read_json(&mut Cursor::new(encoded)).unwrap();
+    assert!(matches!(decoded, Response::BareHostCall(c) if c == command));
+    assert_eq!(MAX_FRAME, 100_663_296);
+    let boundary = |overhead| {
+        let available = 100_663_296usize - overhead;
+        assert_eq!(
+            STEEL_CODEC
+                .checked_size(overhead + available)
+                .unwrap()
+                .frame_len(),
+            100_663_300
+        );
+        assert!(matches!(
+            STEEL_CODEC.checked_size(overhead + available + 1),
+            Err(FrameError::PayloadTooLarge { .. })
+        ));
+        available
+    };
+    boundary(13);
+    for actor in [
+        None,
+        Some(Actor {
+            id: 0,
+            generation: None,
+        }),
+        Some(Actor {
+            id: u32::MAX,
+            generation: None,
+        }),
+        Some(Actor {
+            id: 9,
+            generation: Some("e28a2613-873e-4ec0-97c9-03904a897cf0".into()),
+        }),
+        Some(Actor {
+            id: 1,
+            generation: Some("a\\\"\n".into()),
+        }),
+    ] {
+        for permission_id in [None, Some("id\"\\\n".to_owned())] {
+            let i = json!(actor.as_ref().map(|a| a.id)).to_string().len();
+            let p = json!(permission_id).to_string().len();
+            let g = actor
+                .as_ref()
+                .and_then(|a| a.generation.as_ref())
+                .map(|g| json!(g).to_string().len());
+            // Outer tag and two maps, three key/value separators, two commas.
+            let old =
+                13 + (2 + 14 + 3) + (2 + 6 + 7 + 13 + 3 * 3 + 2) + i + p + g.map_or(0, |n| 14 + n);
+            let physical = 44
+                + p
+                + match (&actor, g) {
+                    (None, _) => 4,
+                    (Some(_), None) => 25 + i,
+                    (Some(_), Some(n)) => 21 + i + n,
+                };
+            assert!(boundary(old) < boundary(physical));
+            let limit = old + q;
+            let call = Response::HostCall {
+                actor: actor.clone(),
+                permission_id: permission_id.clone(),
+                command: command.clone(),
+            };
+            assert_eq!(
+                scoped_payload_len(actor.as_ref(), &permission_id, &command).unwrap(),
+                limit
+            );
+            call.check_callback(&FrameCodec::new(limit)).unwrap();
+            assert!(matches!(
+                call.check_callback(&FrameCodec::new(limit - 1)),
+                Err(FrameError::PayloadTooLarge { .. })
+            ));
+            let bytes = FrameCodec::new(limit - 1).encode_json(&call).unwrap();
+            assert_eq!(bytes.len() - 4, physical + q);
+            assert_eq!(bytes[..4], ((physical + q) as u32).to_be_bytes());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes[4..]).unwrap(),
+                json!({"H":{"actor":actor, "permission_id":permission_id, "command":command}})
+            );
+            let decoded: Response = STEEL_CODEC.read_json(&mut Cursor::new(bytes)).unwrap();
+            assert!(
+                matches!(decoded,Response::HostCall{actor:a,permission_id:id,command:c} if a==actor && id==permission_id && c==command)
+            );
+        }
     }
 }

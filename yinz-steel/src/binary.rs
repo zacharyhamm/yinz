@@ -25,10 +25,6 @@ pub fn decode(value: &Value) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn reply(command: &Value, value: &Value) -> Result<SteelVal> {
-    let command = command
-        .get("__yinz_runtime")
-        .and_then(|value| value.get("command"))
-        .unwrap_or(command);
     let kind = command
         .as_object()
         .and_then(|command| command.keys().next())
@@ -57,15 +53,6 @@ pub(crate) fn decode_utf8(value: SteelVal) -> Result<String> {
 
 // Paths are validated by the host's typed PluginCommand/Action decoder as well.
 pub(crate) fn command_byte_path(path: &[String]) -> bool {
-    let path = if path.first().is_some_and(|part| part == "__yinz_runtime") {
-        if path.get(1).is_some_and(|part| part == "command") {
-            &path[2..]
-        } else {
-            return false;
-        }
-    } else {
-        path
-    };
     yinz_plugin_protocol::is_compact_command_byte_path(path)
 }
 

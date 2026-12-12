@@ -102,13 +102,7 @@
   result)
 (define (%async-host command permission)
   (%trace-command command)
-  (if %async-actor
-      (%async-native-command
-        (hash "__yinz_runtime"
-          (let ((body (hash "client" %async-client "command" command "permission_id" permission)))
-            (if (hash? %async-actor)
-                (hash-insert body "generation" (hash-ref %async-actor "generation")) body))))
-      (%async-native-command command)))
+  (%async-native-command %async-actor permission command))
 (define (yinz-command command)
   (define unsubscribe (%async-get command "Unsubscribe" #f))
   (if (and %async-render-context (hash? command)
@@ -123,6 +117,7 @@
               (filter (lambda (type) (= (%async-get %async-required type 0) 0)) unsubscribe))
             command)
         json-null)))
+(define (yinz-cell-pixel-size) (yinz-command "GetCellPixelSize"))
 (define (%async-retain type)
   (yinz-command (hash "Subscribe" (list type)))
   (set! %async-required

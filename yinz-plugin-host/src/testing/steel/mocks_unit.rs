@@ -316,7 +316,7 @@ fn scheme_installed_runner_retains_source_errors_filters_and_import_confinement(
         .as_deref()
         .unwrap()
         .contains("cancelled"));
-    assert!(yinz_steel::Runtime::new(Ok)
+    assert!(yinz_steel::Runtime::new(|_, _, command| Ok(command))
         .unwrap()
         .check("(test \"forbidden production test privilege\" (lambda () #t))")
         .is_err());
@@ -361,7 +361,7 @@ fn scheme_mock_records_typed_binary_without_reinterpreting_literal_markers() {
         ..Default::default()
     }));
     let shared = captured.clone();
-    let mut runtime = yinz_steel::Runtime::new(move |raw| {
+    let mut runtime = yinz_steel::Runtime::new(move |actor, permission_id, raw| {
         if let Some(write) = raw.get("FsWrite") {
             assert_eq!(
                 write,
@@ -376,7 +376,7 @@ fn scheme_mock_records_typed_binary_without_reinterpreting_literal_markers() {
                 {"$yinz-bytes":"/4AA"},{"trace":"web"},"stream","socks5://proxy.invalid:1080"])
             );
         }
-        Capture::command(&shared, raw)
+        Capture::command(&shared, actor, permission_id, raw)
     })
     .unwrap();
     runtime.eval(r#"
@@ -410,7 +410,7 @@ fn scheme_mock_retains_root_update_marker_and_expands_nested_marker() {
         ..Default::default()
     }));
     let shared = captured.clone();
-    let mut runtime = yinz_steel::Runtime::new(move |raw| {
+    let mut runtime = yinz_steel::Runtime::new(move |actor, permission_id, raw| {
         let PluginCommand::DataApply { mutations, .. } =
             yinz_steel::binary::decode_command(raw.clone())?
         else {
@@ -432,7 +432,7 @@ fn scheme_mock_retains_root_update_marker_and_expands_nested_marker() {
                 )))),
             ]
         );
-        Capture::command(&shared, raw)
+        Capture::command(&shared, actor, permission_id, raw)
     })
     .unwrap();
     runtime.eval(r#"
@@ -447,5 +447,257 @@ fn scheme_mock_retains_root_update_marker_and_expands_nested_marker() {
             {"Update":{"entity":"blobs","filter":{"Eq":["body",{"Blob":{"$yinz-bytes":"AID/"}}]},"values":[]}},
             {"Update":{"entity":"blobs","filter":{"Not":{"Eq":["body",{"Blob":[255,128,0]}]}},"values":[]}}
         ]}})]
+    );
+}
+
+const WEB_PERMISSIONS: &str = r#"
+(yinz-declare-pane)
+(define requests '())
+(define answers '())
+(define observers '())
+(define (update event)
+  (when (hash-contains? event "PermissionRequestResult")
+    (set! observers (append observers (list (length answers))))) #f)
+(define (yinz-web-dispatch request)
+  (define who (%async-get request "client" json-null))
+  (unless (and (equal? %async-actor who) (equal? %async-client who))
+    (error "wrong permission scope"))
+  (define d (yinz-wait-for-permissions (list (hash-ref request "permission"))))
+  (define id (vector-ref d 6))
+  (set! requests (append requests (list id)))
+  (define (record status)
+    (set! answers (append answers (list (list id %async-actor %async-client status)))))
+  (yinz-catch (yinz-then d (lambda (_) (record "granted")))
+    (lambda (e) (record (trim e))))
+  #f)
+(define (render rows cols)
+  (yinz-json-string (list requests answers (length (hash-keys->list %async-permissions)))))
+"#;
+
+type PermissionCalls = Arc<Mutex<Vec<(Option<yinz_steel::worker::Actor>, String, Value)>>>;
+
+struct WebPermissions {
+    state: State,
+    calls: PermissionCalls,
+    stubs: Arc<Mutex<Vec<Value>>>,
+}
+
+impl WebPermissions {
+    fn new() -> Self {
+        let calls = PermissionCalls::default();
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let shared = Arc::downgrade(&capture);
+        let recorded = calls.clone();
+        let mut plugin = Runtime::new(move |actor, id, command| {
+            if let Some(id) = &id {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((actor.clone(), id.clone(), command.clone()));
+            }
+            Capture::command(&shared.upgrade().unwrap(), actor, id, command)
+        })
+        .unwrap();
+        plugin.eval(WEB_PERMISSIONS).unwrap();
+        // The owned mock runs directly, without an outer test interpreter
+        // driving the callback. Register on the active interpreter and
+        // record dispatch independently of Capture's command list.
+        let stubs = Arc::new(Mutex::new(Vec::new()));
+        let dispatched = stubs.clone();
+        plugin.register_json_function("record-dispatch", move |permissions| {
+            dispatched.lock().unwrap().push(permissions);
+            Ok(Value::Null)
+        });
+        let callbacks = Arc::downgrade(&capture);
+        plugin.register_mock_callbacks(move |name, callback| {
+            callbacks
+                .upgrade()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .callbacks
+                .insert(name, callback);
+            Ok(())
+        });
+        plugin
+            .eval(
+                r#"(%yinz-register-callback "RequestPluginPermissions"
+              (%yinz-capture-callback (lambda (permissions) (record-dispatch permissions))))"#,
+            )
+            .unwrap();
+        Self {
+            state: tests::web_state(plugin, capture),
+            calls,
+            stubs,
+        }
+    }
+
+    fn request(&mut self, mut request: Value, permission: &str) -> String {
+        let client = request["client"].as_u64();
+        request["permission"] = json!(permission);
+
+        self.state.call("web", request).unwrap();
+
+        tests::assert_default_client(&mut self.state);
+        let ids = self.state.plugin().unwrap().value("requests").unwrap();
+        let ids = ids.as_array().unwrap();
+        let id = ids.last().unwrap().as_str().unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(ids.iter().filter(|v| *v == id).count(), 1);
+        let calls = self.calls.lock().unwrap();
+        assert_eq!(calls.len(), ids.len());
+        let (actor, actual, command) = calls.last().unwrap();
+        assert_eq!(actor.as_ref().map(|a| u64::from(a.id)), client);
+        assert_eq!(actual, id);
+        assert_eq!(command, &json!({"RequestPluginPermissions":[permission]}));
+        id.into()
+    }
+
+    fn check(&mut self, expected: Value, pending: usize, answers: &Value) {
+        let capture = self.state.capture.lock().unwrap();
+        let dispatched: Vec<_> = capture
+            .commands
+            .iter()
+            .filter_map(|c| c.get("RequestPluginPermissions"))
+            .collect();
+        assert_eq!(json!(dispatched), expected);
+        assert_eq!(json!(*self.stubs.lock().unwrap()), expected);
+        let active = capture.permissions.requested();
+        assert_eq!(
+            json!(active),
+            if pending == 0 {
+                Value::Null
+            } else {
+                expected.as_array().unwrap().last().unwrap().clone()
+            }
+        );
+        assert!(capture.completions.is_empty());
+        drop(capture);
+        let plugin = self.state.plugin().unwrap();
+        assert_eq!(plugin.value("answers").unwrap(), *answers);
+        assert_eq!(
+            plugin
+                .eval("(length (hash-keys->list %async-permissions))")
+                .unwrap()
+                .values,
+            [pending.to_string()]
+        );
+    }
+
+    fn detached(&mut self, expected: Value, pending: usize, answers: &mut Value) {
+        for request in [json!({}), json!({"client":null})] {
+            let id = self.request(request, "RunCommands");
+            answers
+                .as_array_mut()
+                .unwrap()
+                .push(json!([id, null, null, "mock permission client"]));
+            self.check(expected.clone(), pending, answers);
+            self.state
+                .plugin()
+                .unwrap()
+                .invoke("yinz-async-poll", vec![])
+                .unwrap();
+            self.check(expected.clone(), pending, answers);
+        }
+    }
+}
+
+#[test]
+fn detached_web_rejects_private_permission_before_enqueue() {
+    tests::installed_web(
+        WEB_PERMISSIONS,
+        r#"
+      (test "detached permission" (lambda ()
+        (define calls 0)
+        (test-load-plugin "./plugin.scm")
+        (test-stub "RequestPluginPermissions" (lambda (_) (set! calls (+ calls 1)) json-null))
+        (define ids '())
+        (define answers '())
+        (define (check request)
+          (test-web (hash-insert request "permission" "RunCommands"))
+          (define state (yinz-json-parse (test-render)))
+          (define id (last (car state)))
+          (assert (and (string? id) (> (string-length id) 0) (not (member id ids))))
+          (set! ids (append ids (list id)))
+          (set! answers (append answers (list (list id json-null json-null "mock permission client"))))
+          (assert-equal state (list ids answers 0))
+          (test-event (hash "PermissionRequestResult" "Granted"))
+          (assert-equal (yinz-json-parse (test-render)) state)
+          (assert-equal calls 0)
+          (assert-equal (filter (lambda (c) (hash-contains? c "RequestPluginPermissions")) (test-commands)) '()))
+        (check (hash "id" 1))
+        (check (hash "id" 2 "client" json-null))))
+    "#,
+    );
+    let mut fixture = WebPermissions::new();
+    fixture.detached(json!([]), 0, &mut json!([]));
+}
+
+#[test]
+fn detached_permission_preserves_numeric_fifo() {
+    use crate::reply_verifier as rv;
+    let mut owner = rv::Owner::new();
+    let scope = owner.scope();
+    let mut fixture = WebPermissions::new();
+    let mut answers = json!([]);
+    fixture.detached(json!([]), 0, &mut answers);
+    let first = fixture.request(json!({"client":2}), "ReadFiles");
+    let one = json!([["ReadFiles"]]);
+    fixture.check(one.clone(), 1, &answers);
+    let second = fixture.request(json!({"client":3}), "WriteFiles");
+    fixture.check(one.clone(), 2, &answers);
+    fixture.detached(one, 2, &mut answers);
+    let both = json!([["ReadFiles"], ["ReadFiles", "WriteFiles"]]);
+    for (id, client, status, answer, pending) in [
+        (&first, 2, "Granted", "granted", 1),
+        (&second, 3, "Denied", "plugin permissions denied", 0),
+    ] {
+        fixture
+            .state
+            .call("event", json!({"PermissionRequestResult":status}))
+            .unwrap();
+        answers
+            .as_array_mut()
+            .unwrap()
+            .push(json!([id, client, client, answer]));
+        fixture.check(both.clone(), pending, &answers);
+    }
+    fixture
+        .state
+        .call("event", json!({"PermissionRequestResult":"Granted"}))
+        .unwrap();
+    fixture.check(both, 0, &answers);
+    assert_eq!(
+        fixture.state.plugin().unwrap().value("observers").unwrap(),
+        json!([4, 5, 6])
+    );
+    assert!(fixture
+        .state
+        .capture
+        .lock()
+        .unwrap()
+        .permissions
+        .next()
+        .is_none());
+
+    drop(scope);
+    owner.drain();
+    let report = owner.witness.snapshot();
+    let enqueues: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            rv::Event::Enqueue(key, permissions) => {
+                Some((key.actor.get(), key.id.as_str(), permissions.as_str()))
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        enqueues,
+        [
+            (2, first.as_str(), "[ReadFiles]"),
+            (3, second.as_str(), "[WriteFiles]")
+        ]
     );
 }

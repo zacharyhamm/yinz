@@ -5,7 +5,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-type Commands = Arc<Mutex<Vec<Value>>>;
+type Commands = Arc<Mutex<Vec<(Option<u32>, Value)>>>;
 
 fn runtime(source: &str) -> (Runtime, Commands, Arc<AtomicU64>) {
     let commands = Arc::new(Mutex::new(Vec::new()));
@@ -13,8 +13,8 @@ fn runtime(source: &str) -> (Runtime, Commands, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(0));
     let clock = now.clone();
     let mut runtime = Runtime::new_with_clock(
-        move |command| {
-            sent.lock().unwrap().push(command);
+        move |actor, _, command| {
+            sent.lock().unwrap().push((actor.map(|a| a.id), command));
             Ok(Value::Null)
         },
         move || clock.load(Ordering::SeqCst),
@@ -30,14 +30,8 @@ fn sent(commands: &Commands, name: &str) -> Vec<(Value, Value, Value)> {
         .lock()
         .unwrap()
         .iter()
-        .filter_map(|command| {
-            let actor = command
-                .pointer("/__yinz_runtime/client")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let command = command
-                .pointer("/__yinz_runtime/command")
-                .unwrap_or(command);
+        .filter_map(|(actor, command)| {
+            let actor = json!(actor);
             let message = command.get("MessageToPlugin")?;
             (message["message_name"] == name).then(|| {
                 (
@@ -254,7 +248,8 @@ fn calls_correlate_cancel_timeout_release_timers_and_restore_clients() {
             .unwrap()
             .last()
             .unwrap()
-            .pointer("/__yinz_runtime/command/Unsubscribe"),
+            .1
+            .get("Unsubscribe"),
         Some(&json!(["Timer"]))
     );
 }
@@ -332,7 +327,7 @@ fn rpc_rejects_invalid_options_and_replacement_runtimes_have_distinct_ids() {
     );
     assert!(sent(&commands, "yinz_rpc_call").is_empty());
     let prefix = runtime.value("%rpc-prefix").unwrap();
-    let other = Runtime::new(Ok).unwrap();
+    let other = Runtime::new(|_, _, command| Ok(command)).unwrap();
     assert_ne!(prefix, other.value("%rpc-prefix").unwrap());
 }
 
@@ -417,7 +412,7 @@ fn progress_callback_failure_and_dispatch_failure_release_waiters_and_timers() {
         .contains("progress failed"));
     assert_eq!(runtime.eval("(list (length (hash-keys->list %rpc-calls)) (length (hash-keys->list %async-timers)))").unwrap().values,["(0 0)"]);
 
-    let mut runtime = Runtime::new(|command| {
+    let mut runtime = Runtime::new(|_, _, command| {
         if command.get("MessageToPlugin").is_some() {
             anyhow::bail!("dispatch failed");
         }
@@ -463,7 +458,7 @@ fn failed_deadline_registration_does_not_send_an_rpc_request() {
     for rejected in ["Subscribe", "SetTimeout"] {
         let commands = Arc::new(Mutex::new(Vec::<Value>::new()));
         let sent = commands.clone();
-        let mut runtime = Runtime::new(move |command| {
+        let mut runtime = Runtime::new(move |_, _, command| {
             sent.lock().unwrap().push(command.clone());
             if command.get(rejected).is_some() {
                 anyhow::bail!("{rejected} failed");

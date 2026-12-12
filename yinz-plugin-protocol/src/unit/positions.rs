@@ -48,7 +48,7 @@ fn direct_slots_and_recursive_actions_are_exact() {
         "/RunAction/1/Write/bytes",
         "/RunAction/0/SearchInput/bytes",
         "/RunAction/0/SkipConfirm/0/SearchInput/input",
-        "/__yinz_runtime/command/Write",
+        "/metadata/command/Write",
         "/SetPaneMetadata/2/nested/Blob",
     ] {
         assert_path(path, false);

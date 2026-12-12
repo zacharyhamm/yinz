@@ -4,7 +4,7 @@ use yinz_tile::ui_components::{serialize_text_with_coordinates, Text};
 use yinz_types::data::{BareKey, KeyWithModifier};
 
 fn runtime() -> Runtime {
-    Runtime::new(|_| anyhow::bail!("pure widgets must not call the host")).unwrap()
+    Runtime::new(|_, _, _| anyhow::bail!("pure widgets must not call the host")).unwrap()
 }
 
 #[test]
@@ -12,7 +12,7 @@ fn path_fields_browse_only_when_focused_and_preserve_drafts_on_cancel_or_error()
     use std::sync::{Arc, Mutex};
     let commands = Arc::new(Mutex::new(Vec::new()));
     let recorded = commands.clone();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         let _: yinz_types::data::PluginCommand = serde_json::from_value(command.clone()).unwrap();
         recorded.lock().unwrap().push(command);
         Ok(serde_json::Value::Null)
@@ -97,7 +97,7 @@ fn path_fields_resolve_picker_roots_without_changing_the_draft() {
     use std::sync::{Arc, Mutex};
     let commands = Arc::new(Mutex::new(Vec::new()));
     let recorded = commands.clone();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         let _: yinz_types::data::PluginCommand = serde_json::from_value(command.clone()).unwrap();
         if command == json!("GetSessionEnvironmentVariables") {
             return Ok(json!({"HOME":"/home/test user"}));
@@ -209,7 +209,7 @@ fn path_fields_home_lookup_errors_preserve_draft_and_allow_retry() {
     for environment in [None, Some(json!({})), Some(json!({"HOME":""}))] {
         let commands = Arc::new(Mutex::new(Vec::new()));
         let recorded = commands.clone();
-        let mut runtime = Runtime::new(move |command| {
+        let mut runtime = Runtime::new(move |_, _, command| {
             recorded.lock().unwrap().push(command.clone());
             if command == json!("GetSessionEnvironmentVariables") {
                 return environment
@@ -379,7 +379,7 @@ fn viewport_limits_keep_area_dimensions_and_offsets_bounded() {
 
 #[test]
 fn forms_example_renders_at_240_by_80() {
-    let mut runtime = Runtime::new(|command| {
+    let mut runtime = Runtime::new(|_, _, command| {
         assert!(command.get("ShowCursor").is_some());
         Ok(serde_json::Value::Null)
     })
@@ -678,7 +678,7 @@ fn image_constants_match_the_shared_encoder() {
 fn standalone_text_input_reuses_unicode_editing_paste_and_cursor_dispatch() {
     let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let received = commands.clone();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         received.lock().unwrap().push(command);
         Ok(serde_json::Value::Null)
     })

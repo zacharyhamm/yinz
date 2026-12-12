@@ -3,7 +3,7 @@ use anyhow::anyhow;
 use std::io::Cursor;
 
 fn runtime() -> Runtime {
-    Runtime::new(|_| Err(anyhow!("no session"))).unwrap()
+    Runtime::new(|_, _, _| Err(anyhow!("no session"))).unwrap()
 }
 
 #[test]

@@ -1342,3 +1342,169 @@ fn client_timezone_shared_callbacks_deferred_continuations_and_workers_use_actor
     assert!(!frames.contains("America/Chicago"), "{frames}");
     assert!(frames.contains("19800"), "{frames}");
 }
+
+#[test]
+fn worker_event_enters_replacement_and_settles_original() {
+    use serde_json::{json, Value};
+    use yinz_types::render_negotiation::AttachmentGeneration;
+    let (proxy, outgoing): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    let proxy = SenderWithContext::new(proxy);
+    let mut harness = Harness::with_event_sender(
+        "scm",
+        r#"
+      (yinz-declare-pane)
+      (define pending #f)
+      (define (report name) (yinz-post-plugin name (yinz-json-string %async-actor)))
+      (yinz-register-worker-events (lambda (event)
+        (when (equal? (hash-ref event "CustomMessage") '("release" ""))
+          (report "event")
+          (yinz-resolve! pending json-null)) #f))
+      (yinz-register-workers (hash "probe" (lambda (name payload)
+        (yinz-command (hash "Subscribe" '("CustomMessage")))
+        (set! pending (yinz-deferred))
+        (define done (yinz-then pending (lambda (_) (report "settled"))))
+        (report "job")
+        done)))
+      (define (load config) (yinz-command (hash "Subscribe" '("Key" "CustomMessage"))))
+      (define (update event)
+        (when (hash-contains? event "Key") (yinz-post-worker "probe" "start" "")) #f)
+      (define (render rows cols) "ready")
+    "#,
+        None,
+        Some(proxy.clone()),
+    );
+    let witness = harness.witness();
+    witness.watch(&[Cmd::PostMessageToPlugin]);
+    let posts = Watched::new(Vec::new());
+    let replay = Watched::new(false);
+    let forward = std::thread::spawn({
+        let sender = harness.sender.clone();
+        let end = harness.owned().owner.deadline;
+        let life = harness.owned().owner.life.clone();
+        let posts = posts.clone();
+        let replay = replay.clone();
+        move || loop {
+            let (instruction, _) = outgoing.recv_deadline(end).unwrap();
+            if matches!(instruction, PluginInstruction::Exit) {
+                life.mark("proxy exit");
+                break;
+            }
+            if let PluginInstruction::PluginReply(
+                plugin,
+                client,
+                parent,
+                Event::CustomMessage(name, payload),
+                _,
+            ) = &instruction
+            {
+                posts.lock().push((
+                    name.clone(),
+                    serde_json::from_str::<Value>(payload).unwrap(),
+                    *client,
+                    *plugin,
+                    *parent,
+                ));
+            }
+            let loaded = matches!(&instruction,PluginInstruction::ApplyCachedEvents{plugin_ids,..} if plugin_ids.contains(&PLUGIN));
+            if sender.send(instruction).is_ok() && loaded {
+                *replay.lock() = true;
+            }
+        }
+    });
+    harness.owned().proxy(&proxy, forward);
+    harness.load_shared();
+    observed!(harness, harness.frame("ready"));
+    observed!(
+        harness,
+        harness.wait(&replay, "startup replay", |ready| ready.then_some(()))
+    );
+    let a = ClientId::for_attachment(2, AttachmentGeneration([1; 16]));
+    let b = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
+    harness
+        .sender
+        .send(PluginInstruction::AddClient(a))
+        .unwrap();
+    harness
+        .sender
+        .send(PluginInstruction::Update(vec![(
+            Some(PLUGIN),
+            Some(a),
+            Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
+        )]))
+        .unwrap();
+    observed!(
+        harness,
+        harness.wait(&posts, "worker job registered", |items| (!items.is_empty())
+            .then_some(()))
+    );
+    let report = harness
+        .teardown
+        .as_mut()
+        .unwrap()
+        .owner
+        .wait(|r| !r.checked.is_empty());
+    let job = report.one(Cmd::PostMessageToPlugin, "Job");
+    let worker = job.site().generation.unwrap();
+    let parent = job.site().parent.unwrap();
+    assert_ne!(worker, parent);
+    harness
+        .sender
+        .send(PluginInstruction::RemoveClient(a))
+        .unwrap();
+    harness
+        .sender
+        .send(PluginInstruction::AddClient(b))
+        .unwrap();
+    harness
+        .sender
+        .send(PluginInstruction::PluginEvent(
+            PLUGIN,
+            b,
+            worker,
+            Event::CustomMessage("release".into(), String::new()),
+        ))
+        .unwrap();
+    observed!(
+        harness,
+        harness.wait(&posts, "event and settlement", |items| (items.len() >= 3)
+            .then_some(()))
+    );
+    harness
+        .teardown
+        .as_mut()
+        .unwrap()
+        .owner
+        .wait(|r| r.marked(job.thread, "idle"));
+    harness.finish();
+    let report = witness.snapshot();
+    report.clean();
+    assert_eq!(report.checked.len(), 3);
+    let posts = posts.lock();
+    assert_eq!(posts.len(), 3);
+    for (index, (name, client, phase)) in [
+        ("job", a, "Job"),
+        ("event", b, "Event(CustomMessage)"),
+        ("settled", a, "Event(CustomMessage)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generation = uuid::Uuid::from_bytes(client.generation().unwrap().0);
+        assert_eq!(
+            posts[index],
+            (
+                name.to_owned(),
+                json!({"id":2,"generation":generation}),
+                client,
+                PLUGIN,
+                parent
+            )
+        );
+        let origin = report.verify(&report.checked[index]);
+        assert!(origin.at(phase), "{origin:?}");
+        assert_eq!(origin.thread, report.id("worker:probe"));
+        assert_eq!(origin.site().generation, Some(worker));
+        assert_eq!(origin.site().parent, Some(parent));
+        assert_eq!(origin.site().actor, client);
+    }
+}

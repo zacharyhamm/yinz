@@ -1,3 +1,4 @@
+use crate::worker::Actor;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use steel::gc::Gc;
@@ -163,15 +164,102 @@ pub(crate) fn from_model(value: &SteelVal) -> Result<Value> {
     )
 }
 
-pub(crate) fn from_command(value: &SteelVal) -> Result<Value> {
-    decode(
-        value,
-        0,
-        &mut Budget::new(MAX_INPUT_ITEMS, MAX_BYTES),
-        &mut Vec::new(),
-        true,
-    )
+// Only Scheme #f is bare. A detached web handler has a real scope even
+// though json-null projects to no actor.
+pub(crate) enum Scope {
+    Bare,
+    Scoped {
+        actor: Option<Actor>,
+        permission_id: Option<String>,
+    },
 }
+
+impl Scope {
+    pub(crate) fn from_sdk(actor: &SteelVal, permission: &SteelVal) -> Result<Self> {
+        if matches!(actor, SteelVal::BoolV(false)) {
+            return Ok(Self::Bare);
+        }
+        let actor = match actor {
+            SteelVal::SymbolV(s) if s.as_str() == "json-null" => None,
+            SteelVal::HashMapV(map) => {
+                let field = |name: &str| {
+                    map.get(&SteelVal::StringV(name.into()))
+                        .context("invalid Steel callback context")
+                };
+                let id = serde_json::from_value(from_scheme(field("id")?)?)
+                    .context("invalid Steel callback context")?;
+                let generation = serde_json::from_value(from_scheme(field("generation")?)?)
+                    .context("invalid Steel callback context")?;
+                Some(Actor {
+                    id,
+                    generation: Some(generation),
+                })
+            },
+            number => Some(Actor {
+                id: serde_json::from_value(from_scheme(number)?)
+                    .context("invalid Steel callback context")?,
+                generation: None,
+            }),
+        };
+        let permission_id = serde_json::from_value(from_scheme(permission)?)
+            .context("invalid Steel callback context")?;
+        Ok(Self::Scoped {
+            actor,
+            permission_id,
+        })
+    }
+
+    pub(crate) fn command(&self, value: &SteelVal) -> Result<Value> {
+        self.decode_command(value, &mut Budget::new(MAX_INPUT_ITEMS, MAX_BYTES))
+    }
+
+    fn decode_command(&self, value: &SteelVal, budget: &mut Budget) -> Result<Value> {
+        // Preserve the two former maps, four keys (14+6+7+13 bytes),
+        // client and permission values. Typed paths still start at the command.
+        let depth = match self {
+            Self::Bare => 0,
+            Self::Scoped {
+                actor,
+                permission_id,
+            } => {
+                for (depth, bytes) in [
+                    (0, 0),
+                    (0, 14),
+                    (1, 0),
+                    (1, 6),
+                    (1, 7),
+                    (1, 13),
+                    (2, 0),
+                    (2, 0),
+                ] {
+                    budget.visit(depth, bytes)?;
+                }
+                if let Some(id) = permission_id {
+                    budget.visit(2, command_string_bytes(id))?;
+                }
+                if let Some(generation) = actor.as_ref().and_then(|a| a.generation.as_ref()) {
+                    budget.visit(1, "generation".len())?;
+                    budget.visit(2, 0)?;
+                    budget.visit(2, command_string_bytes(generation))?;
+                }
+                2
+            },
+        };
+        decode(value, depth, budget, &mut Vec::new(), true)
+    }
+}
+
+fn command_string_bytes(value: &str) -> usize {
+    value.encode_utf16().count().saturating_mul(6)
+}
+
+pub(crate) fn from_command(value: &SteelVal) -> Result<Value> {
+    Scope::Bare.command(value)
+}
+
+#[cfg(test)]
+#[path = "unit/bridge.rs"]
+mod tests;
 
 fn decode(
     value: &SteelVal,
@@ -204,7 +292,7 @@ fn decode(
             budget.visit(
                 depth,
                 if command {
-                    value.encode_utf16().count().saturating_mul(6)
+                    command_string_bytes(value)
                 } else {
                     value.len()
                 },

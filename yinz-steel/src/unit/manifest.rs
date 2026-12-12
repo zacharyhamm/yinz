@@ -153,7 +153,7 @@ fn declarations_apply_to_the_load_configuration() {
 }
 
 fn declared(source: &str, configuration: Value) -> Value {
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     runtime.eval(source).unwrap();
     runtime
         .invoke("yinz-pane-declared?", vec![configuration])
@@ -183,7 +183,7 @@ fn sdk_reports_the_evaluated_declaration() {
 
 #[test]
 fn sdk_rejects_repeated_late_and_non_literal_declarations() {
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let error = runtime
         .eval("(yinz-declare-pane) (yinz-declare-pane)")
         .unwrap_err();
@@ -192,7 +192,7 @@ fn sdk_rejects_repeated_late_and_non_literal_declarations() {
         "{error:#}"
     );
 
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let error = runtime
         .eval("(yinz-declare-pane-unless 'key \"value\")")
         .unwrap_err();
@@ -201,7 +201,7 @@ fn sdk_rejects_repeated_late_and_non_literal_declarations() {
         "{error:#}"
     );
 
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     runtime
         .eval("(define (load configuration) (yinz-declare-pane))")
         .unwrap();

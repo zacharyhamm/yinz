@@ -218,26 +218,30 @@ impl Runtime {
         callback::register(&mut self.engine, receive);
     }
 
-    pub fn new(host: impl FnMut(Value) -> Result<Value> + Send + 'static) -> Result<Self> {
-        Self::with_host(host, false)
+    pub fn new(
+        host: impl FnMut(Option<worker::Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+    ) -> Result<Self> {
+        let started = std::time::Instant::now();
+        Self::new_with_clock(host, move || {
+            started.elapsed().as_millis().min(u64::MAX as u128) as u64
+        })
     }
 
-    fn with_host(
-        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
-        worker: bool,
+    fn with_worker_host(
+        host: impl FnMut(bridge::Scope, Value) -> Result<Value> + Send + 'static,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         Self::with_clocks(
             host,
             move || started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             || chrono::Utc::now().timestamp_millis(),
-            worker,
+            true,
         )
     }
 
     /// Inject a monotonic clock in milliseconds before compiling the SDK.
     pub fn new_with_clock(
-        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(Option<worker::Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Self> {
         Self::new_with_clocks(host, clock, || chrono::Utc::now().timestamp_millis())
@@ -245,15 +249,28 @@ impl Runtime {
 
     /// Inject both clocks before SDK compilation for deterministic lifecycle replay.
     pub fn new_with_clocks(
-        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        mut host: impl FnMut(Option<worker::Actor>, Option<String>, Value) -> Result<Value>
+            + Send
+            + 'static,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
         wall_clock: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::with_clocks(host, clock, wall_clock, false)
+        Self::with_clocks(
+            move |scope, command| match scope {
+                bridge::Scope::Bare => host(None, None, command),
+                bridge::Scope::Scoped {
+                    actor,
+                    permission_id,
+                } => host(actor, permission_id, command),
+            },
+            clock,
+            wall_clock,
+            false,
+        )
     }
 
     fn with_clocks(
-        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(bridge::Scope, Value) -> Result<Value> + Send + 'static,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
         wall_clock: impl Fn() -> i64 + Send + Sync + 'static,
         worker: bool,
@@ -344,18 +361,18 @@ impl Runtime {
         engine.register_value("yinz-log-port", SteelVal::new_dyn_writer_port(logs.clone()));
         let host = Mutex::new(host);
         engine.register_fn(
-            "yinz-command",
-            move |command: SteelVal| -> steel::rvals::Result<SteelVal> {
-                let command = bridge::from_command(&command).map_err(scheme_error)?;
-                let reply =
-                    host.lock().map_err(scheme_error)?(command.clone()).map_err(scheme_error)?;
+            "%async-native-command",
+            move |actor: SteelVal,
+                  permission: SteelVal,
+                  command: SteelVal|
+                  -> steel::rvals::Result<SteelVal> {
+                let scope = bridge::Scope::from_sdk(&actor, &permission).map_err(scheme_error)?;
+                let command = scope.command(&command).map_err(scheme_error)?;
+                let reply = host.lock().map_err(scheme_error)?(scope, command.clone())
+                    .map_err(scheme_error)?;
                 binary::reply(&command, &reply).map_err(scheme_error)
             },
         );
-        let command = engine
-            .extract_value("yinz-command")
-            .map_err(|error| anyhow!("registering host command bridge: {error}"))?;
-        engine.register_value("%async-native-command", command);
         engine.register_fn(
             "%yinz-validate-command",
             |value: SteelVal| -> steel::rvals::Result<()> {

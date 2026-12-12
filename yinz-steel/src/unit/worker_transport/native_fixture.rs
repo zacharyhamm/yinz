@@ -322,6 +322,14 @@ impl Launch {
     }
 
     pub fn start_with(self, case: Option<diagnostics::Case>) -> (WorkerRuntime, File, Witness) {
+        self.launch(case, None)
+    }
+
+    pub fn launch(
+        self,
+        case: Option<diagnostics::Case>,
+        limit: Option<usize>,
+    ) -> (WorkerRuntime, File, Witness) {
         #[cfg(target_os = "linux")]
         let mut command = Command::new("/proc/self/exe");
         #[cfg(target_os = "macos")]
@@ -345,9 +353,10 @@ impl Launch {
             .env(
                 PRIVATE,
                 format!(
-                    "{input} {ack} {saved} {} {} {a} {b} {c}",
+                    "{input} {ack} {saved} {} {} {a} {b} {c} {}",
                     self.until,
-                    u8::from(self.large)
+                    u8::from(self.large),
+                    limit.unwrap_or_default()
                 ),
             );
         // SAFETY: descriptors remain reserved through spawn. Only async-signal-safe
@@ -364,8 +373,13 @@ impl Launch {
                 Ok(())
             });
         }
-        let runtime =
-            WorkerRuntime::spawn(command, Box::new(Ok), transport::Fixture::Guarded, None).unwrap();
+        let runtime = WorkerRuntime::spawn(
+            command,
+            Box::new(|_, _, command| Ok(command)),
+            transport::Fixture::Guarded,
+            None,
+        )
+        .unwrap();
         let pid = runtime.process_id();
         (
             runtime,
@@ -386,6 +400,7 @@ struct Wire {
     until: u64,
     gate: Watched<u8>,
     large: bool,
+    limit: usize,
     sequence: AtomicU64,
     callback: AtomicBool,
 }
@@ -396,6 +411,13 @@ impl FrameIo for Wire {
     }
     fn output(&self) -> impl Write + '_ {
         &self.wire
+    }
+    fn callback_limit(&self) -> usize {
+        if self.limit == 0 {
+            crate::worker::MAX_FRAME
+        } else {
+            self.limit
+        }
     }
     fn codec(&self, phase: Phase) -> FrameCodec {
         if phase == Phase::Call {
@@ -418,8 +440,10 @@ impl FrameIo for Wire {
                 );
             }
         }
-        self.callback
-            .store(phase == Phase::CallbackReply && !self.large, SeqCst);
+        self.callback.store(
+            phase == Phase::CallbackReply && !self.large && self.limit == 0,
+            SeqCst,
+        );
         STEEL_CODEC
     }
 }
@@ -458,7 +482,7 @@ impl Read for Reader<'_> {
 #[ignore = "private direct child of the Steel transport tests"]
 fn ordinary_worker() {
     let Ok(value) = env::var(PRIVATE) else { return };
-    let [input, ack, wire, until, large, a, b, c]: [u64; 8] = value
+    let [input, ack, wire, until, large, a, b, c, limit]: [u64; 9] = value
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect::<Vec<_>>()
@@ -532,6 +556,7 @@ fn ordinary_worker() {
         until,
         gate,
         large: large == 1,
+        limit: limit.try_into().unwrap(),
         sequence: 0.into(),
         callback: false.into(),
     })

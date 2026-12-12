@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 fn runtime() -> Runtime {
-    Runtime::new(Ok).unwrap()
+    Runtime::new(|_, _, command| Ok(command)).unwrap()
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn bridge_preserves_json_types_and_integer_extremes() {
 
 #[test]
 fn host_errors_are_scheme_errors() {
-    let mut runtime = Runtime::new(|_| Err(anyhow!("permission denied"))).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Err(anyhow!("permission denied"))).unwrap();
     assert!(runtime
         .eval("(yinz-command \"GetPluginIds\")")
         .unwrap_err()
@@ -409,7 +409,7 @@ fn interruption_stops_running_bytecode() {
     use std::sync::mpsc;
     use std::time::Duration;
     let (ready, started) = mpsc::channel();
-    let mut runtime = Runtime::new(move |_| {
+    let mut runtime = Runtime::new(move |_, _, _| {
         ready.send(()).context("signaling bytecode start")?;
         Ok(Value::Null)
     })
@@ -425,7 +425,7 @@ fn interruption_stops_running_bytecode() {
 
 #[test]
 fn scheme_sort_and_exception_handler_support_plugin_callbacks() {
-    let mut runtime = Runtime::new(|_| Err(anyhow!("permission denied"))).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Err(anyhow!("permission denied"))).unwrap();
     assert_eq!(
         runtime
             .eval("(sort '(3 1 2) (lambda (a b) (< a b)))")
@@ -438,7 +438,7 @@ fn scheme_sort_and_exception_handler_support_plugin_callbacks() {
 
 #[test]
 fn checking_compiles_without_executing_host_commands_or_output() {
-    let mut runtime = Runtime::new(|_| panic!("check executed a host command")).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| panic!("check executed a host command")).unwrap();
     runtime.check("(yinz-command \"GetPluginIds\") (display \"must not execute\") (error \"not during check\")").unwrap();
     assert!(runtime.check("(missing-command)").is_err());
     assert!(runtime.check("(define)").is_err());
@@ -450,9 +450,11 @@ fn injected_monotonic_clock_drives_the_precompiled_async_sdk() {
     use std::sync::atomic::{AtomicU64, Ordering};
     let now = Arc::new(AtomicU64::new(0));
     let clock = now.clone();
-    let mut runtime =
-        Runtime::new_with_clock(|_| Ok(Value::Null), move || clock.load(Ordering::Relaxed))
-            .unwrap();
+    let mut runtime = Runtime::new_with_clock(
+        |_, _, _| Ok(Value::Null),
+        move || clock.load(Ordering::Relaxed),
+    )
+    .unwrap();
     runtime
         .eval(
             r#"
@@ -537,7 +539,7 @@ fn bridge_accepts_a_large_host_tab_inventory_within_the_ipc_budget() {
 
 #[test]
 fn compile_only_diagnostics_include_the_failing_source() {
-    let mut runtime = Runtime::new(|_| anyhow::bail!("check must not execute")).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| anyhow::bail!("check must not execute")).unwrap();
     let error = runtime
         .check("(define valid 1)\n(lambda (x))")
         .unwrap_err()
@@ -547,7 +549,7 @@ fn compile_only_diagnostics_include_the_failing_source() {
 
 #[test]
 fn agent_model_boundary_rejects_unknown_operations_and_invalid_arguments() {
-    let mut runtime = Runtime::new(|_| panic!("pure models must not call the host")).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| panic!("pure models must not call the host")).unwrap();
     for (namespace, operation, args) in [
         ("unknown", "FetchLimit", json!([])),
         ("store", "unknown", json!([])),
@@ -581,7 +583,7 @@ fn agent_model_boundary_rejects_unknown_operations_and_invalid_arguments() {
 
 #[test]
 fn agent_model_recognizes_legacy_worker_sources_without_host_calls() {
-    let mut runtime = Runtime::new(|_| panic!("pure models must not call the host")).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| panic!("pure models must not call the host")).unwrap();
     let entries = json!([{"revision":1, "kind":"message", "text":"answer",
         "worker_id":"worker", "event_id":"message:[\"old-turn\",\"conversation:worker:reply\"]"}]);
     for (source, worker, expected) in [
@@ -646,7 +648,7 @@ fn injected_wall_clock_tracks_the_same_replay_time_as_monotonic_clock() {
     let mono = clock.clone();
     let wall = clock.clone();
     let mut runtime = Runtime::new_with_clocks(
-        Ok,
+        |_, _, command| Ok(command),
         move || mono.load(std::sync::atomic::Ordering::SeqCst),
         move || wall.load(std::sync::atomic::Ordering::SeqCst) as i64,
     )
@@ -674,7 +676,7 @@ fn data_sdk_pages_through_host_calls_with_optional_initial_cursors() {
     ] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let calls = seen.clone();
-        let mut runtime = Runtime::new(move |command| {
+        let mut runtime = Runtime::new(move |_, _, command| {
             let mut calls = calls.lock().unwrap();
             calls.push(command);
             Ok(if calls.len() == 1 {
@@ -716,7 +718,7 @@ fn data_sdk_rejects_missing_or_stalled_response_cursors() {
         if let Some(cursor) = cursor {
             page["next_cursor"] = cursor;
         }
-        let mut runtime = Runtime::new(move |_| Ok(page.clone())).unwrap();
+        let mut runtime = Runtime::new(move |_, _, _| Ok(page.clone())).unwrap();
         let error = runtime
             .invoke(
                 "yinz-data-fetch-all",
@@ -852,7 +854,7 @@ fn server_metadata_is_host_supplied_once_and_does_not_depend_on_guest_config() {
 fn explicit_mock_callbacks_preserve_lexical_state_and_reentrant_controls() {
     let stored = std::sync::Arc::new(std::sync::Mutex::new(None::<crate::JsonCallback>));
     let callbacks = stored.clone();
-    let mut runtime = Runtime::new(move |value| {
+    let mut runtime = Runtime::new(move |_, _, value| {
         let callback = callbacks.lock().unwrap().clone().unwrap();
         callback.call(value)
     })
@@ -1029,15 +1031,8 @@ fn client_timezone_helpers_select_the_actor_and_preserve_null_and_raw_events() {
     use std::sync::{Arc, Mutex};
     let commands = Arc::new(Mutex::new(Vec::new()));
     let sent = commands.clone();
-    let mut runtime = Runtime::new(move |envelope| {
-        let actor = envelope
-            .pointer("/__yinz_runtime/client")
-            .cloned()
-            .unwrap_or(json!(3));
-        let command = envelope
-            .pointer("/__yinz_runtime/command")
-            .cloned()
-            .unwrap_or(envelope);
+    let mut runtime = Runtime::new(move |actor, _, command| {
+        let actor = json!(actor.map(|a| a.id).unwrap_or(3));
         sent.lock().unwrap().push(command.clone());
         Ok(if command == "GetPluginIds" {
             json!({"client_id":actor})

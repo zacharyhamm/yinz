@@ -16,7 +16,7 @@ pub(crate) fn check(
 ) -> PluginCheckReport {
     let checked = (|| -> Result<PluginCheckReport> {
         if matches!(mode, PluginCheckMode::Semantic | PluginCheckMode::Prepare) {
-            let mut runtime = yinz_steel::Runtime::new(|_| {
+            let mut runtime = yinz_steel::Runtime::new(|_, _, _| {
                 bail!("host commands are unavailable while checking a plugin")
             })?;
             let mut root = super::source_root(path, root)?;

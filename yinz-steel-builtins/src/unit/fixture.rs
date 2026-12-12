@@ -285,7 +285,7 @@ fn fixture_pipes_route_sources_queue_commands_and_one_shot_frames() {
 fn fixture_data_roundtrip_guards_revisions_and_closes_the_watch() {
     let commands = Arc::new(Mutex::new(Vec::<Value>::new()));
     let recorded = commands.clone();
-    let mut runtime = Runtime::new(move |command: Value| {
+    let mut runtime = Runtime::new(move |_, _, command: Value| {
         serde_json::from_value::<yinz_types::data::PluginCommand>(command.clone()).unwrap();
         recorded.lock().unwrap().push(command.clone());
         Ok(if command.get("DataDefineEntity").is_some() { json!({"created":true}) }

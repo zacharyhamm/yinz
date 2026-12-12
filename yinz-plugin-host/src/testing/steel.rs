@@ -93,9 +93,12 @@ impl Capture {
         }
         Ok(())
     }
-    fn command(shared: &Arc<Mutex<Self>>, command: Value) -> Result<Value> {
-        let envelope = command.get("__yinz_runtime");
-        let actual = envelope.map(|value| &value["command"]).unwrap_or(&command);
+    fn command(
+        shared: &Arc<Mutex<Self>>,
+        actor: Option<yinz_steel::worker::Actor>,
+        permission_id: Option<String>,
+        actual: Value,
+    ) -> Result<Value> {
         if let Some(line) = actual.get("__yinz_test_log") {
             shared
                 .lock()
@@ -106,12 +109,11 @@ impl Capture {
         let decoded: PluginCommand = yinz_steel::binary::decode_command(actual.clone())
             .context("invalid plugin command in test")?;
         shared.lock().unwrap().refuse_own_pane_command(&decoded)?;
-        if let Some(envelope) = envelope.filter(|value| value["permission_id"].is_string()) {
+        if let Some(id) = permission_id {
             let PluginCommand::RequestPluginPermissions(permissions) = decoded else {
                 bail!("permission callback requires RequestPluginPermissions");
             };
-            let id = envelope["permission_id"].as_str().unwrap().to_owned();
-            let client = serde_json::from_value(envelope["client"].clone())
+            let client = serde_json::from_value(json!(actor.map(|actor| actor.id)))
                 .context("mock permission client")?;
             shared
                 .lock()
@@ -123,8 +125,7 @@ impl Capture {
         }
         let reply = Self::reply(
             shared,
-            yinz_steel::binary::expand_command_bytes(actual.clone())
-                .context("encode mocked command")?,
+            yinz_steel::binary::expand_command_bytes(actual).context("encode mocked command")?,
         )?;
         if let PluginCommand::Pick(yinz_types::pick::PickCommand::Cancel {
             request_id,
@@ -374,7 +375,9 @@ impl State {
                 let clock = self.now.clone();
                 let wall_clock = self.wall_clock.clone();
                 let mut plugin = Runtime::new_with_clocks(
-                    move |command| Capture::command(&capture, command),
+                    move |actor, permission_id, command| {
+                        Capture::command(&capture, actor, permission_id, command)
+                    },
                     move || clock.load(Ordering::Relaxed),
                     move || wall_clock.load(Ordering::Relaxed),
                 )?;
@@ -701,7 +704,7 @@ pub(super) fn execute(request: Request) -> Result<Value> {
     HOST.with(|host| *host.borrow_mut() = Some(state));
     let _reset = ResetHost;
     let mut runtime = Runtime::new_with_clocks(
-        |_| bail!("host commands are unavailable in test cases; use a mocked plugin harness"),
+        |_, _, _| bail!("host commands are unavailable in test cases; use a mocked plugin harness"),
         move || clock.load(Ordering::Relaxed),
         move || wall_clock.load(Ordering::Relaxed),
     )?;

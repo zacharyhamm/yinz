@@ -43,15 +43,21 @@ impl SteelPlugin {
         let output = encode_reply(pipe, &reply)?;
         dispatch(
             self.env_mut(),
+            None,
+            None,
             serde_json::to_value(PluginCommand::CliPipeOutput(pipe.clone(), output))?,
         )?;
         dispatch(
             self.env_mut(),
+            None,
+            None,
             serde_json::to_value(PluginCommand::UnblockCliPipeInput(pipe.clone()))?,
         )?;
         if close {
             dispatch(
                 self.env_mut(),
+                None,
+                None,
                 serde_json::to_value(PluginCommand::CloseSelf)?,
             )?;
         }

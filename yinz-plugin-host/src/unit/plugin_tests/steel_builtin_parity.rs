@@ -79,14 +79,8 @@ impl Pair {
         let now = Arc::new(AtomicU64::new(0));
         let clock = now.clone();
         let mut steel = yinz_steel::Runtime::new_with_clock(
-            move |command: Value| {
-                let (command, client) = match command.get("__yinz_runtime") {
-                    Some(envelope) => (
-                        envelope["command"].clone(),
-                        envelope["client"].as_u64().unwrap() as u32,
-                    ),
-                    None => (command, 1),
-                };
+            move |actor, _, command: Value| {
+                let client = actor.map_or(1, |a| a.id);
                 recorded.lock().unwrap().push((command.clone(), client));
                 let name = command
                     .as_str()
@@ -543,7 +537,7 @@ fn configuration_palette_discovers_full_default_configuration() {
         "action_properties": editor::action_properties(), "action_children": editor::action_children(),
         "sections": editor::SECTIONS, "section_timing": {}, "templates": editor::templates(&config).unwrap(),
     });
-    let mut runtime = yinz_steel::Runtime::new(|_| Ok(Value::Null)).unwrap();
+    let mut runtime = yinz_steel::Runtime::new(|_, _, _| Ok(Value::Null)).unwrap();
     runtime
         .eval(&yinz_steel_builtins::fixture_source("configuration-palette").unwrap())
         .unwrap();

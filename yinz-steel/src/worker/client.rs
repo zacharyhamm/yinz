@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
-type Host = Box<dyn FnMut(Value) -> Result<Value> + Send>;
+type Host = Box<dyn FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send>;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use tests::native_wait::{Cause, Guard};
@@ -291,7 +291,7 @@ fn value(output: Output) -> Value {
 impl WorkerRuntime {
     pub fn new(
         binary: &Path,
-        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
     ) -> Result<Self> {
         Self::start(binary, Box::new(host), Reporter::default())
     }
@@ -299,7 +299,7 @@ impl WorkerRuntime {
     /// Report newly retained ordinary stderr on failure and retirement.
     pub fn new_with_stderr(
         binary: &Path,
-        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         Self::start(binary, Box::new(host), Reporter::new(Box::new(sink)))
@@ -644,7 +644,13 @@ impl WorkerRuntime {
             if let Some(w) = self.probe.as_mut().and_then(|p| p.watch.as_mut()) {
                 w.dispatch(&response, self.diagnostics.ordinary());
             }
-            match response {
+            let (actor, permission_id, command) = match response {
+                Response::BareHostCall(command) => (None, None, command),
+                Response::HostCall {
+                    actor,
+                    permission_id,
+                    command,
+                } => (actor, permission_id, command),
                 Response::Finished(finished) => return charges.finish(kind, None, finished),
                 Response::Prefix(result) => {
                     result.validate(kind, true)?;
@@ -654,26 +660,25 @@ impl WorkerRuntime {
                     };
                     return charges.finish(kind, Some(result), finished);
                 },
-                Response::HostCall(command) => {
-                    let started = Instant::now();
-                    let reply = (self.host)(command).map_err(|error| format!("{error:#}"));
-                    // The worker is waiting on host I/O, not spending its execution budget.
-                    deadline += started.elapsed();
-                    // Drop the primary reply before encoding the small fallback.
-                    let primary = self.stage(&Request::HostReply(reply));
-                    let frame = match primary {
-                        Err(error @ FrameError::PayloadTooLarge { .. }) => {
-                            let error = frame_error(error, Phase::ParentRequest);
-                            self.stage(&Request::HostReply(Err(format!(
-                                "host reply exceeds worker transport limit: {error:#}"
-                            ))))
-                        },
-                        result => result,
-                    }
-                    .map_err(|error| frame_error(error, Phase::ParentRequest))?;
-                    self.send_frame(&frame, deadline)?;
+            };
+            let started = Instant::now();
+            let reply =
+                (self.host)(actor, permission_id, command).map_err(|error| format!("{error:#}"));
+            // The worker is waiting on host I/O, not spending its execution budget.
+            deadline += started.elapsed();
+            // Drop the primary reply before encoding the small fallback.
+            let primary = self.stage(&Request::HostReply(reply));
+            let frame = match primary {
+                Err(error @ FrameError::PayloadTooLarge { .. }) => {
+                    let error = frame_error(error, Phase::ParentRequest);
+                    self.stage(&Request::HostReply(Err(format!(
+                        "host reply exceeds worker transport limit: {error:#}"
+                    ))))
                 },
+                result => result,
             }
+            .map_err(|error| frame_error(error, Phase::ParentRequest))?;
+            self.send_frame(&frame, deadline)?;
         }
     }
 

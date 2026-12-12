@@ -348,7 +348,8 @@ impl FrameIo for CallbackIo {
         let case = self.peer.case;
         if events.is_empty() {
             assert!(match request {
-                Response::HostCall(value) => case.kind() == Some("HostCall") && value == "probe",
+                Response::BareHostCall(value) =>
+                    case.kind() == Some("HostCall") && value == "probe",
                 _ => false,
             });
             events.push(Event::Enter);
@@ -359,7 +360,7 @@ impl FrameIo for CallbackIo {
             );
             assert!(matches!(
                 (case, request),
-                (Case::LoopHost, Response::HostCall(value)) if value == "second"
+                (Case::LoopHost, Response::BareHostCall(value)) if value == "second"
             ));
             events.push(Event::Retry);
         }
@@ -606,7 +607,7 @@ fn start(case: Case) -> WorkerRuntime {
         .0
         .inspect(|child| guard.enroll(child, actual == identity && pin.current())));
     assert!(runtime.transport.pending().is_empty() && runtime.diagnostics.ordinary().is_empty());
-    runtime.host = Box::new(|_| panic!("unexpected host dispatch"));
+    runtime.host = Box::new(|_, _, _| panic!("unexpected host dispatch"));
     runtime.probe = Some(Probe {
         diagnostic: Some(Observation {
             case,

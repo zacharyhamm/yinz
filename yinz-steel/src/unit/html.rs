@@ -1,7 +1,7 @@
 use crate::Runtime;
 use serde_json::Value;
 fn runtime() -> Runtime {
-    Runtime::new(|_| Ok(Value::Null)).unwrap()
+    Runtime::new(|_, _, _| Ok(Value::Null)).unwrap()
 }
 #[test]
 fn opaque_html_escapes_and_builds_documents() {

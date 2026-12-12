@@ -361,14 +361,14 @@ impl SteelPlugin {
         let worker_started = Instant::now();
         let runtime = Runtime::new_with_stderr(
             &binary,
-            move |command| {
+            move |actor, permission_id, command| {
                 let mut host = commands
                     .lock()
                     .map_err(|_| anyhow!("Steel host lock poisoned"))?;
                 let env = host
                     .as_mut()
                     .context("host commands are unavailable during module initialization")?;
-                dispatch(env, command)
+                dispatch(env, actor, permission_id, command)
             },
             move |bytes| {
                 let text = String::from_utf8_lossy(bytes);
@@ -914,49 +914,43 @@ pub(crate) fn dispose_generation(generation: u64) {
     RUNTIMES.with(|runtimes| runtimes.borrow_mut().remove(&generation));
 }
 
-fn dispatch(env: &mut PluginEnv, value: Value) -> Result<Value> {
-    if let Some(envelope) = value.get("__yinz_runtime") {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Command {
-            client: yinz_types::internal_ids::ClientId,
-            generation: Option<uuid::Uuid>,
-            command: Value,
-            permission_id: Option<String>,
-        }
-        anyhow::ensure!(
-            value.as_object().is_some_and(|value| value.len() == 1),
-            "invalid Steel command envelope"
-        );
-        let command: Command =
-            serde_json::from_value(envelope.clone()).context("invalid Steel callback context")?;
-        let client = match command.generation {
-            Some(id) => {
-                let actor = crate::ClientId::for_attachment(
-                    command.client.get(),
-                    yinz_types::render_negotiation::AttachmentGeneration(*id.as_bytes()),
-                );
-                anyhow::ensure!(
-                    env.issued_actors.contains(&actor),
-                    "unknown Steel acting attachment"
-                );
-                actor
-            },
-            None => {
-                anyhow::ensure!(
-                    env.issued_actors.contains(&command.client)
-                        || (env.client_id.generation().is_none() && env.issued_actors.is_empty()),
-                    "missing Steel acting attachment"
-                );
-                command.client
-            },
-        };
-        let previous = std::mem::replace(&mut env.client_id, client);
-        let result = dispatch_command(env, command.command, command.permission_id);
-        env.client_id = previous;
-        return result;
-    }
-    dispatch_command(env, value, None)
+fn dispatch(
+    env: &mut PluginEnv,
+    actor: Option<Actor>,
+    permission_id: Option<String>,
+    command: Value,
+) -> Result<Value> {
+    let Some(actor) = actor else {
+        return dispatch_command(env, command, permission_id);
+    };
+    let client = match actor.generation {
+        Some(generation) => {
+            let id =
+                uuid::Uuid::parse_str(&generation).context("invalid Steel callback context")?;
+            let client = crate::ClientId::for_attachment(
+                actor.id,
+                yinz_types::render_negotiation::AttachmentGeneration(*id.as_bytes()),
+            );
+            anyhow::ensure!(
+                env.issued_actors.contains(&client),
+                "unknown Steel acting attachment"
+            );
+            client
+        },
+        None => {
+            let client = crate::ClientId::new(actor.id);
+            anyhow::ensure!(
+                env.issued_actors.contains(&client)
+                    || (env.client_id.generation().is_none() && env.issued_actors.is_empty()),
+                "missing Steel acting attachment"
+            );
+            client
+        },
+    };
+    let previous = std::mem::replace(&mut env.client_id, client);
+    let result = dispatch_command(env, command, permission_id);
+    env.client_id = previous;
+    result
 }
 
 fn dispatch_command(

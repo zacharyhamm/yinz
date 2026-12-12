@@ -15,7 +15,7 @@ use yinz_types::{
 /// Encode an owned command as a bare JSON value for [`crate::decode_command`].
 ///
 /// Native-only metadata, nonfinite typed numbers and oversized compact payloads or
-/// typed Blobs produce errors. The host supplies the actor envelope and applies
+/// typed Blobs produce errors. The host receives the actor separately and applies
 /// service-specific rules, including timer scheduling.
 pub fn encode_command(mut command: PluginCommand) -> Result<Value> {
     validate_command_native_metadata(&command)?;

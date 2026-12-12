@@ -308,7 +308,7 @@ fn cancellation_interrupts_guest_loops_and_skips_unload() {
 #[test]
 fn invalid_commands_are_rejected_before_dispatch() {
     let mut env = env();
-    assert!(dispatch(&mut env, json!({"Subscribe": ["NotAnEvent"]})).is_err());
+    assert!(dispatch(&mut env, None, None, json!({"Subscribe": ["NotAnEvent"]})).is_err());
     assert!(env.subscriptions.lock().unwrap().is_empty());
 }
 
@@ -335,7 +335,7 @@ fn notification_history_waits_for_a_busy_screen() {
         ));
         response_channel.send(vec![]).unwrap();
     });
-    let result = dispatch(&mut env, json!("ListNotifications"));
+    let result = dispatch(&mut env, None, None, json!("ListNotifications"));
     let _ = finished.send(());
     screen.join().unwrap();
     assert_eq!(result.unwrap(), json!([]));
@@ -534,24 +534,43 @@ fn plugin_fixtures_and_examples_declare_their_panes_at_the_top_level() {
 #[test]
 fn callback_context_preserves_and_restores_the_acting_client() {
     let mut env = env();
+    let numeric = crate::ClientId::new(9);
+    let attached = crate::ClientId::for_attachment(
+        9,
+        yinz_types::render_negotiation::AttachmentGeneration([3; 16]),
+    );
     let original = env.client_id;
-    let reply = dispatch(
-        &mut env,
-        json!({"__yinz_runtime": {
-            "client": 9, "command": "GetPluginIds", "permission_id": null
-        }}),
-    )
-    .unwrap();
-    assert_eq!(reply["client_id"], 9);
-    assert_eq!(env.client_id, original);
-    assert!(dispatch(
-        &mut env,
-        json!({"__yinz_runtime": {
-            "client": 9, "command": {"Subscribe": ["invalid"]}, "permission_id": null
-        }})
-    )
-    .is_err());
-    assert_eq!(env.client_id, original);
+    for (owner, requester) in [
+        (original, numeric),
+        (attached, numeric),
+        (numeric, attached),
+    ] {
+        env.client_id = owner;
+        if owner != original {
+            env.issued_actors.insert(requester);
+        }
+        let mut call = |command| {
+            let result = dispatch(&mut env, Some(actor_context(requester)), None, command);
+            assert_eq!(env.client_id, owner);
+            result
+        };
+        assert_eq!(call(json!("GetPluginIds")).unwrap()["client_id"], 9);
+        assert!(call(json!({"Subscribe": ["invalid"]})).is_err());
+        assert_eq!(
+            call(json!({"RequestPluginPermissions": ["ReadFiles"]}))
+                .unwrap_err()
+                .to_string(),
+            "missing Steel coordinator"
+        );
+        let error = call(json!({"FsRead":{"path":"/host/file","offset":null,"max_bytes":null}}))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("request it with RequestPluginPermissions"),
+            "{error:#}"
+        );
+    }
 }
 
 fn repl_env() -> PluginEnv {
@@ -998,9 +1017,9 @@ fn cell_pixel_size_dispatch_uses_acting_client_without_permissions() {
     for expected in [json!({"width": 9, "height": 18}), Value::Null] {
         let result = dispatch(
             &mut env,
-            json!({"__yinz_runtime": {
-                "client": 9, "command": "GetCellPixelSize", "permission_id": null
-            }}),
+            Some(actor_context(crate::ClientId::new(9))),
+            None,
+            json!("GetCellPixelSize"),
         )
         .unwrap();
         assert_eq!(result, expected);
@@ -1185,7 +1204,9 @@ fn client_timezone_real_dispatch_selects_actor_and_preserves_server_local_offset
     let mut call = |command: Value| {
         dispatch(
             &mut env,
-            json!({"__yinz_runtime":{"client":9,"command":command,"permission_id":null}}),
+            Some(actor_context(crate::ClientId::new(9))),
+            None,
+            command,
         )
     };
     assert_eq!(
@@ -1326,10 +1347,15 @@ fn granted_cwd_queries_preserve_distinct_guest_path_projections() {
             }
         });
         let query = json!({"GetPaneCwd":{"pane_id":{"Terminal":1}}});
-        assert_eq!(dispatch(&mut env, query.clone()).unwrap(), cwd);
-        assert_eq!(dispatch(&mut env, query).unwrap_err().to_string(), "gone");
+        assert_eq!(dispatch(&mut env, None, None, query.clone()).unwrap(), cwd);
         assert_eq!(
-            dispatch(&mut env, json!("GetPluginIds")).unwrap(),
+            dispatch(&mut env, None, None, query)
+                .unwrap_err()
+                .to_string(),
+            "gone"
+        );
+        assert_eq!(
+            dispatch(&mut env, None, None, json!("GetPluginIds")).unwrap(),
             json!({
                 "initial_cwd": initial, "plugin_id":u32::MAX, "client_id":u32::MAX, "yinz_pid":std::process::id(),
                 "host_id":yinz_types::internal_ids::HostId::new("test-host"), "hostname":yinz_runtime::host_identity::host_display_name(),
@@ -1491,31 +1517,55 @@ fn callback_rejects_attachment_and_cancellation_before_decoding() {
         9,
         yinz_types::render_negotiation::AttachmentGeneration(*generation.as_bytes()),
     );
-    let wire = json!({"__yinz_runtime":{
-        "client":9,"generation":generation,"command":{"Write":{"$yinz-bytes":"!"}},
-        "permission_id":null
-    }});
+    let wire = json!({"Write":{"$yinz-bytes":"!"}});
     env.cancel.store(true, Ordering::Release);
-
-    let mut malformed = wire.clone();
-    malformed["extra"] = Value::Null;
-    assert_eq!(
-        dispatch(&mut env, malformed).unwrap_err().to_string(),
-        "invalid Steel command envelope"
+    let reject = |env: &mut PluginEnv, context, message| {
+        let owner = env.client_id;
+        let error = dispatch(env, Some(context), None, wire.clone()).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert!(!env.cancel_tripped.load(Ordering::Acquire));
+        assert_eq!(env.client_id, owner);
+    };
+    reject(
+        &mut env,
+        Actor {
+            id: 9,
+            generation: Some("invalid".into()),
+        },
+        "invalid Steel callback context",
     );
-    assert!(!env.cancel_tripped.load(Ordering::Acquire));
-    assert_eq!(env.client_id, original);
-
-    assert_eq!(
-        dispatch(&mut env, wire.clone()).unwrap_err().to_string(),
-        "unknown Steel acting attachment"
+    reject(
+        &mut env,
+        actor_context(actor),
+        "unknown Steel acting attachment",
     );
-    assert!(!env.cancel_tripped.load(Ordering::Acquire));
-    assert_eq!(env.client_id, original);
-
+    env.client_id = actor;
+    let numeric = crate::ClientId::new(9);
+    reject(
+        &mut env,
+        actor_context(numeric),
+        "missing Steel acting attachment",
+    );
+    env.client_id = original;
+    env.issued_actors.insert(crate::ClientId::new(8));
+    reject(
+        &mut env,
+        actor_context(numeric),
+        "missing Steel acting attachment",
+    );
     env.issued_actors.insert(actor);
+    reject(
+        &mut env,
+        Actor {
+            id: 9,
+            generation: Some(uuid::Uuid::from_u128(10).to_string()),
+        },
+        "unknown Steel acting attachment",
+    );
     assert_eq!(
-        dispatch(&mut env, wire.clone()).unwrap_err().to_string(),
+        dispatch(&mut env, Some(actor_context(actor)), None, wire.clone())
+            .unwrap_err()
+            .to_string(),
         CANCELLED_BY_HOST
     );
     assert!(env.cancel_tripped.load(Ordering::Acquire));
@@ -1524,7 +1574,7 @@ fn callback_rejects_attachment_and_cancellation_before_decoding() {
     let mut uncancelled = self::env();
     uncancelled.issued_actors.insert(actor);
     let original = uncancelled.client_id;
-    let error = dispatch(&mut uncancelled, wire).unwrap_err();
+    let error = dispatch(&mut uncancelled, Some(actor_context(actor)), None, wire).unwrap_err();
     assert_eq!(
         format!("{error:#}"),
         "invalid yinz command or arguments: decode command bytes: invalid binary payload base64"
@@ -1561,8 +1611,9 @@ fn raw_binary_replies_and_watch_event_keep_compact_wire() {
     assert_ne!(actor, env.owner_client_id);
     let (send, observe) = channels::unbounded();
     env.senders.to_plugin = Some(SenderWithContext::new(send));
-    let call =
-        |env: &mut PluginEnv, cmd: PluginCommand| dispatch(env, serde_json::to_value(cmd).unwrap());
+    let call = |env: &mut PluginEnv, cmd: PluginCommand| {
+        dispatch(env, None, None, serde_json::to_value(cmd).unwrap())
+    };
 
     assert_eq!(
         call(
@@ -1814,6 +1865,8 @@ fn raw_git_probe_reply_preserves_success_pending_and_error() {
             started.recv_timeout(deadline).unwrap();
             let result = dispatch(
                 &mut env,
+                None,
+                None,
                 json!({"GetPaneGitProbe": {
                     "pane_id":{"Terminal":7}, "cwd":"/requested", "refresh_token":"refresh-1",
                 }}),
@@ -1862,10 +1915,7 @@ fn actor() -> crate::ClientId {
 fn callback(env: &mut PluginEnv, command: Value) -> Result<Value> {
     let owner = env.client_id;
     env.issued_actors.insert(actor());
-    let result = dispatch(
-        env,
-        json!({"__yinz_runtime":{"client":9,"generation":uuid::Uuid::from_bytes([7;16]),"command":command}}),
-    );
+    let result = dispatch(env, Some(actor_context(actor())), None, command);
     assert_eq!(env.client_id, owner);
     result
 }

@@ -109,7 +109,7 @@ impl Pair {
         let recorded = steel_commands.clone();
         let replies = steel_replies.clone();
         let zone = offset.clone();
-        let mut steel = yinz_steel::Runtime::new(move |command: Value| {
+        let mut steel = yinz_steel::Runtime::new(move |_, _, command: Value| {
             let typed = yinz_steel::binary::decode_command(command.clone()).unwrap();
             recorded.lock().unwrap().push(command.clone());
             if matches!(typed, PluginCommand::GetLocalUtcOffset { .. }) {

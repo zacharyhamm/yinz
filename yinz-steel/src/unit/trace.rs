@@ -6,7 +6,7 @@ fn runtime(source: &str) -> (Runtime, Arc<Mutex<Vec<Value>>>) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let commands = sent.clone();
     let mut runtime = Runtime::new_with_clock(
-        move |command| {
+        move |_, _, command| {
             commands.lock().unwrap().push(command);
             Ok(Value::Null)
         },
@@ -133,10 +133,7 @@ fn logging_stays_out_of_render_frames_and_has_an_independent_budget() {
 }
 #[test]
 fn trace_watch_disposal_and_disabled_completions_preserve_cleanup() {
-    let mut runtime = Runtime::new(|command| {
-        let command = command
-            .pointer("/__yinz_runtime/command")
-            .unwrap_or(&command);
+    let mut runtime = Runtime::new(|_, _, command| {
         Ok(if command.get("DataWatch").is_some() {
             json!({"watch_id":17,"rows":{"columns":[],"rows":[]}})
         } else {

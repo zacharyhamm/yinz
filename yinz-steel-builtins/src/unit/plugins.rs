@@ -95,7 +95,7 @@ fn plugin_with_command_observer(
     }));
     let captured = host.clone();
     let name = tag.to_owned();
-    let mut runtime = Runtime::new(move |command: Value| {
+    let mut runtime = Runtime::new(move |_, _, command: Value| {
         observe(&command);
         let typed = yinz_steel::binary::decode_command(command.clone())
             .unwrap_or_else(|error| panic!("invalid host command {command}: {error}"));

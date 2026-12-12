@@ -2,11 +2,14 @@ use crate::Runtime;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-fn runtime(source: &str) -> (Runtime, Arc<Mutex<Vec<Value>>>) {
+type Call = (Option<crate::worker::Actor>, Option<String>, Value);
+type Commands = Arc<Mutex<Vec<Call>>>;
+
+fn runtime(source: &str) -> (Runtime, Commands) {
     let commands = Arc::new(Mutex::new(Vec::new()));
     let sent = commands.clone();
-    let mut runtime = Runtime::new(move |command| {
-        sent.lock().unwrap().push(command);
+    let mut runtime = Runtime::new(move |actor, permission_id, command| {
+        sent.lock().unwrap().push((actor, permission_id, command));
         Ok(Value::Null)
     })
     .unwrap();
@@ -15,10 +18,15 @@ fn runtime(source: &str) -> (Runtime, Arc<Mutex<Vec<Value>>>) {
     (runtime, commands)
 }
 
-fn cursor_command(client: u32, cursor: Value) -> Value {
-    json!({"__yinz_runtime": {
-        "client": client, "command": {"ShowCursor": cursor}, "permission_id": null
-    }})
+fn cursor_command(client: u32, cursor: Value) -> Call {
+    (
+        Some(crate::worker::Actor {
+            id: client,
+            generation: None,
+        }),
+        None,
+        json!({"ShowCursor": cursor}),
+    )
 }
 
 #[test]
@@ -317,11 +325,7 @@ fn deferred_command_replies_are_correlated_and_restore_the_originating_client() 
         .lock()
         .unwrap()
         .iter()
-        .find_map(|command| {
-            command
-                .pointer("/__yinz_runtime/command/RunCommand/3/__yinz_async")
-                .cloned()
-        })
+        .find_map(|(_, _, command)| command.pointer("/RunCommand/3/__yinz_async").cloned())
         .unwrap();
     runtime.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
     runtime
@@ -332,11 +336,8 @@ fn deferred_command_replies_are_correlated_and_restore_the_originating_client() 
     assert_eq!(runtime.render(1, 40).unwrap(), "ok");
     let commands = commands.lock().unwrap();
     let last = commands.last().unwrap();
-    assert_eq!(
-        last.pointer("/__yinz_runtime/command"),
-        Some(&json!("GetPluginIds"))
-    );
-    assert_eq!(last.pointer("/__yinz_runtime/client"), Some(&json!(1)));
+    assert_eq!(last.2, json!("GetPluginIds"));
+    assert_eq!(last.0.as_ref().unwrap().id, 1);
 }
 
 #[test]
@@ -377,7 +378,7 @@ fn rejected_imported_callback_keeps_source_location_through_deferred_chains() {
         std::collections::BTreeMap::from([("dependency.scm".to_owned(), dependency.to_owned())]),
     )
     .unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     runtime.eval_with_source_root(
         "(require \"./dependency.scm\") (define (load config) (yinz-then (yinz-then (yinz-sleep 0) explode) (lambda (value) value)))",
         &mut root,
@@ -395,7 +396,7 @@ fn rejected_imported_callback_keeps_source_location_through_deferred_chains() {
 fn named_entry_callbacks_keep_diagnostics_without_a_real_filesystem_path() {
     let source = "(define (load config)\n  (yinz-then (yinz-sleep 0)\n    (lambda (ignored) (error \"entry failure\"))))";
     for from_root in [false, true] {
-        let mut runtime = Runtime::new(Ok).unwrap();
+        let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
         if from_root {
             let mut root = crate::modules::SourceRoot::embedded(
                 "virtual/main.scm",
@@ -443,12 +444,7 @@ fn permission_waits_require_private_completion_and_timers_resume_deferred_hooks(
         .lock()
         .unwrap()
         .iter()
-        .find_map(|command| {
-            command
-                .pointer("/__yinz_runtime/permission_id")
-                .filter(|id| id.is_string())
-                .cloned()
-        })
+        .find_map(|(_, id, _)| id.clone().map(Value::String))
         .unwrap();
     runtime
         .invoke("yinz-async-permission", vec![id, json!({"Ok": "Granted"})])
@@ -655,4 +651,89 @@ fn web_startup_load_completion_waits_for_its_deferred_and_rejects_failure() {
             assert_eq!(runtime.value("%async-loaded").unwrap(), true);
         }
     }
+}
+
+pub(crate) mod geometry {
+    use super::*;
+    use crate::worker::Actor;
+    pub(crate) const SOURCE: &str = r#"
+        (define pending #f)
+        (define answer #f)
+        (define (start)
+          (define d (yinz-deferred))
+          (set! pending d)
+          (yinz-catch (yinz-then d (lambda (_) (set! answer (yinz-cell-pixel-size))))
+            (lambda (e) (set! answer e)))
+          json-null)
+        (define (deliver)
+          (yinz-resolve! pending json-null)
+          (yinz-async-poll)
+          (list %async-actor %async-client answer (yinz-cell-pixel-size)))
+        (define (permission)
+          (vector-ref (yinz-wait-for-permissions '("ReadFiles")) 6))
+    "#;
+
+    pub(crate) fn host(
+        calls: Commands,
+    ) -> impl FnMut(Option<Actor>, Option<String>, Value) -> anyhow::Result<Value> + Send {
+        move |actor, id, command| {
+            let mut calls = calls.lock().unwrap();
+            calls.push((actor, id, command));
+            match calls.len() {
+                1 => Ok(json!({"width":9,"height":18})),
+                3 => anyhow::bail!("geometry failed"),
+                _ => Ok(Value::Null),
+            }
+        }
+    }
+
+    pub(crate) fn check(calls: Commands, mut invoke: impl FnMut(&str, Vec<Value>) -> Value) {
+        let actor = |suffix| Actor {
+            id: 2,
+            generation: Some(format!("00000000-0000-0000-0000-{suffix:012}")),
+        };
+        let (a, b) = (actor(1), actor(2));
+        for answer in [json!({"width":9,"height":18}), json!("geometry failed")] {
+            invoke("yinz-async-enter", vec![a.clone().into_sdk()]);
+            invoke("start", vec![]);
+            invoke("yinz-async-enter", vec![b.clone().into_sdk()]);
+            assert_eq!(
+                invoke("deliver", vec![]),
+                json!([b.clone().into_sdk(), 2, answer, null])
+            );
+        }
+        let id = invoke("permission", vec![]).as_str().unwrap().to_owned();
+        assert!(!id.is_empty());
+        invoke("yinz-async-enter", vec![json!(false)]);
+        assert_eq!(invoke("yinz-cell-pixel-size", vec![]), Value::Null);
+        let geometry = |a| (a, None, json!("GetCellPixelSize"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                geometry(Some(a.clone())),
+                geometry(Some(b.clone())),
+                geometry(Some(a)),
+                geometry(Some(b.clone())),
+                (
+                    Some(b.clone()),
+                    None,
+                    json!({"Subscribe":["PermissionRequestResult"]})
+                ),
+                (
+                    Some(b),
+                    Some(id),
+                    json!({"RequestPluginPermissions":["ReadFiles"]})
+                ),
+                geometry(None)
+            ]
+        );
+    }
+}
+
+#[test]
+fn deferred_geometry_keeps_callback_actor() {
+    let calls = Commands::default();
+    let mut runtime = Runtime::new(geometry::host(calls.clone())).unwrap();
+    runtime.eval(geometry::SOURCE).unwrap();
+    geometry::check(calls, |name, args| runtime.invoke(name, args).unwrap());
 }

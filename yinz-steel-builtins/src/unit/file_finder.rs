@@ -408,7 +408,7 @@ fn finder_project_titles_follow_worktree_gitdir_and_ignore_detached_heads() {
         ),
         ("/host/work/detached/.git/HEAD", "abcdef1234\n"),
     ]);
-    let mut runtime = Runtime::new(move |command: Value| {
+    let mut runtime = Runtime::new(move |_, _, command: Value| {
         serde_json::from_value::<yinz_types::data::PluginCommand>(command.clone()).unwrap();
         if let Some(metadata) = command.get("FsMetadata") {
             let path = metadata["path"].as_str().unwrap();

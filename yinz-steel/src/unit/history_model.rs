@@ -5,7 +5,7 @@ use yinz_types::internal_ids::DataRevision;
 use yinz_types::plugin_data::REV_ABSENT;
 
 fn runtime() -> Runtime {
-    Runtime::new(|_| anyhow::bail!("document models must not call the host")).unwrap()
+    Runtime::new(|_, _, _| anyhow::bail!("document models must not call the host")).unwrap()
 }
 fn run() -> agents::AgentRun {
     serde_json::from_value(json!({

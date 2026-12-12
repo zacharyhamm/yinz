@@ -1,7 +1,7 @@
 use crate::Runtime;
 
 fn check(source: &str, expected: &str) {
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     assert_eq!(
         runtime.eval(source).unwrap().values.last().unwrap(),
         expected,
@@ -59,7 +59,7 @@ fn regex_unicode_indices_groups_and_simple_folding() {
 
 #[test]
 fn regex_rejects_invalid_or_unbounded_work() {
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     for source in [
         r#"(regex "[")"#,
         r#"(regex "a" "g")"#,
@@ -100,7 +100,7 @@ fn strings_count_characters_and_preserve_fields() {
         r#"(define builder (string-builder)) (string-builder-append! builder "é") (string-builder-append! builder "🙂") (string-builder->string builder)"#,
         r#""é🙂""#,
     );
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     for source in [
         r#"(string-copy "é" 2)"#,
         r#"(string-copy "é" 1 0)"#,
@@ -174,7 +174,7 @@ fn multiple_values_validate_arity_and_simultaneous_scope() {
     check("(list (call-with-values (lambda () (values 1 2)) +) (call-with-values (lambda () (values)) list) (call-with-values (lambda () 7) list))", "(3 () (7))");
     check("(define count 0) (define-values (a b) (begin (set! count (+ count 1)) (values 3 4))) (list a b count)", "(3 4 1)");
     check("(let ([a 9]) (let-values ([(a b) (values 1 2)] [(c) (values a)] [() (values)]) (list a b c)))", "(1 2 9)");
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     for source in [
         "(let-values ([(a b) (values 1)]) a)",
         "(define-values (a) (values 1 2))",
@@ -211,7 +211,7 @@ fn define_values_expansions_are_independent_and_hygienic() {
 
 #[test]
 fn define_values_arity_errors_retain_the_form_source_location() {
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let error = runtime
         .eval_with_path(
             "\n\n(define-values (first second) (values 1))",
@@ -227,7 +227,7 @@ fn define_values_arity_errors_retain_the_form_source_location() {
 fn structs_are_distinct_immutable_and_confined() {
     check("(struct point (x y)) (struct other (x y)) (define value (point 3 4)) (list (point? value) (other? value) (point-x value) (point-y value))", "(#true #false 3 4)");
     check("(let ([list-ref #f] [make-struct-type #f]) (struct point (value)) (point-value (point 9)))", "9");
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     runtime
         .eval("(struct point (x)) (struct other (x))")
         .unwrap();
@@ -252,7 +252,7 @@ fn structs_and_multiple_values_export_from_confined_modules() {
         "values.scm".into(),
         "(provide point point? point-x a b c) (struct point (x)) (define-values (a b) (values 3 4)) (define-values () (values)) (define-values (c) (values 5))".into(),
     )])).unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let output = runtime
         .eval_with_source_root(
             "(require \"./values.scm\") (list (point? (point a)) (point-x (point b)) a b c)",
@@ -265,7 +265,10 @@ fn structs_and_multiple_values_export_from_confined_modules() {
 #[test]
 fn form_feed_parses_formats_and_reparses() {
     let source = r#"(define page "one\ftwo") (string-split page "\f")"#;
-    Runtime::new(Ok).unwrap().check(source).unwrap();
+    Runtime::new(|_, _, command| Ok(command))
+        .unwrap()
+        .check(source)
+        .unwrap();
     check(source, r#"("one" "two")"#);
     let formatted = crate::format::format(source).unwrap();
     assert!(formatted.contains(r"\f"));

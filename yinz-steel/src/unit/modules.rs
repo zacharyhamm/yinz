@@ -74,7 +74,7 @@ fn embedded_modules_resolve_from_each_importers_directory() {
         ]),
     )
     .unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let result = runtime
         .eval_with_source_root(
             "(require \"./left/main.scm\" \"./right/main.scm\") (+ left right)",
@@ -94,7 +94,7 @@ fn require_selectors_preserve_renames_and_quoted_data() {
         )]),
     )
     .unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let result = runtime.eval_with_source_root("(require (prefix-in item: (only-in \"./values.scm\" answer))) (list item:answer '(require \"./not-an-import.scm\"))", &mut root).unwrap();
     assert_eq!(
         result.values.last().unwrap(),
@@ -123,7 +123,7 @@ fn case_datums_are_inert_but_key_and_clause_imports_are_confined() {
     assert_eq!(modules.len(), 3);
 
     let mut root = SourceRoot::embedded("main.scm", BTreeMap::new()).unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let output = runtime
         .eval_with_source_root(
             r#"(case '(require "./missing.scm") [((require "./missing.scm")) 7])"#,
@@ -221,7 +221,7 @@ fn imported_modules_are_checked_without_running_initializers() {
         )]),
     )
     .unwrap();
-    let mut runtime = Runtime::new(|_| panic!("check ran imported initializer")).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| panic!("check ran imported initializer")).unwrap();
     runtime
         .check_with_source_root("(require \"./value.scm\") x", &mut root)
         .unwrap();
@@ -285,7 +285,7 @@ fn module_file_graph_and_import_depth_limits_are_enforced() {
         })
         .collect();
     let mut root = SourceRoot::embedded("main.scm", sources).unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let error = runtime
         .check_with_source_root("(require \"./0.scm\")", &mut root)
         .unwrap_err();
@@ -321,7 +321,7 @@ fn plugin_locations_preserve_urls_and_refuse_symlinks_or_escapes() {
     }
     let mut sources = sources;
     let mut runtime =
-        Runtime::new(|_| panic!("location lookup must not dispatch a host command")).unwrap();
+        Runtime::new(|_, _, _| panic!("location lookup must not dispatch a host command")).unwrap();
     runtime.eval_with_source_root("(define location (yinz-plugin-location)) (define sibling (yinz-plugin-resolve \"./日本 space.scm\"))", &mut sources).unwrap();
     assert_eq!(
         runtime.value("location").unwrap(),
@@ -418,7 +418,7 @@ fn plugin_copy_keeps_original_sources_and_a_confined_deduplicated_graph() {
         .copy_to(destination.path(), Path::new("../escape"))
         .is_err());
     let mut copied = SourceRoot::file(&entry, None).unwrap();
-    let mut runtime = Runtime::new(Ok).unwrap();
+    let mut runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
     let evaluated = runtime
         .eval_with_source_root(&copied.read_entry().unwrap(), &mut copied)
         .unwrap();
@@ -439,7 +439,7 @@ fn plugin_copy_keeps_original_sources_and_a_confined_deduplicated_graph() {
 fn web_sdk_private_app_source_does_not_expand_the_guest_import_boundary() {
     let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sent = commands.clone();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         sent.lock().unwrap().push(command);
         Ok(serde_json::Value::Null)
     })
@@ -469,12 +469,7 @@ fn web_sdk_private_app_source_does_not_expand_the_guest_import_boundary() {
         .lock()
         .unwrap()
         .iter()
-        .map(|envelope| {
-            let command = envelope
-                .pointer("/__yinz_runtime/command")
-                .unwrap_or(envelope);
-            command.as_object().unwrap().keys().next().unwrap().clone()
-        })
+        .map(|command| command.as_object().unwrap().keys().next().unwrap().clone())
         .collect();
     assert_eq!(names, ["HttpAssets", "HttpPublish", "HttpPublish"]);
 }

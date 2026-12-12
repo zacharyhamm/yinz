@@ -232,11 +232,7 @@ impl SteelReference {
         let plugin = name.to_owned();
         let commands = Commands::default();
         let recorded = commands.clone();
-        let host = move |value: Value| {
-            let value = value
-                .get("__yinz_runtime")
-                .map(|envelope| envelope["command"].clone())
-                .unwrap_or(value);
+        let host = move |_, _, value: Value| {
             let command = yinz_steel::binary::decode_command(value)?;
             if headless && let Some(refused) = own_pane_command(&command, me) {
                 panic!(

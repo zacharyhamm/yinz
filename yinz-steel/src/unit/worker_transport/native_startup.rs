@@ -932,7 +932,7 @@ fn prepare(run: &Run, binary: &Path) -> Setup {
         spawn_worker: |command, launch| {
             WorkerRuntime::spawn(
                 command,
-                Box::new(Ok),
+                Box::new(|_, _, command| Ok(command)),
                 transport::Fixture::Guarded,
                 Some(launch),
             )

@@ -6,7 +6,7 @@ fn typed_binary_values_preserve_bytes_without_reinterpreting_json_objects() {
     let bytes = vec![0, 255, 128, 195, 40, 10, 0];
     let encoded = binary::encode(&bytes).unwrap();
     let expected = encoded.clone();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         if command.get("FsRead").is_some() {
             Ok(encoded.clone())
         } else {
@@ -47,11 +47,7 @@ fn typed_binary_values_preserve_bytes_without_reinterpreting_json_objects() {
 
 #[test]
 fn compact_commands_and_eight_mib_text_keep_their_supported_sizes() {
-    let mut runtime = Runtime::new(|command| {
-        let command = command
-            .get("__yinz_runtime")
-            .and_then(|value| value.get("command"))
-            .unwrap_or(&command);
+    let mut runtime = Runtime::new(|_, _, command| {
         if let Some(write) = command.get("FsWrite") {
             let bytes = binary::decode(&write["contents"])?;
             assert_eq!(bytes.len(), 8 * 1024 * 1024);
@@ -95,7 +91,7 @@ fn invalid_compact_payloads_are_rejected_only_at_binary_positions() {
         crate::from_scheme(&crate::to_scheme(&marker).unwrap()).unwrap(),
         marker
     );
-    let mut runtime = Runtime::new(|_| Ok(json!({"$yinz-bytes":"%%%"}))).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Ok(json!({"$yinz-bytes":"%%%"}))).unwrap();
     assert!(runtime
         .eval("(yinz-command (hash \"FsRead\" (hash)))")
         .is_err());
@@ -104,7 +100,7 @@ fn invalid_compact_payloads_are_rejected_only_at_binary_positions() {
 
 #[test]
 fn legacy_project_parser_borrows_large_bytevector_without_integer_list_expansion() {
-    let mut runtime = Runtime::new(|_| Ok(Value::Null)).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Ok(Value::Null)).unwrap();
     runtime.eval(r#"(define input (bytes-append (string->bytes "{\"agent\":{\"name\":\"agent\",\"root\":\"/work/agent\"}}") (make-bytes 200000 32)))
       (define registry (yinz-agent-model "projects" "ParseLegacy" (list input)))"#).unwrap();
     assert_eq!(
@@ -123,7 +119,7 @@ fn large_data_blobs_use_only_typed_data_positions_and_leave_text_json_unchanged(
     let blob = binary::encode(&vec![255; size]).unwrap();
     let rows = json!({"columns":["blob","text"], "rows":[[{"Blob":blob},{"Text":"{\"$yinz-bytes\":\"AA==\"}"}]], "truncated":false,"next_cursor":null});
     let watch_rows = rows.clone();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         if command.get("DataFetch").is_some() {
             return Ok(rows.clone());
         }
@@ -182,7 +178,7 @@ fn recorded_commands_expand_only_typed_bytes_without_reordering_other_fields() {
 
 #[test]
 fn worker_event_dispatch_uses_the_same_typed_binary_boundary() {
-    let mut runtime = Runtime::new(|_| Ok(Value::Null)).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Ok(Value::Null)).unwrap();
     runtime
         .eval(
             r#"(define received #f)
@@ -207,7 +203,7 @@ fn worker_event_dispatch_uses_the_same_typed_binary_boundary() {
 
 #[test]
 fn scoped_agent_models_borrow_large_binary_inputs_without_expanding_integer_lists() {
-    let mut runtime = Runtime::new(|_| Ok(Value::Null)).unwrap();
+    let mut runtime = Runtime::new(|_, _, _| Ok(Value::Null)).unwrap();
     runtime.eval(r#"
         (define (model name . args) (yinz-agent-model "providers" "WithSnapshot" (list '() "agents" name args)))
         (define padding (make-bytes 200000 32))
@@ -235,7 +231,7 @@ fn remote_git_probe_replies_keep_large_bytes_compact_until_native_parsing() {
     metadata.extend(vec![b'\n'; 200000]);
     let reply = json!({"host":"ssh.example", "cwd":"/work/tree", "exit_code":0,
         "metadata":binary::encode(&metadata).unwrap(), "config":binary::encode(&vec![0; 200000]).unwrap()});
-    let mut runtime = Runtime::new(move |_| Ok(reply.clone())).unwrap();
+    let mut runtime = Runtime::new(move |_, _, _| Ok(reply.clone())).unwrap();
     runtime.eval(r#"(define probe (yinz-command (hash "GetPaneGitProbe" (hash))))
         (define result (yinz-agent-model "providers" "WithSnapshot" (list '() "agents" "GitProbe"
           (list (hash-ref probe "exit_code") (hash-ref probe "metadata") (hash-ref probe "config")))))"#).unwrap();
@@ -249,13 +245,17 @@ fn remote_git_probe_replies_keep_large_bytes_compact_until_native_parsing() {
     assert!(runtime.value("result").unwrap()["Checkout"].is_object());
 }
 
-type Commands = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+type Call = (Option<crate::worker::Actor>, Option<String>, Value);
+type Commands = std::sync::Arc<std::sync::Mutex<Vec<Call>>>;
 
 fn recording_runtime() -> (Runtime, Commands) {
     let commands = Commands::default();
     let captured = commands.clone();
-    let runtime = Runtime::new(move |command| {
-        captured.lock().unwrap().push(command);
+    let runtime = Runtime::new(move |actor, permission_id, command| {
+        captured
+            .lock()
+            .unwrap()
+            .push((actor, permission_id, command));
         Ok(Value::Null)
     })
     .unwrap();
@@ -263,6 +263,10 @@ fn recording_runtime() -> (Runtime, Commands) {
 }
 
 fn take_command(commands: &Commands) -> Value {
+    take_call(commands).2
+}
+
+fn take_call(commands: &Commands) -> Call {
     let mut commands = commands.lock().unwrap();
     assert_eq!(commands.len(), 1);
     commands.pop().unwrap()
@@ -328,12 +332,11 @@ fn data_define_entity_blob_default_is_compact_in_actor_callback() {
         (r#"(list "blobs" 7 (list positional))"#, true, true),
     ] {
         runtime.eval(&format!("(send {def})")).unwrap();
-        let value = take_command(&commands);
-        let envelope = &value["__yinz_runtime"];
-        assert_eq!(envelope["client"], 9);
-        assert_eq!(envelope["generation"], generation);
-        assert_eq!(envelope.get("permission_id"), Some(&Value::Null));
-        let command = &envelope["command"];
+        let (actor, permission_id, command) = take_call(&commands);
+        let actor = actor.unwrap();
+        assert_eq!(actor.id, 9);
+        assert_eq!(actor.generation.as_deref(), Some(generation));
+        assert_eq!(permission_id, None);
         let payload = &command["DataDefineEntity"];
         assert_eq!(payload["namespace"], "shared:demo");
         assert_eq!(payload["allow_destructive"], false);
@@ -371,7 +374,7 @@ fn data_define_entity_blob_default_is_compact_in_actor_callback() {
             json!({"$yinz-bytes":"AID/"})
         };
         assert_eq!(default["Blob"], bytes);
-        let typed = binary::decode_command(command.clone()).unwrap();
+        let typed = binary::decode_command(command).unwrap();
         if let Some(expected) = &expected {
             assert_eq!(&typed, expected);
         } else {
@@ -734,14 +737,7 @@ fn nested_action_bytevector_keeps_command_container_wire() {
 #[test]
 fn command_depth_keeps_bridge_and_mock_limits() {
     let (mut runtime, commands) = recording_runtime();
-    runtime.eval(r#"
-        (define (nest left action)
-          (if (= left 0) action
-              (nest (- left 1) (hash "SkipConfirm" (hash "action" action)))))
-        (define (send wrappers)
-          (yinz-command (hash "SetContextMenu" (hash "request_id" 13 "items"
-            (list (hash "actions" (list (nest wrappers (hash "SearchInput" (hash "input" (bytes 0 128 255)))))))))))
-    "#).unwrap();
+    runtime.eval(MENU).unwrap();
     runtime.eval("(send 28)").unwrap();
     let wire = take_command(&commands);
     let mut action = &wire["SetContextMenu"]["items"][0]["actions"][0];
@@ -827,7 +823,7 @@ fn command_aggregate_byte_budget_counts_all_compact_leaves() {
 
 #[test]
 fn bare_data_fetch_preserves_numeric_object_row_key() {
-    let mut runtime = Runtime::new(|command| {
+    let mut runtime = Runtime::new(|_, _, command| {
         assert_eq!(command, json!({"DataFetch":{}}));
         Ok(
             json!({"columns":["blob"],"rows":{"01":[{"Blob":{"$yinz-bytes":"AID/"}}]},
@@ -876,7 +872,7 @@ fn shared_codec_values_keep_scheme_bytevectors_lists_hashes_and_null() {
         pending,
     ]
     .into_iter();
-    let mut runtime = Runtime::new(move |cmd| {
+    let mut runtime = Runtime::new(move |_, _, cmd| {
         if cmd.get("GetPaneGitProbe").is_some() {
             Ok(git.next().unwrap())
         } else if cmd.get("FsRead").is_some() {
@@ -967,7 +963,7 @@ fn large_git_reply_inbound_aggregate_boundary() {
         )
         .unwrap();
         let mut once = Some(wire);
-        let mut runtime = Runtime::new(move |cmd| {
+        let mut runtime = Runtime::new(move |_, _, cmd| {
             assert_eq!(cmd, json!({"GetPaneGitProbe":{}}));
             Ok(once.take().unwrap())
         })
@@ -1027,7 +1023,7 @@ fn typed_reply_sdk_and_steel_bridge_share_bare_wire() {
     let dump = encode_typed_reply(&layout, dump).unwrap();
     assert_eq!(dump, expected_wire);
     let mut probes = [wire, pending].into_iter();
-    let mut runtime = Runtime::new(move |command| {
+    let mut runtime = Runtime::new(move |_, _, command| {
         if command.get("GetPaneGitProbe").is_some() {
             Ok(probes.next().unwrap())
         } else {
@@ -1053,5 +1049,69 @@ fn typed_reply_sdk_and_steel_bridge_share_bare_wire() {
             .unwrap()
             .values,
         [r#"("/src" #true (0 128 255) (255 0) #true #true #true)"#]
+    );
+}
+
+const MENU: &str = r#"
+        (define (nest left action)
+          (if (= left 0) action
+              (nest (- left 1) (hash "SkipConfirm" (hash "action" action)))))
+        (define (send wrappers)
+          (yinz-command (hash "SetContextMenu" (hash "request_id" 13 "items"
+            (list (hash "actions" (list (nest wrappers (hash "SearchInput" (hash "input" (bytes 0 128 255)))))))))))
+    "#;
+
+#[test]
+fn raw_actor_preserves_scoped_command_budget() {
+    let (mut runtime, commands) = recording_runtime();
+    runtime.eval(MENU).unwrap();
+    for raw in [
+        Value::Null,
+        json!(0),
+        json!(2),
+        json!({"id":2,"generation":"e28a2613-873e-4ec0-97c9-03904a897cf0"}),
+        json!(false),
+    ] {
+        runtime
+            .invoke("yinz-async-enter", vec![raw.clone()])
+            .unwrap();
+        let limit = if raw == false { 28 } else { 27 };
+        for n in [limit, limit + 1, 1] {
+            let source = format!("(send {n})");
+            if n > limit {
+                assert_bridge_rejection(
+                    &mut runtime,
+                    &commands,
+                    &source,
+                    "JSON bridge nesting exceeds 64",
+                );
+                continue;
+            }
+            runtime.eval(&source).unwrap();
+            let (actor, id, wire) = take_call(&commands);
+            assert_eq!(
+                actor.map(crate::worker::Actor::into_sdk),
+                (raw != false && !raw.is_null()).then(|| raw.clone())
+            );
+            assert_eq!(id, None);
+            let mut action = &wire["SetContextMenu"]["items"][0]["actions"][0];
+            for _ in 0..n {
+                action = &action["SkipConfirm"]["action"];
+            }
+            assert_eq!(action["SearchInput"]["input"], json!([0, 128, 255]));
+        }
+    }
+    runtime
+        .eval(r#"(yinz-wait-for-permissions '("ReadFiles"))"#)
+        .unwrap();
+    let commands = commands.lock().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(
+        commands[1],
+        (
+            None,
+            None,
+            json!({"RequestPluginPermissions":["ReadFiles"]})
+        )
     );
 }

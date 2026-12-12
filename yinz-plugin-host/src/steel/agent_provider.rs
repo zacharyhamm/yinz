@@ -4,7 +4,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::provider::AgentProvider;
 
 pub(crate) fn inspect(path: &Path, source: &str) -> Result<AgentProvider> {
-    let mut runtime = yinz_steel::Runtime::new(|_| {
+    let mut runtime = yinz_steel::Runtime::new(|_, _, _| {
         bail!("host commands are unavailable during provider inspection")
     })?;
     let mut root = super::source_root(path, None)?;

@@ -28,16 +28,9 @@ impl Harness {
         let now = Arc::new(AtomicU64::new(0));
         let clock = now.clone();
         let mut runtime = Runtime::new_with_clock(
-            move |envelope| {
-                let actor = envelope
-                    .pointer("/__yinz_runtime/client")
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let command = envelope
-                    .pointer("/__yinz_runtime/command")
-                    .cloned()
-                    .unwrap_or(envelope);
-                let name = command
+            move |actor, _, command| {
+            let actor = json!(actor.map(|a| a.id));
+            let name = command
                     .as_str()
                     .or_else(|| command.as_object()?.keys().next().map(String::as_str))
                     .unwrap();

@@ -96,6 +96,7 @@ struct Script {
     events: Vec<&'static str>,
     reserve_hits: Vec<(Phase, usize)>,
     reply_reservations: Vec<usize>,
+    logical_limit: usize,
     cap_request: bool,
     cap_finished: bool,
     caps: Vec<(Phase, usize)>,
@@ -123,6 +124,7 @@ impl Fixture {
             events: Vec::new(),
             reserve_hits: Vec::new(),
             reply_reservations: Vec::new(),
+            logical_limit: crate::worker::MAX_FRAME,
             cap_request: false,
             cap_finished: false,
             caps: Vec::new(),
@@ -174,6 +176,10 @@ impl FrameIo for Fixture {
         if let Some(source) = self.lock().worker_setup.clone() {
             runtime.eval(&source).unwrap();
         }
+    }
+
+    fn callback_limit(&self) -> usize {
+        self.lock().logical_limit
     }
 
     fn entering(&self, _: &Response) {
@@ -945,7 +951,7 @@ fn invalid_continuations_and_failed_drains() {
 
     for primary in [true, false] {
         for logs in [true, false] {
-            let runtime = Runtime::new(Ok).unwrap();
+            let runtime = Runtime::new(|_, _, command| Ok(command)).unwrap();
             let (broken, mut good) = if logs {
                 (&runtime.logs, runtime.output.clone())
             } else {
@@ -1233,4 +1239,59 @@ fn typed_worker_ops_drain_error_priority() {
         assert_eq!(error, expected);
         assert_eq!(reported, lines);
     }
+}
+
+#[test]
+fn scoped_hostcall_preflight_preserves_callback_error() {
+    let request = r#"{"H":{"actor":{"id":2,"generation":null},"permission_id":null,"command":"GetPluginIds"}}"#;
+    let limit = 71 + 1 + 4 + r#""GetPluginIds""#.len();
+    assert!(request.len() < limit);
+    let fixture = Fixture::new([
+        ready(),
+        eval(
+            r#"(begin (yinz-async-enter 2)
+            (with-handler (lambda (e) (error-object-message e))
+              (yinz-command "GetPluginIds!")))"#,
+        ),
+        failure("serialize Steel worker frame"),
+        eval(r#"(yinz-command "GetPluginIds")"#),
+        output(Phase::CallbackRequest, request),
+        input(Phase::CallbackReply, legacy_frame(REPLY)),
+        eval_result(SUCCESS),
+        Step::End,
+    ]);
+    fixture.lock().logical_limit = limit;
+    fixture.complete();
+    let script = fixture.lock();
+    assert_eq!(script.events, ["enter", "executed", "enter", "executed"]);
+    assert_finished_error(&script, "serialize Steel worker frame");
+    script.assert_finished_eval(1, SUCCESS);
+    assert_eq!(
+        script.callback_errors,
+        ["serialize Steel worker frame: Steel worker frame exceeds 96 MiB"]
+    );
+    assert_eq!(
+        script.phases,
+        [
+            Phase::Ready,
+            Phase::Call,
+            Phase::Finished,
+            Phase::Call,
+            Phase::CallbackRequest,
+            Phase::CallbackReply,
+            Phase::Finished,
+            Phase::Call
+        ]
+    );
+    assert_eq!(script.reply_reservations, [REPLY.len()]);
+    assert_eq!(
+        script.flushes,
+        [
+            Phase::Ready,
+            Phase::Finished,
+            Phase::CallbackRequest,
+            Phase::Finished
+        ]
+    );
+    assert!(script.publication.is_none());
 }

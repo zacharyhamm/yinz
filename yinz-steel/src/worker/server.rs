@@ -60,6 +60,15 @@ impl<T: FrameIo> Transport<T> {
             self.io.provisional(true);
             return Err(anyhow!(message));
         }
+        #[cfg(not(test))]
+        let codec = protocol::STEEL_CODEC;
+        #[cfg(test)]
+        let codec = yinz_plugin_protocol::frame::FrameCodec::new(
+            self.io.callback_limit().min(super::MAX_FRAME),
+        );
+        request
+            .check_callback(&codec)
+            .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
         self.io
             .write_frame(Phase::CallbackRequest, &request)
             .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
@@ -118,16 +127,26 @@ fn run(io: impl FrameIo) -> Result<()> {
         io,
         failure: Mutex::new(None),
     });
-    let mut runtime = Runtime::with_host(
-        {
-            let transport = Arc::clone(&transport);
-            move |command| match transport.exchange(Response::HostCall(command))? {
+    let mut runtime = Runtime::with_worker_host({
+        let transport = Arc::clone(&transport);
+        move |scope, command| {
+            let request = match scope {
+                crate::bridge::Scope::Bare => Response::BareHostCall(command),
+                crate::bridge::Scope::Scoped {
+                    actor,
+                    permission_id,
+                } => Response::HostCall {
+                    actor,
+                    permission_id,
+                    command,
+                },
+            };
+            match transport.exchange(request)? {
                 Request::HostReply(reply) => reply.map_err(|error| anyhow!(error)),
                 _ => Err(anyhow!("expected Steel host reply")),
             }
-        },
-        true,
-    )?;
+        }
+    })?;
     let pending = runtime.worker_pending_reader()?;
     let mut bound = false;
     let mut sources = None;

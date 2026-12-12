@@ -517,8 +517,8 @@ a typed `PluginCommand` and returns a fallible bare `serde_json::Value`.
 `decode_command` consumes the same bare value and accepts the compatibility
 forms below. Unit commands such as `"GetPluginIds"` are bare string tags.
 Ordinary metadata and opaque JSON retain their serde shapes, including JSON
-objects that happen to contain a `$yinz-bytes` key. Steel and the host handle
-the actor envelope around the command.
+objects that happen to contain a `$yinz-bytes` key. Steel sends the acting client and private
+permission request ID separately from the bare command.
 
 **Implemented (#503, #458)** · The encoder calls
 `validate_command_native_metadata(&command)` before staging bytes or serializing.
@@ -745,8 +745,18 @@ by the host before it is sent.
 
 **Decision**: host calls nest inside a call. A `HostCall` carries the command,
 the acting client it acts for and an optional permission-request id. The runner
-waits for the matching `HostReply` before it continues. This replaces the
-`__yinz_runtime` command wrapper and the separate `yinz-async-enter` call (#394).
+waits for the matching `HostReply` before it continues.
+
+**Implemented (#394)** · The private Steel protocol uses tag `H` with separate
+`actor`, `permission_id` and `command` fields for scoped callbacks, including
+detached callbacks with a null actor. Only unscoped calls use the compact
+`HostCall` tag with just the command. Scoped conversion retains the original
+depth, item and byte charges. Before staging a scoped callback, the worker
+counts the compact JSON bytes of the client number or null, permission ID or
+null and command, plus 71 bytes. With an attachment it also counts the encoded
+generation and uses 85 bytes of overhead. Both that total and the actual
+payload must fit 96 MiB, excluding the four-byte header. The separate
+`yinz-async-enter` call remains for inbound actor entry (#608).
 
 **Decision**: the acting-client invariants of
 `yinz-plugin-host/src/steel/CLAUDE.md` apply to every runner unchanged:
@@ -781,7 +791,7 @@ and `PermissionResult` retain their existing fields and also return `busy`.
 An omitted `busy` means false. Only `UnloadStatus` adds `unloaded`. Only
 `Render` adds frame text, which may be empty. Each operation returns its
 own captures (#395).
-A typical host callback takes two round trips for actor entry (#394) and
+A typical host callback takes two round trips for actor entry (#608) and
 the call. The host combines redraw requests across a compound delivery
 and publishes the final load state to the registered web
 parent generation after processing both captures. An ordinary permission update
@@ -1927,8 +1937,8 @@ owning issue.
 
 | Coupling | Where (today) | Disposition | Owner | Status |
 |---|---|---|---|---|
-| `yinz-async-enter` before each host-capable callback | `steel/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #394 | **Decision** |
-| `yinz-async-enter` for each reply during the unload grace | `steel/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #394 | **Decision** |
+| `yinz-async-enter` before each host-capable callback | `steel/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #608 | **Decision** |
+| `yinz-async-enter` for each reply during the unload grace | `steel/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Decision** |
 | `yinz-async-retire` for lost recipients and explicit disconnects | Steel worker | `RetireClient` names the client and optional attachment generation | #392 | **Implemented** |
 | `yinz-async-poll` on tick | Steel worker | `Tick` | #392 | **Implemented** |
 | Post-evaluation poll | `steel/repl.rs` | Uses `Tick` today. The v1 runner keeps polling behind `eval`. | #392, #397 | **Implemented** for private Steel |
@@ -1945,8 +1955,8 @@ owning issue.
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
-| Two round trips (enter, call with captures) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #394 | **Decision** |
-| `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
+| Two round trips (enter, call with captures) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #608 | **Decision** |
+| Outbound command context | `steel/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
 | Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |

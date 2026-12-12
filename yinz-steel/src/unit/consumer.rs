@@ -5,7 +5,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-type Commands = Arc<Mutex<Vec<Value>>>;
+type Commands = Arc<Mutex<Vec<(Option<u32>, Value)>>>;
 struct Host {
     session: Value,
     fail: Option<String>,
@@ -21,9 +21,11 @@ fn runtime(source: &str) -> (Runtime, Commands, Arc<AtomicU64>, Arc<Mutex<Host>>
     }));
     let answers = host.clone();
     let mut runtime = Runtime::new_with_clock(
-        move |value| {
-            recorded.lock().unwrap().push(value.clone());
-            let command = value.pointer("/__yinz_runtime/command").unwrap_or(&value);
+        move |actor, _, command| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((actor.map(|a| a.id), command.clone()));
             let _: yinz_types::data::PluginCommand = serde_json::from_value(command.clone())
                 .unwrap_or_else(|error| panic!("invalid command {command}: {error}"));
             let name = command
@@ -50,12 +52,8 @@ fn commands(sent: &Commands, kind: &str) -> Vec<(Value, Value)> {
     sent.lock()
         .unwrap()
         .iter()
-        .filter_map(|value| {
-            let actor = value
-                .pointer("/__yinz_runtime/client")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let command = value.pointer("/__yinz_runtime/command").unwrap_or(value);
+        .filter_map(|(actor, command)| {
+            let actor = json!(actor);
             command.get(kind).cloned().map(|command| (command, actor))
         })
         .collect()

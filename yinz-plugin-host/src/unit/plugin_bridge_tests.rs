@@ -2621,6 +2621,7 @@ fn cli_pipe_after_queued_rekey(outcome: &str, cached: bool) {
         r#"
 (yinz-declare-pane)
 (define (pipe message)
+  (unless (and (equal? %async-actor 3) (equal? %async-client 3)) (error "wrong SDK pipe actor"))
   (unless (= (hash-ref (yinz-command "GetPluginIds") "client_id") 3) (error "wrong acting client"))
   (when (equal? (hash-ref message "name") "error") (error "pipe callback failed"))
   (equal? (hash-ref message "name") "render"))
