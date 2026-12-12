@@ -277,6 +277,9 @@ impl Session {
         Self::start(setup, true)
     }
     fn start(setup: impl FnOnce(&Path), attach: bool) -> Self {
+        Self::start_with_command(|dir, _| setup(dir), attach)
+    }
+    fn start_with_command(setup: impl FnOnce(&Path, &mut Command), attach: bool) -> Self {
         let mut session = Self(tempfile::tempdir().unwrap(), String::new(), None);
         let dir = session.0.path();
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &dir.join("yinz")).unwrap();
@@ -289,8 +292,9 @@ impl Session {
             .success());
         std::fs::write(dir.join("config.kdl"), "plugins { project-store location=\"yinz:project-store\" { shared true; }; agent-service location=\"yinz:agent-service\" { shared true; }; }\nload_plugins clear-defaults=true { \"project-store\"; \"agent-service\"; }\ndetachable_panes false\n").unwrap();
         std::fs::write(dir.join("layout.kdl"), "layout { pane command=\"/bin/sh\" { args \"-c\" \"printf 'PORTABLE READY\\n'; exec /bin/sh\"; }; }\n").unwrap();
-        setup(dir);
-        let out = command(dir)
+        let mut start = command(dir);
+        setup(dir, &mut start);
+        let out = start
             .args([
                 "--config-dir",
                 dir.to_str().unwrap(),
@@ -1918,4 +1922,31 @@ fn v1_repl_short_eval_with_session_host_access() {
         success(session.run(&["repl", "-e", expression], None)),
         json!(42)
     );
+}
+
+#[test]
+fn v1_repl_reports_missing_eval_capability() {
+    let session = Session::start_with_command(
+        |dir, start| {
+            // Only the REPL should launch the strict peer with no capabilities.
+            std::fs::write(
+                dir.join("config.kdl"),
+                "detachable_panes false\nload_plugins clear-defaults=true\n",
+            )
+            .unwrap();
+            let worker = dir.join("v1_peer");
+            std::fs::write(
+                worker.with_extension("py"),
+                include_str!("../../yinz-plugin-host/src/unit/v1_peer.py"),
+            )
+            .unwrap();
+            yinz_test_support::write_warm_script(&worker, r#"exec python3 -I -B "$0.py""#);
+            start
+                .env("YINZ_COMPILATION_WORKER", &worker)
+                .env("YINZ_TEST_WORKER_GENERATION", &worker);
+        },
+        false,
+    );
+    let out = session.run(&["repl", "-e", "42"], None);
+    failure(out, "runner strict 1 lacks capability eval");
 }

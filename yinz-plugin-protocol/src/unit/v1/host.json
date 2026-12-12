@@ -22,7 +22,7 @@
 {"Call":{"exchange_id":20,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":{"Message":{"name":"x","payload":"y"}}}},
 {"Call":{"exchange_id":21,"generation":7,"actor":{"id":1,"generation":null},"operation":{"Event":{"event":"InputReceived"}}}},
 {"Call":{"exchange_id":22,"generation":7,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"operation":"Tick"}},
-{"HostReply":{"exchange_id":4,"next_id":5,"reply":{"Ok":null}}},
+{"HostReply":{"exchange_id":4,"next_id":5,"reply":{"Ok":{"plugin_id":3,"yinz_pid":20,"initial_cwd":"/","client_id":2,"hostname":"local","host_id":"host7","max_session_name_bytes":81}}}},
 {"HostReply":{"exchange_id":5,"next_id":6,"reply":{"Err":"no"}}},
-{"HostReply":{"exchange_id":6,"next_id":7,"reply":{"Ok":null}}}
+{"HostReply":{"exchange_id":6,"next_id":7,"reply":{"Ok":{"plugin_id":3,"yinz_pid":20,"initial_cwd":"/","client_id":2,"hostname":"local","host_id":"host7","max_session_name_bytes":81}}}}
 ]

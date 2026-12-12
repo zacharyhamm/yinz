@@ -1,6 +1,6 @@
 //! Independent, bounded public peer. Deliberately no host session implementation.
 use std::io::{self, Read, Write};
-use yinz_plugin_protocol::v1::*;
+use yinz_plugin_protocol::{decode_command, decode_typed_reply, v1::*, TypedReply};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).expect("script");
@@ -89,12 +89,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {},
         }
         if matches!(c.operation, Operation::Update(_)) || mode == "forbidden" {
+            let client = c.actor.as_ref().map(|actor| actor.id);
             let callback = HostCall {
                 exchange_id: id,
                 actor: Some(c.actor),
                 permission_id: None,
                 command: json!("GetPluginIds"),
             };
+            let kind = (&decode_command(callback.command.clone())?).into();
             CODEC.write_json(&mut output, &RunnerMessage::HostCall(callback))?;
             let HostMessage::HostReply(reply) = CODEC.read_json(&mut input)? else {
                 panic!("expected HostReply")
@@ -103,6 +105,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(reply.reply.is_err(), mode == "forbidden");
             id = id.checked_add(1).unwrap();
             assert_eq!(reply.next_id, id);
+            if let Ok(payload) = reply.reply {
+                let TypedReply::PluginIds(ids) = decode_typed_reply(&kind, payload)? else {
+                    panic!("expected PluginIds")
+                };
+                assert_eq!(ids.plugin_id.get(), init.plugin.id);
+                assert_eq!(Some(ids.client_id.get()), client);
+            }
         }
         let mut f = Finished::success(id, Value::Unit);
         f.busy = worker.then_some(false);

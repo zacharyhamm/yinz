@@ -6,10 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_plugin_protocol::{
+    encode_host_reply,
     exchange::{
         AttachedExchange, DiagnosticPipe, FrameExchange, RetirementHandle, SteelHooks, Transfer,
     },
     v1::*,
+    TypedReply,
+};
+use yinz_types::{
+    data::{CommandType, PluginIds},
+    internal_ids::{ClientId, HostId, PluginId, ProcessId},
 };
 
 #[derive(Default)]
@@ -182,7 +188,18 @@ impl Peer {
                         next_id: s.next_id()?,
                         reply: if allowed {
                             ensure!(c.command == json!("GetPluginIds"));
-                            Ok(json!({"plugin_id":3}))
+                            Ok(encode_host_reply(
+                                &CommandType::GetPluginIds,
+                                TypedReply::PluginIds(PluginIds {
+                                    plugin_id: PluginId::new(3),
+                                    yinz_pid: ProcessId::new(20),
+                                    initial_cwd: "/".into(),
+                                    client_id: ClientId::new(1),
+                                    hostname: "local".into(),
+                                    host_id: HostId::new("host7"),
+                                    max_session_name_bytes: Some(81),
+                                }),
+                            )?)
                         } else {
                             Err("forbidden".into())
                         },

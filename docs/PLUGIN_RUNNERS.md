@@ -963,6 +963,12 @@ actor denotes bare scope, null denotes detached scope. HostReply carries
 commands and replies use the typed bare codecs without recursively
 interpreting opaque JSON.
 
+The golden files contain individual message examples. For `GetPluginIds`,
+pair the runner's HostCall with the host's HostReply by `exchange_id`.
+Examples 4 and 6 carry a complete `PluginIds` object in `Ok`, and 5 shows
+an error. The standalone runner uses `decode_typed_reply` to check each
+successful reply against the command it sent.
+
 Finished value wraps Unit, Frame(text), Unchanged, Status {finished},
 Eval {values}, Pane or Names in Ok, or contains Err with a string.
 The optional error_detail distinguishes Entry, EvalLimit, Setup causes

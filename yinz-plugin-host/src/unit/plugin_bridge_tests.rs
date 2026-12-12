@@ -11724,22 +11724,53 @@ fn check_repl_owner(cached: bool, eval: bool, competitor: &str, broadcast: Optio
     assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
     deliver(&mut test, "A", "__yinz_repl_eval");
     test.settle(plugin);
-    let mut outputs = vec![];
-    for (instruction, _) in test.receiver::<ServerInstruction>().try_iter() {
-        if let ServerInstruction::CliPipeOutput(stream, text) = instruction {
-            assert_eq!(stream, "A");
-            outputs.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+    let owner_reply = |test: &TestBridge| {
+        let mut outputs = vec![];
+        for (instruction, _) in test.receiver::<ServerInstruction>().try_iter() {
+            if let ServerInstruction::CliPipeOutput(stream, text) = instruction {
+                assert_eq!(stream, "A");
+                outputs.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+            }
         }
-    }
-    assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs.len(), 1);
+        outputs.pop().unwrap()
+    };
+    let reply = owner_reply(&test);
     if eval {
-        assert_eq!(outputs[0]["values"][0], "42");
+        assert_eq!(reply["values"][0], "42");
         assert_eq!(&wire_ops(&log)[before.len()..], ["Eval", "Tick"]);
     } else {
-        assert!(outputs[0]["error"].as_str().unwrap().contains("eval"));
+        assert_eq!(reply["values"], serde_json::json!([]));
+        assert_eq!(reply["output"], "");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains("plugin 41 ("), "{error}");
+        assert!(
+            error.contains("runner strict 1 lacks capability eval"),
+            "{error}"
+        );
         assert_eq!(before, wire_ops(&log));
     }
     assert_eq!(test.pipe_acknowledgements(), ["A"]);
+    if !eval {
+        deliver(&mut test, "A", "__yinz_repl_close");
+        test.settle(plugin);
+        assert_eq!(
+            owner_reply(&test),
+            serde_json::json!({"values": [], "output": ""})
+        );
+        let mut unloads = vec![];
+        let mut completions = vec![];
+        for (msg, _) in test.receiver::<PluginInstruction>().try_iter() {
+            match msg {
+                PluginInstruction::Unload(id) => unloads.push(id),
+                PluginInstruction::PipeCompleted(completion) => completions.push(completion),
+                _ => {},
+            }
+        }
+        assert_eq!(unloads, [plugin]);
+        assert_eq!(test.complete(completions), ["A"]);
+        assert_eq!(before, wire_ops(&log));
+    }
     test.bridge.cli_pipes_disconnected(&["A".into()]);
     test.bridge
         .cli_pipes_disconnected(&["B".into(), "A".into()]);

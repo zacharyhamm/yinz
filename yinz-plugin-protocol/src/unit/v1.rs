@@ -24,6 +24,22 @@ fn v1_all_message_goldens() {
     let HostMessage::Initialize(parent) = &hosts[1] else {
         panic!()
     };
+    // Check the nested successes against the commands in the opposite direction.
+    for (call, reply) in [(&messages[1], &hosts[23]), (&messages[3], &hosts[25])] {
+        let (RunnerMessage::HostCall(call), HostMessage::HostReply(reply)) = (call, reply) else {
+            panic!("expected HostCall and HostReply")
+        };
+        assert_eq!(call.exchange_id, reply.exchange_id);
+        assert_eq!(reply.next_id, call.exchange_id + 1);
+        let kind = (&crate::decode_command(call.command.clone()).unwrap()).into();
+        let payload = reply.reply.clone().unwrap();
+        let crate::TypedReply::PluginIds(ids) = crate::decode_typed_reply(&kind, payload).unwrap()
+        else {
+            panic!("expected PluginIds")
+        };
+        assert_eq!(ids.plugin_id.get(), parent.plugin.id);
+        assert_eq!(ids.client_id.get(), 2);
+    }
     let HostMessage::Initialize(worker) = &hosts[2] else {
         panic!()
     };
