@@ -282,6 +282,7 @@ Lifecycle operations apply to the selected identity across the session.
 ## Read runtime status
 
 Use `plugins list --running --json` to inspect locations, configurations, background placement, panes, sharing, client copies, pending permissions, and errors.
+For long plugin errors, `latest_error` shows up to 8 KiB and marks omitted text with `[elided]`.
 `pane` is `true`, `false` for a headless plugin, or `null` while the declaration is unknown, such as during a clone.
 Plain output prints it as `pane: yes`, `pane: no (headless)`, or `pane: pending`.
 States are `loading`, `awaiting_permission`, `running`, and `failed`. A stop response reports `stopped`.

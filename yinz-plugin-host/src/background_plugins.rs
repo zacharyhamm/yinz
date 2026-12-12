@@ -2,6 +2,30 @@
 use super::*;
 use yinz_types::cli::{PluginOperation, PluginRequest, PluginResponse, PluginState, PluginStatus};
 
+// A single diagnostic can exceed the entire IPC frame. Leave room for other
+// statuses even when JSON escaping costs six bytes per input byte.
+const MAX_STATUS_ERROR_BYTES: usize = 8 * 1024;
+
+fn status_error(error: &str) -> String {
+    const ELISION: &str = " … [elided] … ";
+    if error.len() <= MAX_STATUS_ERROR_BYTES {
+        return error.to_owned();
+    }
+
+    // Keep the script path and stage, then the expected type after the value.
+    // An optional anyhow backtrace follows the cause in the stored debug text.
+    let cause = error
+        .rsplit_once("\n\nStack backtrace:")
+        .map_or(error, |(cause, _)| cause);
+    let budget = MAX_STATUS_ERROR_BYTES - ELISION.len();
+    if cause.len() <= budget {
+        return format!("{cause}{ELISION}");
+    }
+    let head = cause.floor_char_boundary(budget * 3 / 4);
+    let tail = cause.ceil_char_boundary(cause.len() - (budget - head));
+    format!("{}{ELISION}{}", &cause[..head], &cause[tail..])
+}
+
 impl PluginBridge {
     pub(super) fn normalize_plugin(&self, mut run: RunPlugin) -> RunPlugin {
         if let Some(location) = self.resolved_plugin_locations.get(&run.location) {
@@ -281,7 +305,7 @@ impl PluginBridge {
                     })
                     .unwrap_or_else(|| "configured application initialization failed".into())
             } else {
-                error.clone()
+                status_error(error)
             }
         });
         let state = if latest_error.is_some() {

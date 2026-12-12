@@ -1528,6 +1528,54 @@ fn plugin_reload_explicit_targets_preserve_instance() {
 }
 
 #[test]
+fn plugin_cli_reports_and_stops_a_failed_description() {
+    let session = Session::with_setup(|dir| {
+        std::fs::write(
+            dir.join("description.scm"),
+            r#"(set! yinz-worker-names (lambda () (make-string 10000 #\x)))"#,
+        )
+        .unwrap();
+    });
+    let started = success(session.run(&["plugins", "start", "./description.scm", "--json"], None));
+    let id = started["plugins"][0]["id"].as_u64().unwrap();
+    let target = format!("plugin_{id}");
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    let error = loop {
+        let list = success(session.run(&["plugins", "list", "--running", "--json"], None));
+        let status = list["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["id"] == id)
+            .unwrap();
+        if status["state"] == "failed" {
+            break status["latest_error"].as_str().unwrap().to_owned();
+        }
+        assert!(std::time::Instant::now() < deadline, "{status}");
+    };
+    assert!(error.contains("description.scm"));
+    assert!(error.contains("reading Steel worker names"));
+    assert!(error.contains("invalid type: string"));
+    assert!(error.contains("[elided]"));
+    assert!(error.ends_with("expected a sequence"));
+    let log = success(session.run(&["plugins", "log", &target, "--json"], None));
+    assert!(log["runtime"]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("{target}: failed")));
+    let stopped = success(session.run(&["plugins", "stop", &target, "--json"], None));
+    assert_eq!(stopped["plugins"][0]["id"], id);
+    assert_eq!(stopped["plugins"][0]["state"], "stopped");
+    assert_eq!(stopped["plugins"][0]["latest_error"], error);
+    let list = success(session.run(&["plugins", "list", "--running", "--json"], None));
+    assert!(list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|plugin| plugin["id"] != id));
+}
+
+#[test]
 fn plugin_logs_use_resolved_managed_source_after_deletion() {
     let session = Session::with_setup(|dir| {
         let managed = dir.join("managed #%");

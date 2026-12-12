@@ -5784,6 +5784,84 @@ fn deferred_lifecycle_reload_keeps_empty_configuration_exact() {
 }
 
 #[test]
+fn plugin_status_bounds_only_the_outgoing_error() {
+    use interprocess::os::unix::uds_local_socket::Stream;
+    use std::os::unix::net::UnixStream;
+    use yinz_ipc::ipc::{IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::cli::{PluginOperation as Op, PluginState};
+
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    let id = PluginId::new(1);
+    let other = PluginId::new(2);
+    for plugin in [id, other] {
+        let context = test.context(plugin.get(), 1, "(set! yinz-worker-names (lambda () 42))");
+        test.load(context).unwrap_err();
+    }
+    let run = test.bridge.run_plugin_of_plugin_id(id).unwrap();
+    let at_limit = "é".repeat(4096);
+    test.bridge
+        .latest_plugin_errors
+        .insert(other, at_limit.clone());
+
+    // Exercise JSON escaping, multibyte cuts and a trailing debug backtrace
+    // with a local diagnostic, independent of worker admission limits.
+    let cause = serde_json::from_value::<Vec<String>>(serde_json::json!("山🌊\n".repeat(7200)))
+        .unwrap_err();
+    let error = format!(
+        "failed to start the script plugin at 'sample.scm'\n\nCaused by:\n    0: reading Steel worker names\n    1: {cause}\n\nStack backtrace:\n{}",
+        "frame\n".repeat(500)
+    );
+    assert!(serde_json::to_vec(&error).unwrap().len() > 64 * 1024);
+    test.bridge.latest_plugin_errors.insert(id, error.clone());
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(Stream::from(socket).into());
+    for operation in [Op::List, Op::Inspect, Op::Stop] {
+        let mut request = lifecycle_request(operation, &run);
+        request.target = Some(format!("plugin_{id}"));
+        let response = test.bridge.plugin_request(request, client).unwrap();
+        if operation == Op::List {
+            assert_eq!(response.plugins.len(), 2);
+            let sibling = response.plugins.iter().find(|p| p.id == other).unwrap();
+            assert_eq!(sibling.latest_error.as_ref(), Some(&at_limit));
+        } else {
+            assert_eq!(response.plugins.len(), 1);
+        }
+        let status = response.plugins.iter().find(|p| p.id == id).unwrap();
+        if operation == Op::Stop {
+            assert_eq!(status.state, PluginState::Stopped);
+            assert!(test.bridge.run_plugin_of_plugin_id(id).is_none());
+        } else {
+            assert_eq!(status.state, PluginState::Failed);
+            assert_eq!(test.bridge.latest_plugin_errors[&id], error);
+        }
+        let diagnostic = status.latest_error.as_deref().unwrap();
+        assert!(diagnostic.len() <= 8192);
+        assert!(diagnostic.contains("sample.scm"));
+        assert!(diagnostic.contains("reading Steel worker names"));
+        assert!(diagnostic.contains("invalid type: string"));
+        assert!(diagnostic.contains("[elided]"));
+        assert!(diagnostic.ends_with("expected a sequence"));
+
+        // Encode the entire JSON-in-protobuf reply and stop before socket I/O.
+        let message = ServerToClientMsg::PluginResponse {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            result: Ok(response),
+        };
+        assert!(!sender
+            .send_provisional_until(
+                message,
+                64 * 1024,
+                Instant::now() + rv::default_timeout(),
+                || false,
+                None,
+            )
+            .unwrap());
+    }
+    test.bridge.unload_plugin(other).unwrap();
+}
+
+#[test]
 fn stopping_a_plugin_leaves_pane_cleanup_to_the_unload_notification() {
     use yinz_types::cli::{PluginOperation, PluginState};
     let mut test = TestBridge::new();
