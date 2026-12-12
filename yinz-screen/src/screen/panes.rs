@@ -426,8 +426,7 @@ impl Screen {
                     Some(Ok((pane, tab_id))) => {
                         resolved_controller = Some(pane);
                         target.tab_id = tab_id;
-                        target.lifetime =
-                            std::sync::Arc::downgrade(&self.core.tabs[&tab_id].agent_tab_lifetime);
+                        target.lifetime = self.core.tabs[&tab_id].agent_tab_lifetime();
                         target.stack_controller = target.stack_controller.map(|_| pane);
                         gate.destination(target.clone());
                         client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(tab_id);
@@ -449,11 +448,11 @@ impl Screen {
                     .stack_controller
                     .is_none_or(|owner| self.tab_id_containing_pane(owner) == Some(target.tab_id))
                     && !self.core.deferred_tab_closes.contains(&target.tab_id)
-                    && self.core.tabs.get(&target.tab_id).is_some_and(|tab| {
-                        target
-                            .lifetime
-                            .ptr_eq(&std::sync::Arc::downgrade(&tab.agent_tab_lifetime))
-                    });
+                    && self
+                        .core
+                        .tabs
+                        .get(&target.tab_id)
+                        .is_some_and(|tab| tab.owns_agent_tab_lifetime(&target.lifetime));
                 if !live {
                     if let Some(gate) = &c.launch {
                         gate.revoke(yinz_types::agent::launch::LaunchReason::DestinationClosed);
@@ -547,9 +546,9 @@ impl Screen {
             if let Some(tab) = tab_id.and_then(|id| self.core.tabs.get(&id)) {
                 c.agent_tab
                     .get_or_insert_with(|| yinz_bus::route::AgentTabPlacement {
-                        tab_id: tab.id,
-                        lifetime: std::sync::Arc::downgrade(&tab.agent_tab_lifetime),
-                        created: c.created_tab_id == Some(tab.id),
+                        tab_id: tab.id(),
+                        lifetime: tab.agent_tab_lifetime(),
+                        created: c.created_tab_id == Some(tab.id()),
                         controller_ref: None,
                         stack_controller: None,
                     });
@@ -597,8 +596,8 @@ impl Screen {
             .and_then(|c| c.agent_tab.as_ref())
             .filter(|target| target.created)
             .and_then(|target| self.core.tabs.get(&target.tab_id))
-            .filter(|tab| tab.agent_tab_cleanup_allowed && tab.get_all_pane_ids().is_empty())
-            .map(|tab| tab.id);
+            .filter(|tab| tab.agent_tab_cleanup_allowed() && tab.get_all_pane_ids().is_empty())
+            .map(|tab| tab.id());
         let mut placed_in: Option<TabId> = None;
         let insertion = (|| -> Result<()> {
             // The new pane starts empty, so the launch's entries are its whole contribution to
@@ -639,7 +638,7 @@ impl Screen {
                         managed_gate.as_deref(),
                     )
                     .context("insert pane into the client's tab")?;
-                    placed_in = Some(tab.id);
+                    placed_in = Some(tab.id());
                     if should_focus_pane {
                         self.sync_scroll_mode_on_focus(client_id)?;
                     }
@@ -766,7 +765,7 @@ impl Screen {
                                     .context("insert pane beside its target pane")?;
                                 },
                             }
-                            placed_in = Some(tab.id);
+                            placed_in = Some(tab.id());
                             found = true;
                             break;
                         }
@@ -804,7 +803,7 @@ impl Screen {
         {
             // Only this admitted reservation touched the empty launch-created tab in this
             // Screen turn. Any later user/other-launch activity permanently retires cleanup.
-            tab.agent_tab_cleanup_allowed = true;
+            tab.set_agent_tab_cleanup_allowed(true);
         }
         if stack_controller.is_some()
             && !self
@@ -825,7 +824,7 @@ impl Screen {
                 pane_id: pid,
                 process_generation: terminal.get() as u64,
                 tab_id,
-                tab_incarnation: tab.agent_tab_incarnation.clone(),
+                tab_incarnation: tab.agent_tab_incarnation().to_owned(),
                 controller: resolved_controller.or(stack_controller),
                 worker_region: stack_controller
                     .and_then(|controller| tab.worker_region_id(controller).map(str::to_owned)),

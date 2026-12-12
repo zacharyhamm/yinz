@@ -164,8 +164,7 @@ impl Screen {
         // unrelated key while a menu is up means anyway.
         if self.context_menu_handles_key(&key_with_modifier, client_id) {
             for tab in self.core.tabs.values_mut() {
-                tab.pending_agent_escapes
-                    .retain(|(client, _), _| *client != client_id);
+                tab.forget_agent_escapes_for(client_id);
             }
             return Ok(false);
         }

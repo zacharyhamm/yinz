@@ -1222,7 +1222,7 @@ fn closing_a_menu_repaints_agent_margins_for_regular_clients_and_watchers() {
         new_tab(&mut screen, 1, TabId::new(0));
         screen.menus.context_menu = configured_menu();
         let tab = screen.get_active_tab_mut(followed).unwrap();
-        tab.max_agent_width = 80;
+        tab.set_max_agent_width(80);
         let agent = if matches!(placement, NewPanePlacement::NoPreference { .. }) {
             PaneId::Terminal(TerminalId::new(1))
         } else {

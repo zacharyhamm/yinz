@@ -128,7 +128,9 @@ fn same_worktree_stack_labels_follow_focus_in_tiled_and_floating_lists() {
         let mut tab = stack_tab(size, floating, PaneFrameStyle::Full);
         let members = tab.stack_lists.values().next().unwrap().members.clone();
         for id in &members {
-            tab.agent_worktrees.insert(*id, PathBuf::from("/checkout"));
+            tab.agent_tab
+                .worktrees
+                .insert(*id, PathBuf::from("/checkout"));
         }
         let mut grid = host_grid(size);
         for focused in &members {
@@ -152,7 +154,7 @@ fn same_worktree_stack_labels_follow_focus_in_tiled_and_floating_lists() {
             }
             assert_eq!(text.matches('👯').count(), members.len() - 1);
         }
-        tab.agent_worktrees.clear();
+        tab.agent_tab.worktrees.clear();
         let mut output = Output::default();
         tab.render(&mut output, None).unwrap();
         let serialized = output.serialize().unwrap();

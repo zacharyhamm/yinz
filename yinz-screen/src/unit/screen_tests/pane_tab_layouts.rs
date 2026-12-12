@@ -322,7 +322,7 @@ fn mount_charges_net_pane_metadata_growth_at_capacity() {
             .tabs
             .get_mut(&TAB)
             .unwrap()
-            .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - before;
+            .reserve_pending_metadata(MAX_SESSION_METADATA_BYTES - before);
         let mut layout = strip(1);
         for slot in &mut layout.tabs {
             slot.metadata.clear();

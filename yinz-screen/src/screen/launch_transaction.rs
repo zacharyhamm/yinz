@@ -113,7 +113,7 @@ impl Screen {
             .tabs
             .get_mut(&slot.tab_id)
             .ok_or(LaunchReason::DestinationClosed)?;
-        if tab.agent_tab_incarnation != slot.tab_incarnation {
+        if tab.agent_tab_incarnation() != slot.tab_incarnation {
             return Err(LaunchReason::DestinationClosed);
         }
         if let (Some(controller), Some(region)) = (slot.controller, &slot.worker_region)

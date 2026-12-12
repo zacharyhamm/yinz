@@ -112,8 +112,13 @@ fn ctrl_c_on_the_held_gate_leaves_the_hook_in_the_slot_over_its_suppressed_agent
     let (mut screen, captured) = screen();
     merge_queue_stack(&mut screen);
     let (to_screen, from_tab) = channels::unbounded();
-    screen.core.tabs.get_mut(&TAB).unwrap().senders.to_screen =
-        Some(SenderWithContext::new(to_screen));
+    screen
+        .core
+        .tabs
+        .get_mut(&TAB)
+        .unwrap()
+        .senders_mut()
+        .to_screen = Some(SenderWithContext::new(to_screen));
     closed_by_pty(&captured);
 
     screen

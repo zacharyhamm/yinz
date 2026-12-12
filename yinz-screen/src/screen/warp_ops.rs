@@ -927,7 +927,7 @@ impl Screen {
             Ok(())
         })();
         for pane_id in slots {
-            let tab_id = self.tab_containing_pane(*pane_id).map(|tab| tab.id);
+            let tab_id = self.tab_containing_pane(*pane_id).map(|tab| tab.id());
             self.agents.relocate_launch(*pane_id, tab_id);
         }
         group.finish(result)
@@ -1251,9 +1251,9 @@ impl Screen {
             return Err("this tab has no panes to move".into());
         }
 
-        let name = Some(tab.name.clone()).filter(|name| !name.is_empty());
+        let name = Some(tab.name().to_owned()).filter(|name| !name.is_empty());
         let user_named = tab.is_user_named();
-        let viewport = tab.size;
+        let viewport = tab.size();
         // Contents are left out: the reader tasks are still running, so anything
         // serialized now would be missing whatever arrives between here and the
         // release. They are read again in `take_released_tab_for_warp`, by which
@@ -1898,19 +1898,18 @@ impl Screen {
             tiled_panes_layout.ignore_run_instruction(invoked_with);
         }
         if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
-            tab.agent_tab_cleanup_allowed = !should_change_focus_to_new_tab;
+            tab.set_agent_tab_cleanup_allowed(!should_change_focus_to_new_tab);
         }
         let lifetime = self
             .core
             .tabs
             .get(&tab_index)
             .context("missing new agent tab")?
-            .agent_tab_lifetime
-            .clone();
+            .agent_tab_lifetime();
         let completion =
             crate::route::NotificationEnd::for_agent_layout(yinz_bus::route::AgentTabPlacement {
                 tab_id: tab_index,
-                lifetime: std::sync::Arc::downgrade(&lifetime),
+                lifetime,
                 created: true,
                 controller_ref: None,
                 stack_controller: None,
@@ -2087,7 +2086,7 @@ impl Screen {
         // A name the tab was born with elsewhere is only a fallback here, as it was there;
         // a rename the user made there still holds.
         if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
-            tab.pending_metadata_bytes = metadata_bytes;
+            tab.reserve_pending_metadata(metadata_bytes);
             tab.set_user_named(payload.user_named);
         }
 

@@ -169,8 +169,8 @@ pub fn screen_thread_main(
                     })
                     .collect();
                 for tab in screen.core.tabs.values_mut() {
-                    tab.agent_double_escape = screen.core.agent_double_escape;
-                    tab.pending_agent_escapes.retain(|(client, _), _| {
+                    tab.sync_agent_double_escape(screen.core.agent_double_escape);
+                    tab.retain_agent_escapes(|client, _| {
                         focus.contains_key(client)
                             && focus.get(client) == state.escape_focus.get(client)
                     });
@@ -182,7 +182,7 @@ pub fn screen_thread_main(
                 .core
                 .tabs
                 .values()
-                .map(|tab| tab.pending_agent_escapes.len())
+                .map(|tab| tab.pending_agent_escape_count())
                 .sum();
             if state.pending_escape_count != pending_now {
                 state.pending_escape_count = pending_now;
@@ -322,8 +322,7 @@ pub(super) fn process_instruction(
         };
         if let Some(client_id) = reset_client {
             for tab in screen.core.tabs.values_mut() {
-                tab.pending_agent_escapes
-                    .retain(|(client, _), _| *client != client_id);
+                tab.forget_agent_escapes_for(client_id);
             }
         }
     }

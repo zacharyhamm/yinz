@@ -243,7 +243,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
         Some(max_agent_width)
     );
     assert_eq!(
-        screen.get_active_tab(client_id).unwrap().max_agent_width,
+        screen.get_active_tab(client_id).unwrap().max_agent_width(),
         max_agent_width
     );
     assert_eq!(screen.tab_groups_enabled(), tab_groups);
@@ -494,9 +494,9 @@ fn a_reload_enabling_mirroring_reconciles_client_tabs_and_pane_focus() {
             .core
             .tabs
             .values()
-            .find(|tab| tab.id != expected_tab)
+            .find(|tab| tab.id() != expected_tab)
             .unwrap();
-        let (next_id, next_position) = (next_tab.id, next_tab.position);
+        let (next_id, next_position) = (next_tab.id(), next_tab.position());
         screen
             .switch_active_tab(next_position, None, true, clients[2])
             .unwrap();

@@ -472,7 +472,7 @@ impl Tab {
         let pane = self
             .build_pane(pid, title, run, None)
             .map_err(|_| LaunchReason::InvalidRequest)?;
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
         }
@@ -751,23 +751,25 @@ impl Tab {
 
     /// A failed layout still leaves any panes already in the tab usable.
     pub fn complete_agent_placement(&mut self, pane_id: PaneId, mut completion: NotificationEnd) {
-        self.agent_tab_waiting_for_pane = false;
+        self.agent_tab.waiting_for_pane = false;
         if self.is_pending {
             completion.wait_for_placement();
-            self.pending_agent_placements.push((pane_id, completion));
+            self.agent_tab
+                .pending_agent_placements
+                .push((pane_id, completion));
         } else if self.has_pane_with_pid(&pane_id) {
             completion.complete_pane_placement(self.id);
         }
     }
 
     pub fn fail_pending_agent_placements(&mut self, message: &str) {
-        for (_, mut completion) in std::mem::take(&mut self.pending_agent_placements) {
+        for (_, mut completion) in std::mem::take(&mut self.agent_tab.pending_agent_placements) {
             completion.set_error_message(message.to_owned());
         }
     }
 
     pub(super) fn complete_pending_agent_placements(&mut self) {
-        for (pane_id, completion) in std::mem::take(&mut self.pending_agent_placements) {
+        for (pane_id, completion) in std::mem::take(&mut self.agent_tab.pending_agent_placements) {
             self.complete_agent_placement(pane_id, completion);
         }
     }

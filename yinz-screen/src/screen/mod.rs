@@ -1062,7 +1062,7 @@ impl Screen {
                 .core
                 .tabs
                 .values()
-                .any(|tab| !tab.pending_agent_escapes.is_empty())
+                .any(|tab| tab.has_pending_agent_escapes())
         {
             Some(DOT_PERIOD)
         } else {
@@ -1856,15 +1856,15 @@ impl Screen {
         let tab_id_and_pane_id: Option<(TabId, PaneId)> =
             self.get_active_tab_mut(client_id).ok().and_then(|tab| {
                 tab.get_active_pane_id(client_id)
-                    .map(|pane_id| (tab.id, pane_id))
+                    .map(|pane_id| (tab.id(), pane_id))
             });
         if let Some((tab_id, focused_pane_id)) = tab_id_and_pane_id
             && let Some(tab) = self.core.tabs.get_mut(&tab_id)
-            && tab.panes_with_pending_bell.contains(&focused_pane_id)
+            && tab.pane_has_pending_bell(&focused_pane_id)
         {
-            let tab_had_bell = tab.tab_has_pending_bell;
+            let tab_had_bell = tab.has_pending_bell();
             tab.clear_bell_notification_for_pane(focused_pane_id);
-            let tab_bell_now_cleared = tab_had_bell && !tab.tab_has_pending_bell;
+            let tab_bell_now_cleared = tab_had_bell && !tab.has_pending_bell();
             let _ = self
                 .core
                 .bus
@@ -1882,14 +1882,14 @@ impl Screen {
 
     /// Clear bell notification for a specific pane ID in the given client's active tab.
     pub fn clear_bell_for_pane_id(&mut self, pane_id: PaneId, client_id: ClientId) {
-        let tab_id: Option<TabId> = self.get_active_tab_mut(client_id).ok().map(|tab| tab.id);
+        let tab_id: Option<TabId> = self.get_active_tab_mut(client_id).ok().map(|tab| tab.id());
         if let Some(tab_id) = tab_id
             && let Some(tab) = self.core.tabs.get_mut(&tab_id)
-            && tab.panes_with_pending_bell.contains(&pane_id)
+            && tab.pane_has_pending_bell(&pane_id)
         {
-            let tab_had_bell = tab.tab_has_pending_bell;
+            let tab_had_bell = tab.has_pending_bell();
             tab.clear_bell_notification_for_pane(pane_id);
-            let tab_bell_now_cleared = tab_had_bell && !tab.tab_has_pending_bell;
+            let tab_bell_now_cleared = tab_had_bell && !tab.has_pending_bell();
             let _ = self
                 .core
                 .bus
@@ -2122,7 +2122,7 @@ impl Screen {
         let departed = self.departed_follow_source();
         let applied = (|| {
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
-                tab.pending_metadata_bytes = 0;
+                tab.release_pending_metadata();
             }
             let bytes =
                 yinz_types::input::layout::layout_metadata_bytes(&layout, &floating_panes_layout)
@@ -2253,7 +2253,7 @@ impl Screen {
             let source_tab = self.core.active_tab_ids.get(&client_id).copied();
             let layout_without_client = !requester_live
                 || self.core.departed_before_layout.contains(&client_id)
-                || (tab.background_layout && source_tab.is_none());
+                || (tab.is_background_layout() && source_tab.is_none());
             let mut transition = (should_change_client_focus && !layout_without_client)
                 .then(|| self.begin_tab_transition(client_id, tab_id));
 
@@ -2278,7 +2278,7 @@ impl Screen {
                         client_id,
                         blocking_terminal.take(),
                     )?;
-                    tab.background_layout = false;
+                    tab.set_background_layout(false);
                     // The layout now owns its panes. Notification or reflow failures must not
                     // send them through rejected-layout cleanup and destroy a committed tab.
                     if let (Some(slots), Some(relationships)) = (
@@ -2320,7 +2320,7 @@ impl Screen {
                 tab.update_input_modes().non_fatal();
                 // the tab keeps the size it was created at here; `recompute_tab_size` below
                 // reflows it against its viewers
-                let tab_size = tab.size;
+                let tab_size = tab.size();
                 let resized = tab.resize_whole_tab(tab_size).with_context(err_context);
                 if resized.is_err() {
                     // The size will not change, so nothing else would resend what failed.
@@ -2492,7 +2492,7 @@ impl Screen {
 
         match self.get_active_tab(client_id) {
             Ok(active_tab) => {
-                let active_tab_pos = active_tab.position;
+                let active_tab_pos = active_tab.position();
                 if active_tab_pos == TabPosition::new(0) {
                     self.rotate_tab_positions_left();
                 } else {
@@ -2529,8 +2529,8 @@ impl Screen {
             .core
             .tabs
             .values()
-            .find(|t| t.position == active_tab_pos)
-            .map(|t| t.id)
+            .find(|t| t.position() == active_tab_pos)
+            .map(|t| t.id())
         else {
             log::error!("Failed to find active tab at position: {}", active_tab_pos);
             return;
@@ -2539,8 +2539,8 @@ impl Screen {
             .core
             .tabs
             .values()
-            .find(|t| t.position == other_tab_pos)
-            .map(|t| t.id)
+            .find(|t| t.position() == other_tab_pos)
+            .map(|t| t.id())
         else {
             log::error!(
                 "Failed to find tab to switch to at position: {}",
@@ -2573,7 +2573,9 @@ impl Screen {
             .remove(&other_tab_id)
             .expect("other tab not found");
 
-        std::mem::swap(&mut active_tab.position, &mut other_tab.position);
+        let active_position = active_tab.position();
+        active_tab.set_position(other_tab.position());
+        other_tab.set_position(active_position);
 
         self.core.tabs.insert(active_tab_id, active_tab);
         self.core.tabs.insert(other_tab_id, other_tab);
@@ -2582,18 +2584,18 @@ impl Screen {
     fn rotate_tab_positions_left(&mut self) {
         let last_position = TabPosition::new(self.core.tabs.len().saturating_sub(1));
         for tab in self.core.tabs.values_mut() {
-            tab.position = if tab.position == TabPosition::new(0) {
+            tab.set_position(if tab.position() == TabPosition::new(0) {
                 last_position
             } else {
-                TabPosition::new(tab.position.get().saturating_sub(1))
-            };
+                TabPosition::new(tab.position().get().saturating_sub(1))
+            });
         }
     }
 
     fn rotate_tab_positions_right(&mut self) {
         let num_tabs = self.core.tabs.len();
         for tab in self.core.tabs.values_mut() {
-            tab.position = TabPosition::new((tab.position.get() + 1) % num_tabs);
+            tab.set_position(TabPosition::new((tab.position().get() + 1) % num_tabs));
         }
     }
 
@@ -2617,7 +2619,7 @@ impl Screen {
 
         match self.get_active_tab(client_id) {
             Ok(active_tab) => {
-                let active_tab_pos = active_tab.position;
+                let active_tab_pos = active_tab.position();
                 if active_tab_pos.get() == self.core.tabs.len().saturating_sub(1) {
                     self.rotate_tab_positions_right();
                 } else {
@@ -2642,7 +2644,7 @@ impl Screen {
             return Ok(());
         }
         if let Some(tab) = self.core.tabs.get(&tab_id) {
-            let tab_pos = tab.position;
+            let tab_pos = tab.position();
             let num_tabs = self.core.tabs.len();
             match direction {
                 Direction::Left => {
@@ -2822,7 +2824,7 @@ impl Screen {
             .get_previous_tab(client_id)
             .context("failed to toggle tabs")?;
         if let Some(t) = tab {
-            let position = t.position;
+            let position = t.position();
             self.navigate_to_tab(position, None, true, client_id)
                 .context("failed to toggle tabs")?;
         };
@@ -2964,7 +2966,7 @@ impl Screen {
                 // refused after all: `accept_transferred_panes` put it back, so focus it there
                 tab_id_and_plugin_pane_id = self
                     .tab_containing_pane_mut(pane_id)
-                    .map(|tab| (tab.id, pane_id));
+                    .map(|tab| (tab.id(), pane_id));
             }
         }
         match tab_id_and_plugin_pane_id {
@@ -3159,7 +3161,7 @@ impl Screen {
                 // produce an `Option<Result>` whose *outer* layer was the only thing
                 // `non_fatal` ever looked at, so a tab that failed to focus the pane was
                 // reported as success.
-                match self.core.tabs.iter_mut().find(|(_, t)| t.position == tab_index) {
+                match self.core.tabs.iter_mut().find(|(_, t)| t.position() == tab_index) {
                     Some((_, tab)) => tab
                         .focus_pane_with_id(
                             pane_id,
@@ -3199,7 +3201,7 @@ impl Screen {
         label: Option<String>,
         client_id: ClientId,
     ) -> Result<()> {
-        let Some(tab_id) = self.tab_containing_pane(pane_id).map(|tab| tab.id) else {
+        let Some(tab_id) = self.tab_containing_pane(pane_id).map(|tab| tab.id()) else {
             log::error!("Could not find pane with id: {:?}", pane_id);
             return Ok(());
         };
@@ -3980,7 +3982,7 @@ impl Screen {
         for (pane_id, coordinates) in pane_ids_and_coordinates {
             if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
                 per_tab
-                    .entry(tab.id)
+                    .entry(tab.id())
                     .or_default()
                     .push((pane_id, coordinates));
             } else {
@@ -4161,7 +4163,7 @@ impl Screen {
             .iter()
             .filter(|(idx, _)| tab_index.is_none_or(|target| **idx == target))
             .collect();
-        tabs_to_process.sort_by_key(|(_, tab)| tab.position);
+        tabs_to_process.sort_by_key(|(_, tab)| tab.position());
 
         for (tab_index, tab) in tabs_to_process {
             let tab_is_focused = active_tab_index == Some(tab_index);
@@ -4172,7 +4174,7 @@ impl Screen {
                 purpose,
             );
             session_layout_metadata.add_tab(
-                tab.name.clone(),
+                tab.name().to_owned(),
                 tab_is_focused,
                 hide_floating_panes,
                 tab.is_user_named(),
@@ -4620,7 +4622,7 @@ impl Screen {
             .and_then(|client_id| self.core.active_tab_ids.get(&client_id).copied());
         let surface_size = launch_tab
             .and_then(|tab_id| self.core.tabs.get(&tab_id))
-            .map(|tab| tab.size)
+            .map(|tab| tab.size())
             .unwrap_or_else(|| self.size_of_tab_of_client(client_id));
         (surface_size, launch_tab)
     }
@@ -4823,7 +4825,7 @@ impl Screen {
                 .core
                 .active_tab_ids
                 .iter()
-                .filter(|(_c_id, active_tab_id)| **active_tab_id == tab.id)
+                .filter(|(_c_id, active_tab_id)| **active_tab_id == tab.id())
                 .map(|(c_id, _)| c_id)
                 .copied()
                 .collect();
@@ -4834,10 +4836,10 @@ impl Screen {
             let selectable_floating_panes_count = tab.get_selectable_floating_panes_count();
 
             TabInfo {
-                group: self.tab_group_info(tab.id),
-                position: tab.position,
-                name: tab_names[&tab.id].clone(),
-                active: self.core.active_tab_ids.values().any(|i| i == &tab.id),
+                group: self.tab_group_info(tab.id()),
+                position: tab.position(),
+                name: tab_names[&tab.id()].clone(),
+                active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
                 panes_to_hide: tab.panes_to_hide_count(),
                 is_fullscreen_active: tab.is_fullscreen_active(),
                 is_sync_panes_active: tab.is_sync_panes_active(),
@@ -4852,11 +4854,11 @@ impl Screen {
                 display_area_columns: yinz_types::position::ColumnCount::new(tab_display_area.cols),
                 selectable_tiled_panes_count,
                 selectable_floating_panes_count,
-                tab_id: tab.id,
-                has_bell_notification: tab.tab_has_pending_bell
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id),
-                is_flashing_bell: tab.tab_bell_flash
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id),
+                tab_id: tab.id(),
+                has_bell_notification: tab.has_pending_bell()
+                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
+                is_flashing_bell: tab.bell_flashing()
+                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
             }
         })
     }

@@ -19,7 +19,7 @@ fn open_new_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab switched to new tab"
     );
@@ -43,7 +43,7 @@ pub fn switch_to_prev_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab switched to previous tab"
     );
@@ -70,7 +70,7 @@ pub fn switch_to_next_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab switched to next tab"
     );
@@ -124,7 +124,7 @@ pub fn close_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab switched to previous tab"
     );
@@ -306,7 +306,7 @@ pub fn close_the_middle_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab switched to previous tab"
     );
@@ -334,7 +334,7 @@ fn move_focus_left_at_left_screen_edge_changes_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab switched to previous"
     );
@@ -349,7 +349,7 @@ fn basic_move_of_active_tab_to_left() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1)
     );
 
@@ -361,7 +361,7 @@ fn basic_move_of_active_tab_to_left() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab moved to left"
     );
@@ -375,7 +375,7 @@ fn move_of_active_tab_to_left_when_there_is_only_one_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0)
     );
 
@@ -387,7 +387,7 @@ fn move_of_active_tab_to_left_when_there_is_only_one_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab moved to left"
     );
@@ -403,7 +403,7 @@ fn move_of_active_tab_to_left_multiple_times() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2)
     );
 
@@ -418,7 +418,7 @@ fn move_of_active_tab_to_left_multiple_times() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab moved to left twice"
     );
@@ -440,7 +440,7 @@ fn wrapping_move_of_active_tab_to_left() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0)
     );
 
@@ -452,7 +452,7 @@ fn wrapping_move_of_active_tab_to_left() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab moved to left until wrapped around"
     );
@@ -470,7 +470,7 @@ fn basic_move_of_active_tab_to_right() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0)
     );
 
@@ -482,7 +482,7 @@ fn basic_move_of_active_tab_to_right() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab moved to right"
     );
@@ -496,7 +496,7 @@ fn move_of_active_tab_to_right_when_there_is_only_one_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0)
     );
 
@@ -508,7 +508,7 @@ fn move_of_active_tab_to_right_when_there_is_only_one_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab moved to left"
     );
@@ -530,7 +530,7 @@ fn move_of_active_tab_to_right_multiple_times() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0)
     );
 
@@ -545,7 +545,7 @@ fn move_of_active_tab_to_right_multiple_times() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab moved to right twice"
     );
@@ -561,7 +561,7 @@ fn wrapping_move_of_active_tab_to_right() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2)
     );
 
@@ -573,7 +573,7 @@ fn wrapping_move_of_active_tab_to_right() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab moved to right until wrapped around"
     );
@@ -598,27 +598,27 @@ fn tab_id_remains_stable_after_switch() {
 
     // Verify initial positions match IDs
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().id,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().id(),
         TabId::new(0)
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().position,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().position(),
         TabPosition::new(0)
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().id,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().id(),
         TabId::new(1)
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().position,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().position(),
         TabPosition::new(1)
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(2)).unwrap().id,
+        screen.core.tabs.get(&TabId::new(2)).unwrap().id(),
         TabId::new(2)
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(2)).unwrap().position,
+        screen.core.tabs.get(&TabId::new(2)).unwrap().position(),
         TabPosition::new(2)
     );
 
@@ -639,36 +639,36 @@ fn tab_id_remains_stable_after_switch() {
     // Verify IDs remain stable but positions rotate
     // Tab 0: was at position 0, rotated to position 1
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().id,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().id(),
         TabId::new(0),
         "Tab with ID 0 should still have ID 0"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().position,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().position(),
         TabPosition::new(1),
         "Tab with ID 0 should now be at position 1"
     );
 
     // Tab 1: was at position 1, rotated to position 2
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().id,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().id(),
         TabId::new(1),
         "Tab with ID 1 should still have ID 1"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().position,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().position(),
         TabPosition::new(2),
         "Tab with ID 1 should now be at position 2"
     );
 
     // Tab 2: was at position 2, rotated over the edge to position 0
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(2)).unwrap().id,
+        screen.core.tabs.get(&TabId::new(2)).unwrap().id(),
         TabId::new(2),
         "Tab with ID 2 should still have ID 2"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(2)).unwrap().position,
+        screen.core.tabs.get(&TabId::new(2)).unwrap().position(),
         TabPosition::new(0),
         "Tab with ID 2 should now be at position 0"
     );
@@ -678,10 +678,10 @@ fn tab_id_remains_stable_after_switch() {
         .core
         .tabs
         .values()
-        .find(|t| t.position == TabPosition::new(0))
+        .find(|t| t.position() == TabPosition::new(0))
         .unwrap();
     assert_eq!(
-        tab_at_pos_0.id,
+        tab_at_pos_0.id(),
         TabId::new(2),
         "Tab at position 0 should have ID 2"
     );
@@ -690,10 +690,10 @@ fn tab_id_remains_stable_after_switch() {
         .core
         .tabs
         .values()
-        .find(|t| t.position == TabPosition::new(1))
+        .find(|t| t.position() == TabPosition::new(1))
         .unwrap();
     assert_eq!(
-        tab_at_pos_1.id,
+        tab_at_pos_1.id(),
         TabId::new(0),
         "Tab at position 1 should have ID 0"
     );
@@ -702,10 +702,10 @@ fn tab_id_remains_stable_after_switch() {
         .core
         .tabs
         .values()
-        .find(|t| t.position == TabPosition::new(2))
+        .find(|t| t.position() == TabPosition::new(2))
         .unwrap();
     assert_eq!(
-        tab_at_pos_2.id,
+        tab_at_pos_2.id(),
         TabId::new(1),
         "Tab at position 2 should have ID 1"
     );
@@ -733,7 +733,7 @@ fn move_focus_right_at_right_screen_edge_changes_tab() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab switched to next"
     );
@@ -761,7 +761,7 @@ pub fn toggle_to_previous_tab_simple() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab toggler to previous tab"
     );
@@ -771,7 +771,7 @@ pub fn toggle_to_previous_tab_simple() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab toggler to previous tab"
     );
@@ -800,7 +800,7 @@ pub fn toggle_to_previous_tab_create_tabs_only() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab toggler to previous tab"
     );
@@ -815,7 +815,7 @@ pub fn toggle_to_previous_tab_create_tabs_only() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab toggler to previous tab"
     );
@@ -830,7 +830,7 @@ pub fn toggle_to_previous_tab_create_tabs_only() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab toggler to previous tab"
     );
@@ -858,7 +858,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(3),
         "Active tab toggler to previous tab"
     );
@@ -873,7 +873,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab toggler to previous tab"
     );
@@ -888,7 +888,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(3),
         "Active tab toggler to previous tab"
     );
@@ -905,7 +905,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab toggler to previous tab"
     );
@@ -921,7 +921,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab toggler to previous tab"
     );
@@ -936,7 +936,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1),
         "Active tab toggler to previous tab"
     );
@@ -946,7 +946,7 @@ pub fn toggle_to_previous_tab_delete() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(2),
         "Active tab toggler to previous tab"
     );
@@ -992,7 +992,7 @@ fn switch_to_tab_with_fullscreen() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(0),
         "Active tab switched to previous"
     );
@@ -1257,11 +1257,26 @@ fn layout_metadata_lists_tabs_in_position_order() {
     // dumped or resurrected layout to come back in the order they arranged.
     let mut screen = create_fixed_size_screen();
     new_tab(&mut screen, 1, TabId::new(0));
-    screen.core.tabs.get_mut(&TabId::new(0)).expect("TEST").name = "first".to_string();
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(0))
+        .expect("TEST")
+        .set_name("first".to_string());
     new_tab(&mut screen, 2, TabId::new(1));
-    screen.core.tabs.get_mut(&TabId::new(1)).expect("TEST").name = "second".to_string();
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(1))
+        .expect("TEST")
+        .set_name("second".to_string());
     new_tab(&mut screen, 3, TabId::new(2));
-    screen.core.tabs.get_mut(&TabId::new(2)).expect("TEST").name = "third".to_string();
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(2))
+        .expect("TEST")
+        .set_name("third".to_string());
 
     // the active tab is the third one; moving it left makes the positions
     // first, third, second while the ids stay 0, 1, 2
@@ -1272,7 +1287,7 @@ fn layout_metadata_lists_tabs_in_position_order() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .unwrap()
-            .position,
+            .position(),
         TabPosition::new(1)
     );
 

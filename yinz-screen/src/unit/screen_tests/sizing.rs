@@ -226,7 +226,7 @@ fn new_tabs_are_created_at_the_size_of_the_client_creating_them() {
     new_tab(&mut screen, 1, TabId::new(0));
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         client_size,
         "A tab is created at the size of the client creating it"
     );
@@ -260,7 +260,7 @@ fn applying_a_layout_to_an_existing_tab_keeps_its_viewer_derived_size() {
         .expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         client_size,
         "Applying a layout to an existing tab does not resize it away from its viewers"
     );
@@ -281,7 +281,7 @@ fn recompute_tab_size_uses_lone_viewer_size() {
     screen.recompute_tab_size(TabId::new(0)).expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         client_size,
         "Tab adopts its lone viewer's size"
     );
@@ -312,7 +312,7 @@ fn recompute_tab_size_takes_independent_min_across_axes() {
     screen.recompute_tab_size(TabId::new(0)).expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Tab size = (min cols across viewers, min rows across viewers)"
     );
@@ -515,12 +515,12 @@ fn resize_to_clients_sizes_each_tab_from_its_viewers() {
     screen.resize_to_clients().expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "The smaller client sizes only its own tab"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size {
             cols: 160,
             rows: 50
@@ -541,7 +541,7 @@ fn resize_to_clients_sizes_each_tab_from_its_viewers() {
     screen.render_to_clients().expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size {
             cols: 240,
             rows: 70
@@ -549,7 +549,7 @@ fn resize_to_clients_sizes_each_tab_from_its_viewers() {
         "The larger client's tab grows even while another tab has a smaller viewer"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 }
     );
 
@@ -558,14 +558,14 @@ fn resize_to_clients_sizes_each_tab_from_its_viewers() {
     screen.render_to_clients().expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size {
             cols: 240,
             rows: 70
         }
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "The vacated tab retains its last geometry after detach and render"
     );
@@ -583,7 +583,7 @@ fn watcher_size_does_not_constrain_session_bounds() {
     screen.resize_to_clients().expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "The smaller watcher viewport does not shrink the interactive session"
     );
@@ -614,7 +614,7 @@ fn switching_tabs_recomputes_source_and_destination_from_viewers() {
         .unwrap();
     screen.recompute_tab_size(TabId::new(1)).expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Both clients on tab 1 → it sizes to the smaller"
     );
@@ -624,7 +624,7 @@ fn switching_tabs_recomputes_source_and_destination_from_viewers() {
         .expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size {
             cols: 160,
             rows: 50
@@ -632,7 +632,7 @@ fn switching_tabs_recomputes_source_and_destination_from_viewers() {
         "Source tab grows to fit its remaining larger viewer"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Destination tab fits the arriving smaller viewer"
     );
@@ -642,12 +642,12 @@ fn switching_tabs_recomputes_source_and_destination_from_viewers() {
         .expect("TEST");
     screen.render_to_clients().expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Joining the larger viewer shrinks the destination tab"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "The now unviewed source tab keeps its last geometry"
     );
@@ -668,20 +668,20 @@ fn unviewed_tab_keeps_its_size_until_visited() {
     screen.set_client_size(client, large).unwrap();
     screen.resize_to_clients().expect("TEST");
     screen.render_to_clients().expect("TEST");
-    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size, small);
-    assert_eq!(screen.core.tabs.get(&TabId::new(1)).unwrap().size, large);
+    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size(), small);
+    assert_eq!(screen.core.tabs.get(&TabId::new(1)).unwrap().size(), large);
 
     screen
         .switch_active_tab(TabPosition::new(0), None, true, client)
         .expect("TEST");
     screen.render_to_clients().expect("TEST");
-    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size, large);
+    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size(), large);
 
     screen.set_client_size(client, small).unwrap();
     screen.resize_to_clients().expect("TEST");
     screen.render_to_clients().expect("TEST");
-    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size, small);
-    assert_eq!(screen.core.tabs.get(&TabId::new(1)).unwrap().size, large);
+    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size(), small);
+    assert_eq!(screen.core.tabs.get(&TabId::new(1)).unwrap().size(), large);
 }
 
 #[test]
@@ -699,8 +699,8 @@ fn attaching_smaller_client_only_resizes_the_tab_it_joins() {
         .expect("TEST");
     screen.render_to_clients().expect("TEST");
 
-    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size, large);
-    assert_eq!(screen.core.tabs.get(&TabId::new(1)).unwrap().size, small);
+    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size(), large);
+    assert_eq!(screen.core.tabs.get(&TabId::new(1)).unwrap().size(), small);
 }
 
 /// A large client viewing its own tab, with text past the bounds of a smaller client's tab.
@@ -744,7 +744,7 @@ fn arriving_at_a_tab_pinned_smaller_clears_the_uncovered_margin() {
         .unwrap();
     render_frame_into(&mut screen, &receiver, client, &mut grid);
 
-    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size, small);
+    assert_eq!(screen.core.tabs.get(&TabId::new(0)).unwrap().size(), small);
     assert!(
         !format!("{grid:?}").contains("MARGIN"),
         "The source tab's text must not survive beside the smaller destination"
@@ -842,8 +842,8 @@ fn attaching_with_a_focus_target_leaves_other_tabs_alone() {
             screen.core.active_tab_ids.get(&attaching),
             Some(&TabId::new(0))
         );
-        assert_eq!(screen.core.tabs[&TabId::new(0)].size, small);
-        assert_eq!(screen.core.tabs[&TabId::new(1)].size, large);
+        assert_eq!(screen.core.tabs[&TabId::new(0)].size(), small);
+        assert_eq!(screen.core.tabs[&TabId::new(1)].size(), large);
         assert!(
             !screen.core.tabs[&TabId::new(1)].should_clear_display_before_rendering(),
             "The other client's tab must not be resized by a client that never stays on it"
@@ -881,7 +881,7 @@ fn a_resize_overtaking_an_attach_outlives_the_size_the_attach_carries() {
             .expect("TEST");
 
         assert_eq!(screen.core.client_sizes[&attaching], current);
-        assert_eq!(screen.core.tabs[&TabId::new(0)].size, current);
+        assert_eq!(screen.core.tabs[&TabId::new(0)].size(), current);
     }
 }
 
@@ -899,13 +899,13 @@ fn opening_a_tab_reflows_the_tab_its_opener_left() {
     screen.add_client(ClientId::new(2)).unwrap();
     screen.set_client_size(ClientId::new(2), large).unwrap();
     screen.resize_to_clients().expect("TEST");
-    assert_eq!(screen.core.tabs[&TabId::new(0)].size, small);
+    assert_eq!(screen.core.tabs[&TabId::new(0)].size(), small);
 
     new_tab(&mut screen, 2, TabId::new(1));
 
     assert_eq!(screen.core.active_tab_ids[&ClientId::new(1)], TabId::new(1));
-    assert_eq!(screen.core.tabs[&TabId::new(0)].size, large);
-    assert_eq!(screen.core.tabs[&TabId::new(1)].size, small);
+    assert_eq!(screen.core.tabs[&TabId::new(0)].size(), large);
+    assert_eq!(screen.core.tabs[&TabId::new(1)].size(), small);
 }
 
 #[test]
@@ -935,12 +935,12 @@ fn break_pane_to_new_tab_recomputes_source_and_destination() {
         .switch_active_tab(TabPosition::new(0), None, true, crate::ClientId::new(1))
         .expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Pre-condition: tab 0 sized to client 1"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size {
             cols: 160,
             rows: 50
@@ -969,12 +969,12 @@ fn break_pane_to_new_tab_recomputes_source_and_destination() {
         .expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Destination tab shrinks to fit the arriving smaller viewer"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Source tab is empty — recompute is a no-op, last viewer-derived size is preserved"
     );
@@ -1007,7 +1007,7 @@ fn moving_panes_between_tabs_with_focus_change_recomputes_both() {
         .switch_active_tab(TabPosition::new(0), None, true, crate::ClientId::new(2))
         .expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size {
             cols: 160,
             rows: 50
@@ -1015,7 +1015,7 @@ fn moving_panes_between_tabs_with_focus_change_recomputes_both() {
         "Pre-condition: tab 0 fits its larger viewer"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Pre-condition: tab 1 sized to client 1"
     );
@@ -1051,12 +1051,12 @@ fn moving_panes_between_tabs_with_focus_change_recomputes_both() {
     );
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Destination tab shrinks to min(viewers) once the smaller client arrives"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Source tab is empty — last viewer-derived size is preserved"
     );
@@ -1086,14 +1086,14 @@ fn detaching_client_grows_vacated_tab_back() {
         .unwrap();
     screen.recompute_tab_size(TabId::new(0)).expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size { cols: 80, rows: 24 },
         "Smaller viewer wins while both clients are on the tab"
     );
 
     screen.remove_client(crate::ClientId::new(2)).expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         Size {
             cols: 160,
             rows: 50,
@@ -1120,7 +1120,7 @@ fn closing_a_tab_resizes_the_tab_it_returns_to() {
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, TabId::new(1));
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         small_size,
         "Pre-condition: both tabs sized to the small client viewport"
     );
@@ -1128,12 +1128,12 @@ fn closing_a_tab_resizes_the_tab_it_returns_to() {
     screen.set_client_size(client_id, large_size).unwrap();
     screen.recompute_tab_size(TabId::new(1)).expect("TEST");
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(1)).unwrap().size(),
         large_size,
         "Pre-condition: the active tab follows the client resize"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         small_size,
         "Pre-condition: the background tab keeps its stale size until it is activated"
     );
@@ -1141,12 +1141,12 @@ fn closing_a_tab_resizes_the_tab_it_returns_to() {
     screen.close_tab_by_id(TabId::new(1)).expect("TEST");
 
     assert_eq!(
-        screen.get_active_tab(client_id).unwrap().position,
+        screen.get_active_tab(client_id).unwrap().position(),
         TabPosition::new(0),
         "Focus returns to the previous tab"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(0)).unwrap().size,
+        screen.core.tabs.get(&TabId::new(0)).unwrap().size(),
         large_size,
         "The tab we return to adopts the current client size"
     );
@@ -1169,7 +1169,7 @@ fn a_tab_created_with_no_clients_attached_gets_the_last_known_session_size() {
     new_tab(&mut screen, 2, TabId::new(1));
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(1)).map(|tab| tab.size),
+        screen.core.tabs.get(&TabId::new(1)).map(|tab| tab.size()),
         Some(size),
         "A tab created while nothing is attached takes the size the panes were last laid out over"
     );
@@ -1258,10 +1258,10 @@ fn failed_destination_sizing_disconnects_without_replaying_pending_events() {
         let receiver = screen_wired_to_server(&mut screen);
         let (plugin, _plugin_receiver) = channels::unbounded();
         let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-        let saved_senders = tab.senders.clone();
-        tab.senders.should_silently_fail = false;
-        tab.senders.to_plugin = Some(SenderWithContext::new(plugin));
-        tab.senders.to_pty_writer = None;
+        let saved_senders = tab.senders().clone();
+        tab.senders_mut().should_silently_fail = false;
+        tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
+        tab.senders_mut().to_pty_writer = None;
         let mut traces = HashMap::new();
         let mut pending = PendingEvents::default();
         pending
@@ -1297,7 +1297,7 @@ fn failed_destination_sizing_disconnects_without_replaying_pending_events() {
             1
         );
 
-        screen.core.tabs.get_mut(&tab_id).unwrap().senders = saved_senders;
+        *screen.core.tabs.get_mut(&tab_id).unwrap().senders_mut() = saved_senders;
         screen.remove_client(attaching).unwrap();
         assert!(!screen.core.connected_clients.borrow().contains(&attaching));
     }
@@ -1325,7 +1325,7 @@ fn failed_switch_to_the_destination_disconnects_the_attaching_client() {
     // The attaching client registers on this client's tab, and has to leave it for the failing one.
     screen
         .switch_active_tab(
-            screen.core.tabs[&TabId::new(0)].position,
+            screen.core.tabs[&TabId::new(0)].position(),
             None,
             true,
             client,
@@ -1335,11 +1335,11 @@ fn failed_switch_to_the_destination_disconnects_the_attaching_client() {
     let (plugin, _plugin_receiver) = channels::unbounded();
     let (pty, _pty_receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&failing_tab).unwrap();
-    let saved_senders = tab.senders.clone();
-    tab.senders.should_silently_fail = false;
-    tab.senders.to_plugin = Some(SenderWithContext::new(plugin));
-    tab.senders.to_pty = Some(SenderWithContext::new(pty));
-    tab.senders.to_pty_writer = None;
+    let saved_senders = tab.senders().clone();
+    tab.senders_mut().should_silently_fail = false;
+    tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
+    tab.senders_mut().to_pty = Some(SenderWithContext::new(pty));
+    tab.senders_mut().to_pty_writer = None;
     screen.core.tabs_needing_reflow.insert(failing_tab);
 
     screen
@@ -1361,7 +1361,12 @@ fn failed_switch_to_the_destination_disconnects_the_attaching_client() {
             .count(),
         1
     );
-    screen.core.tabs.get_mut(&failing_tab).unwrap().senders = saved_senders;
+    *screen
+        .core
+        .tabs
+        .get_mut(&failing_tab)
+        .unwrap()
+        .senders_mut() = saved_senders;
     screen.remove_client(attaching).unwrap();
 }
 
@@ -1384,25 +1389,30 @@ fn failed_reflow_leaves_other_tabs_and_the_frame_alone() {
     screen.add_client(other).unwrap();
     screen.set_client_size(other, large).unwrap();
     screen
-        .switch_active_tab(screen.core.tabs[&failing_tab].position, None, true, client)
+        .switch_active_tab(
+            screen.core.tabs[&failing_tab].position(),
+            None,
+            true,
+            client,
+        )
         .unwrap();
     let (pty, _pty_receiver) = channels::unbounded();
     let (plugin, _plugin_receiver) = channels::unbounded();
     let (background, _background_receiver) = channels::unbounded();
     let (server, _server_receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&failing_tab).unwrap();
-    tab.senders.should_silently_fail = false;
-    tab.senders.to_pty_writer = None;
-    tab.senders.to_pty = Some(SenderWithContext::new(pty));
-    tab.senders.to_plugin = Some(SenderWithContext::new(plugin));
-    tab.senders.to_background_jobs = Some(SenderWithContext::new(background));
-    tab.senders.to_server = Some(SenderWithContext::new(server));
+    tab.senders_mut().should_silently_fail = false;
+    tab.senders_mut().to_pty_writer = None;
+    tab.senders_mut().to_pty = Some(SenderWithContext::new(pty));
+    tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
+    tab.senders_mut().to_background_jobs = Some(SenderWithContext::new(background));
+    tab.senders_mut().to_server = Some(SenderWithContext::new(server));
 
     screen.set_client_size(client, small).unwrap();
     screen.set_client_size(other, small).unwrap();
     assert!(screen.reflow_all_tabs().is_err());
     assert!(screen.core.tabs_needing_reflow.contains(&failing_tab));
-    assert_eq!(screen.core.tabs[&later_tab].size, small);
+    assert_eq!(screen.core.tabs[&later_tab].size(), small);
     assert_eq!(screen.core.last_surface_size, large);
 
     screen.render_to_clients().unwrap();
@@ -1421,9 +1431,9 @@ fn incomplete_reflow_retries_at_the_same_display_size() {
     let mut screen = create_non_mirrored_screen(original);
     new_tab(&mut screen, 1, tab_id);
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    let saved_senders = tab.senders.clone();
-    tab.senders.should_silently_fail = false;
-    tab.senders.to_pty_writer = None;
+    let saved_senders = tab.senders().clone();
+    tab.senders_mut().should_silently_fail = false;
+    tab.senders_mut().to_pty_writer = None;
     screen.set_client_size(client, requested).unwrap();
     for _ in 0..2 {
         assert!(screen.reflow_all_tabs().is_err());
@@ -1436,7 +1446,7 @@ fn incomplete_reflow_retries_at_the_same_display_size() {
     screen.reflow_all_tabs().unwrap();
     assert!(screen.core.tabs_needing_reflow.contains(&tab_id));
     screen.set_client_size(client, requested).unwrap();
-    screen.core.tabs.get_mut(&tab_id).unwrap().senders = saved_senders;
+    *screen.core.tabs.get_mut(&tab_id).unwrap().senders_mut() = saved_senders;
     screen.reflow_all_tabs().unwrap();
     assert!(!screen.core.tabs_needing_reflow.contains(&tab_id));
     assert_eq!(screen.core.last_surface_size, requested);
@@ -1447,7 +1457,7 @@ fn incomplete_reflow_retries_at_the_same_display_size() {
         .tabs
         .get_mut(&tab_id)
         .unwrap()
-        .senders
+        .senders_mut()
         .should_silently_fail = false;
     screen.set_client_size(client, original).unwrap();
     assert!(screen.reflow_all_tabs().is_err());
@@ -1654,12 +1664,12 @@ fn fail_pty_resizes(screen: &mut Screen, tab_id: TabId) -> impl Sized + use<> {
     let (background, background_receiver) = channels::unbounded();
     let (server, server_receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    tab.senders.should_silently_fail = false;
-    tab.senders.to_pty_writer = None;
-    tab.senders.to_pty = Some(SenderWithContext::new(pty));
-    tab.senders.to_plugin = Some(SenderWithContext::new(plugin));
-    tab.senders.to_background_jobs = Some(SenderWithContext::new(background));
-    tab.senders.to_server = Some(SenderWithContext::new(server));
+    tab.senders_mut().should_silently_fail = false;
+    tab.senders_mut().to_pty_writer = None;
+    tab.senders_mut().to_pty = Some(SenderWithContext::new(pty));
+    tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
+    tab.senders_mut().to_background_jobs = Some(SenderWithContext::new(background));
+    tab.senders_mut().to_server = Some(SenderWithContext::new(server));
     (
         pty_receiver,
         plugin_receiver,
@@ -1697,11 +1707,16 @@ fn a_tab_failing_to_reflow_does_not_abandon_a_switch_away_from_it() {
     let _receivers = fail_pty_resizes(&mut screen, source);
 
     screen
-        .switch_active_tab(screen.core.tabs[&destination].position, None, true, leaving)
+        .switch_active_tab(
+            screen.core.tabs[&destination].position(),
+            None,
+            true,
+            leaving,
+        )
         .expect("a failed reflow retries on the next frame");
 
     assert_eq!(screen.core.active_tab_ids[&leaving], destination);
-    assert_eq!(screen.core.tabs[&destination].size, small);
+    assert_eq!(screen.core.tabs[&destination].size(), small);
     assert!(screen.core.tabs_needing_reflow.contains(&source));
 }
 
@@ -1730,7 +1745,7 @@ fn an_incomplete_reflow_still_schedules_the_frame_that_retries_it() {
 
 fn assert_tab_geometry(screen: &Screen, tab_id: TabId, size: Size) {
     let tab = &screen.core.tabs[&tab_id];
-    assert_eq!(tab.size, size);
+    assert_eq!(tab.size(), size);
     assert_eq!(tab.get_display_area(), size);
     let geom = tab.get_tiled_panes().next().unwrap().1.position_and_size();
     assert_eq!(geom.cols.as_usize(), size.cols);
@@ -1803,7 +1818,7 @@ fn removal_retries_reflow_after_floating_pty_failure() {
     let tab_id = TabId::new(0);
     let (mut screen, shutdown, _receivers) =
         screen_attaching_to_failing_floating_pty(large, small, tab_id, |_| {});
-    assert_eq!(screen.core.tabs[&tab_id].size, small);
+    assert_eq!(screen.core.tabs[&tab_id].size(), small);
     assert_eq!(screen.core.tabs[&tab_id].get_display_area(), small);
     assert!(screen.core.tabs_needing_reflow.contains(&tab_id));
     shutdown.begin();
@@ -1866,7 +1881,7 @@ fn client_frame_bytes(screen: &mut Screen, receiver: &ServerReceiver) -> HashMap
 fn add_arrival_test_layers(screen: &mut Screen, tab_id: TabId) {
     let (plugin, _receiver) = channels::unbounded();
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    tab.senders.to_plugin = Some(SenderWithContext::new(plugin));
+    tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin));
     for (pane, placement) in [
         (
             PaneId::Plugin(crate::PluginId::new(4)),
@@ -1973,7 +1988,7 @@ fn arrival_repaints_only_arriving_clients_and_their_watchers() {
                 }
                 // Both arrivals queue before the same controlled frame. The destination stays
                 // pinned, so neither arrival is allowed to force a geometry repaint.
-                assert_eq!(screen.core.tabs[&destination].size, small);
+                assert_eq!(screen.core.tabs[&destination].size(), small);
                 let streams = client_frame_bytes(&mut screen, &receiver);
                 for client in [arriving, second_arrival] {
                     let bytes = &streams[&client];
@@ -2103,7 +2118,7 @@ fn post_layout_resize_failure_keeps_the_committed_layout_and_retries_at_the_same
     screen
         .new_tab(tab_id, (vec![], vec![]), None, Some(ClientId::new(1)))
         .unwrap();
-    let saved_senders = screen.core.tabs[&tab_id].senders.clone();
+    let saved_senders = screen.core.tabs[&tab_id].senders().clone();
     let _receivers = fail_pty_resizes(&mut screen, tab_id);
     screen
         .apply_layout(
@@ -2129,7 +2144,7 @@ fn post_layout_resize_failure_keeps_the_committed_layout_and_retries_at_the_same
         assert_tab_geometry(&screen, tab_id, size);
     }
     writer_receiver.try_iter().for_each(drop);
-    screen.core.tabs.get_mut(&tab_id).unwrap().senders = saved_senders;
+    *screen.core.tabs.get_mut(&tab_id).unwrap().senders_mut() = saved_senders;
     screen.recompute_tab_size(tab_id).unwrap();
     assert!(!screen.core.tabs_needing_reflow.contains(&tab_id));
     assert_tab_geometry(&screen, tab_id, size);

@@ -119,7 +119,7 @@ impl Tab {
     ) -> Result<()> {
         // A tab opened for an agent pane gets its layout before the pane arrives: hold the
         // slot of the absent pane for it. The marker is consumed whatever happens below.
-        let reserve_slot = std::mem::take(&mut self.agent_layout_slot_expected)
+        let reserve_slot = std::mem::take(&mut self.agent_tab.layout_slot_expected)
             && layout
                 .run_instructions_to_ignore
                 .iter()
@@ -128,7 +128,7 @@ impl Tab {
             || !new_floating_terminal_ids.is_empty()
             || new_plugin_ids.values().any(|ids| !ids.is_empty())
         {
-            self.agent_tab_cleanup_allowed = false;
+            self.agent_tab.cleanup_allowed = false;
         }
         if let Err(error) = self.validate_layout(
             &layout,
@@ -154,7 +154,7 @@ impl Tab {
                 client_id,
             )
             .context("failed to apply tab layout")?;
-        self.reserved_layout_slot = reserve_slot;
+        self.agent_tab.reserved_layout_slot = reserve_slot;
         self.swap_layouts
             .set_base_layout((layout, floating_panes_layout));
         if should_show_floating_panes != self.floating_panes.panes_are_visible() {
@@ -191,9 +191,9 @@ impl Tab {
         client_id: ClientId,
         mut blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> Result<()> {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         // The replacement layout decides where every pane goes.
-        self.reserved_layout_slot = false;
+        self.agent_tab.reserved_layout_slot = false;
         if let Err(error) = self.validate_override_layout(
             &layout,
             &floating_panes_layout,
@@ -305,7 +305,7 @@ impl Tab {
         pane_id: PaneId,
         client_id: Option<ClientId>,
     ) -> Result<()> {
-        self.reserved_layout_slot = false;
+        self.agent_tab.reserved_layout_slot = false;
         let viewport = self.viewport.get();
         let mut geom = yinz_types::pane_size::PaneGeom::from(&yinz_types::pane_size::Size {
             rows: viewport.rows,
@@ -454,8 +454,8 @@ impl Tab {
         prepared: PreparedTiledSwap,
         focus_client: Option<ClientId>,
     ) -> Result<()> {
-        self.agent_tab_cleanup_allowed = false;
-        self.reserved_layout_slot = false;
+        self.agent_tab.cleanup_allowed = false;
+        self.agent_tab.reserved_layout_slot = false;
         let id = pane.pid();
         pane.set_active_at(std::time::Instant::now());
         self.tiled_panes.add_pane_with_existing_geom(id, pane);

@@ -258,7 +258,7 @@ impl Screen {
             .core
             .tabs
             .values()
-            .map(|tab| (tab.position, tab.id))
+            .map(|tab| (tab.position(), tab.id()))
             .collect();
         ordered.sort_by_key(|(position, _)| *position);
         let mut prepared = Vec::new();
@@ -307,7 +307,7 @@ impl Screen {
             }
             tabs.push(TabInventory {
                 tab_id: id,
-                title: current.name.clone(),
+                title: current.name().to_owned(),
                 panes: tab.slots.clone(),
             });
             terminals.extend(ids);
@@ -1252,7 +1252,7 @@ impl Screen {
         // that replaced its pane. Keep the valid focus chosen by AddClient
         // when the original target has since disappeared.
         if let Some(tab_id) = focus.tab_id.and_then(tab)
-            && let Some(position) = self.core.tabs.get(&tab_id).map(|tab| tab.position)
+            && let Some(position) = self.core.tabs.get(&tab_id).map(|tab| tab.position())
         {
             self.switch_active_tab(position, None, true, destination)
                 .context("restore migrated client tab")?;
@@ -1385,7 +1385,7 @@ impl Screen {
                 .tabs
                 .get(&tab)
                 .context("missing migrated default tab")?
-                .position;
+                .position();
             for client in bootstrap_clients {
                 self.switch_active_tab(position, None, true, client)
                     .context("restore migration bootstrap focus")?;

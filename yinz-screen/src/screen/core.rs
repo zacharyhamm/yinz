@@ -114,7 +114,7 @@ impl AgentHost for ScreenCore {
                 .is_some_and(|info| !info.focus.is_suppressed)
             && !self.tabs.values().any(|tab| {
                 !tab.is_pending()
-                    && !self.deferred_tab_closes.contains(&tab.id)
+                    && !self.deferred_tab_closes.contains(&tab.id())
                     && tab.has_selectable_panes_except(pane)
             })
         {
@@ -209,7 +209,7 @@ impl AgentHost for ScreenCore {
                 .get_terminal_mut(pane)
                 .is_some_and(|term| term.record_agent_input(enter))
         {
-            tab.senders
+            tab.senders()
                 .send_to_screen(ScreenInstruction::RequestStateUpdateForPlugins)
                 .context("publish program status after web terminal input")?;
         }
@@ -282,11 +282,7 @@ impl AgentHost for ScreenCore {
     }
     fn set_worktree_roots(&mut self, roots: HashMap<PaneId, std::path::PathBuf>) {
         for tab in self.tabs.values_mut() {
-            tab.agent_worktrees = tab
-                .get_all_pane_ids()
-                .into_iter()
-                .filter_map(|id| roots.get(&id).cloned().map(|root| (id, root)))
-                .collect();
+            tab.set_agent_worktree_roots(&roots);
         }
     }
     fn worktree_sender(
@@ -338,7 +334,7 @@ impl AgentHost for ScreenCore {
             .map(|context| context.paths.agent_environment().report_log())
     }
     fn tab_for_pane(&self, pane: PaneId) -> Option<TabId> {
-        self.tab_containing_pane(pane).map(|tab| tab.id)
+        self.tab_containing_pane(pane).map(|tab| tab.id())
     }
     fn terminal_cwd(&self, pane: PaneId) -> Option<String> {
         let PaneId::Terminal(id) = pane else {

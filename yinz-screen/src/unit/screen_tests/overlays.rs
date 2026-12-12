@@ -4364,7 +4364,7 @@ fn a_focus_move_at_the_edge_under_a_modal_does_not_switch_tabs() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .expect("TEST")
-            .position,
+            .position(),
         TabPosition::new(1)
     );
 
@@ -4376,7 +4376,7 @@ fn a_focus_move_at_the_edge_under_a_modal_does_not_switch_tabs() {
         screen
             .get_active_tab(crate::ClientId::new(1))
             .expect("TEST")
-            .position,
+            .position(),
         TabPosition::new(1),
         "the modal owns the keyboard, so the keypress is a no-op rather than a tab switch"
     );
@@ -4430,7 +4430,7 @@ fn a_directional_move_crosses_a_left_right_multipane_to_its_sibling() {
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, TabId::new(1));
     let children = panel_multipane(&mut screen, TabId::new(1));
-    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position;
+    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position();
     assert_eq!(position(&screen), TabPosition::new(1));
 
     screen.move_focus_right_or_next_tab(CLIENT_1).expect("TEST");
@@ -4472,7 +4472,7 @@ fn a_focus_move_or_tab_at_the_edge_under_a_dismissible_overlay_does_not_switch_t
         .get_active_tab_mut(CLIENT_1)
         .expect("TEST")
         .hide_floating_panes();
-    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position;
+    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position();
 
     screen
         .move_focus_left_or_previous_tab(CLIENT_1)
@@ -4499,7 +4499,7 @@ fn a_focus_move_or_tab_at_the_edge_under_a_single_dismissible_overlay_does_not_s
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, TabId::new(1));
     open_overlay_of_kind(&mut screen, 3, "POPUP", OverlayKind::Dismissible);
-    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position;
+    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position();
     assert_eq!(position(&screen), TabPosition::new(1));
 
     screen.move_focus_right_or_next_tab(CLIENT_1).expect("TEST");
@@ -4599,7 +4599,7 @@ fn a_focus_move_or_tab_past_the_panel_edge_moves_to_the_tiled_pane_beyond_the_co
         Some(children[0]),
         "pre-condition: the list has the keyboard"
     );
-    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position;
+    let position = |screen: &Screen| screen.get_active_tab(CLIENT_1).expect("TEST").position();
 
     screen
         .move_focus_left_or_previous_tab(CLIENT_1)
@@ -4650,7 +4650,7 @@ fn a_panel_carried_after_its_client_switched_tabs_arrives_unfocused() {
             );
         }
         assert_eq!(
-            screen.get_active_tab(CLIENT_1).expect("TEST").id,
+            screen.get_active_tab(CLIENT_1).expect("TEST").id(),
             TabId::new(0)
         );
         if client_left_first {
@@ -8198,7 +8198,12 @@ fn configured_overlay_follows_tabs_without_agents_and_preserves_geometry() {
         screen.add_client(other).unwrap();
         if !mirrored {
             screen
-                .switch_active_tab(screen.core.tabs[&TabId::new(0)].position, None, true, other)
+                .switch_active_tab(
+                    screen.core.tabs[&TabId::new(0)].position(),
+                    None,
+                    true,
+                    other,
+                )
                 .unwrap();
         }
         screen.core.overlay_tab_plugins =
@@ -8232,7 +8237,7 @@ fn configured_overlay_follows_tabs_without_agents_and_preserves_geometry() {
         assert_eq!(screen.get_active_pane_id(&CLIENT_1), Some(pane));
         let placement = screen.core.tabs[&source].overlay_placement_for(pane);
         screen
-            .switch_active_tab(screen.core.tabs[&target].position, None, true, CLIENT_1)
+            .switch_active_tab(screen.core.tabs[&target].position(), None, true, CLIENT_1)
             .unwrap();
         assert!(screen.core.tabs[&target].pane_is_overlay(pane));
         assert_eq!(
@@ -8292,7 +8297,7 @@ fn configured_overlay_stays_with_remaining_viewer_until_the_last_client_leaves()
             } else {
                 screen
                     .switch_active_tab(
-                        screen.core.tabs[&TabId::new(0)].position,
+                        screen.core.tabs[&TabId::new(0)].position(),
                         None,
                         true,
                         CLIENT_1,
@@ -8316,7 +8321,7 @@ fn configured_overlay_stays_with_remaining_viewer_until_the_last_client_leaves()
             let destination_focus = screen.get_active_pane_id(&CLIENT_1);
             assert!(matches!(destination_focus, Some(PaneId::Terminal(_))));
             screen
-                .switch_active_tab(screen.core.tabs[&target].position, None, true, other)
+                .switch_active_tab(screen.core.tabs[&target].position(), None, true, other)
                 .unwrap();
             assert!(screen.core.tabs[&source].has_no_connected_clients());
             assert!(!screen.core.tabs[&source].pane_is_overlay(pane));
@@ -8381,7 +8386,7 @@ fn configured_overlay_plugin_launch_uses_acting_clients_tab_and_new_groups_use_r
     screen.add_client(other).unwrap();
     screen
         .switch_active_tab(
-            screen.core.tabs[&TabId::new(0)].position,
+            screen.core.tabs[&TabId::new(0)].position(),
             None,
             true,
             CLIENT_1,
@@ -8847,7 +8852,7 @@ fn configured_overlay_coalesced_loads_keep_originating_clients() {
             screen.add_client(other).unwrap();
             screen
                 .switch_active_tab(
-                    screen.core.tabs[&TabId::new(0)].position,
+                    screen.core.tabs[&TabId::new(0)].position(),
                     None,
                     true,
                     CLIENT_1,

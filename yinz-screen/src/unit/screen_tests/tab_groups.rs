@@ -897,7 +897,7 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
                 .unwrap();
             assert!(!screen.core.tabs[&target].is_pending());
             if closed.is_some() {
-                assert_eq!(screen.core.tabs[&target].position, TabPosition::new(3));
+                assert_eq!(screen.core.tabs[&target].position(), TabPosition::new(3));
             }
         }
         assert!(!screen.has_pending_tabs());
@@ -1090,12 +1090,30 @@ fn closing_tab_skips_unusable_group_history_and_preferences() {
                         .unwrap();
                     screen.core.tab_group_ids.insert(unusable, 1);
                     // Keep the unusable tab first in group order even after recreating it.
-                    screen.core.tabs.get_mut(&unusable).unwrap().position = TabPosition::new(1);
-                    screen.core.tabs.get_mut(&TabId::new(2)).unwrap().position =
-                        TabPosition::new(2);
-                    screen.core.tabs.get_mut(&TabId::new(3)).unwrap().position =
-                        TabPosition::new(3);
-                    screen.core.tabs.get_mut(&source).unwrap().position = TabPosition::new(4);
+                    screen
+                        .core
+                        .tabs
+                        .get_mut(&unusable)
+                        .unwrap()
+                        .set_position(TabPosition::new(1));
+                    screen
+                        .core
+                        .tabs
+                        .get_mut(&TabId::new(2))
+                        .unwrap()
+                        .set_position(TabPosition::new(2));
+                    screen
+                        .core
+                        .tabs
+                        .get_mut(&TabId::new(3))
+                        .unwrap()
+                        .set_position(TabPosition::new(3));
+                    screen
+                        .core
+                        .tabs
+                        .get_mut(&source)
+                        .unwrap()
+                        .set_position(TabPosition::new(4));
                 }
                 screen.core.tab_history.insert(
                     CLIENT,
@@ -1214,15 +1232,15 @@ fn group_close_and_reorder_preserve_other_groups() {
     let mut screen = grouped_screen();
     screen.move_active_tab_to_left(CLIENT).unwrap();
     assert_eq!(
-        screen.core.tabs[&TabId::new(0)].position,
+        screen.core.tabs[&TabId::new(0)].position(),
         TabPosition::new(0)
     );
     assert_eq!(
-        screen.core.tabs[&TabId::new(2)].position,
+        screen.core.tabs[&TabId::new(2)].position(),
         TabPosition::new(2)
     );
     assert_eq!(
-        screen.core.tabs[&TabId::new(3)].position,
+        screen.core.tabs[&TabId::new(3)].position(),
         TabPosition::new(1)
     );
     screen
@@ -1906,7 +1924,7 @@ fn disabled_groups_use_all_tabs_and_preserve_assignments() {
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
     screen.move_active_tab_to_left(CLIENT).unwrap();
     assert_eq!(
-        screen.core.tabs[&TabId::new(3)].position,
+        screen.core.tabs[&TabId::new(3)].position(),
         TabPosition::new(2)
     );
     for action in [

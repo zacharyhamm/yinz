@@ -811,7 +811,7 @@ impl Tab {
     /// Nothing brings it back on its own - it has to be asked for by name (a plugin's
     /// `show_self`, selecting a stack-list member).
     pub fn park_pane(&mut self, mut pane: Box<dyn Pane>) {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         self.retain_pane_tabs_transfer(&mut pane);
         self.suppressed_panes
             .insert(pane.pid(), SuppressedPane::parked(pane));
@@ -840,7 +840,7 @@ impl Tab {
         should_focus_new_pane: bool,
         client_id: Option<ClientId>,
     ) -> Result<()> {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         self.retain_pane_tabs_transfer(&mut pane);
         let err_context = || "failed to add overlay pane".to_string();
         placement.validate().map_err(|error| anyhow!(error))?;
@@ -893,7 +893,7 @@ impl Tab {
         should_focus_new_pane: bool,
         client_id: Option<ClientId>,
     ) -> Result<()> {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         self.retain_pane_tabs_transfer(&mut pane);
         let err_context = || "failed to add floating pane".to_string();
         // A pane that is an overlay by configuration is one wherever it came from, including the
@@ -1011,7 +1011,7 @@ impl Tab {
         }
         let run = self.normalize_invoked_with_for_default_shell(run);
         let incoming = LayoutPane::new_pane(id, run.clone());
-        let placement = if self.reserved_layout_slot && !self.is_pending {
+        let placement = if self.agent_tab.reserved_layout_slot && !self.is_pending {
             TiledPlacement::Reserved
         } else if self.auto_layout
             && !self.is_pending
@@ -1091,7 +1091,7 @@ impl Tab {
         separate: bool,
         preserve_focus: bool,
     ) -> Option<TiledPlacement> {
-        if self.reserved_layout_slot && !self.is_pending && !separate && !is_ui {
+        if self.agent_tab.reserved_layout_slot && !self.is_pending && !separate && !is_ui {
             return Some(TiledPlacement::Reserved);
         }
         let auto_layout = self.auto_layout
@@ -1144,7 +1144,7 @@ impl Tab {
         client_id: Option<ClientId>,
         separate: bool,
     ) -> Result<Option<Box<dyn Pane>>> {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
         }
@@ -1396,7 +1396,7 @@ impl Tab {
                     Ok(Some(pane)) => return AcceptedPane::NoRoom(pane),
                     Ok(None) => {
                         if matches!(placement, ExtractedPanePlacement::TiledStack { .. }) {
-                            self.reserved_layout_slot = false;
+                            self.agent_tab.reserved_layout_slot = false;
                         }
                     },
                     Err(error) => Err::<(), _>(error).non_fatal(),

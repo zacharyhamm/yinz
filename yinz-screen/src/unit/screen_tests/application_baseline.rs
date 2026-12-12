@@ -495,7 +495,7 @@ fn application_baseline_keeps_render_palette_on_baseline_under_auto_pair() {
     // The viewer's chrome follows its terminal; panes and answers stay on the baseline.
     assert_eq!(f.screen.core.style.colors, day);
     assert_eq!(f.screen.core.style.terminal, Some(dark()));
-    assert_eq!(f.screen.core.tabs[&TAB].style.terminal, Some(dark()));
+    assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(dark()));
     assert_eq!(
         f.answers(PANE),
         expected(dark(), HostTerminalThemeMode::Dark)
@@ -568,7 +568,7 @@ fn application_baseline_theme_save_restores_render_to_baseline() {
     f.screen.palette_theme_saved(CLIENT, request, Ok(()));
     assert!(f.screen.palette.theme_preview.is_none());
     assert_eq!(f.screen.core.style.terminal, Some(light()));
-    assert_eq!(f.screen.core.tabs[&TAB].style.terminal, Some(light()));
+    assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(light()));
     assert_eq!(
         f.answers(PANE),
         expected(light(), HostTerminalThemeMode::Light)
@@ -582,7 +582,7 @@ fn application_baseline_theme_save_restores_render_to_baseline() {
     f.screen.palette_theme_saved(CLIENT, request, Ok(()));
     assert!(f.screen.palette.theme_preview.is_none());
     assert_eq!(f.screen.core.style.terminal, Some(dark()));
-    assert_eq!(f.screen.core.tabs[&TAB].style.terminal, Some(dark()));
+    assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(dark()));
     assert_eq!(
         f.answers(PANE),
         expected(dark(), HostTerminalThemeMode::Dark)

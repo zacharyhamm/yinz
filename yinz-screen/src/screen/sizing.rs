@@ -89,7 +89,7 @@ impl Screen {
             .active_tab_ids
             .get(&client_id)
             .and_then(|tab_id| self.core.tabs.get(tab_id))
-            .map(|tab| tab.size)
+            .map(|tab| tab.size())
             .unwrap_or_else(|| self.size_for_client(Some(client_id)))
     }
 

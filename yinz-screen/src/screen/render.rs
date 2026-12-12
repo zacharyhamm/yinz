@@ -276,7 +276,7 @@ impl Screen {
                     *tab_id,
                     crate::output::Presentation {
                         terminal,
-                        content: tab.size,
+                        content: tab.size(),
                         background: self.core.style.pane_surround(),
                     },
                 ))
@@ -570,10 +570,10 @@ impl Screen {
                     self.core.active_tab_ids.values().copied().collect();
 
                 for tab in self.core.tabs.values_mut() {
-                    if self.core.deferred_render_tabs.contains(&tab.id) {
+                    if self.core.deferred_render_tabs.contains(&tab.id()) {
                         continue;
                     }
-                    let is_active = active_tab_ids_snapshot.contains(&tab.id);
+                    let is_active = active_tab_ids_snapshot.contains(&tab.id());
                     let (new_panes, tab_newly_set) =
                         tab.check_and_handle_bell_notifications(is_active);
                     if !new_panes.is_empty() {
@@ -581,7 +581,7 @@ impl Screen {
                         bell_state_changed = true;
                     }
                     if tab_newly_set {
-                        tabs_to_flash.push(tab.id);
+                        tabs_to_flash.push(tab.id());
                         bell_state_changed = true;
                     }
                 }
@@ -604,7 +604,7 @@ impl Screen {
             } else {
                 // visual_bell disabled: still detect bell for ANSI BEL forwarding only
                 for tab in self.core.tabs.values_mut() {
-                    if self.core.deferred_render_tabs.contains(&tab.id) {
+                    if self.core.deferred_render_tabs.contains(&tab.id()) {
                         continue;
                     }
                     if tab.check_and_consume_bells_without_visual_notification() {
@@ -973,7 +973,7 @@ impl Screen {
                     content: self
                         .watched_tab_id()
                         .and_then(|tab_id| self.core.tabs.get(&tab_id))
-                        .map(|tab| tab.size)
+                        .map(|tab| tab.size())
                         .unwrap_or(watcher_state.size()),
                     background: self.core.style.pane_surround(),
                 };

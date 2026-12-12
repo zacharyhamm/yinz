@@ -106,11 +106,11 @@ pub(super) fn layout_spawn_failed(
     destination: Option<yinz_bus::route::AgentTabPlacement>,
 ) -> Result<()> {
     if destination.is_some_and(|target| {
-        !screen.core.tabs.get(&tab_id).is_some_and(|tab| {
-            target
-                .lifetime
-                .ptr_eq(&std::sync::Arc::downgrade(&tab.agent_tab_lifetime))
-        })
+        !screen
+            .core
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|tab| tab.owns_agent_tab_lifetime(&target.lifetime))
     }) {
         return Ok(());
     }

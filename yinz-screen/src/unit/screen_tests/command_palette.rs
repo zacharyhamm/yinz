@@ -1854,7 +1854,7 @@ fn palette_moves_reveal_and_focus_tiled_and_floating_panes_in_both_directions() 
                 .expect("move publishes pane state");
             let cached = &screen.core.peer_sessions_cache[&screen.core.session_name].panes;
             for manifest in [&published, cached] {
-                let panes = &manifest.panes[&screen.core.tabs[&destination].position];
+                let panes = &manifest.panes[&screen.core.tabs[&destination].position()];
                 assert!(
                     panes
                         .iter()

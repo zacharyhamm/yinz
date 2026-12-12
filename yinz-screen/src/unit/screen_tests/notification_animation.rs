@@ -463,7 +463,7 @@ fn notification_movement_and_expiry_repaint_an_agent_margin() {
     let mut screen = screen_with_a_settled_toast(size, start);
     let client = ClientId::new(1);
     let tab = screen.get_active_tab_mut(client).unwrap();
-    tab.max_agent_width = 80;
+    tab.set_max_agent_width(80);
     let id = tab.get_active_pane_id(client).unwrap();
     tab.get_pane_with_id_mut(id)
         .unwrap()

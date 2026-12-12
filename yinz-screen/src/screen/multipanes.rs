@@ -34,10 +34,10 @@ impl Screen {
             let tab = self
                 .tab_containing_pane(*id)
                 .context("multipane child does not exist")?;
-            if tab_id.is_some_and(|previous| previous != tab.id) {
+            if tab_id.is_some_and(|previous| previous != tab.id()) {
                 return Err(anyhow!("multipane children must be on the same tab"));
             }
-            tab_id = Some(tab.id);
+            tab_id = Some(tab.id());
             tab.validate_multipane_child(*id)?;
         }
         Ok(())

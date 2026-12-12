@@ -173,8 +173,7 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::ResetAgentEscape(client_id) => {
             for tab in screen.core.tabs.values_mut() {
-                tab.pending_agent_escapes
-                    .retain(|(client, _), _| *client != client_id);
+                tab.forget_agent_escapes_for(client_id);
             }
         },
         ScreenInstruction::TextFromClient(text, client_id, completion) => {
@@ -906,8 +905,8 @@ pub(super) fn dispatch(
             screen.forward_desktop_notifications(notifications, pane_id);
         },
         ScreenInstruction::SetTabBellFlash(tab_id, is_flashing) => {
-            if let Some(tab) = screen.core.tabs.values_mut().find(|t| t.id == tab_id) {
-                tab.tab_bell_flash = is_flashing;
+            if let Some(tab) = screen.core.tabs.values_mut().find(|t| t.id() == tab_id) {
+                tab.set_bell_flashing(is_flashing);
                 tab.clear_tab_bell_ring();
             }
             screen.render()?;

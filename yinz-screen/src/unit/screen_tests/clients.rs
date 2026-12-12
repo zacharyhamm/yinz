@@ -1008,9 +1008,9 @@ fn failed_attach_preserves_retained_plugin_state_until_successful_commit() {
         // reflow when another tab gains a viewer.
         let failing_tab = TabId::new(1);
         let tab = screen.core.tabs.get_mut(&failing_tab).unwrap();
-        let saved_senders = tab.senders.clone();
-        tab.senders.should_silently_fail = false;
-        tab.senders.to_pty_writer = None;
+        let saved_senders = tab.senders().clone();
+        tab.senders_mut().should_silently_fail = false;
+        tab.senders_mut().to_pty_writer = None;
         let mut traces = HashMap::new();
         screen
             .attach_client(
@@ -1022,7 +1022,12 @@ fn failed_attach_preserves_retained_plugin_state_until_successful_commit() {
                 &mut pending,
             )
             .unwrap();
-        screen.core.tabs.get_mut(&failing_tab).unwrap().senders = saved_senders;
+        *screen
+            .core
+            .tabs
+            .get_mut(&failing_tab)
+            .unwrap()
+            .senders_mut() = saved_senders;
         assert!(!screen.core.connected_clients.borrow().contains(&returning));
         assert_eq!(screen.core.followed_client_id, Some(source));
         assert_eq!(screen.core.departed_followed_tab_id, Some(TabId::new(1)));
@@ -1077,8 +1082,8 @@ fn failed_new_tab_registration_rolls_back_without_disconnecting() {
         .set_client_size(client, Size { cols: 79, rows: 24 })
         .unwrap();
     let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-    tab.senders.should_silently_fail = false;
-    tab.senders.to_pty_writer = None;
+    tab.senders_mut().should_silently_fail = false;
+    tab.senders_mut().to_pty_writer = None;
     screen
         .apply_layout(
             TiledPaneLayout::default(),
@@ -1177,15 +1182,15 @@ fn removal_finishes_after_follow_render_visibility_or_resize_failure() {
                     .set_client_size(remaining, Size { cols: 90, rows: 24 })
                     .unwrap();
                 for tab in screen.core.tabs.values_mut() {
-                    tab.senders.should_silently_fail = false;
-                    tab.senders.to_plugin = None;
-                    tab.senders.to_pty_writer = None;
+                    tab.senders_mut().should_silently_fail = false;
+                    tab.senders_mut().to_plugin = None;
+                    tab.senders_mut().to_pty_writer = None;
                 }
             },
             "visibility" => {
                 for tab in screen.core.tabs.values_mut() {
-                    tab.senders.should_silently_fail = false;
-                    tab.senders.to_plugin = None;
+                    tab.senders_mut().should_silently_fail = false;
+                    tab.senders_mut().to_plugin = None;
                 }
             },
             "resize" => {
@@ -1193,8 +1198,8 @@ fn removal_finishes_after_follow_render_visibility_or_resize_failure() {
                     .set_client_size(remaining, Size { cols: 90, rows: 24 })
                     .unwrap();
                 let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
-                tab.senders.should_silently_fail = false;
-                tab.senders.to_pty_writer = None;
+                tab.senders_mut().should_silently_fail = false;
+                tab.senders_mut().to_pty_writer = None;
             },
             _ => unreachable!(),
         }
@@ -1405,9 +1410,9 @@ fn registration_preserves_reused_source_state_in_every_tab() {
                     .tabs
                     .get_mut(&TabId::new(id))
                     .unwrap()
-                    .pending_agent_escapes
-                    .insert(
-                        (source, PaneId::Plugin(crate::PluginId::new(id as u32 + 10))),
+                    .insert_pending_agent_escape(
+                        source,
+                        PaneId::Plugin(crate::PluginId::new(id as u32 + 10)),
                         std::time::Instant::now(),
                     );
             }
@@ -1490,12 +1495,10 @@ fn registration_preserves_reused_source_state_in_every_tab() {
             }
             for id in 0..2 {
                 assert_eq!(
-                    screen.core.tabs[&TabId::new(id)]
-                        .pending_agent_escapes
-                        .contains_key(&(
-                            source,
-                            PaneId::Plugin(crate::PluginId::new(id as u32 + 10))
-                        )),
+                    screen.core.tabs[&TabId::new(id)].has_pending_agent_escape(
+                        source,
+                        PaneId::Plugin(crate::PluginId::new(id as u32 + 10))
+                    ),
                     returning == source,
                     "{registration}, tab {id}"
                 );
@@ -1566,8 +1569,8 @@ fn failed_layout_registration_preserves_departed_source_and_pending_output() {
             .set_client_size(returning, Size { cols: 79, rows: 24 })
             .unwrap();
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-        tab.senders.should_silently_fail = false;
-        tab.senders.to_pty_writer = None;
+        tab.senders_mut().should_silently_fail = false;
+        tab.senders_mut().to_pty_writer = None;
         screen
             .land_layout(
                 TiledPaneLayout::default(),
@@ -1616,8 +1619,7 @@ fn unattached_disconnect_preserves_pane_state_and_clean_subscriber_snapshots() {
         let pane_id = PaneId::Terminal(TerminalId::new(1));
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
         tab.set_guest_modal_on_pane(pane_id, &[connection]);
-        tab.pending_agent_escapes
-            .insert((connection, pane_id), std::time::Instant::now());
+        tab.insert_pending_agent_escape(connection, pane_id, std::time::Instant::now());
         screen
             .core
             .mode_info
@@ -1631,9 +1633,7 @@ fn unattached_disconnect_preserves_pane_state_and_clean_subscriber_snapshots() {
         assert!(!screen.core.mode_info.contains_key(&connection));
         let tab = &screen.core.tabs[&TabId::new(0)];
         assert!(tab.pane_has_guest_modal_for_client(pane_id, connection));
-        assert!(tab
-            .pending_agent_escapes
-            .contains_key(&(connection, pane_id)));
+        assert!(tab.has_pending_agent_escape(connection, pane_id));
         assert!(capture.plugin_rx.try_iter().next().is_none());
     }
 }
@@ -1841,8 +1841,8 @@ fn failed_destination_sizing_preserves_committed_follow_state_and_retires_source
     screen.remove_client(source).unwrap();
     let receiver = screen_wired_to_server(&mut screen);
     let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
-    tab.senders.should_silently_fail = false;
-    tab.senders.to_pty_writer = None;
+    tab.senders_mut().should_silently_fail = false;
+    tab.senders_mut().to_pty_writer = None;
     let mut pending = PendingEvents::default();
     pending.waiting_for_pane.insert(
         PaneId::Plugin(PLUGIN_2),

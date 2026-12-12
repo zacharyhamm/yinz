@@ -66,8 +66,8 @@ impl Screen {
                 .unwrap_or_default();
         }
         let mut tabs: Vec<_> = self.core.tabs.values().collect();
-        tabs.sort_by_key(|tab| tab.position);
-        tabs.into_iter().map(|tab| tab.id).collect()
+        tabs.sort_by_key(|tab| tab.position());
+        tabs.into_iter().map(|tab| tab.id()).collect()
     }
 
     pub(super) fn sync_tab_bar_rows(&mut self) -> Result<()> {
@@ -198,10 +198,10 @@ impl Screen {
             .core
             .tabs
             .values()
-            .filter(|tab| self.core.tab_group_ids.get(&tab.id) == Some(&group))
+            .filter(|tab| self.core.tab_group_ids.get(&tab.id()) == Some(&group))
             .collect();
-        tabs.sort_by_key(|tab| tab.position);
-        tabs.into_iter().map(|tab| tab.id).collect()
+        tabs.sort_by_key(|tab| tab.position());
+        tabs.into_iter().map(|tab| tab.id()).collect()
     }
 
     pub(super) fn preferred_group_tab(
@@ -242,7 +242,7 @@ impl Screen {
         } else {
             (index + tabs.len() - 1) % tabs.len()
         };
-        self.core.tabs.get(&tabs[next]).map(|tab| tab.position)
+        self.core.tabs.get(&tabs[next]).map(|tab| tab.position())
     }
 
     pub(super) fn closed_tab_group_destination(&self, client: ClientId) -> Option<TabId> {
@@ -262,9 +262,9 @@ impl Screen {
                     self.core
                         .tabs
                         .values()
-                        .filter(|tab| valid(&tab.id))
-                        .min_by_key(|tab| tab.position)
-                        .map(|tab| tab.id)
+                        .filter(|tab| valid(&tab.id()))
+                        .min_by_key(|tab| tab.position())
+                        .map(|tab| tab.id())
                 });
         }
         let group = self.group_for_client(Some(client));
@@ -288,7 +288,10 @@ impl Screen {
             .iter()
             .position(|id| *id == tab)
             .context("tab missing")?;
-        let positions: Vec<_> = tabs.iter().map(|id| self.core.tabs[id].position).collect();
+        let positions: Vec<_> = tabs
+            .iter()
+            .map(|id| self.core.tabs[id].position())
+            .collect();
         let mut reordered = tabs;
         if forward && index + 1 == reordered.len() {
             reordered.rotate_right(1);
@@ -299,7 +302,7 @@ impl Screen {
         }
         for (id, position) in reordered.into_iter().zip(positions) {
             if let Some(tab) = self.core.tabs.get_mut(&id) {
-                tab.position = position;
+                tab.set_position(position);
             }
         }
         self.log_and_report_session_state()
@@ -485,7 +488,7 @@ impl Screen {
                     return Err(anyhow!("tab group no longer exists"));
                 }
                 let has_destination = self.core.tabs.values().any(|tab| {
-                    self.core.tab_group_ids.get(&tab.id) != Some(&id)
+                    self.core.tab_group_ids.get(&tab.id()) != Some(&id)
                         && !tab.is_pending()
                         && tab.has_selectable_panes()
                 });
@@ -507,7 +510,7 @@ impl Screen {
                 let tab = self
                     .preferred_group_tab(id, client, false)
                     .context("tab group has no loaded tab")?;
-                self.navigate_to_tab(self.core.tabs[&tab].position, None, true, client)
+                self.navigate_to_tab(self.core.tabs[&tab].position(), None, true, client)
                     .context("switch tab group")?;
             },
             Action::GoToNextTabGroup | Action::GoToPreviousTabGroup => {
@@ -525,7 +528,7 @@ impl Screen {
                 for offset in 1..=groups.len() {
                     let id = groups[(index + step * offset) % groups.len()];
                     if let Some(tab) = self.preferred_group_tab(id, client, false) {
-                        self.navigate_to_tab(self.core.tabs[&tab].position, None, true, client)
+                        self.navigate_to_tab(self.core.tabs[&tab].position(), None, true, client)
                             .context("switch adjacent group")?;
                         break;
                     }
@@ -554,7 +557,7 @@ impl Screen {
                         .context("move pane to adjacent group")?;
                     if outcome.moved.contains(&pane) {
                         self.switch_active_tab_with_pane_focus(
-                            self.core.tabs[&destination].position,
+                            self.core.tabs[&destination].position(),
                             None,
                             true,
                             client,
@@ -599,9 +602,9 @@ impl Screen {
                     .and_then(|id| self.core.tabs.get(id))
                 {
                     if self.has_pending_tabs() {
-                        tab_switches.insert((tab.id, client));
+                        tab_switches.insert((tab.id(), client));
                     } else {
-                        self.navigate_to_tab(tab.position, None, true, client)
+                        self.navigate_to_tab(tab.position(), None, true, client)
                             .context("switch group tab")?;
                     }
                 }

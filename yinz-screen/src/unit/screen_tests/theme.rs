@@ -703,7 +703,7 @@ fn picker_theme_reaches_plugins_new_panes_and_clients() {
     assert!(capture.drain_plugin_updates().iter().any(
         |(_, _, event)| matches!(event, Event::ModeUpdate(info) if info.style.colors == preview)
     ));
-    assert_eq!(screen.core.tabs[&TabId::new(0)].style.colors, preview);
+    assert_eq!(screen.core.tabs[&TabId::new(0)].style().colors, preview);
     let other = ClientId::new(2);
     screen.add_client(other).unwrap();
     assert_eq!(screen.core.default_mode_info.style.colors, preview);
@@ -724,10 +724,10 @@ fn picker_theme_reaches_plugins_new_panes_and_clients() {
             None,
         )
         .unwrap();
-    assert_eq!(screen.core.tabs[&TabId::new(1)].style.colors, preview);
+    assert_eq!(screen.core.tabs[&TabId::new(1)].style().colors, preview);
     // The preview renders its terminal block, but applications keep the baseline.
     assert_eq!(
-        screen.core.tabs[&TabId::new(1)].style.terminal,
+        screen.core.tabs[&TabId::new(1)].style().terminal,
         Some(terminal)
     );
     assert_eq!(
@@ -735,9 +735,9 @@ fn picker_theme_reaches_plugins_new_panes_and_clients() {
         vec![b"\x1b]11;rgb:0000/0000/0000\x07".to_vec()]
     );
     screen.close_command_palette(CLIENT_1);
-    assert_eq!(screen.core.tabs[&TabId::new(0)].style.colors, original);
-    assert_eq!(screen.core.tabs[&TabId::new(1)].style.colors, original);
-    assert_eq!(screen.core.tabs[&TabId::new(1)].style.terminal, None);
+    assert_eq!(screen.core.tabs[&TabId::new(0)].style().colors, original);
+    assert_eq!(screen.core.tabs[&TabId::new(1)].style().colors, original);
+    assert_eq!(screen.core.tabs[&TabId::new(1)].style().terminal, None);
     assert_eq!(
         terminal_background_reply(&mut screen, TabId::new(1), 2),
         vec![b"\x1b]11;rgb:0000/0000/0000\x07".to_vec()]

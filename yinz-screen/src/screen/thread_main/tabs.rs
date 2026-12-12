@@ -219,7 +219,7 @@ pub(super) fn query_tab_names(
     let tab_names = screen
         .get_tabs_mut()
         .values()
-        .map(|tab| tab.name.clone())
+        .map(|tab| tab.name().to_owned())
         .collect::<Vec<String>>();
     screen
         .core

@@ -2159,7 +2159,7 @@ fn attachment_generation_stale_focus_and_departure_preserve_agent_escape() {
     screen.add_client(new).unwrap();
     screen.core.agent_double_escape = true;
     let tab = screen.get_active_tab_mut(new).unwrap();
-    tab.agent_double_escape = true;
+    tab.sync_agent_double_escape(true);
     tab.handle_pty_bytes(terminal, b"\x1b[?1004h".to_vec())
         .unwrap();
     apply_pane_agent_report(
@@ -2221,7 +2221,5 @@ fn attachment_generation_stale_focus_and_departure_preserve_agent_escape() {
     }
     assert_eq!(escape_writes(), Vec::<Vec<u8>>::new());
     assert!(bytes.lock().unwrap()[&terminal].starts_with(b"\x1b[O\x1b[I"));
-    assert!(screen.core.tabs[&TabId::new(0)]
-        .pending_agent_escapes
-        .contains_key(&(new, pane)));
+    assert!(screen.core.tabs[&TabId::new(0)].has_pending_agent_escape(new, pane));
 }

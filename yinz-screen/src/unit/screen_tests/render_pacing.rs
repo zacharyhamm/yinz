@@ -800,7 +800,7 @@ fn deferred_plugin_snapshots_use_the_same_client_across_tabs() {
                 .tabs
                 .get_mut(&tab)
                 .unwrap()
-                .senders
+                .senders_mut()
                 .to_plugin = Some(plugin_sender.clone());
             paced
                 .screen
@@ -930,7 +930,7 @@ fn caption_changes_wake_a_watcher_and_idle_frames_resume_pacing() {
         let mut paced = screen_with_backlog();
         let (plugin_sender, _plugin_receiver) = channels::unbounded();
         let tab = paced.screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-        tab.senders.to_plugin = Some(SenderWithContext::new(plugin_sender));
+        tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin_sender));
         // The shared fixture hides all pane frames; this test exercises visible titles.
         tab.set_pane_frames(PaneFrameStyle::Full);
         add_pane_to_tab(&mut paced.screen, TabId::new(0), pane_id, false);

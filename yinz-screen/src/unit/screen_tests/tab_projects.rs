@@ -1091,7 +1091,7 @@ fn session_snapshots_refresh_display_names_without_changing_layout_names() {
         let session = &screen.core.peer_sessions_cache[&screen.core.session_name];
         for tab in &session.tabs {
             assert_eq!(tab.name, names[&tab.tab_id]);
-            assert_eq!(tab.position, screen.core.tabs[&tab.tab_id].position);
+            assert_eq!(tab.position, screen.core.tabs[&tab.tab_id].position());
         }
         let layout = screen.get_layout_metadata(None, None).to_layout_metadata();
         assert_eq!(

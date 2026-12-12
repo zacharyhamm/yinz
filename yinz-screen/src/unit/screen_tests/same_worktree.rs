@@ -135,7 +135,7 @@ impl Scene {
             let (instruction, _) = self
                 .instructions
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| panic!("worktree title {title:?} did not render: {error:?}; roots={:?}; focus={:?}; output={}", self.screen.core.tabs[&TAB].agent_worktrees, self.screen.core.tabs[&TAB].get_active_pane_id(CLIENT), self.text(CLIENT)));
+                .unwrap_or_else(|error| panic!("worktree title {title:?} did not render: {error:?}; roots={:?}; focus={:?}; output={}", self.screen.core.tabs[&TAB].agent_worktrees(), self.screen.core.tabs[&TAB].get_active_pane_id(CLIENT), self.text(CLIENT)));
             if let ScreenInstruction::AgentWorktreeResolved {
                 cwd,
                 generation,
@@ -225,7 +225,7 @@ fn same_worktree_titles_follow_each_viewers_focus_and_clear_after_agent_changes(
         .set_pane_host(TerminalId::new(3), Some("remote".into()))
         .unwrap();
     assert!(!scene.screen.core.tabs[&TAB]
-        .agent_worktrees
+        .agent_worktrees()
         .contains_key(&pane(3)));
     scene.render();
     assert!(!scene.text(CLIENT).contains('👯'));
@@ -249,7 +249,7 @@ fn same_worktree_titles_follow_each_viewers_focus_and_clear_after_agent_changes(
     scene.screen.close_pane_explicitly(pane(3), None);
     scene.render();
     assert!(!scene.screen.core.tabs[&TAB]
-        .agent_worktrees
+        .agent_worktrees()
         .contains_key(&pane(3)));
 }
 
@@ -380,7 +380,7 @@ fn same_worktree_markers_follow_resolved_agents_across_tab_moves() {
         add_pane_to_tab(&mut scene.screen, source, pane(4), false);
         scene.report(2, Some(agent(Some(repo.path()))));
         assert!(scene.screen.core.tabs[&source]
-            .agent_worktrees
+            .agent_worktrees()
             .contains_key(&pane(2)));
 
         let scans = scene.screen.core.worktree_scans.get();
@@ -397,7 +397,7 @@ fn same_worktree_markers_follow_resolved_agents_across_tab_moves() {
         }
         assert_eq!(scene.screen.core.worktree_scans.get(), scans + 1);
         assert!(!scene.screen.core.tabs[&source]
-            .agent_worktrees
+            .agent_worktrees()
             .contains_key(&pane(2)));
         assert!(scene.screen.core.tabs[&source].has_pane_with_pid(&pane(4)));
 
@@ -443,7 +443,7 @@ fn same_worktree_marker_follows_an_in_place_agent_moved_from_the_web() {
     scene.focus(2, CLIENT);
     scene.wait_for_title("👯 [4]");
     assert!(scene.screen.core.tabs[&TAB]
-        .agent_worktrees
+        .agent_worktrees()
         .contains_key(&pane(2)));
 
     let destination = TabId::new(1);
@@ -471,8 +471,8 @@ fn same_worktree_marker_follows_an_in_place_agent_moved_from_the_web() {
 
     let source = &scene.screen.core.tabs[&TAB];
     assert!(source.has_non_suppressed_pane_with_pid(&pane(1)));
-    assert!(!source.agent_worktrees.contains_key(&pane(2)));
-    let roots = &scene.screen.core.tabs[&destination].agent_worktrees;
+    assert!(!source.agent_worktrees().contains_key(&pane(2)));
+    let roots = &scene.screen.core.tabs[&destination].agent_worktrees();
     assert!(roots.contains_key(&pane(2)));
     assert_eq!(roots.get(&pane(2)), roots.get(&pane(3)));
     assert_eq!(scene.screen.active_pane_id(CLIENT), Some(pane(3)));
@@ -499,7 +499,7 @@ fn same_worktree_surviving_overlay_is_published_in_its_destination() {
     new_tab(&mut scene.screen, 3, destination);
     scene.report(3, Some(agent(Some(repo.path()))));
     scene.screen.close_tab_by_id(TAB).unwrap();
-    let roots = &scene.screen.core.tabs[&destination].agent_worktrees;
+    let roots = &scene.screen.core.tabs[&destination].agent_worktrees();
     assert!(roots.contains_key(&pane(3)));
     assert_eq!(roots.get(&pane(2)), roots.get(&pane(3)));
 }
@@ -512,7 +512,7 @@ fn same_worktree_departures_are_published_while_warped_tab_close_is_deferred() {
     scene.report(1, Some(agent(Some(repo.path()))));
     scene.report(2, Some(agent(Some(repo.path()))));
     scene.wait_for_title("👯 [1]");
-    assert_eq!(scene.screen.core.tabs[&TAB].agent_worktrees.len(), 2);
+    assert_eq!(scene.screen.core.tabs[&TAB].agent_worktrees().len(), 2);
     scene
         .screen
         .new_tab(TabId::new(1), (vec![], vec![]), None, Some(CLIENT))
@@ -539,7 +539,7 @@ fn same_worktree_departures_are_published_while_warped_tab_close_is_deferred() {
         .unwrap();
     assert_eq!(payload.tiled_panes.len(), 2);
     assert!(scene.screen.core.deferred_tab_closes.contains(&TAB));
-    assert!(scene.screen.core.tabs[&TAB].agent_worktrees.is_empty());
+    assert!(scene.screen.core.tabs[&TAB].agent_worktrees().is_empty());
     assert_eq!(scene.screen.core.worktree_scans.get(), scans + 1);
 }
 
@@ -617,7 +617,7 @@ fn same_worktree_marker_is_published_when_an_agent_opens_in_place() {
     ));
     assert_eq!(scene.screen.core.worktree_scans.get(), scans + 1);
     // The root already resolved, so membership is published without another lookup.
-    let roots = &scene.screen.core.tabs[&TAB].agent_worktrees;
+    let roots = &scene.screen.core.tabs[&TAB].agent_worktrees();
     assert!(roots.contains_key(&pane(4)), "roots={roots:?}");
     assert_eq!(roots.get(&pane(4)), roots.get(&pane(1)));
     assert!(scene.instructions.try_recv().is_err());
@@ -646,7 +646,7 @@ impl Scene {
         let to_plugin = SenderWithContext::new(to_plugin);
         self.screen.core.bus.senders.to_plugin = Some(to_plugin.clone());
         for tab in self.screen.core.tabs.values_mut() {
-            tab.senders.to_plugin = Some(to_plugin.clone());
+            tab.senders_mut().to_plugin = Some(to_plugin.clone());
         }
         let location = "yinz:fixture-plugin-for-tests";
         let layout = PaneTabsLayout {
@@ -713,13 +713,13 @@ fn same_worktree_marker_follows_a_group_terminal_moved_by_plugin_focus() {
         .focus_plugin_pane(&run, false, true, false, CLIENT, &mut None)
         .unwrap());
     assert!(scene.screen.core.tabs[&destination].has_pane_with_pid(&pane(1)));
-    let roots = &scene.screen.core.tabs[&destination].agent_worktrees;
+    let roots = &scene.screen.core.tabs[&destination].agent_worktrees();
     assert!(
         roots.contains_key(&pane(1)) && roots.contains_key(&pane(2)),
         "the moved agent is published in its destination: {roots:?}"
     );
     assert!(!scene.screen.core.tabs[&TAB]
-        .agent_worktrees
+        .agent_worktrees()
         .contains_key(&pane(1)));
 }
 
@@ -747,12 +747,12 @@ fn same_worktree_marker_includes_a_hidden_group_terminal_stacked_across_tabs() {
         Some(PaneId::Plugin(plugin))
     );
     assert!(scene.screen.core.tabs[&TAB].has_pane_with_pid(&pane(2)));
-    let roots = &scene.screen.core.tabs[&TAB].agent_worktrees;
+    let roots = &scene.screen.core.tabs[&TAB].agent_worktrees();
     assert!(
         roots.contains_key(&pane(2)),
         "the hidden agent is published in its destination before any render: {roots:?}"
     );
     assert!(!scene.screen.core.tabs[&source]
-        .agent_worktrees
+        .agent_worktrees()
         .contains_key(&pane(2)));
 }

@@ -3430,7 +3430,7 @@ fn floating_stack_resize_synchronizes_hidden_members_without_redundant_requests(
     let tab = screen.core.tabs.get_mut(&TabId::new(1)).unwrap();
     let displayed = PaneId::Terminal(TerminalId::new(1));
     let (tx, rx) = channels::unbounded::<(PtyWriteInstruction, ErrorContext)>();
-    tab.senders.to_pty_writer = Some(SenderWithContext::new(tx));
+    tab.senders_mut().to_pty_writer = Some(SenderWithContext::new(tx));
     tab.show_floating_panes();
     render_floating_stack(tab);
     let offset = tab
@@ -4465,7 +4465,7 @@ fn warp_held_replacements_resume_only_when_the_pane_stays_in_the_source() {
                     let (to_pty, pty) = channels::unbounded();
                     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty.clone()));
                     for tab in screen.core.tabs.values_mut() {
-                        tab.senders.to_pty = Some(SenderWithContext::new(to_pty.clone()));
+                        tab.senders_mut().to_pty = Some(SenderWithContext::new(to_pty.clone()));
                     }
                     let (to_plugin, plugin) = channels::unbounded();
                     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
@@ -5559,7 +5559,7 @@ fn pane_metadata_growth_shares_capacity_with_pending_layouts() {
         .tabs
         .get_mut(&TabId::new(2))
         .unwrap()
-        .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - MAX_PANE_METADATA_BYTES;
+        .reserve_pending_metadata(MAX_SESSION_METADATA_BYTES - MAX_PANE_METADATA_BYTES);
     let exact = serde_json::Value::String("a".repeat(MAX_PANE_METADATA_BYTES - 8));
     assert!(update(&mut screen, "x", Some(exact.clone())).unwrap());
     assert!(update(&mut screen, "y", Some(0.into())).is_err());
@@ -5572,7 +5572,7 @@ fn pane_metadata_growth_shares_capacity_with_pending_layouts() {
         .tabs
         .get_mut(&TabId::new(2))
         .unwrap()
-        .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - 7;
+        .reserve_pending_metadata(MAX_SESSION_METADATA_BYTES - 7);
     assert!(update(&mut screen, "y", Some("longer".into())).is_err());
     assert!(update(&mut screen, "y", None).unwrap());
     let mut value = serde_json::json!(0);
@@ -5701,7 +5701,7 @@ fn pane_metadata_reservations_survive_overlapping_warps_and_held_rollback() {
         .tabs
         .get_mut(&TabId::new(3))
         .unwrap()
-        .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - 14;
+        .reserve_pending_metadata(MAX_SESSION_METADATA_BYTES - 14);
     let competing = PaneId::Terminal(TerminalId::new(3));
     assert!(screen
         .update_pane_metadata(competing, "x".into(), Some(3.into()))
@@ -5788,7 +5788,7 @@ fn pane_metadata_rollback_reclaims_capacity_for_groups_and_whole_tabs() {
             .tabs
             .get_mut(&TabId::new(1))
             .unwrap()
-            .pending_metadata_bytes = MAX_SESSION_METADATA_BYTES - 7;
+            .reserve_pending_metadata(MAX_SESSION_METADATA_BYTES - 7);
         assert!(screen
             .update_pane_metadata(
                 PaneId::Terminal(TerminalId::new(9)),

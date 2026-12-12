@@ -772,17 +772,17 @@ pub fn move_tab_by_id_verifies_screen_state() {
     new_tab(&mut screen, 1, TabId::new(0));
     new_tab(&mut screen, 2, TabId::new(1));
     new_tab(&mut screen, 3, TabId::new(2));
-    let original_pos_0 = screen.get_tab_by_id(TabId::new(0)).unwrap().position;
-    let original_pos_1 = screen.get_tab_by_id(TabId::new(1)).unwrap().position;
+    let original_pos_0 = screen.get_tab_by_id(TabId::new(0)).unwrap().position();
+    let original_pos_1 = screen.get_tab_by_id(TabId::new(1)).unwrap().position();
     screen
         .move_tab_by_id(TabId::new(0), Direction::Right)
         .expect("TEST");
     assert_eq!(
-        screen.get_tab_by_id(TabId::new(0)).unwrap().position,
+        screen.get_tab_by_id(TabId::new(0)).unwrap().position(),
         original_pos_1
     );
     assert_eq!(
-        screen.get_tab_by_id(TabId::new(1)).unwrap().position,
+        screen.get_tab_by_id(TabId::new(1)).unwrap().position(),
         original_pos_0
     );
 }

@@ -39,7 +39,7 @@ impl Screen {
             let shared_focus = clients.iter().find_map(|id| {
                 self.get_active_tab(*id)
                     .ok()
-                    .map(|tab| (*id, tab.position, tab.get_active_pane_id(*id)))
+                    .map(|tab| (*id, tab.position(), tab.get_active_pane_id(*id)))
             });
             if let Some((reference_client_id, tab_position, pane_id)) = shared_focus {
                 for client_id in clients {
@@ -256,7 +256,7 @@ impl Screen {
             tab.update_auto_layout(auto_layout);
             tab.update_copy_options(&self.core.copy_options);
             tab.set_pane_frames(pane_frame_style);
-            tab.max_agent_width = max_agent_width;
+            tab.set_max_agent_width(max_agent_width);
             tab.update_arrow_fonts(should_support_arrow_fonts);
             tab.update_advanced_mouse_actions(advanced_mouse_actions);
             tab.update_mouse_scroll_resize(mouse_scroll_resize);

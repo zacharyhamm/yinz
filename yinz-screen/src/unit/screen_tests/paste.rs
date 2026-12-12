@@ -318,7 +318,7 @@ fn text_updates_names_and_search_without_writing_to_the_pane(paste: bool) {
             InputMode::RenameTab => assert!(screen
                 .get_active_tab(client)
                 .unwrap()
-                .name
+                .name()
                 .contains("你好é")),
             InputMode::RenamePane => {
                 let pane = screen

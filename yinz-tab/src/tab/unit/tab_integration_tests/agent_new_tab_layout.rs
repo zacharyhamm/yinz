@@ -109,9 +109,9 @@ fn land_layout(tab: &mut Tab, layout: &Layout, ignored: &Option<Run>) {
 fn agent_tab(ignored: &Option<Run>) -> Tab {
     let layout = shipped_default_layout();
     let mut tab = pending_tab(&layout);
-    tab.agent_layout_slot_expected = true;
+    tab.agent_tab.layout_slot_expected = true;
     land_layout(&mut tab, &layout, ignored);
-    assert!(!tab.agent_layout_slot_expected);
+    assert!(!tab.agent_tab.layout_slot_expected);
     assert!(tab.has_reserved_layout_slot());
     tab
 }
@@ -259,13 +259,13 @@ fn only_tabs_opened_for_an_agent_reserve_a_layout_slot() {
 
     // A pane that is already in the pending tab takes its slot; nothing is held.
     let mut tab = pending_tab(&layout);
-    tab.agent_layout_slot_expected = true;
+    tab.agent_tab.layout_slot_expected = true;
     let pane = tab
         .build_pane(AGENT, None, Some(agent_run()), None)
         .unwrap();
     tab.add_tiled_pane(pane, AGENT, false, None).unwrap();
     land_layout(&mut tab, &layout, &Some(agent_run()));
-    assert!(!tab.agent_layout_slot_expected);
+    assert!(!tab.agent_tab.layout_slot_expected);
     assert!(!tab.has_reserved_layout_slot());
     load_plugins(&mut tab);
     assert_agent_fills_content(&mut tab, ROWS, 1);

@@ -1252,7 +1252,7 @@ fn lifecycle_queued_replacements_and_rejected_reruns_preserve_the_turn() {
         );
         let (tx, rx) = channels::unbounded();
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-        tab.senders.to_pty = Some(SenderWithContext::new(tx));
+        tab.senders_mut().to_pty = Some(SenderWithContext::new(tx));
         let pending = tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
         if queued {
             let (id, command, keep_scrollback) = pending.unwrap();

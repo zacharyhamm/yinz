@@ -143,6 +143,63 @@ impl Tab {
             .retain(|_, first| now.duration_since(*first) < Duration::from_secs(1));
     }
 
+    /// Take the session's `agent_double_escape` setting from a reconfigure, forgetting every
+    /// escape waiting for its pair: one pressed under the old setting must not pair with one
+    /// pressed under the new.
+    pub fn set_agent_double_escape(&mut self, enabled: bool) {
+        self.agent_double_escape = enabled;
+        self.pending_agent_escapes.clear();
+    }
+
+    /// Re-assert the session's `agent_double_escape` setting, keeping pending escapes. The
+    /// screen does this on every pass of its event loop.
+    pub fn sync_agent_double_escape(&mut self, enabled: bool) {
+        self.agent_double_escape = enabled;
+    }
+
+    /// Forget every escape `client_id` pressed in this tab that is waiting for its pair.
+    pub fn forget_agent_escapes_for(&mut self, client_id: ClientId) {
+        self.pending_agent_escapes
+            .retain(|(client, _), _| *client != client_id);
+    }
+
+    /// Keep only the pending escapes whose client and pane `keep` accepts.
+    pub fn retain_agent_escapes(&mut self, mut keep: impl FnMut(&ClientId, &PaneId) -> bool) {
+        self.pending_agent_escapes
+            .retain(|(client, pane), _| keep(client, pane));
+    }
+
+    pub fn pending_agent_escape_count(&self) -> usize {
+        self.pending_agent_escapes.len()
+    }
+
+    pub fn has_pending_agent_escapes(&self) -> bool {
+        !self.pending_agent_escapes.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn agent_double_escape(&self) -> bool {
+        self.agent_double_escape
+    }
+
+    /// Record an escape `client_id` pressed in `pane_id` at `at`, as if it were waiting for its
+    /// pair.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_pending_agent_escape(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        at: Instant,
+    ) {
+        self.pending_agent_escapes.insert((client_id, pane_id), at);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_pending_agent_escape(&self, client_id: ClientId, pane_id: PaneId) -> bool {
+        self.pending_agent_escapes
+            .contains_key(&(client_id, pane_id))
+    }
+
     /// Everything `render` draws except the cursor.
     pub fn render_panes(
         &mut self,
@@ -604,9 +661,10 @@ impl Tab {
             .into_iter()
             .filter_map(|client| {
                 let focused = self.get_active_pane_id(client)?;
-                let root = self.agent_worktrees.get(&focused)?;
+                let root = self.agent_tab.worktrees.get(&focused)?;
                 let matching = self
-                    .agent_worktrees
+                    .agent_tab
+                    .worktrees
                     .iter()
                     .filter_map(|(id, candidate)| {
                         (*id != focused && candidate == root).then_some(*id)

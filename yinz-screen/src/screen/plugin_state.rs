@@ -38,7 +38,7 @@ impl Screen {
                 .core
                 .active_tab_ids
                 .iter()
-                .filter(|(_c_id, tab_position)| **tab_position == tab.id)
+                .filter(|(_c_id, tab_position)| **tab_position == tab.id())
                 .map(|(c_id, _)| c_id)
                 .copied()
                 .collect();
@@ -48,10 +48,10 @@ impl Screen {
             let selectable_tiled_panes_count = tab.get_selectable_tiled_panes_count();
             let selectable_floating_panes_count = tab.get_selectable_floating_panes_count();
             let tab_info_for_screen = TabInfo {
-                group: self.tab_group_info(tab.id),
-                position: tab.position,
-                name: plugin_tab_names[&tab.id].clone(),
-                active: self.core.active_tab_ids.values().any(|i| i == &tab.id),
+                group: self.tab_group_info(tab.id()),
+                position: tab.position(),
+                name: plugin_tab_names[&tab.id()].clone(),
+                active: self.core.active_tab_ids.values().any(|i| i == &tab.id()),
                 panes_to_hide: tab.panes_to_hide_count(),
                 is_fullscreen_active: tab.is_fullscreen_active(),
                 is_sync_panes_active: tab.is_sync_panes_active(),
@@ -66,13 +66,13 @@ impl Screen {
                 display_area_columns: yinz_types::position::ColumnCount::new(tab_display_area.cols),
                 selectable_tiled_panes_count,
                 selectable_floating_panes_count,
-                tab_id: tab.id,
-                has_bell_notification: tab.tab_has_pending_bell
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id),
-                is_flashing_bell: tab.tab_bell_flash
-                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id),
+                tab_id: tab.id(),
+                has_bell_notification: tab.has_pending_bell()
+                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
+                is_flashing_bell: tab.bell_flashing()
+                    && !self.core.active_tab_ids.values().any(|i| i == &tab.id()),
             };
-            tab_infos_for_screen_state.insert(tab.position, tab_info_for_screen);
+            tab_infos_for_screen_state.insert(tab.position(), tab_info_for_screen);
         }
         for (client_id, active_tab_index) in self.core.active_tab_ids.iter() {
             let mut plugin_tab_updates = vec![];
@@ -84,7 +84,7 @@ impl Screen {
                         .active_tab_ids
                         .iter()
                         .filter(|(c_id, tab_position)| {
-                            **tab_position == tab.id && *c_id != client_id
+                            **tab_position == tab.id() && *c_id != client_id
                         })
                         .map(|(c_id, _)| c_id)
                         .copied()
@@ -96,13 +96,13 @@ impl Screen {
                 let selectable_tiled_panes_count = tab.get_selectable_tiled_panes_count();
                 let selectable_floating_panes_count = tab.get_selectable_floating_panes_count();
                 let tab_info_for_plugins = TabInfo {
-                    group: self.tab_group_info(tab.id),
-                    position: tab.position,
+                    group: self.tab_group_info(tab.id()),
+                    position: tab.position(),
                     name: plugin_tab_names
-                        .get(&tab.id)
+                        .get(&tab.id())
                         .cloned()
-                        .unwrap_or_else(|| tab.name.clone()),
-                    active: *active_tab_index == tab.id,
+                        .unwrap_or_else(|| tab.name().to_owned()),
+                    active: *active_tab_index == tab.id(),
                     panes_to_hide: tab.panes_to_hide_count(),
                     is_fullscreen_active: tab.is_fullscreen_active(),
                     is_sync_panes_active: tab.is_sync_panes_active(),
@@ -119,9 +119,9 @@ impl Screen {
                     ),
                     selectable_tiled_panes_count,
                     selectable_floating_panes_count,
-                    tab_id: tab.id,
-                    has_bell_notification: tab.tab_has_pending_bell && *active_tab_index != tab.id,
-                    is_flashing_bell: tab.tab_bell_flash && *active_tab_index != tab.id,
+                    tab_id: tab.id(),
+                    has_bell_notification: tab.has_pending_bell() && *active_tab_index != tab.id(),
+                    is_flashing_bell: tab.bell_flashing() && *active_tab_index != tab.id(),
                 };
                 plugin_tab_updates.push(tab_info_for_plugins);
             }
@@ -189,7 +189,7 @@ impl Screen {
         for tab in self.core.tabs.values() {
             pane_manifest
                 .panes
-                .insert(tab.position, self.local_pane_infos(tab));
+                .insert(tab.position(), self.local_pane_infos(tab));
         }
         let mut plugin_updates = vec![];
         let client_ids: Vec<ClientId> = self.core.active_tab_ids.keys().copied().collect();
@@ -248,8 +248,8 @@ impl Screen {
         ) -> PaneListEntry {
             PaneListEntry {
                 pane_info,
-                tab_id: tab.id,
-                tab_position: tab.position,
+                tab_id: tab.id(),
+                tab_position: tab.position(),
                 tab_name: tab_name.to_owned(),
                 pane_command: None,
                 pane_cwd: None,
@@ -269,7 +269,11 @@ impl Screen {
 
             for pane_info in pane_infos {
                 if should_include_pane(&pane_info, show_all) {
-                    pane_entries.push(create_pane_list_entry(pane_info, tab, &tab_names[&tab.id]));
+                    pane_entries.push(create_pane_list_entry(
+                        pane_info,
+                        tab,
+                        &tab_names[&tab.id()],
+                    ));
                 }
             }
         }
@@ -283,7 +287,7 @@ impl Screen {
         let tab_names = self.plugin_tab_names();
 
         for tab in self.core.tabs.values() {
-            if let Some(tab_info) = self.get_tab_info(tab.id, &tab_names) {
+            if let Some(tab_info) = self.get_tab_info(tab.id(), &tab_names) {
                 tab_infos.push(tab_info);
             }
         }
@@ -336,7 +340,7 @@ impl Screen {
         // Positions, because the `#1`/`#2` a collision earns are read off the tab
         // bar left to right. Ids would number by age instead, which is invisible.
         let mut by_position: Vec<&Tab> = self.core.tabs.values().collect();
-        by_position.sort_by_key(|tab| tab.position);
+        by_position.sort_by_key(|tab| tab.position());
 
         let mut project_counts: HashMap<&str, usize> = HashMap::new();
         for tab in &by_position {
@@ -364,7 +368,8 @@ impl Screen {
                 },
                 Some(project) => (project.to_owned(), String::new()),
                 None => (
-                    tab.lent_pane_title().unwrap_or_else(|| tab.name.clone()),
+                    tab.lent_pane_title()
+                        .unwrap_or_else(|| tab.name().to_owned()),
                     String::new(),
                 ),
             };
@@ -379,7 +384,7 @@ impl Screen {
                 .saturating_sub(suffix.width())
                 .saturating_sub(attention.width());
             names.insert(
-                tab.id,
+                tab.id(),
                 format!(
                     "{}{}{}{}{}",
                     attention,
@@ -400,7 +405,7 @@ impl Screen {
         if !tab.tab_name_is_automatic() || tab.lent_pane_title().is_some() {
             return None;
         }
-        self.core.tab_projects.get(&tab.id).map(String::as_str)
+        self.core.tab_projects.get(&tab.id()).map(String::as_str)
     }
 
     pub(super) fn update_plugin_tab_names(&mut self) -> bool {

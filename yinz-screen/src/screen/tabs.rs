@@ -130,10 +130,10 @@ impl Screen {
             self.render()?;
             if tab_exists {
                 // Tab already exists - find its ID and set in completion
-                if let Some(existing_tab) = self.core.tabs.values().find(|t| t.name == tab_name)
+                if let Some(existing_tab) = self.core.tabs.values().find(|t| t.name() == tab_name)
                     && let Some(c) = completion_tx.as_mut()
                 {
-                    c.set_affected_tab_id(existing_tab.id)
+                    c.set_affected_tab_id(existing_tab.id())
                 }
             }
             if create && !tab_exists {
@@ -219,7 +219,7 @@ impl Screen {
         }
         let user_named = Screen::tab_name_is_users(tab_name.as_deref(), layout.as_ref());
         if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
-            tab.pending_metadata_bytes = bytes;
+            tab.reserve_pending_metadata(bytes);
             tab.set_user_named(user_named);
         }
         self.core
@@ -263,7 +263,7 @@ impl Screen {
             }
             tab_layouts.truncate(1);
             match self.get_active_tab(client_id) {
-                Ok(tab) => Some(tab.id),
+                Ok(tab) => Some(tab.id()),
                 Err(e) => {
                     self.report_layout_error(
                         format!("Failed to override layout of active tab: {e:#}"),
@@ -388,13 +388,13 @@ impl Screen {
 
     /// The stable id of the tab holding `pane_id`.
     pub(super) fn tab_id_containing_pane(&self, pane_id: PaneId) -> Option<TabId> {
-        self.tab_containing_pane(pane_id).map(|tab| tab.id)
+        self.tab_containing_pane(pane_id).map(|tab| tab.id())
     }
 
     /// The display position of the tab holding `pane_id`, for the callers that go on to look the
     /// tab up by position rather than by id.
     pub(super) fn tab_position_containing_pane(&self, pane_id: PaneId) -> Option<TabPosition> {
-        self.tab_containing_pane(pane_id).map(|tab| tab.position)
+        self.tab_containing_pane(pane_id).map(|tab| tab.position())
     }
 
     /// The mutable half of [`Screen::tab_containing_pane`].
@@ -437,7 +437,10 @@ impl Screen {
 
     /// Gets a mutable tab by its display position (0-based).
     pub(super) fn get_tab_by_position_mut(&mut self, position: TabPosition) -> Option<&mut Tab> {
-        self.core.tabs.values_mut().find(|t| t.position == position)
+        self.core
+            .tabs
+            .values_mut()
+            .find(|t| t.position() == position)
     }
 
     /// Gets the stable ID of the tab at the given display position.
@@ -447,15 +450,15 @@ impl Screen {
         self.core
             .tabs
             .values()
-            .find(|t| t.position == position)
-            .map(|t| t.id)
+            .find(|t| t.position() == position)
+            .map(|t| t.id())
     }
 
     /// Gets the display position of the tab with the given ID.
     ///
     /// Use this to convert ID → position for user-facing operations.
     pub(super) fn get_tab_position_by_id(&self, id: TabId) -> Option<TabPosition> {
-        self.core.tabs.get(&id).map(|t| t.position)
+        self.core.tabs.get(&id).map(|t| t.position())
     }
 
     fn move_clients_from_closed_tab(
@@ -480,7 +483,7 @@ impl Screen {
             .values()
             .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
             .or_else(|| self.core.tabs.values().find(|tab| !tab.is_pending()))
-            .map(|tab| tab.id)
+            .map(|tab| tab.id())
             .context("screen contained no tabs")
             .with_context(err_context)?;
         let mut destination_tab_ids = HashSet::new();
@@ -563,7 +566,7 @@ impl Screen {
             .values()
             .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
             .or_else(|| self.core.tabs.values().find(|tab| !tab.is_pending()))
-            .map(|tab| tab.id)
+            .map(|tab| tab.id())
             .context("screen contains no tabs")
             .with_context(err_context)?;
         let destination = self
@@ -627,14 +630,14 @@ impl Screen {
                     .tabs
                     .values()
                     .find(|tab| !tab.is_pending() && tab.has_selectable_panes())
-                    .map(|tab| tab.id)
+                    .map(|tab| tab.id())
             })
             .or_else(|| {
                 self.core
                     .tabs
                     .values()
                     .find(|tab| !tab.is_pending())
-                    .map(|tab| tab.id)
+                    .map(|tab| tab.id())
             });
 
         // Collected rather than closed in place: `close_homeless_pane` needs `&mut self` and the
@@ -852,7 +855,7 @@ impl Screen {
     ) -> Result<()> {
         let same_tab = self
             .get_active_tab(client_id)
-            .is_ok_and(|tab| tab.position == position);
+            .is_ok_and(|tab| tab.position() == position);
         if let Some(tab_id) = self.get_tab_id_at_position(position) {
             self.size_empty_tab_for_arrival(tab_id, client_id)
                 .context("failed to size tab for arriving client")
@@ -862,7 +865,7 @@ impl Screen {
             .core
             .tabs
             .values_mut()
-            .find(|tab| tab.position == position)
+            .find(|tab| tab.position() == position)
         {
             let recovered = match tab
                 .recover_suppressed_terminal_for_navigation(client_id)
@@ -915,16 +918,21 @@ impl Screen {
         )
         };
 
-        if let Some(new_tab) = self.core.tabs.values().find(|t| t.position == new_tab_pos) {
+        if let Some(new_tab) = self
+            .core
+            .tabs
+            .values()
+            .find(|t| t.position() == new_tab_pos)
+        {
             match self.get_active_tab(client_id) {
                 Ok(current_tab) => {
                     // If new active tab is same as the current one, do nothing.
-                    if current_tab.position == new_tab_pos {
+                    if current_tab.position() == new_tab_pos {
                         return Ok(());
                     }
 
-                    let current_tab_index = current_tab.id;
-                    let new_tab_index = new_tab.id;
+                    let current_tab_index = current_tab.id();
+                    let new_tab_index = new_tab.id();
                     let destination_focus =
                         if matches!(pane_to_focus, Some(TabSwitchPaneFocus::Notification { .. }))
                             && !self.core.session_is_mirrored
@@ -965,7 +973,7 @@ impl Screen {
 
                     // Clear tab bell notification for the newly active tab
                     if let Some(new_tab) = self.core.tabs.get_mut(&new_tab_index) {
-                        let tab_id = new_tab.id;
+                        let tab_id = new_tab.id();
                         new_tab.clear_tab_bell_notification();
                         let _ = self
                             .core
@@ -1012,9 +1020,9 @@ impl Screen {
         name: String,
         client_id: ClientId,
     ) -> Result<bool> {
-        match self.core.tabs.values().find(|t| t.name == name) {
+        match self.core.tabs.values().find(|t| t.name() == name) {
             Some(new_tab) => {
-                self.navigate_to_tab(new_tab.position, None, true, client_id)?;
+                self.navigate_to_tab(new_tab.position(), None, true, client_id)?;
                 Ok(true)
             },
             None => Ok(false),
@@ -1040,8 +1048,8 @@ impl Screen {
             match self.get_active_tab(client_id) {
                 Ok(active_tab) => {
                     let new_tab_pos = self
-                        .adjacent_group_tab(active_tab.id, true)
-                        .unwrap_or(active_tab.position);
+                        .adjacent_group_tab(active_tab.id(), true)
+                        .unwrap_or(active_tab.position());
                     return self.navigate_to_tab(
                         new_tab_pos,
                         should_change_pane_focus,
@@ -1074,8 +1082,8 @@ impl Screen {
             match self.get_active_tab(client_id) {
                 Ok(active_tab) => {
                     let new_tab_pos = self
-                        .adjacent_group_tab(active_tab.id, false)
-                        .unwrap_or(active_tab.position);
+                        .adjacent_group_tab(active_tab.id(), false)
+                        .unwrap_or(active_tab.position());
 
                     return self.navigate_to_tab(
                         new_tab_pos,
@@ -1102,7 +1110,7 @@ impl Screen {
         &self,
         projected: Option<(TabId, PaneId, &HashSet<PaneId>)>,
     ) -> TabSettlement {
-        let projection = |tab: &Tab| projected.filter(|(id, _, _)| *id == tab.id);
+        let projection = |tab: &Tab| projected.filter(|(id, _, _)| *id == tab.id());
         let selectable = |tab: &Tab| match projection(tab) {
             Some((_, owner, _)) => tab.has_selectable_panes_after_single_close(owner),
             None => tab.has_selectable_panes(),
@@ -1118,9 +1126,9 @@ impl Screen {
             .filter(|tab| {
                 !tab.is_pending()
                     && selectable(tab)
-                    && !self.core.deferred_tab_closes.contains(&tab.id)
+                    && !self.core.deferred_tab_closes.contains(&tab.id())
             })
-            .map(|tab| tab.id)
+            .map(|tab| tab.id())
             .collect();
         let another_destination = usable
             .iter()
@@ -1131,14 +1139,14 @@ impl Screen {
             .values()
             .filter(|tab| {
                 !tab.is_pending()
-                    && (self.core.deferred_tab_closes.contains(&tab.id)
-                        || (!tab.agent_tab_waiting_for_pane
+                    && (self.core.deferred_tab_closes.contains(&tab.id())
+                        || (!tab.is_waiting_for_agent_pane()
                             && !selectable(tab)
                             && (!has_live_terminal(tab)
                                 || usable.is_empty()
                                 || (self.core.replacement_pending && !another_destination))))
             })
-            .map(|tab| tab.id)
+            .map(|tab| tab.id())
             .collect();
         TabSettlement {
             usable,
@@ -1179,7 +1187,7 @@ impl Screen {
             .core
             .tabs
             .values()
-            .any(|tab| !tab.is_pending() && !doomed.contains(&tab.id));
+            .any(|tab| !tab.is_pending() && !doomed.contains(&tab.id()));
         doomed
             .into_iter()
             .filter(|id| !source_only || *id == source)
@@ -1342,7 +1350,7 @@ impl Screen {
                 })
                 .collect();
             for client in stranded {
-                let position = self.core.tabs[&destination].position;
+                let position = self.core.tabs[&destination].position();
                 self.switch_active_tab(position, None, true, client)
                     .context(err_context)?;
             }
@@ -1438,7 +1446,7 @@ impl Screen {
         if tab.stands_in_for_a_pane(pane_id).is_some() {
             return None;
         }
-        if Some(tab.id) != self.core.replacement_tab && tab.multipane_info(pane_id).is_none() {
+        if Some(tab.id()) != self.core.replacement_tab && tab.multipane_info(pane_id).is_none() {
             return None;
         }
         if !matches!(pane_id, PaneId::Terminal(_)) || !tab.has_pane_with_pid(&pane_id) {
@@ -1463,10 +1471,9 @@ impl Screen {
             return Ok(());
         }
         let client_id = client_id.or_else(|| self.get_first_client_id());
-        let has_destination =
-            self.core.tabs.values().any(|other| {
-                other.id != tab_id && !other.is_pending() && other.has_selectable_panes()
-            });
+        let has_destination = self.core.tabs.values().any(|other| {
+            other.id() != tab_id && !other.is_pending() && other.has_selectable_panes()
+        });
         if !has_destination {
             if self.quit_is_guarded() {
                 if let Some(client_id) = client_id {
@@ -1495,7 +1502,7 @@ impl Screen {
                 .core
                 .tabs
                 .values()
-                .all(|tab| tab.id == tab_id || tab.is_pending())
+                .all(|tab| tab.id() == tab_id || tab.is_pending())
         {
             self.core.deferred_tab_closes.insert(tab_id);
             return Ok(());
@@ -1686,12 +1693,12 @@ impl Screen {
             let visible_tab_indices: HashSet<TabId> =
                 self.core.active_tab_ids.values().copied().collect();
             for t in self.core.tabs.values_mut() {
-                if visible_tab_indices.contains(&t.id) {
+                if visible_tab_indices.contains(&t.id()) {
                     t.set_force_render();
                     t.visible(true).with_context(err_context)?;
                 }
-                if t.position > tab_to_close.position {
-                    t.position = TabPosition::new(t.position.get() - 1);
+                if t.position() > tab_to_close.position() {
+                    t.set_position(TabPosition::new(t.position().get() - 1));
                 }
             }
             // Incomplete reflows retry on the frame scheduled below; the clients have already

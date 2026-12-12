@@ -481,7 +481,7 @@ fn hand_started_agent_width_tracks_foreground_command_without_lifecycle_changes(
         .tabs
         .get_mut(&TabId::new(0))
         .unwrap()
-        .max_agent_width = 80;
+        .set_max_agent_width(80);
     screen.render_to_clients().unwrap();
     let original = screen.core.tabs[&TabId::new(0)]
         .get_pane_with_id(PANE)
@@ -3283,7 +3283,7 @@ fn failed_or_unsubmitted_clear_cannot_restore_readiness() {
             if reason == "enter" {
                 let (sender, receiver) = channels::unbounded();
                 drop(receiver);
-                let senders = &mut screen.tab_containing_pane_mut(PANE).unwrap().senders;
+                let senders = &mut screen.tab_containing_pane_mut(PANE).unwrap().senders_mut();
                 senders.should_silently_fail = false;
                 senders.to_pty_writer = Some(SenderWithContext::new(sender));
             }
@@ -4007,11 +4007,11 @@ fn claude_permission_wait_requires_forwarded_enter_and_stays_with_its_pane() {
     let waiting = screen.get_pane_info(PANE).unwrap().process.agent;
     drop(writes);
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-    tab.senders.should_silently_fail = false;
+    tab.senders_mut().should_silently_fail = false;
     assert!(tab
         .write_key_to_pane_id(PANE, KeyWithModifier::new(BareKey::Enter), None)
         .is_err());
-    tab.senders.should_silently_fail = true;
+    tab.senders_mut().should_silently_fail = true;
     screen.refresh_agent_controls();
     assert_eq!(screen.get_pane_info(PANE).unwrap().process.agent, waiting);
     screen.close_pane_explicitly(PANE, None);
@@ -7286,16 +7286,16 @@ fn web_terminal_dialog_answers_preserve_only_the_verified_submission() {
                 if dialog && bytes == b"\x1b[B" {
                     // A disconnected writer cannot answer the permission request.
                     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-                    let writer = tab.senders.to_pty_writer.take();
-                    tab.senders.should_silently_fail = false;
+                    let writer = tab.senders_mut().to_pty_writer.take();
+                    tab.senders_mut().should_silently_fail = false;
                     screen.agent_control(request.clone(), ClientId::new(2));
                     assert_eq!(
                         replies(&messages, ClientId::new(2))[0].outcome,
                         AgentOutcome::Failed
                     );
                     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-                    tab.senders.to_pty_writer = writer;
-                    tab.senders.should_silently_fail = true;
+                    tab.senders_mut().to_pty_writer = writer;
+                    tab.senders_mut().should_silently_fail = true;
                     screen.refresh_agent_controls();
                     screen.agent_control(wait_submission("work"), CLIENT);
                     assert_eq!(
@@ -9653,7 +9653,7 @@ fn agent_hide_rejects_the_last_selectable_pane_before_settlement() {
                     .tabs
                     .get_mut(&TabId::new(0))
                     .unwrap()
-                    .senders
+                    .senders_mut()
                     .to_pty = screen.core.bus.senders.to_pty.clone();
 
                 for (conversation, outcome) in [
@@ -9746,7 +9746,7 @@ fn agent_hide_with_another_selectable_pane_survives_settlement() {
                 .tabs
                 .get_mut(&TabId::new(0))
                 .unwrap()
-                .senders
+                .senders_mut()
                 .to_pty = screen.core.bus.senders.to_pty.clone();
             for _ in 0..2 {
                 screen.agent_control(visibility(true, Some("conversation")), CLIENT);
@@ -10044,7 +10044,7 @@ fn agent_hide_retained_multipane_requires_a_destination_outside_its_container() 
             .tabs
             .get_mut(&TabId::new(0))
             .unwrap()
-            .senders
+            .senders_mut()
             .to_pty = screen.core.bus.senders.to_pty.clone();
         let hidden = destination != "absent";
         for _ in 0..2 {
@@ -10068,7 +10068,7 @@ fn agent_hide_retained_multipane_requires_a_destination_outside_its_container() 
             }
             screen.settle_tabs().unwrap();
             let tab = screen.tab_containing_pane(PANE).unwrap();
-            assert_eq!(tab.id, TabId::new(0));
+            assert_eq!(tab.id(), TabId::new(0));
             assert_eq!(tab.multipane_info(PANE), Some(container.clone()));
             for child in children {
                 let info = tab.get_pane_info(child).unwrap();
@@ -10134,8 +10134,8 @@ fn agent_hide_checks_the_stack_sibling_that_suppression_will_promote() {
             assert!(tab.pane_is_hidden_stack_list_member(&promoted));
             assert_eq!(tab.get_selectable_tiled_panes_count(), 1);
             let (to_pty, pty) = channels::unbounded();
-            tab.senders.to_pty = Some(SenderWithContext::new(to_pty));
-            screen.core.bus.senders.to_pty = tab.senders.to_pty.clone();
+            tab.senders_mut().to_pty = Some(SenderWithContext::new(to_pty));
+            screen.core.bus.senders.to_pty = tab.senders().to_pty.clone();
 
             for _ in 0..2 {
                 screen.agent_control(visibility(true, Some("conversation")), CLIENT);
@@ -10165,7 +10165,7 @@ fn agent_hide_checks_the_stack_sibling_that_suppression_will_promote() {
                 );
                 assert_eq!(tab.get_all_pane_ids().len(), if has_next { 3 } else { 2 });
                 assert_eq!(screen.core.tabs.len(), 1);
-                assert_eq!(screen.core.active_tab_ids[&CLIENT], tab.id);
+                assert_eq!(screen.core.active_tab_ids[&CLIENT], tab.id());
                 assert!(screen.core.replacement_tab.is_none() && !screen.core.replacement_pending);
                 assert!(pty.try_recv().is_err());
             }
@@ -10279,7 +10279,7 @@ fn agent_show_rejects_suppressed_pane_tabs_without_changing_ownership() {
         report(&mut screen, hook("SessionStart"));
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         let (sender, _plugins) = channels::unbounded();
-        tab.senders
+        tab.senders_mut()
             .replace_to_plugin(SenderWithContext::new(sender));
         let info = mount_agent_overview(tab);
         let overview = info.pane_id;
@@ -10833,7 +10833,7 @@ fn hook_flash_pane_tab_repaints_when_terminal_is_hidden_behind_plugin_tab() {
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         tab.set_pane_frames(PaneFrameStyle::Full);
         let (sender, _plugins) = channels::unbounded();
-        tab.senders
+        tab.senders_mut()
             .replace_to_plugin(SenderWithContext::new(sender));
         let info = tab
             .mount_pane_tabs(
@@ -13017,7 +13017,7 @@ fn attempted_prompt_writes_never_gain_unsent_evidence() {
         if failure == "queue" {
             let (sender, receiver) = channels::unbounded();
             drop(receiver);
-            let senders = &mut screen.tab_containing_pane_mut(PANE).unwrap().senders;
+            let senders = &mut screen.tab_containing_pane_mut(PANE).unwrap().senders_mut();
             senders.should_silently_fail = false;
             senders.to_pty_writer = Some(SenderWithContext::new(sender));
         }
@@ -13442,7 +13442,7 @@ fn completed_worker_close_preserves_related_panes() {
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         let editor = PaneId::Terminal(TerminalId::new(99));
         let (sender, _plugins) = channels::unbounded();
-        tab.senders
+        tab.senders_mut()
             .replace_to_plugin(SenderWithContext::new(sender));
         match composition {
             "editor" => tab.replace_pane_with_editor_pane(editor, PANE).unwrap(),
@@ -13730,8 +13730,13 @@ fn controller_worker_stack_respects_subsequent_worker_pane_limit() {
         let tab_id = screen.tab_id_containing_pane(PANE).unwrap();
         let (to_pty, pty) = channels::unbounded();
         screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
-        screen.core.tabs.get_mut(&tab_id).unwrap().senders.to_pty =
-            screen.core.bus.senders.to_pty.clone();
+        screen
+            .core
+            .tabs
+            .get_mut(&tab_id)
+            .unwrap()
+            .senders_mut()
+            .to_pty = screen.core.bus.senders.to_pty.clone();
         let mut workers = vec![];
         for index in 0..limit {
             let worker = PaneId::Terminal(TerminalId::new(88 + index as u32));
@@ -14897,8 +14902,8 @@ fn launch_transaction_changed_group_or_tab_incarnation_cannot_authorize_start() 
             let old = screen.core.tabs.remove(&slot.tab_id).unwrap();
             new_tab(&mut screen, 1, slot.tab_id);
             assert_ne!(
-                screen.core.tabs[&slot.tab_id].agent_tab_incarnation,
-                old.agent_tab_incarnation
+                screen.core.tabs[&slot.tab_id].agent_tab_incarnation(),
+                old.agent_tab_incarnation()
             );
         } else {
             screen
@@ -17248,7 +17253,7 @@ fn closeout_controller_preserves_related_panes() {
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         let editor = PaneId::Terminal(TerminalId::new(99));
         let (sender, _plugins) = channels::unbounded();
-        tab.senders
+        tab.senders_mut()
             .replace_to_plugin(SenderWithContext::new(sender));
         match composition {
             "editor" => tab.replace_pane_with_editor_pane(editor, PANE).unwrap(),
@@ -17358,7 +17363,7 @@ pub(super) fn web_tab_destination(screen: &Screen, tab: TabId) -> yinz_bus::web:
     yinz_bus::web::MoveDestination::Tab {
         group: screen.core.tab_group_ids[&tab],
         tab,
-        incarnation: screen.core.tabs[&tab].agent_tab_incarnation.clone(),
+        incarnation: screen.core.tabs[&tab].agent_tab_incarnation().to_owned(),
     }
 }
 
@@ -17460,7 +17465,7 @@ fn web_agents_close_checks_for_hidden_terminals_during_settlement() {
         let (tx, pty) = channels::unbounded();
         screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
         for tab in screen.core.tabs.values_mut() {
-            tab.senders.to_pty = screen.core.bus.senders.to_pty.clone();
+            tab.senders_mut().to_pty = screen.core.bus.senders.to_pty.clone();
         }
         assert!(
             matches!(manage_web_agent(&mut screen, &agent, WebManageAction::Close),
@@ -17489,7 +17494,7 @@ fn add_web_close_test_plugin(screen: &mut Screen, location: &str, parked: bool) 
             .unwrap();
     let sender = screen.core.bus.senders.to_plugin.clone().unwrap();
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-    tab.senders.replace_to_plugin(sender);
+    tab.senders_mut().replace_to_plugin(sender);
     tab.new_pane(
         plugin,
         None,
@@ -17534,7 +17539,7 @@ fn web_agents_close_protects_plugin_panes_that_teardown_would_close() {
     let (tx, pty) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
     for tab in screen.core.tabs.values_mut() {
-        tab.senders.to_pty = screen.core.bus.senders.to_pty.clone();
+        tab.senders_mut().to_pty = screen.core.bus.senders.to_pty.clone();
     }
     let assert_close_rejected = |screen: &mut Screen| {
         let focus = screen.active_pane_id(CLIENT);
@@ -17591,7 +17596,10 @@ fn web_agents_close_protects_plugin_panes_that_teardown_would_close() {
     manage_web_agent(&mut screen, &agent, WebManageAction::Close).unwrap();
     screen.settle_tabs().unwrap();
     assert!(screen.tab_containing_pane(PANE).is_none());
-    assert_eq!(screen.tab_containing_pane(plugin).unwrap().id, destination);
+    assert_eq!(
+        screen.tab_containing_pane(plugin).unwrap().id(),
+        destination
+    );
     assert!(screen.get_pane_info(plugin).unwrap().focus.is_suppressed);
     assert!(!pty.try_iter().any(|(instruction, _)| match instruction {
         PtyInstruction::CloseTab(panes) => panes.contains(&plugin),
@@ -17649,12 +17657,12 @@ fn web_agents_close_respects_overlay_lenders_and_their_restoration_chains() {
 
     for kind in [OverlayKind::Dismissible, OverlayKind::Modal] {
         let (mut screen, _, _) = setup("codex");
-        let source = screen.tab_containing_pane(PANE).unwrap().id;
+        let source = screen.tab_containing_pane(PANE).unwrap().id();
         screen.close_pane_explicitly(PANE, None);
         let plugins = super::agent_placement::plugin_capture(&mut screen);
         let sender = screen.core.bus.senders.to_plugin.clone().unwrap();
         let tab = screen.core.tabs.get_mut(&source).unwrap();
-        tab.senders.replace_to_plugin(sender);
+        tab.senders_mut().replace_to_plugin(sender);
         let subject = PaneId::Plugin(PluginId::new(42));
         let lender = PaneId::Plugin(PluginId::new(43));
         tab.new_pane(
@@ -17690,7 +17698,7 @@ fn web_agents_close_respects_overlay_lenders_and_their_restoration_chains() {
             assert!(
                 matches!(outcome, Err(WebFocusError::Unavailable(message)) if message.contains("other panes"))
             );
-            assert_eq!(screen.tab_containing_pane(PANE).unwrap().id, source);
+            assert_eq!(screen.tab_containing_pane(PANE).unwrap().id(), source);
             assert!(screen.get_pane_info(lender).unwrap().focus.is_suppressed);
             assert!(screen.get_pane_info(subject).unwrap().focus.is_suppressed);
         } else {
@@ -17698,7 +17706,7 @@ fn web_agents_close_respects_overlay_lenders_and_their_restoration_chains() {
             screen.settle_tabs().unwrap();
             assert!(screen.tab_containing_pane(PANE).is_none());
             let tab = screen.tab_containing_pane(lender).unwrap();
-            assert_eq!(tab.id, destination);
+            assert_eq!(tab.id(), destination);
             assert_eq!(tab.stands_in_for_a_pane(lender), Some(subject));
             assert!(tab.has_pane_with_pid(&subject));
         }
@@ -18132,7 +18140,7 @@ fn web_agents_move_inactive_floating_pane_tab_with_its_owner() {
     let agent = web_agents_reference(&web_agents_snapshot(&mut screen)[0]);
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
     let (sender, _plugins) = channels::unbounded();
-    tab.senders
+    tab.senders_mut()
         .replace_to_plugin(SenderWithContext::new(sender));
     let container = mount_agent_overview(tab);
     let owner = container.pane_id;
@@ -18180,7 +18188,7 @@ fn web_agents_move_carries_the_inactive_terminals_queued_respawn() {
         screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
         let senders = screen.core.bus.senders.clone();
         let tab = screen.core.tabs.get_mut(&source).unwrap();
-        tab.senders = senders;
+        *tab.senders_mut() = senders;
         let overview = mount_agent_overview(tab).pane_id;
         assert_ne!(overview, PANE);
         let replacement = RunCommand {
@@ -18349,7 +18357,7 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
         panic!("expected move destinations");
     };
     let names = screen.plugin_tab_names();
-    assert_ne!(names[&original], screen.core.tabs[&original].name);
+    assert_ne!(names[&original], screen.core.tabs[&original].name());
     for tab in inventory.groups.iter().flat_map(|group| &group.tabs) {
         assert_eq!(tab.name, names[&tab.id]);
     }
@@ -18377,7 +18385,7 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
         (tab_destination(1, 0), other_group),
     ] {
         manage_web_agent(&mut screen, &agent, WebManageAction::Move(destination)).unwrap();
-        assert_eq!(screen.tab_containing_pane(PANE).unwrap().id, expected);
+        assert_eq!(screen.tab_containing_pane(PANE).unwrap().id(), expected);
         assert_eq!(screen.core.active_tab_ids, focused);
         assert_eq!(
             web_agents_reference(&web_agents_snapshot(&mut screen)[0]),
@@ -18423,9 +18431,9 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
         (screen.core.tabs.len(), screen.core.tab_groups.len()),
         before
     );
-    assert_eq!(screen.tab_containing_pane(PANE).unwrap().id, other_group);
+    assert_eq!(screen.tab_containing_pane(PANE).unwrap().id(), other_group);
     manage_web_agent(&mut screen, &agent, WebManageAction::Move(new_group)).unwrap();
-    let first = screen.tab_containing_pane(PANE).unwrap().id;
+    let first = screen.tab_containing_pane(PANE).unwrap().id();
     let id = screen.core.tab_group_ids[&first];
     assert_eq!(screen.group_tabs(id), vec![first]);
     assert_eq!(screen.tab_group_name(id).as_deref(), Some("Group 1"));
@@ -18446,9 +18454,9 @@ fn web_agents_manage_moves_same_pane_without_switching_clients_and_refuses_stale
     )
     .unwrap();
     let tab = screen.tab_containing_pane(PANE).unwrap();
-    assert_ne!(tab.id, first);
-    assert_eq!(screen.core.tab_group_ids[&tab.id], id);
-    assert_eq!(tab.name, "Second");
+    assert_ne!(tab.id(), first);
+    assert_eq!(screen.core.tab_group_ids[&tab.id()], id);
+    assert_eq!(tab.name(), "Second");
     assert_eq!(
         web_agents_reference(&web_agents_snapshot(&mut screen)[0]),
         agent
@@ -18500,7 +18508,10 @@ fn web_agents_refused_move_removes_only_the_unused_new_group() {
     assert!(result.is_err());
     assert_eq!(screen.core.tabs.len(), 1);
     assert_eq!(screen.core.tab_groups.len(), 1);
-    assert_eq!(screen.tab_containing_pane(PANE).unwrap().id, TabId::new(0));
+    assert_eq!(
+        screen.tab_containing_pane(PANE).unwrap().id(),
+        TabId::new(0)
+    );
     assert_eq!(
         web_agents_reference(&web_agents_snapshot(&mut screen)[0]),
         agent
@@ -20557,7 +20568,7 @@ fn issue85_indirect_explicit_close_retains_each_qualified_worker() {
         let survivor = PaneId::Terminal(TerminalId::new(98));
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
         let (sender, _plugins) = channels::unbounded();
-        tab.senders
+        tab.senders_mut()
             .replace_to_plugin(SenderWithContext::new(sender));
         tab.new_pane(
             survivor,
@@ -20998,10 +21009,11 @@ fn issue85_plugin_pane_tabs_close_case(selected: &str, state: &str) {
     let (screen_tx, notifications) = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx.clone()));
     let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-    tab.senders
+    tab.senders_mut()
         .replace_to_plugin(SenderWithContext::new(plugin_tx));
-    tab.senders.replace_to_pty(SenderWithContext::new(pty_tx));
-    tab.senders.to_screen = Some(SenderWithContext::new(screen_tx));
+    tab.senders_mut()
+        .replace_to_pty(SenderWithContext::new(pty_tx));
+    tab.senders_mut().to_screen = Some(SenderWithContext::new(screen_tx));
     let command = tab.pane_run_command(PANE).unwrap();
     tab.new_pane(
         survivor,
@@ -21527,7 +21539,7 @@ fn osc_status_replay_requests_a_manifest_with_the_parsed_status() {
         );
         let (to_screen, instructions) = channels::unbounded();
         let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-        tab.senders.to_screen = Some(SenderWithContext::new(to_screen));
+        tab.senders_mut().to_screen = Some(SenderWithContext::new(to_screen));
         let pid = TerminalId::new(7);
         if forwarded {
             tab.get_pane_with_id_mut(PANE)
@@ -21608,7 +21620,7 @@ fn osc7501_programmatic_enter_publishes_retirement_without_pty_output() {
         screen
             .tab_containing_pane_mut(PANE)
             .unwrap()
-            .senders
+            .senders_mut()
             .to_screen = Some(SenderWithContext::new(to_screen));
         if enter.is_none() {
             screen.agent_control_with_clear(prompt(false), CLIENT, &writes);
@@ -21627,13 +21639,13 @@ fn osc7501_programmatic_enter_publishes_retirement_without_pty_output() {
         instructions.try_iter().for_each(drop);
         if let Some(request) = &enter {
             let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-            let writer = tab.senders.to_pty_writer.take();
-            tab.senders.should_silently_fail = false;
+            let writer = tab.senders_mut().to_pty_writer.take();
+            tab.senders_mut().should_silently_fail = false;
             screen.agent_control(request.clone(), CLIENT);
             assert_eq!(replies(&messages, CLIENT)[0].outcome, AgentOutcome::Failed);
             let tab = screen.tab_containing_pane_mut(PANE).unwrap();
-            tab.senders.to_pty_writer = writer;
-            tab.senders.should_silently_fail = true;
+            tab.senders_mut().to_pty_writer = writer;
+            tab.senders_mut().should_silently_fail = true;
             assert!(tab
                 .get_pane_with_id(PANE)
                 .unwrap()

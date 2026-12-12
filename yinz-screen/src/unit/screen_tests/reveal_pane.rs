@@ -45,7 +45,7 @@ fn a_client_focused_inside_a_tab_is_not_dragged_out_of_it() {
         .expect("TEST");
 
     assert_eq!(
-        screen.get_active_tab(client_id).unwrap().position,
+        screen.get_active_tab(client_id).unwrap().position(),
         TabPosition::new(0),
         "the view should have stayed where the client was"
     );

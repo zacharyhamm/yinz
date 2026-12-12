@@ -116,7 +116,7 @@ impl Screen {
         Some(WebTab {
             id,
             name: names.get(&id)?.clone(),
-            incarnation: tab.agent_tab_incarnation.clone(),
+            incarnation: tab.agent_tab_incarnation().to_owned(),
         })
     }
 
@@ -250,7 +250,7 @@ impl Screen {
                 continue;
             };
             if tab.is_pending()
-                || self.core.deferred_tab_closes.contains(&tab.id)
+                || self.core.deferred_tab_closes.contains(&tab.id())
                 || (!tab.has_selectable_panes() && self.has_pending_tabs())
             {
                 self.core.focus_before_web_mutation.insert(client, previous);
@@ -311,7 +311,7 @@ impl Screen {
                 if self.core.tab_group_ids.get(&tab) != Some(&group)
                     || !self
                         .web_move_destination_tab(tab)
-                        .is_some_and(|dest| dest.agent_tab_incarnation == incarnation)
+                        .is_some_and(|dest| dest.agent_tab_incarnation() == incarnation)
                 {
                     return Err(unavailable());
                 }
@@ -354,7 +354,7 @@ impl Screen {
                     .get_mut(&tab)
                     .context("missing web move destination")
                     .map_err(web_failed)?
-                    .background_layout = true;
+                    .set_background_layout(true);
                 if new_group {
                     self.start_tab_group(group, tab, group_name.filter(|s| !s.trim().is_empty()));
                 } else {

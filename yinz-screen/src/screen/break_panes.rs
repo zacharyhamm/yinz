@@ -180,7 +180,7 @@ impl Screen {
         }
         // read before the extraction, which forgets that this was an overlay
         let placement = active_tab.placement_for_extraction(active_pane_id);
-        let source_tab_id = active_tab.id;
+        let source_tab_id = active_tab.id();
         // The new tab first: creating it can fail, and a `?` once the pane is out of its tab
         // would drop the box, destroying the pane and orphaning its process.
         let tab_index = self.get_new_tab_id();
@@ -352,9 +352,9 @@ impl Screen {
             .with_context(err_context);
         };
         if let Some(new_tab_name) = new_tab_name {
-            tab.name = new_tab_name.clone();
+            tab.set_name(new_tab_name.clone());
         }
-        let tab_size = tab.size;
+        let tab_size = tab.size();
         for container in containers {
             tab.accept_overlay_container(container);
         }
@@ -414,11 +414,11 @@ impl Screen {
         if active_tab.get_active_pane_id(client_id).is_none() {
             return Ok(());
         }
-        if self.navigation_tabs(active_tab.id).len() > 1 {
+        if self.navigation_tabs(active_tab.id()).len() > 1 {
             let tab = self.get_active_tab(client_id)?;
             let destination_position = self
                 .adjacent_group_tab(
-                    tab.id,
+                    tab.id(),
                     matches!(direction, Direction::Right | Direction::Down),
                 )
                 .context("no adjacent tab in group")?;
@@ -428,7 +428,7 @@ impl Screen {
                 .context("no active pane")?;
             if active_tab.pane_is_overlay(active) {
                 self.switch_active_tab(destination_position, None, true, client_id)?;
-                let destination = self.get_active_tab_mut(client_id)?.id;
+                let destination = self.get_active_tab_mut(client_id)?.id();
                 self.break_multiple_panes_to_tab_with_id(
                     vec![active],
                     destination,
@@ -443,7 +443,7 @@ impl Screen {
             // extraction on, a `?` would drop the box: the pane would vanish from both tabs
             // with no `PaneClosed` and no `PtyInstruction::ClosePane`, leaving its process
             // running with nothing attached.
-            let source_tab_id = active_tab.id;
+            let source_tab_id = active_tab.id();
             // read before the extraction, which forgets where the pane sat
             let destination_placement = match active_tab.placement_for_extraction(active) {
                 // the destination picks the spot, as it does for a floating pane opened there
@@ -573,7 +573,7 @@ impl Screen {
         pane_id: PaneId,
         destination: TabId,
     ) -> Option<Vec<PaneId>> {
-        let source = self.tab_containing_overlay(pane_id)?.id;
+        let source = self.tab_containing_overlay(pane_id)?.id();
         if source == destination || !self.core.tabs.contains_key(&destination) {
             return None;
         }
@@ -649,13 +649,13 @@ impl Screen {
                 .core
                 .tabs
                 .values()
-                .find(|tab| tab.id != tab_id && tab.has_pane_with_pid(&pane_id));
+                .find(|tab| tab.id() != tab_id && tab.has_pane_with_pid(&pane_id));
             let Some(source) = source else {
                 outcome.not_found.push(pane_id);
                 continue;
             };
             let destination_placement = source.placement_for_extraction(pane_id);
-            let source = source.id;
+            let source = source.id();
             if !self.destination_has_room_for_pane(source, pane_id, tab_id, &destination_placement)
             {
                 outcome.returned_to_source.push(pane_id);

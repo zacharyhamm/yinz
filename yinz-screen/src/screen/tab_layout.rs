@@ -76,7 +76,7 @@ impl Screen {
             self.check_resulting_metadata_capacity(
                 bytes,
                 self.core.tabs.values().filter(|tab| {
-                    !projected.contains_key(&tab.id) && !cleanup.surplus.contains(&tab.id)
+                    !projected.contains_key(&tab.id()) && !cleanup.surplus.contains(&tab.id())
                 }),
             )
         })();
@@ -134,7 +134,7 @@ impl Screen {
                             None,
                         )?;
                         if let Some(name) = tab_result.tab_name {
-                            tab.name = name;
+                            tab.set_name(name);
                         }
                         Ok(())
                     });
@@ -195,7 +195,7 @@ impl Screen {
             .get_mut(&tab_id)
             .filter(|tab| tab.is_pending())
         {
-            tab.pending_metadata_bytes = 0;
+            tab.release_pending_metadata();
             tab.fail_pending_agent_placements(
                 "destination layout failed; inspect the retained pane and tab before retrying",
             );
@@ -303,11 +303,11 @@ impl Screen {
             .as_ref()
             .and_then(|c| c.agent_tab.as_ref())
             .is_some_and(|target| {
-                !self.core.tabs.get(&tab_id).is_some_and(|tab| {
-                    target
-                        .lifetime
-                        .ptr_eq(&std::sync::Arc::downgrade(&tab.agent_tab_lifetime))
-                })
+                !self
+                    .core
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|tab| tab.owns_agent_tab_lifetime(&target.lifetime))
             })
         {
             let panes = new_pane_pids
@@ -356,7 +356,7 @@ impl Screen {
                 .core
                 .tabs
                 .get(&tab_id)
-                .is_some_and(|tab| tab.pending_metadata_bytes > 0)
+                .is_some_and(|tab| tab.pending_metadata_bytes() > 0)
         {
             let tiled = layout
                 .warp_slots_mut()

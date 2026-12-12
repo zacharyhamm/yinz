@@ -160,12 +160,10 @@ impl Screen {
             self.core.tab_group_ids.insert(id, group);
         }
         if let Some(tab) = self.core.tabs.get_mut(&id) {
-            tab.background_layout = true;
-            tab.agent_tab_waiting_for_pane = true;
             // The pane arrives after the tab's layout lands; hold its slot.
-            tab.agent_layout_slot_expected = true;
+            tab.reserve_for_late_agent_pane();
             if let Some(name) = name {
-                tab.name = name;
+                tab.set_name(name);
                 tab.set_user_named(true);
             }
         }
@@ -192,7 +190,7 @@ impl Screen {
             ),
             AgentPlacement::Tab(id) | AgentPlacement::Suppressed(Some(id)) => {
                 if let Some(tab) = self.core.tabs.get_mut(&id) {
-                    tab.agent_tab_cleanup_allowed = false;
+                    tab.set_agent_tab_cleanup_allowed(false);
                 }
                 (id, false)
             },
@@ -201,7 +199,7 @@ impl Screen {
                     .tab_a_client_is_looking_at(client_id)
                     .ok_or("no current tab for suppressed agent")?;
                 if let Some(tab) = self.core.tabs.get_mut(&id) {
-                    tab.agent_tab_cleanup_allowed = false;
+                    tab.set_agent_tab_cleanup_allowed(false);
                 }
                 (id, false)
             },
@@ -230,7 +228,7 @@ impl Screen {
             .ok_or_else(|| format!("tab {tab_id} does not exist"))?;
         Ok(yinz_bus::route::AgentTabPlacement {
             tab_id,
-            lifetime: std::sync::Arc::downgrade(&tab.agent_tab_lifetime),
+            lifetime: tab.agent_tab_lifetime(),
             created,
             controller_ref: None,
             stack_controller,
@@ -246,10 +244,8 @@ impl Screen {
         }
         let owned_empty = placement.created
             && self.core.tabs.get(&placement.tab_id).is_some_and(|tab| {
-                placement
-                    .lifetime
-                    .ptr_eq(&std::sync::Arc::downgrade(&tab.agent_tab_lifetime))
-                    && tab.agent_tab_cleanup_allowed
+                tab.owns_agent_tab_lifetime(&placement.lifetime)
+                    && tab.agent_tab_cleanup_allowed()
                     && !tab.is_pending()
                     && tab.get_all_pane_ids().is_empty()
             });

@@ -2103,12 +2103,12 @@ fn screen_with_diverged_tab_ids() -> Screen {
     screen.close_tab_by_id(TabId::new(1)).expect("TEST");
 
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(2)).map(|t| t.position),
+        screen.core.tabs.get(&TabId::new(2)).map(|t| t.position()),
         Some(TabPosition::new(0)),
         "Pre-condition: tab id 2 sits at position 0"
     );
     assert_eq!(
-        screen.core.tabs.get(&TabId::new(3)).map(|t| t.position),
+        screen.core.tabs.get(&TabId::new(3)).map(|t| t.position()),
         Some(TabPosition::new(1)),
         "Pre-condition: tab id 3 sits at position 1"
     );

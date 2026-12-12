@@ -1225,7 +1225,10 @@ pub fn go_to_tab_by_id_verifies_screen_state() {
     new_tab(&mut screen, 3, TabId::new(2)); // ID 2
 
     // Active tab should be the last one created (ID 2)
-    assert_eq!(screen.get_active_tab(client_id).unwrap().id, TabId::new(2));
+    assert_eq!(
+        screen.get_active_tab(client_id).unwrap().id(),
+        TabId::new(2)
+    );
 
     // Switch to tab with ID 0
     if let Some(tab_position) = screen.get_tab_position_by_id(TabId::new(0)) {
@@ -1236,7 +1239,7 @@ pub fn go_to_tab_by_id_verifies_screen_state() {
 
     // Verify active tab is now ID 0
     assert_eq!(
-        screen.get_active_tab(client_id).unwrap().id,
+        screen.get_active_tab(client_id).unwrap().id(),
         TabId::new(0),
         "Active tab should be tab with ID 0"
     );
@@ -1250,7 +1253,7 @@ pub fn go_to_tab_by_id_verifies_screen_state() {
 
     // Verify active tab is now ID 1
     assert_eq!(
-        screen.get_active_tab(client_id).unwrap().id,
+        screen.get_active_tab(client_id).unwrap().id(),
         TabId::new(1),
         "Active tab should be tab with ID 1"
     );
@@ -1315,24 +1318,30 @@ pub fn rename_tab_by_id_verifies_screen_state() {
     new_tab(&mut screen, 2, TabId::new(1)); // ID 1
 
     // Verify initial tab names
-    assert_eq!(screen.get_tab_by_id(TabId::new(0)).unwrap().name, "Tab #1");
-    assert_eq!(screen.get_tab_by_id(TabId::new(1)).unwrap().name, "Tab #2");
+    assert_eq!(
+        screen.get_tab_by_id(TabId::new(0)).unwrap().name(),
+        "Tab #1"
+    );
+    assert_eq!(
+        screen.get_tab_by_id(TabId::new(1)).unwrap().name(),
+        "Tab #2"
+    );
 
     // Rename tab with ID 1
     if let Some(tab) = screen.get_tab_by_id_mut(TabId::new(1)) {
-        tab.name = "CustomTabName".to_string();
+        tab.set_name("CustomTabName".to_string());
     }
 
     // Verify the tab name changed
     assert_eq!(
-        screen.get_tab_by_id(TabId::new(1)).unwrap().name,
+        screen.get_tab_by_id(TabId::new(1)).unwrap().name(),
         "CustomTabName",
         "Tab with ID 1 should be renamed"
     );
 
     // Verify other tab name unchanged
     assert_eq!(
-        screen.get_tab_by_id(TabId::new(0)).unwrap().name,
+        screen.get_tab_by_id(TabId::new(0)).unwrap().name(),
         "Tab #1",
         "Tab with ID 0 should keep original name"
     );

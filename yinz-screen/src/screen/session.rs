@@ -363,8 +363,7 @@ impl Screen {
     pub(super) fn set_agent_double_escape(&mut self, enabled: bool) {
         self.core.agent_double_escape = enabled;
         for tab in self.core.tabs.values_mut() {
-            tab.agent_double_escape = enabled;
-            tab.pending_agent_escapes.clear();
+            tab.set_agent_double_escape(enabled);
         }
     }
 

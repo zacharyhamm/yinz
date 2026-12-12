@@ -382,7 +382,7 @@ fn last_pane_close_ends_the_session_with_hidden_terminals() {
             let (to_pty, pty_receiver): ChannelWithContext<PtyInstruction> = channels::unbounded();
             screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
             for tab in screen.core.tabs.values_mut() {
-                tab.senders.to_pty = screen.core.bus.senders.to_pty.clone();
+                tab.senders_mut().to_pty = screen.core.bus.senders.to_pty.clone();
             }
 
             screen
@@ -1100,8 +1100,8 @@ fn disconnected_pty_does_not_interrupt_tab_teardown() {
         .unwrap();
     screen.close_tab_by_id(TabId::new(1)).unwrap();
     assert_every_client_has_a_tab(&screen);
-    assert_eq!(screen.core.tabs[&TabId::new(2)].position.get(), 0);
-    assert_eq!(screen.core.tabs[&TabId::new(3)].position.get(), 1);
+    assert_eq!(screen.core.tabs[&TabId::new(2)].position().get(), 0);
+    assert_eq!(screen.core.tabs[&TabId::new(3)].position().get(), 1);
     screen
         .go_to_tab(
             yinz_types::internal_ids::TabNumber::new(2),
@@ -1205,7 +1205,7 @@ fn internal_tab_closure_waits_for_a_loaded_destination() {
         assert_eq!(screen.core.active_tab_ids[&CLIENT_2], destination);
         assert_every_client_has_a_tab(&screen);
         let tab = screen.core.tabs.get_mut(&destination).unwrap();
-        assert_eq!(tab.position.get(), 0);
+        assert_eq!(tab.position().get(), 0);
         assert!(tab.has_pane_with_pid(&hidden));
         assert!(tab.pane_is_overlay(overlay));
         assert_eq!(tab.take_pending_respawn(hidden), Some(respawn.clone()));
@@ -1246,7 +1246,7 @@ fn failed_pending_destination_does_not_block_internal_tab_closure() {
 
     screen.close_tab_by_id(failed).unwrap();
     assert!(!screen.has_pending_tabs());
-    assert_eq!(screen.core.tabs[&source].position.get(), 0);
+    assert_eq!(screen.core.tabs[&source].position().get(), 0);
     screen.settle_tabs().unwrap();
     assert!(screen.core.tabs.is_empty());
     assert!(screen.core.deferred_tab_closes.is_empty());
@@ -1274,7 +1274,7 @@ fn hidden_only_non_last_tab_keeps_its_identity_and_terminal() {
                 .unwrap();
             let id = PaneId::Terminal(TerminalId::new(1));
             let tab = screen.core.tabs.get_mut(&source).unwrap();
-            tab.name = "parked".into();
+            tab.set_name("parked".into());
             tab.handle_pty_bytes(TerminalId::new(1), b"saved parked output".to_vec())
                 .unwrap();
             for plugin in [PluginId::new(41), PluginId::new(42)] {

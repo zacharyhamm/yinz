@@ -362,8 +362,7 @@ impl Screen {
         self.handle_palette_outcome(client_id, outcome);
         self.refresh_theme_preview(client_id);
         for tab in self.core.tabs.values_mut() {
-            tab.pending_agent_escapes
-                .retain(|(client, _), _| *client != client_id);
+            tab.forget_agent_escapes_for(client_id);
         }
         self.render().non_fatal();
         true
@@ -1129,7 +1128,7 @@ impl Screen {
                     .core
                     .tabs
                     .get(id)
-                    .and_then(|tab| TabNumber::try_from(tab.position).ok())
+                    .and_then(|tab| TabNumber::try_from(tab.position()).ok())
                     .map(|index| GoToTab { index }),
                 Builtin::Action(NewTiledPane {
                     direction,
@@ -1760,7 +1759,7 @@ impl Screen {
             ),
             FormKind::RenameTab => (
                 "Rename tab".into(),
-                vec![Field::text("Name", &tab.name)],
+                vec![Field::text("Name", tab.name())],
                 "Rename",
                 false,
             ),
@@ -1773,8 +1772,8 @@ impl Screen {
             FormKind::CloseTab => (
                 format!(
                     "Close {} (tab {}, {} panes)?",
-                    self.plugin_tab_names()[&tab.id],
-                    tab.position.get() + 1,
+                    self.plugin_tab_names()[&tab.id()],
+                    tab.position().get() + 1,
                     tab.pane_infos().len()
                 ),
                 vec![],

@@ -1,6 +1,7 @@
 //! `Tab`s holds multiple panes. It tracks their coordinates (x/y) and size,
 //! as well as how they should be resized
 
+mod agent_tab;
 mod clipboard;
 mod copy_command;
 mod layout;
@@ -96,6 +97,7 @@ use crate::pty::VteBytes;
 use crate::route::NotificationEnd;
 use crate::thread_bus::ThreadSenders;
 use crate::ClientId;
+use agent_tab::AgentTabState;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -401,31 +403,14 @@ pub struct TabSharedState {
 
 pub struct Tab {
     worker_stacks: HashMap<PaneId, WorkerStack>,
-    /// Only this tab owns the strong reference; delayed launches hold weak references.
-    pub agent_tab_incarnation: String,
-    pub agent_tab_lifetime: std::sync::Arc<()>,
-    pub agent_tab_cleanup_allowed: bool,
-    /// The initial layout serves a background web move and cannot attach its requester.
-    pub background_layout: bool,
-    /// Keep an empty default layout alive until its reserved agent pane arrives.
-    pub agent_tab_waiting_for_pane: bool,
-    /// Set by the screen when it opens this tab for an agent pane that arrives only after the
-    /// layout lands. Consumed by [`Tab::apply_layout`], which then holds the layout slot of the
-    /// absent pane in `reserved_layout_slot`.
-    pub agent_layout_slot_expected: bool,
-    /// The initial layout's slot for a pane that had not arrived when it landed. The first
-    /// content pane to arrive fills it by re-applying the base layout, rather than by splitting
-    /// whatever else the layout left on screen (see `fill_reserved_layout_slot`).
-    reserved_layout_slot: bool,
-    pending_agent_placements: Vec<(PaneId, NotificationEnd)>,
-    pub agent_worktrees: HashMap<PaneId, PathBuf>,
-    pub agent_double_escape: bool,
-    pub max_agent_width: usize,
+    agent_tab: AgentTabState,
+    agent_double_escape: bool,
+    max_agent_width: usize,
     pending_render_damage: Vec<CellRect>,
-    pub pending_agent_escapes: HashMap<(ClientId, PaneId), Instant>,
-    pub id: TabId,
-    pub position: TabPosition,
-    pub name: String,
+    pending_agent_escapes: HashMap<(ClientId, PaneId), Instant>,
+    id: TabId,
+    position: TabPosition,
+    name: String,
     prev_name: String,
     /// The "Tab #N" a user gets back by clearing the name they gave.
     default_name: String,
@@ -436,7 +421,7 @@ pub struct Tab {
     user_named: bool,
     /// `user_named` as it was when rename mode began, for the undo that ends it.
     prev_user_named: bool,
-    pub size: Size,
+    size: Size,
     tiled_panes: TiledPanes,
     floating_panes: FloatingPanes,
     // panes drawn over the whole session surface, above this tab's own panes and chrome - a
@@ -462,7 +447,7 @@ pub struct Tab {
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
     kitty_image_store: Rc<RefCell<KittyImageStore>>,
     os_api: Box<dyn ServerOsApi>,
-    pub senders: ThreadSenders,
+    senders: ThreadSenders,
     synchronize_is_active: bool,
     should_clear_display_before_rendering: bool,
     // A true value also clears the host terminal, including margins outside this tab.
@@ -471,7 +456,7 @@ pub struct Tab {
     /// the tab passes it to their `render`.
     mode_info: HashMap<ClientId, ModeInfo>,
     default_mode_info: ModeInfo,
-    pub style: Style,
+    style: Style,
     /// Only the tab adds and removes clients; the pane collections hold read-only views.
     connected_clients: TabClientSet,
     pane_frame_style: PaneFrameStyle,
@@ -479,8 +464,9 @@ pub struct Tab {
     tab_group_count: usize,
     pending_vte_events: HashMap<TerminalId, Vec<VteBytes>>,
     /// The pane each client's left-button gesture started in, until that client releases. Keyed
-    /// by client so one client's drag can neither move nor end another's. Only pub for the tests.
-    pub selecting_with_mouse_in_pane: HashMap<ClientId, PaneId>,
+    /// by client so one client's drag can neither move nor end another's. Tests read it through
+    /// the `selecting_with_mouse_in_pane` accessor, which only test-support builds compile.
+    selecting_with_mouse_in_pane: HashMap<ClientId, PaneId>,
     pane_being_resized_with_mouse: Option<PaneResizeState>,
     /// The tab's OSC 8 hyperlinks. Created here and handed to every pane's `Grid`, which writes
     /// a link as it parses one (`grid/osc.rs`, `grid.rs`, `grid/migration.rs`); read by
@@ -510,7 +496,7 @@ pub struct Tab {
     /// gives.
     host_cursor_state: HashMap<CursorMemoKey, HostCursorState>,
     /// Space held for annotations while the plugin and PTY threads build this tab.
-    pub pending_metadata_bytes: usize,
+    pending_metadata_bytes: usize,
     is_pending: bool, // a pending tab is one that is still being loaded or otherwise waiting
     pending_instructions: Vec<BufferedTabInstruction>, // instructions that came while the tab was
     // pending and need to be re-applied
@@ -542,10 +528,10 @@ pub struct Tab {
     word_separators: String,
     currently_marking_pane_group: Rc<RefCell<HashMap<ClientId, bool>>>,
     connected_clients_in_app: Rc<RefCell<AttachedClients>>,
-    pub panes_with_pending_bell: HashSet<PaneId>,
-    pub tab_has_pending_bell: bool,
-    pub tab_bell_flash: bool, // currently in mid-notification-flash
-    tab_bell_ring: bool,      // need to send ANSI BEL to the controlling terminal
+    panes_with_pending_bell: HashSet<PaneId>,
+    tab_has_pending_bell: bool,
+    tab_bell_flash: bool, // currently in mid-notification-flash
+    tab_bell_ring: bool,  // need to send ANSI BEL to the controlling terminal
     /// What `visible` last said about this tab; floating-surface toggles only report their own
     /// visibility to plugins while the tab itself is on screen.
     tab_visible: bool,
@@ -704,7 +690,7 @@ impl Tab {
         let swap_layouts = SwapLayouts::new(swap_layouts, display_area.clone());
 
         Tab {
-            agent_worktrees: HashMap::new(),
+            agent_tab: AgentTabState::new(),
             max_agent_width,
             pending_render_damage: Vec::new(),
             agent_double_escape: false,
@@ -758,15 +744,7 @@ impl Tab {
             pids_waiting_resize: HashSet::new(),
             pending_command_respawns: HashMap::new(),
             host_cursor_state: HashMap::new(),
-            agent_tab_incarnation: yinz_bus::agent_launch::new_incarnation(),
             worker_stacks: HashMap::new(),
-            agent_tab_lifetime: std::sync::Arc::new(()),
-            agent_tab_cleanup_allowed: false,
-            background_layout: false,
-            agent_tab_waiting_for_pane: false,
-            agent_layout_slot_expected: false,
-            reserved_layout_slot: false,
-            pending_agent_placements: vec![],
             pending_metadata_bytes: 0,
             is_pending: true, // will be switched to false once the layout is applied
             pending_instructions: vec![],
@@ -1069,10 +1047,56 @@ impl Tab {
         self.user_named = user_named;
         self.prev_user_named = user_named;
     }
+    pub fn id(&self) -> TabId {
+        self.id
+    }
+    pub fn position(&self) -> TabPosition {
+        self.position
+    }
+    /// Move the tab to `position` in the tab bar. Screen keeps positions dense and unique.
+    pub fn set_position(&mut self, position: TabPosition) {
+        self.position = position;
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// Show `name` in the tab bar. Only the name changes: whether the user chose it, and the
+    /// name a cancelled rename returns to, are the caller's to set.
+    pub fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    pub fn size(&self) -> Size {
+        self.size
+    }
+    pub fn senders(&self) -> &ThreadSenders {
+        &self.senders
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn senders_mut(&mut self) -> &mut ThreadSenders {
+        &mut self.senders
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn style(&self) -> &Style {
+        &self.style
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn max_agent_width(&self) -> usize {
+        self.max_agent_width
+    }
+    /// Take the session's `max_agent_width` from a reconfigure. Agent panes take the new
+    /// width the next time `update_agent_pane_widths` runs.
+    pub fn set_max_agent_width(&mut self, max_agent_width: usize) {
+        self.max_agent_width = max_agent_width;
+    }
+    /// The pane each client is drag-selecting text in, while the drag lasts.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selecting_with_mouse_in_pane(&self) -> &HashMap<ClientId, PaneId> {
+        &self.selecting_with_mouse_in_pane
+    }
     /// A name the user asked for. An empty one hands the tab back to automatic naming,
     /// under the "Tab #N" it started with, rather than leaving it blank.
     pub fn rename_by_user(&mut self, name: String) {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         if name.is_empty() {
             self.name = self.default_name.clone();
             self.user_named = false;
@@ -1083,14 +1107,14 @@ impl Tab {
     }
     /// Rename mode is beginning: remember what an undo goes back to.
     pub fn start_rename(&mut self) {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         self.prev_name = self.name.clone();
         self.prev_user_named = self.user_named;
     }
     /// A keystroke in rename mode. The tab is the user's from the first one, so the bar
     /// shows what is being typed rather than the project it would otherwise wear.
     pub fn edit_name_by_user(&mut self, edit: impl FnOnce(&mut String)) {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         edit(&mut self.name);
         self.user_named = true;
     }
@@ -1102,7 +1126,7 @@ impl Tab {
     }
     /// Returns whether anything changed.
     pub fn undo_rename(&mut self) -> bool {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         let changed = self.name != self.prev_name || self.user_named != self.prev_user_named;
         self.name = self.prev_name.clone();
         self.user_named = self.prev_user_named;
@@ -1210,7 +1234,7 @@ impl Tab {
         Ok(())
     }
     pub fn add_client(&mut self, client_id: ClientId, mode_info: Option<ModeInfo>) -> Result<()> {
-        self.agent_tab_cleanup_allowed = false;
+        self.agent_tab.cleanup_allowed = false;
         // A client arriving in a tab that already has clients does not go through
         // `visible(true)`, so start its cursor state from scratch.
         self.forget_host_cursor_state(client_id);
@@ -1752,11 +1776,37 @@ impl Tab {
         }
         self.tab_has_pending_bell = false;
     }
+    /// Hold `bytes` of annotation space for this tab while the plugin and pty threads build
+    /// it, in place of whatever was held before.
+    pub fn reserve_pending_metadata(&mut self, bytes: usize) {
+        self.pending_metadata_bytes = bytes;
+    }
+    /// Release the annotation space held while the tab was being built.
+    pub fn release_pending_metadata(&mut self) {
+        self.pending_metadata_bytes = 0;
+    }
+    pub fn pending_metadata_bytes(&self) -> usize {
+        self.pending_metadata_bytes
+    }
     pub fn clear_tab_bell_notification(&mut self) {
         self.tab_has_pending_bell = false;
     }
     pub fn clear_tab_bell_ring(&mut self) {
         self.tab_bell_ring = false;
+    }
+    /// Whether a pane in this tab rang a bell nobody has looked at yet.
+    pub fn has_pending_bell(&self) -> bool {
+        self.tab_has_pending_bell
+    }
+    pub fn pane_has_pending_bell(&self, pane_id: &PaneId) -> bool {
+        self.panes_with_pending_bell.contains(pane_id)
+    }
+    /// Whether the tab is in the middle of a bell flash.
+    pub fn bell_flashing(&self) -> bool {
+        self.tab_bell_flash
+    }
+    pub fn set_bell_flashing(&mut self, flashing: bool) {
+        self.tab_bell_flash = flashing;
     }
     /// Checks if any pane in the tab has a pending bell, consumes all such bells, and returns
     /// whether any were found. Does not update notification state (used when visual_bell is
@@ -2612,7 +2662,7 @@ impl Tab {
     }
     /// The initial layout holds a slot for a pane that has not arrived yet.
     pub fn has_reserved_layout_slot(&self) -> bool {
-        self.reserved_layout_slot
+        self.agent_tab.reserved_layout_slot
     }
     pub fn get_selectable_floating_panes_count(&self) -> usize {
         self.get_selectable_floating_panes().count()
@@ -4667,7 +4717,8 @@ impl Tab {
             fullscreen: self.fullscreen_pane_id(),
             fullscreen_covers_ui: self.fullscreen_covers_ui(),
             agent_worktrees: self
-                .agent_worktrees
+                .agent_tab
+                .worktrees
                 .iter()
                 .map(|(id, path)| (*id, path.clone()))
                 .collect(),
@@ -4698,7 +4749,7 @@ impl Tab {
             floating: mapped(state.departed_focus[1]),
             tiled: mapped(state.departed_focus[2]),
         };
-        self.agent_worktrees = state
+        self.agent_tab.worktrees = state
             .agent_worktrees
             .into_iter()
             .filter_map(|(id, path)| mapped(Some(id)).map(|id| (id, path)))

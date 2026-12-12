@@ -77,7 +77,7 @@ fn clicking_a_pane_notification_focuses_its_pane_and_dismisses_it() {
     );
 
     assert_eq!(
-        screen.get_active_tab(client_id).unwrap().position,
+        screen.get_active_tab(client_id).unwrap().position(),
         TabPosition::new(0)
     );
     assert_eq!(
@@ -751,11 +751,11 @@ fn mouse_focus_clears_bell_on_focused_pane() {
             .unwrap();
         active_tab.check_and_handle_bell_notifications(false);
         assert!(
-            active_tab.panes_with_pending_bell.contains(&new_pane_id),
+            active_tab.pane_has_pending_bell(&new_pane_id),
             "Pane 2 should have a pending bell before the click"
         );
         assert!(
-            active_tab.tab_has_pending_bell,
+            active_tab.has_pending_bell(),
             "Tab should have a pending bell before the click"
         );
     }
@@ -777,11 +777,11 @@ fn mouse_focus_clears_bell_on_focused_pane() {
         "Mouse click should have focused pane 2"
     );
     assert!(
-        !active_tab.panes_with_pending_bell.contains(&new_pane_id),
+        !active_tab.pane_has_pending_bell(&new_pane_id),
         "Bell on pane 2 should be cleared after mouse focus"
     );
     assert!(
-        !active_tab.tab_has_pending_bell,
+        !active_tab.has_pending_bell(),
         "Tab bell should be cleared after the last pane bell is cleared"
     );
 }
@@ -1167,7 +1167,7 @@ fn a_client_leaving_a_tab_mid_drag_takes_its_capture_along() {
         };
         let captures = |screen: &Screen| {
             screen.core.tabs[&TabId::new(0)]
-                .selecting_with_mouse_in_pane
+                .selecting_with_mouse_in_pane()
                 .clone()
         };
         let before = right_geom(&screen);
@@ -1181,7 +1181,7 @@ fn a_client_leaving_a_tab_mid_drag_takes_its_capture_along() {
         );
 
         screen.go_to_tab(TabNumber::new(2), leaving).unwrap();
-        assert_eq!(screen.get_active_tab(leaving).unwrap().id, TabId::new(1));
+        assert_eq!(screen.get_active_tab(leaving).unwrap().id(), TabId::new(1));
         assert_eq!(
             captures(&screen),
             HashMap::from([(staying, right)]),
@@ -1289,7 +1289,7 @@ fn a_screen_surface_taking_a_drags_release_ends_that_drag() {
             screen.add_client(resizing).unwrap();
             let (server_tx, server_rx) = channels::unbounded();
             let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-            tab.senders.to_server = Some(SenderWithContext::new(server_tx));
+            tab.senders_mut().to_server = Some(SenderWithContext::new(server_tx));
             tab.set_pane_frames(yinz_types::input::options::PaneFrameStyle::Full);
             tab.handle_pty_bytes(TERMINAL_1, b"line1 abcdefgh\r\nline2".to_vec())
                 .unwrap();
@@ -1337,7 +1337,7 @@ fn a_screen_surface_taking_a_drags_release_ends_that_drag() {
             screen.handle_mouse_event(MouseEvent::new_left_press_event(press), dragging);
             screen.handle_mouse_event(MouseEvent::new_left_motion_event(last_motion), dragging);
             assert_eq!(
-                screen.core.tabs[&TabId::new(0)].selecting_with_mouse_in_pane,
+                *screen.core.tabs[&TabId::new(0)].selecting_with_mouse_in_pane(),
                 HashMap::from([(dragging, dragged)]),
                 "{name}"
             );
@@ -1349,7 +1349,7 @@ fn a_screen_surface_taking_a_drags_release_ends_that_drag() {
             assert!(still_open(&screen, surface), "{name}: the surface kept it");
             assert!(
                 screen.core.tabs[&TabId::new(0)]
-                    .selecting_with_mouse_in_pane
+                    .selecting_with_mouse_in_pane()
                     .is_empty(),
                 "{name}: the drag ended with the release the surface took"
             );

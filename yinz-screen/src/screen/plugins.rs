@@ -311,7 +311,7 @@ impl Screen {
         mut completion: NotificationEnd,
     ) {
         let tab_id = match self.tab_containing_pane(pane_id) {
-            Some(tab) if tab.has_non_suppressed_pane_with_pid(&pane_id) => Ok(tab.id),
+            Some(tab) if tab.has_non_suppressed_pane_with_pid(&pane_id) => Ok(tab.id()),
             Some(tab) => Err(tab.no_slot_error(pane_id)),
             None => Err(anyhow!("pane {pane_id:?} not found")),
         };

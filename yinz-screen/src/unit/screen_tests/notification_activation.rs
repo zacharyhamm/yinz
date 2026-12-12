@@ -138,7 +138,7 @@ fn assert_parked_notification_activation(arriving_rows: usize) {
     assert_eq!(screen.active_pane_id(client), Some(origin));
     screen.set_client_size(client, arrival_size).unwrap();
     screen.resize_to_clients().unwrap();
-    assert_eq!(screen.core.tabs[&target_tab].size, small);
+    assert_eq!(screen.core.tabs[&target_tab].size(), small);
     let server = screen_wired_to_server(&mut screen);
 
     let now = Instant::now();
@@ -146,7 +146,7 @@ fn assert_parked_notification_activation(arriving_rows: usize) {
     activate_target(&mut screen, client, parked, now);
 
     let tab = &screen.core.tabs[&target_tab];
-    assert_eq!(tab.size, arrival_size);
+    assert_eq!(tab.size(), arrival_size);
     assert_eq!(tab.get_viewport().rows, arriving_rows);
     assert_eq!(tab.get_viewport().cols, arrival_size.cols);
     assert!(tab.get_pane_with_id(parked).is_some());
@@ -463,7 +463,7 @@ fn notification_return_follows_an_origin_moved_to_another_group_and_can_repeat()
             .unwrap();
         screen.return_from_notification(client).unwrap();
         assert_eq!(screen.active_pane_id(client), Some(origin));
-        assert_eq!(screen.get_active_tab(client).unwrap().id, new_home);
+        assert_eq!(screen.get_active_tab(client).unwrap().id(), new_home);
         assert_eq!(screen.group_for_client(Some(client)), 1);
     }
 }

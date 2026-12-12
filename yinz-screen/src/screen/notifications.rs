@@ -639,15 +639,15 @@ impl Screen {
             log::error!("Could not find pane with id: {pane_id:?}");
             return Ok(());
         };
-        let tab_id = tab.id;
+        let tab_id = tab.id();
         if self
             .get_active_tab(client_id)
-            .is_ok_and(|active| active.id != tab_id)
+            .is_ok_and(|active| active.id() != tab_id)
         {
             // The tab's remembered pane may have a different scroll position or key owner.
             // Select the named pane before the transition publishes either.
             return self.switch_active_tab_with_pane_focus(
-                tab.position,
+                tab.position(),
                 None,
                 true,
                 client_id,

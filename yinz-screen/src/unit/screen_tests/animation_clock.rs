@@ -228,12 +228,9 @@ fn agent_double_escape_timeout_repaints_and_stops_the_clock() {
         .values_mut()
         .next()
         .unwrap()
-        .pending_agent_escapes
-        .insert(
-            (
-                ClientId::new(1),
-                PaneId::Terminal(crate::TerminalId::new(1)),
-            ),
+        .insert_pending_agent_escape(
+            ClientId::new(1),
+            PaneId::Terminal(crate::TerminalId::new(1)),
             start,
         );
     screen.sync_animation_clock(start).unwrap();
@@ -253,7 +250,7 @@ fn agent_double_escape_timeout_repaints_and_stops_the_clock() {
         .core
         .tabs
         .values()
-        .all(|tab| tab.pending_agent_escapes.is_empty()));
+        .all(|tab| !tab.has_pending_agent_escapes()));
     assert!(!screen.animations_are_live(start + Duration::from_secs(1)));
     let jobs = drain_background_jobs(&background_jobs);
     assert!(jobs.contains(&BackgroundJob::RenderToClients));

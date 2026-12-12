@@ -165,7 +165,12 @@ fn explicit_agent_tab_survives_reordering_but_not_close_and_id_reuse() {
         .resolve_agent_tab(AgentPlacement::Tab(TabId::new(1)), None, CLIENT)
         .unwrap();
     let delayed = first.clone();
-    screen.core.tabs.get_mut(&TabId::new(1)).unwrap().position = TabPosition::new(0);
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(1))
+        .unwrap()
+        .set_position(TabPosition::new(0));
     let result = place_reserved_agent(&mut screen, 20, first)
         .blocking_recv()
         .unwrap();
@@ -342,7 +347,7 @@ fn new_agent_tab_completion_waits_for_layout_and_does_not_change_focus() {
         )
         .unwrap();
     let tab_id = target.tab_id;
-    assert_eq!(screen.core.tabs[&tab_id].name, "review");
+    assert_eq!(screen.core.tabs[&tab_id].name(), "review");
     let mut completion = place_reserved_agent(&mut screen, 20, target.clone());
     assert!(matches!(
         completion.try_recv(),
@@ -551,7 +556,7 @@ fn empty_new_agent_tab_survives_layout_before_delayed_startup() {
         .unwrap();
     assert!(result.error_message.is_none(), "{result:?}");
     assert_eq!(result.affected_tab_id, Some(target.tab_id));
-    assert_eq!(screen.core.tabs[&target.tab_id].name, "review");
+    assert_eq!(screen.core.tabs[&target.tab_id].name(), "review");
     assert!(screen.core.tabs[&target.tab_id].is_user_named());
 }
 
@@ -1013,7 +1018,7 @@ fn only_tabs_opened_for_an_agent_hold_a_layout_slot() {
     let tab_id = screen
         .new_tab_for_adopted_pane(Some(run("claude")), CLIENT, false, true)
         .unwrap();
-    assert!(!screen.core.tabs[&tab_id].agent_layout_slot_expected);
+    assert!(!screen.core.tabs[&tab_id].agent_layout_slot_expected());
     let asked = layouts_asked_for(&plugins).remove(0);
     land_asked_layout(&mut screen, asked, &mut PendingEvents::default());
     assert!(!screen.core.tabs[&tab_id].has_reserved_layout_slot());

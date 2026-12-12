@@ -170,7 +170,7 @@ fn subscribers_receive_cached_plugin_contents_on_inactive_tabs() {
         new_tab(&mut screen, 1, plugin_tab);
         let (plugin_sender, _plugin_receiver) = channels::unbounded();
         let tab = screen.core.tabs.get_mut(&plugin_tab).unwrap();
-        tab.senders.to_plugin = Some(SenderWithContext::new(plugin_sender));
+        tab.senders_mut().to_plugin = Some(SenderWithContext::new(plugin_sender));
         tab.new_pane(
             PaneId::Plugin(plugin),
             None,
@@ -270,7 +270,7 @@ fn subscribers_use_one_client_even_when_other_plugin_grids_have_contents() {
         screen.core.followed_client_id = Some(followed);
         let (sender, _receiver) = channels::unbounded();
         let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
-        tab.senders.to_plugin = Some(SenderWithContext::new(sender));
+        tab.senders_mut().to_plugin = Some(SenderWithContext::new(sender));
         for (plugin, selected) in plugins {
             tab.new_pane(
                 PaneId::Plugin(plugin),
