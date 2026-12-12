@@ -16,7 +16,7 @@ use crate::resize_pty;
 use tiled_pane_grid::{split, TiledPaneGrid, RESIZE_PERCENT};
 
 use crate::{
-    os_input_output::ServerOsApi,
+    os_input_output::TerminalIo,
     output::Output,
     pane::{
         pane_info_for_pane, Pane, PaneGeometry, TiledGridPane, MIN_TERMINAL_HEIGHT,
@@ -46,6 +46,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
+    sync::Arc,
     time::Instant,
 };
 
@@ -155,14 +156,14 @@ impl TiledPanes {
         stacked_resize: Rc<Cell<bool>>,
         fullscreen_covers_ui: Rc<Cell<bool>>,
         pane_frame_style: PaneFrameStyle,
-        os_api: Box<dyn ServerOsApi>,
+        terminal_io: Arc<dyn TerminalIo>,
     ) -> Self {
         TiledPanes {
             panes: BTreeMap::new(),
             context,
             stacked_resize,
             reserved_top_rows: HashMap::new(),
-            active_panes: ActivePanes::new(&os_api),
+            active_panes: ActivePanes::new(terminal_io),
             pane_frame_style,
             panes_to_hide: HashSet::new(),
             fullscreen_is_active: None,
@@ -233,13 +234,8 @@ impl TiledPanes {
         for (pane_id, pane) in self.panes.iter_mut() {
             let size = (pane.get_content_columns(), pane.get_content_rows());
             if sizes_before.get(pane_id) != Some(&size) {
-                resize_pty!(
-                    pane,
-                    self.os_api,
-                    self.context.senders,
-                    self.context.character_cell_size
-                )
-                .non_fatal();
+                resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                    .non_fatal();
             }
         }
     }
@@ -337,9 +333,9 @@ impl TiledPanes {
         panes: BTreeMap<PaneId, Box<dyn Pane>>,
         remaining: Vec<Box<dyn Pane>>,
         client_id: Option<ClientId>,
-        os_api: Box<dyn ServerOsApi>,
+        terminal_io: Arc<dyn TerminalIo>,
     ) -> Result<BTreeMap<PaneId, PaneGeom>> {
-        let mut scratch = self.scratch_grid(panes, os_api);
+        let mut scratch = self.scratch_grid(panes, terminal_io);
         for pane in remaining {
             let id = pane.pid();
             let logical_position = pane.position_and_size().logical_position;
@@ -360,7 +356,7 @@ impl TiledPanes {
     fn scratch_grid(
         &self,
         panes: BTreeMap<PaneId, Box<dyn Pane>>,
-        os_api: Box<dyn ServerOsApi>,
+        terminal_io: Arc<dyn TerminalIo>,
     ) -> Self {
         // A scratch grid works on copies of the tab's state, not on its shared cells, so that
         // whatever it lays out never reaches the real tab. Only the cell size is shared.
@@ -383,7 +379,7 @@ impl TiledPanes {
             self.stacked_resize.clone(),
             Rc::new(Cell::new(self.fullscreen_covers_ui.get())),
             self.pane_frame_style,
-            os_api,
+            terminal_io,
         );
         scratch.panes = panes;
         scratch.active_panes = self.active_panes.clone();
@@ -394,9 +390,9 @@ impl TiledPanes {
     pub(crate) fn has_room_after_fullscreen(
         &self,
         panes: BTreeMap<PaneId, Box<dyn Pane>>,
-        os_api: Box<dyn ServerOsApi>,
+        terminal_io: Arc<dyn TerminalIo>,
     ) -> bool {
-        let mut scratch = self.scratch_grid(panes, os_api);
+        let mut scratch = self.scratch_grid(panes, terminal_io);
         scratch.fullscreen_covers_ui.set(false);
         scratch.rerun_layout_solver_and_rerender();
         scratch.has_room_for_new_pane()
@@ -886,13 +882,8 @@ impl TiledPanes {
     pub fn resize_pty_all_panes(&mut self) -> Result<()> {
         for pane in self.panes.values_mut() {
             pane.character_cell_size_possibly_changed();
-            resize_pty!(
-                pane,
-                self.os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .with_context(|| format!("failed to resize PTY in pane {:?}", pane.pid()))?;
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                .with_context(|| format!("failed to resize PTY in pane {:?}", pane.pid()))?;
         }
         Ok(())
     }
@@ -934,13 +925,8 @@ impl TiledPanes {
         for id in pane_ids {
             if let Some(pane) = self.panes.get_mut(&id) {
                 apply_frame(&frame_context, pane);
-                resize_pty!(
-                    pane,
-                    self.os_api,
-                    self.context.senders,
-                    self.context.character_cell_size
-                )
-                .non_fatal();
+                resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                    .non_fatal();
             }
         }
         self.reset_boundaries();
@@ -957,7 +943,6 @@ impl TiledPanes {
             apply_frame(&frame_context, pane);
             result = result.and(resize_pty!(
                 pane,
-                self.os_api,
                 self.context.senders,
                 self.context.character_cell_size
             ));
@@ -2052,13 +2037,8 @@ impl TiledPanes {
             if let Some(pane_ids_to_resize) = pane_grid.stack_pane_up(&pane_id) {
                 for pane_id in pane_ids_to_resize {
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(
-                            pane,
-                            self.os_api,
-                            self.context.senders,
-                            self.context.character_cell_size
-                        )
-                        .non_fatal();
+                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                            .non_fatal();
                     }
                 }
                 return true;
@@ -2085,13 +2065,8 @@ impl TiledPanes {
             if let Some(pane_ids_to_resize) = pane_grid.stack_pane_down(&pane_id) {
                 for pane_id in pane_ids_to_resize {
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(
-                            pane,
-                            self.os_api,
-                            self.context.senders,
-                            self.context.character_cell_size
-                        )
-                        .non_fatal();
+                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                            .non_fatal();
                     }
                 }
                 return true;
@@ -2118,13 +2093,8 @@ impl TiledPanes {
             if let Some(pane_ids_to_resize) = pane_grid.stack_pane_left(&pane_id) {
                 for pane_id in pane_ids_to_resize {
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(
-                            pane,
-                            self.os_api,
-                            self.context.senders,
-                            self.context.character_cell_size
-                        )
-                        .non_fatal();
+                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                            .non_fatal();
                     }
                 }
                 return true;
@@ -2151,13 +2121,8 @@ impl TiledPanes {
             if let Some(pane_ids_to_resize) = pane_grid.stack_pane_right(&pane_id) {
                 for pane_id in pane_ids_to_resize {
                     if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(
-                            pane,
-                            self.os_api,
-                            self.context.senders,
-                            self.context.character_cell_size
-                        )
-                        .non_fatal();
+                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                            .non_fatal();
                     }
                 }
                 return true;
@@ -2373,7 +2338,6 @@ impl TiledPanes {
                         if let Some(pane) = self.panes.get_mut(&pane_id) {
                             resize_pty!(
                                 pane,
-                                self.os_api,
                                 self.context.senders,
                                 self.context.character_cell_size
                             )
@@ -2912,7 +2876,6 @@ impl TiledPanes {
         }
         resize_pty!(
             pane_b,
-            self.os_api,
             self.context.senders,
             self.context.character_cell_size
         )
@@ -2926,7 +2889,6 @@ impl TiledPanes {
         }
         resize_pty!(
             pane_a,
-            self.os_api,
             self.context.senders,
             self.context.character_cell_size
         )

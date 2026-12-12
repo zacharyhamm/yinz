@@ -495,12 +495,7 @@ impl Tab {
                     // the pane there we replaced. Now, we need to update its pty about its new size.
                     // We couldn't do that before, and we can't use the original moved item now - so we
                     // need to refetch it
-                    resize_pty!(
-                        suppressed_pane,
-                        self.os_api,
-                        self.senders,
-                        self.character_cell_size
-                    )?;
+                    resize_pty!(suppressed_pane, self.senders, self.character_cell_size)?;
                 }
                 Ok(replaced_pane)
             })
@@ -861,7 +856,6 @@ impl Tab {
             self.overlay_panes
                 .get_mut(&pane_id)
                 .with_context(err_context)?,
-            self.os_api,
             self.senders,
             self.character_cell_size
         )
@@ -941,8 +935,7 @@ impl Tab {
                 pane.set_content_offset(Offset::frame(1)); // floating panes always have a frame
                 pane.render_full_viewport(); // to make sure the frame is re-rendered
             }
-            let resize_result =
-                resize_pty!(pane, self.os_api, self.senders, self.character_cell_size);
+            let resize_result = resize_pty!(pane, self.senders, self.character_cell_size);
             // Retain ownership even if the PTY writer has disconnected.
             self.floating_panes.add_pane(pane_id, pane);
             if should_focus_new_pane {

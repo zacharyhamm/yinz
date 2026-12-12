@@ -74,7 +74,7 @@ impl Managers {
         let cell_size = Rc::new(RefCell::new(None));
         let covers_ui = Rc::new(Cell::new(false));
         let senders = ThreadSenders::sink();
-        let os_api: Box<dyn ServerOsApi> = Box::new(FakeInputOutput {});
+        let terminal_io: Arc<dyn TerminalIo> = Arc::new(FakeInputOutput {});
 
         let context = PaneManagerContext {
             display_area,
@@ -93,7 +93,7 @@ impl Managers {
             Rc::new(Cell::new(false)),
             covers_ui.clone(),
             PaneFrameStyle::Full,
-            os_api.box_clone(),
+            terminal_io.clone(),
         );
         let (left, left_pane) = terminal(1, geom(0, 40));
         let (right, right_pane) = terminal(2, geom(40, 40));
@@ -109,7 +109,7 @@ impl Managers {
             context.clone(),
             covers_ui,
             PaneFrameStyle::Full,
-            os_api.box_clone(),
+            terminal_io.clone(),
         );
         let (floater, floater_pane) = terminal(3, geom(10, 30));
         floating.add_pane(floater, floater_pane);
@@ -121,7 +121,7 @@ impl Managers {
                 session_is_mirrored: false,
                 ..context
             },
-            os_api,
+            terminal_io,
         );
         let (overlay, overlay_pane) = terminal(4, PaneGeom::default());
         overlays.add_pane(

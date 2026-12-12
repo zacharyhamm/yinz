@@ -3,7 +3,7 @@ use super::{Output, Tab};
 use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
 use crate::screen::ScreenInstruction;
-use crate::{os_input_output::ServerOsApi, panes::PaneId, plugins::PluginInstruction, ClientId};
+use crate::{panes::PaneId, plugins::PluginInstruction, ClientId};
 use std::sync::Arc;
 use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,

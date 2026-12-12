@@ -795,8 +795,8 @@ fn bulk_focus_events_are_unique_and_only_for_connected_clients() {
     }
     let panes = tab.tiled_panes.drain();
     let tty_stdin = os_api.tty_stdin_bytes.clone();
-    let os_api: Box<dyn ServerOsApi> = os_api;
-    let mut active = ActivePanes::new(&os_api);
+    let terminal_io: std::sync::Arc<dyn TerminalIo> = std::sync::Arc::new(*os_api);
+    let mut active = ActivePanes::new(terminal_io);
     active.insert(first, left, &panes);
     active.insert(second, left, &panes);
     active.insert(absent, right, &panes);

@@ -50,7 +50,7 @@ impl Tab {
                 &mut self.floating_panes,
                 self.pane_frame_style,
                 &mut self.focus_pane_id,
-                self.os_api.as_ref(),
+                self.terminal_io.clone(),
                 &environment,
                 blocking_terminal,
             ),

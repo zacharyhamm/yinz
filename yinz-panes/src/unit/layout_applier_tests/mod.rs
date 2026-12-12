@@ -1,45 +1,35 @@
 use crate::layout_applier::LayoutApplier;
-use crate::os_input_output::AsyncReader;
 use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
 use crate::panes::{FloatingPanes, PaneManagerContext, TabClientSet, TiledPanes};
 use crate::panes::{LinkHandler, PaneId};
 use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
-use crate::{os_input_output::ServerOsApi, thread_bus::ThreadSenders, ClientId};
+use crate::{thread_bus::ThreadSenders, ClientId};
 use insta::assert_snapshot;
-use interprocess::local_socket::Stream as LocalSocketStream;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::path::PathBuf;
 use std::rc::Rc;
-use yinz_bus::os_input_output::{
-    ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
-    TerminalProcesses, TerminalSupervision,
-};
+use std::sync::Arc;
+use yinz_bus::os_input_output::TerminalIo;
 use yinz_runtime::{
     channels::{self, ChannelWithContext, Receiver, SenderWithContext},
     errors::prelude::*,
 };
 use yinz_types::input::options::PaneFrameStyle;
-use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::multiplayer::AttachedClients;
 use yinz_types::pane_size::{Size, SizeInPixels, Viewport};
 use yinz_types::style::{Palette, Style};
 use {
-    yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcReceiverWithContext,
-    yinz_ipc::ipc::ServerToClientMsg, yinz_types::data::ModeInfo,
-    yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction,
+    yinz_types::data::ModeInfo, yinz_types::input::command::RunCommand,
     yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Run,
     yinz_types::input::layout::TiledPaneLayout,
 };
 
-#[derive(Clone)]
+/// The pane layer writes only focus events to a terminal, and these tests write none.
 struct FakeInputOutput {}
-
-impl SupervisorThemeHooks for FakeInputOutput {}
 
 impl TerminalIo for FakeInputOutput {
     fn set_terminal_size_using_terminal_id(
@@ -56,72 +46,6 @@ impl TerminalIo for FakeInputOutput {
         unimplemented!()
     }
     fn tcdrain(&self, _id: TerminalId) -> Result<()> {
-        unimplemented!()
-    }
-}
-
-impl TerminalProcesses for FakeInputOutput {
-    fn spawn_terminal(
-        &self,
-        _file_to_open: TerminalAction,
-        _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
-        _default_editor: Option<PathBuf>,
-    ) -> Result<(TerminalId, Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
-    }
-    fn kill(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-    fn force_kill(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-    fn re_run_command_in_terminal(
-        &self,
-        _terminal_id: TerminalId,
-        _run_command: RunCommand,
-        _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
-    ) -> Result<(Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
-    }
-    fn clear_terminal_id(&self, _terminal_id: TerminalId) -> Result<()> {
-        unimplemented!()
-    }
-    fn send_sigint(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-    fn send_sigcont(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-}
-
-impl TerminalSupervision for FakeInputOutput {}
-
-impl RemotePanes for FakeInputOutput {}
-
-impl ClientTransport for FakeInputOutput {
-    fn send_to_client(&self, _client_id: ClientId, _msg: ServerToClientMsg) -> Result<()> {
-        unimplemented!()
-    }
-    fn new_client(
-        &mut self,
-        _client_id: ClientId,
-        _stream: LocalSocketStream,
-    ) -> Result<IpcReceiverWithContext<ClientToServerMsg>> {
-        unimplemented!()
-    }
-    fn remove_client(&mut self, _client_id: ClientId) -> Result<()> {
-        unimplemented!()
-    }
-}
-
-impl ServerEnvironment for FakeInputOutput {
-    fn load_palette(&self) -> Palette {
-        unimplemented!()
-    }
-    fn get_cwd(&self, _pid: ProcessId) -> Option<PathBuf> {
-        unimplemented!()
-    }
-    fn write_to_file(&mut self, _buf: String, _name: Option<String>) -> Result<()> {
         unimplemented!()
     }
 }
@@ -153,7 +77,7 @@ fn create_layout_applier_fixtures(
     FloatingPanes,
     PaneFrameStyle,
     Option<PaneId>,
-    Box<dyn ServerOsApi>,
+    Arc<dyn TerminalIo>,
     bool,
     bool,
     bool,
@@ -184,7 +108,7 @@ fn create_layout_applier_fixtures(
     let style = Style::default();
     let display_area = Rc::new(Cell::new(size));
 
-    let os_api = Box::new(FakeInputOutput {});
+    let terminal_io: Arc<dyn TerminalIo> = Arc::new(FakeInputOutput {});
 
     // Create TiledPanes
     let connected_clients_set = TabClientSet::new(Some(client_id));
@@ -211,7 +135,7 @@ fn create_layout_applier_fixtures(
         stacked_resize,
         fullscreen_covers_ui.clone(),
         draw_pane_frames,
-        os_api.box_clone(),
+        terminal_io.clone(),
     );
 
     // Create FloatingPanes
@@ -219,7 +143,7 @@ fn create_layout_applier_fixtures(
         manager_context,
         fullscreen_covers_ui,
         draw_pane_frames,
-        os_api.box_clone(),
+        terminal_io.clone(),
     );
 
     let focus_pane_id = None;
@@ -244,7 +168,7 @@ fn create_layout_applier_fixtures(
         floating_panes,
         draw_pane_frames,
         focus_pane_id,
-        os_api,
+        terminal_io,
         debug,
         arrow_fonts,
         styled_underlines,
@@ -272,7 +196,7 @@ fn create_layout_applier_fixtures_with_receivers(
     FloatingPanes,
     PaneFrameStyle,
     Option<PaneId>,
-    Box<dyn ServerOsApi>,
+    Arc<dyn TerminalIo>,
     bool,
     bool,
     bool,
@@ -311,7 +235,7 @@ fn create_layout_applier_fixtures_with_receivers(
     let style = Style::default();
     let display_area = Rc::new(Cell::new(size));
 
-    let os_api = Box::new(FakeInputOutput {});
+    let terminal_io: Arc<dyn TerminalIo> = Arc::new(FakeInputOutput {});
 
     // Create TiledPanes
     let connected_clients_set = TabClientSet::new(Some(client_id));
@@ -338,7 +262,7 @@ fn create_layout_applier_fixtures_with_receivers(
         stacked_resize,
         fullscreen_covers_ui.clone(),
         draw_pane_frames,
-        os_api.box_clone(),
+        terminal_io.clone(),
     );
 
     // Create FloatingPanes
@@ -346,7 +270,7 @@ fn create_layout_applier_fixtures_with_receivers(
         manager_context,
         fullscreen_covers_ui,
         draw_pane_frames,
-        os_api.box_clone(),
+        terminal_io.clone(),
     );
 
     let focus_pane_id = None;
@@ -371,7 +295,7 @@ fn create_layout_applier_fixtures_with_receivers(
         floating_panes,
         draw_pane_frames,
         focus_pane_id,
-        os_api,
+        terminal_io,
         debug,
         arrow_fonts,
         styled_underlines,

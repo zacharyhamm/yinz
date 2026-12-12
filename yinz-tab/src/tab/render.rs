@@ -126,7 +126,7 @@ impl Tab {
             {
                 changed |= *geom != pane.render_geom();
                 if (*cols, *rows) != (pane.get_content_columns(), pane.get_content_rows()) {
-                    resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
+                    resize_pty!(pane, self.senders, self.character_cell_size)
                         .context("failed to resize agent pane")?;
                 }
             }

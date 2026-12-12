@@ -9,7 +9,7 @@ use crate::ui::damage::CellRect;
 use floating_pane_grid::{geom_moved_within, FloatingPaneGrid};
 
 use crate::{
-    os_input_output::ServerOsApi,
+    os_input_output::TerminalIo,
     output::{FloatingPanesStack, Output},
     panes::{ActivePanes, PaneCollection, PaneId, PaneManagerContext},
     plugins::PluginInstruction,
@@ -20,6 +20,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::pane_size::{Dimension, Offset, PaneGeom, Size, Viewport};
@@ -81,7 +82,7 @@ impl FloatingPanes {
         context: PaneManagerContext,
         fullscreen_covers_ui: Rc<Cell<bool>>,
         pane_frame_style: PaneFrameStyle,
-        os_input: Box<dyn ServerOsApi>,
+        terminal_io: Arc<dyn TerminalIo>,
     ) -> Self {
         FloatingPanes {
             panes: BTreeMap::new(),
@@ -90,7 +91,7 @@ impl FloatingPanes {
             width_anchored_panes: HashSet::new(),
             z_indices: vec![],
             show_panes: false,
-            active_panes: ActivePanes::new(&os_input),
+            active_panes: ActivePanes::new(terminal_io),
             pane_being_moved_with_mouse: None,
             window_title: None,
             fullscreen_covers_ui,
@@ -281,13 +282,7 @@ impl FloatingPanes {
             // Layout creation may have notified the plugin before this placement
             // enlarged the pane. Its renderer must receive the final content size,
             // not keep laying out a small frame in the new pane's top-left corner.
-            resize_pty!(
-                pane,
-                os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .non_fatal();
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size).non_fatal();
         }
         self.desired_pane_positions
             .insert(pane_id, pane.position_and_size());
@@ -605,13 +600,8 @@ impl FloatingPanes {
             if no_ui_fullscreen_pane_id == Some(pane.pid()) {
                 pane.invalidate_all_frames();
                 pane.set_content_offset(Offset::default());
-                resize_pty!(
-                    pane,
-                    os_api,
-                    self.context.senders,
-                    self.context.character_cell_size
-                )
-                .with_context(|| err_context(&pane.pid()))?;
+                resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                    .with_context(|| err_context(&pane.pid()))?;
                 continue;
             }
             if regular_fullscreen_pane_id == Some(pane.pid()) {
@@ -628,13 +618,8 @@ impl FloatingPanes {
                     pane.invalidate_all_frames();
                     pane.set_content_offset(Offset::default());
                 }
-                resize_pty!(
-                    pane,
-                    os_api,
-                    self.context.senders,
-                    self.context.character_cell_size
-                )
-                .with_context(|| err_context(&pane.pid()))?;
+                resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                    .with_context(|| err_context(&pane.pid()))?;
                 continue;
             }
             // floating panes should always have a frame unless explicitly set otherwise
@@ -644,13 +629,8 @@ impl FloatingPanes {
             } else {
                 pane.set_content_offset(Offset::default());
             }
-            resize_pty!(
-                pane,
-                os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .with_context(|| err_context(&pane.pid()))?;
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                .with_context(|| err_context(&pane.pid()))?;
         }
         Ok(())
     }
@@ -911,16 +891,11 @@ impl FloatingPanes {
         }
     }
 
-    pub fn resize_pty_all_panes(&mut self, _os_api: &mut Box<dyn ServerOsApi>) -> Result<()> {
+    pub fn resize_pty_all_panes(&mut self) -> Result<()> {
         for pane in self.panes.values_mut() {
             pane.character_cell_size_possibly_changed();
-            resize_pty!(
-                pane,
-                os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .with_context(|| format!("failed to resize PTY in pane {:?}", pane.pid()))?;
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                .with_context(|| format!("failed to resize PTY in pane {:?}", pane.pid()))?;
         }
         Ok(())
     }
@@ -928,7 +903,6 @@ impl FloatingPanes {
     pub fn resize_active_pane(
         &mut self,
         client_id: ClientId,
-        _os_api: &mut Box<dyn ServerOsApi>,
         strategy: &ResizeStrategy,
     ) -> Result<bool> {
         // true => successfully resized
@@ -963,13 +937,8 @@ impl FloatingPanes {
             .with_context(err_context)?;
 
         for pane in self.panes.values_mut() {
-            resize_pty!(
-                pane,
-                os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .with_context(err_context)?;
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                .with_context(err_context)?;
         }
         self.set_force_render();
         Ok(true)
@@ -999,13 +968,8 @@ impl FloatingPanes {
         }
 
         for pane in self.panes.values_mut() {
-            resize_pty!(
-                pane,
-                os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .with_context(err_context)?;
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                .with_context(err_context)?;
         }
         self.set_force_render();
         Ok(())
@@ -1558,13 +1522,7 @@ impl FloatingPanes {
             }
         }
         if let Some(pane) = self.panes.get_mut(&pane_id) {
-            resize_pty!(
-                pane,
-                os_api,
-                self.context.senders,
-                self.context.character_cell_size
-            )
-            .non_fatal();
+            resize_pty!(pane, self.context.senders, self.context.character_cell_size).non_fatal();
         }
         self.fullscreen_pane_id = Some(pane_id);
         self.floating_fullscreen_covers_ui = covers_ui;
@@ -1581,13 +1539,8 @@ impl FloatingPanes {
                 } else {
                     pane.set_content_offset(Offset::default());
                 }
-                resize_pty!(
-                    pane,
-                    os_api,
-                    self.context.senders,
-                    self.context.character_cell_size
-                )
-                .non_fatal();
+                resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                    .non_fatal();
             }
             self.floating_fullscreen_covers_ui = false;
             self.set_force_render();
@@ -1883,7 +1836,7 @@ impl FloatingPanes {
             }
         }
     }
-    pub fn switch_active_pane_with(&mut self, _os_api: &mut Box<dyn ServerOsApi>, pane_id: PaneId) {
+    pub fn switch_active_pane_with(&mut self, pane_id: PaneId) {
         if let Some(active_pane_id) = self.first_active_floating_pane_id() {
             let Some(current_position) = self.panes.get(&active_pane_id) else {
                 log::error!("Can't find current position");
@@ -1904,7 +1857,6 @@ impl FloatingPanes {
             }
             resize_pty!(
                 new_position,
-                os_api,
                 self.context.senders,
                 self.context.character_cell_size
             )
@@ -1921,7 +1873,6 @@ impl FloatingPanes {
             }
             resize_pty!(
                 current_position,
-                os_api,
                 self.context.senders,
                 self.context.character_cell_size
             )

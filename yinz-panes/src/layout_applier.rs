@@ -9,7 +9,7 @@ use crate::pane::{get_next_terminal_position, HoldForCommand, Pane, PluginPaneCo
 use crate::resize_pty;
 
 use crate::{
-    os_input_output::ServerOsApi,
+    os_input_output::TerminalIo,
     panes::kitty_graphics::KittyImageStore,
     panes::sixel::SixelImageStore,
     panes::{FloatingPanes, TiledPanes},
@@ -22,6 +22,7 @@ use crate::{
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use yinz_types::pane_size::{PaneGeom, Size, SizeInPixels, Viewport};
 use yinz_types::style::Style;
 use {
@@ -40,7 +41,7 @@ pub struct LayoutApplier<'a> {
     floating_panes: &'a mut FloatingPanes,
     pane_frame_style: PaneFrameStyle,
     focus_pane_id: &'a mut Option<PaneId>,
-    os_api: Box<dyn ServerOsApi>,
+    terminal_io: Arc<dyn TerminalIo>,
     environment: PaneEnvironment,
     blocking_terminal: Option<(TerminalId, NotificationEnd)>,
 }
@@ -218,7 +219,7 @@ impl<'a> LayoutApplier<'a> {
         floating_panes: &'a mut FloatingPanes,
         pane_frame_style: PaneFrameStyle,
         focus_pane_id: &'a mut Option<PaneId>,
-        os_api: &dyn ServerOsApi,
+        terminal_io: Arc<dyn TerminalIo>,
         environment: &PaneEnvironment,
         blocking_terminal: Option<(TerminalId, NotificationEnd)>,
     ) -> Self {
@@ -232,7 +233,7 @@ impl<'a> LayoutApplier<'a> {
             floating_panes,
             pane_frame_style,
             focus_pane_id,
-            os_api: os_api.box_clone(),
+            terminal_io,
             environment: environment.clone(),
             blocking_terminal,
         }
@@ -418,7 +419,7 @@ impl<'a> LayoutApplier<'a> {
                         .map(|pane| self.geometry_pane(pane))
                         .collect(),
                     client_id,
-                    self.os_api.box_clone(),
+                    self.terminal_io.clone(),
                 )?;
                 tiled.extend(retained);
                 for pane in &mut tiled {
@@ -538,7 +539,7 @@ impl<'a> LayoutApplier<'a> {
             })
             .collect();
         self.tiled_panes
-            .has_room_after_fullscreen(panes, self.os_api.box_clone())
+            .has_room_after_fullscreen(panes, self.terminal_io.clone())
     }
 
     fn geometry_pane(&self, pane: &LayoutPane) -> Box<dyn Pane> {
@@ -790,7 +791,7 @@ impl<'a> LayoutApplier<'a> {
                 positioned,
                 remaining,
                 None,
-                self.os_api.box_clone(),
+                self.terminal_io.clone(),
             )?)
         };
         prepared.place_worker_stacks(workers, self.tiled_panes)?;
@@ -1259,13 +1260,7 @@ impl<'a> LayoutApplier<'a> {
         } else {
             new_pane.set_borderless(false);
         }
-        resize_pty!(
-            new_pane,
-            self.os_api,
-            self.senders,
-            self.environment.character_cell_size
-        )
-        .non_fatal();
+        resize_pty!(new_pane, self.senders, self.environment.character_cell_size).non_fatal();
         self.floating_panes
             .add_pane(PaneId::Plugin(pid), Box::new(new_pane));
         if floating_pane_layout.focus.unwrap_or(false) {
@@ -1318,13 +1313,7 @@ impl<'a> LayoutApplier<'a> {
         if let Some(held_command) = hold_for_command {
             new_pane.hold(None, true, held_command.clone());
         }
-        resize_pty!(
-            new_pane,
-            self.os_api,
-            self.senders,
-            self.environment.character_cell_size
-        )
-        .non_fatal();
+        resize_pty!(new_pane, self.senders, self.environment.character_cell_size).non_fatal();
         self.floating_panes
             .add_pane(PaneId::Terminal(*pid), Box::new(new_pane));
         if floating_pane_layout.focus.unwrap_or(false) {
@@ -1748,7 +1737,7 @@ impl<'a> LayoutApplier<'a> {
         self.floating_panes.resize(new_screen_size);
         // we need to do this explicitly because floating_panes.resize does not do this
         self.floating_panes
-            .resize_pty_all_panes(&mut self.os_api)
+            .resize_pty_all_panes()
             .with_context(err_context)
             .non_fatal();
         self.tiled_panes.resize(new_screen_size).non_fatal();
@@ -2048,7 +2037,7 @@ impl<'a> PaneApplier<'a> {
         if layout.is_expanded_in_stack {
             self.pane_ids_expanded_in_stack.push(pane.pid());
         }
-        let _ = resize_pty!(pane, self.os_api, self.senders, self.character_cell_size);
+        let _ = resize_pty!(pane, self.senders, self.character_cell_size);
         self.tiled_panes
             .add_pane_with_existing_geom(pane.pid(), pane);
     }
@@ -2075,7 +2064,7 @@ impl<'a> PaneApplier<'a> {
         position_and_size: PaneGeom,
     ) {
         pane.set_geom(position_and_size);
-        let _ = resize_pty!(pane, self.os_api, self.senders, self.character_cell_size);
+        let _ = resize_pty!(pane, self.senders, self.character_cell_size);
         self.floating_panes.add_pane(pane.pid(), pane);
     }
 

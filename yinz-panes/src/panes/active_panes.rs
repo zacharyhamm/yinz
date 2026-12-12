@@ -1,7 +1,8 @@
 use crate::pane::Pane;
 
-use crate::{os_input_output::ServerOsApi, panes::PaneId, ClientId};
+use crate::{os_input_output::TerminalIo, panes::PaneId, ClientId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Somewhere a `PaneId` can be resolved to a pane, so that focus bookkeeping does not care how the
 /// collection that owns the pane chooses to store it.
@@ -25,7 +26,8 @@ impl PaneLookup for BTreeMap<PaneId, Box<dyn Pane>> {
 pub struct ActivePanes {
     active_panes: HashMap<ClientId, PaneId>,
     last_panes: HashMap<ClientId, PaneId>,
-    os_api: Box<dyn ServerOsApi>,
+    /// Where a terminal pane's focus and unfocus events are written.
+    terminal_io: Arc<dyn TerminalIo>,
 }
 
 impl std::fmt::Debug for ActivePanes {
@@ -35,13 +37,11 @@ impl std::fmt::Debug for ActivePanes {
 }
 
 impl ActivePanes {
-    #[allow(clippy::borrowed_box)]
-    pub fn new(os_api: &Box<dyn ServerOsApi>) -> Self {
-        let os_api = os_api.clone();
+    pub fn new(terminal_io: Arc<dyn TerminalIo>) -> Self {
         ActivePanes {
             active_panes: HashMap::new(),
             last_panes: HashMap::new(),
-            os_api,
+            terminal_io,
         }
     }
     pub fn get(&self, client_id: &ClientId) -> Option<&PaneId> {
@@ -137,7 +137,7 @@ impl ActivePanes {
                 .and_then(|p| p.terminal()?.unfocus_event())
         {
             let _ = self
-                .os_api
+                .terminal_io
                 .write_to_tty_stdin(terminal_id, focus_event.as_bytes());
         }
     }
@@ -148,7 +148,7 @@ impl ActivePanes {
                 .and_then(|p| p.terminal()?.focus_event())
         {
             let _ = self
-                .os_api
+                .terminal_io
                 .write_to_tty_stdin(terminal_id, focus_event.as_bytes());
         }
     }

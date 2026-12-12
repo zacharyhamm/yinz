@@ -192,13 +192,8 @@ impl Tab {
             })
         {
             if self.pids_waiting_resize.remove(&pid) {
-                resize_pty!(
-                    terminal_output,
-                    self.os_api,
-                    self.senders,
-                    self.character_cell_size
-                )
-                .with_context(err_context)?;
+                resize_pty!(terminal_output, self.senders, self.character_cell_size)
+                    .with_context(err_context)?;
             }
             let Some(terminal_output) = terminal_output.terminal_mut() else {
                 return Ok(());

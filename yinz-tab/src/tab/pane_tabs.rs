@@ -741,7 +741,7 @@ impl Tab {
                 pane.set_pane_tabs_views(views.clone());
             }
             if let Some(pane) = self.get_pane_with_id(member) {
-                resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
+                resize_pty!(pane, self.senders, self.character_cell_size)
                     .context("failed to resize pane tab")?;
                 if let PaneId::Plugin(plugin) = member {
                     let effective_visibility = visible

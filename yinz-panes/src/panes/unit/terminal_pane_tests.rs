@@ -1520,7 +1520,7 @@ fn resize_pty_clamps_dimensions_without_wrapping() {
         // Exercise PTY serialization without allocating a grid at these synthetic sizes.
         pane.geom = geom_at(0, 0, cols, rows);
         let cell = RefCell::new(cell.map(|(width, height)| SizeInPixels { width, height }));
-        crate::resize_pty!(pane, (), senders, cell).unwrap();
+        crate::resize_pty!(pane, senders, cell).unwrap();
         let (instruction, _) = rx.try_recv().unwrap();
         let PtyWriteInstruction::ResizePty(id, cols, rows, width, height) = instruction else {
             panic!("unexpected instruction: {instruction:?}");

@@ -347,8 +347,7 @@ fn centered_agent_floating_swaps_preserve_position_anchors() {
                     1 => tab.floating_panes.move_pane(true, ids[0]),
                     _ => {
                         tab.floating_panes.focus_pane(ids[0], client);
-                        tab.floating_panes
-                            .switch_active_pane_with(&mut tab.os_api, ids[1]);
+                        tab.floating_panes.switch_active_pane_with(ids[1]);
                     },
                 }
                 for cols in [None, None, Some(250), Some(400)] {

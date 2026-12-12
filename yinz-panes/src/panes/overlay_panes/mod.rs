@@ -3,6 +3,7 @@
 
 use crate::ui::pane_boundaries_frame::OpeningRipple;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use yinz_runtime::errors::prelude::*;
@@ -23,7 +24,7 @@ use crate::pane::{pane_info_for_pane, Pane};
 use crate::resize_pty;
 use crate::ui::damage::CellRect;
 use crate::{
-    os_input_output::ServerOsApi,
+    os_input_output::TerminalIo,
     output::Output,
     panes::floating_panes::floating_pane_grid::{
         geom_moved_within, geom_resized_within, half_size_middle_geom,
@@ -211,11 +212,11 @@ impl PaneCollection for OverlayPanes {
 #[allow(clippy::borrowed_box)]
 #[allow(clippy::too_many_arguments)]
 impl OverlayPanes {
-    pub fn new(context: PaneManagerContext, os_input: Box<dyn ServerOsApi>) -> Self {
+    pub fn new(context: PaneManagerContext, terminal_io: Arc<dyn TerminalIo>) -> Self {
         OverlayPanes {
             panes: BTreeMap::new(),
             z_indices: vec![],
-            active_panes: ActivePanes::new(&os_input),
+            active_panes: ActivePanes::new(terminal_io),
             context,
             window_title: None,
             pane_being_moved_with_mouse: None,
@@ -1683,7 +1684,7 @@ impl OverlayPanes {
                 continue;
             }
             pane.character_cell_size_possibly_changed();
-            resize_pty!(pane, os_api, senders, character_cell_size)
+            resize_pty!(pane, senders, character_cell_size)
                 .with_context(|| format!("failed to resize PTY in overlay {:?}", pane.pid()))?;
         }
         Ok(())
@@ -1731,13 +1732,9 @@ impl OverlayPanes {
                 pane.invalidate_all_frames();
                 let current = pane.current_geom();
                 if current.cols.as_usize() > 0 && current.rows.as_usize() > 0 {
-                    let result = resize_pty!(
-                        pane,
-                        os_api,
-                        self.context.senders,
-                        self.context.character_cell_size
-                    )
-                    .context("failed to resize overlay child");
+                    let result =
+                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                            .context("failed to resize overlay child");
                     sent = sent.and(result);
                 }
             }

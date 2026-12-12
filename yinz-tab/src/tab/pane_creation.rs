@@ -736,7 +736,7 @@ impl Tab {
                 half_size_middle_geom(&self.viewport.get(), 0)
             };
             pane.set_geom(geom);
-            resize_pty!(pane, self.os_api, self.senders, self.character_cell_size).non_fatal();
+            resize_pty!(pane, self.senders, self.character_cell_size).non_fatal();
             if show_pane {
                 self.tiled_panes.add_pane_with_existing_geom(pane_id, pane);
                 self.tiled_panes.focus_pane(pane_id, client_id);
@@ -794,13 +794,7 @@ impl Tab {
         new_pane.set_active_at(Instant::now());
         new_pane.set_geom(new_pane_geom);
         new_pane.set_content_offset(Offset::frame(1));
-        resize_pty!(
-            new_pane,
-            self.os_api,
-            self.senders,
-            self.character_cell_size
-        )
-        .with_context(err_context)?;
+        resize_pty!(new_pane, self.senders, self.character_cell_size).with_context(err_context)?;
         self.park_pane(new_pane);
         Ok(())
     }
@@ -1043,12 +1037,7 @@ impl Tab {
                 self.get_active_pane(client_id)
                     .with_context(|| format!("no active pane found for client {client_id}"))
                     .and_then(|current_active_pane| {
-                        resize_pty!(
-                            current_active_pane,
-                            self.os_api,
-                            self.senders,
-                            self.character_cell_size
-                        )
+                        resize_pty!(current_active_pane, self.senders, self.character_cell_size)
                     })
                     .with_context(err_context)
                     .non_fatal();
@@ -1093,13 +1082,8 @@ impl Tab {
                 };
                 match replaced_pane {
                     Some(replaced_pane) => {
-                        resize_pty!(
-                            replaced_pane,
-                            self.os_api,
-                            self.senders,
-                            self.character_cell_size
-                        )
-                        .non_fatal();
+                        resize_pty!(replaced_pane, self.senders, self.character_cell_size)
+                            .non_fatal();
                         self.track_stack_list_member_id_swap(
                             pane_id_to_replace,
                             PaneId::Terminal(pid),
@@ -1200,12 +1184,8 @@ impl Tab {
                 } else {
                     match replaced_pane {
                         Some(replaced_pane) => {
-                            let _ = resize_pty!(
-                                replaced_pane,
-                                self.os_api,
-                                self.senders,
-                                self.character_cell_size
-                            );
+                            let _ =
+                                resize_pty!(replaced_pane, self.senders, self.character_cell_size);
                             let is_scrollback_editor = false;
                             self.suppress_pane_behind(
                                 replaced_pane,
@@ -1278,12 +1258,8 @@ impl Tab {
                 } else {
                     match replaced_pane {
                         Some(replaced_pane) => {
-                            let _ = resize_pty!(
-                                replaced_pane,
-                                self.os_api,
-                                self.senders,
-                                self.character_cell_size
-                            );
+                            let _ =
+                                resize_pty!(replaced_pane, self.senders, self.character_cell_size);
                             let is_scrollback_editor = false;
                             self.suppress_pane_behind(
                                 replaced_pane,

@@ -703,8 +703,7 @@ impl Tab {
                 }
                 if pane.get_content_offset() != offset {
                     pane.set_content_offset(offset);
-                    resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
-                        .non_fatal();
+                    resize_pty!(pane, self.senders, self.character_cell_size).non_fatal();
                 }
             }
         }
@@ -745,9 +744,8 @@ impl Tab {
                     pane.set_content_offset(visible_offset);
                     // Visit every member before reporting, so one failed send does not
                     // leave later members unsized.
-                    let resized =
-                        resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
-                            .with_context(|| format!("resize hidden stack list member {member:?}"));
+                    let resized = resize_pty!(pane, self.senders, self.character_cell_size)
+                        .with_context(|| format!("resize hidden stack list member {member:?}"));
                     result = result.and(resized);
                 }
             }

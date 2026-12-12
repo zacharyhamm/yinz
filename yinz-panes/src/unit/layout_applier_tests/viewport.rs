@@ -32,7 +32,7 @@ fn viewport_after_applying_layout_with_plugins(
         mut floating_panes,
         draw_pane_frames,
         mut focus_pane_id,
-        os_api,
+        terminal_io,
         debug,
         arrow_fonts,
         styled_underlines,
@@ -49,7 +49,7 @@ fn viewport_after_applying_layout_with_plugins(
         &mut floating_panes,
         draw_pane_frames,
         &mut focus_pane_id,
-        os_api.as_ref(),
+        terminal_io.clone(),
         &PaneEnvironment {
             link_handler: link_handler.clone(),
             character_cell_size: character_cell_size.clone(),

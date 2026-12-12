@@ -73,7 +73,7 @@ use yinz_panes::pane::{pane_info_for_pane, TerminalPaneOps};
 use yinz_panes::resize_pty;
 
 use self::clipboard::ClipboardProvider;
-use crate::os_input_output::ServerOsApi;
+use crate::os_input_output::{ServerOsApi, TerminalIo};
 use crate::output::Output;
 use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::kitty_graphics::KittyImageStore;
@@ -104,6 +104,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::str;
+use std::sync::Arc;
 use std::time::Instant;
 use yinz_types::data::Event;
 use yinz_types::data::InputMode;
@@ -446,7 +447,11 @@ pub struct Tab {
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
     kitty_image_store: Rc<RefCell<KittyImageStore>>,
+    /// The tab supervises terminals, writes dumps, writes to terminals and talks to clients
+    /// through the whole backend.
     os_api: Box<dyn ServerOsApi>,
+    /// The one capability the pane layer uses: writing focus events to a terminal.
+    terminal_io: Arc<dyn TerminalIo>,
     senders: ThreadSenders,
     synchronize_is_active: bool,
     should_clear_display_before_rendering: bool,
@@ -653,6 +658,7 @@ impl Tab {
             .into_iter()
             .collect();
         let fullscreen_covers_ui = Rc::new(Cell::new(false));
+        let terminal_io: Arc<dyn TerminalIo> = Arc::<dyn ServerOsApi>::from(os_api.box_clone());
 
         let manager_context = PaneManagerContext {
             display_area: display_area.clone(),
@@ -671,15 +677,15 @@ impl Tab {
             stacked_resize.clone(),
             fullscreen_covers_ui.clone(),
             pane_frame_style,
-            os_api.clone(),
+            terminal_io.clone(),
         );
         let floating_panes = FloatingPanes::new(
             manager_context.clone(),
             fullscreen_covers_ui.clone(),
             pane_frame_style,
-            os_api.clone(),
+            terminal_io.clone(),
         );
-        let overlay_panes = OverlayPanes::new(manager_context, os_api.clone());
+        let overlay_panes = OverlayPanes::new(manager_context, terminal_io.clone());
 
         let clipboard_provider = match copy_options.command {
             Some(command) => {
@@ -721,6 +727,7 @@ impl Tab {
             kitty_image_store,
             synchronize_is_active: false,
             os_api,
+            terminal_io,
             senders,
             should_clear_display_before_rendering: false,
             client_repaints: HashMap::new(),
@@ -832,14 +839,8 @@ impl Tab {
         {
             return Ok(());
         }
-        resize_pty!(
-            pane,
-            self.os_api,
-            self.senders,
-            self.character_cell_size,
-            RedrawPty
-        )
-        .context("request pane redraw at current size")
+        resize_pty!(pane, self.senders, self.character_cell_size, RedrawPty)
+            .context("request pane redraw at current size")
     }
 
     pub fn apply_buffered_instructions(&mut self) -> Result<()> {
@@ -2858,15 +2859,14 @@ impl Tab {
             .resize_pty_all_panes()
             .with_context(err_context)?;
         self.floating_panes
-            .resize_pty_all_panes(&mut self.os_api)
+            .resize_pty_all_panes()
             .with_context(err_context)?;
         self.overlay_panes
             .resize_pty_all_panes()
             .with_context(err_context)?;
         for pane in self.suppressed_panes.values_mut().map(|s| &mut s.pane) {
             pane.character_cell_size_possibly_changed();
-            resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
-                .with_context(err_context)?;
+            resize_pty!(pane, self.senders, self.character_cell_size).with_context(err_context)?;
         }
         Ok(())
     }
@@ -2912,7 +2912,7 @@ impl Tab {
         // restored whatever happens here, and the caller retries the sends
         let floating_ptys = self
             .floating_panes
-            .resize_pty_all_panes(&mut self.os_api)
+            .resize_pty_all_panes()
             .with_context(err_context);
         let tiled_ptys = self
             .tiled_panes

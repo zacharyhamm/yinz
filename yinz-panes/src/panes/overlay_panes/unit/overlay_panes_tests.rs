@@ -1,37 +1,22 @@
 use super::*;
-use crate::os_input_output::AsyncReader;
 use crate::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 use crate::panes::PaneEnvironment;
 use crate::panes::PaneUpdate;
 use crate::panes::{LinkHandler, PaneId, TabClientsView, TerminalPane};
 use crate::thread_bus::ThreadSenders;
 use crate::PtyWriteInstruction;
-use interprocess::local_socket::Stream as LocalSocketStream;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
-use yinz_bus::os_input_output::{
-    ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
-    TerminalProcesses, TerminalSupervision,
-};
+use yinz_bus::os_input_output::TerminalIo;
 use yinz_runtime::channels::{unbounded, Receiver, SenderWithContext};
 use yinz_types::data::ModeInfo;
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::geometry::{Direction, Resize};
-use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::TerminalId;
-use yinz_types::style::Palette;
 use yinz_types::style::Style;
-use {
-    yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::IpcReceiverWithContext,
-    yinz_ipc::ipc::ServerToClientMsg,
-};
-use {yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction};
 
-#[derive(Clone)]
+/// The pane layer writes only focus events to a terminal, and these tests write none.
 struct FakeInputOutput {}
-
-impl SupervisorThemeHooks for FakeInputOutput {}
 
 impl TerminalIo for FakeInputOutput {
     fn set_terminal_size_using_terminal_id(
@@ -48,72 +33,6 @@ impl TerminalIo for FakeInputOutput {
         unimplemented!()
     }
     fn tcdrain(&self, _id: TerminalId) -> Result<()> {
-        unimplemented!()
-    }
-}
-
-impl TerminalProcesses for FakeInputOutput {
-    fn spawn_terminal(
-        &self,
-        _file_to_open: TerminalAction,
-        _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
-        _default_editor: Option<PathBuf>,
-    ) -> Result<(TerminalId, Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
-    }
-    fn kill(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-    fn force_kill(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-    fn re_run_command_in_terminal(
-        &self,
-        _terminal_id: TerminalId,
-        _run_command: RunCommand,
-        _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
-    ) -> Result<(Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
-    }
-    fn clear_terminal_id(&self, _terminal_id: TerminalId) -> Result<()> {
-        unimplemented!()
-    }
-    fn send_sigint(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-    fn send_sigcont(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
-    }
-}
-
-impl TerminalSupervision for FakeInputOutput {}
-
-impl RemotePanes for FakeInputOutput {}
-
-impl ClientTransport for FakeInputOutput {
-    fn send_to_client(&self, _client_id: ClientId, _msg: ServerToClientMsg) -> Result<()> {
-        unimplemented!()
-    }
-    fn new_client(
-        &mut self,
-        _client_id: ClientId,
-        _stream: LocalSocketStream,
-    ) -> Result<IpcReceiverWithContext<ClientToServerMsg>> {
-        unimplemented!()
-    }
-    fn remove_client(&mut self, _client_id: ClientId) -> Result<()> {
-        unimplemented!()
-    }
-}
-
-impl ServerEnvironment for FakeInputOutput {
-    fn load_palette(&self) -> Palette {
-        unimplemented!()
-    }
-    fn get_cwd(&self, _pid: ProcessId) -> Option<PathBuf> {
-        unimplemented!()
-    }
-    fn write_to_file(&mut self, _buf: String, _name: Option<String>) -> Result<()> {
         unimplemented!()
     }
 }
@@ -205,7 +124,7 @@ fn overlay_panes_with(
             senders: ThreadSenders::sink(),
             dimmed_clients: HashSet::new(),
         },
-        Box::new(FakeInputOutput {}),
+        Arc::new(FakeInputOutput {}),
     );
     (panes, display_area)
 }
