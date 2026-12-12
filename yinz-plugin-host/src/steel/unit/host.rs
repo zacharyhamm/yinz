@@ -651,7 +651,25 @@ fn session_repl_imports_from_retained_builtin_generation() {
     }
     let import = r#"(require "./unseen.scm") (+ initial unseen remembered)"#;
     let replacement = r#"(require "./replacement.scm") replacement"#;
-    let identity = |path| json!([format!("\"{}\"", url::Url::from_file_path(path).unwrap())]);
+    let resolve_replacement = r#"(yinz-plugin-resolve "./replacement.scm")"#;
+    let identity =
+        |path: &Path| json!([format!("\"{}\"", url::Url::from_file_path(path).unwrap())]);
+    // The resolver holds its own source identity. Check it against the same
+    // generation as imports, including a target only the replacement has.
+    let check_retained = |replies: &ReplReplies, plugin: &mut SteelPlugin, entry: &Path| {
+        assert_eq!(
+            repl_eval(replies, plugin, "(yinz-plugin-location)")["values"],
+            identity(entry)
+        );
+        assert_eq!(
+            repl_eval(replies, plugin, r#"(yinz-plugin-resolve "./unseen.scm")"#)["values"],
+            identity(&entry.with_file_name("unseen.scm"))
+        );
+        assert!(repl_eval(replies, plugin, resolve_replacement)["error"]
+            .as_str()
+            .unwrap()
+            .contains("pinned plugin target is unavailable"));
+    };
     assert!(
         repl_eval(&running_replies, &mut running, replacement)["error"]
             .as_str()
@@ -662,10 +680,7 @@ fn session_repl_imports_from_retained_builtin_generation() {
         repl_eval(&running_replies, &mut running, import)["values"],
         json!(["42"])
     );
-    assert_eq!(
-        repl_eval(&running_replies, &mut running, "(yinz-plugin-location)")["values"],
-        identity(tree.join("repl.scm"))
-    );
+    check_retained(&running_replies, &mut running, &tree.join("repl.scm"));
     let retained = builtin_path(&data, "repl").unwrap().canonicalize().unwrap();
     assert_ne!(retained, tree.join("repl.scm"));
     let (mut late, late_replies) = session_repl(Some(&data));
@@ -674,10 +689,7 @@ fn session_repl_imports_from_retained_builtin_generation() {
         repl_eval(&late_replies, &mut late, import)["values"],
         json!(["42"])
     );
-    assert_eq!(
-        repl_eval(&late_replies, &mut late, "(yinz-plugin-location)")["values"],
-        identity(retained)
-    );
+    check_retained(&late_replies, &mut late, &retained);
     assert!(repl_eval(&late_replies, &mut late, replacement)["error"].is_string());
     late.dispose_with_cleanup(true);
     running.dispose_with_cleanup(true);
@@ -689,6 +701,10 @@ fn session_repl_imports_from_retained_builtin_generation() {
     assert_eq!(
         repl_eval(&fresh_replies, &mut fresh, import)["values"],
         json!(["202"])
+    );
+    assert_eq!(
+        repl_eval(&fresh_replies, &mut fresh, resolve_replacement)["values"],
+        identity(&tree.join("replacement.scm"))
     );
     assert_eq!(
         repl_eval(&fresh_replies, &mut fresh, replacement)["values"],
