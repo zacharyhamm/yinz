@@ -1377,13 +1377,17 @@ the public work limit. The strict ordinary link checks also require both
 negative controls, including inside the Linux procfs mask.
 
 ```sh
-set -- dangling missing_suffix routes replay_presence closing_loss conflicts cutoffs views
-if [ "$(uname -s)" = Linux ]; then
-    set -- "$@" linux_unavailable linux_unexpected_owner linux_repeat_fallback linux_limit
-fi
-for case_name do
-    env YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo x test -- -p yinz-config --lib -E "test(/^plugin_manifest::path_tests::ordinary_absence_${case_name}$/)" --no-tests fail --no-capture || exit 1
-done
+(
+    set -- dangling missing_suffix routes replay_presence closing_loss conflicts cutoffs views
+    if [ "$(uname -s)" = Linux ]; then
+        set -- "$@" linux_unavailable linux_unexpected_owner linux_repeat_fallback linux_limit
+    fi
+    for case_name do
+        env YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo x test -- -p yinz-config --lib \
+            -E "test(/^plugin_manifest::path_tests::ordinary_absence_${case_name}$/)" \
+            --no-tests fail --no-capture || exit "$?"
+    done
+)
 ```
 
 The independent Linux attachment check also requires mount evidence.
