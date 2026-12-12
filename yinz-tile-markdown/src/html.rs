@@ -1,5 +1,5 @@
 //! HTML for untrusted Markdown. Raw markup is text; images never fetch resources.
-use std::fmt;
+use std::{fmt, iter::Peekable};
 
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{
@@ -143,12 +143,114 @@ fn push_file_link(output: &mut String, path: &str) {
     output.push_str("\">");
 }
 
-fn linked_chat_text(text: &str) -> Option<String> {
+/// Whether a link destination is an absolute web URL, which chat opens in a new tab.
+fn absolute_web_url(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// Open an anchor for a link that `safe_link` accepted. Chat sends absolute web
+/// URLs to a new tab so following one never replaces the app.
+fn push_link_open(output: &mut String, href: &str, title: Option<&str>, new_tab: bool) {
+    output.push_str("<a href=\"");
+    escape(output, href);
+    output.push('"');
+    if new_tab {
+        output.push_str(" target=\"_blank\"");
+    }
+    output.push_str(" rel=\"noopener noreferrer\"");
+    if let Some(title) = title {
+        output.push_str(" title=\"");
+        escape(output, title);
+        output.push('"');
+    }
+    output.push('>');
+}
+
+/// A bare web URL at the start of `text`, as GFM's extended autolinks see it:
+/// its byte length and its href. `www.` URLs get an `https://` href.
+fn chat_web_url(text: &str) -> Option<(usize, String)> {
+    let has_prefix = |prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    let (host_start, www) = if has_prefix("https://") {
+        (8, false)
+    } else if has_prefix("http://") {
+        (7, false)
+    } else if has_prefix("www.") {
+        (4, true)
+    } else {
+        return None;
+    };
+    let mut end = text
+        .find(|c: char| c.is_whitespace() || c == '<')
+        .unwrap_or(text.len());
+    // Counted once so trimming a long run of closers stays linear.
+    let count = |c: char| text[..end].matches(c).count();
+    let mut brackets = [
+        ('(', ')', count('('), count(')')),
+        ('[', ']', count('['), count(']')),
+        ('{', '}', count('{'), count('}')),
+    ];
+    // Trailing punctuation ends the sentence, not the URL. A closing bracket
+    // belongs to the URL only while it balances one opened inside it, as in
+    // `https://en.wikipedia.org/wiki/Foo_(bar)`.
+    while let Some(last) = text[..end].chars().next_back() {
+        let trim = match last {
+            '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' => true,
+            _ => match brackets.iter_mut().find(|(_, close, _, _)| *close == last) {
+                Some((_, _, opened, closed)) if *closed > *opened => {
+                    *closed -= 1;
+                    true
+                },
+                _ => false,
+            },
+        };
+        if !trim {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    let url = &text[..end];
+    if !url
+        .get(host_start..)
+        .is_some_and(|host| host.starts_with(char::is_alphanumeric))
+    {
+        return None;
+    }
+    let href = if www {
+        format!("https://{url}")
+    } else {
+        url.to_owned()
+    };
+    safe_link(&href).then_some((end, href))
+}
+
+/// `split_word` reports inline markup right after `text`, which continues its
+/// last word, as `__init__` does inside `https://x.org/pkg/__init__.py`.
+fn linked_chat_text(text: &str, split_word: bool) -> Option<String> {
     let mut output = String::new();
     let mut offset = 0;
     let mut written = 0;
     for word in text.split_inclusive(char::is_whitespace) {
         let trimmed = word.trim_start_matches(['(', '[', '{', '"', '\'']);
+        if let Some((len, href)) = chat_web_url(trimmed) {
+            let start = offset + word.len() - trimmed.len();
+            offset += word.len();
+            // The URL continues past this text, so linking this part would
+            // point at the wrong page. Leave the whole word as text.
+            if split_word && offset == text.len() && !word.ends_with(char::is_whitespace) {
+                continue;
+            }
+            escape(&mut output, &text[written..start]);
+            push_link_open(&mut output, &href, None, true);
+            escape(&mut output, &trimmed[..len]);
+            output.push_str("</a>");
+            written = start + len;
+            continue;
+        }
         let token = trimmed.trim_end_matches(|c: char| {
             c.is_whitespace()
                 || matches!(
@@ -483,8 +585,8 @@ fn table_html_within_budget(source: &str, max_bytes: usize) -> bool {
     block_aware_table_html_within_budget(source, budget)
 }
 
-struct SafeEvents<I> {
-    inner: I,
+struct SafeEvents<I: Iterator> {
+    inner: Peekable<I>,
     image_depth: usize,
     links: Vec<bool>,
     tables: Vec<TableState>,
@@ -492,10 +594,10 @@ struct SafeEvents<I> {
     code_block: bool,
 }
 
-impl<I> SafeEvents<I> {
+impl<I: Iterator> SafeEvents<I> {
     fn new(inner: I, chat: bool) -> Self {
         Self {
-            inner,
+            inner: inner.peekable(),
             image_depth: 0,
             links: Vec::new(),
             tables: Vec::new(),
@@ -509,7 +611,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
     type Item = Event<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for event in self.inner.by_ref() {
+        while let Some(event) = self.inner.next() {
             if self.image_depth > 0 {
                 match event {
                     Event::Start(Tag::Image { .. }) => self.image_depth += 1,
@@ -542,11 +644,9 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     let safe = safe_link(&dest_url);
                     self.links.push(safe);
                     if safe {
-                        let mut opening = String::from("<a href=\"");
-                        escape(&mut opening, &dest_url);
-                        opening.push_str("\" rel=\"noopener noreferrer\" title=\"");
-                        escape(&mut opening, &title);
-                        opening.push_str("\">");
+                        let mut opening = String::new();
+                        let new_tab = self.chat && absolute_web_url(&dest_url);
+                        push_link_open(&mut opening, &dest_url, Some(&title), new_tab);
                         return Some(Event::InlineHtml(CowStr::from(opening)));
                     }
                 },
@@ -564,6 +664,16 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     return Some(event);
                 },
                 Event::Code(ref text) if self.chat && self.links.is_empty() => {
+                    if let Some((len, href)) = chat_web_url(text)
+                        && len == text.len()
+                    {
+                        let mut output = String::new();
+                        push_link_open(&mut output, &href, None, true);
+                        output.push_str("<code>");
+                        escape(&mut output, text);
+                        output.push_str("</code></a>");
+                        return Some(Event::InlineHtml(output.into()));
+                    }
                     if let Some(path) = chat_inline_file_path(text) {
                         let mut output = String::new();
                         push_file_link(&mut output, &path);
@@ -575,7 +685,19 @@ impl<'a, I: Iterator<Item = Event<'a>>> Iterator for SafeEvents<I> {
                     return Some(event);
                 },
                 Event::Text(ref text) if self.chat && self.links.is_empty() && !self.code_block => {
-                    if let Some(output) = linked_chat_text(text) {
+                    let split_word = matches!(
+                        self.inner.peek(),
+                        Some(
+                            Event::Start(
+                                Tag::Emphasis
+                                    | Tag::Strong
+                                    | Tag::Strikethrough
+                                    | Tag::Link { .. }
+                                    | Tag::Image { .. }
+                            ) | Event::Code(_)
+                        )
+                    );
+                    if let Some(output) = linked_chat_text(text, split_word) {
                         return Some(Event::InlineHtml(output.into()));
                     }
                     return Some(event);

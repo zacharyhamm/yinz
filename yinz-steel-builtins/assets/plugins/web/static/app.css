@@ -493,7 +493,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .details-nav { display: flex; flex-wrap: wrap; gap: 8px; }
 .reader { display: grid; gap: 8px; min-width: 0; }
 .reader-header { font-weight: 600; }
-.reader-body { min-width: 0; }
+.reader-body { min-width: 0; overflow-wrap: anywhere; }
 .reader-body pre { background: var(--surface-2); padding: 8px; overflow-x: auto; }
 
 /* Composer: thumb zone, safe-area padding, 16 px text so iOS does not zoom. */

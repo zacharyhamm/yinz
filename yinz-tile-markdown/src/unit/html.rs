@@ -84,6 +84,158 @@ See docs/intro.md, `src/main.rs:12:3`, `docs/draft#2.md#L7`, [guide](docs/guide%
     assert!(render_chat_bounded(source, 30).is_none());
 }
 
+fn web_link(href: &str, text: &str) -> String {
+    format!(r#"<a href="{href}" target="_blank" rel="noopener noreferrer">{text}</a>"#)
+}
+
+#[test]
+fn chat_links_bare_web_urls_in_new_tabs() {
+    for (source, expected) in [
+        (
+            "See https://example.org/pull/12 now",
+            format!(
+                "<p>See {} now</p>\n",
+                web_link("https://example.org/pull/12", "https://example.org/pull/12")
+            ),
+        ),
+        (
+            "HTTP://Example.org/a. Then www.example.org/page.html, done",
+            format!(
+                "<p>{}. Then {}, done</p>\n",
+                web_link("HTTP://Example.org/a", "HTTP://Example.org/a"),
+                web_link("https://www.example.org/page.html", "www.example.org/page.html")
+            ),
+        ),
+        (
+            "(see https://x.org/a) and https://en.wikipedia.org/wiki/Foo_(bar)!",
+            format!(
+                "<p>(see {}) and {}!</p>\n",
+                web_link("https://x.org/a", "https://x.org/a"),
+                web_link(
+                    "https://en.wikipedia.org/wiki/Foo_(bar)",
+                    "https://en.wikipedia.org/wiki/Foo_(bar)"
+                )
+            ),
+        ),
+        (
+            "\"https://x.org/?q=1&r=2\" and [https://x.org/b]",
+            format!(
+                "<p>&quot;{}&quot; and [{}]</p>\n",
+                web_link("https://x.org/?q=1&amp;r=2", "https://x.org/?q=1&amp;r=2"),
+                web_link("https://x.org/b", "https://x.org/b")
+            ),
+        ),
+        (
+            "Read https://x.org/readme.md and docs/guide.md:3.",
+            format!(
+                "<p>Read {} and <a href=\"#\" data-file-path=\"docs/guide.md\">docs/guide.md:3</a>.</p>\n",
+                web_link("https://x.org/readme.md", "https://x.org/readme.md")
+            ),
+        ),
+        (
+            "`https://x.org/code` but not `see https://x.org`",
+            format!(
+                "<p>{} but not <code>see https://x.org</code></p>\n",
+                web_link("https://x.org/code", "<code>https://x.org/code</code>")
+            ),
+        ),
+    ] {
+        assert_eq!(render_chat_bounded(source, 4096).unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn chat_links_web_urls_in_every_text_block() {
+    let source = "\
+# Docs at https://x.org/h
+
+- item https://x.org/li
+
+| Link |
+| --- |
+| https://x.org/td |
+
+```text
+https://x.org/fenced
+```";
+    let rendered = render_chat_bounded(source, 4096).unwrap();
+    for path in ["h", "li", "td"] {
+        let url = format!("https://x.org/{path}");
+        assert!(rendered.contains(&web_link(&url, &url)), "{rendered}");
+    }
+    assert!(rendered.contains("<code class=\"language-text\">https://x.org/fenced\n</code>"));
+    assert_eq!(rendered.matches("<a ").count(), 3, "{rendered}");
+}
+
+#[test]
+fn chat_refuses_incomplete_or_unsafe_web_urls() {
+    for source in [
+        "https:// alone",
+        "www. alone",
+        "https://.x.org",
+        "http://)",
+        "javascript:alert(1)",
+        "xhttps://x.org",
+        "nothttps://x.org",
+        "awww.x.org",
+    ] {
+        let rendered = render_chat_bounded(source, 4096).unwrap();
+        assert!(!rendered.contains("<a "), "{source}: {rendered}");
+    }
+    // A long run of closers trims in linear time and leaves only the URL linked.
+    let closers = format!("https://x.org/a{}", ")".repeat(100_000));
+    let rendered = render_chat_bounded(&closers, 1 << 20).unwrap();
+    assert!(rendered.starts_with(&format!(
+        "<p>{})",
+        web_link("https://x.org/a", "https://x.org/a")
+    )));
+}
+
+#[test]
+fn chat_leaves_web_urls_split_by_inline_markup_unlinked() {
+    for source in [
+        "See https://github.com/o/r/blob/main/pkg/__init__.py now",
+        "https://x.org/search?q=a*b*",
+        "www.x.org/a.`b`",
+        "https://x.org/a[b](c)",
+        "https://x.org/a![b](c)",
+    ] {
+        let rendered = render_chat_bounded(source, 4096).unwrap();
+        assert!(!rendered.contains("target="), "{source}: {rendered}");
+    }
+    // Markup after whitespace or after the URL's emphasis leaves the URL whole.
+    assert_eq!(
+        render_chat_bounded("https://x.org/a *b* and *see https://x.org/c*", 4096).unwrap(),
+        format!(
+            "<p>{} <em>b</em> and <em>see {}</em></p>\n",
+            web_link("https://x.org/a", "https://x.org/a"),
+            web_link("https://x.org/c", "https://x.org/c")
+        )
+    );
+}
+
+#[test]
+fn chat_opens_absolute_markdown_links_in_new_tabs() {
+    let source = "[web](https://x.org \"Title\") <https://x.org/auto> [help](/help) \
+                  [https://x.org/inner](https://x.org/outer)";
+    let rendered = render_chat_bounded(source, 4096).unwrap();
+    assert!(rendered.contains(
+        r#"<a href="https://x.org" target="_blank" rel="noopener noreferrer" title="Title">web</a>"#
+    ));
+    assert!(rendered.contains(
+        r#"<a href="https://x.org/auto" target="_blank" rel="noopener noreferrer" title="">"#
+    ));
+    assert!(rendered.contains(r#"<a href="/help" rel="noopener noreferrer" title="">help</a>"#));
+    assert!(rendered.contains(
+        r#"<a href="https://x.org/outer" target="_blank" rel="noopener noreferrer" title="">https://x.org/inner</a>"#
+    ));
+    assert_eq!(rendered.matches("<a ").count(), 4, "{rendered}");
+    // The general renderer keeps same-window links and does not autolink.
+    let safe = render_safe(&format!("{source} https://x.org/bare"));
+    assert!(!safe.contains("target="), "{safe}");
+    assert!(!safe.contains("href=\"https://x.org/bare\""), "{safe}");
+}
+
 #[test]
 fn chat_links_complete_file_paths_across_text_events() {
     let rendered =
