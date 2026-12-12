@@ -2211,6 +2211,66 @@ fn v1_native_edge_wire_and_return_to_public() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_native_exact_fit_describe_and_load() {
+    let mut w = reduced(true, Box::new(|_, _, _| panic!()));
+    let _dir = initialize_with(
+        &mut w,
+        r#"(define (intact? cfg)
+              (equal? (hash-ref cfg "x") (make-string 8138 #\x)))
+           (set! yinz-pane-declared? intact?)
+           (define (load cfg) (unless (intact? cfg) (error "changed configuration")))"#,
+    );
+    let cfg = json!({"x":"x".repeat(8138)});
+    assert_eq!(46 + protocol::tests::encoded_size(&cfg), 8192);
+    assert!(w.describe(cfg.clone()).unwrap().result.unwrap());
+    w.acting(Entry::Enter(acting_client()))
+        .load(cfg, true)
+        .unwrap()
+        .result
+        .unwrap();
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_native_repl_compact_captures_keep_session() {
+    let mut w = reduced(true, Box::new(|_, _, _| panic!()));
+    let _dir = initialize_with(
+        &mut w,
+        "(define zeros (make-string 1366 (integer->char 0)))",
+    );
+    let pid = w.process_id();
+    // Six JSON bytes per NUL exceed the 8192-byte frame within the 2048-byte display budget.
+    let mut group = w.group();
+    let eval = group
+        .acting(Entry::Enter(acting_client()))
+        .eval(
+            r#"(begin (display "kept")
+            (%async-enqueue %async-client #f (lambda () (display zeros))) 42)"#,
+        )
+        .unwrap();
+    assert_eq!(eval.result.unwrap(), ["42"]);
+    assert_eq!(eval.output, "kept");
+    let poll = group
+        .acting(Entry::Restore(acting_client()))
+        .repl_poll()
+        .unwrap();
+    poll.result.unwrap();
+    assert_eq!(poll.output, "\0".repeat(1366));
+    drop(group);
+    let eval = w
+        .acting(Entry::Enter(acting_client()))
+        .eval("(begin (display zeros) 42)")
+        .unwrap();
+    assert!(eval.eval_limit);
+    assert_eq!(
+        eval.result.unwrap_err().to_string(),
+        protocol::FINISHED_LIMIT_MESSAGE
+    );
+    assert_recovery(&mut w, pid);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_confined_unsent_and_reuse() {
     for native in [false, true] {
         let (_root, mut w, init) = v1_session(native, v1::Role::Parent, "(define saved 42)");

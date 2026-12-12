@@ -1824,17 +1824,40 @@ fn attached_client_capture_retains_early_exit_output() {
 #[path = "terminal_startup_size.rs"]
 mod terminal_startup_size;
 
+fn verified_repl_session() -> Session {
+    Session::start_with_command(
+        |dir, start| {
+            // Use the server's verified running image for Steel's compact capture transport.
+            start.env_remove("YINZ_COMPILATION_WORKER");
+            let config = dir.join("config.kdl");
+            let contents = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(
+                config,
+                contents.replace("detachable_panes false", "detachable_panes true"),
+            )
+            .unwrap();
+        },
+        true,
+    )
+}
+
+#[test]
+fn repl_verified_server_combines_eval_and_poll_output() {
+    let session = verified_repl_session();
+    let expression = r#"(begin (display "eval-")
+        (%async-enqueue %async-client #f (lambda () (display "poll-"))) 42)"#;
+    let reply = session.run(&["repl", "--eval", expression], None);
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    assert_eq!(reply.stdout, b"eval-poll-42\n");
+}
+
 #[test]
 fn repl_oversized_reply_keeps_session() {
-    let session = Session::with_setup(|dir| {
-        let config = dir.join("config.kdl");
-        let contents = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(
-            config,
-            contents.replace("detachable_panes false", "detachable_panes true"),
-        )
-        .unwrap();
-    });
+    let session = verified_repl_session();
     let reply = session.run(&["repl","--eval",r#"(begin (display "kept")
         (%async-enqueue %async-client #f (lambda () (display (make-string 16777216 (integer->char 0))))) 42)"#],None);
     assert!(

@@ -11190,15 +11190,18 @@ fn actor_call_pane_budget() {
     assert_eq!(54 + 6 * 16_777_207, limit);
     assert!(26 + 6 * 16_777_207 + 1 < limit);
     for pane in [true, false] {
-        check_configuration(pane, 3);
+        for owned_steel in [false, true] {
+            check_configuration(pane, 3, owned_steel);
+        }
     }
 }
 
 fn check_prior_configuration(pane: bool) {
-    check_configuration(pane, 16_777_207);
+    // The exact-fit Describe needs the extension negotiated with xtask's retained worker.
+    check_configuration(pane, 16_777_207, true);
 }
 
-fn check_configuration(pane: bool, escapes: usize) {
+fn check_configuration(pane: bool, escapes: usize, owned_steel: bool) {
     let mut test = TestBridge::new();
     let id = PluginId::new(392);
     let client = ClientId::new(1);
@@ -11225,6 +11228,7 @@ fn check_configuration(pane: bool, escapes: usize) {
         (define (render rows cols) "intact")"#
     );
     let mut context = test.context(392, 1, &source);
+    context.owned_steel = owned_steel;
     // The original pane Invoke spends 46 bytes on its envelope at exactly 96 MiB.
     let configuration =
         PluginUserConfiguration::new(BTreeMap::from([("x".into(), "\u{1b}".repeat(escapes))]));
