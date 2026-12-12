@@ -457,13 +457,16 @@ fn verify(
         Preflight::Measured(m) => m,
     };
     measured.check()?;
-    for (index, record) in records.iter().enumerate() {
+    // An omitted case shifts every later row. Check membership before order.
+    for record in records {
         let id = &record.id;
-        let case = required
-            .iter()
-            .find(|c| c.id == id)
-            .with_context(|| format!("unexpected case {id}"))?;
+        ensure!(required.iter().any(|c| c.id == id), "unexpected case {id}");
         ensure!(pending.remove(id.as_str()), "duplicate case {id}");
+    }
+    ensure!(pending.is_empty(), "missing cases {pending:?}");
+    for (case, record) in required.iter().zip(records) {
+        let id = &record.id;
+        ensure!(case.id == id, "out-of-order ordinary case {id}");
         ensure!(
             record.status == Status::Complete,
             "{id} {:?}",
@@ -473,7 +476,6 @@ fn verify(
             record.kind == kind && record.operand == case.operand && record.outcome == case.outcome,
             "{id} wrong kind, operand or outcome"
         );
-        ensure!(required[index].id == id, "out-of-order ordinary case {id}");
         let r = record.resources;
         ensure!(
             record.restored
@@ -499,7 +501,6 @@ fn verify(
             last = Some(at);
         }
     }
-    ensure!(pending.is_empty(), "missing cases {pending:?}");
     Ok(())
 }
 
@@ -1424,24 +1425,36 @@ pub(super) fn accounting() {
     assert_eq!(receive(CONTROL, true, report.as_bytes()).unwrap(), report);
     assert!(verify(CONTROL, &p, &records, &[], false).is_err());
     assert!(check(&[]).is_err());
-    assert!(check(&records[..1]).is_err());
 
-    let reject = |change: fn(&mut Vec<Record>)| {
-        let mut rows = records.clone();
-        change(&mut rows);
-        let error = check(&rows).unwrap_err();
-        let report = encode(&p, &rows, &[]).unwrap();
+    let reject_rows = |rows: &[Record]| {
+        let error = check(rows).unwrap_err().to_string();
+        let report = encode(&p, rows, &[]).unwrap();
         assert_eq!(
             receive(CONTROL, true, report.as_bytes())
                 .unwrap_err()
                 .to_string(),
-            error.to_string()
+            error
         );
         error
     };
-    assert!(reject(|v| v.swap(0, 1))
-        .to_string()
-        .contains("out-of-order"));
+    assert_eq!(
+        reject_rows(&records[1..]),
+        r#"missing cases {"regular-popped"}"#
+    );
+    assert_eq!(
+        reject_rows(&records[..1]),
+        r#"missing cases {"declared-gap"}"#
+    );
+
+    let reject = |change: fn(&mut Vec<Record>)| {
+        let mut rows = records.clone();
+        change(&mut rows);
+        reject_rows(&rows)
+    };
+    assert_eq!(
+        reject(|v| v.swap(0, 1)),
+        "out-of-order ordinary case declared-gap"
+    );
     reject(|v| v.push(v[0].clone()));
     reject(|v| v[1] = v[0].clone());
     reject(|v| {
