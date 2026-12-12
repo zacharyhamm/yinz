@@ -8,6 +8,9 @@ use yinz_steel::manifest::{pane_declaration, PaneDeclaration};
 use yinz_types::data::{EventType, PermissionType, PipeSource};
 use yinz_types::input::layout::RunPluginLocation;
 
+#[path = "direct_replies.rs"]
+mod direct_replies;
+
 fn plugin(source: &str) -> SteelPlugin {
     SteelPlugin::new(source, Path::new("test.scm"), env(), Arc::default()).unwrap()
 }
@@ -21,6 +24,7 @@ fn env() -> PluginEnv {
 
 #[test]
 fn lifecycle_uses_shared_subscriptions_commands_and_replies() {
+    let _owner = crate::reply_verifier::direct();
     let mut plugin = plugin(
         r#"
         (yinz-declare-pane)
@@ -196,6 +200,7 @@ fn module_initialization_cannot_issue_host_commands() {
 
 #[test]
 fn replacement_and_disconnect_reject_old_generations() {
+    let _owner = crate::reply_verifier::direct();
     let mut map = PluginMap::default();
     let first = plugin("(yinz-declare-pane) (define (render rows columns) \"old\")");
     let old = first.generation();
@@ -513,9 +518,7 @@ fn callback_context_preserves_and_restores_the_acting_client() {
     assert_eq!(env.client_id, original);
 }
 
-#[test]
-fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
-    use yinz_bus::ServerInstruction;
+fn repl_env() -> PluginEnv {
     let mut env = env();
     env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
         &yinz_types::input::layout::RunPlugin {
@@ -524,6 +527,13 @@ fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
         },
     )
     .unwrap();
+    env
+}
+
+#[test]
+fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
+    use yinz_bus::ServerInstruction;
+    let mut env = repl_env();
     let (sender, receiver) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(sender));
     let mut plugin = SteelPlugin::new(

@@ -34,7 +34,7 @@ pub(crate) struct Site {
     pub actor: ClientId,
 }
 impl Site {
-    fn new(env: &PluginEnv) -> Self {
+    pub fn new(env: &PluginEnv) -> Self {
         Self {
             plugin: env.plugin_id,
             instance: env.instance_id,
@@ -162,6 +162,45 @@ impl Drop for Scope {
 pub(crate) fn capture() -> Option<Producer> {
     LOCAL.with_borrow(|l| l.producer.clone())
 }
+
+// Only the outer synchronous caller owns collection. In particular, leave
+// an executor's role and the entire in-flight callback context untouched.
+#[must_use]
+pub(crate) fn direct() -> Option<Direct> {
+    if capture().is_some() {
+        return None;
+    }
+    let owner = Owner::new();
+    Some(Direct {
+        _scope: owner.scope(),
+        owner,
+    })
+}
+
+pub(crate) struct Direct {
+    // Field order releases the TLS producer before Owner drains, even on unwind.
+    _scope: Scope,
+    owner: Owner,
+}
+
+impl Direct {
+    pub fn witness(&self) -> Witness {
+        self.owner.witness.clone()
+    }
+
+    pub fn finish_fault(self, faults: &[Fault]) -> Report {
+        let witness = self.witness();
+        let pending = witness.snapshot();
+        assert!(pending.first.is_some() && pending.finished.is_none() && !pending.disconnected);
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(self))).expect_err("missing mismatch");
+        let report = witness.snapshot();
+        report.failure_check(faults, panic);
+        assert_eq!(report.first, pending.first);
+        report.direct_completed();
+        report
+    }
+}
+
 pub(crate) fn enter(producer: Option<Producer>, role: impl Into<String>) -> Scope {
     Scope(Some(LOCAL.replace(Local {
         producer,
@@ -525,18 +564,26 @@ impl Report {
         assert_eq!(checks.len(), 1, "{kind} {at} {self:?}");
         self.verify(checks[0])
     }
-    pub fn verify<'a>(&self, c: &'a Checked) -> &'a Origin {
+    fn verify_model(c: &Checked) {
         let o = &c.origin;
         assert_eq!(c.model, reply_model(&o.command));
         if c.model == ReplyModel::Unit {
             assert!(c.null)
         }
+    }
+    pub fn verify<'a>(&self, c: &'a Checked) -> &'a Origin {
+        Self::verify_model(c);
+        let o = &c.origin;
         assert!(
             self.events.iter().any(
                 |e| matches!(e,Event::Spawn(id,r,n) if *id==o.thread && *r==o.role && *n==o.name)
             ),
             "{self:?}"
         );
+        self.verify_runtime(o);
+        o
+    }
+    fn verify_runtime(&self, o: &Origin) {
         let live = o.site();
         assert!(
             self.events.iter().any(|e| {
@@ -547,20 +594,51 @@ impl Report {
             }),
             "{self:?}"
         );
-        o
+    }
+    pub fn direct_completed(&self) {
+        self.completed();
+        assert!(capture().is_none());
+        let caller = thread::current();
+        assert!(!self
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Spawn(..) | Event::Joined(..))));
+        for c in &self.checked {
+            Self::verify_model(c);
+            let o = &c.origin;
+            assert_eq!(o.role, "owner");
+            assert_eq!(o.thread, caller.id());
+            assert_eq!(o.name, short(caller.name().unwrap_or_default()));
+            if o.site().generation.is_some() {
+                self.verify_runtime(o);
+            } else {
+                assert_eq!(o.site().parent, None);
+                assert!(!self.events.iter().any(|e| matches!(e, Event::Runtime(..))));
+            }
+        }
+    }
+    pub fn injected(&self, faults: &[Fault]) {
+        assert_eq!(
+            self.injections,
+            faults.iter().map(|&f| (f, true)).collect::<Vec<_>>()
+        );
     }
     pub fn fault(&self, fault: Fault, panic: Panic) -> &Origin {
+        self.verify(self.failure_check(&[fault], panic))
+    }
+    fn failure_check(&self, faults: &[Fault], panic: Panic) -> &Checked {
         let failure = panic
             .downcast::<Failure>()
             .unwrap_or_else(|p| resume_unwind(p));
         assert_eq!(self.address, Some((&*failure as *const Failure) as usize));
         assert_eq!(self.first.as_ref(), Some(&*failure));
-        assert_eq!(self.injections, [(fault, true)]);
+        self.injected(faults);
         let f = self.first.as_ref().unwrap();
         assert_eq!(f.expected, reply_model(&f.origin.command));
-        match fault {
+        match faults[0] {
             Fault::Model => {
                 assert_eq!(f.stage, Stage::Model);
+                assert!(f.detail.is_empty());
                 assert_eq!(
                     f.actual,
                     if f.expected == ReplyModel::Unit {
@@ -584,7 +662,7 @@ impl Report {
             .filter(|c| c.origin == f.origin)
             .collect();
         assert_eq!(checks.len(), 1, "{self:?}");
-        self.verify(checks[0])
+        checks[0]
     }
 }
 #[derive(Clone)]
