@@ -1350,6 +1350,82 @@ fn write_generation(tree: &std::path::Path, name: &str, marker: &str) {
 }
 
 #[test]
+fn ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches() {
+    use std::fs;
+
+    let mut test = TestBridge::new();
+    let _generation =
+        yinz_steel_builtins::pin_session_generation(&test.bridge.yinz_data_dir).unwrap();
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().canonicalize().unwrap();
+    let scripts = config_dir.join("local-scripts");
+    let tree = scripts.join("builtins");
+    fs::create_dir_all(&tree).unwrap();
+    std::os::unix::fs::symlink(&scripts, config_dir.join("plugins")).unwrap();
+    test.bridge.user_plugin_dir = Some(config_dir.join("plugins"));
+    let entry = tree.join("probe.scm");
+    fs::write(tree.join("value.scm"), "(provide value) (define value 42)").unwrap();
+    let source = format!(
+        r#"(yinz-declare-pane)
+           (require "./value.scm")
+           (unless (and (= value 42) (equal? (yinz-plugin-location) "{}"))
+             (error "wrong fallback source"))"#,
+        Url::from_file_path(&entry).unwrap()
+    );
+    fs::write(&entry, &source).unwrap();
+
+    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+        "file:builtins/probe.scm",
+        Some(config_dir.clone()),
+    )
+    .unwrap();
+    let config = PluginConfig::from_run_plugin(&run).unwrap();
+    assert_eq!(
+        config.location,
+        RunPluginLocation::File(config_dir.join("builtins/probe.scm"))
+    );
+    let id = PluginId::new(1);
+    test.bridge.cancel_token(id);
+    test.bridge.plugin_executor.register_plugin(id);
+    test.bridge.panes.lock().unwrap().request(id, 0, shown());
+    for client in [1, 2] {
+        let mut context = LoadingContext::new(
+            &test.bridge,
+            None,
+            config.clone(),
+            id,
+            ClientId::new(client),
+            None,
+            Size { rows: 5, cols: 20 },
+        )
+        .unwrap();
+        context.plugin_own_cache_dir = config_dir.join("cache");
+        if client == 1 {
+            context.pane_ticket = Some(PaneTicket {
+                load_id: 0,
+                reload: false,
+            });
+            assert!(context.declare_pane(&test.bridge.senders).unwrap());
+            assert_eq!(context.prefetched_declaration, Some(true));
+            let selected = context.prefetched_source.as_ref().unwrap();
+            assert_eq!(selected.path, entry);
+            assert_eq!(&*selected.source, source);
+            assert!(!source_lock_blocked(&scripts));
+        }
+        test.load(context).unwrap();
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert!(map.contains(id, ClientId::new(client)));
+        let metadata = map.reload_metadata(id).unwrap();
+        assert_eq!(metadata.resolved_source_path.as_ref(), Some(&entry));
+        assert_eq!(
+            metadata.data_owner,
+            yinz_runtime::plugin_location::location_url(&config.location)
+        );
+    }
+    test.bridge.unload_plugin(id).unwrap();
+}
+
+#[test]
 fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
     use crate::steel::source_observation::{observe, Phase};
     use std::fs;

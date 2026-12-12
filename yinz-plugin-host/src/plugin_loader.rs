@@ -128,18 +128,18 @@ fn resolve_script_source<'a>(
             before();
         }
     });
-    let (selected, lock) = match source_read_guard(&canonical)? {
-        Some(lock) => (&canonical, lock),
-        None => match source_read_guard(&path)? {
-            Some(lock) => (&path, lock),
-            None => {
-                return Ok(ScriptSource {
-                    path: canonical,
-                    source: source.into(),
-                    guard: None,
-                })
-            },
-        },
+    // A symlinked user directory can spell plugins/builtins while pointing
+    // at ordinary files. Only use that spelling for a retained generation.
+    let lock = match source_read_guard(&canonical)? {
+        None if path != canonical && source_path(&path)? != path => source_read_guard(&path)?,
+        lock => lock,
+    };
+    let Some(lock) = lock else {
+        return Ok(ScriptSource {
+            path: canonical,
+            source: source.into(),
+            guard: None,
+        });
     };
     drop(source);
     let guard = Some(Arc::new(lock));
@@ -157,9 +157,9 @@ fn resolve_script_source<'a>(
     if retained != path {
         return ScriptSource::installed(retained, guard);
     }
-    if selected != &path {
-        let retained = source_path(selected)?;
-        if retained != *selected {
+    if path != canonical {
+        let retained = source_path(&canonical)?;
+        if retained != canonical {
             return ScriptSource::installed(retained, guard);
         }
     }
