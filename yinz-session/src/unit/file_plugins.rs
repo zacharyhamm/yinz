@@ -49,7 +49,8 @@ fn discover_manifest_path_public_api() {
         },
     };
     use yinz_config::plugin_manifest::{
-        discover_manifest_path, validate_manifest_path, ManifestCommand, ManifestJoinKind,
+        discover_manifest_path, validate_manifest_path, ManifestAbsenceUncertainty as Uncertainty,
+        ManifestCommand, ManifestJoinKind, ManifestPathAbsence as Absence,
         ManifestPathAdmissionError, ManifestPathAdmissionReason, ManifestPathComponent,
         ManifestPathDeclaration as Declaration, ManifestPathField as Field,
         ManifestPathLinkRole as Link, ManifestPathOrigin, ManifestPathOutcome as Outcome,
@@ -795,6 +796,116 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
     };
     assert_eq!(d.stage, ValidationStage::Initial);
     assert_eq!(d.errno, witness.raw_os_error());
+    symlink("missing.py", nested.join("dangling")).unwrap();
+    for (spelling, origin, parent) in [
+        ("./missing.py", ManifestPathOrigin::Declaration, &tools_stat),
+        (
+            "./nested//./dangling",
+            ManifestPathOrigin::Link(1),
+            &nested_stat,
+        ),
+        (
+            "./nested//./hop/missing.py",
+            ManifestPathOrigin::Declaration,
+            &shared_stat,
+        ),
+    ] {
+        let command = ManifestCommand {
+            program: ManifestProgram::RelativePath(spelling.into()),
+            args: vec!["kept".into()],
+        };
+        let raw = fs::metadata(tools.join(spelling))
+            .unwrap_err()
+            .raw_os_error()
+            .unwrap();
+        for decl in [
+            Declaration::command(source, &command),
+            Declaration::build(source, &command),
+            Declaration::entrypoint(source, spelling),
+            Declaration::agent_provider(source, spelling),
+        ] {
+            let discovery = discover_manifest_path(decl, tools_fd.as_fd()).unwrap();
+            let validation =
+                validate_manifest_path(decl, tools_fd.as_fd(), repo_fd.as_fd()).unwrap();
+            for actual in [discovery.declaration(), validation.declaration] {
+                assert_eq!(actual.field(), decl.field());
+                assert!(std::ptr::eq(actual.source_path(), source));
+                assert!(std::ptr::eq(actual.spelling(), decl.spelling()));
+                match (actual.args(), decl.args()) {
+                    (Some(a), Some(b)) => assert!(std::ptr::eq(a, b)),
+                    (None, None) => {},
+                    _ => panic!("changed argv"),
+                }
+            }
+            let Outcome::OriginalError {
+                errno,
+                operation,
+                statx_errno,
+            } = discovery.outcome
+            else {
+                panic!("{discovery}")
+            };
+            assert_eq!(errno, raw);
+            let Verdict::OriginalError(d) = &validation.outcome else {
+                panic!("{validation}")
+            };
+            assert_eq!(validation.initial_selection, None);
+            assert_eq!(validation.initial_partial, None);
+            assert_eq!(
+                (d.stage, d.side, d.operation),
+                (
+                    ValidationStage::Initial,
+                    ValidationSide::Original,
+                    ValidationOperation::WholeStat
+                )
+            );
+            assert_eq!(
+                (d.errno, d.native, d.statx_errno),
+                (Some(raw), Some(operation), statx_errno)
+            );
+            let proof = match &validation.absence {
+                Some(Absence::Missing(p)) if origin == ManifestPathOrigin::Declaration => p,
+                Some(Absence::Dangling { link: 1, proof })
+                    if origin == ManifestPathOrigin::Link(1) =>
+                {
+                    proof
+                },
+                Some(Absence::Uncertain(Uncertainty::Stopped(stop))) => {
+                    assert_ne!(
+                        std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+                        Ok("1"),
+                        "{stop}"
+                    );
+                    assert!(matches!(
+                        stop.reason,
+                        ValidationReason::Native | ValidationReason::Evidence(_)
+                    ));
+                    eprintln!("unavailable negative observation {stop}");
+                    continue;
+                },
+                _ => panic!("{validation}"),
+            };
+            assert_eq!(proof.initial, proof.closing);
+            assert_native(proof.initial.parent, parent);
+            let component = &proof.initial.position.component;
+            assert_eq!(component.as_bytes(), b"missing.py");
+            assert_eq!(component.origin(), origin);
+            let source_name = if origin == ManifestPathOrigin::Declaration {
+                "missing.py"
+            } else {
+                "dangling"
+            };
+            assert_eq!(&spelling[component.declaration_range()], source_name);
+            assert_eq!(proof.repeated_whole.errno, raw);
+            eprintln!(
+                "{:?} {spelling} {origin:?} validated and discovery preserved",
+                decl.field()
+            );
+        }
+    }
+    assert_eq!(identity(&live_stat(&tools_fd)), identity(&tools_stat));
+    assert_eq!(identity(&live_stat(&repo_fd)), identity(&repo_stat));
+
     let malformed = ManifestCommand {
         program: ManifestProgram::RelativePath("./nested/.".to_owned()),
         args: vec!["kept".to_owned()],

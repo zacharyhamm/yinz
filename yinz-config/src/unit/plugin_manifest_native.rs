@@ -3,9 +3,9 @@ use super::super::paths::native;
 #[cfg(target_os = "linux")]
 use super::super::PartialStatx;
 use super::super::{discover_manifest_path, validate_manifest_path};
+pub(in super::super) use super::links::{closing, fstatat_request, link_read, returned};
 #[cfg(target_os = "linux")]
-pub(in super::super) use super::links::qualification;
-pub(in super::super) use super::links::{closing, link_read};
+pub(in super::super) use super::links::{qualification, statx_request};
 use super::*;
 use NativeAttachment::*;
 
@@ -410,7 +410,6 @@ pub(in super::super) fn request_mask(
     flags: i32,
     mask: u32,
 ) -> Result<u32, i32> {
-    super::links::statx_request(fd, name, flags, mask);
     recording(|log| {
         let i = log.calls.len() - 1;
         let call = &mut log.calls[i];

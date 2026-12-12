@@ -3355,6 +3355,7 @@ struct Case<'a> {
 }
 
 struct Run<'a> {
+    absence: Option<super::ManifestPathAbsence>,
     outcome: Verdict<'a>,
     events: Vec<Event>,
     changes: usize,
@@ -3530,6 +3531,7 @@ impl<'a> Case<'a> {
             }
         }
         Run {
+            absence: result.absence,
             outcome: result.outcome,
             events,
             changes: monitor.changes.get(),
@@ -4142,10 +4144,16 @@ fn stationary(
     }
 }
 
+fn confirmation_capable(base: &File, operand: &CStr) -> bool {
+    let capable = audit::minimum(base, operand);
+    assert!(capable || std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref() != Ok("1"));
+    capable
+}
+
 fn repeated_routes(census: &Census, sweep: bool) {
     use OriginalCheck::*;
     let (dir, anchor) = forward_fixture();
-    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+    if !confirmation_capable(&anchor, c"./prior/plugin.py") {
         return;
     }
     let base = held(anchor.as_raw_fd());
@@ -4354,6 +4362,7 @@ fn terminal_repeat(census: &Census, sweep: bool) {
         assert_eq!(held(anchor.as_raw_fd()), base);
         assert_eq!(result.initial_selection, (limit > 0).then_some(selection));
         Run {
+            absence: result.absence,
             outcome: result.outcome,
             events: obs.monitor.events.into_inner(),
             peak: obs.monitor.peak.get(),
@@ -4409,7 +4418,7 @@ fn repeat_conflicts(census: &Census, sweep: bool) {
     // Open every fixture before recording the control's raw descriptor numbers.
     let tree = Layout::new();
     let (dir, anchor) = forward_fixture();
-    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+    if !confirmation_capable(&anchor, c"./prior/plugin.py") {
         return;
     }
     let prior = path_stat(dir.path().join("prior"));
@@ -4606,7 +4615,7 @@ fn check_ascent(run: &Run<'_>, overlaps: &[(usize, usize)]) {
 
 fn repeat_ancestry(census: &Census, sweep: bool) {
     let tree = Layout::new();
-    if !audit::minimum(&tree.tools, c"./plugin.py") {
+    if !confirmation_capable(&tree.tools, c"./plugin.py") {
         return;
     }
     let tools = tree.stat("branch/tools");
@@ -4944,7 +4953,30 @@ impl Case<'_> {
         };
         let d = run.stop(reason, raw);
         let hit = target.site.operation == Op::EntryNamedStat && target.site.original.is_some();
-        assert_eq!(run.events.len(), index + 1 + usize::from(hit), "{d:?}");
+        if index == 0 && raw == Some(libc::ENOENT) {
+            // The detached miss must continue through the same Initial
+            // names as the positive control, stopping at the present file.
+            let end = control.original_attempt(
+                Initial,
+                Op::TerminalNamedStat,
+                control.confirmed().original.steps.len(),
+            );
+            assert_eq!(run.events.len(), end + 1);
+            let Some(super::ManifestPathAbsence::Uncertain(
+                super::ManifestAbsenceUncertainty::Stopped(stop),
+            )) = &run.absence
+            else {
+                panic!()
+            };
+            assert_eq!(stop.reason, Stop::Changed);
+            assert_eq!(
+                stop.observed,
+                Some(object_stat(control.confirmed().original.named))
+            );
+            check_site(stop, &control.events[end].site);
+        } else {
+            assert_eq!(run.events.len(), index + 1 + usize::from(hit), "{d:?}");
+        }
         if hit {
             assert!(run.events.last().unwrap().comparison);
         }
@@ -5506,7 +5538,7 @@ fn recovery_contrasts(census: &Census, t: &Layout) {
 fn confirmation_closing_observations() {
     isolated("confirmation_closing_observations", |census| {
         let tree = Layout::new();
-        if !audit::minimum(&tree.tools, c"./plugin.py") {
+        if !confirmation_capable(&tree.tools, c"./plugin.py") {
             return;
         }
         local_contrasts(&census, &tree);
@@ -5609,7 +5641,7 @@ fn sweep_cutoffs<'a>(control: &Run<'_>, run_at: impl Fn(usize) -> Run<'a>) {
 fn confirmation_resource_bounds() {
     isolated("confirmation_resource_bounds", |census| {
         let tree = Layout::new();
-        if !audit::minimum(&tree.tools, c"./plugin.py") {
+        if !confirmation_capable(&tree.tools, c"./plugin.py") {
             return;
         }
         let baseline = census.inventory();
@@ -5863,7 +5895,7 @@ fn confirmation_views_bound_source_and_spelling_and_omit_argv_and_routes() {
         args: vec![format!("PrivateArgv{}", "a".repeat(7000))],
     };
     let decl = Declaration::command(source, &command);
-    if !audit::minimum(&base, &cstr(&spelling)) {
+    if !confirmation_capable(&base, &cstr(&spelling)) {
         return;
     }
     let result = validate_manifest_path(decl, base.as_fd(), root.as_fd()).unwrap();
@@ -6172,3 +6204,39 @@ fn ordinary_link_errors() {
 fn ordinary_link_bounds() {
     isolated("ordinary_link_bounds", |_| links::portable(links::bounds));
 }
+
+macro_rules! absence_test {
+    ($case:ident, $body:ident) => {
+        #[test]
+        fn $case() {
+            isolated(stringify!($case), |_| links::portable(links::$body));
+        }
+    };
+}
+absence_test!(ordinary_absence_dangling, dangling);
+absence_test!(ordinary_absence_missing_suffix, missing_suffix);
+absence_test!(ordinary_absence_cutoffs, absence_cutoffs);
+
+macro_rules! absence_fault {
+    ($case:ident, $body:ident) => {
+        #[test]
+        fn $case() {
+            isolated(stringify!($case), |_| {
+                links::portable(|| links::$body(false))
+            });
+        }
+    };
+}
+absence_fault!(ordinary_absence_replay_presence, replay_presence);
+absence_fault!(ordinary_absence_conflicts, absence_conflicts);
+absence_fault!(ordinary_absence_closing_loss, closing_loss);
+#[cfg(target_os = "linux")]
+absence_fault!(ordinary_absence_linux_unavailable, unavailable);
+#[cfg(target_os = "linux")]
+absence_fault!(ordinary_absence_linux_unexpected_owner, unexpected_owner);
+#[cfg(target_os = "linux")]
+absence_fault!(ordinary_absence_linux_repeat_fallback, repeat_fallback);
+absence_test!(ordinary_absence_routes, absence_routes);
+absence_test!(ordinary_absence_views, absence_views);
+#[cfg(target_os = "linux")]
+absence_test!(ordinary_absence_linux_limit, absence_limit);

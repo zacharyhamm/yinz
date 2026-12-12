@@ -5,8 +5,9 @@ use super::super::{
         native,
         validation::{copy_name_fixture, Native},
     },
-    validate_manifest_path, LinkComparison, ManifestOriginalRoute, ManifestPathOrigin as Origin,
-    ManifestPathValidation,
+    validate_manifest_path, AbsenceCheck, LinkComparison, ManifestAbsenceProof,
+    ManifestAbsenceUncertainty as Uncertainty, ManifestNativeMiss, ManifestOriginalRoute,
+    ManifestPathAbsence as Absence, ManifestPathOrigin as Origin, ManifestPathValidation,
 };
 use super::*;
 use std::{collections::HashSet, ops::Range, sync::Arc};
@@ -20,6 +21,8 @@ enum Edit {
     Kind,
     Attachment,
     Error(i32),
+    MissError(i32),
+    MissPresent(Metadata),
     #[cfg(target_os = "linux")]
     Gap,
     #[cfg(target_os = "linux")]
@@ -45,7 +48,7 @@ enum ResultAt {
     Partial,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Bill {
     site: Site,
     cost: usize,
@@ -58,6 +61,8 @@ struct Bill {
     compared: bool,
     copied: Option<usize>,
     boundary: bool,
+    syscall: Option<(i32, Option<i32>)>,
+    cursor: Option<usize>,
     owners: usize,
 }
 impl Bill {
@@ -116,7 +121,8 @@ struct Log {
     baseline: Inventory,
     live: BTreeMap<RawFd, (usize, Metadata)>,
     acquired: usize,
-    released: Vec<usize>,
+    released: Vec<(usize, usize)>,
+    closing: Option<(RawFd, usize)>,
     stream: Option<RawFd>,
     transfers: usize,
     closed: usize,
@@ -126,6 +132,7 @@ struct Log {
     path: CString,
     names: HashSet<Vec<u8>>,
     script: Control,
+    expected_edit: Option<Box<Bill>>,
     edits: usize,
     bills: Vec<Bill>,
 }
@@ -263,6 +270,8 @@ pub(in super::super) fn payment(s: &Site, cost: usize, paid: bool) {
             compared: false,
             copied: None,
             boundary: false,
+            syscall: None,
+            cursor: None,
             owners: l.live.len(),
         });
     });
@@ -295,11 +304,16 @@ pub(in super::super) fn adopted(fd: RawFd) {
 }
 pub(in super::super) fn closing(fd: RawFd, before: bool) {
     with(|l| {
-        if !before {
+        if before {
+            let (id, tuple) = l.live[&fd];
+            assert_eq!(held(fd), tuple);
+            assert!(l.closing.replace((fd, id)).is_none());
+        } else {
             assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
             assert_eq!(errno(), libc::EBADF);
             let (id, _) = l.live.remove(&fd).unwrap();
-            l.released.push(id);
+            assert_eq!(l.closing.take(), Some((fd, id)));
+            l.released.push((id, l.bills.len()));
             if l.stream == Some(fd) {
                 l.stream = None;
                 l.closed += 1;
@@ -356,7 +370,14 @@ pub(in super::super) fn qualification(
                 size_of::<libc::open_how>()
             )
         );
-        l.last().boundary = true;
+        let b = l.last();
+        assert_eq!(b.native, Some(NativeOperation::QualificationOpen));
+        assert_eq!(
+            b.request.as_ref().unwrap().call,
+            CallRecord::Qualify(n.to_owned())
+        );
+        assert!(!b.boundary);
+        b.boundary = true;
         if let Some(Edit::Open(e)) = l.edit() {
             l.edits += 1;
             return Err(e);
@@ -383,9 +404,11 @@ pub(super) fn scoped(fd: RawFd, n: &CStr, flags: u64, resolve: u64) -> Result<()
     .unwrap_or(Ok(()))
 }
 #[cfg(target_os = "linux")]
-pub(super) fn statx_request(fd: RawFd, n: &CStr, flags: i32, mask: u32) {
+pub(in super::super) fn statx_request(fd: RawFd, n: &CStr, flags: i32, mask: u32) {
     with(|l| {
         let b = l.last();
+        assert!(!b.boundary);
+        assert_eq!(b.native, Some(NativeOperation::Statx));
         assert_eq!((b.fd(), mask), (fd, 0x5101));
         match &b.request.as_ref().unwrap().call {
             CallRecord::Stat => assert_eq!((n, flags), (c"", libc::AT_EMPTY_PATH)),
@@ -420,10 +443,39 @@ pub(super) fn statx_reply(st: &libc::statx) {
     });
 }
 
+pub(in super::super) fn fstatat_request(fd: RawFd, name: &CStr, flags: i32) {
+    with(|l| {
+        let b = l.last();
+        assert!(!b.boundary);
+        assert_eq!((b.fd(), b.native), (fd, Some(NativeOperation::Fstatat)));
+        assert_eq!(
+            b.request.as_ref().unwrap().call,
+            CallRecord::StatAt(name.to_owned(), flags)
+        );
+        b.boundary = true;
+    });
+}
+
+pub(in super::super) fn returned(raw: i32, errno: Option<i32>) {
+    with(|l| {
+        let b = l.last();
+        assert!(b.boundary || b.native == Some(NativeOperation::Fstat));
+        assert!(b.syscall.replace((raw, errno)).is_none());
+    });
+}
+
 fn alter(result: &mut NativeResult, edit: Edit) {
     match edit {
+        Edit::MissError(_) | Edit::MissPresent(_) => {
+            assert!(matches!(result, Err(libc::ENOENT)));
+            *result = match edit {
+                Edit::MissError(e) => Err(e),
+                Edit::MissPresent(tuple) => Ok(Reply::Metadata(tuple)),
+                _ => unreachable!(),
+            };
+        },
         Edit::Error(e) => {
-            assert!(result.is_ok() || e == libc::ENOSYS);
+            assert!(result.is_ok());
             *result = Err(e);
         },
         Edit::Prefix | Edit::Short | Edit::Text => {
@@ -480,12 +532,24 @@ fn alter(result: &mut NativeResult, edit: Edit) {
 pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeResult> {
     with(|l| {
         l.check(site, r);
+        let cursor = l.live.get(&r.fd).map(|(id, _)| *id);
         let b = l.last();
+        b.cursor = cursor;
         assert!(b.request.replace(r.into()).is_none());
         b.parent = Some(held(r.fd));
         b.native = Some(r.call.operation());
         b.raw = match r.call {
             Call::Stat => Some(ResultAt::Tuple(object_stat(held(r.fd)))),
+            #[cfg(target_os = "linux")]
+            Call::Fallback(name) => Some(match witness_stat(r.fd, Some(name), 0) {
+                Ok(m) => ResultAt::Tuple(Metadata {
+                    attachment: NativeAttachment::StatxUnavailable {
+                        errno: libc::ENOSYS,
+                    },
+                    ..m
+                }),
+                Err(e) => ResultAt::Error(e),
+            }),
             Call::StatAt { name, flags } => Some(match witness_stat(r.fd, Some(name), flags) {
                 Ok(m) => ResultAt::Tuple(object_stat(m)),
                 Err(e) => ResultAt::Error(e),
@@ -516,6 +580,28 @@ pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeRe
         ) {
             assert!(b.boundary);
         }
+        if matches!(
+            b.native,
+            Some(
+                NativeOperation::Statx
+                    | NativeOperation::Fstatat
+                    | NativeOperation::Fstat
+                    | NativeOperation::QualificationOpen
+            )
+        ) {
+            let expected = match actual {
+                ResultAt::Error(e) => (-1, Some(e)),
+                ResultAt::Open(_, fd, _) => (fd, None),
+                _ => (0, None),
+            };
+            #[cfg(target_os = "linux")]
+            let injected =
+                matches!(l.script.change, Some((i, Edit::Open(_))) if i+1 == l.bills.len());
+            #[cfg(target_os = "macos")]
+            let injected = false;
+            assert_eq!(l.last().syscall, (!injected).then_some(expected));
+        }
+        let b = l.last();
         b.raw = Some(actual.clone());
         b.delivered = Some(actual);
         if let Some(edit) = l.edit() {
@@ -524,6 +610,20 @@ pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeRe
                 // Forced at the ABI boundary. No actual syscall result exists.
                 l.last().raw = None;
                 return;
+            }
+            if let Some(expected) = &l.expected_edit {
+                let actual = l.bills.last().unwrap();
+                assert_eq!(actual.site, expected.site);
+                assert_eq!(actual.request, expected.request);
+                assert_eq!(
+                    (actual.parent, actual.cursor, actual.native),
+                    (expected.parent, expected.cursor, expected.native)
+                );
+                assert_eq!(
+                    (&actual.raw, actual.syscall),
+                    (&expected.raw, expected.syscall)
+                );
+                assert_eq!(actual.cost, expected.cost);
             }
             l.edits += 1;
             alter(&mut reply, edit);
@@ -549,6 +649,7 @@ struct Sample<'a> {
     value: ManifestPathValidation<'a, 'a>,
     bills: Vec<Bill>,
     peak: usize,
+    released: Vec<(usize, usize)>,
 }
 impl Sample<'_> {
     fn proof(&self) -> &ManifestPathProof {
@@ -596,6 +697,10 @@ impl Sample<'_> {
                 (&b.request, b.native, b.cost, b.owners, b.parent)
             );
             assert_eq!(a.raw, b.raw);
+            assert_eq!(
+                (a.syscall, a.cursor, a.compared, a.paid),
+                (b.syscall, b.cursor, b.compared, b.paid)
+            );
             assert_eq!(a.copied, b.copied);
         }
     }
@@ -853,12 +958,30 @@ impl<'a> Fixture<'a> {
         change: Option<(usize, Edit)>,
         fallback: Option<i32>,
     ) -> Sample<'_> {
+        self.checked(limit, change, fallback, None)
+    }
+    fn checked(
+        &self,
+        limit: usize,
+        change: Option<(usize, Edit)>,
+        fallback: Option<i32>,
+        expected: Option<&Bill>,
+    ) -> Sample<'_> {
         let decl = Declaration::command(Path::new(LABEL), &self.command);
         let path = cstr(decl.spelling());
         let base = self.base.as_raw_fd();
         let root = self.root.as_raw_fd();
         let census = Census::capped();
         let baseline = census.inventory();
+        let caller_flags = || {
+            [base, root].map(|fd| unsafe {
+                (
+                    libc::fcntl(fd, libc::F_GETFD),
+                    libc::fcntl(fd, libc::F_GETFL),
+                )
+            })
+        };
+        let flags = caller_flags();
         let selected = witness_stat(base, Some(&path), 0).ok().map(object_stat);
         let log = Log {
             census,
@@ -867,6 +990,7 @@ impl<'a> Fixture<'a> {
             root,
             path,
             names: self.names.clone(),
+            expected_edit: expected.cloned().map(Box::new),
             script: Control {
                 change,
                 order: self.order,
@@ -875,6 +999,7 @@ impl<'a> Fixture<'a> {
             live: BTreeMap::new(),
             acquired: 0,
             released: Vec::new(),
+            closing: None,
             stream: None,
             transfers: 0,
             closed: 0,
@@ -889,11 +1014,14 @@ impl<'a> Fixture<'a> {
             validate_with(decl, self.base.as_fd(), self.root.as_fd(), limit, &Native)
         }
         .unwrap();
-        let mut l = LOG.take().unwrap();
+        let l = LOG.take().unwrap();
+        assert_eq!(caller_flags(), flags);
         l.inventory();
         assert!(l.live.is_empty());
-        l.released.sort_unstable();
-        assert_eq!(l.released, (1..=l.acquired).collect::<Vec<_>>());
+        assert!(l.closing.is_none());
+        let mut ids = l.released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=l.acquired).collect::<Vec<_>>());
         assert_eq!(l.transfers, l.closed);
         assert!(l.stream.is_none());
         assert_eq!(
@@ -906,6 +1034,11 @@ impl<'a> Fixture<'a> {
         );
         assert_eq!(value.declaration.field(), Command);
         assert_eq!(value.declaration.source_path(), Path::new(LABEL));
+        assert!(std::ptr::eq(
+            value.declaration.source_path(),
+            decl.source_path()
+        ));
+        assert!(std::ptr::eq(value.declaration.spelling(), decl.spelling()));
         assert_eq!(value.declaration.spelling(), decl.spelling());
         assert!(std::ptr::eq(
             value.declaration.args().unwrap(),
@@ -913,7 +1046,19 @@ impl<'a> Fixture<'a> {
         ));
         assert_eq!(value.initial_partial, None);
         if l.bills.first().is_some_and(|b| b.paid) {
-            assert_eq!(value.initial_selection, selected);
+            let first = &l.bills[0];
+            assert_eq!(
+                first.raw.as_ref().and_then(|r| match r {
+                    ResultAt::Tuple(m) => Some(*m),
+                    _ => None,
+                }),
+                selected
+            );
+            let delivered = match first.delivered {
+                Some(ResultAt::Tuple(m)) => Some(m),
+                _ => None,
+            };
+            assert_eq!(value.initial_selection, delivered);
         }
         for b in l.bills.iter().filter(|b| b.paid) {
             assert_eq!(b.cost, b.units(), "{b:?}");
@@ -936,11 +1081,20 @@ impl<'a> Fixture<'a> {
             value,
             bills: l.bills,
             peak: l.peak,
+            released: l.released,
         };
         if let Some(b) = sample.bills.last().filter(|b| !b.paid) {
             assert!(b.request.is_none() && !b.compared && b.copied.is_none());
-            let Verdict::Insufficient(d) = &sample.value.outcome else {
-                panic!("{}", sample.value)
+            let d = match (&sample.value.outcome, &sample.value.absence) {
+                (Verdict::Insufficient(d), None) => d,
+                (
+                    Verdict::OriginalError(primary),
+                    Some(Absence::Uncertain(Uncertainty::Stopped(d))),
+                ) => {
+                    assert_eq!(primary.errno, Some(libc::ENOENT));
+                    d
+                },
+                _ => panic!("{}", sample.value),
             };
             assert_eq!((d.reason, d.errno), (Stop::Exhausted, None));
             check_site(d, &b.site);
@@ -2158,6 +2312,8 @@ pub(super) fn strict_child(case: &str, mask: bool) {
         Census::capped();
         assert!(capable(true));
         qualification_case(!mask);
+        negative_control(DANGLING);
+        negative_control(SUFFIX);
         other_routes(false, false);
         println!("completed strict {full} masked={mask}");
         return;
@@ -2199,6 +2355,9 @@ pub(super) fn strict_child(case: &str, mask: bool) {
         "{stdout}\n{stderr}"
     );
     assert!(stderr.contains("closing success") && stderr.contains("multiple resets restored"));
+    for path in [DANGLING, SUFFIX] {
+        assert!(stderr.contains(&format!("{path} native absence x2 restored")));
+    }
     if !mask {
         assert!(stderr.contains("linked and plain optional scope fallbacks restored"));
         #[cfg(target_os = "linux")]
@@ -2255,11 +2414,20 @@ pub(super) fn length() {
 }
 
 fn original_failure(base: &File, path: &str, e: i32) {
-    let f = Fixture::new(base, base, path, &[]);
+    let f = Fixture::new(base, base, path, &[b"missing/folder"]);
     let s = f.run(LIMIT, None, None);
-    assert_eq!(s.bills.len(), 1);
+    if e == libc::ENOENT {
+        assert!(matches!(
+            (&s.value.absence, path),
+            (Some(Absence::Dangling { link: 0, .. }), "./dangling")
+                | (Some(Absence::Missing(_)), "./dir/missing")
+        ));
+    } else {
+        assert!(s.value.absence.is_none());
+        assert_eq!(s.bills.len(), 1);
+        assert_eq!(s.peak, 0);
+    }
     assert_eq!(s.bills[0].raw, Some(ResultAt::Error(e)));
-    assert_eq!(s.peak, 0);
     let Verdict::OriginalError(d) = &s.value.outcome else {
         panic!("{}", s.value)
     };
@@ -2267,7 +2435,11 @@ fn original_failure(base: &File, path: &str, e: i32) {
         (d.stage, d.operation, d.native, d.errno),
         (Initial, Op::WholeStat, s.bills[0].native, Some(e))
     );
-    eprintln!("{} bytes original errno {e}, no walk", path.len());
+    eprintln!(
+        "{} bytes original errno {e}, {} bills",
+        path.len(),
+        s.bills.len()
+    );
 }
 
 pub(super) fn errors() {
@@ -2307,9 +2479,11 @@ pub(super) fn errors() {
 
     #[cfg(target_os = "linux")]
     {
-        let missing = Fixture::new(&base, &base, "./dangling", &[]);
+        let missing = Fixture::new(&base, &base, "./dangling", &[b"missing"]);
         // One reached statx denial followed by real fstatat ENOENT.
-        let fallback = missing.run(LIMIT, Some((0, Edit::Error(libc::ENOSYS))), None);
+        let control = missing.run(LIMIT, None, None);
+        let fallback = missing.edited(&control, 0, Edit::MissError(libc::ENOSYS));
+        assert_eq!(&fallback.bills[2..], &control.bills[1..]);
         let Verdict::OriginalError(d) = &fallback.value.outcome else {
             panic!()
         };
@@ -2321,7 +2495,17 @@ pub(super) fn errors() {
                 Some(libc::ENOENT)
             )
         );
-        assert_eq!(fallback.bills.len(), 2);
+        assert_eq!(
+            fallback.bills[0].delivered,
+            Some(ResultAt::Error(libc::ENOSYS))
+        );
+        assert_eq!(fallback.bills[1].native, Some(NativeOperation::Fstatat));
+        assert_eq!(fallback.bills[1].raw, Some(ResultAt::Error(libc::ENOENT)));
+        assert!(matches!(
+            fallback.value.absence,
+            Some(Absence::Dangling { link: 0, .. })
+        ));
+        eprintln!("Initial fallback ENOENT, dangling restored");
     }
     let denied = permission_scratch(Kind::Denied);
     let target = denied.path().join("denied").canonicalize().unwrap();
@@ -2438,6 +2622,91 @@ pub(super) fn completed(case: &str, output: &str) {
         return;
     }
     let require = |marker: &str| assert!(output.contains(marker), "missing {marker} in {output}");
+    if let Some(test) = case.strip_prefix("ordinary_absence_") {
+        let bounds = test == "cutoffs";
+        match test {
+            "dangling" => require(&format!("{DANGLING} native absence x2 restored")),
+            "missing_suffix" => require(&format!("{SUFFIX} native absence x2 restored")),
+            "routes" => {
+                for path in [
+                    "./missing ",
+                    "./links/missing/end ",
+                    "./links/middle ",
+                    "./links/tail ",
+                    "./links/inner ",
+                    "./links/outer ",
+                    "./links/up ",
+                    "./links/dir/../dir/missing ",
+                    "./links/absolute ",
+                ] {
+                    require(path);
+                }
+                require("raw target ");
+            },
+            "views" => require("bounded missing, dangling and uncertainty views restored"),
+            "linux_limit" => require("negative 16 links real limit"),
+            "cutoffs" => {
+                for path in [DANGLING, SUFFIX] {
+                    require(&format!("{path} both passes exact and short restored"));
+                }
+                require("exact/short");
+            },
+            "replay_presence"
+            | "conflicts"
+            | "closing_loss"
+            | "linux_unavailable"
+            | "linux_unexpected_owner"
+            | "linux_repeat_fallback" => {},
+            _ => panic!("missing guard for {case}"),
+        }
+        if bounds || test == "replay_presence" {
+            require(&format!("Closing candidate ENOENT delivered symlink, stopped and restored, cutoffs={bounds}"));
+        }
+        if bounds || test == "conflicts" {
+            for check in ["Candidate", "Recheck"] {
+                require(&format!("Initial {check} ENOENT delivered EACCES, immediate close restored, cutoffs={bounds}"));
+            }
+            for marker in [
+                "Initial LinkRead Error",
+                "Initial LinkRecheck Error",
+                "Closing LinkRead Text",
+                "Closing TerminalNamedStat Inode",
+                "Closing ForwardHeldStat Attachment",
+                "Closing ForwardNamedStat Error",
+                "repeat loss 2 restored",
+                "repeat loss 5 restored",
+                "recheck presence restored",
+                "repeated whole presence restored",
+                "repeated whole denial restored",
+            ] {
+                require(marker);
+            }
+            #[cfg(target_os = "linux")]
+            require("Initial BaseHeldStat Gap");
+        }
+        if bounds || test == "closing_loss" {
+            require("Closing detached WholeStat loss");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if bounds || test == "linux_unavailable" {
+                for path in [DANGLING, SUFFIX] {
+                    for stage in ["Initial", "Closing"] {
+                        require(&format!(
+                            "{path} {stage} qualification ENOENT delivered ENOSYS restored"
+                        ));
+                    }
+                }
+            }
+            if bounds || test == "linux_unexpected_owner" {
+                require("closed EBADF before cursor, peak 2 restored");
+            }
+            if bounds || test == "linux_repeat_fallback" {
+                require(&format!("Closing statx ENOENT delivered ENOSYS, real fallback ENOENT at 30+1 restored, cutoffs={bounds}"));
+            }
+        }
+        return;
+    }
     match case {
         "ordinary_link_routes" => {
             for name in ["here", "bare", "up", "plus", "down", "slash", "tail"] {
@@ -2459,8 +2728,16 @@ pub(super) fn completed(case: &str, output: &str) {
                 require("real limit stopped");
             }
         },
-        "ordinary_link_errors" => require("unreadable linked terminal controls restored"),
-        "ordinary_link_full_buffer" | "ordinary_link_length" => {},
+        "ordinary_link_errors" => {
+            require("unreadable linked terminal controls restored");
+            #[cfg(target_os = "linux")]
+            require("Initial fallback ENOENT, dangling restored");
+        },
+        "ordinary_link_length" => {
+            #[cfg(target_os = "linux")]
+            require("2009 native success, 5007 flattened ENAMETOOLONG, 3003 bytes retained");
+        },
+        "ordinary_link_full_buffer" => {},
         _ => return,
     }
     if !matches!(case, "ordinary_link_routes" | "ordinary_link_errors") {
@@ -2472,4 +2749,1139 @@ pub(super) fn completed(case: &str, output: &str) {
         require("full Prefix single delivery edit");
         require("full Short single delivery edit");
     }
+}
+
+const DANGLING: &str = "./links//./dangling";
+const SUFFIX: &str = "./links//./dir/missing";
+const PLAIN: &str = "./links//./missing";
+const LIVE: &str = "./links//./live";
+const MISS: ResultAt = ResultAt::Error(libc::ENOENT);
+const NAMED: NativeOperation = if cfg!(target_os = "linux") {
+    NativeOperation::Statx
+} else {
+    NativeOperation::Fstatat
+};
+
+struct NegativeTree {
+    dir: TempDir,
+    repo: File,
+    tools: File,
+    links: File,
+    folder: File,
+}
+impl NegativeTree {
+    fn new() -> Self {
+        let (dir, repo) = fixture();
+        let parent = dir.path().join("tools/links");
+        fs::create_dir_all(parent.join("folder")).unwrap();
+        File::create(parent.join("present")).unwrap();
+        for (name, target) in [
+            ("dangling", "missing"),
+            ("dir", "folder"),
+            ("live", "present"),
+        ] {
+            symlink(target, parent.join(name)).unwrap();
+        }
+        let tools = File::open(dir.path().join("tools")).unwrap();
+        let links = File::open(&parent).unwrap();
+        let folder = File::open(parent.join("folder")).unwrap();
+        let identities: HashSet<_> = [&repo, &tools, &links, &folder]
+            .map(|f| held(f.as_raw_fd()))
+            .into_iter()
+            .collect();
+        assert_eq!(identities.len(), 4);
+        Self {
+            dir,
+            repo,
+            tools,
+            links,
+            folder,
+        }
+    }
+    fn case(&self, path: &str) -> Fixture<'_> {
+        Fixture::new(
+            &self.tools,
+            &self.repo,
+            path,
+            &[b"tools/folder/missing/present"],
+        )
+    }
+    fn parent(&self, path: &str) -> Metadata {
+        let fd = if path == SUFFIX {
+            &self.folder
+        } else {
+            &self.links
+        }
+        .as_raw_fd();
+        assert_eq!(
+            witness_stat(fd, Some(c"missing"), NOFOLLOW),
+            Err(libc::ENOENT)
+        );
+        held(fd)
+    }
+}
+
+fn native_miss(native: NativeOperation) -> ManifestNativeMiss {
+    ManifestNativeMiss {
+        native,
+        errno: libc::ENOENT,
+        statx_errno: None,
+    }
+}
+
+impl Sample<'_> {
+    fn primary(&self) -> &Site {
+        let Verdict::OriginalError(d) = &self.value.outcome else {
+            panic!("{}", self.value)
+        };
+        assert_eq!(self.value.initial_selection, None);
+        assert_eq!(
+            (d.stage, d.side, d.operation, d.position),
+            (Initial, Original, Op::WholeStat, 0)
+        );
+        assert_eq!(
+            (d.reason, d.native, d.errno, d.statx_errno),
+            (Stop::Native, Some(NAMED), Some(libc::ENOENT), None)
+        );
+        assert!(
+            d.scoped.is_empty() && d.name.is_none() && d.original.is_none() && d.related.is_none()
+        );
+        assert_eq!(
+            (d.from, d.named, d.expected, d.observed, d.absence_check),
+            (None, None, None, None, None)
+        );
+        d
+    }
+    fn stopped(&self) -> &Site {
+        self.primary();
+        let Some(Absence::Uncertain(Uncertainty::Stopped(stop))) = &self.value.absence else {
+            panic!("{}", self.value)
+        };
+        assert!(stop.scoped.is_empty());
+        stop
+    }
+    fn absent(&self) -> &ManifestAbsenceProof {
+        self.primary();
+        let proof = match &self.value.absence {
+            Some(Absence::Missing(p))
+                if p.initial.position.component.origin() == Origin::Declaration =>
+            {
+                p
+            },
+            Some(Absence::Dangling { link, proof })
+                if proof.initial.position.component.origin() == Origin::Link(*link) =>
+            {
+                proof
+            },
+            _ => panic!("{}", self.value),
+        };
+        assert_eq!(proof.initial, proof.closing);
+        assert_eq!(proof.initial.position.index, proof.initial.steps.len());
+        assert_eq!(proof.initial.candidate, native_miss(NAMED));
+        assert_eq!(proof.initial.recheck, native_miss(NAMED));
+        assert!(self.bills.iter().all(|b| b.site.side == Original && b.paid));
+        proof
+    }
+    fn negative(&self, tree: &NegativeTree, path: &str) {
+        let proof = self.absent();
+        let route = &proof.initial;
+        let base = held(tree.tools.as_raw_fd());
+        let links = held(tree.links.as_raw_fd());
+        let parent = tree.parent(path);
+        let (index, origin, range, declaration) = match path {
+            DANGLING => (2, Origin::Link(1), 0..7, 11..19),
+            SUFFIX => (3, Origin::Declaration, 15..22, 15..22),
+            PLAIN => (1, Origin::Declaration, 11..18, 11..18),
+            _ => panic!(),
+        };
+        assert_eq!(self.value.declaration.spelling(), path);
+        assert_eq!(route.base, base);
+        assert_eq!(
+            (route.parent, route.role, route.position.index),
+            (parent, ManifestPathLinkRole::Terminal, index)
+        );
+        let name = &route.position.component;
+        component_at(name, origin, range, b"missing");
+        assert_eq!(name.declaration_range(), declaration);
+        assert_eq!(
+            name.source_target(),
+            (path == DANGLING).then_some(b"missing".as_slice())
+        );
+        let Step::Forward {
+            name,
+            from,
+            named,
+            held,
+        } = &route.steps[0]
+        else {
+            panic!()
+        };
+        component_at(name, Origin::Declaration, 2..7, b"links");
+        assert_eq!((*from, *named, *held), (base, object_stat(links), links));
+        let linked = path != PLAIN;
+        let probe = linked && cfg!(target_os = "linux");
+        assert_eq!(
+            route.qualification,
+            probe.then(|| native_miss(NativeOperation::QualificationOpen))
+        );
+        if linked {
+            let (spelling, raw, role) = if path == DANGLING {
+                (
+                    "dangling",
+                    b"missing".as_slice(),
+                    ManifestPathLinkRole::Terminal,
+                )
+            } else {
+                (
+                    "dir",
+                    b"folder".as_slice(),
+                    ManifestPathLinkRole::Intermediate,
+                )
+            };
+            let binding = witness_link(&tree.links, spelling, raw);
+            let Step::Link {
+                name,
+                from,
+                named,
+                target,
+                role: actual,
+                restart,
+            } = &route.steps[1]
+            else {
+                panic!()
+            };
+            component_at(
+                name,
+                Origin::Declaration,
+                11..11 + spelling.len(),
+                spelling.as_bytes(),
+            );
+            assert_eq!(
+                (*from, *named, target.as_bytes(), *actual, *restart),
+                (links, binding, raw, role, None)
+            );
+            if path == SUFFIX {
+                let Step::Forward {
+                    name,
+                    from,
+                    named,
+                    held,
+                } = &route.steps[2]
+                else {
+                    panic!()
+                };
+                component_at(name, Origin::Link(1), 0..6, b"folder");
+                assert_eq!(name.declaration_range(), 11..14);
+                assert_eq!((*from, *named, *held), (links, object_stat(parent), parent));
+            }
+        }
+        // Independent sequence for these small fixtures. Every element is
+        // exactly one debit, including Darwin's second held observation.
+        let mut expected = Vec::new();
+        for stage in [Initial, Closing] {
+            use Op::*;
+            let mut push = |op, position, cost| expected.push((stage, op, position, cost));
+            push(WholeStat, 0, 1);
+            push(BaseHeldStat, 0, 1);
+            #[cfg(target_os = "macos")]
+            push(BaseHeldStat, 0, 1);
+            for i in 0..=index {
+                if stage == Closing {
+                    push(Replay, i, 1);
+                }
+                if i == index {
+                    push(TerminalNamedStat, i, 1);
+                    push(TerminalNamedStat, i, 1);
+                } else if i == 1 {
+                    push(
+                        if path == DANGLING {
+                            TerminalNamedStat
+                        } else {
+                            ForwardNamedStat
+                        },
+                        i,
+                        1,
+                    );
+                    if probe {
+                        push(QualificationOpen, i, 2);
+                    }
+                    push(LinkRead, i, 5);
+                    push(LinkRecheck, i, 1);
+                    if stage == Closing {
+                        push(LinkRead, i, 1);
+                    }
+                    push(PushTarget, i, if stage == Initial { 6 } else { 7 });
+                    push(TargetComponent, i + 1, 1);
+                } else {
+                    push(ForwardNamedStat, i, 1);
+                    push(ForwardSearchOpen, i, 2);
+                    push(ForwardHeldStat, i, 1);
+                    #[cfg(target_os = "macos")]
+                    push(ForwardHeldStat, i, 1);
+                    if i == 2 {
+                        push(Resume, i + 1, 1);
+                    }
+                }
+            }
+            let whole = self.one(stage, Original, WholeStat);
+            assert_eq!(whole.raw, Some(MISS));
+            assert_eq!(whole.parent, Some(base));
+            let cursor = self
+                .calls(stage, Original, ForwardSearchOpen)
+                .last()
+                .unwrap()
+                .opened();
+            let misses: Vec<_> = self
+                .calls(stage, Original, TerminalNamedStat)
+                .into_iter()
+                .filter(|b| b.site.position == index)
+                .collect();
+            assert_eq!(misses.len(), 2);
+            for (b, check) in misses.into_iter().zip([
+                if stage == Initial {
+                    AbsenceCheck::Candidate
+                } else {
+                    AbsenceCheck::ReplayCandidate
+                },
+                AbsenceCheck::Recheck,
+            ]) {
+                assert_eq!(b.site.absence_check, Some(check));
+                assert_eq!(b.site.original.as_ref(), Some(&route.position));
+                assert_eq!(
+                    (b.fd(), b.parent, b.site.from, b.native),
+                    (cursor, Some(parent), Some(parent), Some(NAMED))
+                );
+                assert!(b.cursor.is_some());
+                assert_eq!(b.raw, Some(MISS));
+                assert_eq!(
+                    b.request.as_ref().unwrap().call,
+                    CallRecord::StatAt(cstr("missing"), NOFOLLOW)
+                );
+                assert_eq!(b.syscall, Some((-1, Some(libc::ENOENT))));
+            }
+            if probe {
+                let q = self.one(stage, Original, QualificationOpen);
+                assert_eq!(q.site.from, Some(links));
+                assert_eq!(q.raw, Some(MISS));
+                assert_eq!(q.parent, Some(base));
+                assert_eq!(q.syscall, Some((-1, Some(libc::ENOENT))));
+            }
+        }
+        assert_eq!(proof.repeated_whole, native_miss(NAMED));
+        assert_eq!(
+            self.bills
+                .iter()
+                .map(|b| (b.site.stage, b.site.operation, b.site.position, b.cost))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(self.bills.iter().all(|b| b.raw == b.delivered
+            && b.compared == (b.site.operation == Op::Replay || b.site.link_comparison.is_some())));
+        assert_eq!(self.peak, if path == SUFFIX { 2 } else { 1 });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn witness_negative_probe(base: &File, path: &str) {
+    let n = cstr(path);
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = 2;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            base.as_raw_fd(),
+            n.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    };
+    assert_eq!(fd, -1);
+    assert_eq!(errno(), libc::ENOENT);
+}
+
+fn negative_control(path: &str) {
+    let tree = NegativeTree::new();
+    let f = tree.case(path);
+    #[cfg(target_os = "linux")]
+    witness_negative_probe(&tree.tools, path);
+    let sample = f.run(LIMIT, None, None);
+    sample.negative(&tree, path);
+    eprintln!(
+        "{path} native absence x2 restored, {} bills, {} units, peak {}, probes {:?}",
+        sample.bills.len(),
+        sample.cost(sample.bills.len()),
+        sample.peak,
+        sample.absent().initial.qualification
+    );
+}
+pub(super) fn dangling() {
+    negative_control(DANGLING);
+}
+pub(super) fn missing_suffix() {
+    negative_control(SUFFIX);
+}
+
+impl Fixture<'_> {
+    fn edited(&self, control: &Sample<'_>, i: usize, edit: Edit) -> Sample<'_> {
+        let result = self.checked(LIMIT, Some((i, edit)), None, Some(&control.bills[i]));
+        assert_eq!(&result.bills[..i], &control.bills[..i]);
+        result.prefix(control, i + 1);
+        assert_ne!(result.bills[i].delivered, control.bills[i].delivered);
+        assert!(result
+            .bills
+            .iter()
+            .enumerate()
+            .all(|(j, b)| (j == i) == (b.raw != b.delivered)));
+        result
+    }
+
+    // Exercise both sides of every cumulative boundary. At exact fit for
+    // a prefix the next operation is the only unpaid bill.
+    fn negative_sweep(&self, reference: &Sample<'_>, edit: Option<(usize, Edit)>) {
+        let mut sum = 0;
+        let expected = edit.map(|(i, _)| &reference.bills[i]);
+        let primary = reference.diagnostic();
+        for (i, b) in reference.bills.iter().enumerate() {
+            sum += b.units();
+            for (limit, paid) in [(sum - 1, i), (sum, i + 1)] {
+                let run = self.checked(limit, edit, None, expected);
+                assert_eq!(&run.bills[..paid], &reference.bills[..paid]);
+                if paid == reference.bills.len() {
+                    assert_eq!(run.bills.len(), paid);
+                    assert_eq!(run.value.absence, reference.value.absence);
+                    assert_eq!(run.diagnostic(), primary);
+                    assert_eq!(run.released, reference.released);
+                    assert_eq!(run.peak, reference.peak);
+                    continue;
+                }
+                let next = &reference.bills[paid];
+                assert_eq!(run.bills.len(), paid + 1);
+                let unpaid = &run.bills[paid];
+                assert!(!unpaid.paid);
+                assert_eq!(unpaid.site, next.site);
+                assert_eq!(unpaid.cost, next.units());
+                assert_eq!(unpaid.owners, next.owners);
+                assert!(
+                    unpaid.request.is_none()
+                        && unpaid.syscall.is_none()
+                        && !unpaid.boundary
+                        && !unpaid.compared
+                );
+                let stop = if primary.stage == Initial && paid > 0 {
+                    assert_eq!(run.primary(), primary);
+                    run.stopped()
+                } else {
+                    assert!(matches!(run.value.outcome, Verdict::Insufficient(_)));
+                    assert!(run.value.absence.is_none());
+                    run.diagnostic()
+                };
+                assert_eq!(
+                    (stop.reason, stop.errno, stop.absence_check),
+                    (Stop::Exhausted, None, next.site.absence_check)
+                );
+                check_site(stop, &next.site);
+                if let Some(native) = next.native {
+                    assert_eq!(stop.native, Some(native));
+                    let fallback = cfg!(target_os = "linux") && native == NativeOperation::Fstatat;
+                    assert_eq!(stop.statx_errno, fallback.then_some(libc::ENOSYS));
+                    if fallback {
+                        assert!(stop.observed.is_none());
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "exact/short {} pairs through {sum} units, edit {edit:?}, restored",
+            reference.bills.len()
+        );
+    }
+    fn conflict(
+        &self,
+        control: &Sample<'_>,
+        i: usize,
+        edit: Edit,
+        reason: Stop,
+        bounds: bool,
+    ) -> Sample<'_> {
+        let result = self.edited(control, i, edit);
+        assert_eq!(result.primary(), control.primary());
+        let d = result.stopped();
+        let b = &result.bills[i];
+        check_site(d, &b.site);
+        assert_eq!(d.absence_check, b.site.absence_check);
+        assert_eq!(d.reason, reason);
+        assert_eq!(d.native, b.native);
+        assert_eq!(d.statx_errno, None);
+        let errno = match edit {
+            Edit::Error(e) | Edit::MissError(e) => Some(e),
+            _ => None,
+        };
+        assert_eq!(d.errno, errno);
+        if let Edit::MissPresent(m) = edit {
+            assert_eq!((d.expected, d.observed), (None, Some(m)));
+        }
+        let extra = 2 * usize::from(matches!(edit, Edit::Text));
+        assert_eq!(result.bills.len(), i + 1 + extra);
+        if extra > 0 {
+            assert_eq!(d.link_comparison, Some(LinkComparison::Closing));
+            assert_eq!(result.bills[i + 1], control.bills[i + 1]);
+            assert!(result.bills[i + 2].compared);
+            assert_ne!(d.expected_target, d.observed_target);
+        }
+        if let Some(id) = b.cursor {
+            assert!(result.released.contains(&(id, result.bills.len())));
+        }
+        if bounds {
+            self.negative_sweep(&result, Some((i, edit)));
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unavailable(bounds: bool) {
+    for path in [DANGLING, SUFFIX] {
+        let tree = NegativeTree::new();
+        let f = tree.case(path);
+        let control = f.run(LIMIT, None, None);
+        control.negative(&tree, path);
+        for stage in [Initial, Closing] {
+            let i = control.index(|b| b.at(stage, Original, Op::QualificationOpen));
+            let bad = f.conflict(
+                &control,
+                i,
+                Edit::MissError(libc::ENOSYS),
+                Stop::Native,
+                bounds,
+            );
+            let d = bad.stopped();
+            assert_eq!(
+                (d.stage, d.position, d.native),
+                (stage, 1, Some(NativeOperation::QualificationOpen))
+            );
+            assert_eq!(d.from, Some(held(tree.links.as_raw_fd())));
+            assert_eq!(bad.bills[i].delivered, Some(ResultAt::Error(libc::ENOSYS)));
+            assert_eq!(
+                bad.released.last(),
+                Some(&(
+                    if stage == Initial {
+                        1
+                    } else if path == SUFFIX {
+                        3
+                    } else {
+                        2
+                    },
+                    i + 1
+                ))
+            );
+            eprintln!("{path} {stage:?} qualification ENOENT delivered ENOSYS restored");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unexpected_owner(bounds: bool) {
+    let tree = NegativeTree::new();
+    let f = tree.case(LIVE);
+    let control = f.good();
+    let selected = named_stat(tree.dir.path().join("tools/links/present"));
+    assert_eq!(control.value.initial_selection, Some(selected));
+    let edit = Edit::Error(libc::ENOENT);
+    let bad = f.edited(&control, 0, edit);
+    let d = bad.stopped();
+    assert_eq!(
+        (
+            d.stage,
+            d.side,
+            d.operation,
+            d.reason,
+            d.native,
+            d.errno,
+            d.statx_errno
+        ),
+        (
+            Initial,
+            Original,
+            Op::QualificationOpen,
+            Stop::Changed,
+            Some(NativeOperation::QualificationOpen),
+            None,
+            None
+        )
+    );
+    assert_eq!((d.expected, d.observed), (None, None));
+    assert_eq!(d.named, Some(witness_link(&tree.links, "live", b"present")));
+    assert_eq!(
+        bad.bills
+            .iter()
+            .map(|b| b.site.operation)
+            .collect::<Vec<_>>(),
+        [
+            Op::WholeStat,
+            Op::BaseHeldStat,
+            Op::ForwardNamedStat,
+            Op::ForwardSearchOpen,
+            Op::ForwardHeldStat,
+            Op::TerminalNamedStat,
+            Op::QualificationOpen
+        ]
+    );
+    for (b, c) in bad.bills.iter().zip(&control.bills) {
+        assert_eq!(
+            (&b.request, b.native, b.parent, &b.raw, b.cursor, b.cost, b.syscall),
+            (&c.request, c.native, c.parent, &c.raw, c.cursor, c.cost, c.syscall)
+        );
+    }
+    assert_eq!(bad.bills[0].delivered, Some(MISS));
+    let q = &bad.bills[6];
+    let Some(ResultAt::Open(id, fd, m)) = q.raw else {
+        panic!()
+    };
+    assert_eq!((id, m, q.syscall), (2, selected, Some((fd, None))));
+    assert_eq!(bad.released, [(id, 7), (1, 7)]);
+    assert_eq!(bad.peak, 2);
+    if bounds {
+        f.negative_sweep(&bad, Some((0, edit)));
+    }
+    eprintln!("Initial detached miss, real qualification owner {id} fd {fd} closed EBADF before cursor, peak 2 restored");
+}
+
+pub(super) fn closing_loss(bounds: bool) {
+    let tree = NegativeTree::new();
+    let f = tree.case(LIVE);
+    let control = f.good();
+    let i = control.index(|b| b.at(Closing, Original, Op::WholeStat));
+    let edit = Edit::Error(libc::ENOENT);
+    let bad = f.edited(&control, i, edit);
+    assert_eq!(bad.bills.len(), i + 1);
+    let selected = control.value.initial_selection.unwrap();
+    assert_eq!(bad.value.initial_selection, Some(selected));
+    assert_eq!(bad.bills[i].tuple(), selected);
+    assert_eq!(bad.bills[i].delivered, Some(MISS));
+    assert_eq!(
+        bad.value.absence,
+        Some(Absence::Uncertain(Uncertainty::ClosingSelectionLost))
+    );
+    let Verdict::OriginalError(d) = &bad.value.outcome else {
+        panic!()
+    };
+    assert_eq!(
+        (
+            d.stage,
+            d.side,
+            d.operation,
+            d.position,
+            d.reason,
+            d.native,
+            d.errno,
+            d.statx_errno
+        ),
+        (
+            Closing,
+            Original,
+            Op::WholeStat,
+            0,
+            Stop::Native,
+            Some(NAMED),
+            Some(libc::ENOENT),
+            None
+        )
+    );
+    assert_eq!((d.expected, d.observed), (Some(selected), None));
+    assert_eq!(
+        d.scoped,
+        control
+            .proof()
+            .scoped
+            .iter()
+            .filter(|a| a.stage == Initial)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    if bounds {
+        f.negative_sweep(&bad, Some((i, edit)));
+    }
+    eprintln!(
+        "Closing detached WholeStat loss, selection and {} scoped attempts retained, restored",
+        d.scoped.len()
+    );
+}
+
+pub(super) fn replay_presence(bounds: bool) {
+    let tree = NegativeTree::new();
+    let unrelated = witness_link(&tree.links, "live", b"present");
+    let f = tree.case(PLAIN);
+    let control = f.run(LIMIT, None, None);
+    control.negative(&tree, PLAIN);
+    let i = control.index(|b| b.at(Closing, Original, Op::TerminalNamedStat));
+    let bad = f.conflict(
+        &control,
+        i,
+        Edit::MissPresent(unrelated),
+        Stop::Changed,
+        bounds,
+    );
+    let d = bad.stopped();
+    assert_eq!(d.absence_check, Some(AbsenceCheck::ReplayCandidate));
+    assert_eq!(d.named, None);
+    assert_eq!(d.from, Some(tree.parent(PLAIN)));
+    assert_eq!(bad.calls(Closing, Original, Op::TerminalNamedStat).len(), 1);
+    assert_eq!(bad.released.last(), Some(&(2, i + 1)));
+    eprintln!("Closing candidate ENOENT delivered symlink, stopped and restored, cutoffs={bounds}");
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn repeat_fallback(bounds: bool) {
+    let tree = NegativeTree::new();
+    let f = tree.case(SUFFIX);
+    let control = f.run(LIMIT, None, None);
+    control.negative(&tree, SUFFIX);
+    let i = control.index(|b| b.at(Closing, Original, Op::WholeStat));
+    let edit = Edit::MissError(libc::ENOSYS);
+    let result = f.edited(&control, i, edit);
+    assert_eq!(result.primary(), control.primary());
+    assert_eq!(result.calls(Closing, Original, Op::WholeStat).len(), 2);
+    assert_eq!(
+        result.bills[i].delivered,
+        Some(ResultAt::Error(libc::ENOSYS))
+    );
+    let fallback = &result.bills[i + 1];
+    assert_eq!(fallback.site, result.bills[i].site);
+    assert_eq!(fallback.request, result.bills[i].request);
+    assert_eq!(fallback.native, Some(NativeOperation::Fstatat));
+    assert_eq!(
+        (fallback.cost, fallback.syscall),
+        (1, Some((-1, Some(libc::ENOENT))))
+    );
+    assert_eq!(fallback.delivered, Some(MISS));
+    assert_eq!(&result.bills[i + 2..], &control.bills[i + 1..]);
+    let proof = result.absent();
+    assert_eq!(proof.initial, control.absent().initial);
+    assert_eq!(
+        proof.repeated_whole,
+        ManifestNativeMiss {
+            statx_errno: Some(libc::ENOSYS),
+            ..native_miss(NativeOperation::Fstatat)
+        }
+    );
+    if bounds {
+        f.negative_sweep(&result, Some((i, edit)));
+    }
+    eprintln!("Closing statx ENOENT delivered ENOSYS, real fallback ENOENT at {}+1 restored, cutoffs={bounds}",result.cost(i+1));
+}
+
+pub(super) fn absence_conflicts(bounds: bool) {
+    let tree = NegativeTree::new();
+    let f = tree.case(DANGLING);
+    let control = f.run(LIMIT, None, None);
+    control.negative(&tree, DANGLING);
+    let present = named_stat(tree.dir.path().join("tools/links/present"));
+    let first = control
+        .index(|b| b.site.absence_check == Some(AbsenceCheck::Candidate) && b.site.position == 2);
+    for (i, check) in [
+        (first, AbsenceCheck::Candidate),
+        (first + 1, AbsenceCheck::Recheck),
+    ] {
+        let bad = f.conflict(
+            &control,
+            i,
+            Edit::MissError(libc::EACCES),
+            Stop::Native,
+            bounds,
+        );
+        let d = bad.stopped();
+        assert_eq!(d.absence_check, Some(check));
+        assert_eq!(d.position, 2);
+        assert_eq!(d.name.as_deref(), Some(c"missing"));
+        assert_eq!(d.from, Some(tree.parent(DANGLING)));
+        assert_eq!(
+            (d.named, d.expected, d.observed, d.related.as_ref()),
+            (None, None, None, None)
+        );
+        assert_eq!(
+            d.original.as_ref(),
+            Some(&control.absent().initial.position)
+        );
+        assert_eq!(bad.bills[i].delivered, Some(ResultAt::Error(libc::EACCES)));
+        assert_eq!(bad.released, [(1, i + 1)]);
+        eprintln!(
+            "Initial {check:?} ENOENT delivered EACCES, immediate close restored, cutoffs={bounds}"
+        );
+    }
+    f.conflict(
+        &control,
+        first + 1,
+        Edit::MissPresent(present),
+        Stop::Changed,
+        bounds,
+    );
+    eprintln!("recheck presence restored");
+    let whole = control.index(|b| b.at(Closing, Original, Op::WholeStat));
+    f.conflict(
+        &control,
+        whole,
+        Edit::MissPresent(present),
+        Stop::Changed,
+        bounds,
+    );
+    eprintln!("repeated whole presence restored");
+    f.conflict(
+        &control,
+        whole,
+        Edit::MissError(libc::EACCES),
+        Stop::Native,
+        bounds,
+    );
+    eprintln!("repeated whole denial restored");
+    for (stage, op, edit, reason) in [
+        (
+            Initial,
+            Op::LinkRead,
+            Edit::Error(libc::ENOENT),
+            Stop::LostBinding,
+        ),
+        (
+            Initial,
+            Op::LinkRecheck,
+            Edit::Error(libc::ENOENT),
+            Stop::LostBinding,
+        ),
+        (Closing, Op::LinkRead, Edit::Text, Stop::Changed),
+        (Closing, Op::TerminalNamedStat, Edit::Inode, Stop::Changed),
+        (
+            Closing,
+            Op::ForwardHeldStat,
+            Edit::Attachment,
+            Stop::Changed,
+        ),
+        (
+            Closing,
+            Op::ForwardNamedStat,
+            Edit::Error(libc::ENOENT),
+            Stop::LostBinding,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            Initial,
+            Op::BaseHeldStat,
+            Edit::Gap,
+            Stop::Evidence(EvidenceGap::Partial(super::super::PartialStatx {
+                mask: 0x101,
+                file_type: Some(libc::S_IFDIR),
+                device: held(tree.tools.as_raw_fd()).device,
+                inode: Some(held(tree.tools.as_raw_fd()).inode),
+                mount: None,
+            })),
+        ),
+    ] {
+        let i = control.index(|b| {
+            b.at(stage, Original, op)
+                && b.request.is_some()
+                && (op != Op::ForwardHeldStat || b.native == Some(held_native()))
+        });
+        f.conflict(&control, i, edit, reason, bounds);
+        eprintln!("{stage:?} {op:?} {edit:?} stopped and restored");
+    }
+    for (path, index) in [
+        ("./links/../links/missing", 2),
+        ("./links/dir/../../links/missing", 5),
+    ] {
+        let f = tree.case(path);
+        let control = f.run(LIMIT, None, None);
+        control.absent();
+        let i = control.index(|b| {
+            b.at(Initial, Original, Op::ForwardNamedStat)
+                && b.site.position == index
+                && b.request.is_some()
+        });
+        let bad = f.conflict(
+            &control,
+            i,
+            Edit::Error(libc::ENOENT),
+            Stop::LostBinding,
+            bounds,
+        );
+        let d = bad.stopped();
+        assert_eq!(d.named, Some(held(tree.links.as_raw_fd())));
+        assert_eq!(d.related.as_ref().unwrap().index, 0);
+        eprintln!("repeat loss {index} restored");
+    }
+}
+
+pub(super) fn absence_cutoffs() {
+    let tree = NegativeTree::new();
+    for path in [DANGLING, SUFFIX] {
+        let f = tree.case(path);
+        let control = f.run(LIMIT, None, None);
+        control.negative(&tree, path);
+        f.negative_sweep(&control, None);
+        eprintln!("{path} both passes exact and short restored");
+    }
+    replay_presence(true);
+    absence_conflicts(true);
+    closing_loss(true);
+    #[cfg(target_os = "linux")]
+    {
+        unavailable(true);
+        unexpected_owner(true);
+        repeat_fallback(true);
+    }
+}
+
+pub(super) fn absence_routes() {
+    use ManifestPathLinkRole::{Intermediate, Terminal};
+    let tree = NegativeTree::new();
+    let links = tree.dir.path().join("tools/links").canonicalize().unwrap();
+    let absolute = links.join("folder/missing");
+    symlink(&absolute, links.join("absolute")).unwrap();
+    for (name, text) in [
+        ("inner", "dangling"),
+        ("outer", "dir//./missing"),
+        ("up", "folder/../missing"),
+        ("tail", "missing/"),
+        ("middle", "missing/end"),
+    ] {
+        symlink(text, links.join(name)).unwrap();
+    }
+    let parent = held(tree.links.as_raw_fd());
+    let folder = held(tree.folder.as_raw_fd());
+    for (path, origin, range, outer, role, held_parent) in [
+        (
+            "./missing",
+            Origin::Declaration,
+            2..9,
+            2..9,
+            Terminal,
+            held(tree.tools.as_raw_fd()),
+        ),
+        (
+            "./links/missing/end",
+            Origin::Declaration,
+            8..15,
+            8..15,
+            Intermediate,
+            parent,
+        ),
+        (
+            "./links/middle",
+            Origin::Link(1),
+            0..7,
+            8..14,
+            Intermediate,
+            parent,
+        ),
+        (
+            "./links/tail",
+            Origin::Link(1),
+            0..7,
+            8..12,
+            Intermediate,
+            parent,
+        ),
+        (
+            "./links/inner",
+            Origin::Link(2),
+            0..7,
+            8..13,
+            Terminal,
+            parent,
+        ),
+        (
+            "./links/outer",
+            Origin::Link(1),
+            7..14,
+            8..13,
+            Terminal,
+            folder,
+        ),
+        (
+            "./links/up",
+            Origin::Link(1),
+            10..17,
+            8..10,
+            Terminal,
+            parent,
+        ),
+        (
+            "./links/dir/../dir/missing",
+            Origin::Declaration,
+            19..26,
+            19..26,
+            Terminal,
+            folder,
+        ),
+        (
+            "./links/absolute",
+            Origin::Link(1),
+            absolute.as_os_str().len() - 7..absolute.as_os_str().len(),
+            8..16,
+            Terminal,
+            folder,
+        ),
+    ] {
+        let f = Fixture::new(
+            &tree.tools,
+            &tree.repo,
+            path,
+            &[
+                b"folder/missing/dangling/dir",
+                absolute.as_os_str().as_bytes(),
+            ],
+        );
+        let result = f.run(LIMIT, None, None);
+        let route = &result.absent().initial;
+        let component = &route.position.component;
+        component_at(component, origin, range, b"missing");
+        assert_eq!(component.declaration_range(), outer);
+        assert_eq!((route.role, route.parent), (role, held_parent));
+        if let Origin::Link(i) = origin {
+            let Step::Link {
+                target, restart, ..
+            } = &route.steps[i]
+            else {
+                panic!()
+            };
+            assert_eq!(component.source_target(), Some(target.as_bytes()));
+            assert_eq!(
+                *restart,
+                (path == "./links/absolute").then(|| path_stat("/"))
+            );
+        }
+        eprintln!("{path} {origin:?} {role:?} restored");
+    }
+    let raw = b"folder/bad-\xff";
+    if let Err(e) = symlink(OsStr::from_bytes(raw), links.join("raw")) {
+        assert!(
+            cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ),
+            "{e}"
+        );
+        eprintln!("raw target unavailable EILSEQ");
+        return;
+    }
+    let f = Fixture::new(&tree.tools, &tree.repo, "./links/raw", &[raw]);
+    match witness_stat(tree.tools.as_raw_fd(), Some(c"./links/raw"), 0) {
+        Err(libc::ENOENT) => {
+            let s = f.run(LIMIT, None, None);
+            let name = &s.absent().initial.position.component;
+            component_at(name, Origin::Link(1), 7..12, b"bad-\xff");
+            assert_eq!(name.source_target(), Some(raw.as_slice()));
+            for view in super::super::tests::renderings(&s.value) {
+                assert!(view.contains(r"bad-\xff") && view.len() <= 5120);
+            }
+            eprintln!("raw target retained and restored");
+        },
+        #[cfg(target_os = "macos")]
+        Err(libc::EILSEQ) => eprintln!("raw target unavailable EILSEQ"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn absence_limit() {
+    let (dir, base) = fixture();
+    let mut allowed = String::from("missing");
+    for i in 0..16 {
+        let next = if i == 15 {
+            "missing".into()
+        } else {
+            format!("l{}", i + 1)
+        };
+        symlink("./".repeat(1800) + &next, dir.path().join(format!("l{i}"))).unwrap();
+        allowed.push_str(&format!("/l{i}"));
+    }
+    witness_negative_probe(&base, "./l0");
+    let f = Fixture::new(&base, &base, "./l0", &[allowed.as_bytes()]);
+    let result = f.run(LIMIT, None, None);
+    assert_eq!(result.bills[0].raw, Some(MISS));
+    for stage in [Initial, Closing] {
+        assert_eq!(
+            result.one(stage, Original, Op::QualificationOpen).raw,
+            Some(MISS)
+        );
+        assert_eq!(result.one(stage, Original, Op::WholeStat).raw, Some(MISS));
+    }
+    let d = result.stopped();
+    assert_eq!(
+        (d.stage, d.reason, d.errno),
+        (Closing, Stop::Exhausted, None)
+    );
+    let unpaid = result.bills.last().unwrap();
+    assert!(!unpaid.paid);
+    let paid = result.cost(result.bills.len() - 1);
+    assert_eq!(unpaid.site.operation, Op::PushTarget);
+    let next = 1 + (1800_usize * 2 + "missing".len()).div_ceil(64) * 6;
+    assert_eq!(unpaid.cost, next);
+    assert!(paid <= LIMIT && paid + next > LIMIT);
+    assert_eq!(result.peak, 0);
+    eprintln!(
+        "negative 16 links real limit {paid} + {} at {:?}, peak 0 restored",
+        unpaid.cost, d.operation
+    );
+}
+
+pub(super) fn absence_views() {
+    use super::super::tests::renderings;
+    let tree = NegativeTree::new();
+    let mut label = b"label-\xff\n".to_vec();
+    label.resize(256, 1);
+    label.extend(b"source-secret");
+    let source = Path::new(OsStr::from_bytes(&label));
+    let target = format!("{}missing\nname/target-secret", "./".repeat(140));
+    symlink(target, tree.dir.path().join("tools/links/view-secret")).unwrap();
+    for (tail, kind) in [("view-secret", "Dangling"), ("missing-secret", "Missing")] {
+        let command = ManifestCommand {
+            program: ManifestProgram::RelativePath(format!("{}links/{tail}", "./".repeat(140))),
+            args: vec!["argv-secret".into()],
+        };
+        let value = validate_manifest_path(
+            Declaration::command(source, &command),
+            tree.tools.as_fd(),
+            tree.repo.as_fd(),
+        )
+        .unwrap();
+        for view in renderings(&value) {
+            assert!(view.len() <= 5120 && view.contains("OriginalError") && view.contains(kind));
+            assert!(view.contains("\\xff\\n") && !view.contains('\n'));
+            for text in [
+                "source-secret",
+                "view-secret",
+                "target-secret",
+                "argv-secret",
+                "ManifestPathStep",
+            ] {
+                assert!(!view.contains(text));
+            }
+            if kind == "Dangling" {
+                assert!(
+                    view.contains("missing\\nname")
+                        && view.contains("Link(1)")
+                        && view.contains("Intermediate")
+                );
+            } else {
+                assert!(view.contains("Terminal") && view.contains("Declaration"));
+            }
+        }
+    }
+    let f = tree.case(DANGLING);
+    let control = f.run(LIMIT, None, None);
+    let i = control
+        .index(|b| b.site.position == 2 && b.site.absence_check == Some(AbsenceCheck::Candidate));
+    let result = f.edited(&control, i, Edit::MissError(libc::EACCES));
+    for view in renderings(&result.value) {
+        for text in [
+            "OriginalError",
+            "Uncertain",
+            "Initial",
+            "TerminalNamedStat",
+            "Candidate",
+            "Native",
+            "errno Some(2)",
+            "errno Some(13)",
+        ] {
+            assert!(view.contains(text), "{view}");
+        }
+        assert!(view.len() <= 5120 && !view.contains("kept"));
+    }
+    eprintln!("bounded missing, dangling and uncertainty views restored");
 }

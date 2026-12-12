@@ -110,12 +110,15 @@ pub struct OriginalPosition {
 /// The observations available at the operation that stopped the proof.
 /// Positions and scan entry numbers are zero-based. A recovered name need
 /// not have an original position. An unsuccessful syscall supplies no tuple.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ManifestPathDiagnostic {
     pub stage: ValidationStage,
     pub side: ValidationSide,
     pub operation: ValidationOperation,
     pub reason: ValidationReason,
+    /// Which no-follow lookup stopped a negative walk. The operation gives
+    /// the role (ForwardNamedStat or TerminalNamedStat).
+    pub absence_check: Option<AbsenceCheck>,
     pub errno: Option<i32>,
     pub native: Option<NativeOperation>,
     /// Separate from the errno of an actual whole-operand lookup failure.
@@ -274,12 +277,122 @@ pub enum ManifestValidationOutcome<'fd> {
     Confirmed(Box<ManifestPathProof>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbsenceCheck {
+    Candidate,
+    /// The candidate at the exact endpoint established by the first pass.
+    ReplayCandidate,
+    Recheck,
+}
+
+/// An actual ENOENT, including any failed statx before a followed fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestNativeMiss {
+    pub native: NativeOperation,
+    pub errno: i32,
+    pub statx_errno: Option<i32>,
+}
+
+/// One walk to the first absent single name. No descriptor is retained.
+#[derive(PartialEq, Eq)]
+pub struct ManifestAbsentRoute {
+    pub base: Tuple,
+    pub steps: Vec<Step>,
+    pub parent: Tuple,
+    pub position: OriginalPosition,
+    pub role: ManifestPathLinkRole,
+    /// Required on Linux when the prefix contains a link.
+    pub qualification: Option<ManifestNativeMiss>,
+    pub candidate: ManifestNativeMiss,
+    pub recheck: ManifestNativeMiss,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct ManifestAbsenceProof {
+    pub initial: ManifestAbsentRoute,
+    pub repeated_whole: ManifestNativeMiss,
+    pub closing: ManifestAbsentRoute,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum ManifestAbsenceUncertainty {
+    /// A positive initial selection was followed by a whole-operand ENOENT.
+    ClosingSelectionLost,
+    Stopped(Box<ManifestPathDiagnostic>),
+}
+
+/// Supplemental, point-in-time evidence for an OriginalError. This never
+/// authorizes creating a file or implies containment under the supplied root.
+#[derive(PartialEq, Eq)]
+pub enum ManifestPathAbsence {
+    Missing(Box<ManifestAbsenceProof>),
+    Dangling {
+        /// Index of the link supplying the absent component in each route.
+        link: usize,
+        proof: Box<ManifestAbsenceProof>,
+    },
+    Uncertain(ManifestAbsenceUncertainty),
+}
+
+impl fmt::Display for ManifestAbsentRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = &self.position.component;
+        write!(
+            f,
+            "{:?} {:?} at {} in {:?}",
+            self.role,
+            Excerpt(name.as_bytes()),
+            self.position.index,
+            name.origin()
+        )
+    }
+}
+
+impl fmt::Display for ManifestAbsenceProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.initial.fmt(f)
+    }
+}
+
+impl fmt::Display for ManifestAbsenceUncertainty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClosingSelectionLost => f.write_str("ClosingSelectionLost"),
+            Self::Stopped(d) => write!(
+                f,
+                "{:?} {:?} {:?} at {} {:?}, native {:?}, errno {:?}, auxiliary statx errno {:?}",
+                d.stage,
+                d.operation,
+                d.absence_check,
+                d.position,
+                d.reason,
+                d.native,
+                d.errno,
+                d.statx_errno
+            ),
+        }
+    }
+}
+
+impl fmt::Display for ManifestPathAbsence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(p) => write!(f, "Missing {p}"),
+            Self::Dangling { proof, .. } => write!(f, "Dangling {proof}"),
+            Self::Uncertain(why) => write!(f, "Uncertain {why}"),
+        }
+    }
+}
+
 pub struct ManifestPathValidation<'decl, 'fd> {
     pub declaration: ManifestPathDeclaration<'decl>,
     /// Successful followed whole-operand metadata, including nonregular results.
     pub initial_selection: Option<Tuple>,
     /// Raw partial success, including when only the type was available.
     pub initial_partial: Option<PartialStatx>,
+    /// Present only for a native whole-operand ENOENT. The primary error
+    /// and any successful initial selection remain available separately.
+    pub absence: Option<ManifestPathAbsence>,
     pub outcome: ManifestValidationOutcome<'fd>,
 }
 
@@ -322,7 +435,11 @@ impl fmt::Display for ManifestPathValidation<'_, '_> {
             f,
             "{}: {:?} {}",
             self.declaration, self.initial_selection, self.outcome
-        )
+        )?;
+        if let Some(absence) = &self.absence {
+            write!(f, ", {absence}")?;
+        }
+        Ok(())
     }
 }
 
@@ -336,6 +453,10 @@ macro_rules! summary_debug {
     )*};
 }
 summary_debug!(
+    ManifestAbsentRoute,
+    ManifestAbsenceProof,
+    ManifestAbsenceUncertainty,
+    ManifestPathAbsence,
     ManifestPathValidation<'_, '_>,
     ManifestValidationOutcome<'_>,
     ManifestPathProof,
@@ -353,6 +474,7 @@ impl Site {
             operation,
             position,
             reason: Reason::Native,
+            absence_check: None,
             errno: None,
             native: None,
             statx_errno: None,
@@ -421,6 +543,36 @@ impl Site {
             Reason::Native
         });
         error.errno = Some(errno);
+        error
+    }
+
+    fn miss(self: Box<Self>) -> ProofResult<ManifestNativeMiss> {
+        if self.reason != Reason::Native || self.errno != Some(libc::ENOENT) {
+            return Err(self);
+        }
+        Ok(ManifestNativeMiss {
+            native: self.native.expect("native request failure"),
+            errno: libc::ENOENT,
+            statx_errno: self.statx_errno,
+        })
+    }
+
+    fn unexpected_presence(&self, observed: NativeSelection) -> Box<Self> {
+        let mut error = match observed.required() {
+            Ok(tuple) => {
+                let mut error = self.stop(Reason::Changed);
+                error.observed = Some(tuple);
+                error
+            },
+            Err(gap) => self.gap(gap, observed.metadata()),
+        };
+        error.native = Some(
+            if cfg!(target_os = "macos") || error.statx_errno.is_some() {
+                NativeOperation::Fstatat
+            } else {
+                NativeOperation::Statx
+            },
+        );
         error
     }
 
@@ -990,7 +1142,7 @@ impl Originals {
         proof: &mut Proof<'_>,
         site: &mut Site,
         reply: Tuple,
-        selection: Tuple,
+        selection: Option<Tuple>,
     ) -> ProofResult<()> {
         let Some(from) = site.from else {
             self.directory(site, reply)?;
@@ -1028,9 +1180,15 @@ impl Originals {
                     return Ok(());
                 }
                 if site.operation == Op::TerminalNamedStat {
-                    return site.check(selection, reply);
+                    return match selection {
+                        Some(selected) => site.check(selected, reply),
+                        None => Err(site.unexpected_presence(NativeSelection::Complete(reply))),
+                    };
                 }
                 if reply.file_type != libc::S_IFDIR {
+                    if selection.is_none() {
+                        return Err(site.unexpected_presence(NativeSelection::Complete(reply)));
+                    }
                     site.observed = Some(reply);
                     return Err(site.stop(Reason::Changed));
                 }
@@ -1101,19 +1259,46 @@ impl ManifestOriginalRoute {
             .iter()
             .any(|step| matches!(step, Step::Link { .. }))
     }
+}
 
+enum OriginalWalk {
+    Present(ManifestOriginalRoute),
+    Absent(ManifestAbsentRoute),
+}
+
+#[derive(Clone, Copy)]
+struct Replay<'a> {
+    base: Tuple,
+    steps: &'a [Step],
+    endpoint: &'a ManifestPathComponent,
+    parent: Tuple,
+    terminal: bool,
+    named: Option<Tuple>,
+}
+
+impl Replay<'_> {
     // Compare the actual cursor before touching the binding. The terminal is
     // separate, so neither an early end nor an extra step can alias its index.
-    fn replay(&self, site: &mut Site, last: bool) -> ProofResult<()> {
-        let (name, parent, terminal) = match self.steps.get(site.position) {
-            Some(Step::Forward { name, from, .. } | Step::Parent { name, from, .. }) => {
-                (name, *from, false)
-            },
+    fn check_position(&self, site: &mut Site, last: bool) -> ProofResult<()> {
+        let (name, parent, terminal, expected) = match self.steps.get(site.position) {
+            Some(Step::Forward {
+                name, from, held, ..
+            }) => (name, *from, false, Some(*held)),
+            Some(Step::Parent { name, from, to }) => (name, *from, false, Some(*to)),
             Some(Step::Link {
-                name, from, role, ..
-            }) => (name, *from, *role == ManifestPathLinkRole::Terminal),
+                name,
+                from,
+                role,
+                named,
+                ..
+            }) => (
+                name,
+                *from,
+                *role == ManifestPathLinkRole::Terminal,
+                Some(*named),
+            ),
             None if site.position == self.steps.len() => {
-                (&self.terminal, self.terminal_parent, true)
+                (self.endpoint, self.parent, self.terminal, self.named)
             },
             None => return Err(site.stop(Reason::Changed)),
         };
@@ -1133,7 +1318,10 @@ impl ManifestOriginalRoute {
             return Err(site.stop(Reason::Changed));
         }
         site.check(parent, site.from.expect("live cursor"))?;
-        site.expected = Some(self.expected(site.position));
+        site.expected = expected;
+        if expected.is_none() {
+            site.absence_check = Some(AbsenceCheck::ReplayCandidate);
+        }
         Ok(())
     }
 }
@@ -1160,25 +1348,33 @@ impl Proof<'_> {
         mut site: Site,
         base: BorrowedFd<'_>,
         path: &CStr,
-        selection: Tuple,
-    ) -> ProofResult<()> {
+        selection: Option<Tuple>,
+    ) -> ProofResult<Option<ManifestNativeMiss>> {
         site.operation = Op::QualificationOpen;
-        site.expected = Some(selection);
-        let Reply::Qualified(fd) = self.request(
+        site.expected = selection;
+        let reply = self.request(
             &site,
             Request {
                 fd: base.as_raw_fd(),
                 phase: None,
                 call: Call::Qualify(path),
             },
-        )?
-        else {
-            unreachable!("qualification reply")
+        );
+        let owner = match reply {
+            Ok(Reply::Qualified(fd)) => Owner::new(fd),
+            Err(error) if selection.is_none() => return error.miss().map(Some),
+            Err(error) => return Err(error),
+            _ => unreachable!("qualification reply"),
         };
-        let owner = Owner::new(fd);
+        let Some(selection) = selection else {
+            drop(owner);
+            site.native = Some(NativeOperation::QualificationOpen);
+            return Err(site.stop(Reason::Changed));
+        };
         site.operation = Op::QualificationHeldStat;
         let held = self.stat(&site, owner.as_fd(), Call::Stat)?;
-        self.compare(&mut site, selection, held)
+        self.compare(&mut site, selection, held)?;
+        Ok(None)
     }
 
     fn compare_target(
@@ -1211,7 +1407,7 @@ impl Proof<'_> {
         mut site: Site,
         parent: BorrowedFd<'_>,
         records: &mut Originals,
-        replay: Option<&ManifestOriginalRoute>,
+        replay: Option<Replay<'_>>,
     ) -> ProofResult<ManifestLinkTarget> {
         let original = site.original.clone().expect("link occurrence");
         let from = site.from.expect("link parent");
@@ -1294,10 +1490,10 @@ impl Proof<'_> {
         &mut self,
         base: BorrowedFd<'_>,
         path: &CStr,
-        selection: Tuple,
+        selection: Option<Tuple>,
         records: &mut Originals,
-        replay: Option<&ManifestOriginalRoute>,
-    ) -> ProofResult<ManifestOriginalRoute> {
+        replay: Option<Replay<'_>>,
+    ) -> ProofResult<OriginalWalk> {
         let stage = if replay.is_some() { Closing } else { Initial };
         let mut start = Site::new(stage, Original, Op::BaseHeldStat, 0);
         start.expected = records.base;
@@ -1314,6 +1510,10 @@ impl Proof<'_> {
         let mut pending = Vec::new();
         #[cfg(target_os = "linux")]
         let mut qualified = false;
+        #[cfg(target_os = "linux")]
+        let mut qualification = None;
+        #[cfg(target_os = "macos")]
+        let qualification = None;
         loop {
             let mut site = Site::new(stage, Original, Op::TargetComponent, steps.len());
             site.from = Some(current);
@@ -1365,10 +1565,11 @@ impl Proof<'_> {
             let parent = part == b"..";
             if let Some(route) = replay {
                 site.operation = Op::Replay;
-                if source.link.is_some() {
+                if source.link.is_some() || selection.is_none() {
                     self.charge(&site, 1)?;
+                    self.observations.comparison(&site);
                 }
-                route.replay(&mut site, last)?;
+                route.check_position(&mut site, last)?;
             }
             if !parent {
                 site.operation = if last {
@@ -1377,14 +1578,20 @@ impl Proof<'_> {
                     Op::ForwardNamedStat
                 };
                 site.named = site.expected;
-                let named = self
-                    .stat(&site, cursor.as_fd(), no_follow(name.as_c_str()))
-                    .map_err(|mut error| {
-                        // A linked expansion relies on its prior bindings,
-                        // including detours. Preserve the plain walk's native
-                        // failure when a repeat stat itself is unavailable.
+                if selection.is_none() && stage == Initial {
+                    site.absence_check = Some(AbsenceCheck::Candidate);
+                }
+                let lookup = no_follow(name.as_c_str());
+                let named = match self.stat(&site, cursor.as_fd(), lookup) {
+                    Ok(reply) if site.absence_check == Some(AbsenceCheck::ReplayCandidate) => {
+                        return Err(site.unexpected_presence(NativeSelection::Complete(reply)));
+                    },
+                    Ok(reply) => reply,
+                    Err(mut error) => {
+                        // Only a fresh name can be absent. Keep the plain
+                        // positive walk's native repeat-error semantics.
                         if stage == Initial
-                            && !records.targets.is_empty()
+                            && (selection.is_none() || !records.targets.is_empty())
                             && error.errno == Some(libc::ENOENT)
                             && let Some((prior, binding)) = records
                                 .bindings
@@ -1396,18 +1603,46 @@ impl Proof<'_> {
                             error.named = Some(*binding);
                             error.reason = Reason::LostBinding;
                         }
-                        error
-                    })?;
+                        if site.absence_check.is_none() {
+                            return Err(error);
+                        }
+                        let candidate = error.miss()?;
+                        site.absence_check = Some(AbsenceCheck::Recheck);
+                        let recheck = match self.stat(&site, cursor.as_fd(), lookup) {
+                            Err(error) => error.miss()?,
+                            Ok(reply) => {
+                                return Err(
+                                    site.unexpected_presence(NativeSelection::Complete(reply))
+                                )
+                            },
+                        };
+                        return Ok(OriginalWalk::Absent(ManifestAbsentRoute {
+                            base: base_held,
+                            steps,
+                            parent: current,
+                            position: site.original.expect("named candidate"),
+                            role: if last {
+                                ManifestPathLinkRole::Terminal
+                            } else {
+                                ManifestPathLinkRole::Intermediate
+                            },
+                            qualification,
+                            candidate,
+                            recheck,
+                        }));
+                    },
+                };
                 if let Some(expected) = site.expected {
                     site.check(expected, named)?;
                 } else {
                     records.record(self, &mut site, named, selection)?;
                 }
+                site.absence_check = None;
                 site.named = Some(named);
                 if named.file_type == libc::S_IFLNK {
                     #[cfg(target_os = "linux")]
                     if !qualified {
-                        self.qualify(site.clone(), base, path, selection)?;
+                        qualification = self.qualify(site.clone(), base, path, selection)?;
                         qualified = true;
                     }
                     let target = self.link_target(site.clone(), cursor.as_fd(), records, replay)?;
@@ -1449,13 +1684,13 @@ impl Proof<'_> {
                     continue;
                 }
                 if last {
-                    return Ok(ManifestOriginalRoute {
+                    return Ok(OriginalWalk::Present(ManifestOriginalRoute {
                         base: base_held,
                         steps,
                         terminal_parent: current,
                         terminal: name,
                         named,
-                    });
+                    }));
                 }
             }
             site.operation = if parent {
@@ -1490,6 +1725,41 @@ impl Proof<'_> {
             });
             cursor = Cursor::Reached(owner);
         }
+    }
+
+    fn absence(&mut self, base: BorrowedFd<'_>, path: &CStr) -> ProofResult<ManifestPathAbsence> {
+        let mut records = Originals::default();
+        let OriginalWalk::Absent(initial) = self.original(base, path, None, &mut records, None)?
+        else {
+            unreachable!("a negative walk rejects a present endpoint")
+        };
+        let whole = Site::new(Closing, Original, Op::WholeStat, 0);
+        let repeated_whole = match self.request(&whole, followed(base, path)) {
+            Err(error) => error.miss()?,
+            Ok(reply) => return Err(whole.unexpected_presence(reply.selection())),
+        };
+        let replay = Replay {
+            base: initial.base,
+            steps: &initial.steps,
+            endpoint: &initial.position.component,
+            parent: initial.parent,
+            terminal: initial.role == ManifestPathLinkRole::Terminal,
+            named: None,
+        };
+        let OriginalWalk::Absent(closing) =
+            self.original(base, path, None, &mut records, Some(replay))?
+        else {
+            unreachable!("a negative replay rejects a present endpoint")
+        };
+        let proof = Box::new(ManifestAbsenceProof {
+            initial,
+            repeated_whole,
+            closing,
+        });
+        Ok(match proof.initial.position.component.origin() {
+            ManifestPathOrigin::Declaration => ManifestPathAbsence::Missing(proof),
+            ManifestPathOrigin::Link(link) => ManifestPathAbsence::Dangling { link, proof },
+        })
     }
 
     fn ascend(
@@ -1881,7 +2151,11 @@ impl Proof<'_> {
             return Ok(Nonregular);
         };
         let mut records = Originals::default();
-        let original = self.original(base, path, selection, &mut records, None)?;
+        let OriginalWalk::Present(original) =
+            self.original(base, path, Some(selection), &mut records, None)?
+        else {
+            unreachable!("a positive walk rejects a missing endpoint")
+        };
         let root_stat = Site::new(Initial, Rooted, Op::RootHeldStat, 0);
         let held = self.stat(&root_stat, root, Call::Stat)?;
         if base.as_raw_fd() == root.as_raw_fd() {
@@ -1925,8 +2199,19 @@ impl Proof<'_> {
                 self.selection(&whole, base, path, initial)?
                     .expect("closing checks even a nonregular result"),
             )?;
-            let repeated =
-                self.original(base, path, selection, &mut records, Some(&route.original))?;
+            let replay = Replay {
+                base: route.original.base,
+                steps: &route.original.steps,
+                endpoint: &route.original.terminal,
+                parent: route.original.terminal_parent,
+                terminal: true,
+                named: Some(route.original.named),
+            };
+            let OriginalWalk::Present(repeated) =
+                self.original(base, path, Some(selection), &mut records, Some(replay))?
+            else {
+                unreachable!("a positive replay rejects a missing endpoint")
+            };
             let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
             let observed = self.stat(&closing, root, Call::Stat)?;
             closing.check(held, observed)?;
@@ -1985,6 +2270,12 @@ impl Proof<'_> {
 /// are live. Closing repeats the original selection and both named walks.
 /// Missing or incomparable evidence is insufficient, while disagreement
 /// between comparable observations contradicts the proof.
+///
+/// A native whole-operand ENOENT remains an OriginalError. After an initial
+/// miss, two original walks must corroborate the same absent name, including
+/// no-magic qualification on Linux for linked paths. Diagnostic failures
+/// (including exhaustion of the shared allowance) and loss of a positive
+/// selection at closing are separate uncertainty in [ManifestPathValidation::absence].
 pub fn validate_manifest_path<'decl, 'fd>(
     declaration: ManifestPathDeclaration<'decl>,
     manifest_parent: BorrowedFd<'fd>,
@@ -2007,6 +2298,7 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
     observations: &dyn Observations,
 ) -> Result<ManifestPathValidation<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
     use ManifestValidationOutcome::*;
+    let mut absence = None;
     let mut initial_selection = None;
     let outcome = match admitted_path(declaration)? {
         None => Lookup,
@@ -2021,17 +2313,26 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
                 .validate(base, root, &path, &mut initial_selection)
                 .unwrap_or_else(|mut error| {
                     error.finish_name();
+                    let original_error = error.reason == Reason::Native
+                        && error.operation == Op::WholeStat
+                        && matches!(
+                            error.native,
+                            Some(NativeOperation::Statx | NativeOperation::Fstatat)
+                        );
+                    if original_error && error.side == Original && error.errno == Some(libc::ENOENT)
+                    {
+                        use ManifestAbsenceUncertainty::*;
+                        absence = Some(match error.stage {
+                            Closing => ManifestPathAbsence::Uncertain(ClosingSelectionLost),
+                            Initial => proof.absence(base, &path).unwrap_or_else(|mut stop| {
+                                stop.finish_name();
+                                ManifestPathAbsence::Uncertain(Stopped(stop))
+                            }),
+                        });
+                    }
                     error.scoped = proof.scoped;
                     match error.reason {
-                        Reason::Native
-                            if error.operation == Op::WholeStat
-                                && matches!(
-                                    error.native,
-                                    Some(NativeOperation::Statx | NativeOperation::Fstatat)
-                                ) =>
-                        {
-                            OriginalError(error)
-                        },
+                        _ if original_error => OriginalError(error),
                         Reason::Changed | Reason::LostBinding => Contradiction(error),
                         _ => Insufficient(error),
                     }
@@ -2039,6 +2340,7 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
         },
     };
     Ok(ManifestPathValidation {
+        absence,
         declaration,
         initial_selection: initial_selection.and_then(NativeSelection::metadata),
         initial_partial: match initial_selection {

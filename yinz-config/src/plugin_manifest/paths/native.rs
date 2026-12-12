@@ -136,6 +136,14 @@ pub(in super::super) fn unsupported(errno: i32) -> bool {
     matches!(errno, libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
 }
 
+// Capture errno before any test instrumentation can disturb it.
+fn checked_return(raw: i32) -> Result<i32, i32> {
+    let result = if raw < 0 { Err(errno()) } else { Ok(raw) };
+    #[cfg(test)]
+    audit::returned(raw, result.err());
+    result
+}
+
 #[cfg(target_os = "linux")]
 fn statx(fd: RawFd, name: &CStr, flags: i32) -> NativeResult {
     // STATX_MNT_ID_UNIQUE is newer than the pinned libc constants.
@@ -144,12 +152,14 @@ fn statx(fd: RawFd, name: &CStr, flags: i32) -> NativeResult {
     let mask = REQUEST;
     #[cfg(test)]
     let mask = audit::request_mask(fd, name, flags, mask)?;
+    #[cfg(test)]
+    audit::statx_request(fd, name, flags, mask);
     // SAFETY: statx is a plain C output buffer. Zero unreported fields and
     // padding. Call the syscall directly to avoid libc's ENOSYS emulation.
     let mut st: libc::statx = unsafe { std::mem::zeroed() };
-    if unsafe { libc::syscall(libc::SYS_statx, fd, name.as_ptr(), flags, mask, &mut st) } < 0 {
-        return Err(errno());
-    }
+    checked_return(unsafe {
+        libc::syscall(libc::SYS_statx, fd, name.as_ptr(), flags, mask, &mut st)
+    } as i32)?;
     #[cfg(test)]
     audit::statx(&mut st);
     let mask = st.stx_mask;
@@ -252,6 +262,12 @@ fn open(fd: RawFd, name: &CStr, flags: i32, scoped: bool) -> NativeResult {
 pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
     let fd = request.fd;
     let mut stat = MaybeUninit::<libc::stat>::uninit();
+    let stat_at = |name: &CStr, flags, out| {
+        #[cfg(test)]
+        audit::fstatat_request(fd, name, flags);
+        // SAFETY: name is terminated and out points to the stat buffer below.
+        unsafe { libc::fstatat(fd, name.as_ptr(), out, flags) }
+    };
     let status = match request.call {
         Call::OpenAt { name, flags } => return open(fd, name, flags, false),
         Call::Scoped(name) => return open(fd, name, SEARCH_FLAGS, true),
@@ -281,9 +297,7 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
             // SAFETY: the original operand and how remain live through openat2.
             let raw =
                 unsafe { libc::syscall(libc::SYS_openat2, fd, name.as_ptr(), &how, size) as RawFd };
-            if raw < 0 {
-                return Err(errno());
-            }
+            checked_return(raw)?;
             // SAFETY: successful openat2 returns a fresh owned descriptor.
             return Ok(Reply::Qualified(unsafe { OwnedFd::from_raw_fd(raw) }));
         },
@@ -292,21 +306,15 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
         #[cfg(target_os = "linux")]
         Call::Stat => return statx(fd, c"", libc::AT_EMPTY_PATH),
         #[cfg(target_os = "linux")]
-        // SAFETY: the exact original name is terminated, and stat writable.
-        Call::Fallback(name) => unsafe { libc::fstatat(fd, name.as_ptr(), stat.as_mut_ptr(), 0) },
+        Call::Fallback(name) => stat_at(name, 0, stat.as_mut_ptr()),
         #[cfg(target_os = "macos")]
         Call::Filesystem => return filesystem(fd),
         #[cfg(target_os = "macos")]
-        // SAFETY: the name is terminated and stat writable.
-        Call::StatAt { name, flags } => unsafe {
-            libc::fstatat(fd, name.as_ptr(), stat.as_mut_ptr(), flags)
-        },
+        Call::StatAt { name, flags } => stat_at(name, flags, stat.as_mut_ptr()),
         #[cfg(target_os = "macos")]
         Call::Stat => unsafe { libc::fstat(fd, stat.as_mut_ptr()) },
     };
-    if status < 0 {
-        return Err(errno());
-    }
+    checked_return(status)?;
     // SAFETY: fstatat or fstat initialized the buffer.
     let stat = unsafe { stat.assume_init() };
     Ok(Reply::Metadata(NativePathMetadata {

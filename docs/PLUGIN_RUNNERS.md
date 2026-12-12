@@ -1195,7 +1195,7 @@ expansion to the kernel or uses procfs to reconstruct a path.
 On Linux the first link in **each** original walk requires one independent
 `openat2` from the borrowed manifest directory on the untouched declaration.
 It uses `O_PATH | O_CLOEXEC`, zero mode and only `RESOLVE_NO_MAGICLINKS`.
-A held empty-name `statx` must corroborate the entire selected regular tuple
+For a positive selection, a held empty-name `statx` must corroborate the regular tuple
 before expansion. The handle is released immediately. Unavailability of
 either operation yields `Insufficient` with the original field, operation
 and cause. There is no ordinary retry for this required open. The optional
@@ -1296,7 +1296,8 @@ its release before dispatch. A link read prepays one attempt plus one unit
 per started 64 bytes of capacity. Target scans, copies and comparisons
 also pay by 64-byte blocks. Target components including dots, span pushes,
 resumptions and replay share the same allowance across both passes.
-Exhaustion yields `Insufficient`. Confirmation describes the observations
+Exhaustion yields `Insufficient` unless a whole-operand error has already
+been observed. Confirmation describes the observations
 at validation time. Launch re-resolves the path under #406.
 
 These observations describe what each native operation saw at that instant.
@@ -1311,10 +1312,43 @@ printable character. Controls, invalid bytes and clipped excerpts are escaped.
 Successful views omit argv and the component chronology from formatting, and
 the original declarations and observations remain available through the API.
 
-Original whole-operand failures, including `ENOENT`, retain their exact
-native cause. A closing error preserves the initial selection. Separate
-missing or dangling diagnosis belongs to #590. These checks do not
-authorize generated outputs (#514) or classify opaque aliases (#510).
+#### Missing names and dangling links
+
+A failed whole lookup keeps its native cause in `OriginalError`. For
+`ENOENT`, #590 adds separate evidence in `ManifestPathValidation::absence`.
+Discovery still returns the original failure immediately. Validation starts
+from the borrowed manifest directory and walks the unchanged declaration
+to the first missing no-follow name. It checks that single name twice in
+the same held parent, repeats the followed whole lookup, then repeats the
+walk from the base. Every one of these absence observations must return
+`ENOENT`. The repeat must match the ordered bindings, held identities,
+parent hops, link text, restarts and exact component bytes and ranges.
+
+On Linux, before expanding the first link in each walk, the required
+no-magic `openat2` on the original operand must also return `ENOENT`.
+Unexpected success releases the descriptor immediately and stops the
+diagnosis. Only a followed whole lookup can fall back from `statx` to
+`fstatat` on `ENOSYS`. Each pass retains its own native and auxiliary errno.
+
+* `Missing` identifies a declaration name. For example, if `dir` points
+  to an existing `folder`, the missing name in `./dir/missing` belongs
+  to the declaration after the target resolves.
+* `Dangling` identifies the link step whose target supplied the missing
+  name. For `./dangling` pointing to `missing`, the component range
+  indexes the target bytes. Resuming an outer target after another link
+  attributes the missing name to that outer link.
+* `Uncertain(Stopped(...))` records the separate diagnostic site and cause
+  for a disagreement, lost binding, missing evidence or exhausted work.
+  The named operation gives the component role and `absence_check`
+  distinguishes the candidate, replay candidate and recheck.
+  `Uncertain(ClosingSelectionLost)` means the original selection succeeded
+  before closing returned `ENOENT`. The selection and prior scoped attempts
+  remain available. No new absence walk starts in this case.
+
+Both corroborated outcomes retain descriptor-free initial and closing routes
+and the repeated whole observation. All work uses the same allowance and
+descriptor limit. Absence evidence establishes neither containment nor
+permission to create generated outputs (#514). Opaque aliases remain #510.
 
 #### Native attachment checks
 
@@ -1335,6 +1369,21 @@ with mount evidence, working `openat2` and Bubblewrap for the procfs check.
 ```sh
 cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_ordinary_links$/)' --no-tests fail --no-capture
 cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_links_without_proc$/)' --no-tests fail --no-capture
+```
+
+Run each portable absence case separately on Linux and macOS with the
+fixture guard. The Linux-only cases exercise qualification, fallback and
+the public work limit. The strict ordinary link checks also require both
+negative controls, including inside the Linux procfs mask.
+
+```sh
+set -- dangling missing_suffix routes replay_presence closing_loss conflicts cutoffs views
+if [ "$(uname -s)" = Linux ]; then
+    set -- "$@" linux_unavailable linux_unexpected_owner linux_repeat_fallback linux_limit
+fi
+for case_name do
+    env YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo x test -- -p yinz-config --lib -E "test(/^plugin_manifest::path_tests::ordinary_absence_${case_name}$/)" --no-tests fail --no-capture || exit 1
+done
 ```
 
 The independent Linux attachment check also requires mount evidence.
