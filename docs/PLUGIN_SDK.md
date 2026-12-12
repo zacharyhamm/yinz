@@ -240,7 +240,11 @@ diagnostic budget includes the newline added by each `yinz-log`. Operations
 within one callback share these write budgets. The session REPL returns
 printed output to the CLI and starts a fresh display budget for polling,
 while diagnostics still share the original budget and go to the plugin log.
-Worker and application transport limits remain separate.
+The worker checks queued output separately. If escaping it would exceed
+the 96 MiB worker frame limit, the REPL omits that fragment even when the
+expression succeeds. The remaining reply must fit the 64 MiB IPC limit.
+For large results, use smaller expressions and check state before repeating
+any side effects.
 
 All callbacks are optional. Use `(yinz-request-render)` after a state change that
 needs a new render. Outside `render`, output goes to the plugin log. `yinz-log`

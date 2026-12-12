@@ -266,7 +266,7 @@ impl Group<'_> {
     }
 
     pub fn repl_poll(&mut self) -> Result<Outcome<LifecycleResult>> {
-        self.0.request(Operation::Tick, true)?.lifecycle(false)
+        Ok(self.0.request(Operation::Tick, true)?.lifecycle(false))
     }
 }
 
@@ -275,10 +275,9 @@ impl Outcome<Output, EvalError> {
         self.map_result(|result| result.map_err(EvalError::into_error))
     }
 
-    fn lifecycle(self, status: bool) -> Result<Outcome<LifecycleResult>> {
-        Ok(self
-            .ordinary()
-            .map_result(|result| result.and_then(|output| output.into_lifecycle(status))))
+    fn lifecycle(self, status: bool) -> Outcome<LifecycleResult> {
+        self.ordinary()
+            .map_result(|result| result.and_then(|output| output.into_lifecycle(status)))
     }
 }
 
@@ -496,7 +495,7 @@ impl WorkerRuntime {
     }
     fn lifecycle(&mut self, operation: Operation) -> Result<Outcome<LifecycleResult>> {
         let status = matches!(operation, Operation::UnloadStatus);
-        self.request(operation, false)?.lifecycle(status)
+        Ok(self.request(operation, false)?.lifecycle(status))
     }
 
     fn call(&mut self, operation: Operation) -> Result<Outcome<Output>> {
@@ -772,4 +771,4 @@ impl Drop for WorkerRuntime {
 
 #[cfg(test)]
 #[path = "../unit/worker_transport.rs"]
-mod tests;
+pub(super) mod tests;

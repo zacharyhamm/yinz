@@ -1871,25 +1871,71 @@ fn worker_capture_limits_and_recovery() {
     assert_eq!(outcome.logs, "separate\n");
     frames(&mut worker, &["call", "display"]);
     recovered(&mut worker, pid, 1);
-    for (i, (source,display,logs,err)) in [
-        (r#"(display (make-string 16777216 #\x)) (yinz-log "tag")"#,16*MIB,4,None),
-        (r#"(display "kept") (yinz-log "tag") (display (make-string 16777213 #\x))"#,4,4,Some("unable to write string to port")),
-        (r#"(display "kept") (yinz-log (make-string 4194303 #\x))"#,4,4*MIB,None),
-        (r#"(display "kept") (yinz-log (make-string 4194304 #\x))"#,4,4*MIB,Some("unable to write string to port")),
-        (r#"(display (make-string 16777216 (integer->char 0))) (yinz-log (make-string 4194303 (integer->char 0)))"#,16*MIB,4*MIB,Some(LIMIT))
-    ].into_iter().enumerate() {
-        let outcome=worker.eval(&format!("(set! runs (+ runs 1)) {source}")).unwrap();
-        assert_eq!(outcome.eval_limit,err==Some(LIMIT));
+    let refused = Some("unable to write string to port");
+    let cases = [
+        (
+            r#"(display (make-string 16777216 #\x)) (yinz-log "tag")"#,
+            16 * MIB,
+            4,
+            None,
+        ),
+        (
+            r#"(display "kept") (yinz-log "tag") (display (make-string 16777213 #\x))"#,
+            4,
+            4,
+            refused,
+        ),
+        (
+            r#"(display "kept") (yinz-log (make-string 4194303 #\x))"#,
+            4,
+            4 * MIB,
+            None,
+        ),
+        (
+            r#"(display "kept") (yinz-log (make-string 4194304 #\x))"#,
+            4,
+            4 * MIB,
+            refused,
+        ),
+        (
+            r#"(display (make-string 16777216 (integer->char 0))) (yinz-log (make-string 4194303 (integer->char 0)))"#,
+            16 * MIB,
+            4 * MIB,
+            Some(LIMIT),
+        ),
+    ];
+    for (i, (source, display, logs, err)) in cases.into_iter().enumerate() {
+        let outcome = worker
+            .eval(&format!("(set! runs (+ runs 1)) {source}"))
+            .unwrap();
+        let fallback = err == Some(LIMIT);
+        assert_eq!(outcome.eval_limit, fallback);
         match err {
             Some(message) => assert!(outcome.result.unwrap_err().to_string().contains(message)),
-            None => {outcome.result.unwrap();}
+            None => {
+                outcome.result.unwrap();
+            },
         }
-        if display==4 { assert_eq!(outcome.output,"kept"); }
-        else { repeated(&outcome.output,display,if i==4 {0} else {b'x'}); }
-        if logs==4 { assert_eq!(outcome.logs,"tag\n"); }
-        else { assert_eq!(outcome.logs.len(), logs); assert_eq!(outcome.logs.ends_with('\n'), i!=3); repeated(outcome.logs.strip_suffix('\n').unwrap_or(&outcome.logs),logs-usize::from(i!=3),if i==4 {0} else {b'x'}); }
-        frames(&mut worker,&["call",if i==4 {"display"} else {"finished"}]);
-        recovered(&mut worker,pid,i+2);
+        let byte = if fallback { 0 } else { b'x' };
+        if display == 4 {
+            assert_eq!(outcome.output, "kept");
+        } else {
+            repeated(&outcome.output, display, byte);
+        }
+        assert_eq!(outcome.logs.len(), logs);
+        if logs == 4 {
+            assert_eq!(outcome.logs, "tag\n");
+        } else if err == refused {
+            // The body filled the entire port before the separate newline write.
+            repeated(&outcome.logs, logs, byte);
+        } else {
+            repeated(outcome.logs.strip_suffix('\n').unwrap(), logs - 1, byte);
+        }
+        frames(
+            &mut worker,
+            &["call", if fallback { "display" } else { "finished" }],
+        );
+        recovered(&mut worker, pid, i + 2);
     }
 }
 
@@ -2024,6 +2070,12 @@ fn worker_render_direct_text_at_frame_limit_and_one_over() {
         }
         recovered(&mut worker, pid, n);
     }
+    // The prefix would fit with one byte to spare. The standalone render
+    // would exceed its limit by one byte, even with no captures.
+    super::client::tests::reject_render_pair(
+        protocol::Output::RenderLoaded("a".repeat(100_663_266)),
+        String::new(),
+    );
 }
 
 fn sdk_render(sizes: &[(usize, usize)]) {
@@ -2060,6 +2112,11 @@ fn sdk_render(sizes: &[(usize, usize)]) {
 #[test]
 fn worker_render_and_log_fit_together() {
     sdk_render(&[(15 * MIB, 0)]);
+    // Only compaction makes this aggregate fit. A prefix is redundant.
+    super::client::tests::reject_render_pair(
+        protocol::Output::RenderBeforeLoad("\0".repeat(15 * MIB)),
+        "\0".repeat(2 * MIB) + "\n",
+    );
 }
 #[test]
 fn worker_render_text_at_frame_limit_and_one_over() {

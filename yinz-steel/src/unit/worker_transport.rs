@@ -1030,6 +1030,19 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
     assert_eq!(boundaries, 0);
 }
 
+// The full-size callers already reserve the entire unit pool. Feed the
+// decoded pair directly to the client, independent of the server's encoder.
+pub(in crate::worker) fn reject_render_pair(render: Output, logs: String) {
+    let mut charges = Charges::default();
+    let mut terminal = Finished::empty(Arm::Prefixed);
+    terminal.logs = Logs::Plain(logs);
+    let error = charges
+        .finish(ResultKind::Render, Some(Arm::Ok(render)), terminal)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "invalid Steel result framing");
+    assert!(!charges.completed);
+}
+
 #[test]
 fn worker_unix_transport_surface() {
     use crate::worker::WorkerRuntime as Runtime;
@@ -1059,27 +1072,25 @@ fn worker_unix_transport_surface() {
     let _: RootEval = Runtime::eval_with_source_root;
     let _: fn(&mut Runtime, crate::ServerMetadata) -> Result<Outcome<()>> =
         Runtime::set_server_metadata;
-    let _: fn(&mut Runtime, Value, bool) -> Result<Outcome<LifecycleResult>> = Runtime::load;
-    type EventCall = fn(&mut Runtime, Value) -> Result<Outcome<LifecycleResult>>;
+    type Lifecycle = Result<Outcome<LifecycleResult>>;
+    let _: fn(&mut Runtime, Value, bool) -> Lifecycle = Runtime::load;
+    type EventCall = fn(&mut Runtime, Value) -> Lifecycle;
     let _: [EventCall; 4] = [
         Runtime::update,
         Runtime::pipe,
         Runtime::web,
         Runtime::palette,
     ];
-    let _: fn(&mut Runtime, usize, usize) -> Result<Outcome<LifecycleResult>> = Runtime::render;
-    let _: [fn(&mut Runtime) -> Result<Outcome<LifecycleResult>>; 4] = [
+    let _: fn(&mut Runtime, usize, usize) -> Lifecycle = Runtime::render;
+    let _: [fn(&mut Runtime) -> Lifecycle; 4] = [
         Runtime::unload,
         Runtime::unload_status,
         Runtime::cancel,
         Runtime::tick,
     ];
-    let _: fn(&mut Runtime, Actor) -> Result<Outcome<LifecycleResult>> = Runtime::retire_client;
-    let _: fn(
-        &mut Runtime,
-        String,
-        Result<PermissionStatus, String>,
-    ) -> Result<Outcome<LifecycleResult>> = Runtime::permission_result;
+    let _: fn(&mut Runtime, Actor) -> Lifecycle = Runtime::retire_client;
+    let _: fn(&mut Runtime, String, Result<PermissionStatus, String>) -> Lifecycle =
+        Runtime::permission_result;
     let _: fn(Arc<crate::worker::Process>) -> InterruptTarget = InterruptTarget::Process;
     let _: fn(&crate::worker::Process) = Process::terminate;
     let _: fn(&InterruptHandle) = InterruptHandle::interrupt;

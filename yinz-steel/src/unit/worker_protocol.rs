@@ -485,6 +485,15 @@ pub(in crate::worker) fn assert_legacy_wire() {
                 panic!("missing render")
             };
             assert_eq!(output.into_render().unwrap(), result());
+            let compact = Arm::Ok(Output::render(result()).unwrap())
+                .compact()
+                .unwrap();
+            let encoded = serde_json::to_vec(&compact).unwrap();
+            let decoded: Arm = serde_json::from_slice(&encoded).unwrap();
+            let Arm::Ok(output) = decoded.decode().unwrap() else {
+                panic!("missing compact render");
+            };
+            assert_eq!(output.into_render().unwrap(), result());
             assert!(Output::Lifecycle(result()).into_render().is_err());
         }
     }
@@ -682,6 +691,8 @@ fn rejects_obsolete_pulls_and_incomplete_captures() {
         r#"{"Finished":[{"Err":"oops"},"",""]}"#,
         r#"{"Finished":{"result":{"Err":"oops"},"output":["YQ=="],"logs":""}}"#,
         r#"{"Finished":{"Err":"oops"}}"#,
+        r#"{"Finished":{"result":{"Err":{"setup":"oops","causes":[],"extra":0}},"output":"","logs":""}}"#,
+        r#"{"Finished":{"result":{"Ok":{"Lifecycle":{"loaded":true}}},"output":"","logs":""}}"#,
         r#"{"Finished":{"result":{"Err":"oops"},"logs":""}}"#,
         r#"{"Finished":{"result":{"Err":"oops"},"output":""}}"#,
         r#"{"Finished":{"result":{"Err":"oops"},"output":"","logs":"","extra":0}}"#,

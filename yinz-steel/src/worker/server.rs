@@ -337,9 +337,14 @@ fn send_result(
         // Root setup precedes guest execution. Keep its typed error and the
         // codec's standalone overflow fallback, even with a smaller codec.
         Err(FrameError::PayloadTooLarge { max_payload_len }) if prefix.is_none() => {
-            let Response::Finished(finished) = &mut response else { unreachable!() };
-            anyhow::ensure!(matches!(finished.result, Arm::Err(FinishedError::Setup { .. }))
-                && layout.legacy > max_payload_len, "unexpected Steel frame size");
+            let Response::Finished(finished) = &mut response else {
+                unreachable!()
+            };
+            anyhow::ensure!(
+                matches!(finished.result, Arm::Err(FinishedError::Setup { .. }))
+                    && layout.legacy > max_payload_len,
+                "unexpected Steel frame size"
+            );
             finished.result = Arm::Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()));
             io.stage_frame(Phase::Fallback, &response)
                 .map_err(|error| frame_error(error, Phase::Fallback))?

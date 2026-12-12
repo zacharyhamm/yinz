@@ -585,7 +585,9 @@ impl Host {
     fn start(source: &str, repl: bool) -> Self {
         install_capture();
         let direct = rv::direct().expect("fresh direct owner");
-        direct.witness().watch(&[Cmd::CliPipeOutput, Cmd::UnblockCliPipeInput]);
+        direct
+            .witness()
+            .watch(&[Cmd::CliPipeOutput, Cmd::UnblockCliPipeInput]);
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let path = cwd.join("main.scm");
@@ -651,7 +653,10 @@ impl Host {
         let report = witness.snapshot();
         let calls = &report.checked[before..];
         assert_eq!(calls.len(), 2);
-        for (check, expected) in calls.iter().zip([Cmd::CliPipeOutput, Cmd::UnblockCliPipeInput]) {
+        for (check, expected) in calls
+            .iter()
+            .zip([Cmd::CliPipeOutput, Cmd::UnblockCliPipeInput])
+        {
             assert_eq!(check.origin.command, expected);
             assert_eq!(check.origin.callbacks, ["Pipe", "Repl(repl-check)"]);
             assert_eq!(check.origin.site().generation, Some(generation));
@@ -846,10 +851,21 @@ fn large_module_initialization_keeps_generation() {
 const OUTPUT_ERROR: &str="reading Steel plugin output: result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
 
 fn load_fixture(a: usize, b: usize, x: usize, ch: &str) -> Host {
+    load_with_prelude(a, b, x, ch, 0)
+}
+
+// Load and its initial render request now share a typed operation. Exercise
+// the same limits across two operations by writing during actor entry too.
+fn load_with_prelude(a: usize, b: usize, x: usize, ch: &str, prelude: usize) -> Host {
     Host::start(
         &format!(
             r#"(yinz-declare-pane)
 (define runs 0)
+(define enter yinz-async-enter)
+(define armed #t)
+(set! yinz-async-enter (lambda (actor)
+ (when armed (set! armed #f) (display (make-string {prelude} {ch})))
+ (enter actor)))
 (define (load config)
  (display (make-string {a} {ch})) (yinz-log "load log") (set! runs (+ runs 1)))
 (define original yinz-request-render)
@@ -889,6 +905,15 @@ fn steel_load_preserves_shared_display_budget() {
             .unwrap());
         all_bytes(&host.logs()[0], 16777216, b'f');
     }
+    let mut host = load_with_prelude(1, 8388608, 0, r"#\p", 8388608);
+    let error = host.plugin.load(&Default::default(), true).unwrap_err();
+    assert!(format!("{error:#}").contains("unable to write string to port"));
+    let lines = host.logs();
+    all_bytes(&lines[0], 8388609, b'p');
+    assert_eq!(lines[1..], ["load log"]);
+    assert_eq!(host.plugin.render(10, 80).unwrap(), b"1");
+    drop(host);
+
     let mut host = load_fixture(1, 2, 3, r"#\p");
     host.plugin.load(&Default::default(), true).unwrap();
     assert_eq!(host.logs(), ["pppxxx", "load log", "arm log"]);
@@ -896,19 +921,21 @@ fn steel_load_preserves_shared_display_budget() {
 
 #[test]
 fn steel_load_preserves_grouped_output_limit() {
-    for (a, b, x, fit) in [
-        (8388608, 8388602, 5, true),
-        (8388608, 8388603, 0, false),
-        (16777211, 1, 0, false),
+    for (prelude, a, b, x, fit) in [
+        (0, 8388608, 8388602, 5, true),
+        (0, 8388608, 8388603, 0, false),
+        (0, 16777211, 1, 0, false),
+        (8388608, 1, 8388601, 5, true),
+        (8388608, 1, 8388602, 0, false),
     ] {
-        let mut host = load_fixture(a, b, x, "(integer->char 0)");
+        let mut host = load_with_prelude(a, b, x, "(integer->char 0)", prelude);
         let generation = host.plugin.generation();
         let result = host.plugin.load(&Default::default(), true);
         let lines = host.logs();
         if fit {
             result.unwrap();
-            all_bytes(&lines[0][..a + b], a + b, 0);
-            assert_eq!(&lines[0][a + b..], "xxxxx");
+            all_bytes(&lines[0][..prelude + a + b], prelude + a + b, 0);
+            assert_eq!(&lines[0][prelude + a + b..], "xxxxx");
             assert_eq!(lines[1..], ["load log", "arm log"]);
             assert!(
                 matches!(host.ticks.try_recv().unwrap().0,crate::PluginInstruction::PluginTick(_,_,g) if g==generation)

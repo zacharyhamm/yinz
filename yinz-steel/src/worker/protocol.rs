@@ -132,7 +132,7 @@ fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result
 // Keep ordinary errors byte-compatible. Setup carries at least one message,
 // followed by its causes in the order displayed by the host.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub(super) enum FinishedError {
     Message(String),
     Setup { setup: String, causes: Vec<String> },

@@ -284,15 +284,16 @@ from ordinary evaluation error strings.
 The private Steel protocol returns one terminal `Finished` with required
 `result`, `output` and `logs` fields, including on guest errors. The operations
 are Eval, Metadata, Value, Invoke, Load, Update, Pipe, Palette, Web, Render,
-Tick, RetireClient, PermissionResult, Unload, UnloadStatus and Cancel. There are no output or log requests. `Call` starts a callback
-budget, `Next` continues both ports and the REPL's `Poll` wraps Tick and continues only the
-log budget. Each operation transfers its own display. Render clears stale
+Tick, RetireClient, PermissionResult, Unload, UnloadStatus and Cancel.
+There are no output or log requests. `Call` starts a callback budget, `Next`
+continues both ports and the REPL's `Poll` wraps Tick and continues only
+the log budget. Each operation transfers its own display. Render clears stale
 display before the hook. Deferred web diagnostics follow all raw log lines.
 The host replaces the provisional web suffix when later writes change it
 and publishes the final lines once under the plugin's source identity.
 
-The original standalone JSON size still determines eligibility. For Text
-that means 31 bytes plus the JSON-escaped content, even for a direct lifecycle
+The original standalone JSON size still determines eligibility. For render
+text that means 31 bytes plus the JSON-escaped content, even for a direct lifecycle
 return. Eval includes formatted values and all pending display, including
 actor entry. An oversized standalone result returns the same transport-limit
 error with both captures. A distinct Eval fallback records that the successful
@@ -304,8 +305,8 @@ and gives a guest error precedence over the output error.
 The worker can compact typed strings using base64 without interpreting
 objects inside guest JSON. Only when an eligible result still cannot fit
 with its captures does the child stage a plain result-only `Prefix` and an
-immediately following `Finished` referencing it. This includes large Render
-Text and errors. Both frames must fit separately. The child stages both
+immediately following `Finished` referencing it. This includes large render
+frames and errors. Both frames must fit separately. The child stages both
 before writing and flushes once. The parent validates the operation, original
 size, need for the pair and both captures before publishing anything. Both
 reads share the original deadline. A missing, redundant or mismatched prefix,
@@ -755,9 +756,9 @@ lifecycle operation (#392). It carries `render_requested` and the SDK's actual
 `loaded` state. Only `UnloadStatus` adds `unloaded`. Only `Render` adds frame
 text, which may be empty. Each operation returns its own captures (#395).
 A typical host callback takes two round trips for actor entry (#394) and
-the call. The host combines redraw requests across a
-compound delivery and publishes the final load state to the registered web
-parent generation after both drains succeed. An ordinary permission update
+the call. The host combines redraw requests across a compound delivery
+and publishes the final load state to the registered web
+parent generation after processing both captures. An ordinary permission update
 precedes its private answers. A tick delivers pending answers before polling.
 
 The same-build Steel transport limits each encoded JSON payload to 96 MiB,

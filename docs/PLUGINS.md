@@ -133,10 +133,12 @@ printf '(define answer 42)\nanswer\n' | yinz repl
 The interactive REPL keeps definitions between expressions and accepts multiline input.
 Use `:quit` or Ctrl-D to exit. Interactive errors leave the REPL open.
 With `--eval` or piped input, an evaluation error produces a nonzero exit status.
-The connected REPL combines evaluation and queued output in one reply. If the
-encoded reply exceeds the 64 MiB IPC limit, it reports an evaluation error
-without partial output. The interactive session keeps its definitions. As
-with other evaluation errors, piped input and `--eval` exit unsuccessfully.
+The connected REPL combines evaluation and queued output in one reply.
+Queued output that exceeds the worker's 96 MiB limit after JSON escaping
+is omitted, even on success. If the remaining encoded reply exceeds the
+64 MiB IPC limit, the REPL reports an evaluation error without partial output.
+The interactive session keeps its definitions. As with other evaluation errors,
+piped input and `--eval` exit unsuccessfully.
 All input modes require a running session and support Yinz host commands.
 Inside Yinz, the REPL selects the current session. Outside Yinz, it selects the sole running session.
 If no sessions are running, or several are running outside Yinz, the command fails.
