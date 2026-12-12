@@ -62,8 +62,13 @@ impl From<Load> for Operation {
 pub(super) enum Request {
     Call(Operation),
     HostReply(std::result::Result<Value, String>),
-    SourceReply(std::result::Result<crate::modules::ModuleSource, String>),
-    ResolverReply(std::result::Result<String, String>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SourceParams {
+    pub entry: PathBuf,
+    pub repository_root: Option<PathBuf>,
+    pub location: yinz_types::input::layout::RunPluginLocation,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,7 +76,7 @@ pub(super) enum Operation {
     Eval {
         source: String,
         path: Option<PathBuf>,
-        origin: Option<String>,
+        root: Option<Box<SourceParams>>,
     },
     Metadata(crate::ServerMetadata),
     Value(String),
@@ -101,9 +106,25 @@ pub(super) enum Operation {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Response {
     HostCall(Value),
-    SourceRequest { origin: String, specifier: String },
-    ResolverRequest(Option<String>),
-    Finished(std::result::Result<Output, String>),
+    Finished(std::result::Result<Output, FinishedError>),
+}
+
+// Keep ordinary errors byte-compatible. Setup carries at least one message,
+// followed by its causes in the order displayed by the host.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum FinishedError {
+    Message(String),
+    Setup { setup: String, causes: Vec<String> },
+}
+
+impl FinishedError {
+    pub(super) fn setup(error: anyhow::Error) -> Self {
+        Self::Setup {
+            setup: error.to_string(),
+            causes: error.chain().skip(1).map(ToString::to_string).collect(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

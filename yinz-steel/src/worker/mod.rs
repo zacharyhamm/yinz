@@ -6,8 +6,8 @@ mod protocol;
 mod server;
 
 pub(crate) use client::Process;
-pub use client::WorkerRuntime;
-pub use protocol::{Actor, LifecycleResult};
+pub use client::{EvalError, WorkerRuntime};
+pub use protocol::{Actor, LifecycleResult, SourceParams};
 #[doc(hidden)]
 pub use server::confine_process;
 pub use server::run_worker;

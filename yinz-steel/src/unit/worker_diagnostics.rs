@@ -3,17 +3,17 @@ use std::io::Read;
 
 const HOST: &[u8] =
     b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError overflow\x1f\n";
-const RESOLVER: &[u8] =
-    b"\x1eYINZ-STEEL/1 CallbackRequest ResolverRequest EncodeReserve TryReserveError later\x1f\n";
+const LATER: &[u8] =
+    b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError later\x1f\n";
 const CAUSE: &str = "Steel worker CallbackRequest HostCall: serialize Steel worker frame: reserve frame encoding buffer (EncodeReserve): TryReserveError: overflow";
 
 #[test]
 fn terminal_record_stream_and_bounds() {
-    assert_eq!(Record::new(Callback::Host, "overflow").bytes(), HOST);
-    assert_eq!(Record::new(Callback::Resolver, "later").bytes(), RESOLVER);
+    assert_eq!(Record::new("overflow").bytes(), HOST);
+    assert_eq!(Record::new("later").bytes(), LATER);
     for invalid in ["", "bad\n", "é", &"x".repeat(257)] {
-        assert_eq!(Record::new(Callback::Source, invalid).bytes(),
-            b"\x1eYINZ-STEEL/1 CallbackRequest SourceRequest EncodeReserve TryReserveError detail unavailable\x1f\n");
+        assert_eq!(Record::new(invalid).bytes(),
+            b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError detail unavailable\x1f\n");
     }
     for split in 0..=HOST.len() {
         let mut d = Diagnostics::default();
@@ -43,7 +43,7 @@ fn terminal_record_stream_and_bounds() {
     ]
     .concat();
     let mut d = Diagnostics::default();
-    for b in [&bad[..], HOST, RESOLVER, b"after", HOST].concat() {
+    for b in [&bad[..], HOST, LATER, b"after", HOST].concat() {
         d.feed(&[b]);
     }
     assert_eq!(d.terminal(), Some(CAUSE));
@@ -51,7 +51,7 @@ fn terminal_record_stream_and_bounds() {
     for count in [MAX_ERRORS - 1, MAX_ERRORS, 3 * MAX_ERRORS] {
         let mut d = Diagnostics::default();
         d.feed(&vec![b'a'; count]);
-        d.feed(Record::new(Callback::Resolver, "~".repeat(256)).bytes());
+        d.feed(Record::new("~".repeat(256)).bytes());
         d.feed(b"!");
         assert!(d.terminal().unwrap().ends_with(&"~".repeat(256)));
         assert_eq!(d.ordinary().len(), MAX_ERRORS);

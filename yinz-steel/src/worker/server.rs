@@ -7,9 +7,12 @@ use std::{
 use yinz_plugin_protocol::frame::FrameError;
 
 use super::diagnostics::{Callback, Record};
-use super::protocol::{frame_error, FrameIo, Load, Operation, Output, Phase, Request, Response};
+use super::protocol::{
+    frame_error, FinishedError, FrameIo, Load, Operation, Output, Phase, Request, Response,
+    SourceParams,
+};
 use super::LifecycleResult;
-use crate::Runtime;
+use crate::{modules::SourceRoot, Runtime};
 
 struct Stdio;
 
@@ -61,13 +64,13 @@ impl<T: FrameIo> Transport<T> {
         }
         self.io
             .write_frame(Phase::CallbackRequest, &request)
-            .map_err(|error| self.callback_error(error, Phase::CallbackRequest, &request))?;
+            .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
         self.io
             .read_frame(Phase::CallbackReply)
-            .map_err(|error| self.callback_error(error, Phase::CallbackReply, &request))
+            .map_err(|error| self.callback_error(error, Phase::CallbackReply))
     }
 
-    fn callback_error(&self, error: FrameError, phase: Phase, request: &Response) -> anyhow::Error {
+    fn callback_error(&self, error: FrameError, phase: Phase) -> anyhow::Error {
         let message = match error {
             FrameError::ReadReserve(_) => "reserve Steel worker frame payload buffer",
             FrameError::EncodeReserve(_) => "reserve Steel worker frame encoding buffer",
@@ -91,11 +94,8 @@ impl<T: FrameIo> Transport<T> {
             message,
         });
         let record = match (phase, first.as_ref().map(|f| &f.error)) {
-            (Phase::CallbackRequest, Some(FrameError::EncodeReserve(cause))) => match request {
-                Response::HostCall(_) => Some(Record::new(Callback::Host, cause)),
-                Response::ResolverRequest(_) => Some(Record::new(Callback::Resolver, cause)),
-                Response::SourceRequest { .. } => Some(Record::new(Callback::Source, cause)),
-                Response::Finished(_) => None,
+            (Phase::CallbackRequest, Some(FrameError::EncodeReserve(cause))) => {
+                Some(Record::new(cause))
             },
             _ => None,
         };
@@ -120,20 +120,17 @@ fn run(io: impl FrameIo) -> Result<()> {
         io,
         failure: Mutex::new(None),
     });
-    let mut runtime = Runtime::new({
-        let transport = Arc::clone(&transport);
-        move |command| match transport.exchange(Response::HostCall(command))? {
-            Request::HostReply(reply) => reply.map_err(|error| anyhow!(error)),
-            _ => Err(anyhow!("expected Steel host reply")),
-        }
-    })?;
-    runtime.set_plugin_resolver({
-        let transport = Arc::clone(&transport);
-        move |specifier| match transport.exchange(Response::ResolverRequest(specifier))? {
-            Request::ResolverReply(reply) => reply.map_err(|error| anyhow!(error)),
-            _ => Err(anyhow!("expected Steel plugin location reply")),
-        }
-    })?;
+    let mut runtime = Runtime::with_host(
+        {
+            let transport = Arc::clone(&transport);
+            move |command| match transport.exchange(Response::HostCall(command))? {
+                Request::HostReply(reply) => reply.map_err(|error| anyhow!(error)),
+                _ => Err(anyhow!("expected Steel host reply")),
+            }
+        },
+        true,
+    )?;
+    let mut sources = None;
     #[cfg(test)]
     transport.io.setup(&mut runtime);
     transport
@@ -145,12 +142,23 @@ fn run(io: impl FrameIo) -> Result<()> {
             .io
             .read_frame(Phase::Call)
             .map_err(|error| frame_error(error, Phase::Call))?;
-        let Request::Call(operation) = request else {
+        let Request::Call(mut operation) = request else {
             anyhow::bail!("unexpected Steel host reply")
         };
-        let result = execute(&mut runtime, operation, &transport);
-        #[cfg(test)]
-        transport.io.executed(&result);
+        let setup = match &mut operation {
+            Operation::Eval { root, .. } => root.take(),
+            _ => None,
+        };
+        let result = setup
+            .map_or(Ok(()), |params| {
+                install_root(&mut runtime, &mut sources, *params)
+            })
+            .map(|()| {
+                let result = execute(&mut runtime, operation, sources.as_mut());
+                #[cfg(test)]
+                transport.io.executed(&result);
+                result
+            });
         let failure = transport
             .failure
             .lock()
@@ -159,7 +167,12 @@ fn run(io: impl FrameIo) -> Result<()> {
         if let Some(failure) = failure {
             return Err(frame_error(failure.error, failure.phase));
         }
-        let response = Response::Finished(result.map_err(|error| format!("{error:#}")));
+        // Give an earlier callback reservation failure priority even over
+        // allocating the diagnostic for a failed operation.
+        let response = Response::Finished(match result {
+            Ok(executed) => executed.map_err(|error| FinishedError::Message(format!("{error:#}"))),
+            Err(setup) => Err(FinishedError::setup(setup)),
+        });
         let primary = transport.io.stage_frame(Phase::Finished, &response);
         drop(response);
         let frame = match primary {
@@ -168,7 +181,7 @@ fn run(io: impl FrameIo) -> Result<()> {
                 .io
                 .stage_frame(
                     Phase::Fallback,
-                    &Response::Finished(Err(FINISHED_LIMIT_MESSAGE.into())),
+                    &Response::Finished(Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()))),
                 )
                 .map_err(|error| frame_error(error, Phase::Fallback))?,
             Err(error) => return Err(frame_error(error, Phase::Finished)),
@@ -181,36 +194,38 @@ fn run(io: impl FrameIo) -> Result<()> {
     }
 }
 
+fn install_root(
+    runtime: &mut Runtime,
+    sources: &mut Option<SourceRoot>,
+    params: SourceParams,
+) -> Result<()> {
+    anyhow::ensure!(
+        sources.is_none(),
+        "Steel plugin source root is already initialized"
+    );
+    let root = SourceRoot::file(&params.entry, params.repository_root.as_deref())?
+        .with_location(params.location);
+    // Cloning the confined handle can fail. Commit both identities before
+    // preparation so a later Eval can recover from a guest or import error.
+    runtime.set_source_identity(&root)?;
+    *sources = Some(root);
+    Ok(())
+}
+
 fn execute(
     runtime: &mut Runtime,
     operation: Operation,
-    transport: &Transport<impl FrameIo>,
+    sources: Option<&mut SourceRoot>,
 ) -> Result<Output> {
     let mut result = LifecycleResult::default();
     match operation {
-        Operation::Eval {
-            source,
-            path,
-            origin,
-        } => {
-            let diagnostic_path = path.or_else(|| origin.as_ref().map(std::path::PathBuf::from));
-            let source =
-                if let Some(origin) = origin {
-                    runtime.prepare_modules(&source, &origin, &mut |origin, specifier| {
-                        match transport.exchange(Response::SourceRequest {
-                            origin: origin.to_owned(),
-                            specifier: specifier.to_owned(),
-                        })? {
-                            Request::SourceReply(reply) => reply.map_err(|error| anyhow!(error)),
-                            _ => Err(anyhow!("expected Steel module source reply")),
-                        }
-                    })?
-                } else {
-                    source
-                };
-            return Ok(Output::Eval(
-                runtime.eval_with_path(&source, diagnostic_path.as_deref())?,
-            ));
+        Operation::Eval { source, path, .. } => {
+            let output = match (sources, path.as_deref()) {
+                (Some(root), None) => runtime.eval_with_source_root(&source, root)?,
+                (Some(root), path) => runtime.eval_rooted(&source, root, path)?,
+                (None, path) => runtime.eval_with_path(&source, path)?,
+            };
+            return Ok(Output::Eval(output));
         },
         Operation::Metadata(metadata) => {
             runtime.set_server_metadata(metadata)?;

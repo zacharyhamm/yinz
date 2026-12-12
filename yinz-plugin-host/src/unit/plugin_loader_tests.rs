@@ -1316,3 +1316,375 @@ fn an_attaching_instance_names_an_entry_declaration_changed_since_the_load() {
         "{rendered:?}"
     );
 }
+
+fn source_lock_blocked(directory: &std::path::Path) -> bool {
+    match std::fs::File::open(directory).unwrap().try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Ok(()) => false,
+        Err(error) => panic!("cannot check publication lock: {error}"),
+    }
+}
+
+fn write_generation(tree: &std::path::Path, name: &str, marker: &str) {
+    std::fs::create_dir_all(tree).unwrap();
+    std::fs::write(
+        tree.join("value.scm"),
+        format!(r#"(provide dependency) (define dependency "dep-{marker}")"#),
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join(name),
+        format!(
+            r#"
+        (yinz-declare-pane)
+        (require "./value.scm")
+        (define label (string-append "entry-{marker}/" dependency "/" (yinz-plugin-location)))
+        (define parent-label (string-append "parent/" label))
+        (define worker-label (string-append "worker/" label))
+        (yinz-register-workers (hash "probe" (lambda (name payload) worker-label)))
+        (define (render rows cols) parent-label)
+    "#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
+    use crate::steel::source_observation::{observe, Phase};
+    use std::fs;
+    use yinz_test_support::default_timeout;
+
+    for case in [
+        "tag",
+        "user",
+        "alias",
+        "site",
+        "publish",
+        "attachment",
+        "failure",
+        "cancel",
+    ] {
+        let mut test = TestBridge::new();
+        let data = tempdir().unwrap();
+        let data_dir = data.path().canonicalize().unwrap();
+        let plugins = data_dir.join("plugins");
+        let tree = plugins.join("builtins");
+        let name = if case == "tag" {
+            "agent-exit.scm"
+        } else {
+            "probe.scm"
+        };
+        let entry = tree.join(name);
+        write_generation(&tree, name, "old");
+        if case == "attachment" {
+            fs::write(&entry, SOURCE).unwrap();
+        }
+        if case == "failure" {
+            fs::write(
+                &entry,
+                r#"(yinz-declare-pane) (error "failed initialization")"#,
+            )
+            .unwrap();
+        }
+        let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+            if case == "tag" {
+                "yinz:agent-exit"
+            } else {
+                "file:probe.scm"
+            },
+            Some(data_dir.clone()),
+        )
+        .unwrap();
+        let config = PluginConfig::from_run_plugin(&run).unwrap();
+        let owner = yinz_runtime::plugin_location::location_url(&config.location);
+        if case != "tag" {
+            assert_eq!(
+                config.location,
+                RunPluginLocation::File(data_dir.join(name))
+            );
+            assert!(!config.path.exists());
+        }
+        let id = PluginId::new(1);
+        test.bridge.cancel_token(id);
+        test.bridge.plugin_executor.register_plugin(id);
+        let make_context = |client| {
+            let mut context = LoadingContext::new(
+                &test.bridge,
+                None,
+                config.clone(),
+                id,
+                ClientId::new(client),
+                None,
+                Size { rows: 5, cols: 20 },
+            )
+            .unwrap();
+            context.plugin_own_cache_dir = data_dir.join("cache");
+            context.yinz_data_dir = data_dir.clone();
+            context.user_plugin_dir = Some(tree.clone());
+            context.site_plugin_dir = None;
+            context
+        };
+        let mut context = make_context(1);
+        test.bridge.panes.lock().unwrap().request(id, 0, shown());
+        context.pane_ticket = Some(PaneTicket {
+            load_id: 0,
+            reload: false,
+        });
+        if case == "alias" {
+            let alias = data_dir.join("alias");
+            std::os::unix::fs::symlink(&tree, &alias).unwrap();
+            context.user_plugin_dir = Some(alias);
+        }
+        if case == "site" {
+            context.user_plugin_dir = Some(data_dir.join("missing"));
+            context.site_plugin_dir = Some(tree.clone());
+        }
+        if case == "publish" {
+            let tree = tree.clone();
+            let plugins = plugins.clone();
+            crate::plugin_loader::BEFORE_SOURCE_LOCK.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    let publisher = fs::File::open(&plugins).unwrap();
+                    publisher.try_lock().unwrap();
+                    fs::rename(&tree, plugins.join("previous")).unwrap();
+                    write_generation(&tree, name, "new");
+                })))
+            });
+        }
+        assert!(context.declare_pane(&test.bridge.senders).unwrap());
+        assert_eq!(context.prefetched_declaration, Some(true));
+        assert_eq!(context.prefetched_source.as_ref().unwrap().path, entry);
+        assert_eq!(context.data_owner, owner);
+        assert_eq!(context.plugin_config.location, config.location);
+        assert!(source_lock_blocked(&plugins), "{case} after prefetch");
+
+        if case == "attachment" {
+            // Establish an actual first client, then attach without reusing its prefetch.
+            test.load(context).unwrap();
+            context = make_context(2);
+            assert!(context.prefetched_source.is_none());
+            write_generation(&tree, name, "new");
+        } else {
+            fs::write(&entry, r#"(error "reread the entry")"#).unwrap();
+        }
+
+        let (release, gate) = mpsc::sync_channel(1);
+        let gate = Mutex::new(gate);
+        let (send, events) = mpsc::channel();
+        let first = std::sync::OnceLock::new();
+        let cancel = context.cancel.clone();
+        let observed = plugins.clone();
+        let _watch = observe(&entry, move |generation, phase| {
+            let parent = *first.get_or_init(|| generation) == generation;
+            let locked = source_lock_blocked(&observed);
+            let (stage, value) = match phase {
+                Phase::Ready => {
+                    if !parent {
+                        // The loader must be gone before this worker even begins Eval.
+                        if gate
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(default_timeout())
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let _ = send.send((
+                            generation,
+                            "named ready",
+                            locked && source_lock_blocked(&observed),
+                            None,
+                        ));
+                        return;
+                    }
+                    if case == "cancel" {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    ("ready", None)
+                },
+                Phase::Evaluated(runtime) => {
+                    let key = if parent {
+                        "parent-label"
+                    } else {
+                        "worker-label"
+                    };
+                    ("evaluated", Some(runtime.value(key).unwrap()))
+                },
+                Phase::Released => ("released", None),
+            };
+            let _ = send.send((generation, stage, locked, value));
+        });
+        let result = test.load(context);
+        let _ = release.try_send(());
+        let next = || events.recv_timeout(default_timeout()).unwrap();
+        let (parent, phase, locked, _) = next();
+        assert_eq!((phase, locked), ("ready", true), "{case}");
+        if matches!(case, "failure" | "cancel") {
+            let expected = if case == "failure" {
+                "failed initialization"
+            } else {
+                crate::plugin_map::CANCELLED_BY_HOST
+            };
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(test.bridge.all_plugin_ids().is_empty());
+            assert_eq!(executor_runtime_count(&test, id), 0);
+        } else {
+            result.unwrap();
+            let marker = if matches!(case, "publish" | "attachment") {
+                "new"
+            } else {
+                "old"
+            };
+            let url = Url::from_file_path(&entry).unwrap();
+            let value = |role| {
+                Some(serde_json::json!(format!(
+                    "{role}/entry-{marker}/dep-{marker}/{url}"
+                )))
+            };
+            assert_eq!(
+                next(),
+                (parent, "evaluated", true, value("parent")),
+                "{case}"
+            );
+            let (worker, phase, locked, _) = next();
+            assert_ne!(worker, parent);
+            assert_eq!((phase, locked), ("named ready", true), "{case}");
+            assert_eq!(
+                next(),
+                (worker, "evaluated", true, value("worker")),
+                "{case}"
+            );
+            assert_eq!(next(), (worker, "released", false, None), "{case}");
+            let metadata = test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .reload_metadata(id)
+                .unwrap();
+            assert_eq!(metadata.data_owner, owner);
+            assert_eq!(metadata.config.location, config.location);
+            assert_eq!(metadata.resolved_source_path, Some(entry));
+        }
+        fs::File::open(&plugins).unwrap().try_lock().unwrap();
+        test.bridge.unload_plugin(id).unwrap();
+    }
+}
+
+fn executor_runtime_count(test: &TestBridge, id: PluginId) -> usize {
+    let (send, receive) = mpsc::channel();
+    test.bridge
+        .plugin_executor
+        .execute_for_plugin(id, move |_, _, _| {
+            send.send(crate::steel::runtime_count()).unwrap();
+        });
+    receive
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap()
+}
+
+#[test]
+fn loader_reports_root_setup_and_import_failures_separately() {
+    use std::fs;
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    for setup in [true, false] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("plugin");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("entry.scm");
+        fs::write(
+            &path,
+            r#"(require "./nested.scm") (error "guest body ran")"#,
+        )
+        .unwrap();
+        fs::write(root.join("nested.scm"), r#"(require "./bad.txt")"#).unwrap();
+        let id = PluginId::new(test.bridge.next_plugin_id);
+        test.bridge.plugin_executor.register_plugin(id);
+        let release = test.hold_executor(id);
+        let run = RunPlugin {
+            location: RunPluginLocation::File(path.clone()),
+            ..Default::default()
+        };
+        let queued = test.bridge.load_plugin(
+            &Some(run),
+            None,
+            Size::default(),
+            None,
+            false,
+            Some(client),
+            shown(),
+        );
+        // Non-repository loads prefetch synchronously before queuing on this executor.
+        let removed = if setup {
+            fs::remove_dir_all(&root)
+        } else {
+            Ok(())
+        };
+        release.send(()).unwrap();
+        removed.unwrap();
+        assert_eq!(queued.unwrap(), (id, client));
+        let instructions = test.receiver::<PluginInstruction>();
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        let (load_id, error) = loop {
+            let (instruction, _) = instructions
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let PluginInstruction::PluginFailed {
+                plugin_id,
+                load_id,
+                generation: None,
+                instance_id: None,
+                loading_client: Some(owner),
+                error,
+                failed_to_load: true,
+            } = instruction
+            {
+                assert_eq!((plugin_id, owner), (id, client));
+                break (load_id, error);
+            }
+        };
+        assert!(load_id.is_some());
+        assert_eq!(executor_runtime_count(&test, id), 0);
+        let startup = format!("failed to start the script plugin at '{}'", path.display());
+        let diagnostic = |s: &str| {
+            s.split("\nStack backtrace:")
+                .next()
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        };
+        let message = diagnostic(&error);
+        assert_eq!(message.matches(&startup).count(), 1, "{message}");
+        assert!(!message.contains("guest body ran"));
+        if setup {
+            let previous = yinz_steel::modules::SourceRoot::file(&path, None)
+                .err()
+                .unwrap()
+                .context(startup);
+            assert_eq!(message, diagnostic(&format!("{previous:?}")));
+            assert!(message.contains("resolve plugin source root"));
+            assert!(!message.contains("evaluating Steel plugin"));
+        } else {
+            assert_eq!(
+                message.matches("evaluating Steel plugin").count(),
+                1,
+                "{message}"
+            );
+            assert!(message.contains(r#"resolve "./bad.txt" from yinz-module:nested.scm: module path needs an explicit .scm, .ss or .sld extension"#), "{message}");
+        }
+        test.bridge
+            .plugin_failed(id, load_id, None, None, error, true)
+            .unwrap();
+        test.wait_for_executor(id);
+        assert!(test.bridge.loading_plugins.is_empty());
+        assert!(test.bridge.all_plugin_ids().is_empty());
+    }
+    let healthy = test.context(100, 1, SOURCE);
+    test.load(healthy).unwrap();
+    assert_eq!(test.bridge.all_plugin_ids(), [(PluginId::new(100), client)]);
+    test.bridge.unload_plugin(PluginId::new(100)).unwrap();
+}

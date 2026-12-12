@@ -187,10 +187,20 @@ impl Runtime {
     }
 
     pub fn new(host: impl FnMut(Value) -> Result<Value> + Send + 'static) -> Result<Self> {
+        Self::with_host(host, false)
+    }
+
+    fn with_host(
+        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        worker: bool,
+    ) -> Result<Self> {
         let started = std::time::Instant::now();
-        Self::new_with_clock(host, move || {
-            started.elapsed().as_millis().min(u64::MAX as u128) as u64
-        })
+        Self::with_clocks(
+            host,
+            move || started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            || chrono::Utc::now().timestamp_millis(),
+            worker,
+        )
     }
 
     /// Inject a monotonic clock in milliseconds before compiling the SDK.
@@ -207,34 +217,44 @@ impl Runtime {
         clock: impl Fn() -> u64 + Send + Sync + 'static,
         wall_clock: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::with_clocks(host, clock, wall_clock, false)
+    }
+
+    fn with_clocks(
+        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+        wall_clock: impl Fn() -> i64 + Send + Sync + 'static,
+        worker: bool,
+    ) -> Result<Self> {
         let mut engine = sandbox::engine().context("creating confined Steel engine")?;
         let output = Output::new(MAX_RENDER_BYTES, "Steel render output exceeds 16 MiB");
         let logs = Output::new(MAX_OUTPUT_BYTES, "Steel diagnostic output exceeds 4 MiB");
         let web_diagnostics = Arc::new(Mutex::new(web::Diagnostics::default()));
         let metadata = Arc::new(OnceLock::<ServerMetadata>::new());
         let plugin_resolver = Arc::new(OnceLock::<PluginResolver>::new());
-        let resolver = plugin_resolver.clone();
-        engine.register_fn(
-            "yinz-plugin-location",
-            move || -> steel::rvals::Result<String> {
-                resolver
-                    .get()
-                    .ok_or_else(|| scheme_error("plugin source is unknown"))?(None)
-                .map_err(scheme_error)
-            },
-        );
-        let resolver = plugin_resolver.clone();
-        engine.register_fn(
-            "yinz-plugin-resolve",
-            move |path: String| -> steel::rvals::Result<String> {
-                resolver
-                    .get()
-                    .ok_or_else(|| scheme_error("plugin source is unknown"))?(Some(
-                    path,
-                ))
-                .map_err(scheme_error)
-            },
-        );
+        // Bootstrap evaluations must leave the identity slot available for the entry.
+        let resolve = {
+            let resolver = plugin_resolver.clone();
+            move |path| {
+                let missing = if worker {
+                    "Steel plugin has no source root"
+                } else {
+                    "plugin source is unknown"
+                };
+                resolver.get().ok_or_else(|| scheme_error(missing))?(path).map_err(|error| {
+                    if worker {
+                        scheme_error(format!("{error:#}"))
+                    } else {
+                        scheme_error(error)
+                    }
+                })
+            }
+        };
+        let location = resolve.clone();
+        engine.register_fn("yinz-plugin-location", move || location(None));
+        engine.register_fn("yinz-plugin-resolve", move |path: String| {
+            resolve(Some(path))
+        });
         for (name, field) in [
             ("yinz-server-binary", 0),
             ("yinz-server-session", 1),
@@ -559,15 +579,27 @@ impl Runtime {
         source: &str,
         root: &mut modules::SourceRoot,
     ) -> Result<EvalOutput> {
+        self.eval_rooted(source, root, None)
+    }
+
+    fn eval_rooted(
+        &mut self,
+        source: &str,
+        root: &mut modules::SourceRoot,
+        diagnostic_path: Option<&std::path::Path>,
+    ) -> Result<EvalOutput> {
         self.set_source_identity(root)?;
         root.begin(source.len())?;
         let entry = root.entry_id().to_owned();
         let rewritten =
             self.prepare_modules(source, &entry, &mut |origin, path| root.load(origin, path))?;
-        self.eval_with_path(&rewritten, Some(std::path::Path::new(&entry)))
+        self.eval_with_path(
+            &rewritten,
+            Some(diagnostic_path.unwrap_or_else(|| std::path::Path::new(&entry))),
+        )
     }
 
-    pub(crate) fn prepare_modules(
+    fn prepare_modules(
         &mut self,
         source: &str,
         entry: &str,

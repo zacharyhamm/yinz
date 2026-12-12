@@ -1,5 +1,5 @@
 use super::*;
-use crate::{modules::ModuleSource, ServerMetadata};
+use crate::ServerMetadata;
 use anyhow::Result;
 use serde_json::json;
 use std::{
@@ -180,13 +180,37 @@ impl Write for &Probe {
 
 pub(in crate::worker) fn assert_legacy_wire() {
     use Operation::*;
+    for old in [
+        r#"{"ResolverReply":{"Ok":"file:///constant.scm"}}"#,
+        r#"{"SourceReply":{"Err":"unknown module"}}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(old).is_err());
+    }
+    for old in [
+        r#"{"ResolverRequest":null}"#,
+        r#"{"SourceRequest":{"origin":"yinz-module:main.scm","specifier":"./constant.scm"}}"#,
+    ] {
+        assert!(serde_json::from_str::<Response>(old).is_err());
+    }
     let requests = [
         (
-            r#"{"Call":{"Eval":{"source":"(+ 1 2)","path":"main.scm","origin":"yinz-module:main.scm"}}}"#,
+            r#"{"Call":{"Eval":{"source":"42","path":null,"root":null}}}"#,
+            Request::Call(Eval {
+                source: "42".into(),
+                path: None,
+                root: None,
+            }),
+        ),
+        (
+            r#"{"Call":{"Eval":{"source":"(+ 1 2)","path":"main.scm","root":{"entry":"main.scm","repository_root":null,"location":{"File":"main.scm"}}}}}"#,
             Request::Call(Eval {
                 source: "(+ 1 2)".into(),
                 path: Some("main.scm".into()),
-                origin: Some("yinz-module:main.scm".into()),
+                root: Some(Box::new(SourceParams {
+                    entry: "main.scm".into(),
+                    repository_root: None,
+                    location: yinz_types::input::layout::RunPluginLocation::File("main.scm".into()),
+                })),
             }),
         ),
         (
@@ -294,25 +318,6 @@ pub(in crate::worker) fn assert_legacy_wire() {
             r#"{"HostReply":{"Err":"permission denied"}}"#,
             Request::HostReply(Err("permission denied".into())),
         ),
-        (
-            r#"{"ResolverReply":{"Ok":"file:///constant.scm"}}"#,
-            Request::ResolverReply(Ok("file:///constant.scm".into())),
-        ),
-        (
-            r#"{"ResolverReply":{"Err":"unknown location"}}"#,
-            Request::ResolverReply(Err("unknown location".into())),
-        ),
-        (
-            r#"{"SourceReply":{"Ok":{"id":"yinz-module:constant.scm","source":"(provide constant)"}}}"#,
-            Request::SourceReply(Ok(ModuleSource {
-                id: "yinz-module:constant.scm".into(),
-                source: "(provide constant)".into(),
-            })),
-        ),
-        (
-            r#"{"SourceReply":{"Err":"unknown module"}}"#,
-            Request::SourceReply(Err("unknown module".into())),
-        ),
     ];
     for (payload, expected) in requests {
         let frame = legacy_frame(payload);
@@ -338,19 +343,12 @@ pub(in crate::worker) fn assert_legacy_wire() {
             Response::HostCall(json!({"value": 42})),
         ),
         (
-            r#"{"ResolverRequest":"./constant.scm"}"#,
-            Response::ResolverRequest(Some("./constant.scm".into())),
-        ),
-        (
-            r#"{"ResolverRequest":null}"#,
-            Response::ResolverRequest(None),
-        ),
-        (
-            r#"{"SourceRequest":{"origin":"yinz-module:main.scm","specifier":"./constant.scm"}}"#,
-            Response::SourceRequest {
-                origin: "yinz-module:main.scm".into(),
-                specifier: "./constant.scm".into(),
-            },
+            r#"{"Finished":{"Err":{"setup":"resolve root","causes":["open","missing"]}}}"#,
+            Response::Finished(Err(FinishedError::setup(
+                anyhow::anyhow!("missing")
+                    .context("open")
+                    .context("resolve root"),
+            ))),
         ),
         (
             r#"{"Finished":{"Ok":"Ready"}}"#,
@@ -388,7 +386,7 @@ pub(in crate::worker) fn assert_legacy_wire() {
         ),
         (
             r#"{"Finished":{"Err":"operation failed"}}"#,
-            Response::Finished(Err("operation failed".into())),
+            Response::Finished(Err(FinishedError::Message("operation failed".into()))),
         ),
         (
             long_payload.as_str(),

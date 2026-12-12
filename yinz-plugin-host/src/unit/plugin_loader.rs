@@ -15,8 +15,9 @@ fn builtin_plugin(name: &str) -> PluginConfig {
 fn builtin_prefetch_guard_blocks_publication_until_initializers_release_the_generation() {
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
-    let guard = super::source_generation_guard(&builtin_plugin("agent-exit"), data.path())
+    let guard = script_source(&builtin_plugin("agent-exit"), None, data.path())
         .unwrap()
+        .guard
         .unwrap();
     let worker_guard = guard.clone();
     let publisher = std::fs::OpenOptions::new()
@@ -41,14 +42,22 @@ fn builtins_use_only_selected_data_directory_and_reload_disk_edits() {
     let plugin = builtin_plugin("agent-exit");
     let error = script_source(&plugin, Some(user.path()), data.path()).unwrap_err();
     assert!(error.to_string().contains("reinstall"));
+    let missing = yinz_steel_builtins::builtin_path(data.path(), "agent-exit").unwrap_err();
+    assert_eq!(format!("{error:#}"), format!("{missing:#}"));
+    let mut direct = plugin.clone();
+    let entry = data.path().join("plugins/builtins/agent-exit.scm");
+    direct.location = RunPluginLocation::File(entry.clone());
+    direct.path = entry.clone();
+    let lock = yinz_steel_builtins::source_read_guard(&entry).unwrap_err();
+    let error = script_source(&direct, None, data.path()).unwrap_err();
+    assert_eq!(format!("{error:#}"), format!("{lock:#}"));
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     let path = data.path().join("plugins/builtins/agent-exit.scm");
     for source in ["; first", "; second"] {
         std::fs::write(&path, source).unwrap();
-        assert_eq!(
-            script_source(&plugin, Some(user.path()), data.path()).unwrap(),
-            (Some(path.clone()), source.to_owned())
-        );
+        let selected = script_source(&plugin, Some(user.path()), data.path()).unwrap();
+        assert_eq!(selected.path, path);
+        assert_eq!(&*selected.source, source);
     }
     assert!(yinz_steel_builtins::builtin_path(data.path(), "../agent-exit").is_err());
     assert!(script_source(&plugin, None, user.path()).is_err());
@@ -73,8 +82,8 @@ fn builtin_dependencies_and_source_sizes_remain_confined() {
     let path = root.join("agent-exit.scm");
     std::fs::write(&path, "; entry").unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("dependency.scm")).unwrap();
-    let (path, _) = script_source(&builtin_plugin("agent-exit"), None, data.path()).unwrap();
-    let mut sources = yinz_steel::modules::SourceRoot::file(&path.unwrap(), None).unwrap();
+    let selected = script_source(&builtin_plugin("agent-exit"), None, data.path()).unwrap();
+    let mut sources = yinz_steel::modules::SourceRoot::file(&selected.path, None).unwrap();
     let entry = sources.entry_id().to_owned();
     assert!(sources.load(&entry, "./dependency.scm").is_err());
     assert!(sources.load(&entry, "../escape.scm").is_err());
@@ -97,9 +106,8 @@ fn source_resolves_the_file_and_reads_edits_on_reload() {
     .unwrap();
     for source in ["(define title \"first\")", "(define title \"second\")"] {
         std::fs::write(&path, source).unwrap();
-        assert_eq!(
-            script_source(&config, None, directory.path()).unwrap(),
-            (Some(path.canonicalize().unwrap()), source.to_owned())
-        );
+        let selected = script_source(&config, None, directory.path()).unwrap();
+        assert_eq!(selected.path, path.canonicalize().unwrap());
+        assert_eq!(&*selected.source, source);
     }
 }

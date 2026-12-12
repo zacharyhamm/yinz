@@ -13,24 +13,8 @@ const ERROR: &str = " EncodeReserve TryReserveError ";
 const END: &str = "\x1f\n";
 const DETAIL: usize = 256;
 
-#[derive(Clone, Copy)]
-pub(super) enum Callback {
-    Host,
-    Resolver,
-    Source,
-}
-
-impl Callback {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Host => "HostCall",
-            Self::Resolver => "ResolverRequest",
-            Self::Source => "SourceRequest",
-        }
-    }
-}
-
-const MAX_RECORD: usize = START.len() + "ResolverRequest".len() + ERROR.len() + DETAIL + END.len();
+const HOST: &str = "HostCall";
+const MAX_RECORD: usize = START.len() + HOST.len() + ERROR.len() + DETAIL + END.len();
 const _: () = assert!(MAX_RECORD < 512);
 
 pub(super) struct Record {
@@ -39,13 +23,13 @@ pub(super) struct Record {
 }
 
 impl Record {
-    pub(super) fn new(kind: Callback, cause: impl fmt::Display) -> Self {
+    pub(super) fn new(cause: impl fmt::Display) -> Self {
         let mut record = Self {
             bytes: [0; MAX_RECORD],
             len: 0,
         };
         record.append(START);
-        record.append(kind.name());
+        record.append(HOST);
         record.append(ERROR);
         let start = record.len;
         if write!(record, "{cause}").is_err() || !valid_detail(&record.bytes[start..record.len]) {
@@ -159,16 +143,8 @@ fn parse(bytes: &[u8]) -> Option<(&'static str, &str)> {
         .ok()?
         .strip_prefix(START)?
         .strip_suffix(END)?;
-    for kind in [Callback::Host, Callback::Resolver, Callback::Source] {
-        if let Some(detail) = body
-            .strip_prefix(kind.name())
-            .and_then(|s| s.strip_prefix(ERROR))
-            && valid_detail(detail.as_bytes())
-        {
-            return Some((kind.name(), detail));
-        }
-    }
-    None
+    let detail = body.strip_prefix(HOST)?.strip_prefix(ERROR)?;
+    valid_detail(detail.as_bytes()).then_some((HOST, detail))
 }
 
 #[derive(Default)]

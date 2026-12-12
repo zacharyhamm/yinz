@@ -8,7 +8,7 @@ fn protocol_roundtrips_and_rejects_oversized_or_truncated_frames() {
     let request = Request::Call(Operation::Eval {
         source: "(+ 1 2)".into(),
         path: None,
-        origin: None,
+        root: None,
     });
     let encoded = protocol::STEEL_CODEC.encode_json(&request).unwrap();
     let decoded: Request = protocol::STEEL_CODEC
@@ -23,6 +23,14 @@ fn protocol_roundtrips_and_rejects_oversized_or_truncated_frames() {
     assert!(protocol::STEEL_CODEC
         .read_json::<Request>(&mut Cursor::new(u32::MAX.to_be_bytes()))
         .is_err());
+}
+
+pub(super) fn file_params(entry: std::path::PathBuf) -> super::SourceParams {
+    super::SourceParams {
+        location: yinz_types::input::layout::RunPluginLocation::File(entry.clone()),
+        entry,
+        repository_root: None,
+    }
 }
 
 pub(super) fn binary() -> std::path::PathBuf {
@@ -400,7 +408,7 @@ fn slow_host_callbacks_do_not_retire_a_waiting_worker() {
             Operation::Eval {
                 source: "(let loop () (yinz-command \"spin\") (loop))".into(),
                 path: None,
-                origin: None,
+                root: None,
             },
             Instant::now() + Duration::from_millis(100),
         )
@@ -418,7 +426,7 @@ fn worker_deadline_bounds_recursive_macro_expansion() {
             source: "(define-syntax grow (syntax-rules () [(grow x) (grow (x x))])) (grow 1)"
                 .into(),
             path: None,
-            origin: None,
+            root: None,
         },
         Instant::now() + Duration::from_millis(100),
     );
@@ -451,13 +459,12 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
         "(provide constant) (define constant 40)",
     )
     .unwrap();
-    let root = crate::modules::SourceRoot::file(&directory.path().join("main.scm"), None).unwrap();
+    let root = file_params(directory.path().join("main.scm"));
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
-    worker.set_source_root(root);
     let pid = worker.process_id();
     assert_eq!(
         worker
-            .eval("(require \"./helpers/value.scm\") answer")
+            .eval_with_source_root("(require \"./helpers/value.scm\") answer", None, root)
             .unwrap()
             .values
             .last()
@@ -672,7 +679,7 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("helper.scm"),
         "(provide sync-failure chain-failure timer-failure)\n(define (sync-failure)\n  (error \"private-sync\"))\n(define (chain-failure _)\n  (error \"private-chain\"))\n(define (timer-failure)\n  (error \"private-timer\"))").unwrap();
-    let root = crate::modules::SourceRoot::file(&directory.path().join("main.scm"), None).unwrap();
+    let root = file_params(directory.path().join("main.scm"));
     let commands = Arc::new(Mutex::new(Vec::new()));
     let output = commands.clone();
     let mut worker = super::WorkerRuntime::new(&binary(), move |command| {
@@ -680,8 +687,7 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
         Ok(Value::Null)
     })
     .unwrap();
-    worker.set_source_root(root);
-    worker.eval(r#"
+    worker.eval_with_source_root(r#"
       (require "./helper.scm")
       (set! yinz-now-ms (lambda () 0))
       (define shared (yinz-deferred))
@@ -692,7 +698,7 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
       (yinz-web-route "GET" "/wait" (lambda (_) (yinz-then shared (lambda (_) (yinz-web-text "concurrent")))))
       (yinz-web-route "GET" "/ok" (lambda (_) (yinz-web-text "healthy")))
       (define (render rows cols) "visible")
-    "#).unwrap();
+    "#, None, root).unwrap();
     let pid = worker.process_id();
     let req = |id, path: &str| json!({"id":id,"method":"GET","path":path,"segments":[path.trim_start_matches('/')],"deadline_ms":9_000_000_000_000u64});
     worker.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
@@ -1126,4 +1132,177 @@ fn render_preserves_inclusive_finished_payload_limit() {
     assert_eq!(worker.render(1, 80).unwrap().frame.unwrap(), "small");
     assert_eq!(worker.value("calls").unwrap(), 4);
     assert_eq!(worker.process_id(), pid);
+}
+
+#[test]
+fn worker_source_failures_preserve_limits_origins_and_recovery() {
+    use std::{fs, os::unix::ffi::OsStrExt};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("plugin");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(directory.path().join("outside.scm"), "(void)").unwrap();
+    std::os::unix::fs::symlink("../outside.scm", root.join("link.scm")).unwrap();
+    let fifo = std::ffi::CString::new(root.join("pipe.scm").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    fs::File::create(root.join("big.scm"))
+        .unwrap()
+        .set_len(crate::MAX_SOURCE_BYTES as u64 + 1)
+        .unwrap();
+
+    let mut worker = super::WorkerRuntime::new(&binary(), |_| panic!("entry body ran")).unwrap();
+    let pid = worker.process_id();
+    let source = r#"(require "./sub/helper.scm") (yinz-command "body")"#;
+    let mut params = Some(file_params(root.join("main.scm")));
+    for (path, cause) in [
+        ("../../outside.scm", "module path escapes source root"),
+        (
+            "./bad.txt",
+            "module path needs an explicit .scm, .ss or .sld extension",
+        ),
+        ("../link.scm", "module symlink escapes plugin source root"),
+        ("../pipe.scm", "module is not a regular file"),
+        ("../big.scm", "module source exceeds 8 MiB"),
+        ("./missing.scm", "resolve imported module"),
+    ] {
+        fs::write(root.join("sub/helper.scm"), format!("(require {path:?})")).unwrap();
+        let error = if let Some(params) = params.take() {
+            let super::EvalError::Evaluation(error) = worker
+                .eval_with_source_root(source, None, params)
+                .unwrap_err()
+            else {
+                panic!("expected import failure");
+            };
+            error
+        } else {
+            worker.eval(source).unwrap_err()
+        };
+        assert!(
+            error.to_string().starts_with(&format!(
+                "resolve {path:?} from yinz-module:sub/helper.scm: {cause}"
+            )),
+            "{error:#}"
+        );
+    }
+    assert!(worker
+        .eval(r#"(require "yinz-module:unknown.scm")"#)
+        .is_err());
+    for index in 0..65 {
+        fs::write(
+            root.join(format!("depth{index}.scm")),
+            format!("(require \"./depth{}.scm\")", index + 1),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        worker
+            .eval(r#"(require "./depth0.scm") (yinz-command "body")"#)
+            .unwrap_err()
+            .to_string(),
+        "module import depth exceeds 64"
+    );
+    let mut imports = String::new();
+    for index in 0..1024 {
+        fs::write(root.join(format!("{index}.scm")), "(void)").unwrap();
+        imports.push_str(&format!("(require \"./{index}.scm\")\n"));
+    }
+    imports.push_str(r#"(yinz-command "body")"#);
+    assert_eq!(
+        worker.eval(&imports).unwrap_err().to_string(),
+        r#"resolve "./1023.scm" from yinz-module:main.scm: module graph exceeds 64 MiB or 1024 modules"#
+    );
+    fs::write(root.join("fresh.sld"), "(provide fresh) (define fresh 42)").unwrap();
+    assert_eq!(
+        worker
+            .eval(r#"(require "./fresh.sld") fresh"#)
+            .unwrap()
+            .values
+            .last()
+            .unwrap(),
+        "42"
+    );
+    assert_eq!(worker.process_id(), pid);
+}
+
+#[test]
+fn worker_root_identity_and_diagnostics_survive_later_evals() {
+    use serde_json::json;
+    use yinz_types::input::{
+        git_plugin::{GitPlugin, GitRevision},
+        layout::RunPluginLocation,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path().join("nested");
+    let entry = dir.join("main.scm");
+    let repo = GitPlugin {
+        repo: "https://example.org/reader.git".into(),
+        entrypoint: "nested/main.scm".into(),
+        revision: Some(GitRevision::Commit("a".repeat(40))),
+    };
+    for imported in [false, true] {
+        let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
+        let pid = worker.process_id();
+        let missing = "(yinz-plugin-location)";
+        assert!(worker
+            .eval(missing)
+            .unwrap_err()
+            .to_string()
+            .contains("Steel plugin has no source root"));
+        let bad = file_params(directory.path().join("missing/entry.scm"));
+        let super::EvalError::Setup(error) = worker
+            .eval_with_source_root("(define ran 1)", None, bad)
+            .unwrap_err()
+        else {
+            panic!("expected setup failure");
+        };
+        assert_eq!(error.to_string(), "resolve plugin source root");
+        assert_eq!(error.chain().count(), 2);
+        assert!(worker.value("ran").is_err());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("helper.scm"),
+            "(provide explode)\n(define (explode _)\n  (error \"dependency failure\"))",
+        )
+        .unwrap();
+        let params = super::SourceParams {
+            entry: entry.clone(),
+            repository_root: Some(directory.path().into()),
+            location: RunPluginLocation::Git(repo.clone()),
+        };
+        let source = if imported {
+            "(require \"./helper.scm\") (define (load config) (yinz-then (yinz-sleep 0) explode))"
+        } else {
+            "(define (load config)\n  (yinz-then (yinz-sleep 0)\n    (lambda (_) (error \"entry failure\"))))"
+        };
+        worker
+            .eval_with_source_root(source, Some(std::path::Path::new("display.scm")), params)
+            .unwrap();
+        let conflict = file_params(dir.join("other.scm"));
+        assert!(matches!(
+            worker.eval_with_source_root("(define ran 2)", None, conflict),
+            Err(super::EvalError::Setup(_))
+        ));
+        assert!(worker.value("ran").is_err());
+        worker.eval(r#"(define own (yinz-plugin-location)) (define sibling (yinz-plugin-resolve "./helper.scm"))"#).unwrap();
+        assert_eq!(worker.value("own").unwrap(), repo.descriptor());
+        let mut sibling = repo.clone();
+        sibling.entrypoint = "nested/helper.scm".into();
+        assert_eq!(worker.value("sibling").unwrap(), sibling.descriptor());
+        let error = worker
+            .eval(r#"(yinz-plugin-resolve "./missing.scm")"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("resolve confined plugin target: "),
+            "{error}"
+        );
+        worker.load(json!({})).unwrap();
+        let error = worker.update(json!({"Timer":0.0})).unwrap_err().to_string();
+        let expected = if imported {
+            "helper.scm:3:"
+        } else {
+            "display.scm:3:"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(worker.process_id(), pid);
+    }
 }

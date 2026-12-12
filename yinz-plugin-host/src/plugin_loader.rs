@@ -32,52 +32,148 @@ fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir:
     }
 }
 
-pub(crate) fn source_generation_guard(
-    plugin_config: &PluginConfig,
-    data_dir: &Path,
-) -> Result<Option<Arc<std::fs::File>>> {
-    let guard = match &plugin_config.location {
-        RunPluginLocation::Yinz(tag) if plugin_config.is_builtin() => {
-            let path = yinz_steel_builtins::builtin_path(data_dir, &tag.to_string())?;
-            yinz_steel_builtins::source_read_guard(&path)?
-        },
-        RunPluginLocation::File(path) => yinz_steel_builtins::source_read_guard(path)?,
-        _ => None,
-    };
-    Ok(guard.map(Arc::new))
+/// Keep the selected entry and its publication lock together through prefetch,
+/// client cloning and each asynchronous named worker's first evaluation.
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptSource {
+    pub(crate) path: PathBuf,
+    pub(crate) source: Arc<str>,
+    guard: Option<Arc<fs::File>>,
+}
+
+impl ScriptSource {
+    fn installed(path: PathBuf, guard: Option<Arc<fs::File>>) -> Result<Self> {
+        let source = yinz_steel::modules::SourceRoot::file(&path, None)?.read_entry()?;
+        Ok(Self {
+            path,
+            source: source.into(),
+            guard,
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_SOURCE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn script_start_error(config: &PluginConfig) -> String {
+    format!(
+        "failed to start the script plugin at '{}'",
+        config.path.display()
+    )
 }
 
 pub(crate) fn script_source<'a>(
     plugin_config: &'a PluginConfig,
     directories: impl IntoIterator<Item = &'a Path>,
     data_dir: &Path,
-) -> Result<(Option<PathBuf>, String)> {
-    match &plugin_config.location {
+) -> Result<ScriptSource> {
+    use yinz_steel_builtins::{builtin_path, source_read_guard};
+
+    // Initial lock and missing-builtin diagnostics precede the loader's
+    // startup context. Only the subsequent lookup and read get that context.
+    let initial = match &plugin_config.location {
         RunPluginLocation::Yinz(tag) if plugin_config.is_builtin() => {
-            let path = yinz_steel_builtins::builtin_path(data_dir, &tag.to_string())?;
-            let root = yinz_steel::modules::SourceRoot::file(&path, None)?;
-            let source = root.read_entry()?;
-            Ok((Some(path), source))
+            let tag = tag.to_string();
+            let path = builtin_path(data_dir, &tag)?;
+            let guard = source_read_guard(&path)?.map(Arc::new);
+            return builtin_path(data_dir, &tag)
+                .and_then(|path| ScriptSource::installed(path, guard))
+                .with_context(|| script_start_error(plugin_config));
         },
-        _ => {
-            if let RunPluginLocation::File(path) = &plugin_config.location {
-                let retained = yinz_steel_builtins::source_path(path)?;
-                if &retained != path {
-                    let source =
-                        yinz_steel::modules::SourceRoot::file(&retained, None)?.read_entry()?;
-                    return Ok((Some(retained), source));
-                }
-            }
-            let (path, source) = plugin_config.resolve_source_in(directories)?;
-            let retained = yinz_steel_builtins::source_path(&path)?;
-            if retained != path {
-                let source =
-                    yinz_steel::modules::SourceRoot::file(&retained, None)?.read_entry()?;
-                return Ok((Some(retained), source));
-            }
-            Ok((Some(path.canonicalize().unwrap_or(path)), source))
-        },
+        RunPluginLocation::File(path) => source_read_guard(path)?.map(Arc::new),
+        _ => None,
+    };
+    resolve_script_source(plugin_config, directories, initial)
+        .with_context(|| script_start_error(plugin_config))
+}
+
+fn resolve_script_source<'a>(
+    plugin_config: &'a PluginConfig,
+    directories: impl IntoIterator<Item = &'a Path>,
+    direct_guard: Option<Arc<fs::File>>,
+) -> Result<ScriptSource> {
+    use yinz_steel_builtins::{source_path, source_read_guard};
+
+    // A direct installed URL may only exist in the session's retained tree.
+    if let RunPluginLocation::File(path) = &plugin_config.location {
+        let retained = source_path(path)?;
+        if &retained != path {
+            return ScriptSource::installed(retained, direct_guard);
+        }
     }
+
+    let directories: Vec<_> = directories.into_iter().collect();
+    let (path, source) = plugin_config.resolve_source_in(directories.iter().copied())?;
+    let canonical = path
+        .canonicalize()
+        .context("resolve selected plugin entrypoint")?;
+    if let Some(guard) = direct_guard
+        && path == canonical
+        && matches!(&plugin_config.location, RunPluginLocation::File(declared) if declared == &path)
+    {
+        return Ok(ScriptSource {
+            path,
+            source: source.into(),
+            guard: Some(guard),
+        });
+    }
+
+    // A relative URL can land in a different installation, including via
+    // a directory symlink. Discovery bytes cannot cross a publication.
+    #[cfg(test)]
+    BEFORE_SOURCE_LOCK.with(|hook| {
+        if let Some(before) = hook.take() {
+            before();
+        }
+    });
+    let (selected, lock) = match source_read_guard(&canonical)? {
+        Some(lock) => (&canonical, lock),
+        None => match source_read_guard(&path)? {
+            Some(lock) => (&path, lock),
+            None => {
+                return Ok(ScriptSource {
+                    path: canonical,
+                    source: source.into(),
+                    guard: None,
+                })
+            },
+        },
+    };
+    drop(source);
+    let guard = Some(Arc::new(lock));
+    let recheck = || -> Result<()> {
+        anyhow::ensure!(
+            path.canonicalize()
+                .context("recheck installed plugin entrypoint")?
+                == canonical,
+            "installed plugin selection changed during lookup"
+        );
+        Ok(())
+    };
+    recheck()?;
+    let retained = source_path(&path)?;
+    if retained != path {
+        return ScriptSource::installed(retained, guard);
+    }
+    if selected != &path {
+        let retained = source_path(selected)?;
+        if retained != *selected {
+            return ScriptSource::installed(retained, guard);
+        }
+    }
+    let (checked, source) = plugin_config.resolve_source_in(directories)?;
+    anyhow::ensure!(
+        checked == path,
+        "installed plugin selection changed during lookup"
+    );
+    recheck()?;
+    Ok(ScriptSource {
+        path: canonical,
+        source: source.into(),
+        guard,
+    })
 }
 
 /// What a pane declaration amounts to, in the words of the errors below.
@@ -117,8 +213,7 @@ pub struct PluginLoader {
     /// The entry source the prepare step read for the pane declaration, so the module
     /// evaluated is the one that was scanned. Shared rather than copied: the load evaluates it
     /// once for every connected client.
-    prefetched_source: Option<(Option<PathBuf>, Arc<str>)>,
-    prefetched_source_guard: Option<Arc<std::fs::File>>,
+    prefetched_source: Option<ScriptSource>,
     /// The pane declaration the prepare step scanned in `prefetched_source`.
     prefetched_declaration: Option<bool>,
     pick_request: Option<yinz_types::pick::PickRequest>,
@@ -181,7 +276,6 @@ impl PluginLoader {
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
             panes: loading_context.panes,
             prefetched_source: loading_context.prefetched_source,
-            prefetched_source_guard: loading_context.prefetched_source_guard,
             prefetched_declaration: loading_context.prefetched_declaration,
             pick_request: loading_context.pick_request,
             pick_cancelled: loading_context.pick_cancelled,
@@ -277,32 +371,25 @@ impl PluginLoader {
     }
 
     fn start_script_plugin(&mut self) -> Result<()> {
-        // Pin the same installation from pane-declaration prefetch through all
-        // asynchronous parent and named-worker module initialization.
-        let source_guard = match &self.prefetched_source_guard {
-            Some(guard) => Some(guard.clone()),
-            None => source_generation_guard(&self.plugin_config, &self.yinz_data_dir)?,
-        };
         // `/tmp` is shared by every plugin of this user, and by no one else.
         yinz_runtime::shared::ensure_secure_dir(self.paths.plugin_tmp_dir())
             .context("failed to secure plugin tmp dir")?;
         if self.script_client_disconnected() {
             return self.clone_instance_for_other_clients();
         }
-        let err_context = || {
-            format!(
-                "failed to start the script plugin at '{}'",
-                self.plugin_config.path.display()
-            )
-        };
+        let err_context = || script_start_error(&self.plugin_config);
         self.loading_indication.override_previous_error();
         // A load, and the instances it clones for the other clients, evaluate the source its
         // declaration was scanned from. An instance for a client attaching to a running plugin
         // reads the entry again, as it always has, so that it runs what is on disk.
-        let (resolved_source_path, source): (_, Arc<str>) = match &self.prefetched_source {
-            Some((path, source)) => (path.clone(), source.clone()),
+        let ScriptSource {
+            path,
+            source,
+            guard,
+        } = match &self.prefetched_source {
+            Some(selected) => selected.clone(),
             None => {
-                let (path, source) = script_source(
+                let selected = script_source(
                     &self.plugin_config,
                     [
                         self.user_plugin_dir.as_deref(),
@@ -311,16 +398,15 @@ impl PluginLoader {
                     .into_iter()
                     .flatten(),
                     &self.yinz_data_dir,
-                )
-                .with_context(err_context)?;
-                self.check_declaration_unchanged(&source)
+                )?;
+                self.check_declaration_unchanged(&selected.source)
                     .with_context(err_context)?;
-                (path, source.into())
+                selected
             },
         };
 
         let mut plugin_env = self.create_plugin_env();
-        plugin_env.resolved_source_path = resolved_source_path.clone();
+        plugin_env.resolved_source_path = Some(path.clone());
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             anyhow::ensure!(
@@ -334,8 +420,6 @@ impl PluginLoader {
         }
         let subscriptions = plugin_env.subscriptions.clone();
         let running = {
-            // A builtin runs under its bare tag, which is what its `path` holds.
-            let path = resolved_source_path.unwrap_or_else(|| self.plugin_config.path.clone());
             let client_cancel = if self.plugin_config.is_shared() {
                 Arc::default()
             } else {
@@ -361,7 +445,7 @@ impl PluginLoader {
                             &source,
                             &path,
                             self.worker_env(steel.env()),
-                            source_guard.clone(),
+                            guard.clone(),
                         )?;
                     }
                 }

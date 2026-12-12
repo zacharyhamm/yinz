@@ -1,5 +1,4 @@
 use super::*;
-use crate::modules::SourceRoot;
 use crate::worker::protocol::tests::{capacity_overflow, legacy_frame};
 use serde_json::json;
 use std::{collections::TryReserveError, os::unix::ffi::OsStrExt};
@@ -13,8 +12,6 @@ enum Stage {
     Call,
     HostReply,
     HostFallback,
-    SourceReply,
-    ResolverReply,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,8 +105,6 @@ impl Probe {
                 };
                 (phase, Some(reply.is_ok()))
             },
-            Request::SourceReply(reply) => (Stage::SourceReply, Some(reply.is_ok())),
-            Request::ResolverReply(reply) => (Stage::ResolverReply, Some(reply.is_ok())),
         };
         let mut failed_reservation = None;
         let mut first_growth = true;
@@ -306,7 +301,6 @@ const EXACT_HEADER: [u8; 4] = [0x06, 0, 0, 0];
 const FALLBACK: &str = "host reply exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
 const CATCH_HOST_ERROR: &str = r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "GetYinzVersion"))"#;
 const MODULE: &str = "(provide answer) (define answer 42)";
-const IMPORT: &str = r#"(require "./constant.scm") answer"#;
 const RESOLVE: &str = r#"(yinz-plugin-resolve "./constant.scm")"#;
 
 fn escaped_value(payload_len: usize, empty_envelope: &str) -> Value {
@@ -318,15 +312,6 @@ fn escaped_value(payload_len: usize, empty_envelope: &str) -> Value {
 
 fn oversized_host_reply(_: Value) -> Result<Value> {
     Ok(escaped_value(PAYLOAD_CAP + 1, r#"{"HostReply":{"Ok":""}}"#))
-}
-
-fn source_worker() -> (WorkerRuntime, tempfile::TempDir) {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("constant.scm"), MODULE).unwrap();
-    let root = SourceRoot::file(&directory.path().join("main.scm"), None).unwrap();
-    let mut worker = worker();
-    worker.set_source_root(root);
-    (worker, directory)
 }
 
 #[test]
@@ -525,18 +510,6 @@ fn worker_host_reply_fallback_reserve_failure_retires_owned_child() {
     assert_reply_failure(&mut worker, CATCH_HOST_ERROR, Stage::HostFallback);
 }
 
-#[test]
-fn worker_source_reply_reserve_failure_retires_owned_child() {
-    let (mut worker, _directory) = source_worker();
-    assert_reply_failure(&mut worker, IMPORT, Stage::SourceReply);
-}
-
-#[test]
-fn worker_resolver_reply_reserve_failure_retires_owned_child() {
-    let (mut worker, _directory) = source_worker();
-    assert_reply_failure(&mut worker, RESOLVE, Stage::ResolverReply);
-}
-
 fn eval_with_observed_wire(
     worker: &mut WorkerRuntime,
     source: &str,
@@ -552,7 +525,7 @@ fn eval_with_observed_wire(
     let [call, staged_reply]: [Staging; 2] = probe.stages.try_into().unwrap();
     assert_eq!((call.phase, staged_reply.phase), (Stage::Call, reply.0));
     let expected_call = legacy_frame(&format!(
-        r#"{{"Call":{{"Eval":{{"source":{},"path":null,"origin":"yinz-module:main.scm"}}}}}}"#,
+        r#"{{"Call":{{"Eval":{{"source":{},"path":null,"root":null}}}}}}"#,
         json!(source)
     ));
     let expected_reply = legacy_frame(reply.1);
@@ -566,9 +539,79 @@ fn eval_with_observed_wire(
 }
 
 #[test]
-fn worker_stages_legacy_call_and_callback_reply_wire() {
-    let (mut worker, directory) = source_worker();
+fn worker_reads_modules_after_confinement_without_callbacks() {
+    use super::super::tests::{binary, file_params};
+    let mut worker = WorkerRuntime::new(&binary(), |command| {
+        panic!("unexpected host call: {command}")
+    })
+    .unwrap();
     let pid = worker.process_id();
+    // Ready follows confine_process. No inherited descriptor can name these files.
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path().canonicalize().unwrap();
+    let entry = dir.join("main.scm");
+    std::fs::create_dir(dir.join("nested")).unwrap();
+    std::fs::write(dir.join("constant.scm"), MODULE).unwrap();
+    std::fs::write(
+        dir.join("nested/value.ss"),
+        r#"(require "../constant.scm") (provide result) (define result (+ answer 1))"#,
+    )
+    .unwrap();
+
+    let mut observed = |source: &str, install: bool| {
+        worker.probe = Some(Probe {
+            capture_wire: true,
+            ..Probe::default()
+        });
+        let (result, root) = if install {
+            (
+                Ok(worker
+                    .eval_with_source_root(source, None, file_params(entry.clone()))
+                    .unwrap()),
+                json!({"entry": entry, "repository_root": null, "location": {"File": entry}}),
+            )
+        } else {
+            (worker.eval(source), Value::Null)
+        };
+        let probe = worker.probe.take().unwrap();
+        assert_eq!(probe.exchanges, 1);
+        let [call]: [Staging; 1] = probe.stages.try_into().unwrap();
+        assert_eq!(call.phase, Stage::Call);
+        assert_eq!(probe.written, call.frame.unwrap());
+        let expected = json!({"Call":{"Eval":{"source":source,"path":null,"root":root}}});
+        assert_eq!(
+            STEEL_CODEC
+                .read_json::<Value>(&mut probe.written.as_slice())
+                .unwrap(),
+            expected
+        );
+        result
+    };
+    let imported = observed(r#"(require "./nested/value.ss") result"#, true).unwrap();
+    assert_eq!(imported.values.last().unwrap(), "43");
+    for (source, path) in [
+        ("(yinz-plugin-location)", entry.clone()),
+        (RESOLVE, dir.join("constant.scm")),
+    ] {
+        let location = url::Url::from_file_path(path).unwrap();
+        assert_eq!(
+            observed(source, false).unwrap().values,
+            [json!(location.as_str()).to_string()]
+        );
+    }
+    for source in [
+        r#"(require "../escape.scm")"#,
+        r#"(yinz-plugin-resolve "../escape.scm")"#,
+    ] {
+        let error = observed(source, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("module path escapes source root"),
+            "{error:#}"
+        );
+    }
+
     worker.host = Box::new(|command| {
         if command == "allow" {
             Ok(json!(42))
@@ -591,64 +634,6 @@ fn worker_stages_legacy_call_and_callback_reply_wire() {
         eval_with_observed_wire(&mut worker, r#"(yinz-command "deny")"#, host_err).unwrap_err();
     assert!(error.to_string().contains("permission denied"), "{error:#}");
 
-    let source_payload = format!(
-        r#"{{"SourceReply":{{"Ok":{{"id":"yinz-module:constant.scm","source":"{MODULE}"}}}}}}"#
-    );
-    let imported =
-        eval_with_observed_wire(&mut worker, IMPORT, (Stage::SourceReply, &source_payload))
-            .unwrap();
-    assert_eq!(imported.values.last().unwrap(), "42");
-    let error = eval_with_observed_wire(
-        &mut worker,
-        r#"(require "../escape.scm")"#,
-        (
-            Stage::SourceReply,
-            r#"{"SourceReply":{"Err":"module path escapes source root"}}"#,
-        ),
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("module path escapes source root"),
-        "{error:#}"
-    );
-
-    let location = url::Url::from_file_path(
-        directory
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("constant.scm"),
-    )
-    .unwrap();
-    let location = json!(location.as_str());
-    let resolver_payload = format!(r#"{{"ResolverReply":{{"Ok":{location}}}}}"#);
-    assert_eq!(
-        eval_with_observed_wire(
-            &mut worker,
-            RESOLVE,
-            (Stage::ResolverReply, &resolver_payload)
-        )
-        .unwrap()
-        .values,
-        [location.to_string()]
-    );
-    let error = eval_with_observed_wire(
-        &mut worker,
-        r#"(yinz-plugin-resolve "../escape.scm")"#,
-        (
-            Stage::ResolverReply,
-            r#"{"ResolverReply":{"Err":"module path escapes source root"}}"#,
-        ),
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("module path escapes source root"),
-        "{error:#}"
-    );
     assert_recovery(&mut worker, pid);
 }
 
@@ -1025,7 +1010,8 @@ fn worker_unix_transport_surface() {
     let _: fn(&mut Runtime, &str, Option<&Path>) -> Result<EvalOutput> = Runtime::eval_with_path;
     let _: fn(&mut Runtime, &str) -> Result<Value> = Runtime::value;
     let _: fn(&mut Runtime, &str, Vec<Value>) -> Result<Value> = Runtime::invoke;
-    let _: fn(&mut Runtime, SourceRoot) = Runtime::set_source_root;
+    let _: fn(&mut Runtime, &str, Option<&Path>, SourceParams) -> Result<EvalOutput, EvalError> =
+        Runtime::eval_with_source_root;
     let _: fn(&mut Runtime, crate::ServerMetadata) -> Result<()> = Runtime::set_server_metadata;
     let _: fn(&mut Runtime, Value, bool) -> Result<LifecycleResult> = Runtime::load;
     let _: [fn(&mut Runtime, Value) -> Result<LifecycleResult>; 4] = [

@@ -9,7 +9,6 @@ use std::{
 };
 use yinz_plugin_protocol::frame::FrameCodec;
 
-const ORIGIN: &str = "yinz-module:main.scm";
 const READY: &str = r#"{"Finished":{"Ok":"Ready"}}"#;
 const FALLBACK: &str = r#"{"Finished":{"Err":"result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB"}}"#;
 pub(in crate::worker) const RENDER_SETUP: &str = r#"(define renders 0)
@@ -58,8 +57,8 @@ fn call(payload: &str) -> Step {
     input(Phase::Call, legacy_frame(payload))
 }
 
-fn eval(source: &str, origin: Option<&str>) -> Step {
-    call(&json!({"Call":{"Eval":{"source":source,"path":null,"origin":origin}}}).to_string())
+fn eval(source: &str) -> Step {
+    call(&json!({"Call":{"Eval":{"source":source,"path":null,"root":null}}}).to_string())
 }
 
 fn eval_result(value: &str) -> Step {
@@ -69,13 +68,6 @@ fn eval_result(value: &str) -> Step {
             r#"{{"Finished":{{"Ok":{{"Eval":{{"values":[{}],"output":""}}}}}}}}"#,
             json!(value)
         ),
-    )
-}
-
-fn eval_error(message: &str) -> Step {
-    output(
-        Phase::Finished,
-        &json!({"Finished":{"Err":message}}).to_string(),
     )
 }
 
@@ -103,12 +95,13 @@ struct Script {
     reserve_hits: Vec<(Phase, usize)>,
     reply_reservations: Vec<usize>,
     cap_request: bool,
+    cap_finished: bool,
     caps: Vec<(Phase, usize)>,
     verify_callback_stream: Option<StreamFault>,
     verify_callback_decode: bool,
     callback_errors: Vec<String>,
     executions: Vec<Execution>,
-    finished: Vec<std::result::Result<Output, String>>,
+    finished: Vec<std::result::Result<Output, FinishedError>>,
 }
 
 impl Fixture {
@@ -127,6 +120,7 @@ impl Fixture {
             reserve_hits: Vec::new(),
             reply_reservations: Vec::new(),
             cap_request: false,
+            cap_finished: false,
             caps: Vec::new(),
             verify_callback_stream: None,
             verify_callback_decode: false,
@@ -196,7 +190,9 @@ impl FrameIo for Fixture {
         let mut script = self.lock();
         script.phase = phase;
         script.phases.push(phase);
-        if phase == Phase::CallbackRequest && std::mem::take(&mut script.cap_request) {
+        if (phase == Phase::CallbackRequest && std::mem::take(&mut script.cap_request))
+            || (phase == Phase::Finished && script.cap_finished)
+        {
             return FrameCodec::new(1);
         }
         super::super::protocol::STEEL_CODEC
@@ -230,8 +226,13 @@ impl FrameIo for Fixture {
     fn staging(&self, phase: Phase, response: &Response) {
         if phase == Phase::Fallback {
             let script = self.lock();
-            assert_eq!(script.caps, [(Phase::Finished, 100_663_296)]);
-            assert_eq!(script.executions.last(), Some(&Execution::Text(16_777_216)));
+            if script.cap_finished {
+                assert_eq!(script.caps, [(Phase::Finished, 1)]);
+                assert!(script.executions.is_empty());
+            } else {
+                assert_eq!(script.caps, [(Phase::Finished, 100_663_296)]);
+                assert_eq!(script.executions.last(), Some(&Execution::Text(16_777_216)));
+            }
             assert_eq!(serde_json::to_string(response).unwrap(), FALLBACK);
         }
     }
@@ -395,7 +396,7 @@ fn assert_unread_call(script: &Script) {
 
 #[test]
 fn ready_write_and_call_read_preserve_original_frame_errors() {
-    let fixture = Fixture::new([eval("42", None)]);
+    let fixture = Fixture::new([eval("42")]);
     fixture.lock().reserve_fault = Some(Phase::Ready);
     assert_reserve(&fixture.run(), Phase::Ready);
     {
@@ -406,7 +407,7 @@ fn ready_write_and_call_read_preserve_original_frame_errors() {
         assert_unread_call(&script);
     }
     for fault in [StreamFault::Write, StreamFault::Flush] {
-        let fixture = Fixture::new([output_fault(Phase::Ready, READY, fault), eval("42", None)]);
+        let fixture = Fixture::new([output_fault(Phase::Ready, READY, fault), eval("42")]);
         fault.assert_cause(&fixture.run(), stream_context(fault));
         let script = fixture.lock();
         assert_eq!(script.phases, [Phase::Ready]);
@@ -425,7 +426,7 @@ fn ready_write_and_call_read_preserve_original_frame_errors() {
                 bytes: Cursor::new(legacy_frame(r#"{"Call":"Logs"}"#)),
                 fault: Some(fault),
             },
-            eval("42", None),
+            eval("42"),
         ]);
         fault.assert_cause(&fixture.run(), stream_context(fault));
         let script = fixture.lock();
@@ -437,11 +438,7 @@ fn ready_write_and_call_read_preserve_original_frame_errors() {
         assert_eq!(script.flushes, [Phase::Ready]);
         assert_unread_call(&script);
     }
-    let fixture = Fixture::new([
-        ready(),
-        input(Phase::Call, legacy_frame("]")),
-        eval("42", None),
-    ]);
+    let fixture = Fixture::new([ready(), input(Phase::Call, legacy_frame("]")), eval("42")]);
     let error = fixture.run();
     assert_eq!(error.to_string(), "decode Steel worker frame");
     assert_eq!(
@@ -465,173 +462,82 @@ fn ready_write_and_call_read_preserve_original_frame_errors() {
     assert_eq!(script.flushes, [Phase::Ready]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Callback {
-    Host,
-    Resolver,
-    Source,
+const EXPRESSION: &str = r#"(yinz-command "probe")"#;
+const REQUEST: &str = r#"{"HostCall":"probe"}"#;
+const REPLY: &str = r#"{"HostReply":{"Ok":"host success"}}"#;
+const SUCCESS: &str = "\"host success\"";
+
+fn caught(after: &str) -> Step {
+    eval(&format!(
+        "(with-handler (lambda (error) (error-object-message error)) {EXPRESSION}) {after}"
+    ))
 }
 
-impl Callback {
-    const ALL: [Self; 3] = [Self::Host, Self::Resolver, Self::Source];
-
-    fn expression(self) -> &'static str {
-        match self {
-            Self::Host => r#"(yinz-command "probe")"#,
-            Self::Resolver => r#"(yinz-plugin-resolve "./constant.scm")"#,
-            Self::Source => unreachable!("source imports are prepared before evaluation"),
-        }
-    }
-
-    fn request(self) -> &'static str {
-        match self {
-            Self::Host => r#"{"HostCall":"probe"}"#,
-            Self::Resolver => r#"{"ResolverRequest":"./constant.scm"}"#,
-            Self::Source => {
-                r#"{"SourceRequest":{"origin":"yinz-module:main.scm","specifier":"./constant.scm"}}"#
-            },
-        }
-    }
-
-    fn reply(self) -> &'static str {
-        match self {
-            Self::Host => r#"{"HostReply":{"Ok":"host success"}}"#,
-            Self::Resolver => r#"{"ResolverReply":{"Ok":"resolver success"}}"#,
-            Self::Source => {
-                r#"{"SourceReply":{"Ok":{"id":"yinz-module:constant.scm","source":"(provide constant) (define constant 42)"}}}"#
-            },
-        }
-    }
-
-    fn success(self) -> &'static str {
-        match self {
-            Self::Host => "\"host success\"",
-            Self::Resolver => "\"resolver success\"",
-            Self::Source => "42",
-        }
-    }
-
-    fn call(self, expression: &str) -> Step {
-        if self == Self::Source {
-            return eval(
-                r#"(require "./constant.scm") (yinz-command "body must not run") constant"#,
-                Some(ORIGIN),
-            );
-        }
-        eval(expression, None)
-    }
-
-    fn caught(self, after: &str) -> Step {
-        if self == Self::Source {
-            return self.call("");
-        }
-        self.call(&format!(
-            "(with-handler (lambda (error) (error-object-message error)) {}) {after}",
-            self.expression()
-        ))
-    }
-
-    fn source_error(message: &str) -> String {
-        format!("resolve \"./constant.scm\" from yinz-module:main.scm: {message}")
-    }
-
-    fn failure(self, message: &str) -> Step {
-        if self == Self::Source {
-            return eval_error(&Self::source_error(message));
-        }
-        eval_result(&format!("\"{message}\""))
-    }
-
-    fn assert_finished_error(self, script: &Script, message: &str) {
-        if self == Self::Source {
-            assert_eq!(
-                script.finished[0].as_ref().err(),
-                Some(&Self::source_error(message))
-            );
-        } else {
-            script.assert_finished_eval(0, &format!("\"{message}\""));
-        }
-    }
-
-    fn recovery(self) -> [Step; 4] {
-        // The second call has its own result and is read only after the first Finished flushes.
-        let call = match self {
-            Self::Source => eval(r#"(require "./constant.scm") constant"#, Some(ORIGIN)),
-            _ => self.call(self.expression()),
-        };
-        [
-            call,
-            output(Phase::CallbackRequest, self.request()),
-            input(Phase::CallbackReply, legacy_frame(self.reply())),
-            eval_result(self.success()),
-        ]
-    }
+fn failure(message: &str) -> Step {
+    eval_result(&format!("\"{message}\""))
 }
 
-fn callback_reserve(callback: Callback, phase: Phase) {
-    callback_fault(callback, phase, false, true);
+fn assert_finished_error(script: &Script, message: &str) {
+    script.assert_finished_eval(0, &format!("\"{message}\""));
+}
+
+fn recovery() -> [Step; 4] {
+    // The second call is read only after the first Finished flushes.
+    [
+        eval(EXPRESSION),
+        output(Phase::CallbackRequest, REQUEST),
+        input(Phase::CallbackReply, legacy_frame(REPLY)),
+        eval_result(SUCCESS),
+    ]
+}
+
+fn callback_reserve(phase: Phase) {
+    callback_fault(phase, false, true);
     if phase == Phase::CallbackRequest {
-        callback_fault(callback, phase, true, true);
+        callback_fault(phase, true, true);
     }
 }
 
 #[test]
 fn callback_encode_reserve_publication_failure() {
-    for callback in Callback::ALL {
-        callback_fault(callback, Phase::CallbackRequest, true, false);
-    }
+    callback_fault(Phase::CallbackRequest, true, false);
 }
 
-fn callback_fault(callback: Callback, phase: Phase, later: bool, success: bool) {
+fn callback_fault(phase: Phase, later: bool, success: bool) {
     let expected = if phase == Phase::CallbackReply {
         "reserve Steel worker frame payload buffer"
     } else {
         "reserve Steel worker frame encoding buffer"
     };
-    let after = match callback {
-        Callback::Host => {
-            r#"(with-handler (lambda (error) (error-object-message error)) (yinz-plugin-resolve "./constant.scm"))"#
-        },
-        Callback::Resolver => {
-            r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "never sent"))"#
-        },
-        Callback::Source => "",
-    };
-    let mut steps = vec![ready(), callback.caught(after)];
+    let after = r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "never sent"))"#;
+    let mut steps = vec![ready(), caught(after)];
     if phase == Phase::CallbackReply {
-        steps.push(output(Phase::CallbackRequest, callback.request()));
-        steps.push(input(Phase::CallbackReply, legacy_frame(callback.reply())));
+        steps.push(output(Phase::CallbackRequest, REQUEST));
+        steps.push(input(Phase::CallbackReply, legacy_frame(REPLY)));
     }
-    steps.push(eval("99", None));
+    steps.push(eval("99"));
     let fixture = Fixture::new(steps);
     fixture.lock().reserve_fault = Some(phase);
     fixture.lock().later_growth = later;
     let mut events = vec!["enter"];
     if phase == Phase::CallbackRequest {
-        let kind = match callback {
-            Callback::Host => "HostCall",
-            Callback::Resolver => "ResolverRequest",
-            Callback::Source => "SourceRequest",
-        };
         let record = format!(
-            "\x1eYINZ-STEEL/1 CallbackRequest {kind} EncodeReserve TryReserveError {}\x1f\n",
+            "\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError {}\x1f\n",
             capacity_overflow()
         );
         fixture.lock().publication = Some((record, success));
         events.push(if success { "published" } else { "failed" });
     }
     events.push("provisional");
-    if callback != Callback::Source {
-        events.extend(["enter", "suppressed"]);
-    }
+    events.extend(["enter", "suppressed"]);
     events.push("executed");
     assert_reserve(&fixture.run(), phase);
     let script = fixture.lock();
     assert_eq!(script.events, events);
     assert!(script.publication.is_none());
     if phase == Phase::CallbackReply {
-        assert_eq!(script.reserve_hits, [(phase, callback.reply().len())]);
-        assert_eq!(script.reply_reservations, [callback.reply().len()]);
+        assert_eq!(script.reserve_hits, [(phase, REPLY.len())]);
+        assert_eq!(script.reply_reservations, [REPLY.len()]);
         assert_eq!(
             script
                 .reads
@@ -676,56 +582,36 @@ fn callback_fault(callback: Callback, phase: Phase, later: bool, success: bool) 
         &[Phase::Ready, Phase::Call, Phase::CallbackRequest][..]
     };
     assert_eq!(script.phases, expected_phases);
-    let execution = if callback == Callback::Source {
-        Execution::Error(Callback::source_error(expected))
-    } else {
-        Execution::Eval(vec![format!("\"{expected}\""); 2], String::new())
-    };
+    let execution = Execution::Eval(vec![format!("\"{expected}\""); 2], String::new());
     assert_eq!(script.executions, [execution]);
 }
 
 #[test]
 fn host_reply_read_reservation_failure_exits_worker_loop() {
-    callback_reserve(Callback::Host, Phase::CallbackReply);
-}
-#[test]
-fn resolver_reply_read_reservation_failure_exits_worker_loop() {
-    callback_reserve(Callback::Resolver, Phase::CallbackReply);
-}
-#[test]
-fn source_reply_read_reservation_failure_exits_worker_loop() {
-    callback_reserve(Callback::Source, Phase::CallbackReply);
+    callback_reserve(Phase::CallbackReply);
 }
 #[test]
 fn host_call_staging_reservation_failure_exits_worker_loop() {
-    callback_reserve(Callback::Host, Phase::CallbackRequest);
-}
-#[test]
-fn resolver_request_staging_reservation_failure_exits_worker_loop() {
-    callback_reserve(Callback::Resolver, Phase::CallbackRequest);
-}
-#[test]
-fn source_request_staging_reservation_failure_exits_worker_loop() {
-    callback_reserve(Callback::Source, Phase::CallbackRequest);
+    callback_reserve(Phase::CallbackRequest);
 }
 
-fn unexpected_reply(callback: Callback, reply: &str, diagnostic: &str) {
+fn unexpected_reply(reply: &str, diagnostic: &str) {
     let fixture = Fixture::new(
         [
             ready(),
-            callback.caught(""),
-            output(Phase::CallbackRequest, callback.request()),
+            caught(""),
+            output(Phase::CallbackRequest, REQUEST),
             input(Phase::CallbackReply, legacy_frame(reply)),
-            callback.failure(diagnostic),
+            failure(diagnostic),
         ]
         .into_iter()
-        .chain(callback.recovery())
+        .chain(recovery())
         .chain([Step::End]),
     );
     fixture.complete();
     let script = fixture.lock();
-    callback.assert_finished_error(&script, diagnostic);
-    script.assert_finished_eval(1, callback.success());
+    assert_finished_error(&script, diagnostic);
+    script.assert_finished_eval(1, SUCCESS);
     assert_eq!(
         script.flushes,
         [
@@ -740,98 +626,60 @@ fn unexpected_reply(callback: Callback, reply: &str, diagnostic: &str) {
 
 #[test]
 fn host_callback_rejects_unexpected_reply_and_keeps_worker_loop() {
-    unexpected_reply(
-        Callback::Host,
-        r#"{"ResolverReply":{"Ok":"wrong reply"}}"#,
-        "expected Steel host reply",
-    );
-}
-#[test]
-fn resolver_callback_rejects_unexpected_reply_and_keeps_worker_loop() {
-    unexpected_reply(
-        Callback::Resolver,
-        r#"{"HostReply":{"Ok":"wrong reply"}}"#,
-        "expected Steel plugin location reply",
-    );
-}
-#[test]
-fn source_callback_rejects_unexpected_reply_and_keeps_worker_loop() {
-    unexpected_reply(
-        Callback::Source,
-        r#"{"ResolverReply":{"Ok":"wrong reply"}}"#,
-        "expected Steel module source reply",
-    );
+    unexpected_reply(r#"{"Call":"Logs"}"#, "expected Steel host reply");
 }
 
 #[test]
 fn callback_request_cap_preserves_legacy_wire_and_worker_loop() {
-    for callback in Callback::ALL {
-        let mut steps = vec![ready()];
-        if callback == Callback::Source {
-            steps.push(callback.caught(""));
-            steps.push(
-                callback.failure("serialize Steel worker frame: Steel worker frame exceeds 96 MiB"),
-            );
-            steps.extend(callback.recovery());
-        } else {
-            let caught = format!(
-                "(define cap-message (with-handler (lambda (error) (error-object-message error)) {}))
+    let mut steps = vec![ready()];
+    let caught = format!(
+        "(define cap-message (with-handler (lambda (error) (error-object-message error)) {}))
                  (if (equal? cap-message \"serialize Steel worker frame\") {} (error cap-message))",
-                callback.expression(), callback.expression()
-            );
-            steps.extend([
-                callback.call(&caught),
-                output(Phase::CallbackRequest, callback.request()),
-                input(Phase::CallbackReply, legacy_frame(callback.reply())),
-                eval_result(callback.success()),
-                eval("123", None),
-                eval_result("123"),
-            ]);
-        }
-        steps.push(Step::End);
-        let fixture = Fixture::new(steps);
-        fixture.lock().cap_request = true;
-        fixture.complete();
-        let script = fixture.lock();
-        if callback == Callback::Source {
-            callback.assert_finished_error(
-                &script,
-                "serialize Steel worker frame: Steel worker frame exceeds 96 MiB",
-            );
-            script.assert_finished_eval(1, callback.success());
-        } else {
-            script.assert_finished_eval(0, callback.success());
-            script.assert_finished_eval(1, "123");
-        }
-        assert_eq!(script.caps, [(Phase::CallbackRequest, 1)]);
-        assert_eq!(
-            script.callback_errors,
-            ["serialize Steel worker frame: Steel worker frame exceeds 96 MiB"]
-        );
-        assert_eq!(script.reply_reservations, [callback.reply().len()]);
-        assert_eq!(
-            script
-                .flushes
-                .iter()
-                .filter(|phase| **phase == Phase::CallbackRequest)
-                .count(),
-            1
-        );
-    }
+        EXPRESSION, EXPRESSION
+    );
+    steps.extend([
+        eval(&caught),
+        output(Phase::CallbackRequest, REQUEST),
+        input(Phase::CallbackReply, legacy_frame(REPLY)),
+        eval_result(SUCCESS),
+        eval("123"),
+        eval_result("123"),
+    ]);
+    steps.push(Step::End);
+    let fixture = Fixture::new(steps);
+    fixture.lock().cap_request = true;
+    fixture.complete();
+    let script = fixture.lock();
+    script.assert_finished_eval(0, SUCCESS);
+    script.assert_finished_eval(1, "123");
+    assert_eq!(script.caps, [(Phase::CallbackRequest, 1)]);
+    assert_eq!(
+        script.callback_errors,
+        ["serialize Steel worker frame: Steel worker frame exceeds 96 MiB"]
+    );
+    assert_eq!(script.reply_reservations, [REPLY.len()]);
+    assert_eq!(
+        script
+            .flushes
+            .iter()
+            .filter(|phase| **phase == Phase::CallbackRequest)
+            .count(),
+        1
+    );
 }
 
-fn callback_reply_cap(callback: Callback) {
+fn callback_reply_cap() {
     let fixture = Fixture::new([
         ready(),
-        callback.caught(""),
-        output(Phase::CallbackRequest, callback.request()),
+        caught(""),
+        output(Phase::CallbackRequest, REQUEST),
         input(Phase::CallbackReply, vec![0x06, 0, 0, 1]),
-        callback.failure("Steel worker frame exceeds 96 MiB"),
+        failure("Steel worker frame exceeds 96 MiB"),
         Step::End,
     ]);
     fixture.complete();
     let script = fixture.lock();
-    callback.assert_finished_error(&script, "Steel worker frame exceeds 96 MiB");
+    assert_finished_error(&script, "Steel worker frame exceeds 96 MiB");
     assert_eq!(script.caps, [(Phase::CallbackReply, 100_663_296)]);
     assert_eq!(
         script.callback_errors,
@@ -855,95 +703,77 @@ fn callback_reply_cap(callback: Callback) {
 
 #[test]
 fn host_reply_cap_header_preserves_legacy_diagnostic() {
-    callback_reply_cap(Callback::Host);
-}
-#[test]
-fn resolver_reply_cap_header_preserves_legacy_diagnostic() {
-    callback_reply_cap(Callback::Resolver);
-}
-#[test]
-fn source_reply_cap_header_preserves_legacy_diagnostic() {
-    callback_reply_cap(Callback::Source);
+    callback_reply_cap();
 }
 
 #[test]
 fn callback_stream_stages_preserve_context_and_original_causes() {
-    for callback in Callback::ALL {
-        for fault in [
-            Some(StreamFault::Header),
-            Some(StreamFault::Body),
-            None,
-            Some(StreamFault::Write),
-            Some(StreamFault::Flush),
-        ] {
-            let context = fault.map_or("decode Steel worker frame", stream_context);
-            let stream_fault =
-                fault.filter(|fault| matches!(fault, StreamFault::Write | StreamFault::Flush));
-            let detail = fault.map_or_else(
-                || "expected value at line 1 column 1".into(),
-                |fault| fault.to_string(),
-            );
-            let mapped = format!("{context}: {detail}");
-            let displayed = if callback == Callback::Source {
-                &mapped
-            } else {
-                context
-            };
-            let mut steps = vec![
-                ready(),
-                callback.caught(""),
-                output_fault(Phase::CallbackRequest, callback.request(), stream_fault),
-            ];
-            if stream_fault.is_none() {
-                let bytes = legacy_frame(if fault.is_none() {
-                    "]"
-                } else {
-                    callback.reply()
-                });
-                steps.push(Step::Input {
-                    phase: Phase::CallbackReply,
-                    bytes: Cursor::new(bytes),
-                    fault,
-                });
-            }
-            steps.push(callback.failure(displayed));
-            if fault.is_none() {
-                steps.extend(callback.recovery());
-            }
-            steps.push(Step::End);
-            let fixture = Fixture::new(steps);
-            fixture.lock().verify_callback_stream = fault;
-            fixture.lock().verify_callback_decode = fault.is_none();
-            fixture.complete();
-            let script = fixture.lock();
-            assert_eq!(script.callback_errors, [mapped], "{callback:?}, {fault:?}");
-            assert_eq!(
-                script
-                    .reads
-                    .iter()
-                    .filter(|(phase, _, _)| *phase == Phase::CallbackReply)
-                    .count(),
-                match fault {
-                    Some(StreamFault::Header) => 1,
-                    Some(StreamFault::Body) => 2,
-                    None => 4,
-                    _ => 0,
-                }
-            );
+    for fault in [
+        Some(StreamFault::Header),
+        Some(StreamFault::Body),
+        None,
+        Some(StreamFault::Write),
+        Some(StreamFault::Flush),
+    ] {
+        let context = fault.map_or("decode Steel worker frame", stream_context);
+        let stream_fault =
+            fault.filter(|fault| matches!(fault, StreamFault::Write | StreamFault::Flush));
+        let detail = fault.map_or_else(
+            || "expected value at line 1 column 1".into(),
+            |fault| fault.to_string(),
+        );
+        let mapped = format!("{context}: {detail}");
+        let displayed = context;
+        let mut steps = vec![
+            ready(),
+            caught(""),
+            output_fault(Phase::CallbackRequest, REQUEST, stream_fault),
+        ];
+        if stream_fault.is_none() {
+            let bytes = legacy_frame(if fault.is_none() { "]" } else { REPLY });
+            steps.push(Step::Input {
+                phase: Phase::CallbackReply,
+                bytes: Cursor::new(bytes),
+                fault,
+            });
         }
+        steps.push(failure(displayed));
+        if fault.is_none() {
+            steps.extend(recovery());
+        }
+        steps.push(Step::End);
+        let fixture = Fixture::new(steps);
+        fixture.lock().verify_callback_stream = fault;
+        fixture.lock().verify_callback_decode = fault.is_none();
+        fixture.complete();
+        let script = fixture.lock();
+        assert_eq!(script.callback_errors, [mapped], "{fault:?}");
+        assert_eq!(
+            script
+                .reads
+                .iter()
+                .filter(|(phase, _, _)| *phase == Phase::CallbackReply)
+                .count(),
+            match fault {
+                Some(StreamFault::Header) => 1,
+                Some(StreamFault::Body) => 2,
+                None => 4,
+                _ => 0,
+            }
+        );
     }
 }
 
 fn finished_stream_fault(fault: StreamFault) {
     let fixture = Fixture::new([
         ready(),
-        eval("42", None),
+        eval("42"),
         output_fault(
             Phase::Finished,
             r#"{"Finished":{"Ok":{"Eval":{"values":["42"],"output":""}}}}"#,
             fault,
         ),
-        eval("99", None),
+        eval("99"),
     ]);
     let context = match fault {
         StreamFault::Write => "write Steel worker response",
@@ -971,7 +801,34 @@ fn finished_flush_preserves_context_and_io_cause() {
 
 #[test]
 fn finished_reservation_failure_exits_worker_loop_without_writing() {
-    let fixture = Fixture::new([ready(), eval("42", None), eval("99", None)]);
+    // A setup error follows the same staged Finished and overflow paths.
+    for capped in [false, true] {
+        let request = call(
+            &json!({"Call":{"Eval":{"source":"(yinz-command 42)","path":null,
+            "root":{"entry":"bad.txt","repository_root":null,"location":{"File":"bad.txt"}}}}})
+            .to_string(),
+        );
+        let error = r#"{"Finished":{"Err":{"setup":"module path needs an explicit .scm, .ss or .sld extension","causes":[]}}}"#;
+        let phase = if capped {
+            Phase::Fallback
+        } else {
+            Phase::Finished
+        };
+        let fixture = Fixture::new([
+            ready(),
+            request,
+            output(phase, if capped { FALLBACK } else { error }),
+            Step::End,
+        ]);
+        fixture.lock().cap_finished = capped;
+        fixture.complete();
+        let script = fixture.lock();
+        assert_eq!(script.flushes, [Phase::Ready, phase]);
+        assert!(script.executions.is_empty());
+        assert!(matches!(script.finished.as_slice(), [Err(_)]));
+    }
+
+    let fixture = Fixture::new([ready(), eval("42"), eval("99")]);
     fixture.lock().reserve_fault = Some(Phase::Finished);
     assert_reserve(&fixture.run(), Phase::Finished);
     let script = fixture.lock();
@@ -994,7 +851,7 @@ fn finished_fallback_failures_exit_worker_loop() {
     for fault in [None, Some(StreamFault::Write), Some(StreamFault::Flush)] {
         let mut steps = vec![
             ready(),
-            eval(RENDER_SETUP, None),
+            eval(RENDER_SETUP),
             output(
                 Phase::Finished,
                 r#"{"Finished":{"Ok":{"Eval":{"values":[],"output":""}}}}"#,
@@ -1004,7 +861,7 @@ fn finished_fallback_failures_exit_worker_loop() {
         if let Some(fault) = fault {
             steps.push(output_fault(Phase::Fallback, FALLBACK, fault));
         }
-        steps.push(eval("99", None));
+        steps.push(eval("99"));
         let fixture = Fixture::new(steps);
         if fault.is_none() {
             fixture.lock().reserve_fault = Some(Phase::Fallback);

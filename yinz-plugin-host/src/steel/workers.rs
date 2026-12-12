@@ -42,8 +42,10 @@ pub(crate) fn run(
     source_guard: Option<Arc<std::fs::File>>,
 ) -> Result<()> {
     let mut plugin = SteelPlugin::with_generation(source, path, env, cancel, generation)?;
-    // The runtime now owns an immutable source graph, including later REPL imports.
+    // Finished(Eval) confirms graph loading and the worker now retains its own root.
     drop(source_guard);
+    #[cfg(test)]
+    source_observation::report(path, generation, source_observation::Phase::Released);
     plugin.with_runtime(false, |runtime| {
         runtime.invoke("yinz-worker-bind", vec![Value::String(name.to_owned())])?;
         Ok(())

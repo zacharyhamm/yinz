@@ -25,18 +25,14 @@ const INCOMPLETE: &[u8] =
     b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError incomplete\x1f";
 const MARKER: &[u8] =
     b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\n";
-const BOTH: &[u8] = b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\n\x1eYINZ-STEEL/1 CallbackRequest SourceRequest EncodeReserve TryReserveError second\x1f\nafter\n";
+const BOTH: &[u8] = b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\n\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError second\x1f\nafter\n";
 const PROVISIONAL: &str = "reserve Steel worker frame encoding buffer";
 const PADDING: usize = MAX_ERRORS + 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Case {
     Host,
-    Resolver,
-    Location,
-    Source,
     LoopHost,
-    LoopResolver,
     Pressure,
     Late,
     LateMarker,
@@ -56,13 +52,11 @@ impl Case {
     fn kind(self) -> Option<&'static str> {
         match self {
             Self::Host | Self::LoopHost | Self::Pressure => Some("HostCall"),
-            Self::Resolver | Self::Location | Self::LoopResolver => Some("ResolverRequest"),
-            Self::Source => Some("SourceRequest"),
             _ => None,
         }
     }
     fn looping(self) -> bool {
-        matches!(self, Self::LoopHost | Self::LoopResolver)
+        matches!(self, Self::LoopHost)
     }
     fn status(self) -> bool {
         matches!(
@@ -94,19 +88,9 @@ impl Case {
         .into_bytes()
     }
     fn eval(self) -> Operation {
-        let host = r#"(yinz-command "probe")"#;
-        let resolver = r#"(yinz-plugin-resolve "./constant.scm")"#;
-        let first = match self {
-            Self::Resolver | Self::LoopResolver => resolver,
-            Self::Location => "(yinz-plugin-location)",
-            _ => host,
-        };
+        let first = r#"(yinz-command "probe")"#;
         let source = if self.looping() {
-            let second = if self == Self::LoopHost {
-                resolver
-            } else {
-                host
-            };
+            let second = r#"(yinz-command "second")"#;
             format!(
                 r#"
                 (define (spin n)
@@ -122,15 +106,13 @@ impl Case {
                     (if (equal? second-caught 'two) (spin 0) (error "second escaped")))
                   (error "first escaped"))"#
             )
-        } else if self == Self::Source {
-            r#"(require "./constant.scm") (yinz-command "body must not run")"#.to_owned()
         } else {
             format!("(with-handler (lambda (e) (error-object-message e)) {first})")
         };
         Operation::Eval {
             source,
             path: None,
-            origin: (self == Self::Source).then(|| "yinz-module:main.scm".into()),
+            root: None,
         }
     }
 }
@@ -362,13 +344,6 @@ impl FrameIo for CallbackIo {
         if events.is_empty() {
             assert!(match request {
                 Response::HostCall(value) => case.kind() == Some("HostCall") && value == "probe",
-                Response::ResolverRequest(None) => case == Case::Location,
-                Response::ResolverRequest(Some(path)) =>
-                    matches!(case, Case::Resolver | Case::LoopResolver) && path == "./constant.scm",
-                Response::SourceRequest { origin, specifier } =>
-                    case == Case::Source
-                        && origin == "yinz-module:main.scm"
-                        && specifier == "./constant.scm",
                 _ => false,
             });
             events.push(Event::Enter);
@@ -379,8 +354,7 @@ impl FrameIo for CallbackIo {
             );
             assert!(matches!(
                 (case, request),
-                (Case::LoopHost, Response::ResolverRequest(Some(_)))
-                    | (Case::LoopResolver, Response::HostCall(_))
+                (Case::LoopHost, Response::HostCall(value)) if value == "second"
             ));
             events.push(Event::Retry);
         }
@@ -442,11 +416,7 @@ impl FrameIo for CallbackIo {
     fn executed(&self, result: &Result<Output>) {
         assert!(!self.peer.case.looping());
         match result {
-            Err(e) if self.peer.case == Case::Source => assert_eq!(
-                format!("{e:#}"),
-                format!("resolve \"./constant.scm\" from yinz-module:main.scm: {PROVISIONAL}")
-            ),
-            Ok(Output::Eval(eval)) if self.peer.case != Case::Source => {
+            Ok(Output::Eval(eval)) => {
                 assert_eq!(eval.values, [format!("\"{PROVISIONAL}\"")])
             },
             _ => panic!("unexpected execution outcome"),
@@ -687,19 +657,12 @@ fn callback(case: Case) {
 
 #[test]
 fn returning_callback_reserve() {
-    for case in [Case::Host, Case::Resolver, Case::Location, Case::Source] {
-        callback(case);
-    }
+    callback(Case::Host);
 }
 
 #[test]
 fn caught_host_never_returns() {
     callback(Case::LoopHost);
-}
-
-#[test]
-fn caught_resolver_never_returns() {
-    callback(Case::LoopResolver);
 }
 
 #[test]

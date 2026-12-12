@@ -25,7 +25,10 @@ use yinz_types::data::PermissionStatus;
 
 use super::{
     diagnostics::{queued, Diagnostics, Drain},
-    protocol::{frame_error, Load, Operation, Output, Phase, Request, Response, STEEL_CODEC},
+    protocol::{
+        frame_error, FinishedError, Load, Operation, Output, Phase, Request, Response,
+        SourceParams, STEEL_CODEC,
+    },
     Actor, LifecycleResult, ARG, DEADLINE,
 };
 use crate::{EvalOutput, InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
@@ -35,13 +38,42 @@ type Host = Box<dyn FnMut(Value) -> Result<Value> + Send>;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use tests::native_wait::{Cause, Guard};
 
+#[derive(Debug)]
+pub enum EvalError {
+    Setup(anyhow::Error),
+    Evaluation(anyhow::Error),
+}
+
+impl EvalError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Setup(error) | Self::Evaluation(error) => error,
+        }
+    }
+}
+
+impl From<FinishedError> for EvalError {
+    fn from(error: FinishedError) -> Self {
+        match error {
+            FinishedError::Message(message) => Self::Evaluation(anyhow!(message)),
+            FinishedError::Setup { setup, causes } => {
+                let mut messages = causes.into_iter().rev();
+                let Some(cause) = messages.next() else {
+                    return Self::Setup(anyhow!(setup));
+                };
+                let error = messages.fold(anyhow!(cause), |error, message| error.context(message));
+                Self::Setup(error.context(setup))
+            },
+        }
+    }
+}
+
 pub struct WorkerRuntime {
     process: Arc<Process>,
     transport: transport::Transport,
 
     diagnostics: Diagnostics,
     host: Host,
-    sources: Option<crate::modules::SourceRoot>,
     #[cfg(test)]
     probe: Option<tests::Probe>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -84,7 +116,6 @@ impl WorkerRuntime {
             transport,
             diagnostics: Diagnostics::default(),
             host,
-            sources: None,
             #[cfg(test)]
             probe: None,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -101,7 +132,10 @@ impl WorkerRuntime {
         }
         match response? {
             Response::Finished(Ok(Output::Ready)) => Ok(runtime),
-            Response::Finished(Err(error)) => bail!("initializing Steel worker: {error}"),
+            Response::Finished(Err(error)) => bail!(
+                "initializing Steel worker: {}",
+                EvalError::from(error).into_error()
+            ),
             _ => bail!("unexpected Steel worker startup response"),
         }
     }
@@ -114,10 +148,6 @@ impl WorkerRuntime {
         InterruptHandle(InterruptTarget::Process(self.process.clone()))
     }
 
-    pub fn set_source_root(&mut self, root: crate::modules::SourceRoot) {
-        self.sources = Some(root);
-    }
-
     #[cfg(test)]
     pub(super) fn process_id(&self) -> u32 {
         self.process.pid()
@@ -128,25 +158,38 @@ impl WorkerRuntime {
     }
 
     pub fn eval_with_path(&mut self, source: &str, path: Option<&Path>) -> Result<EvalOutput> {
-        anyhow::ensure!(
-            source.len() <= MAX_SOURCE_BYTES,
-            "Steel source exceeds 8 MiB"
-        );
-        let origin = self
-            .sources
-            .as_mut()
-            .map(|root| {
-                root.begin(source.len())?;
-                Ok::<_, anyhow::Error>(root.entry_id().to_owned())
-            })
-            .transpose()?;
-        match self.call(Operation::Eval {
+        self.eval_request(source, path, None)
+            .map_err(EvalError::into_error)
+    }
+
+    /// Install the source root once, then evaluate the exact host-scanned entry.
+    pub fn eval_with_source_root(
+        &mut self,
+        source: &str,
+        path: Option<&Path>,
+        root: SourceParams,
+    ) -> Result<EvalOutput, EvalError> {
+        self.eval_request(source, path, Some(Box::new(root)))
+    }
+
+    fn eval_request(
+        &mut self,
+        source: &str,
+        path: Option<&Path>,
+        root: Option<Box<SourceParams>>,
+    ) -> Result<EvalOutput, EvalError> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(EvalError::Evaluation(anyhow!("Steel source exceeds 8 MiB")));
+        }
+        match self.call_typed(Operation::Eval {
             source: source.to_owned(),
             path: path.map(Path::to_owned),
-            origin,
+            root,
         })? {
             Output::Eval(result) => Ok(result),
-            _ => bail!("unexpected Steel evaluation response"),
+            _ => Err(EvalError::Evaluation(anyhow!(
+                "unexpected Steel evaluation response"
+            ))),
         }
     }
 
@@ -236,6 +279,10 @@ impl WorkerRuntime {
     }
 
     fn call(&mut self, operation: Operation) -> Result<Output> {
+        self.call_typed(operation).map_err(EvalError::into_error)
+    }
+
+    fn call_typed(&mut self, operation: Operation) -> Result<Output, EvalError> {
         let now = Instant::now();
         #[cfg(test)]
         let now = self
@@ -248,14 +295,26 @@ impl WorkerRuntime {
         if let Some(probe) = &mut self.probe {
             probe.call_deadline(now, deadline);
         }
-        self.call_before(operation, deadline)
+        self.dispatch_before(operation, deadline)
+            .map_err(EvalError::Evaluation)?
+            .map_err(EvalError::from)
     }
 
+    #[cfg(test)]
     pub(super) fn call_before(
         &mut self,
         operation: Operation,
         deadline: Instant,
     ) -> Result<Output> {
+        self.dispatch_before(operation, deadline)?
+            .map_err(|error| EvalError::from(error).into_error())
+    }
+
+    fn dispatch_before(
+        &mut self,
+        operation: Operation,
+        deadline: Instant,
+    ) -> Result<Result<Output, FinishedError>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.process.admit(&self.diagnostics)?;
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
@@ -263,7 +322,7 @@ impl WorkerRuntime {
             .stage(&Request::Call(operation))
             .map_err(|error| frame_error(error, Phase::ParentRequest))?;
         match self.exchange(frame, deadline) {
-            Ok(result) => result.map_err(|error| anyhow!(error)),
+            Ok(result) => Ok(result),
             Err(error) => {
                 self.process.terminate();
                 Err(error)
@@ -275,7 +334,7 @@ impl WorkerRuntime {
         &mut self,
         frame: Vec<u8>,
         mut deadline: Instant,
-    ) -> Result<std::result::Result<Output, String>> {
+    ) -> Result<Result<Output, FinishedError>> {
         #[cfg(test)]
         if let Some(probe) = &mut self.probe {
             probe.exchange(deadline);
@@ -312,36 +371,8 @@ impl WorkerRuntime {
                     .map_err(|error| frame_error(error, Phase::ParentRequest))?;
                     self.send_frame(&frame, deadline)?;
                 },
-                Response::SourceRequest { origin, specifier } => {
-                    let source = self
-                        .sources
-                        .as_mut()
-                        .context("Steel plugin has no source root")
-                        .and_then(|root| root.load(&origin, &specifier))
-                        .map_err(|error| format!("{error:#}"));
-                    self.send(&Request::SourceReply(source), deadline)?;
-                },
-                Response::ResolverRequest(specifier) => {
-                    let location = self
-                        .sources
-                        .as_ref()
-                        .context("Steel plugin has no source root")
-                        .and_then(|root| match specifier {
-                            Some(path) => root.resolve(&path),
-                            None => root.location(),
-                        })
-                        .map_err(|error| format!("{error:#}"));
-                    self.send(&Request::ResolverReply(location), deadline)?;
-                },
             }
         }
-    }
-
-    fn send(&mut self, request: &Request, deadline: Instant) -> Result<()> {
-        let frame = self
-            .stage(request)
-            .map_err(|error| frame_error(error, Phase::ParentRequest))?;
-        self.send_frame(&frame, deadline)
     }
 
     fn stage(&mut self, request: &Request) -> std::result::Result<Vec<u8>, FrameError> {

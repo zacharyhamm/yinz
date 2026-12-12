@@ -11,6 +11,42 @@ use yinz_types::input::layout::RunPluginLocation;
 #[path = "direct_replies.rs"]
 mod direct_replies;
 
+pub(crate) mod source_observation {
+    use super::*;
+    pub(crate) enum Phase<'a> {
+        Ready,
+        Evaluated(&'a mut Runtime),
+        Released,
+    }
+
+    type Hook = Arc<dyn Fn(u64, Phase<'_>) + Send + Sync>;
+    static HOOKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, Hook>>> =
+        std::sync::LazyLock::new(Mutex::default);
+
+    pub(crate) struct Observation(std::path::PathBuf);
+    impl Drop for Observation {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().remove(&self.0);
+        }
+    }
+    pub(crate) fn observe(
+        path: &Path,
+        hook: impl Fn(u64, Phase<'_>) + Send + Sync + 'static,
+    ) -> Observation {
+        HOOKS
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), Arc::new(hook));
+        Observation(path.to_owned())
+    }
+    pub(in crate::steel) fn report(path: &Path, generation: u64, phase: Phase<'_>) {
+        let hook = HOOKS.lock().unwrap().get(path).cloned();
+        if let Some(hook) = hook {
+            hook(generation, phase);
+        }
+    }
+}
+
 fn plugin(source: &str) -> SteelPlugin {
     SteelPlugin::new(source, Path::new("test.scm"), env(), Arc::default()).unwrap()
 }
@@ -530,36 +566,141 @@ fn repl_env() -> PluginEnv {
     env
 }
 
-#[test]
-fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
-    use yinz_bus::ServerInstruction;
+type ReplReplies = channels::Receiver<(
+    yinz_bus::ServerInstruction,
+    yinz_types::diagnostics::ErrorContext,
+)>;
+
+fn session_repl(data: Option<&Path>) -> (SteelPlugin, ReplReplies) {
     let mut env = repl_env();
     let (sender, receiver) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(sender));
-    let mut plugin = SteelPlugin::new(
-        "",
-        &yinz_steel_builtins::asset_dir().join("repl.scm"),
-        env,
-        Arc::default(),
-    )
-    .unwrap();
-    let evaluate = |plugin: &mut SteelPlugin, source: &str| {
-        plugin
-            .pipe(&PipeMessage::new(
-                PipeSource::Cli("repl-test".into()),
-                "__yinz_repl_eval",
-                &Some(source.into()),
-                &None,
-                true,
-            ))
-            .unwrap();
-        let (instruction, _) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-        let ServerInstruction::CliPipeOutput(pipe, output) = instruction else {
-            panic!("unexpected REPL response: {instruction:?}");
-        };
-        assert_eq!(pipe, "repl-test");
-        serde_json::from_str::<Value>(&output).unwrap()
+    let plugin = if let Some(data) = data {
+        let selected = crate::plugin_loader::script_source(&env.plugin_config, None, data).unwrap();
+        env.resolved_source_path = Some(selected.path.clone());
+        SteelPlugin::new(&selected.source, &selected.path, env, Arc::default()).unwrap()
+    } else {
+        SteelPlugin::new(
+            "",
+            &yinz_steel_builtins::asset_dir().join("repl.scm"),
+            env,
+            Arc::default(),
+        )
+        .unwrap()
     };
+    (plugin, receiver)
+}
+
+fn repl_eval(receiver: &ReplReplies, plugin: &mut SteelPlugin, source: &str) -> Value {
+    use yinz_bus::ServerInstruction;
+    plugin
+        .pipe(&PipeMessage::new(
+            PipeSource::Cli("repl-test".into()),
+            "__yinz_repl_eval",
+            &Some(source.into()),
+            &None,
+            true,
+        ))
+        .unwrap();
+    let (instruction, _) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    let ServerInstruction::CliPipeOutput(pipe, output) = instruction else {
+        panic!("unexpected REPL response: {instruction:?}");
+    };
+    assert_eq!(pipe, "repl-test");
+    serde_json::from_str::<Value>(&output).unwrap()
+}
+
+#[test]
+fn session_repl_imports_from_retained_builtin_generation() {
+    use std::fs;
+    use yinz_runtime::builtin_generation::{builtin_path, pin_session_generation};
+
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path().canonicalize().unwrap();
+    let plugins = data.join("plugins");
+    let tree = plugins.join("builtins");
+    let install = |value| {
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("repl.scm"), format!("(define initial {value})")).unwrap();
+        fs::write(
+            tree.join("unseen.scm"),
+            format!("(provide unseen) (define unseen {value})"),
+        )
+        .unwrap();
+    };
+    install(20);
+    let old = pin_session_generation(&data).unwrap();
+    let (mut running, running_replies) = session_repl(Some(&data));
+    assert!(
+        repl_eval(&running_replies, &mut running, "(define remembered 2)")
+            .get("error")
+            .is_none()
+    );
+    {
+        let publisher = fs::File::open(&plugins).unwrap();
+        publisher.try_lock().unwrap();
+        let backup = plugins.join("backup");
+        fs::rename(&tree, &backup).unwrap();
+        install(100);
+        fs::write(
+            tree.join("replacement.scm"),
+            "(provide replacement) (define replacement 1)",
+        )
+        .unwrap();
+        fs::remove_dir_all(backup).unwrap();
+    }
+    let import = r#"(require "./unseen.scm") (+ initial unseen remembered)"#;
+    let replacement = r#"(require "./replacement.scm") replacement"#;
+    let identity = |path| json!([format!("\"{}\"", url::Url::from_file_path(path).unwrap())]);
+    assert!(
+        repl_eval(&running_replies, &mut running, replacement)["error"]
+            .as_str()
+            .unwrap()
+            .contains("pinned module is unavailable")
+    );
+    assert_eq!(
+        repl_eval(&running_replies, &mut running, import)["values"],
+        json!(["42"])
+    );
+    assert_eq!(
+        repl_eval(&running_replies, &mut running, "(yinz-plugin-location)")["values"],
+        identity(tree.join("repl.scm"))
+    );
+    let retained = builtin_path(&data, "repl").unwrap().canonicalize().unwrap();
+    assert_ne!(retained, tree.join("repl.scm"));
+    let (mut late, late_replies) = session_repl(Some(&data));
+    repl_eval(&late_replies, &mut late, "(define remembered 2)");
+    assert_eq!(
+        repl_eval(&late_replies, &mut late, import)["values"],
+        json!(["42"])
+    );
+    assert_eq!(
+        repl_eval(&late_replies, &mut late, "(yinz-plugin-location)")["values"],
+        identity(retained)
+    );
+    assert!(repl_eval(&late_replies, &mut late, replacement)["error"].is_string());
+    late.dispose_with_cleanup(true);
+    running.dispose_with_cleanup(true);
+    drop(old);
+
+    let _new = pin_session_generation(&data).unwrap();
+    let (mut fresh, fresh_replies) = session_repl(Some(&data));
+    repl_eval(&fresh_replies, &mut fresh, "(define remembered 2)");
+    assert_eq!(
+        repl_eval(&fresh_replies, &mut fresh, import)["values"],
+        json!(["202"])
+    );
+    assert_eq!(
+        repl_eval(&fresh_replies, &mut fresh, replacement)["values"],
+        json!(["1"])
+    );
+    fresh.dispose_with_cleanup(true);
+}
+
+#[test]
+fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
+    let (mut plugin, receiver) = session_repl(None);
+    let evaluate = |plugin: &mut SteelPlugin, source: &str| repl_eval(&receiver, plugin, source);
     assert!(evaluate(&mut plugin, "(define answer 40)")
         .get("error")
         .is_none());

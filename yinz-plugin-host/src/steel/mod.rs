@@ -17,7 +17,7 @@ use serde_json::Value;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
-use yinz_steel::worker::{Actor, LifecycleResult, WorkerRuntime as Runtime};
+use yinz_steel::worker::{Actor, EvalError, LifecycleResult, SourceParams, WorkerRuntime as Runtime};
 use yinz_steel::InterruptHandle;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
 
@@ -84,6 +84,9 @@ impl Drop for EnvScope<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::source_observation;
+
 pub struct SteelPlugin {
     env: Option<PluginEnv>,
     host: HostEnv,
@@ -134,8 +137,17 @@ impl SteelPlugin {
                 commit.clone(),
             ));
         }
-        let sources = source_root(&source_path, env.plugin_config.repository_root.as_deref())?
-            .with_location(location);
+        // The session generation registry is local to the host process.
+        let sources = SourceParams {
+            entry: yinz_runtime::builtin_generation::source_path(&source_path)?,
+            repository_root: env
+                .plugin_config
+                .repository_root
+                .as_deref()
+                .map(yinz_runtime::builtin_generation::source_path)
+                .transpose()?,
+            location,
+        };
         env.generation = Some(generation);
         env.workers
             .get_or_insert_with(|| Arc::new(crate::background_worker::Workers::new(generation)));
@@ -159,13 +171,14 @@ impl SteelPlugin {
             env.log_identity(), env.plugin_id, env.client_id, worker_started.elapsed(), runtime.is_ok()
         );
         let mut runtime = runtime?;
+        #[cfg(test)]
+        source_observation::report(&source_path, generation, source_observation::Phase::Ready);
         let identity = crate::host_bridge::server_identity(&env.server_session)?;
         runtime.set_server_metadata(yinz_steel::ServerMetadata {
             binary: identity.server_binary,
             session: Some(identity.server_session),
             incarnation: Some(identity.server_incarnation.to_owned()),
         })?;
-        runtime.set_source_root(sources);
         let interrupt = runtime.interruption_handle();
         let active = Arc::new(Mutex::new(false));
         let watcher = {
@@ -223,8 +236,19 @@ impl SteelPlugin {
         let evaluation_started = Instant::now();
         let initialized = plugin.with_runtime(false, |runtime| {
             let evaluated = runtime
-                .eval_with_path(source, Some(&source_path))
-                .with_context(|| format!("evaluating Steel plugin {}", path.display()))?;
+                .eval_with_source_root(source, Some(&source_path), sources)
+                .map_err(|error| match error {
+                    EvalError::Setup(error) => error,
+                    EvalError::Evaluation(error) => {
+                        error.context(format!("evaluating Steel plugin {}", path.display()))
+                    },
+                })?;
+            #[cfg(test)]
+            source_observation::report(
+                &source_path,
+                generation,
+                source_observation::Phase::Evaluated(runtime),
+            );
             for line in evaluated.output.lines() {
                 log::info!("{log_identity} [steel:{}] {line}", path.display());
             }

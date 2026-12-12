@@ -263,6 +263,16 @@ inclusive encoded JSON payload limit is 100,663,296 bytes (96 MiB). The maximum
 complete frame is 100,663,300 bytes including the prefix. The worker keeps up to
 64 KiB of stderr and uses a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
 
+The first rooted Steel `Eval` carries the host-scanned entry text, diagnostic
+path, selected entry and optional repository root, and plugin location with
+the selected Git commit. After process confinement the child opens the root,
+freezes installed builtin sources and resolves imports and plugin locations
+locally. Each parent and named worker keeps its host installation read guard
+through successful `Finished(Ok(Eval))`. Startup `Ready` precedes graph loading.
+Later evaluations, including REPL calls, reuse that root with fresh graph
+accounting. Root setup errors carry the message and ordered causes separately
+from ordinary evaluation error strings.
+
 When the Steel child’s serialized `Finished` exceeds the payload limit, it
 sends a small `Finished(Err)` and can serve another call after flushing that
 reply. When an operation returns, the child reports the earliest callback
@@ -274,9 +284,8 @@ For Steel only, if the first reservation failure occurs while encoding a
 callback request, the worker also writes a diagnostic to its dedicated stderr
 pipe before returning a catchable error to Scheme. The record starts with RS
 (0x1e), then `YINZ-STEEL/1 CallbackRequest <kind> EncodeReserve TryReserveError <detail>`,
-then US LF (0x1f 0x0a). The kind is `HostCall`, `ResolverRequest` or
-`SourceRequest`. The detail is 1–256 printable ASCII bytes from the allocation
-error, with `detail unavailable` as a fallback. The worker uses stack storage
+then US LF (0x1f 0x0a). The kind is `HostCall`. The detail is 1–256 printable ASCII
+bytes from the allocation error, with `detail unavailable` as a fallback. The worker uses stack storage
 and attempts one whole nonblocking write at a time, with at most four attempts
 and a total poll budget of 100 ms. Delivery is best effort. A broken or full
 pipe leaves the original error in the worker and the normal parent deadline
@@ -1661,7 +1670,7 @@ owning issue.
 | `yinz-worker-message` | `steel/workers.rs` | Replaced by worker `message` | #393 | **Decision** |
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
-| `SourceRequest`/`SourceReply` and `ResolverRequest`/`ResolverReply` messages | `yinz-steel/src/worker/protocol.rs` | Made Steel-internal; not part of protocol v1 | #396 | **Decision** |
+| Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
 | Four round trips (enter, call, output, logs) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #394, #395 | **Decision** |
 | `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
