@@ -82,6 +82,8 @@ enum Execution {
 struct Fixture(Arc<Mutex<Script>>);
 
 struct Script {
+    worker_setup: Option<String>,
+    staged: Vec<String>,
     steps: VecDeque<Step>,
     phase: Phase,
     phases: Vec<Phase>,
@@ -107,6 +109,8 @@ struct Script {
 impl Fixture {
     fn new(steps: impl IntoIterator<Item = Step>) -> Self {
         Self(Arc::new(Mutex::new(Script {
+            worker_setup: None,
+            staged: vec![],
             steps: steps.into_iter().collect(),
             phase: Phase::Ready,
             phases: Vec::new(),
@@ -166,6 +170,12 @@ impl FrameIo for Fixture {
         self
     }
 
+    fn setup(&self, runtime: &mut Runtime) {
+        if let Some(source) = self.lock().worker_setup.clone() {
+            runtime.eval(&source).unwrap();
+        }
+    }
+
     fn entering(&self, _: &Response) {
         self.lock().events.push("enter");
     }
@@ -223,7 +233,12 @@ impl FrameIo for Fixture {
         }
     }
 
-    fn staging(&self, phase: Phase, response: &Response) {
+    fn staging(&self, phase: Phase, response: &impl serde::Serialize) {
+        if self.lock().worker_setup.is_some() {
+            self.lock()
+                .staged
+                .push(serde_json::to_string(response).unwrap());
+        }
         if phase == Phase::Fallback {
             let script = self.lock();
             if script.cap_finished {
@@ -977,7 +992,7 @@ impl FrameIo for Pair {
     fn output(&self) -> impl Write + '_ {
         self
     }
-    fn staging(&self, _: Phase, _: &Response) {
+    fn staging(&self, _: Phase, _: &impl serde::Serialize) {
         *self.stages.lock().unwrap() += 1;
     }
     fn reserve(&self, _: Phase, bytes: &mut Vec<u8>, size: usize) -> Result<(), TryReserveError> {
@@ -1031,6 +1046,7 @@ fn pair_stages_before_output_and_never_retries() {
                 len: 0,
                 escaped_output: 7,
             },
+            Phase::Finished,
         );
         let frames = io.frames.lock().unwrap();
         let flushes = *io.flushes.lock().unwrap();
@@ -1066,5 +1082,155 @@ fn pair_stages_before_output_and_never_retries() {
                 result.unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn typed_worker_ops_admission_precedes_projection_and_only_one_flushes() {
+    const STATE: &str = r#"{"Finished":{"result":{"Ok":{"Lifecycle":{"render_requested":false,"loaded":false,"busy":true}}},"output":"","logs":""}}"#;
+    const RAW: &str = r#"{"Finished":{"Ok":{"Value":["ignored"]}}}"#;
+    for (function, request) in [
+        (
+            "bind",
+            r#"{"Call":{"BindNamedSteelWorkerToHandler":"task"}}"#,
+        ),
+        (
+            "event",
+            r#"{"Call":{"DeliverEventToNamedSteelWorker":"Visible"}}"#,
+        ),
+        (
+            "message",
+            r#"{"Call":{"WorkerMessage":{"name":"a","payload":"b"}}}"#,
+        ),
+    ] {
+        for capped in [false, true] {
+            let (phase, reply) = if capped {
+                (Phase::Fallback, FALLBACK)
+            } else {
+                (Phase::Finished, STATE)
+            };
+            for (reserve, fault) in [
+                (false, None),
+                (true, None),
+                (false, Some(StreamFault::Write)),
+                (false, Some(StreamFault::Flush)),
+            ] {
+                let mut steps = vec![ready(), call(request)];
+                if !reserve {
+                    steps.push(output_fault(phase, reply, fault));
+                }
+                steps.push(if reserve || fault.is_some() {
+                    eval("99")
+                } else {
+                    Step::End
+                });
+                let fixture = Fixture::new(steps);
+                fixture.lock().worker_setup = Some(format!(
+                    r#"(set! yinz-worker-{function}
+                    (lambda args (set! yinz-worker-pending #t) (list "ignored")))"#
+                ));
+                fixture.lock().cap_finished = capped;
+                if reserve {
+                    fixture.lock().reserve_fault = Some(phase);
+                    assert_reserve(&fixture.run(), phase);
+                    assert_unread_call(&fixture.lock());
+                } else if let Some(fault) = fault {
+                    fault.assert_cause(
+                        &fixture.run(),
+                        if fault == StreamFault::Write {
+                            "write Steel worker response"
+                        } else {
+                            "flush Steel worker response"
+                        },
+                    );
+                    assert_unread_call(&fixture.lock());
+                } else {
+                    fixture.complete();
+                    assert_eq!(fixture.lock().flushes, [Phase::Ready, phase]);
+                }
+                let script = fixture.lock();
+                assert_eq!(script.staged[0], RAW);
+                if !reserve || capped {
+                    assert_eq!(script.staged, [RAW, reply]);
+                }
+            }
+        }
+        let fixture = Fixture::new([
+            ready(),
+            call(request),
+            output(Phase::CallbackRequest, REQUEST),
+            input(Phase::CallbackReply, legacy_frame(REPLY)),
+        ]);
+        fixture.lock().worker_setup = Some(format!(
+            r#"(set! yinz-worker-{function} (lambda args
+            (with-handler (lambda (_) #f) {EXPRESSION})
+            (with-handler (lambda (_) #f) {EXPRESSION}) "ignored"))"#
+        ));
+        fixture.lock().reserve_fault = Some(Phase::CallbackReply);
+        assert_reserve(&fixture.run(), Phase::CallbackReply);
+        let script = fixture.lock();
+        assert_eq!(
+            script.events,
+            ["enter", "provisional", "enter", "suppressed"]
+        );
+        assert!(script.staged.is_empty());
+    }
+}
+
+// Port errors now originate in the child, before the host receives the outcome.
+#[test]
+fn typed_worker_ops_drain_error_priority() {
+    for (call, output, logs, expected, lines) in [
+        (
+            Ok(()),
+            Ok("visible".into()),
+            Err(anyhow!("log")),
+            "reading Steel plugin diagnostics: log",
+            vec!["visible"],
+        ),
+        (
+            Ok(()),
+            Err(anyhow!("out")),
+            Ok("diagnostic".into()),
+            "reading Steel plugin output: out",
+            vec!["diagnostic"],
+        ),
+        (
+            Ok(()),
+            Err(anyhow!("out")),
+            Err(anyhow!("log")),
+            "reading Steel plugin output: out",
+            vec![],
+        ),
+        (
+            Err(anyhow!("call")),
+            Err(anyhow!("out")),
+            Err(anyhow!("log")),
+            "call",
+            vec![],
+        ),
+        (
+            Err(anyhow!("call")),
+            Ok("one\ntwo".into()),
+            Err(anyhow!("log")),
+            "call",
+            vec!["one", "two"],
+        ),
+    ] {
+        let (Arm::Err(FinishedError::Message(error)), display, Logs::Plain(diagnostic)) =
+            finish_capture(
+                call.map(|()| Output::Unit).map_err(operation_error),
+                output,
+                logs.map(Logs::Plain),
+            )
+        else {
+            panic!("expected capture failure");
+        };
+        let reported = display
+            .lines()
+            .chain(diagnostic.lines())
+            .collect::<Vec<_>>();
+        assert_eq!(error, expected);
+        assert_eq!(reported, lines);
     }
 }

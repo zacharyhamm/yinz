@@ -8,8 +8,9 @@ use yinz_plugin_protocol::frame::FrameError;
 
 use super::diagnostics::Record;
 use super::protocol::{
-    self, frame_error, Arm, Encoding, Finished, FinishedError, FrameIo, Load, Logs, Operation,
-    Output, Phase, Request, Response, SourceParams, Suffix, WebLogs, FINISHED_LIMIT_MESSAGE,
+    self, frame_error, Arm, Encoding, Finished, FinishedError, FrameIo, LegacyReply, Load, Logs,
+    Operation, Output, Phase, Request, Response, SourceParams, Suffix, WebLogs,
+    FINISHED_LIMIT_MESSAGE,
 };
 use super::LifecycleResult;
 use crate::{modules::SourceRoot, Runtime};
@@ -127,6 +128,8 @@ fn run(io: impl FrameIo) -> Result<()> {
         },
         true,
     )?;
+    let pending = runtime.worker_pending_reader()?;
+    let mut bound = false;
     let mut sources = None;
     #[cfg(test)]
     transport.io.setup(&mut runtime);
@@ -166,6 +169,17 @@ fn run(io: impl FrameIo) -> Result<()> {
         if matches!(operation, Operation::Render(..)) {
             prior = 0;
         }
+        let binding = matches!(operation, Operation::BindWorker(_));
+        let worker_call = binding
+            || matches!(
+                operation,
+                Operation::WorkerMessage { .. } | Operation::WorkerEvent(_)
+            );
+        let settlement = bound
+            && matches!(
+                operation,
+                Operation::Tick | Operation::PermissionResult { .. }
+            );
         let setup = match &mut operation {
             Operation::Eval { root, .. } => root.take(),
             _ => None,
@@ -190,12 +204,44 @@ fn run(io: impl FrameIo) -> Result<()> {
         }
         // A saved reservation fault takes precedence over formatting any guest error.
         let result = match result {
-            Ok(executed) => executed.map_err(|error| FinishedError::Message(format!("{error:#}"))),
+            Ok(executed) => executed.map_err(operation_error),
             Err(setup) => Err(FinishedError::setup(setup)),
         };
+        let mut phase = Phase::Finished;
+        let mut project = |mut state: LifecycleResult| {
+            state.busy = runtime.worker_busy(&pending).map_err(operation_error)?;
+            bound |= binding;
+            Ok(Output::Lifecycle(state))
+        };
+        let result = match result {
+            Ok(value @ Output::Value(_)) if worker_call => {
+                // Drop both the ignored return and its scratch frame before
+                // sampling the SDK slot. Only the bundled outcome goes on the wire.
+                if admit_worker_value(&transport.io, value)? {
+                    project(LifecycleResult::default())
+                } else {
+                    phase = Phase::Fallback;
+                    Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()))
+                }
+            },
+            Ok(Output::Lifecycle(state)) if settlement => project(state),
+            other => other,
+        };
         let (result, output, logs) = capture(&runtime, result);
-        prior = respond(&transport.io, result, prior, output, logs)?;
+        prior = respond(&transport.io, result, prior, output, logs, phase)?;
         completed = true;
+    }
+}
+
+fn operation_error(error: anyhow::Error) -> FinishedError {
+    FinishedError::Message(format!("{error:#}"))
+}
+
+fn admit_worker_value(io: &impl FrameIo, value: Output) -> Result<bool> {
+    match io.stage_frame(Phase::Finished, &LegacyReply::Finished(Arm::Ok(value))) {
+        Ok(_) => Ok(true),
+        Err(FrameError::PayloadTooLarge { .. }) => Ok(false),
+        Err(error) => Err(frame_error(error, Phase::Finished)),
     }
 }
 
@@ -236,6 +282,14 @@ fn capture(runtime: &Runtime, mut result: Result<Output, FinishedError>) -> (Arm
             },
         })
     })();
+    finish_capture(result, display, logs)
+}
+
+fn finish_capture(
+    mut result: Result<Output, FinishedError>,
+    display: Result<String>,
+    logs: Result<Logs>,
+) -> (Arm, String, Logs) {
     let output = display.unwrap_or_else(|error| {
         if result.is_ok() {
             result = Err(FinishedError::Message(format!(
@@ -268,6 +322,7 @@ pub(super) fn respond(
     prior: usize,
     output: String,
     logs: Logs,
+    phase: Phase,
 ) -> Result<usize> {
     let layout = protocol::layout(&result, prior, &output, &logs)?;
     let next = if matches!(result, Arm::Ok(Output::Eval(_))) {
@@ -275,7 +330,7 @@ pub(super) fn respond(
     } else {
         prior + layout.escaped_output
     };
-    send_result(io, result, output, logs, layout)?;
+    send_result(io, result, output, logs, layout, phase)?;
     Ok(next)
 }
 
@@ -285,9 +340,9 @@ fn send_result(
     output: String,
     logs: Logs,
     layout: protocol::Layout,
+    mut phase: Phase,
 ) -> Result<()> {
     let mut prefix = None;
-    let mut phase = Phase::Finished;
     match layout.encoding {
         Encoding::Limit => {
             let eval = matches!(result, Arm::Ok(Output::Eval(_)));
@@ -405,6 +460,11 @@ fn execute(
         Operation::Invoke(name, arguments) => {
             return runtime.invoke(&name, arguments).map(Output::Value)
         },
+        Operation::BindWorker(name) => return runtime.bind_worker(name).map(Output::Value),
+        Operation::WorkerMessage { name, payload } => {
+            return runtime.worker_message(name, payload).map(Output::Value)
+        },
+        Operation::WorkerEvent(event) => return runtime.worker_event(event).map(Output::Value),
         Operation::Load(configuration) => {
             result.render_requested = load(
                 runtime,

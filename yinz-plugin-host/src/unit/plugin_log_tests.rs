@@ -1,9 +1,13 @@
+use crate::background_worker::{
+    tests::{Live, Step, Task, A_BYTES, BOTH, B_BYTES},
+    Message,
+};
+
 use super::plugins::plugin_log_lines;
-use crate::background_worker::Workers;
 use crate::reply_verifier as rv;
 use crate::steel::SteelPlugin;
 use crate::test_env::test_env;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use yinz_test_support::Watched;
 use yinz_types::data::CommandType as Cmd;
 use yinz_types::input::git_plugin::GitPlugin;
@@ -404,34 +408,6 @@ fn file_alias_fallback_logs_match_through_cli_and_host() {
     }
 }
 
-// Register the stopper before spawning the task. Field order closes the
-// only release sender before Owner collects both joins, even during unwind.
-struct Task {
-    _release: crossbeam::channel::Sender<()>,
-    owner: rv::Owner,
-    workers: Arc<Workers>,
-}
-
-impl Task {
-    fn new() -> Self {
-        let owner = rv::Owner::new();
-        let workers = Arc::new(Workers::new(0));
-        let registry = workers.clone();
-        let (release, wait) = crossbeam::channel::bounded(1);
-        owner.life.handle(
-            "stop",
-            std::thread::spawn(move || {
-                let _ = wait.recv();
-                registry.stop();
-            }),
-        );
-        Self {
-            _release: release,
-            owner,
-            workers,
-        }
-    }
-}
 #[test]
 fn reply_verification_standalone_both_faults() {
     standalone(&rv::BOTH, false);
@@ -1350,4 +1326,269 @@ fn connected_repl_preserves_shared_log_budget() {
     }
     host.plugin.dispose_with_cleanup(true);
     assert!(host.logs().is_empty());
+}
+
+#[test]
+fn typed_worker_ops_actor_and_job_share_capture_boundary() {
+    let mut w = Live::new(
+        r#"
+        (define enter yinz-async-enter)
+        (set! yinz-async-enter (lambda (actor)
+          (set! yinz-async-enter enter)
+          (yinz-raw-display "log " yinz-log-port)
+          (display "display ")
+          (enter actor)))
+        (yinz-register-workers (hash "task" (lambda (name payload)
+          (yinz-log name)
+          (display name))))"#,
+    );
+    w.bind();
+    w.post("A");
+    w.enter(Step::Job("A".into()));
+    w.idle();
+    assert_eq!(w.lines(), ["display A", "log A"]);
+    w.finish(true);
+}
+
+#[test]
+fn typed_worker_ops_rejected_job_drains_fifo() {
+    let mut w = Live::new(
+        r#"
+        (define gate (yinz-deferred))
+        (define state "")
+        (yinz-register-workers (hash "task" (lambda (name payload)
+          (set! state (string-append state name))
+          (yinz-log state)
+          (if (equal? name "A") gate (void)))))
+        (yinz-register-worker-events (lambda (_)
+          (yinz-log "reject")
+          (yinz-reject! gate "rejected A") #f))"#,
+    );
+    w.queue();
+    w.send(Message::Event(
+        w.other,
+        yinz_types::data::Event::InputReceived,
+        None,
+    ));
+    w.turn(true, 1, BOTH);
+    assert_eq!(w.lines(), ["A"]);
+    w.resolve();
+    let gate = w.hold(Step::Job("B".into()));
+    w.charge(B_BYTES);
+    assert_eq!(w.lines(), ["A", "reject", "worker failed: rejected A"]);
+    gate.send(()).unwrap();
+    w.idle();
+    assert_eq!(
+        w.lines(),
+        ["A", "reject", "worker failed: rejected A", "AB"]
+    );
+    w.finish(true);
+}
+
+#[test]
+fn typed_worker_ops_admitted_message_ignores_loaded() {
+    let mut w = Live::new(
+        r#"
+        (define state "")
+        (yinz-register-workers (hash "task" (lambda (name payload)
+          (set! %async-loaded (lambda () #f))
+          (set! state (string-append state name))
+          (yinz-log state))))"#,
+    );
+    w.bind();
+    w.post("A");
+    let a = w.hold(Step::Job("A".into()));
+    w.post("B");
+    w.charge(BOTH);
+    a.send(()).unwrap();
+    w.turn(false, 0, B_BYTES);
+    w.successor();
+    w.idle();
+    assert_eq!(w.lines(), ["A", "AB"]);
+    w.finish(true);
+}
+
+#[test]
+fn typed_worker_ops_bind_has_no_host_authority() {
+    let mut w = Live::new(
+        r#"
+        (set! yinz-worker-bind (lambda (_) (yinz-command "GetPluginIds")))"#,
+    );
+    w.enter(Step::Bind);
+    w.failed("host commands are unavailable during module initialization");
+    assert!(w.finish(false).checked.is_empty());
+}
+
+mod worker_frames {
+    use super::*;
+    use log::Level::{Error, Info};
+
+    const LIMIT: &str =
+        "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+
+    fn wrapped(callback: &str, body: &str) -> Live {
+        Live::new(&format!(
+            r#"
+            (define state "")
+            (define gate (yinz-deferred))
+            (define (unload) (yinz-log "guest unload"))
+            (yinz-register-workers (hash "task" (lambda (name payload)
+              (set! state (string-append state name))
+              (if (equal? name "B")
+                  (yinz-log (string-append "successor " state))
+                  (if (equal? "{callback}" "event") gate (void))))))
+            (yinz-register-worker-events (lambda (event)
+              (yinz-resolve! gate json-null) #f))
+            (define original yinz-worker-{callback})
+            (set! yinz-worker-{callback} (lambda args
+              (set! yinz-worker-{callback} original)
+              (apply original args)
+              (unless (and (equal? (yinz-worker-name) "task") (not yinz-worker-pending))
+                (error "delegate did not complete"))
+              {body}))"#
+        ))
+    }
+
+    fn boundary(callback: &str, over: bool) {
+        let suffix = if over { "ABC" } else { "AB" };
+        let mut w = wrapped(
+            callback,
+            &format!(
+                r#"
+            (yinz-log "diagnostic")
+            (display (string-append "display " state))
+            (list (string-append (make-string 16777210 (integer->char 0)) "{suffix}"))"#
+            ),
+        );
+        let prior = if callback == "bind" { "" } else { "A" };
+        let pause = match callback {
+            "bind" => {
+                let bind = w.hold(Step::Bind);
+                w.post("B");
+                w.charge(B_BYTES);
+                let arrival = w.pause();
+                bind.send(()).unwrap();
+                if !over {
+                    w.bound(false);
+                }
+                arrival
+            },
+            "message" => {
+                w.bind();
+                w.post("A");
+                let a = w.hold(Step::Job("A".into()));
+                w.charge(A_BYTES);
+                w.post("B");
+                w.charge(BOTH);
+                let arrival = w.pause();
+                a.send(()).unwrap();
+                if !over {
+                    w.turn(false, 0, B_BYTES);
+                }
+                arrival
+            },
+            "event" => {
+                w.queue();
+                let arrival = w.pause();
+                w.turn(true, 1, BOTH);
+                w.resolve();
+                arrival
+            },
+            _ => unreachable!(),
+        };
+        let mut expected = vec![
+            (Info, format!("{} display {prior}", w.tag)),
+            (Info, format!("{} diagnostic", w.tag)),
+        ];
+        if over {
+            w.failed(LIMIT);
+            assert!(matches!(
+                pause.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+            expected.push((
+                Error,
+                format!("{} Plugin worker task failed: {LIMIT}", w.identity),
+            ));
+        } else {
+            w.successor();
+            if callback == "event" {
+                w.resume_after(pause);
+                w.idle();
+            } else {
+                w.idle();
+                w.resume_after(pause);
+                w.turn(false, 0, 0);
+            }
+            expected.push((Info, format!("{} successor {prior}B", w.tag)));
+        }
+        assert_eq!(w.records(), expected);
+        w.finish(!over);
+    }
+
+    #[test]
+    fn typed_worker_ops_bind_frame_fit() {
+        boundary("bind", false)
+    }
+    #[test]
+    fn typed_worker_ops_bind_frame_over() {
+        boundary("bind", true)
+    }
+    #[test]
+    fn typed_worker_ops_message_frame_fit() {
+        boundary("message", false)
+    }
+    #[test]
+    fn typed_worker_ops_message_frame_over() {
+        boundary("message", true)
+    }
+    #[test]
+    fn typed_worker_ops_event_frame_fit() {
+        boundary("event", false)
+    }
+    #[test]
+    fn typed_worker_ops_event_frame_over() {
+        boundary("event", true)
+    }
+
+    #[test]
+    fn typed_worker_ops_drain_failure_stops_worker() {
+        for (result, reason) in [
+            ("(void)", format!("reading Steel plugin output: {LIMIT}")),
+            (
+                "(lambda () 1)",
+                "Scheme value cannot cross the JSON bridge".to_string(),
+            ),
+        ] {
+            let mut w = wrapped(
+                "event",
+                &format!(
+                    r#"
+              (display (make-string 16777216 (integer->char 0)))
+              (yinz-log "survived")
+              {result}"#
+                ),
+            );
+            w.queue();
+            let pause = w.pause();
+            w.turn(true, 1, BOTH);
+            w.resolve();
+            w.failed(&reason);
+            assert_eq!(
+                w.records(),
+                [
+                    (Info, format!("{} survived", w.tag)),
+                    (
+                        Error,
+                        format!("{} Plugin worker task failed: {reason}", w.identity)
+                    )
+                ]
+            );
+            assert!(matches!(
+                pause.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+            w.finish(false);
+        }
+    }
 }

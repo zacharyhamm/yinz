@@ -437,6 +437,22 @@ impl WorkerRuntime {
             .map(value))
     }
 
+    pub fn bind_worker(&mut self, name: String) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::BindWorker(name))
+    }
+
+    pub fn worker_message(
+        &mut self,
+        name: String,
+        payload: String,
+    ) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::WorkerMessage { name, payload })
+    }
+
+    pub fn worker_event(&mut self, event: Value) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::WorkerEvent(event))
+    }
+
     pub fn load(
         &mut self,
         configuration: Value,

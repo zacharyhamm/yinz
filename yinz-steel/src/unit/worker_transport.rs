@@ -1100,3 +1100,57 @@ fn worker_unix_transport_surface() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "worker_transport/adapter.rs"]
 pub(super) mod adapter;
+
+#[test]
+fn typed_worker_ops_request_boundaries() {
+    let _: fn(&mut WorkerRuntime, String) -> Result<Outcome<LifecycleResult>> =
+        WorkerRuntime::bind_worker;
+    let _: fn(&mut WorkerRuntime, String, String) -> Result<Outcome<LifecycleResult>> =
+        WorkerRuntime::worker_message;
+    let _: fn(&mut WorkerRuntime, Value) -> Result<Outcome<LifecycleResult>> =
+        WorkerRuntime::worker_event;
+    let mut worker = worker();
+    let pid = worker.process_id();
+    worker
+        .eval(
+            r#"
+        (define received 0)
+        (define (receive . args) (set! received (+ received 1)) (void))
+        (set! yinz-worker-bind receive)
+        (set! yinz-worker-message receive)
+        (set! yinz-worker-event receive)"#,
+        )
+        .unwrap()
+        .result
+        .unwrap();
+    for (index, overhead) in [43 + 2, 47 + 2 + 2, 44 + 2].into_iter().enumerate() {
+        for extra in [1, 0] {
+            let Value::String(text) = escaped_value(PAYLOAD_CAP + extra, &" ".repeat(overhead))
+            else {
+                unreachable!()
+            };
+            if extra == 1 {
+                worker.probe = Some(Probe::default());
+            }
+            let result = match index {
+                0 => worker.bind_worker(text),
+                1 => worker.worker_message(String::new(), text),
+                _ => worker.worker_event(text.into()),
+            };
+            if extra == 1 {
+                assert_eq!(
+                    format!("{:#}", result.unwrap_err()),
+                    "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
+                );
+                assert_unsent(&mut worker, StageFailure::Cap);
+            } else {
+                assert_eq!(result.unwrap().result.unwrap(), LifecycleResult::default());
+            }
+            assert_eq!(
+                worker.value("received").unwrap().result.unwrap(),
+                index + 1 - extra
+            );
+            assert_recovery(&mut worker, pid);
+        }
+    }
+}

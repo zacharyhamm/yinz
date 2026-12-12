@@ -10,7 +10,9 @@ pub(crate) use client::Process;
 pub use client::WorkerRuntime;
 pub use client::{Group, LogBuffer, Outcome};
 pub use protocol::check_output;
-pub use protocol::{Actor, LifecycleResult, SourceParams};
+pub use protocol::{
+    Actor, LifecycleResult, SourceParams, MAX_WORKERS, MAX_WORKER_NAME_BYTES, MIN_WORKER_NAME_BYTES,
+};
 #[doc(hidden)]
 pub use server::confine_process;
 pub use server::run_worker;

@@ -645,21 +645,67 @@ impl Runtime {
     }
 
     pub fn invoke(&mut self, name: &str, arguments: Vec<Value>) -> Result<Value> {
+        self.call_required(name, || {
+            arguments
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    if name == "yinz-worker-event" && index == 0 {
+                        binary::event(value)
+                    } else {
+                        to_scheme(value)
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn bind_worker(&mut self, name: String) -> Result<Value> {
+        self.call_required("yinz-worker-bind", || Ok(vec![to_scheme(&name.into())?]))
+    }
+
+    fn worker_message(&mut self, name: String, payload: String) -> Result<Value> {
+        self.call_required("yinz-worker-message", || {
+            Ok(vec![to_scheme(&name.into())?, to_scheme(&payload.into())?])
+        })
+    }
+
+    fn worker_event(&mut self, event: Value) -> Result<Value> {
+        self.call_required("yinz-worker-event", || Ok(vec![binary::event(&event)?]))
+    }
+
+    // Capture the SDK slot before a guest define can shadow it. Root the closure
+    // across later evaluations so Steel cannot recycle its global reference.
+    fn worker_pending_reader(&mut self) -> Result<steel::RootedSteelVal> {
+        let values = self
+            .engine
+            .run("(lambda () yinz-worker-pending)")
+            .map_err(|error| anyhow!("capturing Steel worker pending binding: {error}"))?;
+        let [reader] = values.as_slice() else {
+            anyhow::bail!("expected one Steel worker pending reader")
+        };
+        anyhow::ensure!(reader.is_function(), "invalid Steel worker pending reader");
+        Ok(reader.as_rooted())
+    }
+
+    fn worker_busy(&mut self, reader: &steel::RootedSteelVal) -> Result<bool> {
+        let pending = self
+            .engine
+            .call_function_with_args(reader.value().clone(), Vec::new())
+            .map_err(|error| anyhow!("reading Steel worker pending binding: {error}"))?;
+        Ok(!matches!(pending, SteelVal::BoolV(false)))
+    }
+
+    fn call_required(
+        &mut self,
+        name: &str,
+        arguments: impl FnOnce() -> Result<Vec<SteelVal>>,
+    ) -> Result<Value> {
         let function = self
             .engine
             .extract_value(name)
             .map_err(|error| anyhow!("finding Steel function {name}: {error}"))?;
-        let arguments = arguments
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                if name == "yinz-worker-event" && index == 0 {
-                    binary::event(value)
-                } else {
-                    to_scheme(value)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let arguments = arguments()?;
         let result = self
             .engine
             .call_function_with_args(function, arguments)

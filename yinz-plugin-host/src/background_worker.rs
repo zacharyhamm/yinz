@@ -130,6 +130,8 @@ impl Workers {
         env: PluginEnv,
         source_guard: Option<Arc<std::fs::File>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        tests::observe(path, tests::Step::Spawn);
         let generation = next_generation()?;
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -167,6 +169,8 @@ impl Workers {
                     for line in format!("{error:#}").lines() {
                         log::error!("{identity} {line}");
                     }
+                    #[cfg(test)]
+                    crate::reply_verifier::mark("worker failure logged");
                 } else {
                     #[cfg(test)]
                     crate::reply_verifier::returning("worker returned");
@@ -286,4 +290,4 @@ impl Workers {
 
 #[cfg(test)]
 #[path = "unit/background_worker.rs"]
-mod tests;
+pub(crate) mod tests;

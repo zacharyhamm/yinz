@@ -284,7 +284,8 @@ from ordinary evaluation error strings.
 The private Steel protocol returns one terminal `Finished` with required
 `result`, `output` and `logs` fields, including on guest errors. The operations
 are Eval, Metadata, Value, Invoke, Load, Update, Pipe, Palette, Web, Render,
-Tick, RetireClient, PermissionResult, Unload, UnloadStatus and Cancel.
+Tick, RetireClient, PermissionResult, Unload, UnloadStatus, Cancel,
+BindWorker, WorkerMessage and WorkerEvent.
 There are no output or log requests. `Call` starts a callback budget, `Next`
 continues both ports and the REPL's `Poll` wraps Tick and continues only
 the log budget. Each operation transfers its own display. Render clears stale
@@ -316,6 +317,13 @@ When an operation returns, the child reports the earliest callback
 reservation failure with its original typed cause before staging any `Finished`.
 A failed reservation for a callback reply leaves the body unread, so the child
 retires before reading another `Call`.
+
+For `BindWorker`, `WorkerMessage` and `WorkerEvent`, the child first stages
+the evaluated callback's original `Finished(Ok(Value))` locally. Even a
+discarded return must fit both the Scheme bridge and the encoded frame,
+including JSON escapes. On overflow the child sends the usual bounded
+error with both captures. On success it discards the staged bytes and value
+before reading the worker state and sending the lifecycle reply.
 
 For Steel only, if the first reservation failure occurs while encoding a
 callback request, the worker also writes a diagnostic to its dedicated stderr
@@ -753,8 +761,12 @@ when the call failed. Neither ever becomes frame content.
 
 *Today* the private Steel protocol returns a `LifecycleResult` for each successful
 lifecycle operation (#392). It carries `render_requested` and the SDK's actual
-`loaded` state. Only `UnloadStatus` adds `unloaded`. Only `Render` adds frame
-text, which may be empty. Each operation returns its own captures (#395).
+`loaded` state. The three named-worker callbacks added in #393 return only
+`busy`, leaving the other fields at their defaults. A bound worker's `Tick`
+and `PermissionResult` retain their existing fields and also return `busy`.
+An omitted `busy` means false. Only `UnloadStatus` adds `unloaded`. Only
+`Render` adds frame text, which may be empty. Each operation returns its
+own captures (#395).
 A typical host callback takes two round trips for actor entry (#394) and
 the call. The host combines redraw requests across a compound delivery
 and publishes the final load state to the registered web
@@ -762,7 +774,7 @@ parent generation after processing both captures. An ordinary permission update
 precedes its private answers. A tick delivers pending answers before polling.
 
 The same-build Steel transport limits each encoded JSON payload to 96 MiB,
-excluding the four-byte length header. Two private tag pairs keep existing
+excluding the four-byte length header. Private tags keep existing
 inputs and frames within that limit. These encodings are internal to Steel
 and do not specify the v1 protocol.
 
@@ -773,7 +785,12 @@ and do not specify the v1 protocol.
 - `Rld0` and `Rld1` encode `loaded` false and true respectively. Both wrap
   the standalone frame with 31 bytes of overhead beyond its escaped contents.
   Compact and prefixed results retain the same loaded bit and admission limit.
-  `render_requested` is implicitly false and unload status is absent.
+  `render_requested` and `busy` are implicitly false and unload status is absent.
+- `BindWorker` uses the tag `BindNamedSteelWorkerToHandler` (43 bytes of
+  overhead). `WorkerMessage` carries `name` and `payload` (47 bytes).
+  `WorkerEvent` uses `DeliverEventToNamedSteelWorker` (44 bytes). Each
+  overhead excludes the encoded argument values and matches the original
+  `Invoke` request.
 
 **Decision** (Q9): command, event and reply payloads are those of
 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md). This document does not repeat them.
@@ -798,8 +815,10 @@ out of scope when `allow_host` is false, so host commands fail.
 | Steel-extension queries for worker names and pane declaration | Refused | None | **Decision** |
 
 A refused host call returns an error `HostReply` with a diagnostic, and the call
-that made it fails. Worker binding happens in `Initialize`, so it has no
-authority. The busy flag is a result field, not a separate call.
+that made it fails. In v1 worker binding happens in `Initialize` (#397).
+Today Steel binds once with a separate host-disabled `BindWorker` after
+successful rooted `Eval` and release of the installation read guard.
+Worker startup remains asynchronous.
 
 ## Lifecycle operations
 
@@ -943,10 +962,11 @@ ones.
 **Decision**: worker names come from the manifest `workers` list for non-Steel
 plugins (#420). Each manifest list has at most 16 distinct names of 1–128 UTF-8
 bytes each. Names are unique by their exact decoded strings, so each name
-addresses one worker. Steel plugins declare workers in source and the host reads
-them with a typed Steel-extension query after evaluation that replaces
-`yinz-worker-names` (#393). The limit remains 16 workers per plugin, with names
-of 1–128 bytes.
+addresses one worker. Steel plugins declare workers in source. Today the
+host calls `yinz-pane-declared?` and `yinz-worker-names` separately through
+`Invoke` after evaluation. #607 owns their typed replacements. The host checks
+the entire list before starting any of the 16 allowed workers. Each name
+must contain 1–128 UTF-8 bytes.
 
 ### Worker-role operations
 
@@ -972,9 +992,20 @@ worker-role runner must accept it. v1 defines no trigger for one (Open under
 
 **Decision**: every worker-role result carries `busy`. After each result the
 host starts the next queued `message` only when the worker reports not busy.
-*Today* the loop calls `yinz-worker-ready` after every received message. A job
-that settles during an `event`, `tick` or `permission-result` call therefore
-releases the next job without any runner-initiated wake-up (Q4).
+
+*Today* the Steel child captures the SDK's active-job binding before guest
+definitions can shadow it. It reads that same slot when projecting each
+successful worker callback. Only Scheme false means idle. An unrelated
+deferred can remain pending. Generic SDK callers can still invoke
+`yinz-worker-ready`. The live queue uses the state returned by `BindWorker`
+and subsequent callbacks without a readiness call or extra poll.
+
+`WorkerMessage` delivers the job name and payload to the bound handler.
+`WorkerEvent` uses the same typed byte decoding as `Update` and dispatches
+through the worker SDK alone. After the host processes both captures, a job
+settling on an event, tick or private answer releases its reservation and
+starts the next queued job on that turn (Q4). Ordinary permission events
+cannot consume private answers. Pause waits for the queue to drain.
 
 **Decision**: the parent-only operations `load`, `update`, `pipe`, `palette`,
 `web`, `render`, `retire-client`, `unload`, `unload-status` and `cancel` are
@@ -984,6 +1015,11 @@ send no runner operation. A retired or disposed worker is stopped without guest
 unload cleanup.
 
 **Decision**: one rejected job is logged without dropping later jobs.
+
+*Today* a callback, frame admission or port failure stops that worker,
+even if the guest already settled the job. The host reports each available
+port under the source identity, display first, before logging the failure.
+The worker releases its active and queued reservations on exit.
 
 Owners: #393 (Steel workers on typed operations), #420 (manifest workers), #412
 (Rust SDK workers).
@@ -1773,12 +1809,12 @@ owning issue.
 | `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
 | `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
 | `Output::Changed` and host read of `%async-loaded` | Steel worker | `LifecycleResult` carries `render_requested` and `loaded` | #392 | **Implemented** |
-| `yinz-worker-names` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `workers` for other runners | #393, #420 | **Decision** |
-| `yinz-pane-declared?` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `pane` for other runners | #393, #402 | **Decision** |
-| `yinz-worker-bind` | `steel/workers.rs` | Replaced by `Initialize` role `worker {name}` | #393 | **Decision** |
-| `yinz-worker-event` | `steel/workers.rs` | Replaced by worker `event` | #393 | **Decision** |
-| `yinz-worker-ready` | `steel/workers.rs` | Replaced by the `busy` result field | #393 | **Decision** |
-| `yinz-worker-message` | `steel/workers.rs` | Replaced by worker `message` | #393 | **Decision** |
+| `yinz-worker-names` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `workers` for other runners | #607, #420 | **Decision** |
+| `yinz-pane-declared?` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `pane` for other runners | #607, #402 | **Decision** |
+| `yinz-worker-bind` | Steel SDK | `BindWorker` today, worker-role `Initialize` in v1 (#397) | #393 | **Implemented** for private Steel |
+| `yinz-worker-event` | Steel SDK | `WorkerEvent` | #393 | **Implemented** for private Steel |
+| `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for private Steel |
+| `yinz-worker-message` | Steel SDK | `WorkerMessage` | #393 | **Implemented** for private Steel |
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
@@ -1793,7 +1829,7 @@ owning issue.
 | Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
 | Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |
-| Worker names read after evaluation | `steel/workers.rs` | Kept for Steel through a typed query; manifest `workers` for other runners | #393, #420 | **Decision** |
+| Worker names read after evaluation | `steel/workers.rs` | Kept for Steel through a typed query; manifest `workers` for other runners | #607, #420 | **Decision** |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
 | Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |
 | `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed (#409). Per Q3, #206 splits `yinz-types` before the Rust SDK (#412) ships. | #409, #206, #412 | **Decision** |

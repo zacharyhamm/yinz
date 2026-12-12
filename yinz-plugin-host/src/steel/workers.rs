@@ -1,7 +1,10 @@
 use super::*;
+#[cfg(test)]
+use crate::background_worker::tests::{observe, Step};
 use crate::background_worker::Message;
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
+use yinz_steel::worker::{MAX_WORKERS, MAX_WORKER_NAME_BYTES, MIN_WORKER_NAME_BYTES};
 
 impl SteelPlugin {
     pub(crate) fn worker_names(&mut self) -> Result<Vec<String>> {
@@ -9,7 +12,11 @@ impl SteelPlugin {
             serde_json::from_value::<Vec<String>>(runtime.invoke("yinz-worker-names", vec![])?)
                 .context("reading Steel worker names")
         })?;
-        if names.len() > 16 || names.iter().any(|name| name.is_empty() || name.len() > 128) {
+        if names.len() > MAX_WORKERS
+            || names
+                .iter()
+                .any(|name| !(MIN_WORKER_NAME_BYTES..=MAX_WORKER_NAME_BYTES).contains(&name.len()))
+        {
             bail!("a Steel plugin supports up to 16 workers with names of 1–128 bytes");
         }
         Ok(names)
@@ -46,10 +53,17 @@ pub(crate) fn run(
     drop(source_guard);
     #[cfg(test)]
     source_observation::report(path, generation, source_observation::Phase::Released);
-    plugin.with_runtime(false, |runtime| {
-        runtime.invoke("yinz-worker-bind", vec![Value::String(name.to_owned())])?;
-        Ok(())
-    })?;
+    #[cfg(test)]
+    observe(path, Step::Bind);
+    let Some(binding) = plugin.with_runtime(false, |runtime| {
+        runtime.bind_worker(name.to_owned()).map(Some)
+    })?
+    else {
+        return Ok(());
+    };
+    let mut busy = binding.busy;
+    #[cfg(test)]
+    observe(path, Step::Bound(busy));
     let mut jobs = VecDeque::new();
     let mut active_reservation = None;
     let mut pause = None;
@@ -85,33 +99,39 @@ pub(crate) fn run(
                         yinz_types::data::EventType::from(&event)
                     ));
                     let event = crate::event::event_to_json(&event)?;
-                    plugin.with_runtime(true, |runtime| {
-                        runtime.invoke("yinz-worker-event", vec![event])?;
-                        Ok(())
-                    })?;
+                    let Some(state) =
+                        plugin.try_lifecycle(|runtime| runtime.worker_event(event))?
+                    else {
+                        break;
+                    };
+                    busy = state.busy;
                 }
             },
             Message::Exit => break,
             Message::Pause(gate, reply) => pause = Some((gate, reply)),
             Message::Tick => {
-                plugin.tick()?;
+                let Some(state) = plugin.tick_result()? else {
+                    break;
+                };
+                busy = state.busy;
             },
             Message::Permission(completion) => {
-                plugin.permission_completion(completion)?;
+                match plugin.permission_completion(completion)? {
+                    Some(state) => busy = state.busy,
+                    None if plugin.is_disposed() => break,
+                    None => {}, // A stale generation did not enter the runtime.
+                }
             },
         }
-        loop {
-            let ready = plugin.with_runtime(false, |runtime| {
-                Ok(runtime.invoke("yinz-worker-ready", vec![])?.as_bool() == Some(true))
-            })?;
-            if !ready {
-                break;
+        while !busy {
+            if plugin.is_disposed() || plugin.env().cancel.load(Ordering::Acquire) {
+                return Ok(());
             }
+            let _settled = active_reservation.take().is_some();
             #[cfg(test)]
-            if active_reservation.is_some() && jobs.is_empty() {
+            if _settled && jobs.is_empty() {
                 crate::reply_verifier::mark("idle");
             }
-            active_reservation.take();
             let Some((client, name, payload, reservation)) = jobs.pop_front() else {
                 if let Some((gate, reply)) = pause.take() {
                     gate.arrive(reply);
@@ -125,15 +145,24 @@ pub(crate) fn run(
             active_reservation = Some(reservation);
             #[cfg(test)]
             let _job = crate::reply_verifier::callback("Job");
+            #[cfg(test)]
+            observe(path, Step::Job(name.clone()));
             plugin.env_mut().client_id = client;
-            plugin.with_runtime(true, |runtime| {
-                runtime.invoke(
-                    "yinz-worker-message",
-                    vec![Value::String(name), Value::String(payload)],
-                )?;
-                Ok(())
-            })?;
+            let Some(state) =
+                plugin.try_lifecycle(|runtime| runtime.worker_message(name, payload))?
+            else {
+                return Ok(());
+            };
+            busy = state.busy;
         }
+        #[cfg(test)]
+        observe(
+            path,
+            Step::Turn {
+                busy,
+                waiting: jobs.len(),
+            },
+        );
     }
     Ok(())
 }

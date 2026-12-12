@@ -2337,6 +2337,7 @@ fn worker_result_prefix_preserves_owned_outcome() {
             0,
             "outside".into(),
             protocol::Logs::Plain("tag\n".into()),
+            protocol::Phase::Finished,
         )
         .unwrap();
         assert_eq!(*pair.flushes.lock().unwrap(), 1);
@@ -2369,5 +2370,439 @@ fn worker_result_prefix_preserves_owned_outcome() {
                 matches!(finished.result,Arm::Err(protocol::FinishedError::Message(text)) if text==LIMIT)
             );
         }
+    }
+}
+
+#[test]
+fn typed_worker_ops_pending_binding_shadow() {
+    use yinz_types::data::PermissionStatus::Granted;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().canonicalize().unwrap().join("worker.scm");
+    for shadow in [true, false] {
+        let source = format!(
+            r#"
+          (define yinz-worker-pending #{})
+          (define jobs '())
+          (define gate (yinz-deferred))
+          (yinz-register-workers (hash "task" (lambda (name payload)
+            (set! jobs (append jobs (list (list name payload))))
+            (if (equal? name "A") gate (void)))))
+          (yinz-register-worker-events (lambda (event)
+             (when (hash-contains? event "CustomMessage") (yinz-resolve! gate json-null))
+             (yinz-deferred)))"#,
+            if shadow { "t" } else { "f" }
+        );
+        std::fs::write(&entry, &source).unwrap();
+        for typed in [false, true] {
+            let mut w = WorkerRuntime::new(&binary(), Ok).unwrap();
+            let pid = w.process_id();
+            w.eval_with_source_root(&source, Some(&entry), file_params(entry.clone()))
+                .unwrap()
+                .result
+                .unwrap();
+            let check = |w: &mut WorkerRuntime, state: LifecycleResult, expected| {
+                assert_eq!(quiet(w.value("yinz-worker-pending").unwrap()), shadow);
+                let busy = if typed {
+                    state.busy
+                } else {
+                    !quiet(w.invoke("yinz-worker-ready", vec![]).unwrap())
+                        .as_bool()
+                        .unwrap()
+                };
+                assert_eq!(busy, expected);
+            };
+            let dispatch = |w: &mut WorkerRuntime, op, expected| {
+                let state = match op {
+                    Operation::BindWorker(name) if typed => quiet(w.bind_worker(name).unwrap()),
+                    Operation::WorkerMessage { name, payload } if typed => {
+                        quiet(w.worker_message(name, payload).unwrap())
+                    },
+                    Operation::WorkerEvent(event) if typed => quiet(w.worker_event(event).unwrap()),
+                    legacy => {
+                        let (function, args) = match legacy {
+                            Operation::BindWorker(name) => ("yinz-worker-bind", vec![name.into()]),
+                            Operation::WorkerMessage { name, payload } => {
+                                ("yinz-worker-message", vec![name.into(), payload.into()])
+                            },
+                            Operation::WorkerEvent(event) => ("yinz-worker-event", vec![event]),
+                            _ => unreachable!(),
+                        };
+                        quiet(w.invoke(function, args).unwrap());
+                        LifecycleResult::default()
+                    },
+                };
+                check(w, state, expected);
+            };
+            let job = |name: &str| Operation::WorkerMessage {
+                name: name.into(),
+                payload: "β\n".into(),
+            };
+            dispatch(&mut w, Operation::BindWorker("task".into()), false);
+            dispatch(&mut w, job("A"), true);
+            // Cross Steel's shadowed-global recycling threshold while A is pending.
+            for i in 0..205 {
+                quiet(w.eval(&format!("(define recycled {i})")).unwrap());
+            }
+            dispatch(
+                &mut w,
+                Operation::WorkerEvent(json!({"Visible":true})),
+                true,
+            );
+            let tick = quiet(w.tick().unwrap());
+            check(&mut w, tick, true);
+            let answer = quiet(w.permission_result("unknown".into(), Ok(Granted)).unwrap());
+            check(&mut w, answer, true);
+            dispatch(
+                &mut w,
+                Operation::WorkerEvent(json!({"CustomMessage":["done",""]})),
+                false,
+            );
+            dispatch(&mut w, job("B"), false);
+            assert_eq!(
+                quiet(w.value("jobs").unwrap()),
+                json!([["A", "β\n"], ["B", "β\n"]])
+            );
+            assert_eq!(w.process_id(), pid);
+        }
+    }
+}
+
+#[test]
+fn typed_worker_ops_settlement_and_actor() {
+    use yinz_types::data::PermissionStatus::Granted;
+    for shadow in [
+        "",
+        "(define yinz-worker-pending #t)",
+        "(define yinz-worker-pending #f)",
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut w = WorkerRuntime::new(&binary(), move |command| {
+            if let Some(id) = command
+                .pointer("/__yinz_runtime/permission_id")
+                .and_then(|v| v.as_str())
+            {
+                tx.send(id.to_owned()).unwrap();
+            }
+            Ok(json!(null))
+        })
+        .unwrap();
+        w.eval(&format!(
+            r#"{shadow}
+            (set! yinz-worker-ready (lambda () (error "unexpected ready")))
+            (define actor #f)
+            (define gate (yinz-deferred))
+            (define poll yinz-async-poll)
+            (yinz-register-workers (hash "task" (lambda (name payload)
+              (if (equal? name "tick")
+                (begin
+                  (set! yinz-async-poll (lambda ()
+                    (set! yinz-async-poll poll)
+                    (let ((dirty (poll)))
+                      (%async-enqueue %async-actor #f (lambda () (yinz-resolve! gate json-null)))
+                      dirty)))
+                  gate)
+                (yinz-then (yinz-wait-for-permissions (list "ReadFiles"))
+                  (lambda (_) (set! actor %async-actor)))))))"#
+        ))
+        .unwrap()
+        .result
+        .unwrap();
+        assert!(!quiet(w.bind_worker("task".into()).unwrap()).busy);
+        quiet(w.invoke("yinz-async-enter", vec![json!(2)]).unwrap());
+        assert!(quiet(w.worker_message("tick".into(), "".into()).unwrap()).busy);
+        assert_eq!(quiet(w.tick().unwrap()), LifecycleResult::default());
+        assert!(quiet(w.worker_message("permission".into(), "".into()).unwrap()).busy);
+        let id = rx.try_recv().unwrap();
+        quiet(w.invoke("yinz-async-enter", vec![json!(9)]).unwrap());
+        assert!(
+            quiet(
+                w.worker_event(json!({"PermissionRequestResult":"Granted"}))
+                    .unwrap()
+            )
+            .busy
+        );
+        assert!(quiet(w.permission_result("wrong".into(), Ok(Granted)).unwrap()).busy);
+        assert_eq!(quiet(w.value("actor").unwrap()), false);
+        assert!(!quiet(w.permission_result(id, Ok(Granted)).unwrap()).busy);
+        assert_eq!(quiet(w.value("actor").unwrap()), 2);
+    }
+}
+
+#[test]
+fn typed_worker_ops_event_conversion_and_rejection() {
+    let mut w = WorkerRuntime::new(&binary(), |_| Ok(json!(null))).unwrap();
+    w.eval(
+        r#"
+      (define calls 0)
+      (define cache 0)
+      (define waited 0)
+      (define seen #f)
+      (define old-cache yinz-agent-cache-event)
+      (set! yinz-agent-cache-event (lambda (event) (set! cache (+ 1 cache)) (old-cache event)))
+      (define (update event) (error "parent update"))
+      (define gate (yinz-deferred))
+      (yinz-register-workers (hash "task" (lambda (name payload)
+        (if (equal? name "reject") gate
+          (yinz-then (yinz-wait-for-event "WebRequestResult")
+            (lambda (_) (set! waited (+ 1 waited))))))))
+      (yinz-register-worker-events (lambda (event)
+        (set! calls (+ 1 calls))
+        (if (hash-contains? event "WebRequestResult")
+          (let ((fields (hash-ref event "WebRequestResult")))
+            (set! seen (list (bytes-ref (list-ref fields 2) 1) (list-ref fields 3))))
+          (yinz-reject! gate "bad job"))
+        #f))"#,
+    )
+    .unwrap()
+    .result
+    .unwrap();
+    quiet(w.bind_worker("task".into()).unwrap());
+    assert!(quiet(w.worker_message("reject".into(), "".into()).unwrap()).busy);
+    let rejected = w.worker_event(json!({"Visible":true})).unwrap();
+    assert!(!rejected.result.unwrap().busy);
+    assert_eq!(rejected.logs, "worker failed: bad job\n");
+    assert!(quiet(w.worker_message("next".into(), "".into()).unwrap()).busy);
+    let marker = crate::binary::encode(&[0, 255]).unwrap();
+    let event = |body| json!({"WebRequestResult":[200,{},body,marker]});
+    assert!(w.worker_event(event(json!([256]))).unwrap().result.is_err());
+    assert_eq!(quiet(w.value("calls").unwrap()), 1);
+    assert!(!quiet(w.worker_event(event(marker.clone())).unwrap()).busy);
+    assert_eq!(quiet(w.value("seen").unwrap()), json!([255, marker]));
+    assert_eq!(quiet(w.value("calls").unwrap()), 2);
+    assert_eq!(quiet(w.value("cache").unwrap()), 2);
+    assert_eq!(quiet(w.value("waited").unwrap()), 1);
+}
+
+#[test]
+fn typed_worker_ops_read_raw_pending_only_for_workers() {
+    let mut w = WorkerRuntime::new(&binary(), Ok).unwrap();
+    w.eval(
+        r#"(set! yinz-worker-pending (lambda () (error "called pending")))
+        (yinz-register-workers (hash "task" (lambda (a b) (void))))
+        (yinz-register-worker-events (lambda (_) (set! yinz-worker-pending #f)))"#,
+    )
+    .unwrap()
+    .result
+    .unwrap();
+    quiet(w.invoke("yinz-worker-bind", vec!["task".into()]).unwrap());
+    assert!(!quiet(w.tick().unwrap()).busy);
+    assert!(quiet(w.bind_worker("task".into()).unwrap()).busy);
+    assert!(quiet(w.tick().unwrap()).busy);
+    assert!(!quiet(w.worker_event("Visible".into()).unwrap()).busy);
+}
+
+mod discovery_frames {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Callback {
+        Bind,
+        Message,
+        Event,
+    }
+    use Callback::*;
+
+    impl Callback {
+        fn function(self) -> &'static str {
+            match self {
+                Bind => "yinz-worker-bind",
+                Message => "yinz-worker-message",
+                Event => "yinz-worker-event",
+            }
+        }
+
+        fn typed(self, w: &mut WorkerRuntime) -> anyhow::Result<Outcome<LifecycleResult>> {
+            match self {
+                Bind => w.bind_worker("task".into()),
+                Message => w.worker_message("job".into(), "data".into()),
+                Event => w.worker_event(json!({"CustomMessage":["done",""]})),
+            }
+        }
+
+        fn legacy(self, w: &mut WorkerRuntime) -> anyhow::Result<Outcome<serde_json::Value>> {
+            let args = match self {
+                Bind => vec![json!("task")],
+                Message => vec![json!("job"), json!("data")],
+                Event => vec![json!({"CustomMessage":["done",""]})],
+            };
+            w.invoke(self.function(), args)
+        }
+    }
+
+    fn child(callback: Callback, body: &str) -> WorkerRuntime {
+        let mut w = WorkerRuntime::new(&binary(), Ok).unwrap();
+        let function = callback.function();
+        w.eval_with_path(
+            &format!(
+                r#"
+            (define effects 0)
+            (define gate (yinz-deferred))
+            (yinz-register-workers (hash "task" (lambda (n p)
+              (set! effects (+ effects 1)) gate)))
+            (yinz-register-worker-events (lambda (event)
+              (set! effects (+ effects 1)) (yinz-resolve! gate json-null) #f))
+            (define original {function})
+            (define calls 0)
+            (set! {function} (lambda args
+              (apply original args)
+              (set! calls (+ calls 1))
+              (set! %async-loaded (lambda () #t))
+              (display "out")
+              (yinz-log "log")
+              {body}))"#
+            ),
+            Some(std::path::Path::new("wrapper.scm")),
+        )
+        .unwrap()
+        .result
+        .unwrap();
+        if !matches!(callback, Bind) {
+            quiet(Bind.typed(&mut w).unwrap());
+        }
+        if matches!(callback, Event) {
+            assert!(quiet(Message.typed(&mut w).unwrap()).busy);
+        }
+        w
+    }
+
+    fn marked<T>(outcome: Outcome<T>) -> anyhow::Result<T> {
+        assert_eq!(outcome.output, "out");
+        assert_eq!(outcome.logs, "log\n");
+        outcome.result
+    }
+
+    fn boundary(callback: Callback, over: bool) {
+        let suffix = if over { "ABC" } else { "AB" };
+        assert_eq!(
+            34 + 6 * 16_777_210 + suffix.len(),
+            100_663_296 + usize::from(over)
+        );
+        for typed in [false, true] {
+            let mut w = child(
+                callback,
+                &format!(
+                    r#"(list (string-append (make-string 16777210 (integer->char 0)) "{suffix}"))"#
+                ),
+            );
+            let pid = w.process_id();
+            w.frames = Some(vec![]);
+            let result = if typed {
+                marked(callback.typed(&mut w).unwrap()).map(|state| {
+                    assert_eq!(
+                        state,
+                        LifecycleResult {
+                            busy: matches!(callback, Message),
+                            ..Default::default()
+                        }
+                    )
+                })
+            } else {
+                marked(callback.legacy(&mut w).unwrap()).map(|raw| {
+                    let text = raw[0].as_str().unwrap();
+                    assert_eq!(text.len(), 16_777_210 + suffix.len());
+                    assert!(text.ends_with(suffix));
+                })
+            };
+            if over {
+                assert_eq!(result.unwrap_err().to_string(), LIMIT);
+            } else {
+                result.unwrap();
+            }
+            if !typed && !over {
+                frames(&mut w, &["call", "prefix", "reference"]);
+            } else {
+                frames(&mut w, &["call", "finished"]);
+            }
+            assert_eq!(quiet(w.value("calls").unwrap()), 1);
+            assert_eq!(
+                quiet(w.value("effects").unwrap()),
+                match callback {
+                    Bind => 0,
+                    Message => 1,
+                    Event => 2,
+                }
+            );
+            assert_eq!(quiet(w.value("yinz-current-worker").unwrap()), "task");
+            assert_eq!(w.process_id(), pid);
+        }
+    }
+
+    #[test]
+    fn typed_worker_ops_bind_frame_fit() {
+        boundary(Bind, false)
+    }
+    #[test]
+    fn typed_worker_ops_bind_frame_over() {
+        boundary(Bind, true)
+    }
+    #[test]
+    fn typed_worker_ops_message_frame_fit() {
+        boundary(Message, false)
+    }
+    #[test]
+    fn typed_worker_ops_message_frame_over() {
+        boundary(Message, true)
+    }
+    #[test]
+    fn typed_worker_ops_event_frame_fit() {
+        boundary(Event, false)
+    }
+    #[test]
+    fn typed_worker_ops_event_frame_over() {
+        boundary(Event, true)
+    }
+
+    #[test]
+    fn typed_worker_ops_preserve_errors_and_skip_loaded() {
+        use yinz_types::data::PermissionStatus::Granted;
+        for callback in [Bind, Message, Event] {
+            let mut w = child(callback, "(void)");
+            marked(callback.typed(&mut w).unwrap()).unwrap();
+            let bridge = "Scheme value cannot cross the JSON bridge";
+            assert_eq!(w.tick().unwrap().result.unwrap_err().to_string(), bridge);
+            assert_eq!(
+                w.permission_result("unknown".into(), Ok(Granted))
+                    .unwrap()
+                    .result
+                    .unwrap_err()
+                    .to_string(),
+                bridge
+            );
+            let oversized = "(let loop ((i 100001) (xs (list)))
+                (if (= i 0) xs (loop (- i 1) (cons 1 xs))))";
+            for (body, reason) in [
+                ("(lambda () 1)", bridge),
+                (oversized, "JSON bridge value exceeds size limit"),
+                (r#"(error "guest failure")"#, "guest failure"),
+            ] {
+                let mut w = child(callback, body);
+                let error = marked(callback.typed(&mut w).unwrap())
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(reason), "{error}");
+                if reason == "guest failure" {
+                    assert!(
+                        error.contains(callback.function()) && error.contains("wrapper.scm"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        let mut w = WorkerRuntime::new(&binary(), Ok).unwrap();
+        assert!(w
+            .invoke("absent", vec![])
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("finding Steel function absent"));
+        quiet(w.eval("(set! yinz-worker-bind #f)").unwrap());
+        assert!(w
+            .bind_worker("task".into())
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("calling Steel function yinz-worker-bind"));
     }
 }

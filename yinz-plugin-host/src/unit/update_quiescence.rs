@@ -186,3 +186,38 @@ fn web_agents_native_snapshot_blocks_quiescence_and_paused_calls_never_dispatch(
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["reply"]["ok"]["agents"], serde_json::json!([]));
 }
+
+#[test]
+fn typed_worker_ops_retirement_skips_queued_guest_work() {
+    use crate::background_worker::tests::{Live, B_BYTES};
+    let mut worker = Live::new(
+        r#"(yinz-register-workers (hash "task" (lambda (_ payload) (yinz-log "unexpected"))))
+        (define (unload) (yinz-log "guest unload"))"#,
+    );
+    worker.bind();
+    let gate = PauseGate::default();
+    let arrival = worker
+        .task
+        .workers
+        .pause_for_update(&gate)
+        .unwrap()
+        .pop()
+        .unwrap();
+    struct Resume(PauseGate);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            self.0.resume();
+        }
+    }
+    let _resume = Resume(gate.clone());
+    arrival
+        .recv_timeout(crate::reply_verifier::default_timeout())
+        .unwrap();
+    worker.post("B");
+    worker.charge(B_BYTES);
+    gate.retire();
+    worker.task.owner.wait(|r| r.has("worker returned"));
+    worker.charge(0);
+    assert!(worker.lines().is_empty());
+    worker.finish(false);
+}

@@ -207,6 +207,21 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
+    fn bind_worker(&mut self, name: String) -> Result<LifecycleResult> {
+        let outcome = self.worker.bind_worker(name)?;
+        self.collect(outcome)
+    }
+
+    fn worker_message(&mut self, name: String, payload: String) -> Result<LifecycleResult> {
+        let outcome = self.worker.worker_message(name, payload)?;
+        self.collect(outcome)
+    }
+
+    fn worker_event(&mut self, event: Value) -> Result<LifecycleResult> {
+        let outcome = self.worker.worker_event(event)?;
+        self.collect(outcome)
+    }
+
     fn tick(&mut self) -> Result<LifecycleResult> {
         let outcome = self.worker.tick()?;
         self.collect(outcome)
@@ -519,6 +534,14 @@ impl SteelPlugin {
         &mut self,
         call: impl FnOnce(&mut Callback<'_>) -> Result<LifecycleResult>,
     ) -> Result<LifecycleResult> {
+        Ok(self.try_lifecycle(call)?.unwrap_or_default())
+    }
+
+    // A disposed runtime skips the call. Only an executed callback can settle a job.
+    fn try_lifecycle(
+        &mut self,
+        call: impl FnOnce(&mut Callback<'_>) -> Result<LifecycleResult>,
+    ) -> Result<Option<LifecycleResult>> {
         let env = self.env();
         let publication = (env
             .workers
@@ -527,8 +550,8 @@ impl SteelPlugin {
             && env.web.is_target(env.plugin_id))
         .then(|| (env.web.clone(), env.plugin_id, self.generation));
         // Only publish the final callback's state after both port drains succeeded.
-        let result = self.with_runtime(true, call)?;
-        if result.loaded
+        let result = self.with_runtime(true, |runtime| call(runtime).map(Some))?;
+        if result.as_ref().is_some_and(|state| state.loaded)
             && let Some((web, id, generation)) = publication
         {
             web.loaded(id, generation);
@@ -624,10 +647,16 @@ impl SteelPlugin {
     }
 
     pub fn tick(&mut self) -> Result<bool> {
+        Ok(self
+            .tick_result()?
+            .is_some_and(|state| state.render_requested))
+    }
+
+    fn tick_result(&mut self) -> Result<Option<LifecycleResult>> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Tick");
         let completions = self.permission_completions()?;
-        self.call_for_redraw(|runtime| {
+        self.try_lifecycle(|runtime| {
             let mut changed = false;
             for completion in completions {
                 changed |= deliver_permission(runtime, completion)?.render_requested;
@@ -641,11 +670,11 @@ impl SteelPlugin {
     fn permission_completion(
         &mut self,
         completion: crate::permissions::Completion,
-    ) -> Result<bool> {
+    ) -> Result<Option<LifecycleResult>> {
         if completion.request.generation != self.generation {
-            return Ok(false);
+            return Ok(None);
         }
-        self.call_for_redraw(|runtime| deliver_permission(runtime, completion))
+        self.try_lifecycle(|runtime| deliver_permission(runtime, completion))
     }
 
     pub fn pipe(&mut self, message: &PipeMessage) -> Result<bool> {
@@ -814,6 +843,16 @@ impl SteelPlugin {
             .non_fatal();
         if self.thread == thread::current().id() {
             dispose_generation(self.generation);
+            #[cfg(test)]
+            if self
+                .env()
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.parent_generation != self.generation)
+                && runtime_count() == 0
+            {
+                crate::reply_verifier::mark("runtime removed");
+            }
         } else {
             self.env()
                 .senders

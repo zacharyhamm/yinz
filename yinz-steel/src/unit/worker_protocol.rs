@@ -779,3 +779,75 @@ fn result_selection_preserves_both_inclusive_bounds() {
         Encoding::Limit
     );
 }
+
+#[test]
+fn typed_worker_ops_preserve_wire_budgets() {
+    let text = "a\0\"β";
+    let arg = serde_json::to_string(text).unwrap();
+    for (op, function, args, body, overhead) in [
+        (
+            Operation::BindWorker(text.into()),
+            "bind",
+            vec![json!(text)],
+            format!(r#"{{"BindNamedSteelWorkerToHandler":{arg}}}"#),
+            43,
+        ),
+        (
+            Operation::WorkerMessage {
+                name: text.into(),
+                payload: text.into(),
+            },
+            "message",
+            vec![json!(text); 2],
+            format!(r#"{{"WorkerMessage":{{"name":{arg},"payload":{arg}}}}}"#),
+            47,
+        ),
+        (
+            Operation::WorkerEvent(json!(text)),
+            "event",
+            vec![json!(text)],
+            format!(r#"{{"DeliverEventToNamedSteelWorker":{arg}}}"#),
+            44,
+        ),
+    ] {
+        let bytes = STEEL_CODEC.encode_json(&Request::Call(op)).unwrap();
+        assert_eq!(bytes, legacy_frame(&format!(r#"{{"Call":{body}}}"#)));
+        assert_eq!(bytes.len(), 4 + overhead + args.len() * arg.len());
+        let legacy = Request::Call(Operation::Invoke(format!("yinz-worker-{function}"), args));
+        assert_eq!(bytes.len(), STEEL_CODEC.encode_json(&legacy).unwrap().len());
+        let decoded: Request = STEEL_CODEC.read_json(&mut bytes.as_slice()).unwrap();
+        assert_eq!(STEEL_CODEC.encode_json(&decoded).unwrap(), bytes);
+    }
+    for (busy, wire) in [
+        (
+            false,
+            r#"{"Lifecycle":{"render_requested":false,"loaded":false}}"#,
+        ),
+        (
+            true,
+            r#"{"Lifecycle":{"render_requested":false,"loaded":false,"busy":true}}"#,
+        ),
+    ] {
+        let result = serde_json::from_str::<Output>(wire)
+            .unwrap()
+            .into_lifecycle(false)
+            .unwrap();
+        assert_eq!(result.busy, busy);
+        assert_eq!(
+            serde_json::to_string(&Output::Lifecycle(result)).unwrap(),
+            wire
+        );
+    }
+    assert!(Output::Value(json!(true)).into_lifecycle(false).is_err());
+    let frame = || LifecycleResult {
+        busy: true,
+        frame: Some("".into()),
+        ..Default::default()
+    };
+    assert!(Output::Lifecycle(frame()).into_lifecycle(false).is_err());
+    assert!(Output::render(frame()).is_err());
+    for (s, n) in [("", 34), ("\0", 40)] {
+        let reply = LegacyReply::Finished(Arm::Ok(Output::Value(json!([s]))));
+        assert_eq!(STEEL_CODEC.encode_json(&reply).unwrap().len(), 4 + n);
+    }
+}

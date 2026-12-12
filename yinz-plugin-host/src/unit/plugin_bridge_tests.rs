@@ -11271,3 +11271,98 @@ fn typed_deferred_load_publishes_only_after_successful_delivery() {
         test.bridge.unload_plugin(id).unwrap();
     }
 }
+
+#[test]
+fn typed_worker_ops_name_limits() {
+    use crate::background_worker::tests::Observations;
+    use crate::steel::SteelPlugin;
+    let names = (0..16)
+        .map(|i| match i {
+            0 => "a".into(),
+            1 => "é".repeat(64),
+            _ => format!("worker-{i}"),
+        })
+        .collect::<Vec<_>>();
+    let source = |names: &[String]| {
+        format!(
+            r#"
+        (set! yinz-worker-names (lambda () (list {})))
+        (define (load config) (yinz-command (hash "Subscribe" (list "CustomMessage"))))"#,
+            names
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    let mut env = crate::test_env::test_env();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("list.scm");
+    let valid = source(&names);
+    std::fs::write(&path, &valid).unwrap();
+    env.plugin_config.path = path.clone();
+    let mut steel = SteelPlugin::new(&valid, &path, env, Default::default()).unwrap();
+    assert_eq!(steel.worker_names().unwrap(), names);
+    drop(steel);
+
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let mut too_many = names;
+    too_many.push("extra".into());
+    for (index, list) in [
+        too_many,
+        vec!["ok".into(), String::new()],
+        vec!["ok".into(), "x".repeat(129)],
+        vec!["ok".into(), format!("{}x", "é".repeat(64))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let context = test.context(393 + index as u32, 1, &source(&list));
+        let id = context.plugin_id;
+        let path = context.plugin_config.path.clone();
+        let observations = Observations::new(&path);
+        let error = test.load(context).unwrap_err();
+        let reason = "a Steel plugin supports up to 16 workers with names of 1–128 bytes";
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "failed to start the script plugin at '{}': {reason}",
+                path.display()
+            )
+        );
+        observations.no_more();
+        assert!(test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(id, None)
+            .is_none());
+        assert!(!test
+            .receiver::<PluginInstruction>()
+            .try_iter()
+            .any(|(i, _)| matches!(
+                i,
+                PluginInstruction::PluginSubscribedToEvents(..) | PluginInstruction::PluginTick(..)
+            )));
+        let (tx, rx) = std::sync::mpsc::channel();
+        test.bridge
+            .plugin_executor
+            .execute_for_plugin(id, move |_, _, _| {
+                tx.send(crate::steel::runtime_count()).unwrap()
+            });
+        assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), 0);
+    }
+    let context = test.context(
+        400,
+        1,
+        r#"(yinz-register-workers (hash "ok" (lambda (a b) #f))) (define (load c) (void))"#,
+    );
+    let observations = Observations::new(&context.plugin_config.path);
+    test.load(context).unwrap();
+    observations.spawned();
+    drop(observations);
+    test.bridge.unload_plugin(PluginId::new(400)).unwrap();
+}

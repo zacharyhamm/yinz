@@ -31,12 +31,19 @@ impl Actor {
     }
 }
 
+pub const MAX_WORKERS: usize = 16;
+pub const MIN_WORKER_NAME_BYTES: usize = 1;
+pub const MAX_WORKER_NAME_BYTES: usize = 128;
+
 /// State at the end of a successful lifecycle operation, without an extra poll.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleResult {
     pub render_requested: bool,
     pub loaded: bool,
+    /// A named worker still has an active SDK job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Present only for an unload status query.
     pub unloaded: Option<bool>,
@@ -86,6 +93,15 @@ pub(super) enum Operation {
     Metadata(crate::ServerMetadata),
     Value(String),
     Invoke(String, Vec<Value>),
+    // Keep the former Invoke envelopes (43, 47 and 44 bytes beyond the arguments).
+    #[serde(rename = "BindNamedSteelWorkerToHandler")]
+    BindWorker(String),
+    WorkerMessage {
+        name: String,
+        payload: String,
+    },
+    #[serde(rename = "DeliverEventToNamedSteelWorker")]
+    WorkerEvent(Value),
     Load(Value),
     #[serde(rename = "Ldr1")]
     LoadWithRender(Value),
@@ -111,6 +127,13 @@ pub(super) enum Response {
     HostCall(Value),
     Prefix(Arm),
     Finished(#[serde(deserialize_with = "object")] Finished),
+}
+
+// Local admission only. The discarded callback value must fit the original
+// standalone reply before the child projects busy and bundles the captures.
+#[derive(Serialize)]
+pub(super) enum LegacyReply {
+    Finished(Arm),
 }
 
 // Serde's derived struct visitor also accepts a positional array. Require
@@ -161,6 +184,7 @@ impl Output {
     pub fn render(result: LifecycleResult) -> anyhow::Result<Self> {
         let LifecycleResult {
             render_requested: false,
+            busy: false,
             loaded,
             unloaded: None,
             frame: Some(text),
@@ -299,7 +323,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn stage_frame(
         &self,
         _phase: Phase,
-        value: &Response,
+        value: &impl Serialize,
     ) -> std::result::Result<Vec<u8>, FrameError> {
         #[cfg(test)]
         self.staging(_phase, value);
@@ -340,7 +364,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn frame_failed(&self, _phase: Phase, _error: &FrameError) {}
 
     #[cfg(test)]
-    fn staging(&self, _phase: Phase, _response: &Response) {}
+    fn staging(&self, _phase: Phase, _response: &impl Serialize) {}
 
     #[cfg(test)]
     fn callback_failed(&self, _error: &anyhow::Error) {}
@@ -468,7 +492,10 @@ impl Operation {
             Self::Value(_) | Self::Invoke(..) => ResultKind::Value,
             Self::UnloadStatus => ResultKind::UnloadStatus,
             Self::Render(..) => ResultKind::Render,
-            Self::Load(_)
+            Self::BindWorker(_)
+            | Self::WorkerMessage { .. }
+            | Self::WorkerEvent(_)
+            | Self::Load(_)
             | Self::LoadWithRender(_)
             | Self::Tick
             | Self::RetireClient(_)
