@@ -1118,6 +1118,34 @@ admission, lookup bypass, original selection and initial link handoffs. It
 never opens the terminal for content. An admitted `ManifestPathValidation`
 retains the declaration and any successful initial selection.
 
+#518 requires platform attachment evidence during discovery, initial
+validation and closing. A known nonregular initial type still takes
+precedence. A successful lookup with unknown type or incomplete proof
+returns `Insufficient`. The caller can inspect the returned fields, including
+a partial initial selection, the operation and the exact declaration.
+A disagreement between comparable values produces a discovery disagreement
+or a validation `Contradiction`.
+
+* Linux uses descriptor-relative `statx` for the unchanged followed spelling,
+  individual no-follow names (including recovery entries) and held directories
+  with `AT_EMPTY_PATH`. Each result needs type, inode, device and a mount ID.
+  The returned mask determines which fields are present. Unique IDs take
+  precedence when granted. Ordinary IDs suffice when both observations
+  supply them. Different kinds are incomparable even if their numbers
+  coincide. Missing fields and incomparable kinds have separate reasons.
+* Only `ENOSYS` on the whole Linux request triggers one followed `fstatat`
+  on the same descriptor and unchanged spelling. Its own error is the
+  original lookup error. Regular success preserves the selected object with
+  auxiliary `statx` errno and insufficient attachment evidence. Closing
+  retains the initial selection alongside the new observation. Errors at
+  named and held requests stay auxiliary at that operation.
+* macOS uses followed and no-follow `fstatat` for names and `fstat` followed
+  by `fstatfs` on each held directory. Name-to-handle comparisons use the
+  common object fields. Observations of the same held directory also need
+  both native `f_fsid` words to agree. A missing identity after success
+  differs from a failed `fstatfs`, which retains the successful object and
+  raw errno at that site. A terminal never inherits its parent's identity.
+
 For a regular file, the validator records each forward name and native `..`
 in order, even when a later step retraces it. It checks parent relations as
 soon as their predecessors are known. During the initial walk, each successful
@@ -1153,10 +1181,22 @@ errors on the whole operand remain `OriginalError` even during closing.
 Diagnostics identify the stage, side, operation, available tuples, native
 errno when present and the original byte range or recovered position.
 
+Only forward directory opens from the pinned root during rooted traversal
+try optional scoping. Linux uses `openat2` with `RESOLVE_BENEATH` and
+`RESOLVE_NO_SYMLINKS`. macOS adds `O_NOFOLLOW_ANY` to `openat`. An unsupported
+attempt (`ENOSYS`, `EOPNOTSUPP` or `EINVAL` for these fixed flags, plus
+`ENOTSUP` on macOS) retries once with ordinary no-follow search flags on
+the same parent and name. On Darwin, `ENOTSUP` (45) and `EOPNOTSUPP` (102)
+are distinct. Required `fstatfs` failure with errno 45 stops the proof.
+Both open paths require fresh held corroboration. The proof or refusal
+retains scoped attempts by stage, route and position, including each
+original errno independently of subsequent failures.
+
 The proof uses at most three additional directory descriptors and one
 65,536-unit allowance independent of admission. Native attempts, including
-stream adoption and each directory read, and positional comparisons consume
-work. Each open also reserves its release before dispatch. Exhaustion yields
+supplemental queries, retries, stream adoption and each directory read,
+and positional comparisons consume work. Each possible acquisition reserves
+its release before dispatch. Exhaustion yields
 `Insufficient`. Confirmation describes the observations at validation time.
 Launch re-resolves the path under #406.
 
@@ -1171,6 +1211,41 @@ short text and preserves printable Unicode, including visible marks after a
 printable character. Controls, invalid bytes and clipped excerpts are escaped.
 Successful views omit argv and the component chronology from formatting, and
 the original declarations and observations remain available through the API.
+
+#### Native attachment checks
+
+Run the ordinary path tests and downstream consumer on both platforms.
+They exercise measured insufficient evidence when the minimum is unavailable.
+
+```sh
+cargo x test -- -p yinz-config --lib -E 'test(/^plugin_manifest::path_tests::/)' --no-tests fail
+cargo x test -- -p yinz-session --lib -E 'test(/discover_manifest_path_public_api$/)' --no-tests fail
+```
+
+Run the strict Linux case on a host with mount evidence.
+
+```sh
+cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_attachment$/)' --no-tests fail --no-capture
+```
+
+For #418, keep the native macOS audit open until both checks run with the
+temporary fixtures on APFS. Record the exact tested commit and host.
+
+```sh
+cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_darwin_apfs_attachment$/)' --no-tests fail --no-capture
+cargo x test -- -p yinz-config --lib -E 'test(/^plugin_manifest::path_tests::darwin_scoped_enotsup$/)' --no-tests fail --no-capture
+```
+
+For each host record the filesystem, required observations, optional scoped
+results, fallback errnos and completion through closing for the local
+`./target/release/my-plugin`, Git sibling `../shared/plugin.py` and nested
+`plugin.py`. The last case must recover `tools` and replay both rooted walks.
+The dispatch guard checks the verifier's operands and descriptor provenance.
+It does not disable procfs for process startup or the host. Report native
+dual requests separately from ordinary-only test requests, forced failures,
+synthetic changes and unavailable capabilities. A strict pass requires
+the minimum on all three paths. Record any unavailable optional native
+branch for follow-up on a capable host.
 
 #405 owns manifest selection. #453 owns opening and reading manifest files and
 composing the completed validator. #522 owns named containment and closing

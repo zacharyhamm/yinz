@@ -59,6 +59,7 @@ impl From<ManifestPathPhase> for Op {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidationReason {
     Native,
+    Evidence(EvidenceGap),
     Changed,
     LostBinding,
     Exhausted,
@@ -97,6 +98,10 @@ pub struct ManifestPathDiagnostic {
     pub operation: ValidationOperation,
     pub reason: ValidationReason,
     pub errno: Option<i32>,
+    pub native: Option<NativeOperation>,
+    /// Separate from the errno of an actual whole-operand lookup failure.
+    pub statx_errno: Option<i32>,
+    pub scoped: Vec<ScopedAttempt>,
     pub position: usize,
     /// First search-only ascent, before any candidate name recovery.
     pub ancestry_witness: bool,
@@ -123,7 +128,7 @@ impl fmt::Display for ManifestPathDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:?} {:?} {:?} at {} {:?} {:?} {:?} ({:?}), expected {:?}, observed {:?}, errno {:?}",
+            "{:?} {:?} {:?} at {} {:?} {:?} {:?} ({:?}), expected {:?}, observed {:?}, native {:?}, errno {:?}, auxiliary statx errno {:?}",
             self.stage,
             self.side,
             self.operation,
@@ -134,7 +139,9 @@ impl fmt::Display for ManifestPathDiagnostic {
             self.reason,
             self.expected,
             self.observed,
-            self.errno
+            self.native,
+            self.errno,
+            self.statx_errno
         )
     }
 }
@@ -174,9 +181,33 @@ pub struct ManifestPathJoin {
     pub observed: Tuple,
 }
 
+/// One rooted directory open. An unsupported result is retained even
+/// if the ordinary retry or a later required observation fails.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScopedAttempt {
+    pub stage: ValidationStage,
+    pub recovered_prefix: bool,
+    pub position: usize,
+    pub name: CString,
+    pub errno: Option<i32>,
+}
+
+impl fmt::Debug for ScopedAttempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopedAttempt")
+            .field("stage", &self.stage)
+            .field("recovered_prefix", &self.recovered_prefix)
+            .field("position", &self.position)
+            .field("name", &Excerpt(self.name.to_bytes()))
+            .field("errno", &self.errno)
+            .finish()
+    }
+}
+
 /// A root arrival is the number of completed original transitions (zero for the base).
 /// Both routes run downward and exclude the separately retained terminal name.
 pub struct ManifestPathProof {
+    pub scoped: Vec<ScopedAttempt>,
     pub root: Tuple,
     pub original: ManifestOriginalRoute,
     pub arrival: Option<usize>,
@@ -222,6 +253,8 @@ pub struct ManifestPathValidation<'decl, 'fd> {
     pub declaration: ManifestPathDeclaration<'decl>,
     /// Successful followed whole-operand metadata, including nonregular results.
     pub initial_selection: Option<Tuple>,
+    /// Raw partial success, including when only the type was available.
+    pub initial_partial: Option<PartialStatx>,
     pub outcome: ManifestValidationOutcome<'fd>,
 }
 
@@ -296,6 +329,9 @@ impl Site {
             position,
             reason: Reason::Native,
             errno: None,
+            native: None,
+            statx_errno: None,
+            scoped: Vec::new(),
             ancestry_witness: false,
             recovered_prefix: false,
             recovering: None,
@@ -336,16 +372,46 @@ impl Site {
         error
     }
 
-    fn check(&self, expected: Tuple, observed: Tuple) -> ProofResult<()> {
-        if expected != observed {
-            return Err(Box::new(Self {
-                expected: Some(expected),
-                observed: Some(observed),
-                reason: Reason::Changed,
-                ..self.clone()
-            }));
+    fn gap(&self, gap: EvidenceGap, observed: Option<Tuple>) -> Box<Self> {
+        let mut error = self.stop(Reason::Evidence(gap));
+        error.observed = observed;
+        if let EvidenceGap::StatxUnavailable { errno } = gap {
+            error.statx_errno = Some(errno);
         }
-        Ok(())
+        error
+    }
+
+    fn check(&self, expected: Tuple, observed: Tuple) -> ProofResult<()> {
+        let reason = match expected.agrees(observed) {
+            Ok(true) => return Ok(()),
+            Ok(false) => Reason::Changed,
+            Err(gap) => Reason::Evidence(gap),
+        };
+        let mut error = self.stop(reason);
+        error.expected = Some(expected);
+        error.observed = Some(observed);
+        error.native = match observed.attachment {
+            NativeAttachment::Mount { .. } => Some(NativeOperation::Statx),
+            NativeAttachment::Filesystem(_) => Some(NativeOperation::Fstatfs),
+            NativeAttachment::Object => Some(NativeOperation::Fstatat),
+            NativeAttachment::StatxUnavailable { .. } => None,
+        };
+        Err(error)
+    }
+
+    // Only a different object is a search miss. A second observation of
+    // the same directory must corroborate its attachment before branching.
+    fn candidate(&self, expected: Tuple, observed: Tuple) -> ProofResult<bool> {
+        if expected.object() != observed.object() {
+            if let Err(gap) = expected.agrees(observed) {
+                let mut error = self.gap(gap, Some(observed));
+                error.expected = Some(expected);
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        self.check(expected, observed)?;
+        Ok(true)
     }
 }
 
@@ -372,12 +438,34 @@ pub(in super::super) trait Observations {
     fn release(&self, _fd: RawFd, _stream: bool, _before: bool) {}
 }
 struct Native;
-impl Observations for Native {}
+impl Observations for Native {
+    #[cfg(test)]
+    fn read(&self, _site: &Site) -> Option<Result<Option<CString>, i32>> {
+        audit::read();
+        None
+    }
+    #[cfg(test)]
+    fn adopted(&self, fd: RawFd, stream: RawFd) {
+        assert_eq!(fd, stream);
+        audit::stream(fd, true);
+    }
+    #[cfg(test)]
+    fn release(&self, fd: RawFd, stream: bool, before: bool) {
+        if stream && !before {
+            audit::stream(fd, false);
+        }
+    }
+    #[cfg(test)]
+    fn dispatch(&self, site: &Site, request: Request<'_>) -> NativeResult {
+        audit::dispatch(Some(site), request)
+    }
+}
 
 struct Proof<'a> {
     remaining: usize,
     observations: &'a dyn Observations,
     joins: Vec<ManifestPathJoin>,
+    scoped: Vec<ScopedAttempt>,
 }
 
 impl<'a> Proof<'a> {
@@ -390,16 +478,67 @@ impl<'a> Proof<'a> {
     }
 
     fn request(&mut self, site: &Site, request: Request<'_>) -> ProofResult<Reply> {
-        // Reserve cleanup before opening. An original entry comparison and
-        // its stat are likewise indivisible, including on a failed lookup.
+        // Reserve cleanup before each possible acquisition. An original
+        // entry comparison and its stat are indivisible, even on failure.
         let hit = site.operation == Op::EntryNamedStat && site.original.is_some();
-        let reserve = matches!(request.call, Call::OpenAt { .. }) || hit;
-        self.charge(site, 1 + usize::from(reserve))?;
-        let result = self.observations.dispatch(site, request);
-        if hit {
-            self.observations.comparison(site);
+        let reply = native::acquire(request, |attempt| {
+            let reserve = matches!(attempt.call, Call::OpenAt { .. } | Call::Scoped(_)) || hit;
+            self.charge(site, 1 + usize::from(reserve)).ok()?;
+            let result = self.observations.dispatch(site, attempt);
+            if hit {
+                self.observations.comparison(site);
+            }
+            Some(result)
+        })
+        .map_err(|failure| {
+            let mut error = match failure.cause {
+                Cause::Io(errno) => site.io(errno),
+                #[cfg(target_os = "macos")]
+                Cause::Gap(gap) => site.stop(Reason::Evidence(gap)),
+                Cause::Exhausted => site.stop(Reason::Exhausted),
+            };
+            error.native = Some(failure.operation);
+            error.observed = failure.observed;
+            error.statx_errno = failure.statx_errno;
+            error
+        })?;
+        #[cfg(target_os = "linux")]
+        if site.operation != Op::WholeStat
+            && let Reply::Partial(p) = reply
+        {
+            let mut error = site.gap(
+                EvidenceGap::Partial(p),
+                NativeSelection::Partial(p).metadata(),
+            );
+            error.native = Some(NativeOperation::Statx);
+            return Err(error);
         }
-        result.map_err(|errno| site.io(errno))
+        Ok(reply)
+    }
+
+    fn selection(
+        &mut self,
+        site: &Site,
+        base: BorrowedFd<'_>,
+        path: &CStr,
+        initial: &mut Option<NativeSelection>,
+    ) -> ProofResult<Option<Tuple>> {
+        let selection = self.request(site, followed(base, path))?.selection();
+        if site.stage == Initial {
+            *initial = Some(selection);
+            if selection
+                .file_type()
+                .is_some_and(|kind| kind != libc::S_IFREG)
+            {
+                return Ok(None);
+            }
+        }
+        let metadata = selection.required().map_err(|gap| {
+            let mut error = site.gap(gap, selection.metadata());
+            error.native = Some(NativeOperation::Statx);
+            error
+        })?;
+        Ok(Some(metadata))
     }
 
     fn stat(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<Tuple> {
@@ -415,6 +554,33 @@ impl<'a> Proof<'a> {
     }
 
     fn open(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<OwnedFd> {
+        if site.side == Rooted
+            && site.operation == Op::ForwardSearchOpen
+            && let Call::OpenAt { name, .. } = call
+        {
+            let scoped = self.request(
+                site,
+                Request {
+                    fd: fd.as_raw_fd(),
+                    phase: None,
+                    call: Call::Scoped(name),
+                },
+            );
+            if !matches!(&scoped, Err(e) if e.reason == Reason::Exhausted) {
+                self.scoped.push(ScopedAttempt {
+                    stage: site.stage,
+                    recovered_prefix: site.recovered_prefix,
+                    position: site.position,
+                    name: name.to_owned(),
+                    errno: scoped.as_ref().err().and_then(|e| e.errno),
+                });
+            }
+            match scoped {
+                Ok(fd) => return Ok(fd.directory()),
+                Err(e) if e.errno.is_some_and(native::unsupported) => {},
+                Err(e) => return Err(e),
+            }
+        }
         self.request(
             site,
             Request {
@@ -576,6 +742,7 @@ pub(in super::super) fn read_fixture(
         remaining,
         observations,
         joins: Vec::new(),
+        scoped: Vec::new(),
     };
     let mut site = Site::new(Initial, Recovery, Op::ReadableOpen, 0);
     let stream = proof.stream(&mut site, parent)?;
@@ -601,13 +768,14 @@ pub(in super::super) fn ascent_fixture(
 ) -> ProofResult<Vec<ManifestParentRelation>> {
     let records = Originals {
         base: Some(child),
-        parents: HashMap::from([(child, hops)]),
+        parents: HashMap::from([(child.object(), hops)]),
         ..Originals::default()
     };
     Proof {
         remaining: WORK_LIMIT,
         observations,
         joins: Vec::new(),
+        scoped: Vec::new(),
     }
     .ascend(base, &records, root)
 }
@@ -615,12 +783,32 @@ pub(in super::super) fn ascent_fixture(
 #[derive(Default)]
 struct Originals {
     base: Option<Tuple>,
-    bindings: HashMap<Tuple, HashMap<CString, Occurrences>>,
-    parents: HashMap<Tuple, Occurrences>,
+    directories: HashMap<ObjectKey, (Option<OriginalPosition>, Tuple)>,
+    bindings: HashMap<ObjectKey, HashMap<CString, Occurrences>>,
+    parents: HashMap<ObjectKey, Occurrences>,
     predecessors: Vec<Tuple>,
 }
 
 impl Originals {
+    fn corroborate(&self, site: &Site, directory: Tuple) -> ProofResult<()> {
+        if let Some((first, held)) = self.directories.get(&directory.object()) {
+            site.check(*held, directory).map_err(|mut error| {
+                error.related = first.clone();
+                error.original_held = Some(*held);
+                error
+            })?;
+        }
+        Ok(())
+    }
+
+    fn directory(&mut self, site: &Site, held: Tuple) -> ProofResult<()> {
+        self.corroborate(site, held)?;
+        self.directories
+            .entry(held.object())
+            .or_insert_with(|| (site.original.clone(), held));
+        Ok(())
+    }
+
     fn remember(
         occurrences: &mut Occurrences,
         proof: &mut Proof<'_>,
@@ -651,6 +839,7 @@ impl Originals {
         selection: Tuple,
     ) -> ProofResult<()> {
         let Some(from) = site.from else {
+            self.directory(site, reply)?;
             self.base = Some(reply);
             return Ok(());
         };
@@ -658,7 +847,7 @@ impl Originals {
         match site.operation {
             Op::ParentHeldStat => {
                 Self::remember(
-                    self.parents.entry(from).or_default(),
+                    self.parents.entry(from.object()).or_default(),
                     proof,
                     site,
                     position,
@@ -666,16 +855,17 @@ impl Originals {
                 )?;
                 if let Some(&expected) = self.predecessors.last() {
                     site.check(expected, reply)?;
-                    if reply != from {
+                    if !site.candidate(from, reply)? {
                         self.predecessors.pop();
                     }
                 }
+                self.directory(site, reply)?;
             },
             Op::ForwardNamedStat | Op::TerminalNamedStat => {
                 let key = position.component.as_c_str().to_owned();
                 let bindings = self
                     .bindings
-                    .entry(from)
+                    .entry(from.object())
                     .or_default()
                     .entry(key)
                     .or_default();
@@ -690,7 +880,8 @@ impl Originals {
                     site.observed = Some(reply);
                     return Err(site.stop(Reason::Changed));
                 }
-                if let Some(hops) = self.parents.get(&reply) {
+                self.corroborate(site, reply)?;
+                if let Some(hops) = self.parents.get(&reply.object()) {
                     for (hop, parent) in hops {
                         // The later name is independent evidence of the earlier
                         // hop's predecessor, even if the next open would fail.
@@ -706,6 +897,17 @@ impl Originals {
             },
             Op::ForwardHeldStat => {
                 site.check(site.named.expect("positive forward name"), reply)?;
+                self.directory(site, reply)?;
+                // Index the reached directory, including Darwin's separately
+                // acquired filesystem identity. The route keeps the original
+                // name-only observation in its own field.
+                let binding = self
+                    .bindings
+                    .get_mut(&from.object())
+                    .and_then(|names| names.get_mut(position.component.as_c_str()))
+                    .and_then(|history| history.last_mut())
+                    .expect("forward name recorded before open");
+                binding.1 = reply;
                 self.predecessors.push(from);
             },
             _ => unreachable!("original metadata phase"),
@@ -723,14 +925,18 @@ impl ManifestOriginalRoute {
         }
     }
 
-    fn arrival(&self, root: Tuple) -> Option<usize> {
-        (0..=self.steps.len()).rev().find(|&i| {
-            if i == 0 {
-                self.base == root
+    fn arrival(&self, site: &Site, root: Tuple) -> ProofResult<Option<usize>> {
+        for i in (0..=self.steps.len()).rev() {
+            let seen = if i == 0 {
+                self.base
             } else {
-                self.expected(i - 1) == root
+                self.expected(i - 1)
+            };
+            if site.candidate(seen, root)? {
+                return Ok(Some(i));
             }
-        })
+        }
+        Ok(None)
     }
 }
 
@@ -798,7 +1004,7 @@ impl Proof<'_> {
             let up = self.open(&site, cursor.as_fd(), search(c".."))?;
             site.operation = Op::ParentHeldStat;
             let parent = self.stat(&site, up.as_fd(), Call::Stat)?;
-            if let Some(hops) = records.parents.get(&child) {
+            if let Some(hops) = records.parents.get(&child.object()) {
                 for (hop, expected) in hops {
                     site.original = Some(hop.clone());
                     self.join(
@@ -810,7 +1016,8 @@ impl Proof<'_> {
                 }
             }
             ancestry.push(ManifestParentRelation { child, parent });
-            if parent == root || parent == child {
+            records.corroborate(&site, parent)?;
+            if site.candidate(root, parent)? || site.candidate(child, parent)? {
                 return Ok(ancestry);
             }
             cursor = ManifestPathParent::OwnedReached(up);
@@ -871,7 +1078,7 @@ impl Proof<'_> {
         site.expected = Some(relation.child);
         let stream = self.stream(&mut site, parent)?;
         site.operation = Op::Read;
-        let bindings = records.bindings.get(&relation.parent);
+        let bindings = records.bindings.get(&relation.parent.object());
         for entry in 0.. {
             site.entry = Some(entry);
             let name = self
@@ -912,10 +1119,11 @@ impl Proof<'_> {
                     self.compare(&mut binding, *named, found)?;
                 }
             }
+            records.corroborate(&probe, found)?;
             // Even a sibling we would skip supplies a predecessor for the
             // directory it names. Reconcile it before reading another entry.
             if found.file_type == libc::S_IFDIR
-                && let Some(hops) = records.parents.get(&found)
+                && let Some(hops) = records.parents.get(&found.object())
             {
                 probe.related = probe.original.take();
                 probe.named = Some(found);
@@ -929,7 +1137,7 @@ impl Proof<'_> {
                     )?;
                 }
             }
-            if found != relation.child {
+            if !probe.candidate(relation.child, found)? {
                 continue;
             }
             drop(stream);
@@ -973,7 +1181,8 @@ impl Proof<'_> {
                     }),
                 }),
                 Step::Parent { name, from, to } => {
-                    if from == to {
+                    if from.object() == to.object() {
+                        // record() already corroborated both held observations.
                         continue;
                     }
                     let Some(edge) = route.endpoint.pop() else {
@@ -1026,6 +1235,7 @@ impl Proof<'_> {
             site.operation = Op::ForwardHeldStat;
             let held = self.stat(&site, reached.as_fd(), Call::Stat)?;
             site.check(named, held)?;
+            site.check(edge.child, held)?;
             if edge.original.is_none() {
                 site.operation = Op::ParentSearchOpen;
                 site.expected = Some(edge.parent);
@@ -1103,15 +1313,13 @@ impl Proof<'_> {
         base: BorrowedFd<'fd>,
         root: BorrowedFd<'_>,
         path: &CStr,
-        initial: &mut Option<Tuple>,
+        initial: &mut Option<NativeSelection>,
     ) -> ProofResult<ManifestValidationOutcome<'fd>> {
         use ManifestValidationOutcome::*;
         let whole = Site::new(Initial, Original, Op::WholeStat, 0);
-        let selection = self.request(&whole, followed(base, path))?.metadata();
-        *initial = Some(selection);
-        if selection.file_type != libc::S_IFREG {
+        let Some(selection) = self.selection(&whole, base, path, initial)? else {
             return Ok(Nonregular);
-        }
+        };
         let mut records = Originals::default();
         let original = match self.original(base, path, selection, &mut records, None)? {
             ManifestPathOutcome::Regular {
@@ -1154,7 +1362,8 @@ impl Proof<'_> {
         if base.as_raw_fd() == root.as_raw_fd() {
             root_stat.check(original.base, held)?;
         }
-        let arrival = original.arrival(held);
+        records.corroborate(&root_stat, held)?;
+        let arrival = original.arrival(&root_stat, held)?;
         let mut route = ManifestPathProof {
             original,
             arrival,
@@ -1163,10 +1372,11 @@ impl Proof<'_> {
             recovered: Vec::new(),
             endpoint: Vec::new(),
             joins: Vec::new(),
+            scoped: Vec::new(),
         };
         if arrival.is_none() {
             route.ancestry = self.ascend(base, &records, held)?;
-            if route.ancestry.last().expect("nonempty ascent").parent != held {
+            if !root_stat.candidate(held, route.ancestry.last().expect("nonempty ascent").parent)? {
                 return Ok(Outside {
                     root: held,
                     original: Box::new(route.original),
@@ -1192,10 +1402,12 @@ impl Proof<'_> {
         }
         self.rooted(root, &route, Initial)?;
 
-        let whole = Site::new(Closing, Original, Op::WholeStat, 0);
+        let mut whole = Site::new(Closing, Original, Op::WholeStat, 0);
+        whole.expected = Some(selection);
         whole.check(
             selection,
-            self.request(&whole, followed(base, path))?.metadata(),
+            self.selection(&whole, base, path, initial)?
+                .expect("closing checks even a nonregular result"),
         )?;
         self.original(base, path, selection, &mut records, Some(&route.original))?;
         let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
@@ -1204,6 +1416,7 @@ impl Proof<'_> {
         self.root_join(&route, Closing, observed)?;
         self.rooted(root, &route, Closing)?;
         route.joins = std::mem::take(&mut self.joins);
+        route.scoped = std::mem::take(&mut self.scoped);
         Ok(Confirmed(Box::new(route)))
     }
 }
@@ -1212,6 +1425,14 @@ impl Proof<'_> {
 /// manifest directory in both roles for local declarations, or a separately held
 /// repository root for Git. No file content is opened. Only an initial link
 /// handoff borrows or owns a descriptor. Launch requires fresh resolution.
+///
+/// Each observation requires the native evidence described by
+/// [super::discover_manifest_path]. The 65,536-unit budget includes every
+/// native attempt, including supplemental calls and ordinary retries of
+/// unsupported scoped opens. At most three additional directory descriptors
+/// are live. Closing repeats the original selection and both named walks.
+/// Missing or incomparable evidence is insufficient, while disagreement
+/// between comparable observations contradicts the proof.
 pub fn validate_manifest_path<'decl, 'fd>(
     declaration: ManifestPathDeclaration<'decl>,
     manifest_parent: BorrowedFd<'fd>,
@@ -1242,19 +1463,35 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
                 remaining,
                 observations,
                 joins: Vec::new(),
+                scoped: Vec::new(),
             };
             proof
                 .validate(base, root, &path, &mut initial_selection)
-                .unwrap_or_else(|error| match error.reason {
-                    Reason::Native if error.operation == Op::WholeStat => OriginalError(error),
-                    Reason::Changed | Reason::LostBinding => Contradiction(error),
-                    _ => Insufficient(error),
+                .unwrap_or_else(|mut error| {
+                    error.scoped = proof.scoped;
+                    match error.reason {
+                        Reason::Native
+                            if error.operation == Op::WholeStat
+                                && matches!(
+                                    error.native,
+                                    Some(NativeOperation::Statx | NativeOperation::Fstatat)
+                                ) =>
+                        {
+                            OriginalError(error)
+                        },
+                        Reason::Changed | Reason::LostBinding => Contradiction(error),
+                        _ => Insufficient(error),
+                    }
                 })
         },
     };
     Ok(ManifestPathValidation {
         declaration,
-        initial_selection,
+        initial_selection: initial_selection.and_then(NativeSelection::metadata),
+        initial_partial: match initial_selection {
+            Some(NativeSelection::Partial(p)) => Some(p),
+            _ => None,
+        },
         outcome,
     })
 }

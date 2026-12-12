@@ -53,10 +53,13 @@ fn discover_manifest_path_public_api() {
         ManifestPathAdmissionError, ManifestPathAdmissionReason, ManifestPathComponent,
         ManifestPathDeclaration as Declaration, ManifestPathField as Field,
         ManifestPathLinkRole as Link, ManifestPathOutcome as Outcome, ManifestPathParent,
-        ManifestPathStep as Step, ManifestValidationOutcome as Verdict, NativePathMetadata,
-        ValidationStage,
+        ManifestPathPhase, ManifestPathStep as Step, ManifestPathValidation,
+        ManifestValidationOutcome as Verdict, NativeAttachment, NativeOperation,
+        NativePathMetadata, ValidationOperation, ValidationReason, ValidationSide, ValidationStage,
     };
 
+    #[cfg(target_os = "linux")]
+    use yinz_config::plugin_manifest::{EvidenceGap, NativeSelection};
     const LABEL: &str = "./diagnostics//../plugin.kdl";
 
     fn assert_native(value: NativePathMetadata, witness: &Metadata) {
@@ -70,6 +73,110 @@ fn discover_manifest_path_public_api() {
         #[cfg(target_os = "macos")]
         assert_eq!(value.device as u64, witness.dev());
         assert_eq!(value.inode, witness.ino());
+    }
+
+    // Cross-check any early refusal against a separate discovery of the
+    // same declaration and an independent common metadata witness.
+    fn unavailable(v: &ManifestPathValidation<'_, '_>, base: &File, witness: &Metadata) -> bool {
+        let Verdict::Insufficient(d) = &v.outcome else {
+            return false;
+        };
+        assert_eq!(
+            (d.stage, d.side, d.position),
+            (ValidationStage::Initial, ValidationSide::Original, 0)
+        );
+        let discovery = discover_manifest_path(v.declaration, base.as_fd()).unwrap();
+        let declaration = discovery.declaration();
+        assert_eq!(declaration.field(), v.declaration.field());
+        assert_eq!(declaration.source_path(), v.declaration.source_path());
+        assert_eq!(declaration.spelling(), v.declaration.spelling());
+        assert_eq!(declaration.args(), v.declaration.args());
+        if let Some(selected) = v.initial_selection {
+            assert_native(selected, witness);
+        }
+        match discovery.outcome {
+            #[cfg(target_os = "linux")]
+            Outcome::Insufficient {
+                initial_selection,
+                phase,
+                component: None,
+                operation: NativeOperation::Statx,
+                gap,
+                observed,
+                ..
+            } => {
+                assert_eq!(
+                    d.operation,
+                    match phase {
+                        None => ValidationOperation::WholeStat,
+                        Some(ManifestPathPhase::BaseHeldStat) => ValidationOperation::BaseHeldStat,
+                        _ => panic!("{d}"),
+                    }
+                );
+                assert_eq!(d.native, Some(NativeOperation::Statx));
+                assert_eq!(
+                    (d.reason, d.errno, d.observed),
+                    (ValidationReason::Evidence(gap), None, observed)
+                );
+                assert_eq!(v.initial_selection, initial_selection.metadata());
+                match gap {
+                    EvidenceGap::Partial(p) => {
+                        assert!(p.mask & 0x101 != 0x101 || p.mask & 0x5000 == 0);
+                        assert_eq!(p.mount.is_some(), p.mask & 0x5000 != 0);
+                        let stat = if phase.is_none() {
+                            assert_eq!(v.initial_partial, Some(p));
+                            assert_eq!(initial_selection, NativeSelection::Partial(p));
+                            witness.clone()
+                        } else {
+                            base.metadata().unwrap()
+                        };
+                        assert_eq!(
+                            p.file_type,
+                            (p.mask & 1 != 0).then_some(stat.mode() & 0o170000)
+                        );
+                        assert_eq!(p.inode, (p.mask & 0x100 != 0).then_some(stat.ino()));
+                        assert_eq!(p.device, stat.dev());
+                        assert_eq!(d.statx_errno, None);
+                    },
+                    EvidenceGap::StatxUnavailable { errno } => {
+                        assert!(phase.is_none());
+                        assert_eq!(
+                            std::io::Error::from_raw_os_error(errno).kind(),
+                            std::io::ErrorKind::Unsupported
+                        );
+                        assert_eq!(d.statx_errno, Some(errno));
+                        assert_eq!(
+                            v.initial_selection.unwrap().attachment,
+                            NativeAttachment::StatxUnavailable { errno }
+                        );
+                    },
+                    _ => panic!("{d}"),
+                }
+            },
+            #[cfg(target_os = "macos")]
+            Outcome::AuxiliaryError {
+                initial_selection,
+                error:
+                    yinz_config::plugin_manifest::ManifestPathAuxiliaryError::Io {
+                        phase: ManifestPathPhase::BaseHeldStat,
+                        operation: NativeOperation::Fstatfs,
+                        observed: Some(m),
+                        component: None,
+                        errno,
+                    },
+            } => {
+                assert_eq!(d.operation, ValidationOperation::BaseHeldStat);
+                assert_eq!(d.native, Some(NativeOperation::Fstatfs));
+                assert_eq!(
+                    (d.reason, d.errno, d.observed),
+                    (ValidationReason::Native, Some(errno), Some(m))
+                );
+                assert_native(m, &base.metadata().unwrap());
+                assert_eq!(v.initial_selection, Some(initial_selection));
+            },
+            other => panic!("unexpected validation refusal {d} with discovery {other:?}"),
+        }
+        true
     }
 
     fn exec(launch: &ManifestLaunch) -> &ManifestCommand {
@@ -356,10 +463,29 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         };
         let validation = validate_manifest_path(declaration, anchor.as_fd(), root.as_fd()).unwrap();
         declaration_matches(validation.declaration, field, field_name, spelling, args);
+        if unavailable(&validation, anchor, &fs::metadata(&path).unwrap()) {
+            continue;
+        }
         let Verdict::Confirmed(proof) = validation.outcome else {
             panic!("{validation}")
         };
         assert_native(proof.root, &root.metadata().unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(matches!(
+                proof.root.attachment,
+                NativeAttachment::Mount { .. }
+            ));
+            assert_eq!(proof.original.named.attachment, proof.root.attachment);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                proof.root.attachment,
+                NativeAttachment::Filesystem(_)
+            ));
+            assert_eq!(proof.original.named.attachment, NativeAttachment::Object);
+        }
         assert_eq!(validation.initial_selection, Some(proof.original.named));
         assert_native(proof.original.named, &fs::metadata(&path).unwrap());
         assert_walk(&proof.original.steps, spelling, base, walk);
@@ -472,6 +598,9 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         let validation =
             validate_manifest_path(declaration, tools_fd.as_fd(), repo_fd.as_fd()).unwrap();
         declaration_matches(validation.declaration, field, field_name, spelling, args);
+        if unavailable(&validation, &tools_fd, &fs::metadata(&link_path).unwrap()) {
+            continue;
+        }
         let Verdict::LinkHandoff {
             named,
             name,
@@ -530,27 +659,33 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         repo_fd.as_fd(),
     )
     .unwrap();
-    let Verdict::LinkHandoff {
-        role: Link::Terminal,
-        name,
-        steps,
-        parent: ManifestPathParent::BorrowedBase(fd),
-        named,
-    } = &link.outcome
-    else {
-        panic!("{link}")
-    };
-    assert_eq!(fd.as_raw_fd(), tools_fd.as_raw_fd());
-    assert!(steps.is_empty());
-    assert_component(name, "./base-link.py", 2..14, b"base-link.py");
-    assert_native(
-        link.initial_selection.unwrap(),
+    if !unavailable(
+        &link,
+        &tools_fd,
         &fs::metadata(tools.join("plugin.py")).unwrap(),
-    );
-    assert_native(
-        *named,
-        &fs::symlink_metadata(tools.join("base-link.py")).unwrap(),
-    );
+    ) {
+        let Verdict::LinkHandoff {
+            role: Link::Terminal,
+            name,
+            steps,
+            parent: ManifestPathParent::BorrowedBase(fd),
+            named,
+        } = &link.outcome
+        else {
+            panic!("{link}")
+        };
+        assert_eq!(fd.as_raw_fd(), tools_fd.as_raw_fd());
+        assert!(steps.is_empty());
+        assert_component(name, "./base-link.py", 2..14, b"base-link.py");
+        assert_native(
+            link.initial_selection.unwrap(),
+            &fs::metadata(tools.join("plugin.py")).unwrap(),
+        );
+        assert_native(
+            *named,
+            &fs::symlink_metadata(tools.join("base-link.py")).unwrap(),
+        );
+    }
     drop(link);
     assert_eq!(identity(&live_stat(&tools_fd)), identity(&tools_stat));
 
@@ -570,7 +705,7 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
     );
     let witness = fs::metadata(tools.join("./missing.py")).unwrap_err();
     assert!(
-        matches!(result.outcome, Outcome::OriginalError { errno } if Some(errno) == witness.raw_os_error())
+        matches!(result.outcome, Outcome::OriginalError { errno, .. } if Some(errno) == witness.raw_os_error())
     );
 
     let validation =

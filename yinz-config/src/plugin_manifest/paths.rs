@@ -11,7 +11,11 @@ use std::{
     path::Path,
 };
 
+pub(super) mod native;
 pub(super) mod validation;
+#[cfg(test)]
+use super::path_tests::audit;
+use native::*;
 
 /// The declaration that supplied the operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +214,8 @@ impl fmt::Debug for ManifestPathComponent {
 pub struct NativePathMetadata {
     pub file_type: libc::mode_t,
     pub device: libc::dev_t,
-    pub inode: libc::ino_t,
+    pub inode: u64,
+    pub attachment: NativeAttachment,
 }
 
 /// A directory transition in the order it was encountered in the original operand.
@@ -267,6 +272,8 @@ pub enum ManifestPathPhase {
 pub enum ManifestPathAuxiliaryError {
     Io {
         phase: ManifestPathPhase,
+        operation: NativeOperation,
+        observed: Option<NativePathMetadata>,
         component: Option<ManifestPathComponent>,
         errno: i32,
     },
@@ -274,6 +281,12 @@ pub enum ManifestPathAuxiliaryError {
         component: ManifestPathComponent,
         named: NativePathMetadata,
         held: NativePathMetadata,
+    },
+    RevisitedDirectory {
+        phase: ManifestPathPhase,
+        component: ManifestPathComponent,
+        expected: NativePathMetadata,
+        observed: NativePathMetadata,
     },
     TerminalDisagreement {
         component: ManifestPathComponent,
@@ -287,10 +300,23 @@ pub enum ManifestPathOutcome<'a> {
     /// The public declaration API rejects these spellings during admission.
     InvalidRelativeOperand,
     OriginalError {
+        statx_errno: Option<i32>,
+        operation: NativeOperation,
         errno: i32,
     },
     Nonregular {
-        initial_selection: NativePathMetadata,
+        initial_selection: NativeSelection,
+    },
+    /// A successful lookup supplied too little evidence for the next relation.
+    /// A missing phase denotes the whole operand.
+    Insufficient {
+        initial_selection: NativeSelection,
+        phase: Option<ManifestPathPhase>,
+        component: Option<ManifestPathComponent>,
+        operation: NativeOperation,
+        gap: EvidenceGap,
+        expected: Option<NativePathMetadata>,
+        observed: Option<NativePathMetadata>,
     },
     Regular {
         initial_selection: NativePathMetadata,
@@ -318,10 +344,20 @@ impl fmt::Debug for ManifestPathOutcome<'_> {
         match self {
             Self::Lookup => f.write_str("Lookup"),
             Self::InvalidRelativeOperand => f.write_str("InvalidRelativeOperand"),
-            Self::OriginalError { errno } => f
+            Self::OriginalError { errno, .. } => f
                 .debug_struct("OriginalError")
                 .field("errno", errno)
                 .finish(),
+            Self::Insufficient {
+                phase,
+                component,
+                operation,
+                gap,
+                ..
+            } => write!(
+                f,
+                "Insufficient {phase:?} {component:?} {operation:?} {gap:?}"
+            ),
             Self::Nonregular { initial_selection } => f
                 .debug_struct("Nonregular")
                 .field("initial_selection", initial_selection)
@@ -369,7 +405,7 @@ impl fmt::Debug for ManifestPathOutcome<'_> {
 impl fmt::Display for ManifestPathOutcome<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OriginalError { errno } => write!(
+            Self::OriginalError { errno, .. } => write!(
                 f,
                 "initial file lookup failed: {}",
                 io::Error::from_raw_os_error(*errno)
@@ -408,6 +444,13 @@ impl fmt::Display for ManifestPathDiscovery<'_, '_> {
 /// unchanged to a followed native metadata lookup, subject to native limits. Its errno or
 /// nonregular selection takes precedence over subsequent observations. Auxiliary errors
 /// preserve the initial regular selection alongside their own evidence.
+///
+/// Linux requires statx type, inode and comparable mount IDs (unique
+/// preferred). Only whole-operand ENOSYS retries via followed fstatat.
+/// Its successful regular selection remains insufficient for proof.
+/// Darwin requires fstatfs identity on each held directory. Named objects
+/// there have only type, device and inode. Required supplemental failures
+/// retain any successful object metadata and their own operation and errno.
 ///
 /// Component ranges index the original decoded UTF-8 bytes, including any skipped separators
 /// and dots in that spelling. The parent borrows the exact base when discovery made no directory
@@ -482,45 +525,139 @@ pub(super) fn discover_relative_with<'a>(
     if matches!(path.to_bytes().first(), None | Some(b'/')) {
         return InvalidRelativeOperand;
     }
-    match dispatch(followed(base, path)).map(Reply::metadata) {
-        Err(errno) => OriginalError { errno },
-        Ok(initial_selection) if initial_selection.file_type != libc::S_IFREG => {
-            Nonregular { initial_selection }
+    let mut request_once = |request: Request<'_>| native::acquire(request, |r| Some(dispatch(r)));
+    let initial_selection = match request_once(followed(base, path)) {
+        Ok(reply) => reply.selection(),
+        Err(Failure {
+            operation,
+            cause: Cause::Io(errno),
+            statx_errno,
+            ..
+        }) => {
+            return OriginalError {
+                operation,
+                errno,
+                statx_errno,
+            }
         },
-        Ok(initial_selection) => walk(base, path, initial_selection, |request, site| {
-            let phase = request.phase.expect("component operation");
-            let reply = dispatch(request).map_err(|errno| ManifestPathAuxiliaryError::Io {
+        Err(_) => unreachable!("whole acquisition without a budget"),
+    };
+    if initial_selection
+        .file_type()
+        .is_some_and(|kind| kind != libc::S_IFREG)
+    {
+        return Nonregular { initial_selection };
+    }
+    let selected = match initial_selection.required() {
+        Ok(m) => m,
+        Err(gap) => {
+            return Insufficient {
+                initial_selection,
+                phase: None,
+                component: None,
+                operation: NativeOperation::Statx,
+                gap,
+                expected: None,
+                observed: initial_selection.metadata(),
+            }
+        },
+    };
+    let mut directories = std::collections::HashMap::new();
+    walk(base, path, selected, |request, site| {
+        let phase = request.phase.expect("component operation");
+        let expected = if phase == ManifestPathPhase::TerminalNamedStat {
+            Some(selected)
+        } else {
+            site.named
+        };
+        let insufficient = |operation, gap, observed| Insufficient {
+            initial_selection,
+            phase: Some(phase),
+            component: site.name.cloned(),
+            operation,
+            gap,
+            expected,
+            observed,
+        };
+        let auxiliary = |error| AuxiliaryError {
+            initial_selection: selected,
+            error,
+        };
+        let reply = request_once(request).map_err(|failure| match failure.cause {
+            Cause::Io(errno) => auxiliary(ManifestPathAuxiliaryError::Io {
                 phase,
                 component: site.name.cloned(),
                 errno,
-            })?;
-            if let Reply::Metadata(held) = &reply {
-                if let Some(named) = site.named
-                    && (named != *held || held.file_type != libc::S_IFDIR)
-                {
-                    return Err(ManifestPathAuxiliaryError::ForwardDisagreement {
+                operation: failure.operation,
+                observed: failure.observed,
+            }),
+            #[cfg(target_os = "macos")]
+            Cause::Gap(gap) => insufficient(failure.operation, gap, failure.observed),
+            Cause::Exhausted => unreachable!("discovery has no validation budget"),
+        })?;
+        #[cfg(target_os = "linux")]
+        if let Reply::Partial(p) = reply {
+            return Err(insufficient(
+                NativeOperation::Statx,
+                EvidenceGap::Partial(p),
+                NativeSelection::Partial(p).metadata(),
+            ));
+        }
+        if let Reply::Metadata(observed) = reply
+            && let Some(expected) = expected
+        {
+            let agrees = expected
+                .agrees(observed)
+                .map_err(|gap| insufficient(request.call.operation(), gap, Some(observed)))?;
+            if let Some(named) = site.named {
+                if !agrees || observed.file_type != libc::S_IFDIR {
+                    return Err(auxiliary(ManifestPathAuxiliaryError::ForwardDisagreement {
                         component: site.name.expect("forward").clone(),
                         named,
-                        held: *held,
-                    });
+                        held: observed,
+                    }));
                 }
-                if phase == ManifestPathPhase::TerminalNamedStat
-                    && held.file_type != libc::S_IFLNK
-                    && *held != initial_selection
-                {
-                    return Err(ManifestPathAuxiliaryError::TerminalDisagreement {
+            } else if observed.file_type != libc::S_IFLNK && !agrees {
+                return Err(auxiliary(
+                    ManifestPathAuxiliaryError::TerminalDisagreement {
                         component: site.name.expect("terminal").clone(),
-                        named: *held,
-                    });
-                }
+                        named: observed,
+                    },
+                ));
             }
-            Ok(reply)
-        })
-        .unwrap_or_else(|error| AuxiliaryError {
-            initial_selection,
-            error,
-        }),
-    }
+        }
+        // Unlike adjacent directories, a return to the same held
+        // directory gives us a peer for the filesystem observation.
+        if let Reply::Metadata(observed) = reply
+            && request.call == Call::Stat
+        {
+            let expected = *directories.entry(observed.object()).or_insert(observed);
+            match expected.agrees(observed) {
+                Ok(true) => {},
+                Ok(false) => {
+                    return Err(auxiliary(ManifestPathAuxiliaryError::RevisitedDirectory {
+                        phase,
+                        component: site.name.expect("revisited directory").clone(),
+                        expected,
+                        observed,
+                    }))
+                },
+                Err(gap) => {
+                    return Err(Insufficient {
+                        initial_selection,
+                        phase: Some(phase),
+                        component: site.name.cloned(),
+                        operation: request.call.operation(),
+                        gap,
+                        expected: Some(expected),
+                        observed: Some(observed),
+                    })
+                },
+            }
+        }
+        Ok(reply)
+    })
+    .unwrap_or_else(|outcome| outcome)
 }
 
 // Both policies see each result before the next operation or link handoff.
@@ -674,9 +811,20 @@ const SEARCH_FLAGS: i32 = SEARCH_ACCESS | libc::O_DIRECTORY | libc::O_NOFOLLOW |
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Call<'a> {
-    StatAt { name: &'a CStr, flags: i32 },
+    StatAt {
+        name: &'a CStr,
+        flags: i32,
+    },
     Stat,
-    OpenAt { name: &'a CStr, flags: i32 },
+    OpenAt {
+        name: &'a CStr,
+        flags: i32,
+    },
+    Scoped(&'a CStr),
+    #[cfg(target_os = "linux")]
+    Fallback(&'a CStr),
+    #[cfg(target_os = "macos")]
+    Filesystem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,20 +838,46 @@ pub(super) struct Request<'a> {
 pub(super) enum Reply {
     Metadata(NativePathMetadata),
     Directory(OwnedFd),
+    #[cfg(target_os = "linux")]
+    Partial(PartialStatx),
+    #[cfg(target_os = "macos")]
+    Filesystem(Option<[i32; 2]>),
+}
+
+impl NativeSelection {
+    fn required(self) -> Result<NativePathMetadata, EvidenceGap> {
+        match self {
+            Self::Partial(p) => Err(EvidenceGap::Partial(p)),
+            Self::Complete(NativePathMetadata {
+                attachment: NativeAttachment::StatxUnavailable { errno },
+                ..
+            }) => Err(EvidenceGap::StatxUnavailable { errno }),
+            Self::Complete(m) => Ok(m),
+        }
+    }
 }
 
 impl Reply {
+    fn selection(self) -> NativeSelection {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Partial(p) => NativeSelection::Partial(p),
+            Self::Metadata(m) => NativeSelection::Complete(m),
+            _ => unreachable!("whole stat dispatch"),
+        }
+    }
+
     fn metadata(self) -> NativePathMetadata {
         match self {
             Self::Metadata(value) => value,
-            Self::Directory(_) => unreachable!("stat dispatch returned a directory descriptor"),
+            _ => unreachable!("stat dispatch returned a directory descriptor"),
         }
     }
 
     fn directory(self) -> OwnedFd {
         match self {
             Self::Directory(fd) => fd,
-            Self::Metadata(_) => unreachable!("open dispatch returned metadata"),
+            _ => unreachable!("open dispatch returned metadata"),
         }
     }
 }
@@ -711,37 +885,10 @@ impl Reply {
 pub(super) type NativeResult = Result<Reply, i32>;
 
 pub(super) fn native_dispatch(request: Request<'_>) -> NativeResult {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    let result = match request.call {
-        Call::StatAt { name, flags } => {
-            // SAFETY: the name is NUL-terminated and stat is writable.
-            unsafe { libc::fstatat(request.fd, name.as_ptr(), stat.as_mut_ptr(), flags) }
-        },
-        Call::Stat => {
-            // SAFETY: stat is writable.
-            unsafe { libc::fstat(request.fd, stat.as_mut_ptr()) }
-        },
-        Call::OpenAt { name, flags } => {
-            // SAFETY: the name is NUL-terminated. The search flags ignore the mode argument.
-            let fd = unsafe { libc::openat(request.fd, name.as_ptr(), flags, 0u32) };
-            return if fd < 0 {
-                Err(errno())
-            } else {
-                // SAFETY: successful openat transfers ownership of the new descriptor.
-                Ok(Reply::Directory(unsafe { OwnedFd::from_raw_fd(fd) }))
-            };
-        },
-    };
-    if result < 0 {
-        return Err(errno());
-    }
-    // SAFETY: fstatat or fstat initialized the buffer.
-    let stat = unsafe { stat.assume_init() };
-    Ok(Reply::Metadata(NativePathMetadata {
-        file_type: stat.st_mode & libc::S_IFMT,
-        device: stat.st_dev,
-        inode: stat.st_ino,
-    }))
+    #[cfg(test)]
+    return audit::dispatch(None, request);
+    #[cfg(not(test))]
+    native::dispatch(request)
 }
 
 fn errno() -> i32 {

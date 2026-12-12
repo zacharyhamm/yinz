@@ -1,3 +1,5 @@
+#[path = "plugin_manifest_native.rs"]
+pub(super) mod audit;
 use super::{
     parse_manifest,
     paths::{
@@ -11,6 +13,7 @@ use super::{
     ManifestPathPhase::{self, *},
     ManifestPathStep as Step, ManifestProgram, NativePathMetadata as Metadata,
 };
+use super::{EvidenceGap, MountIdKind, NativeAttachment, NativeOperation, NativeSelection};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, OsStr},
@@ -43,20 +46,27 @@ fn cstr(bytes: impl AsRef<[u8]>) -> CString {
     CString::new(bytes.as_ref()).unwrap()
 }
 
-fn metadata(stat: &fs::Metadata) -> Metadata {
+fn metadata(stat: &fs::Metadata, attachment: NativeAttachment) -> Metadata {
     Metadata {
         file_type: (stat.mode() as libc::mode_t) & libc::S_IFMT,
         device: stat.dev() as libc::dev_t,
-        inode: stat.ino() as libc::ino_t,
+        inode: stat.ino(),
+        attachment,
     }
 }
 
 fn path_stat(path: impl AsRef<Path>) -> Metadata {
-    metadata(&fs::metadata(path).unwrap())
+    metadata(
+        &fs::metadata(&path).unwrap(),
+        audit::path_attachment(path.as_ref(), 0),
+    )
 }
 
 fn named_stat(path: impl AsRef<Path>) -> Metadata {
-    metadata(&fs::symlink_metadata(path).unwrap())
+    metadata(
+        &fs::symlink_metadata(&path).unwrap(),
+        audit::path_attachment(path.as_ref(), NOFOLLOW),
+    )
 }
 
 fn witness_stat(fd: RawFd, name: Option<&CStr>, flags: i32) -> Result<Metadata, i32> {
@@ -73,6 +83,7 @@ fn witness_stat(fd: RawFd, name: Option<&CStr>, flags: i32) -> Result<Metadata, 
         file_type: stat.st_mode & libc::S_IFMT,
         device: stat.st_dev,
         inode: stat.st_ino,
+        attachment: audit::attachment(fd, name, flags, stat.st_mode & libc::S_IFMT),
     })
 }
 
@@ -107,6 +118,11 @@ impl From<Request<'_>> for RequestRecord {
         let call = match value.call {
             Call::StatAt { name, flags } => CallRecord::StatAt(name.to_owned(), flags),
             Call::Stat => CallRecord::Stat,
+            Call::Scoped(name) => CallRecord::OpenAt(name.to_owned(), SEARCH),
+            #[cfg(target_os = "linux")]
+            Call::Fallback(name) => CallRecord::StatAt(name.to_owned(), 0),
+            #[cfg(target_os = "macos")]
+            Call::Filesystem => CallRecord::Stat,
             Call::OpenAt { name, flags } => CallRecord::OpenAt(name.to_owned(), flags),
         };
         Self {
@@ -125,11 +141,24 @@ enum Observation {
     Rejected,
 }
 
+// fstat and fstatat supply only the common object on Darwin. The raw
+// fstatfs attempt and both words are checked separately in the native audit.
+fn object_stat(value: Metadata) -> Metadata {
+    #[cfg(target_os = "macos")]
+    return Metadata {
+        attachment: NativeAttachment::Object,
+        ..value
+    };
+    #[cfg(target_os = "linux")]
+    value
+}
+
 fn observe(result: &NativeResult) -> Observation {
     match result {
         Ok(Reply::Metadata(stat)) => Observation::Metadata(*stat),
         Ok(Reply::Directory(fd)) => Observation::Directory(fd.as_raw_fd()),
         Err(errno) => Observation::Error(*errno),
+        other => panic!("unexpected logical reply {other:?}"),
     }
 }
 
@@ -149,6 +178,10 @@ impl Attempt {
     }
 
     fn genuine(&self, expected: Observation) {
+        let expected = match expected {
+            Observation::Metadata(m) => Observation::Metadata(object_stat(m)),
+            other => other,
+        };
         assert_eq!(self.native, Some(expected), "{self:?}");
         assert_eq!(self.returned, Some(expected), "{self:?}");
     }
@@ -232,6 +265,28 @@ impl Trace {
         before: impl FnOnce(Request<'_>, &[Attempt]) -> Intervention,
         after: impl FnOnce(&Attempt, usize),
     ) -> NativeResult {
+        // Trace indexes logical operations. The native audit records each
+        // supplemental attempt, including real ENOSYS retries, separately.
+        #[cfg(target_os = "macos")]
+        if matches!(request.call, Call::Filesystem) {
+            assert_eq!(self.attempts.last().unwrap().request.fd, request.fd);
+            return native_dispatch(request);
+        }
+        #[cfg(target_os = "linux")]
+        if let Call::Fallback(name) = request.call {
+            let previous = self.attempts.pop().unwrap();
+            assert_eq!(previous.request, full_request(self.anchor, name).into());
+            assert_eq!(previous.native, Some(Observation::Error(libc::ENOSYS)));
+            assert_eq!(request.fd, self.anchor);
+            let result = native_dispatch(request);
+            let observed = Some(observe(&result));
+            self.attempts.push(Attempt {
+                request: request.into(),
+                native: observed,
+                returned: observed,
+            });
+            return result;
+        }
         let index = self.attempts.len();
         self.attempts.push(Attempt {
             request: request.into(),
@@ -254,7 +309,7 @@ impl Trace {
                     name: replacement,
                     flags,
                 },
-                Call::Stat => panic!("no operand to substitute in {request:?}"),
+                _ => panic!("no operand to substitute in {request:?}"),
             };
         }
         let result = match intervention {
@@ -264,7 +319,7 @@ impl Trace {
                 self.attempts[index].native = Some(observe(&native));
                 match intervention {
                     Intervention::ReplaceMetadata(replacement) => match native.unwrap() {
-                        Reply::Metadata(_) => Ok(Reply::Metadata(replacement)),
+                        Reply::Metadata(_) => Ok(Reply::Metadata(object_stat(replacement))),
                         other => panic!("expected reached metadata, got {other:?}"),
                     },
                     _ => native,
@@ -421,7 +476,7 @@ fn forward(name: &CStr, start: usize, from: Metadata, to: Metadata) -> Step {
     Step::Forward {
         name: component(name, start),
         from,
-        named: to,
+        named: object_stat(to),
         held: to,
     }
 }
@@ -470,7 +525,7 @@ fn original_error(anchor: &File, field: ManifestPathField, operand: &CStr, raw: 
     let mut trace = Trace::new(anchor);
     let outcome = trace.run(anchor, field, operand);
     assert!(
-        matches!(outcome, Outcome::OriginalError { errno } if errno == raw),
+        matches!(outcome, Outcome::OriginalError { errno, .. } if errno == raw),
         "{outcome:?}"
     );
     trace.original(operand, Observation::Error(raw));
@@ -493,7 +548,8 @@ fn reject_operand(bad: &CStr) {
     assert!(matches!(
         outcome,
         Outcome::OriginalError {
-            errno: libc::ENOENT
+            errno: libc::ENOENT,
+            ..
         }
     ));
     assert_eq!(trace.attempts.len(), 1);
@@ -522,6 +578,9 @@ fn field_regular(field: ManifestPathField) {
     let (dir, anchor) = fixture();
     let fd = anchor.as_raw_fd();
     File::create(dir.path().join("program")).unwrap();
+    if !audit::minimum(&anchor, c"./program") {
+        return;
+    }
     let selected = path_stat(dir.path().join("program"));
     assert_eq!(named_stat(dir.path().join("program")), selected);
     let mut trace = Trace::new(&anchor);
@@ -764,7 +823,8 @@ fn typed_discovery_checks_decoded_byte_limit_before_nul_or_variant() {
     assert!(matches!(
         result.outcome,
         Outcome::OriginalError {
-            errno: libc::ENAMETOOLONG
+            errno: libc::ENAMETOOLONG,
+            ..
         }
     ));
     assert_eq!(
@@ -825,7 +885,8 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
     assert!(matches!(
         discovery.outcome,
         Outcome::OriginalError {
-            errno: libc::ENOENT
+            errno: libc::ENOENT,
+            ..
         }
     ));
     assert_eq!(discovery.declaration().spelling(), "./插件.py");
@@ -843,16 +904,17 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
     assert!(debug.contains(&format!("OriginalError {{ errno: {} }}", libc::ENOENT)));
 
     File::create(dir.path().join("插件.py")).unwrap();
-    let discovery = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
-    assert!(matches!(discovery.outcome, Outcome::Regular { .. }));
-    assert!(discovery
-        .to_string()
-        .starts_with("./工房/設定/plugin.kdl: entrypoint ./插件.py: Regular"));
-    for debug in [format!("{discovery:?}"), format!("{discovery:#?}")] {
-        assert!(debug.contains(r#"source_path: "./工房/設定/plugin.kdl""#));
-        assert!(debug.contains(r#"spelling: "./插件.py""#));
+    if audit::minimum(&anchor, c"./插件.py") {
+        let discovery = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
+        assert!(matches!(discovery.outcome, Outcome::Regular { .. }));
+        assert!(discovery
+            .to_string()
+            .starts_with("./工房/設定/plugin.kdl: entrypoint ./插件.py: Regular"));
+        for debug in [format!("{discovery:?}"), format!("{discovery:#?}")] {
+            assert!(debug.contains(r#"source_path: "./工房/設定/plugin.kdl""#));
+            assert!(debug.contains(r#"spelling: "./插件.py""#));
+        }
     }
-
     let declaration = Declaration::entrypoint(label, "./插件.py/.");
     let error = discover_manifest_path(declaration, anchor.as_fd()).unwrap_err();
     assert_eq!(error.reason(), Reason::MalformedSpelling);
@@ -925,6 +987,9 @@ fn discovery_views_bound_source_and_spelling_and_omit_argv_and_steps() {
             discover_manifest_path(Declaration::command(label_path, &command), anchor.as_fd())
                 .unwrap();
         let original = result.declaration();
+        if view != "Lookup" && !audit::minimum(&anchor, &cstr(&spelling)) {
+            continue;
+        }
         assert_eq!(original.source_path().as_os_str().as_bytes(), label);
         assert_eq!(original.spelling(), spelling);
         assert!(std::ptr::eq(
@@ -988,12 +1053,16 @@ fn discovery_views_bound_source_and_spelling_and_omit_argv_and_steps() {
 fn nonregular(anchor: &File, operand: &CStr, expected: Metadata, fields: [ManifestPathField; 2]) {
     let fd = anchor.as_raw_fd();
     let base = held(fd);
+    if !audit::minimum(anchor, operand) {
+        return;
+    }
+    let expected = object_stat(expected);
     for field in fields {
         let mut trace = Trace::new(anchor);
         trace.limit = 1;
         let outcome = trace.run(anchor, field, operand);
         assert!(
-            matches!(outcome, Outcome::Nonregular { initial_selection } if initial_selection == expected)
+            matches!(outcome, Outcome::Nonregular { initial_selection:NativeSelection::Complete(selected) } if selected == expected)
         );
         trace.original(operand, Observation::Metadata(expected));
         assert_eq!(trace.attempts.len(), 1);
@@ -1071,6 +1140,9 @@ fn portable_same_directory_native_names() {
     ] {
         let absolute = dir.path().join(OsStr::from_bytes(name.to_bytes()));
         File::create(&absolute).unwrap();
+        if !audit::minimum(&anchor, operand) {
+            continue;
+        }
         let expected = path_stat(&absolute);
         assert_eq!(named_stat(&absolute), expected);
         let mut trace = Trace::new(&anchor);
@@ -1098,6 +1170,9 @@ fn chronology_fixture() -> (TempDir, File) {
 }
 
 fn chronology(dir: &TempDir, anchor: &File, operand: &CStr) -> usize {
+    if !audit::minimum(anchor, operand) {
+        return 1;
+    }
     let fd = anchor.as_raw_fd();
     let base = path_stat(dir.path());
     let step_path = dir.path().join("step");
@@ -1168,6 +1243,9 @@ fn sibling_fixture() -> (TempDir, File) {
 #[test]
 fn portable_git_sibling() {
     let (dir, anchor) = sibling_fixture();
+    if !audit::minimum(&anchor, c"../shared/plugin.py") {
+        return;
+    }
     let base = held(anchor.as_raw_fd());
     let parent = path_stat(dir.path());
     let shared = named_stat(dir.path().join("shared"));
@@ -1199,6 +1277,9 @@ fn portable_git_sibling() {
 #[test]
 fn portable_explicit_parent_same_identity() {
     let (dir, anchor) = sibling_fixture();
+    if !audit::minimum(&anchor, c"../shared/plugin.py") {
+        return;
+    }
     let fd = anchor.as_raw_fd();
     let base = held(fd);
     let up = path_stat(dir.path());
@@ -1238,7 +1319,10 @@ fn portable_explicit_parent_same_identity() {
     );
     trace.original(operand, Observation::Metadata(expected));
     assert_eq!(trace.attempts.len(), 8);
-    assert_eq!(trace.attempts[3].native, Some(Observation::Metadata(up)));
+    assert_eq!(
+        trace.attempts[3].native,
+        Some(Observation::Metadata(object_stat(up)))
+    );
     let up_fd = trace.attempts[2].opened();
     assert_ne!(up_fd, fd);
     let shared_fd = verify_forward(&trace.attempts[4..7], up_fd, c"shared", shared);
@@ -1262,6 +1346,9 @@ fn link_handoff(
     fs::create_dir(&links).unwrap();
     symlink("../shared", links.join("hop")).unwrap();
     symlink("../shared/plugin.py", links.join("plugin-link.py")).unwrap();
+    if !audit::minimum(&anchor, operand) {
+        return;
+    }
     let reached = path_stat(&links);
     let link = named_stat(links.join(OsStr::from_bytes(name.to_bytes())));
     assert_eq!(link.file_type, libc::S_IFLNK);
@@ -1398,6 +1485,10 @@ fn portable_near_native_relative_limit() {
 #[test]
 fn portable_prepared_cstr_nonutf8_names() {
     let (dir, anchor) = fixture();
+    File::create(dir.path().join("probe")).unwrap();
+    if !audit::minimum(&anchor, c"probe") {
+        return;
+    }
     let raw_dir = c"raw-\xff";
     let raw_file = c"plugin-\xfe.py";
     let name_path = |name: &CStr| dir.path().join(OsStr::from_bytes(name.to_bytes()));
@@ -1649,6 +1740,11 @@ impl Fault {
             error,
             Aux::Io {
                 phase: self.phase,
+                operation: self
+                    .request(trace.anchor, &trace.attempts[..self.index])
+                    .call
+                    .operation(),
+                observed: None,
                 component: self.component.map(|(name, start)| component(name, start)),
                 errno: self.errno,
             }
@@ -1734,6 +1830,9 @@ fn verify_selection(trace: &Trace, operand: &CStr, initial: Metadata, base: Meta
 
 fn forward_io(census: Census, fault: Fault, field: ManifestPathField, operand: &CStr) {
     let (dir, anchor) = forward_fixture();
+    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+        return;
+    }
     let fd = anchor.as_raw_fd();
     let base = held(fd);
     let prior = named_stat(dir.path().join("prior"));
@@ -1838,6 +1937,9 @@ fn portable_later_identical_component_retains_its_range_after_held_stat_failure(
             let second = named_stat(dir.path().join("d/d"));
             let original = named_stat(dir.path().join("d/d/name"));
             let operand = c"./d//./d/name";
+            if !audit::minimum(&anchor, operand) {
+                return;
+            }
             assert_eq!(witness_stat(fd, Some(operand), 0), Ok(original));
             assert_eq!(&operand.to_bytes()[2..3], b"d");
             assert_eq!(&operand.to_bytes()[7..8], b"d");
@@ -1897,6 +1999,9 @@ fn portable_terminal_named_stat_io() {
 
 fn parent_io(census: Census, fault: Fault, field: ManifestPathField) {
     let (dir, anchor) = chronology_fixture();
+    if !audit::minimum(&anchor, c"./step/../selected/plugin.py") {
+        return;
+    }
     let fd = anchor.as_raw_fd();
     let base = path_stat(dir.path());
     let named_step = named_stat(dir.path().join("step"));
@@ -2014,6 +2119,9 @@ fn conflicting_identity(real: Metadata, conflict: Conflict, file_type: libc::mod
 
 fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
     let (dir, anchor) = forward_fixture();
+    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+        return;
+    }
     let fd = anchor.as_raw_fd();
     let base = held(fd);
     let prior_path = dir.path().join("prior");
@@ -2104,7 +2212,7 @@ fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
         error,
         Aux::ForwardDisagreement {
             component: component(c"child", 8),
-            named: compared_named,
+            named: object_stat(compared_named),
             held: compared_held,
         }
     );
@@ -2117,10 +2225,13 @@ fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
         trace.attempts[5].request,
         named_request(prior_fd, ForwardNamedStat, c"child").into()
     );
-    assert_eq!(trace.attempts[5].native, Some(Observation::Metadata(named)));
+    assert_eq!(
+        trace.attempts[5].native,
+        Some(Observation::Metadata(object_stat(named)))
+    );
     assert_eq!(
         trace.attempts[5].returned,
-        Some(Observation::Metadata(compared_named))
+        Some(Observation::Metadata(object_stat(compared_named)))
     );
     assert_eq!(
         trace.attempts[6].request,
@@ -2134,11 +2245,11 @@ fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
     );
     assert_eq!(
         trace.attempts[7].native,
-        Some(Observation::Metadata(real_held))
+        Some(Observation::Metadata(object_stat(real_held)))
     );
     assert_eq!(
         trace.attempts[7].returned,
-        Some(Observation::Metadata(compared_held))
+        Some(Observation::Metadata(object_stat(compared_held)))
     );
     sampled.verify_slots(
         census,
@@ -2152,6 +2263,9 @@ fn forward_disagreement(census: &Census, conflict: ForwardConflict) {
 
 fn terminal_disagreement(census: Census, conflict: Conflict) {
     let (dir, anchor) = forward_fixture();
+    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+        return;
+    }
     let fd = anchor.as_raw_fd();
     let base = held(fd);
     let prior_path = dir.path().join("prior");
@@ -2431,6 +2545,9 @@ fn deep_discovery(census: &Census, depth: usize, check_headroom: bool) {
     let base = held(fd);
     let expected = witness_stat(fixture.leaf.as_raw_fd(), Some(c"plugin.py"), NOFOLLOW).unwrap();
     let operand = cstr(format!("{}plugin.py", "d/".repeat(depth)));
+    if !audit::minimum(&anchor, &operand) {
+        return;
+    }
     assert_eq!(witness_stat(fd, Some(&operand), 0), Ok(expected));
     let baseline = census.inventory();
     let mut peak = 0;
@@ -2652,26 +2769,28 @@ fn search_only_forward(census: &Census) -> bool {
     let expected = named_stat(target.join("plugin.py"));
     let operand = c"./search-only//./plugin.py";
     assert_eq!(witness_stat(fd, Some(operand), 0), Ok(expected));
-    let mut trace = Trace::new(&anchor);
-    let result = trace.run(&anchor, AgentProvider, operand);
-    let parent = regular(
-        result,
-        expected,
-        c"plugin.py",
-        &[forward(c"search-only", 2, base, reached)],
-    );
-    trace.original(operand, Observation::Metadata(expected));
-    assert_eq!(trace.attempts.len(), 6);
-    let child = verify_forward(&trace.attempts[2..5], fd, c"search-only", reached);
-    assert_eq!(parent.as_fd().as_raw_fd(), child);
-    assert_eq!(held(child), reached);
-    verify_terminal(&trace.attempts[5], child, c"plugin.py", expected);
-    drop(parent);
-    assert_eq!(held(fd), base);
-    let confirmed = Case::new(census, &anchor, &anchor, operand.to_str().unwrap()).control();
-    assert_eq!(confirmed.confirmed().original.named, expected);
-    assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
-    drop(confirmed);
+    if audit::minimum(&anchor, operand) {
+        let mut trace = Trace::new(&anchor);
+        let result = trace.run(&anchor, AgentProvider, operand);
+        let parent = regular(
+            result,
+            expected,
+            c"plugin.py",
+            &[forward(c"search-only", 2, base, reached)],
+        );
+        trace.original(operand, Observation::Metadata(expected));
+        assert_eq!(trace.attempts.len(), 6);
+        let child = verify_forward(&trace.attempts[2..5], fd, c"search-only", reached);
+        assert_eq!(parent.as_fd().as_raw_fd(), child);
+        assert_eq!(held(child), reached);
+        verify_terminal(&trace.attempts[5], child, c"plugin.py", expected);
+        drop(parent);
+        assert_eq!(held(fd), base);
+        let confirmed = Case::new(census, &anchor, &anchor, operand.to_str().unwrap()).control();
+        assert_eq!(confirmed.confirmed().original.named, expected);
+        assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
+        drop(confirmed);
+    }
     restriction.restore().unwrap();
     assert_eq!(fs::metadata(&target).unwrap().mode(), saved);
     drop(
@@ -2695,7 +2814,10 @@ fn unreadable_terminal(census: &Census) -> bool {
     let file = File::from(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW).unwrap());
     let saved = file.metadata().unwrap().mode();
     let mut restriction = fixture.restrict(file, 0);
-    let expected = metadata(&restriction.file.metadata().unwrap());
+    let expected = metadata(
+        &restriction.file.metadata().unwrap(),
+        held(restriction.file.as_raw_fd()).attachment,
+    );
     let witness = || {
         assert_eq!(held(fd), base);
         assert_eq!(restriction.file.metadata().unwrap().mode() & 0o7777, 0);
@@ -2719,32 +2841,34 @@ fn unreadable_terminal(census: &Census) -> bool {
     assert_eq!(witness_stat(fd, Some(c"plugin.py"), NOFOLLOW), Ok(expected));
 
     assert_eq!(witness(), denied);
-    let mut trace = Trace::new(&leaf);
-    let outcome = trace.run(&leaf, Command, c"./plugin.py");
-    let parent = regular(outcome, expected, c"plugin.py", &[]);
-    assert_eq!(parent.as_fd().as_raw_fd(), fd);
-    trace.original(c"./plugin.py", Observation::Metadata(expected));
-    assert_eq!(trace.attempts.len(), 3);
-    verify_terminal(&trace.attempts[2], fd, c"plugin.py", expected);
-    drop(parent);
-    assert_eq!(held(fd), base);
-    assert_eq!(witness(), denied);
-    let confirmed = Case::new(census, &leaf, &leaf, "./plugin.py").control();
-    assert_eq!(confirmed.confirmed().original.named, expected);
-    assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
-    for event in &confirmed.events {
-        if let Some(attempt) = &event.attempt {
-            assert!(
-                !matches!(&attempt.request.call, CallRecord::OpenAt(name, _) if name.as_c_str() == c"plugin.py" || name.as_c_str() == c"./plugin.py")
-            );
-            if event.site.operation == Op::TerminalNamedStat {
-                assert_eq!(event.site.name.as_deref(), Some(c"plugin.py"));
-                attempt.genuine(Observation::Metadata(expected));
+    if audit::minimum(&leaf, c"./plugin.py") {
+        let mut trace = Trace::new(&leaf);
+        let outcome = trace.run(&leaf, Command, c"./plugin.py");
+        let parent = regular(outcome, expected, c"plugin.py", &[]);
+        assert_eq!(parent.as_fd().as_raw_fd(), fd);
+        trace.original(c"./plugin.py", Observation::Metadata(expected));
+        assert_eq!(trace.attempts.len(), 3);
+        verify_terminal(&trace.attempts[2], fd, c"plugin.py", expected);
+        drop(parent);
+        assert_eq!(held(fd), base);
+        assert_eq!(witness(), denied);
+        let confirmed = Case::new(census, &leaf, &leaf, "./plugin.py").control();
+        assert_eq!(confirmed.confirmed().original.named, expected);
+        assert!(confirmed.events.iter().all(|e| e.site.side != Recovery));
+        for event in &confirmed.events {
+            if let Some(attempt) = &event.attempt {
+                assert!(
+                    !matches!(&attempt.request.call, CallRecord::OpenAt(name, _) if name.as_c_str() == c"plugin.py" || name.as_c_str() == c"./plugin.py")
+                );
+                if event.site.operation == Op::TerminalNamedStat {
+                    assert_eq!(event.site.name.as_deref(), Some(c"plugin.py"));
+                    attempt.genuine(Observation::Metadata(expected));
+                }
             }
         }
+        drop(confirmed);
+        assert_eq!(witness(), denied);
     }
-    drop(confirmed);
-    assert_eq!(witness(), denied);
     restriction.restore().unwrap();
     assert_eq!(restriction.file.metadata().unwrap().mode(), saved);
     drop(open_at(fd, c"plugin.py", libc::O_RDONLY | libc::O_NOFOLLOW).unwrap());
@@ -2838,6 +2962,7 @@ const LIMIT: usize = 65_536;
 
 #[derive(Debug)]
 struct Event {
+    unsupported: Option<i32>,
     site: Site,
     attempt: Option<Attempt>,
     comparison: bool,
@@ -2846,8 +2971,19 @@ impl Event {
     // Independent count of attempted operations, acquisition reserves and
     // comparison events. Entry comparisons are recorded after their stat.
     fn units(&self) -> usize {
-        1 + usize::from(
-            matches!(&self.attempt, Some(a) if matches!(a.request.call, CallRecord::OpenAt(..))),
+        self.extra()
+            + 1
+            + usize::from(
+                matches!(&self.attempt, Some(a) if matches!(a.request.call, CallRecord::OpenAt(..))),
+            )
+    }
+    fn extra(&self) -> usize {
+        if self.unsupported.is_some() {
+            return 2;
+        }
+        usize::from(
+            cfg!(target_os = "macos")
+                && matches!(&self.attempt, Some(a) if a.request.call==CallRecord::Stat && matches!(a.returned,Some(Observation::Metadata(_)))),
         )
     }
     fn matches(&self, stage: ValidationStage, side: ValidationSide, op: Op) -> bool {
@@ -2876,6 +3012,7 @@ enum Change {
 
 #[derive(Default, Clone, Copy)]
 struct Script {
+    force_scoped: bool,
     reads: Reads,
     change: Option<(usize, Change)>,
     blocked_open: Option<(ValidationStage, ValidationSide, usize)>,
@@ -2884,6 +3021,7 @@ struct Script {
 // Retain every real acquisition until EBADF is witnessed, even if its raw
 // number is reused in a subsequent traversal. Sample before each new open.
 struct Monitor<'a> {
+    unsupported: Cell<Option<i32>>,
     census: &'a Census,
     baseline: Inventory,
     active: RefCell<Inventory>,
@@ -2907,6 +3045,7 @@ impl<'a> Monitor<'a> {
             census,
             script,
             baseline: census.inventory(),
+            unsupported: Cell::default(),
             active: RefCell::default(),
             peak: Cell::default(),
             acquired: Cell::default(),
@@ -2993,6 +3132,7 @@ impl<'a> Monitor<'a> {
         let mut events = self.events.borrow_mut();
         assert!(events.len() < LIMIT);
         events.push(Event {
+            unsupported: self.unsupported.take(),
             site: site.clone(),
             attempt,
             comparison,
@@ -3003,6 +3143,12 @@ impl<'a> Monitor<'a> {
 impl Observations for Monitor<'_> {
     fn dispatch(&self, site: &Site, request: Request<'_>) -> NativeResult {
         self.reap();
+        #[cfg(target_os = "macos")]
+        if matches!(request.call, Call::Filesystem) {
+            let events = self.events.borrow();
+            assert_eq!(events.last().unwrap().attempt().request.fd, request.fd);
+            return native_dispatch(request);
+        }
         let current = held(request.fd);
         let name = site.name.as_deref();
         match request.call {
@@ -3036,6 +3182,14 @@ impl Observations for Monitor<'_> {
                 assert_eq!(self.active.borrow()[&request.fd], current);
             },
             Call::Stat => {},
+            Call::Scoped(n) => {
+                assert_eq!((site.side, site.operation), (Rooted, Op::ForwardSearchOpen));
+                assert_eq!(Some(n), name);
+            },
+            #[cfg(target_os = "macos")]
+            Call::Filesystem => unreachable!(),
+            #[cfg(target_os = "linux")]
+            Call::Fallback(_) => panic!("unexpected fallback {request:?}"),
         }
         if matches!(site.operation, Op::ForwardSearchOpen) {
             let events = self.events.borrow();
@@ -3052,7 +3206,10 @@ impl Observations for Monitor<'_> {
                 named.request.call,
                 CallRecord::StatAt(name.unwrap().to_owned(), NOFOLLOW)
             );
-            assert_eq!(named.returned, site.named.map(Observation::Metadata));
+            assert_eq!(
+                named.returned,
+                site.named.map(object_stat).map(Observation::Metadata)
+            );
             if site.side == Recovery {
                 assert_eq!(self.closed.get(), self.transfers.get());
                 assert_eq!(previous.site.operation, Op::EntryNamedStat);
@@ -3063,7 +3220,18 @@ impl Observations for Monitor<'_> {
         let result = if let Some(Change::Fail(raw)) = change {
             Err(raw)
         } else {
-            let reply = native_dispatch(request);
+            let reply = if self.script.force_scoped && matches!(request.call, Call::Scoped(_)) {
+                Err(libc::ENOSYS)
+            } else {
+                native_dispatch(request)
+            };
+            if matches!(request.call, Call::Scoped(_))
+                && let Err(raw) = reply
+                && super::paths::native::unsupported(raw)
+            {
+                assert_eq!(self.unsupported.replace(Some(raw)), None);
+                return Err(raw);
+            }
             native = Some(observe(&reply));
             if let Ok(Reply::Directory(fd)) = &reply {
                 self.acquired(fd.as_raw_fd());
@@ -3071,7 +3239,7 @@ impl Observations for Monitor<'_> {
             if let Ok(Reply::Metadata(m)) = &reply
                 && request.call == Call::Stat
             {
-                assert_eq!(*m, current);
+                assert_eq!(m.object(), current.object());
             }
             if let Some(Change::Replace(tuple)) = change {
                 assert!(matches!(reply,Ok(Reply::Metadata(m)) if m!=tuple));
@@ -3254,6 +3422,13 @@ impl Run<'_> {
             .unwrap_or_else(|| panic!("missing {stage:?} {op:?} at {position}"))
     }
 
+    fn logical_cost(&self, end: usize) -> usize {
+        self.events[..end]
+            .iter()
+            .map(|e| e.units() - e.extra())
+            .sum()
+    }
+
     fn cost(&self, end: usize) -> usize {
         self.events[..end].iter().map(Event::units).sum()
     }
@@ -3275,6 +3450,7 @@ impl<'a> Case<'a> {
             reads: self.reads,
             change,
             blocked_open: None,
+            force_scoped: false,
         };
         self.scripted(limit, script)
     }
@@ -3334,7 +3510,7 @@ impl<'a> Case<'a> {
             if let Some(Observation::Metadata(tuple)) = events[0].attempt().returned {
                 assert_eq!(result.initial_selection, Some(tuple));
                 assert_eq!(
-                    witness_stat(self.base.as_raw_fd(), Some(&full), 0),
+                    witness_stat(self.base.as_raw_fd(), Some(&full), 0).map(object_stat),
                     Ok(tuple)
                 );
             } else {
@@ -3518,6 +3694,9 @@ fn assert_original_walk(
 fn confirmation_native_layouts() {
     isolated("confirmation_native_layouts", |census| {
         let tree = Layout::new();
+        if !audit::minimum(&tree.tools, c"./plugin.py") {
+            return;
+        }
         let repo = &tree.repo;
         let tools = &tree.tools;
         let direct = Case::new(&census, repo, repo, DIRECT).control();
@@ -3715,6 +3894,7 @@ fn check_prefix(actual: &[Event], control: &[Event]) {
     for (a, b) in actual.iter().zip(control) {
         check_evidence(&a.site, &b.site);
         assert_eq!(a.comparison, b.comparison);
+        assert_eq!(a.unsupported, b.unsupported);
         assert_eq!(a.attempt, b.attempt);
     }
 }
@@ -3774,8 +3954,20 @@ fn check_original(run: &Run<'_>, steps: &[Step], checks: &[OriginalCheck]) {
         assert_eq!(site.name.as_deref(), Some(pos.component.as_c_str()));
         assert_eq!(site.original, Some(pos));
         assert_eq!(site.related, Some(other));
-        assert_eq!(site.from, Some(from));
-        assert_eq!((site.expected, site.observed), (Some(to), Some(to)));
+        assert_eq!(
+            site.from,
+            Some(if kind.is_some() {
+                object_stat(from)
+            } else {
+                from
+            })
+        );
+        let observed = if op == Op::ForwardNamedStat {
+            object_stat(to)
+        } else {
+            to
+        };
+        assert_eq!((site.expected, site.observed), (Some(to), Some(observed)));
         assert_eq!(
             site.original_held,
             (op == Op::ForwardNamedStat).then_some(to)
@@ -3930,7 +4122,7 @@ fn stationary(
     assert_eq!(witness_stat(fd, Some(c"plugin.py"), NOFOLLOW), Ok(selected));
     drop(parent);
     case.census.restored(&baseline, &[fd]);
-    assert_eq!(run.cost(run.events.len()), units);
+    assert_eq!(run.logical_cost(run.events.len()), units);
     if sweep {
         sweep_cutoffs(&run, |limit| case.run(limit, None));
     }
@@ -3939,6 +4131,9 @@ fn stationary(
 fn repeated_routes(census: &Census, sweep: bool) {
     use OriginalCheck::*;
     let (dir, anchor) = forward_fixture();
+    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+        return;
+    }
     let base = held(anchor.as_raw_fd());
     let prior = path_stat(dir.path().join("prior"));
     stationary(
@@ -4025,9 +4220,19 @@ fn changed_repeat(
     let control = case.control();
     let at = control.original_attempt(Initial, op, current.index);
     let target = &control.events[at];
-    let Some(Observation::Metadata(expected)) = target.attempt().native else {
+    let Some(Observation::Metadata(raw)) = target.attempt().native else {
         panic!()
     };
+    let original = match &control.outcome {
+        Verdict::Confirmed(p) => &p.original,
+        Verdict::Outside { original, .. } => original.as_ref(),
+        _ => panic!(),
+    };
+    let expected = match &original.steps[current.index] {
+        Step::Forward { held, .. } => *held,
+        Step::Parent { to, .. } => *to,
+    };
+    assert_eq!(raw, object_stat(expected));
     let blocked = if op == Op::ParentHeldStat {
         current.index + 1
     } else {
@@ -4053,7 +4258,10 @@ fn changed_repeat(
     let attempt = run.events[at].attempt();
     check_evidence(&run.events[at].site, &target.site);
     assert_eq!(attempt.request, target.attempt().request);
-    assert_eq!(attempt.native, Some(Observation::Metadata(expected)));
+    assert_eq!(
+        attempt.native,
+        Some(Observation::Metadata(object_stat(expected)))
+    );
     assert_eq!(attempt.returned, Some(Observation::Metadata(replacement)));
     let comparison = &run.events[at + 1];
     assert!(comparison.comparison && comparison.matches(Initial, Original, op));
@@ -4074,7 +4282,7 @@ fn changed_repeat(
     );
     if sweep {
         let cost = if op == Op::ForwardNamedStat { 11 } else { 22 };
-        assert_eq!(run.cost(run.events.len()), cost);
+        assert_eq!(run.logical_cost(run.events.len()), cost);
         sweep_cutoffs(&run, |limit| case.run(limit, change));
     }
 }
@@ -4155,7 +4363,7 @@ fn terminal_repeat(census: &Census, sweep: bool) {
     );
     for i in [0, 7] {
         let a = events[i].attempt();
-        assert_eq!(a.native, Some(Observation::Metadata(prior)));
+        assert_eq!(a.native, Some(Observation::Metadata(object_stat(prior))));
         assert_eq!(a.returned, Some(Observation::Metadata(selection)));
     }
     for (i, tuple) in [(1, base), (2, prior), (4, prior), (6, base)] {
@@ -4175,8 +4383,8 @@ fn terminal_repeat(census: &Census, sweep: bool) {
     assert_eq!(d.related, Some(original_position(0, c"prior", 0)));
     assert_eq!((d.from, d.original_held), (Some(base), Some(prior)));
     assert_eq!((d.expected, d.observed), (Some(prior), Some(selection)));
-    assert_eq!(control.cost(8), 10);
-    assert_eq!(control.cost(9), 11);
+    assert_eq!(control.logical_cost(8), 10);
+    assert_eq!(control.logical_cost(9), 11);
     if sweep {
         sweep_cutoffs(&control, run);
     }
@@ -4186,6 +4394,9 @@ fn repeat_conflicts(census: &Census, sweep: bool) {
     // Open every fixture before recording the control's raw descriptor numbers.
     let tree = Layout::new();
     let (dir, anchor) = forward_fixture();
+    if !audit::minimum(&anchor, c"./prior/plugin.py") {
+        return;
+    }
     let prior = path_stat(dir.path().join("prior"));
     let case = Case::new(census, &anchor, &anchor, REPEAT_NAME);
     let run = case.control();
@@ -4230,7 +4441,7 @@ fn repeat_conflicts(census: &Census, sweep: bool) {
         assert_eq!(position(&d), Some(if pos == 3 { 15..24 } else { 9..14 }));
         assert_eq!(d.related, None);
         if sweep && op == Op::ForwardSearchOpen {
-            assert_eq!(run.cost(at), 12);
+            assert_eq!(run.logical_cost(at), 12);
             check_cutoffs(&case, Some((at, Change::Fail(raw))), Some((why, Some(raw))));
         }
     }
@@ -4242,7 +4453,14 @@ fn repeat_conflicts(census: &Census, sweep: bool) {
         let at = run.original_attempt(stage, op, 2);
         let d = case.fault(&run, at, Change::Replace(spare), Stop::Changed);
         assert_eq!(position(&d), Some(9..14));
-        assert_eq!(d.expected, Some(prior));
+        assert_eq!(
+            d.expected,
+            Some(if stage == Initial {
+                object_stat(prior)
+            } else {
+                prior
+            })
+        );
     }
     let branch = Case::new(census, &tree.selected, &tree.branch, REPEAT_PARENT);
     changed_repeat(
@@ -4264,7 +4482,7 @@ fn repeat_conflicts(census: &Census, sweep: bool) {
         assert_eq!(position(&d), Some(range));
         if sweep {
             assert_eq!(
-                control.cost(at),
+                control.logical_cost(at),
                 match op {
                     Op::ParentHeldStat => 20,
                     Op::ForwardNamedStat => 22,
@@ -4373,6 +4591,9 @@ fn check_ascent(run: &Run<'_>, overlaps: &[(usize, usize)]) {
 
 fn repeat_ancestry(census: &Census, sweep: bool) {
     let tree = Layout::new();
+    if !audit::minimum(&tree.tools, c"./plugin.py") {
+        return;
+    }
     let tools = tree.stat("branch/tools");
     let branch = tree.stat("branch");
     let spare = tree.stat("spare");
@@ -4388,7 +4609,7 @@ fn repeat_ancestry(census: &Census, sweep: bool) {
     check_prefix(&conflict.events[..at], &run.events);
     let a = conflict.events[at].attempt();
     assert_eq!(a.request, run.events[at].attempt().request);
-    assert_eq!(a.native, Some(Observation::Metadata(branch)));
+    assert_eq!(a.native, Some(Observation::Metadata(object_stat(branch))));
     assert_eq!(a.returned, Some(Observation::Metadata(tools)));
     assert!(conflict.events[at + 1].comparison);
     check_evidence(d, &conflict.events[at + 1].site);
@@ -4404,7 +4625,7 @@ fn repeat_ancestry(census: &Census, sweep: bool) {
         (Some(tools), Some(branch), Some(tools))
     );
     if sweep {
-        assert_eq!(conflict.cost(conflict.events.len()), 33);
+        assert_eq!(conflict.logical_cost(conflict.events.len()), 33);
         sweep_cutoffs(&conflict, |limit| case.run(limit, change));
     }
 
@@ -4564,12 +4785,22 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
         );
         assert_eq!(s.name.as_deref(), Some(c"nested"));
         assert_eq!(s.original, Some(pos));
-        assert_eq!((s.named, s.original_held), (Some(nested), Some(nested)));
+        assert_eq!(
+            (s.named, s.original_held),
+            (
+                Some(if offset < 2 {
+                    nested
+                } else {
+                    object_stat(nested)
+                }),
+                Some(nested)
+            )
+        );
         if offset < 2 {
             assert_eq!((s.comparison, s.related.as_ref()), (None, None));
             assert_eq!(s.expected, Some(nested));
             // The prepaid event belongs to the stat itself.
-            assert_eq!(s.observed, (offset == 1).then_some(nested));
+            assert_eq!(s.observed, (offset == 1).then_some(object_stat(nested)));
         } else {
             assert_eq!(
                 (s.comparison, s.related.as_ref()),
@@ -4597,10 +4828,10 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
         run.index(Initial, Recovery, Op::ForwardSearchOpen, Some(c"nested")),
         at + 6
     );
-    assert_eq!(run.cost(at), 54);
+    assert_eq!(run.logical_cost(at), 54);
     // Through root stat 31, ascent 10, recovery 35, three joins, rooted
     // prefix and endpoint 31, closing original/root/replay 24 + 2 + 31.
-    assert_eq!(run.cost(run.events.len()), 167);
+    assert_eq!(run.logical_cost(run.events.len()), 167);
     assert_eq!(run.peak, 3);
     let failure = Some((at, Change::Fail(libc::ENOENT)));
     let failed = case.run(LIMIT, failure);
@@ -4619,8 +4850,8 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
         (d.expected, d.named, d.original_held, d.observed),
         (Some(nested), Some(nested), Some(nested), None)
     );
-    assert_eq!(failed.cost(failed.events.len()), 56);
-    let short = case.run(56, None);
+    assert_eq!(failed.logical_cost(failed.events.len()), 56);
+    let short = case.run(failed.cost(failed.events.len()), None);
     let d = short.stop(Stop::Exhausted, None);
     assert_eq!(d.original, Some(later));
     assert_eq!(short.events.len(), at + 2);
@@ -4670,6 +4901,7 @@ impl Case<'_> {
             LIMIT,
             Script {
                 reads: self.reads,
+                force_scoped: false,
                 change: Some((index, change)),
                 blocked_open: mask.then_some((
                     target.site.stage,
@@ -4707,9 +4939,14 @@ impl Case<'_> {
                 let attempt = event.attempt();
                 assert_eq!(attempt.native, target.attempt().returned);
                 assert_eq!(attempt.returned, Some(Observation::Metadata(m)));
+                assert_eq!(d.observed.unwrap().object(), m.object());
+                #[cfg(target_os = "linux")]
                 assert_eq!(d.observed, Some(m));
                 if let Some(expected) = d.expected {
-                    assert_eq!(attempt.native, Some(Observation::Metadata(expected)));
+                    assert_eq!(
+                        attempt.native,
+                        Some(Observation::Metadata(object_stat(expected)))
+                    );
                 }
             },
             Change::Fail(e) => {
@@ -4868,7 +5105,14 @@ fn local_contrasts(census: &Census, tree: &Layout) {
                     Stop::LostBinding
                 };
                 let d = case.fault(&control, open, Change::Fail(raw), reason);
-                assert_eq!(d.named, Some(tuple));
+                assert_eq!(
+                    d.named,
+                    Some(if side == Original {
+                        object_stat(tuple)
+                    } else {
+                        tuple
+                    })
+                );
                 assert_eq!(position(&d), Some(range.clone()));
             }
             let held = open + 1;
@@ -4879,7 +5123,14 @@ fn local_contrasts(census: &Census, tree: &Layout) {
                 Change::Replace(conflicting_identity(tuple, Conflict::Device, 0)),
                 Stop::Changed,
             );
-            assert_eq!(d.named, Some(tuple));
+            assert_eq!(
+                d.named,
+                Some(if side == Original {
+                    object_stat(tuple)
+                } else {
+                    tuple
+                })
+            );
             assert_eq!(position(&d), Some(range));
             let terminal = control.index(stage, side, Op::TerminalNamedStat, Some(c"plugin.py"));
             let t = &control.events[terminal];
@@ -5017,7 +5268,7 @@ fn parent_contrasts(census: &Census, t: &Layout) {
         });
         assert_eq!(
             run.events[i].attempt().native,
-            Some(Observation::Metadata(genuine))
+            Some(Observation::Metadata(object_stat(genuine)))
         );
         assert_eq!(
             run.events[i].attempt().returned,
@@ -5039,11 +5290,11 @@ fn parent_contrasts(census: &Census, t: &Layout) {
             assert_eq!(previous.site.name.as_deref(), Some(c"tools"));
             assert_eq!(
                 run.events[i + 2].attempt().native,
-                Some(Observation::Metadata(t.stat("")))
+                Some(Observation::Metadata(object_stat(t.stat(""))))
             );
             assert_eq!(
                 run.events[i + 5].attempt().native,
-                Some(Observation::Metadata(genuine))
+                Some(Observation::Metadata(object_stat(genuine)))
             );
         } else {
             assert_eq!(d.side, Recovery);
@@ -5071,7 +5322,7 @@ fn recovery_entry_parent(case: &Case<'_>, run: &Run<'_>, t: &Layout) {
     assert!(agreement.comparison);
     assert_eq!(agreement.site.comparison, Some(Join::EntryParent));
     assert_eq!(position(&agreement.site), Some(0..2));
-    assert_eq!(agreement.site.named, Some(nested));
+    assert_eq!(agreement.site.named, Some(object_stat(nested)));
     assert_eq!(agreement.site.expected, Some(team));
     assert_eq!(agreement.site.observed, Some(team));
     assert_eq!(
@@ -5231,6 +5482,9 @@ fn recovery_contrasts(census: &Census, t: &Layout) {
 fn confirmation_closing_observations() {
     isolated("confirmation_closing_observations", |census| {
         let tree = Layout::new();
+        if !audit::minimum(&tree.tools, c"./plugin.py") {
+            return;
+        }
         local_contrasts(&census, &tree);
         parent_contrasts(&census, &tree);
         recovery_contrasts(&census, &tree);
@@ -5304,6 +5558,21 @@ fn sweep_cutoffs<'a>(control: &Run<'_>, run_at: impl Fn(usize) -> Run<'a>) {
         for allowance in control.cost(i)..control.cost(i + count) {
             let run = run_at(allowance);
             let d = run.stop(Stop::Exhausted, None);
+            if let Some(raw) = event.unsupported {
+                if allowance >= control.cost(i) + 2 {
+                    assert_eq!(d.native, Some(NativeOperation::OpenAt));
+                    assert_eq!(d.scoped.last().unwrap().errno, Some(raw));
+                } else {
+                    assert_eq!(d.native, Some(NativeOperation::ScopedOpen));
+                }
+            }
+            if event.extra() == 1 && allowance == control.cost(i) + 1 {
+                assert_eq!(run.events.len(), i + 1);
+                assert_eq!(d.native, Some(NativeOperation::Fstatfs));
+                check_prefix(&run.events, &control.events);
+                check_site(d, &event.site);
+                continue;
+            }
             assert_eq!(run.events.len(), i, "allowance {allowance} at {d}");
             check_prefix(&run.events, &control.events);
             check_evidence(d, &event.site);
@@ -5316,6 +5585,9 @@ fn sweep_cutoffs<'a>(control: &Run<'_>, run_at: impl Fn(usize) -> Run<'a>) {
 fn confirmation_resource_bounds() {
     isolated("confirmation_resource_bounds", |census| {
         let tree = Layout::new();
+        if !audit::minimum(&tree.tools, c"./plugin.py") {
+            return;
+        }
         let baseline = census.inventory();
         let four: Vec<_> = (0..4)
             .map(|_| File::open(tree.dir.path()).unwrap())
@@ -5324,6 +5596,23 @@ fn confirmation_resource_bounds() {
         drop(four);
         census.restored(&baseline, &[]);
         let case = tree.team(&census, POPPED);
+        let forced = |limit| {
+            case.scripted(
+                limit,
+                Script {
+                    force_scoped: true,
+                    reads: case.reads,
+                    ..Script::default()
+                },
+            )
+        };
+        let fallback = forced(LIMIT);
+        assert!(fallback
+            .confirmed()
+            .scoped
+            .iter()
+            .any(|s| s.errno == Some(libc::ENOSYS)));
+        sweep_cutoffs(&fallback, forced);
         let run = case.control();
         assert_eq!(run.peak, 3);
         let index = |op, name| run.index(Initial, Recovery, op, name);
@@ -5507,7 +5796,7 @@ fn unreadable_ancestor(census: &Census) -> bool {
         )
     };
     let denied = read_denied(readable());
-    if denied {
+    if denied && audit::minimum(&base, c"./plugin.py") {
         let candidate = Case::new(census, &base, &git, "./plugin.py").control();
         let d = candidate.stop(Stop::Native, Some(libc::EACCES));
         assert_eq!(
@@ -5550,6 +5839,9 @@ fn confirmation_views_bound_source_and_spelling_and_omit_argv_and_routes() {
         args: vec![format!("PrivateArgv{}", "a".repeat(7000))],
     };
     let decl = Declaration::command(source, &command);
+    if !audit::minimum(&base, &cstr(&spelling)) {
+        return;
+    }
     let result = validate_manifest_path(decl, base.as_fd(), root.as_fd()).unwrap();
     assert_eq!(
         result.declaration.source_path().as_os_str().as_bytes(),
@@ -5621,4 +5913,191 @@ fn confirmation_views_bound_source_and_spelling_and_omit_argv_and_routes() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn attachment_comparisons() {
+    use MountIdKind::*;
+    use NativeAttachment::*;
+    let with = |attachment| Metadata {
+        file_type: libc::S_IFDIR,
+        device: 1,
+        inode: 2,
+        attachment,
+    };
+    for (kind, other) in [(Ordinary, Unique), (Unique, Ordinary)] {
+        let expected = with(Mount { kind, id: 19 });
+        assert_eq!(expected.agrees(expected), Ok(true));
+        for delta in [0, 1, 1_u64 << 40] {
+            let id = 19 ^ delta;
+            let changed = with(Mount { kind, id });
+            assert_eq!(
+                expected.agrees(changed),
+                Ok(delta == 0),
+                "{expected:?} {changed:?}"
+            );
+            let mixed = with(Mount { kind: other, id });
+            assert_eq!(
+                expected.agrees(mixed),
+                Err(EvidenceGap::Incomparable),
+                "{expected:?} {mixed:?}"
+            );
+        }
+    }
+    let expected = with(Filesystem([-3, 7]));
+    for words in [[-3, 7], [-4, 7], [-3, 6]] {
+        assert_eq!(
+            expected.agrees(with(Filesystem(words))),
+            Ok(words == [-3, 7])
+        );
+    }
+}
+
+#[test]
+fn native_attachment_controls() {
+    audit::suite(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires native Linux mount evidence"]
+fn strict_linux_attachment() {
+    audit::suite(true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires native APFS"]
+fn strict_darwin_apfs_attachment() {
+    audit::suite(true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_scoped_enotsup() {
+    audit::suite(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_fallback_cutoffs() {
+    #[derive(Default)]
+    struct Fallback(RefCell<Vec<RequestRecord>>);
+    impl Observations for Fallback {
+        fn dispatch(&self, site: &Site, r: Request<'_>) -> NativeResult {
+            assert_eq!(site.operation, Op::WholeStat);
+            self.0.borrow_mut().push(r.into());
+            match r.call {
+                Call::StatAt { flags: 0, .. } => Err(libc::ENOSYS),
+                Call::Fallback(_) => native_dispatch(r),
+                _ => panic!("{r:?}"),
+            }
+        }
+    }
+    let (dir, base) = fixture();
+    File::create(dir.path().join("name")).unwrap();
+    for limit in 0..=2 {
+        let log = Fallback::default();
+        let d = Declaration::entrypoint(Path::new(LABEL), "./name");
+        let result = validate_with(d, base.as_fd(), base.as_fd(), limit, &log).unwrap();
+        let Verdict::Insufficient(stop) = result.outcome else {
+            panic!("{result}")
+        };
+        assert_eq!(stop.statx_errno, (limit > 0).then_some(libc::ENOSYS));
+        assert_eq!(
+            stop.reason,
+            if limit == 2 {
+                Stop::Evidence(EvidenceGap::StatxUnavailable {
+                    errno: libc::ENOSYS,
+                })
+            } else {
+                Stop::Exhausted
+            }
+        );
+        assert_eq!(result.initial_selection.is_some(), limit == 2);
+        assert_eq!(
+            log.0.into_inner(),
+            vec![RequestRecord::from(full_request(base.as_raw_fd(), c"./name")); limit]
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attachment_changes_on_directory_relations() {
+    isolated("attachment_changes_on_directory_relations", |census| {
+        let tree = Layout::new();
+        if !audit::minimum(&tree.tools, c"plugin.py") {
+            return;
+        }
+        let flip = |m: Metadata| {
+            let NativeAttachment::Mount { kind, id } = m.attachment else {
+                panic!()
+            };
+            Metadata {
+                attachment: NativeAttachment::Mount { kind, id: id ^ 1 },
+                ..m
+            }
+        };
+        let (dir, base) = forward_fixture();
+        changed_repeat(
+            &Case::new(&census, &base, &base, REPEAT_NAME),
+            Op::ForwardNamedStat,
+            original_position(2, c"prior", 9),
+            original_position(0, c"prior", 0),
+            flip(path_stat(dir.path().join("prior"))),
+            false,
+        );
+        changed_repeat(
+            &Case::new(&census, &tree.selected, &tree.branch, REPEAT_PARENT),
+            Op::ParentHeldStat,
+            original_position(4, c"..", 19),
+            original_position(0, c"..", 0),
+            flip(tree.stat("branch")),
+            false,
+        );
+        let detour = Case::new(&census, &tree.tools, &tree.repo, DETOUR);
+        let history = detour.control();
+        for stage in [Initial, Closing] {
+            let i = history.original_attempt(stage, Op::ForwardHeldStat, 0);
+            let d = detour.fault(
+                &history,
+                i,
+                Change::Replace(flip(tree.stat("repo/tools/detour"))),
+                Stop::Changed,
+            );
+            assert_eq!(position(&d), Some(0..6));
+        }
+        let case = tree.team(&census, POPPED);
+        let history = case.control();
+        for witness in [true, false] {
+            let i = history
+                .events
+                .iter()
+                .position(|e| {
+                    e.matches(Initial, Recovery, Op::ParentHeldStat)
+                        && e.site.ancestry_witness == witness
+                })
+                .unwrap();
+            let run = case.run(
+                LIMIT,
+                Some((i, Change::Replace(flip(tree.stat("repo/team"))))),
+            );
+            let d = run.stop(Stop::Changed, None);
+            assert_eq!(
+                (d.operation, d.ancestry_witness, d.expected),
+                (Op::ParentHeldStat, witness, Some(tree.stat("repo/team")))
+            );
+        }
+        let sibling = history.index(Initial, Recovery, Op::EntryNamedStat, Some(c"tools"));
+        // This unrelated name denotes the same directory as the earlier
+        // child in the controlled observation. Its mount must be checked
+        // before consulting that child's recorded '..' occurrences.
+        let nested = tree.stat("repo/team/nested");
+        let run = case.run(LIMIT, Some((sibling, Change::Replace(flip(nested)))));
+        let d = run.stop(Stop::Changed, None);
+        assert_eq!(run.events.len(), sibling + 1);
+        assert_eq!(d.name.as_deref(), Some(c"tools"));
+        assert_eq!((d.expected, d.observed), (Some(nested), Some(flip(nested))));
+    });
 }
