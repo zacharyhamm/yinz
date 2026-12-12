@@ -485,9 +485,11 @@ fn standalone(faults: &[rv::Fault], unwind: bool) {
             )
         };
         if unwind {
-            let prior = task
-                .owner
-                .wait(|r| r.first.is_some() && !r.checked.is_empty());
+            // Both records can precede the host reply. Wait for the job to finish
+            // so cancellation during unwind cannot interrupt the guest before Exit.
+            let prior = task.owner.wait(|r| {
+                r.first.is_some() && !r.checked.is_empty() && r.marked(r.id("worker:task"), "idle")
+            });
             let worker = prior.id("worker:task");
             assert_eq!(prior.joined(worker), None);
             let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
