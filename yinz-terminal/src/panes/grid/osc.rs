@@ -24,28 +24,7 @@ impl Grid {
         }
 
         match params[0] {
-            b"7501" => {
-                use yinz_host_protocol::program_status::{
-                    parse, query_reply, ProgramStatusMessage,
-                };
-                match parse(params, bell_terminated) {
-                    Some(ProgramStatusMessage::Query) => self
-                        .pending_messages_to_pty
-                        .push(query_reply(bell_terminated)),
-                    Some(message) => {
-                        // Repeated sets also update retained-record ordering.
-                        let is_set = matches!(message, ProgramStatusMessage::Set(_));
-                        let applicable_changed =
-                            self.applicable_program_status.apply(message.clone(), 0);
-                        let changed = self.program_status.apply(message, 0);
-                        if is_set || changed || applicable_changed {
-                            self.advance_program_status_revision();
-                        }
-                        self.should_render = true;
-                    },
-                    None => {},
-                }
-            },
+            b"7501" => self.osc_program_status(params, bell_terminated),
             // Set window title.
             b"0" | b"2" => {
                 if params.len() >= 2 {
@@ -110,81 +89,13 @@ impl Grid {
             }),
 
             // Get/set Foreground (b"10") or background (b"11") colors
-            b"10" | b"11" => {
-                if params.len() >= 2
-                    && let Some(mut dynamic_code) = parse_number(params[0])
-                {
-                    for param in &params[1..] {
-                        if param == b"?" {
-                            // Answer locally: the application's override, then
-                            // the pane default (`yinz action set-pane-color`),
-                            // then the server baseline. Shared applications must
-                            // not see whichever viewer was active last; see
-                            // docs/TERMINAL_COLORS.md.
-                            let rgb = match dynamic_code {
-                                10 => self.application_foreground(),
-                                11 => self.application_background(),
-                                _ => {
-                                    dynamic_code += 1;
-                                    continue;
-                                },
-                            };
-                            self.observe_agent_terminal_color(dynamic_code, rgb);
-                            let reply = format!(
-                                "\u{1b}]{};{}{}",
-                                dynamic_code,
-                                osc_color_reply_body(rgb),
-                                terminator
-                            );
-                            self.pending_messages_to_pty.push(reply.as_bytes().to_vec());
-                        } else {
-                            // Set: parse color and store as pane
-                            // default. Only literal RGB is stored;
-                            // palette-indexed / named variants (or
-                            // a parse failure) are silently dropped
-                            // to keep the pane-default fields
-                            // narrow.
-                            if let Some(rgb) = xparse_color(param).and_then(rgb_of_ansi_code) {
-                                if dynamic_code == 10 {
-                                    self.application_fg = Some(rgb);
-                                } else if dynamic_code == 11 {
-                                    self.application_bg = Some(rgb);
-                                }
-                                self.output_buffer.update_all_lines();
-                            }
-                        }
-                        dynamic_code += 1;
-                    }
-                }
-            },
+            b"10" | b"11" => self.osc_dynamic_colors(params, terminator),
 
             b"12" => {
                 // get/set cursor color currently unimplemented
             },
 
-            b"133" | b"633" => {
-                if params.get(1) == Some(&b"A".as_slice()) {
-                    let changed = self.program_status.drop_transient();
-                    let applicable_changed = self.applicable_program_status.clear_all();
-                    if changed || applicable_changed {
-                        self.advance_program_status_revision();
-                    }
-                }
-                let marker = params.get(1).and_then(|subcommand| match *subcommand {
-                    b"A" => Some(Osc133MarkerKind::Prompt),
-                    b"B" => Some(Osc133MarkerKind::Input),
-                    // OSC 633 uses P for properties, not the OSC 133 prompt alias.
-                    b"P" if params[0] == b"133" => Some(Osc133MarkerKind::Prompt),
-                    b"I" if params[0] == b"133" => Some(Osc133MarkerKind::Input),
-                    b"C" => Some(Osc133MarkerKind::Output),
-                    b"D" => Some(Osc133MarkerKind::End),
-                    _ => None,
-                });
-                if let (Some(marker), Some(row)) = (marker, self.viewport.get_mut(self.cursor.y)) {
-                    row.add_osc133_marker(self.cursor.x, marker);
-                    self.osc133_markers_seen = true;
-                }
-            },
+            b"133" | b"633" => self.osc_semantic_prompt(params),
 
             // Set cursor style.
             b"50" => {
@@ -205,65 +116,10 @@ impl Grid {
             },
 
             // Set clipboard.
-            b"52" => {
-                if params.len() < 3 {
-                    return;
-                }
-
-                let clipboard = *params[1].first().unwrap_or(&b'c');
-                match params[2] {
-                    b"?" => {
-                        self.pending_forwarded_queries.push(
-                            crate::host_query::HostQuery::ClipboardContent {
-                                selection: clipboard as char,
-                                terminator: crate::host_query::OscTerminator::from_bell_terminated(
-                                    bell_terminated,
-                                ),
-                            },
-                        );
-                    },
-                    base64 => {
-                        if let Ok(bytes) = BASE64_DECODER.decode(base64)
-                            && let Ok(string) = String::from_utf8(bytes)
-                        {
-                            self.pending_clipboard_updates.push(string);
-                        };
-                    },
-                }
-            },
+            b"52" => self.osc_clipboard(params, bell_terminated),
 
             // Reset color index.
-            b"104" => {
-                // Reset all color indexes when no parameters are given.
-                if params.len() == 1 {
-                    self.changed_colors = None;
-                    self.output_buffer.update_all_lines();
-                    return;
-                }
-
-                // Reset color indexes given as parameters.
-                for param in &params[1..] {
-                    if let Some(index) = parse_number(param) {
-                        if let Some(changed_colors) = &mut self.changed_colors {
-                            changed_colors[index as usize] = None;
-                        }
-                        self.output_buffer.update_all_lines();
-                    }
-                }
-
-                // Reset all color indexes when no parameters are given.
-                if params.len() == 1 {
-                    // TBD - reset all color changes - currently unsupported
-                    return;
-                }
-
-                // Reset color indexes given as parameters.
-                for param in &params[1..] {
-                    if let Some(_index) = parse_number(param) {
-                        // TBD - reset color index - currently unimplemented
-                    }
-                }
-            },
+            b"104" => self.osc_reset_color_indexes(params),
 
             // Reset foreground color.
             b"110" => {
@@ -282,134 +138,12 @@ impl Grid {
                 // TBD - reset text cursor color - currently unimplemented
             },
 
-            b"99" => {
-                if params.len() > 1 {
-                    let payload = params
-                        .get(1..)
-                        .unwrap_or_default()
-                        .iter()
-                        .flat_map(|x| str::from_utf8(x))
-                        .collect::<Vec<&str>>()
-                        .join(";");
-                    if !payload.is_empty() {
-                        let (metadata, rest) = split_osc99_payload(&payload);
-                        let metadata = parse_osc99_metadata(metadata);
-                        let id = metadata.get("i").copied().unwrap_or_default();
-                        let payload_type = metadata
-                            .get("p")
-                            .map(|value| Osc99PayloadType::from_metadata_value(value))
-                            .unwrap_or(Osc99PayloadType::Title);
-                        let is_done = metadata.get("d").copied().unwrap_or("1") != "0";
-                        let decoded = if metadata.get("e").copied() == Some("1") {
-                            BASE64_DECODER
-                                .decode(rest.as_bytes())
-                                .map(|decoded| String::from_utf8_lossy(&decoded).into_owned())
-                                .unwrap_or_else(|_| rest.to_owned())
-                        } else {
-                            rest.to_owned()
-                        };
-                        let wants_report = self
-                            .notification_tracker
-                            .wants_report(id, metadata.get("a").copied());
-                        let display =
-                            self.notification_tracker
-                                .assemble(id, payload_type, is_done, decoded);
-                        self.pending_desktop_notifications
-                            .push(PendingNotification::Osc99 {
-                                payload,
-                                terminator: terminator.to_string(),
-                                wants_report,
-                                display,
-                            });
-                    }
-                }
-            },
+            b"99" => self.osc99_notification(params, terminator),
 
-            b"9" => {
-                if params.len() > 1 {
-                    // ConEmu reuses OSC 9 for its own subcommands. Only the two that other
-                    // terminals emit and honour are recognised - `9;4;<state>;<pct>` progress
-                    // and `9;9;<cwd>` - so a notification whose body happens to start with a
-                    // small number (`9;3;builds remaining`) is still delivered.
-                    let is_conemu_subcommand = params.len() > 2
-                        && match params.get(1).copied() {
-                            Some(b"4") => params
-                                .get(2)
-                                .and_then(|state| str::from_utf8(state).ok())
-                                .map(|state| state.trim().parse::<u8>().is_ok())
-                                .unwrap_or(false),
-                            Some(b"9") => true,
-                            _ => false,
-                        };
-                    let body = params
-                        .get(1..)
-                        .unwrap_or_default()
-                        .iter()
-                        .flat_map(|x| str::from_utf8(x))
-                        .collect::<Vec<&str>>()
-                        .join(";");
-                    if !body.is_empty() && !is_conemu_subcommand {
-                        self.pending_desktop_notifications
-                            .push(PendingNotification::Osc9 { body });
-                    }
-                }
-            },
+            b"9" => self.osc9_notification(params),
 
             b"777" if params.get(1) == Some(&b"yinz-agent-history".as_slice()) => {
-                use yinz_types::agent::theme::{AgentThemeHandoff, AgentThemeLaunch};
-                match params.get(2).copied() {
-                    Some(b"begin") => {
-                        self.history_replay = None;
-                        if let Some(encoded) = params.get(3).filter(|v| v.len() <= 8 * 1024 * 1024)
-                            && let Ok(bytes) = BASE64_DECODER.decode(encoded)
-                            && let Ok(metadata) =
-                                serde_json::from_slice::<AgentThemeHandoff>(&bytes)
-                            && metadata.valid("")
-                        {
-                            let palettes: Vec<_> = metadata
-                                .snapshots
-                                .iter()
-                                .map(|s| {
-                                    Rc::new(crate::agent_theme::SourcePalette::new(
-                                        Some(s.clone()),
-                                        self.style,
-                                    ))
-                                })
-                                .collect();
-                            self.agent_palettes
-                                .extend(palettes.iter().map(Rc::downgrade));
-                            self.begin_agent_run();
-                            self.history_replay = Some((metadata, palettes));
-                        }
-                    },
-                    Some(b"select") => {
-                        if let Some((_, palettes)) = &self.history_replay {
-                            if params.get(3) == Some(&b"none".as_slice()) {
-                                self.install_agent_palette(None);
-                            } else if let Some(palette) = params
-                                .get(3)
-                                .and_then(|v| std::str::from_utf8(v).ok())
-                                .and_then(|v| v.parse::<usize>().ok())
-                                .and_then(|i| palettes.get(i))
-                            {
-                                self.agent_theme = palette.clone();
-                            }
-                        }
-                    },
-                    Some(b"end") => {
-                        if let Some((metadata, palettes)) = self.history_replay.take() {
-                            self.begin_agent_run();
-                            if let Some(active) = metadata.active {
-                                self.agent_theme = palettes[active.palette].clone();
-                                self.agent_launch = Some(AgentThemeLaunch {
-                                    launch_id: active.launch_id,
-                                    snapshot: metadata.snapshots[active.palette].clone(),
-                                });
-                            }
-                        }
-                    },
-                    _ => {},
-                }
+                self.osc_agent_history(params)
             },
             b"777" if params.get(1) == Some(&b"yinz-agent-theme".as_slice()) => {
                 if let Some(encoded) = params
@@ -440,31 +174,322 @@ impl Grid {
                 }
             },
 
-            b"777" => {
-                let parts: Vec<&str> = params
-                    .get(1..)
-                    .unwrap_or_default()
-                    .iter()
-                    .flat_map(|x| str::from_utf8(x))
-                    .collect();
-                if parts.first().copied() == Some("notify") {
-                    let title = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
-                    let body = parts
-                        .get(2..)
-                        .map(|rest| rest.join(";"))
-                        .unwrap_or_default();
-                    if !title.is_empty() || !body.is_empty() {
-                        self.pending_desktop_notifications
-                            .push(PendingNotification::Osc777 { title, body });
-                    }
-                }
-            },
+            b"777" => self.osc777_notification(params),
 
             _ => {
                 if self.debug {
                     log::warn!("Unhandled osc: {:?}", params);
                 }
             },
+        }
+    }
+
+    /// OSC 7501: program status reports and queries.
+    fn osc_program_status(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        use yinz_host_protocol::program_status::{parse, query_reply, ProgramStatusMessage};
+        match parse(params, bell_terminated) {
+            Some(ProgramStatusMessage::Query) => self
+                .pending_messages_to_pty
+                .push(query_reply(bell_terminated)),
+            Some(message) => {
+                // Repeated sets also update retained-record ordering.
+                let is_set = matches!(message, ProgramStatusMessage::Set(_));
+                let applicable_changed = self.applicable_program_status.apply(message.clone(), 0);
+                let changed = self.program_status.apply(message, 0);
+                if is_set || changed || applicable_changed {
+                    self.advance_program_status_revision();
+                }
+                self.should_render = true;
+            },
+            None => {},
+        }
+    }
+
+    /// OSC 10 and 11: query or set the default foreground and background colors.
+    fn osc_dynamic_colors(&mut self, params: &[&[u8]], terminator: &str) {
+        if params.len() >= 2
+            && let Some(mut dynamic_code) = parse_number(params[0])
+        {
+            for param in &params[1..] {
+                if param == b"?" {
+                    // Answer locally: the application's override, then
+                    // the pane default (`yinz action set-pane-color`),
+                    // then the server baseline. Shared applications must
+                    // not see whichever viewer was active last; see
+                    // docs/TERMINAL_COLORS.md.
+                    let rgb = match dynamic_code {
+                        10 => self.application_foreground(),
+                        11 => self.application_background(),
+                        _ => {
+                            dynamic_code += 1;
+                            continue;
+                        },
+                    };
+                    self.observe_agent_terminal_color(dynamic_code, rgb);
+                    let reply = format!(
+                        "\u{1b}]{};{}{}",
+                        dynamic_code,
+                        osc_color_reply_body(rgb),
+                        terminator
+                    );
+                    self.pending_messages_to_pty.push(reply.as_bytes().to_vec());
+                } else {
+                    // Set: parse color and store as pane
+                    // default. Only literal RGB is stored;
+                    // palette-indexed / named variants (or
+                    // a parse failure) are silently dropped
+                    // to keep the pane-default fields
+                    // narrow.
+                    if let Some(rgb) = xparse_color(param).and_then(rgb_of_ansi_code) {
+                        if dynamic_code == 10 {
+                            self.application_fg = Some(rgb);
+                        } else if dynamic_code == 11 {
+                            self.application_bg = Some(rgb);
+                        }
+                        self.output_buffer.update_all_lines();
+                    }
+                }
+                dynamic_code += 1;
+            }
+        }
+    }
+
+    /// OSC 133 and 633: shell-integration prompt, input and output markers.
+    fn osc_semantic_prompt(&mut self, params: &[&[u8]]) {
+        if params.get(1) == Some(&b"A".as_slice()) {
+            let changed = self.program_status.drop_transient();
+            let applicable_changed = self.applicable_program_status.clear_all();
+            if changed || applicable_changed {
+                self.advance_program_status_revision();
+            }
+        }
+        let marker = params.get(1).and_then(|subcommand| match *subcommand {
+            b"A" => Some(Osc133MarkerKind::Prompt),
+            b"B" => Some(Osc133MarkerKind::Input),
+            // OSC 633 uses P for properties, not the OSC 133 prompt alias.
+            b"P" if params[0] == b"133" => Some(Osc133MarkerKind::Prompt),
+            b"I" if params[0] == b"133" => Some(Osc133MarkerKind::Input),
+            b"C" => Some(Osc133MarkerKind::Output),
+            b"D" => Some(Osc133MarkerKind::End),
+            _ => None,
+        });
+        if let (Some(marker), Some(row)) = (marker, self.viewport.get_mut(self.cursor.y)) {
+            row.add_osc133_marker(self.cursor.x, marker);
+            self.osc133_markers_seen = true;
+        }
+    }
+
+    /// OSC 52: set the clipboard, or forward a clipboard read to the host.
+    fn osc_clipboard(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        if params.len() < 3 {
+            return;
+        }
+
+        let clipboard = *params[1].first().unwrap_or(&b'c');
+        match params[2] {
+            b"?" => {
+                self.pending_forwarded_queries.push(
+                    crate::host_query::HostQuery::ClipboardContent {
+                        selection: clipboard as char,
+                        terminator: crate::host_query::OscTerminator::from_bell_terminated(
+                            bell_terminated,
+                        ),
+                    },
+                );
+            },
+            base64 => {
+                if let Ok(bytes) = BASE64_DECODER.decode(base64)
+                    && let Ok(string) = String::from_utf8(bytes)
+                {
+                    self.pending_clipboard_updates.push(string);
+                };
+            },
+        }
+    }
+
+    /// OSC 104: reset palette colors set with OSC 4.
+    fn osc_reset_color_indexes(&mut self, params: &[&[u8]]) {
+        // Reset all color indexes when no parameters are given.
+        if params.len() == 1 {
+            self.changed_colors = None;
+            self.output_buffer.update_all_lines();
+            return;
+        }
+
+        // Reset color indexes given as parameters.
+        for param in &params[1..] {
+            if let Some(index) = parse_number(param) {
+                if let Some(changed_colors) = &mut self.changed_colors {
+                    changed_colors[index as usize] = None;
+                }
+                self.output_buffer.update_all_lines();
+            }
+        }
+
+        // Reset all color indexes when no parameters are given.
+        if params.len() == 1 {
+            // TBD - reset all color changes - currently unsupported
+            return;
+        }
+
+        // Reset color indexes given as parameters.
+        for param in &params[1..] {
+            if let Some(_index) = parse_number(param) {
+                // TBD - reset color index - currently unimplemented
+            }
+        }
+    }
+
+    /// OSC 99: kitty desktop notifications, assembled across chunks.
+    fn osc99_notification(&mut self, params: &[&[u8]], terminator: &str) {
+        if params.len() > 1 {
+            let payload = params
+                .get(1..)
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|x| str::from_utf8(x))
+                .collect::<Vec<&str>>()
+                .join(";");
+            if !payload.is_empty() {
+                let (metadata, rest) = split_osc99_payload(&payload);
+                let metadata = parse_osc99_metadata(metadata);
+                let id = metadata.get("i").copied().unwrap_or_default();
+                let payload_type = metadata
+                    .get("p")
+                    .map(|value| Osc99PayloadType::from_metadata_value(value))
+                    .unwrap_or(Osc99PayloadType::Title);
+                let is_done = metadata.get("d").copied().unwrap_or("1") != "0";
+                let decoded = if metadata.get("e").copied() == Some("1") {
+                    BASE64_DECODER
+                        .decode(rest.as_bytes())
+                        .map(|decoded| String::from_utf8_lossy(&decoded).into_owned())
+                        .unwrap_or_else(|_| rest.to_owned())
+                } else {
+                    rest.to_owned()
+                };
+                let wants_report = self
+                    .notification_tracker
+                    .wants_report(id, metadata.get("a").copied());
+                let display =
+                    self.notification_tracker
+                        .assemble(id, payload_type, is_done, decoded);
+                self.pending_desktop_notifications
+                    .push(PendingNotification::Osc99 {
+                        payload,
+                        terminator: terminator.to_string(),
+                        wants_report,
+                        display,
+                    });
+            }
+        }
+    }
+
+    /// OSC 9: desktop notifications, ignoring the ConEmu subcommands other terminals honour.
+    fn osc9_notification(&mut self, params: &[&[u8]]) {
+        if params.len() > 1 {
+            // ConEmu reuses OSC 9 for its own subcommands. Only the two that other
+            // terminals emit and honour are recognised - `9;4;<state>;<pct>` progress
+            // and `9;9;<cwd>` - so a notification whose body happens to start with a
+            // small number (`9;3;builds remaining`) is still delivered.
+            let is_conemu_subcommand = params.len() > 2
+                && match params.get(1).copied() {
+                    Some(b"4") => params
+                        .get(2)
+                        .and_then(|state| str::from_utf8(state).ok())
+                        .map(|state| state.trim().parse::<u8>().is_ok())
+                        .unwrap_or(false),
+                    Some(b"9") => true,
+                    _ => false,
+                };
+            let body = params
+                .get(1..)
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|x| str::from_utf8(x))
+                .collect::<Vec<&str>>()
+                .join(";");
+            if !body.is_empty() && !is_conemu_subcommand {
+                self.pending_desktop_notifications
+                    .push(PendingNotification::Osc9 { body });
+            }
+        }
+    }
+
+    /// `OSC 777;yinz-agent-history`: replay the agent themes recorded with a pane's history.
+    fn osc_agent_history(&mut self, params: &[&[u8]]) {
+        use yinz_types::agent::theme::{AgentThemeHandoff, AgentThemeLaunch};
+        match params.get(2).copied() {
+            Some(b"begin") => {
+                self.history_replay = None;
+                if let Some(encoded) = params.get(3).filter(|v| v.len() <= 8 * 1024 * 1024)
+                    && let Ok(bytes) = BASE64_DECODER.decode(encoded)
+                    && let Ok(metadata) = serde_json::from_slice::<AgentThemeHandoff>(&bytes)
+                    && metadata.valid("")
+                {
+                    let palettes: Vec<_> = metadata
+                        .snapshots
+                        .iter()
+                        .map(|s| {
+                            Rc::new(crate::agent_theme::SourcePalette::new(
+                                Some(s.clone()),
+                                self.style,
+                            ))
+                        })
+                        .collect();
+                    self.agent_palettes
+                        .extend(palettes.iter().map(Rc::downgrade));
+                    self.begin_agent_run();
+                    self.history_replay = Some((metadata, palettes));
+                }
+            },
+            Some(b"select") => {
+                if let Some((_, palettes)) = &self.history_replay {
+                    if params.get(3) == Some(&b"none".as_slice()) {
+                        self.install_agent_palette(None);
+                    } else if let Some(palette) = params
+                        .get(3)
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .and_then(|i| palettes.get(i))
+                    {
+                        self.agent_theme = palette.clone();
+                    }
+                }
+            },
+            Some(b"end") => {
+                if let Some((metadata, palettes)) = self.history_replay.take() {
+                    self.begin_agent_run();
+                    if let Some(active) = metadata.active {
+                        self.agent_theme = palettes[active.palette].clone();
+                        self.agent_launch = Some(AgentThemeLaunch {
+                            launch_id: active.launch_id,
+                            snapshot: metadata.snapshots[active.palette].clone(),
+                        });
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// `OSC 777;notify`: desktop notifications with a title and body.
+    fn osc777_notification(&mut self, params: &[&[u8]]) {
+        let parts: Vec<&str> = params
+            .get(1..)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|x| str::from_utf8(x))
+            .collect();
+        if parts.first().copied() == Some("notify") {
+            let title = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
+            let body = parts
+                .get(2..)
+                .map(|rest| rest.join(";"))
+                .unwrap_or_default();
+            if !title.is_empty() || !body.is_empty() {
+                self.pending_desktop_notifications
+                    .push(PendingNotification::Osc777 { title, body });
+            }
         }
     }
 }
