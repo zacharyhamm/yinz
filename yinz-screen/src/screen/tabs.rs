@@ -435,6 +435,22 @@ impl Screen {
         }
     }
 
+    /// Refuse a pane-targeted instruction whose target kind none of its producers sends, as a
+    /// missing pane is reported: an error naming the operation and the kind goes to the log and,
+    /// with exit status 1, to the completion.
+    pub(super) fn refuse_pane_target(
+        operation: &str,
+        target: yinz_bus::screen::PaneTarget,
+        completion_tx: &mut Option<NotificationEnd>,
+    ) {
+        let message = format!("{operation} does not accept a {} target", target.kind());
+        log::error!("{message}");
+        if let Some(completion_tx) = completion_tx.as_mut() {
+            completion_tx.set_exit_status(1);
+            completion_tx.set_error_message(message);
+        }
+    }
+
     /// Gets a mutable tab by its display position (0-based).
     pub(super) fn get_tab_by_position_mut(&mut self, position: TabPosition) -> Option<&mut Tab> {
         self.core

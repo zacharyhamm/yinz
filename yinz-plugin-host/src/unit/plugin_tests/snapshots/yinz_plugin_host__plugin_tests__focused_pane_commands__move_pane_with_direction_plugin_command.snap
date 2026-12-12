@@ -3,11 +3,16 @@ source: yinz-plugin-host/src/./unit/plugin_tests/focused_pane_commands.rs
 expression: "format!(\"{:#?}\", new_tab_event)"
 ---
 Some(
-    MovePaneLeft(
-        ClientId(
-            1,
+    MovePane {
+        target: Focused(
+            ClientId(
+                1,
+            ),
         ),
-        Some(
+        movement: Direction(
+            Left,
+        ),
+        completion: Some(
             NotificationEnd {
                 channel: None,
                 exit_status: None,
@@ -18,5 +23,5 @@ Some(
                 stdout_message: None,
             },
         ),
-    ),
+    },
 )

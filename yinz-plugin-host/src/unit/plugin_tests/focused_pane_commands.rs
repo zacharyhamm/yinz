@@ -26,9 +26,9 @@ pub fn resize_focused_pane_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::Resize,
+        ScreenInstruction::ResizePane,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -68,7 +68,11 @@ pub fn resize_focused_pane_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::Resize(..) = i {
+            if let ScreenInstruction::ResizePane {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -102,9 +106,9 @@ pub fn resize_focused_pane_with_direction_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::Resize,
+        ScreenInstruction::ResizePane,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -144,7 +148,11 @@ pub fn resize_focused_pane_with_direction_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::Resize(..) = i {
+            if let ScreenInstruction::ResizePane {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -562,7 +570,7 @@ pub fn edit_scrollback_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::EditScrollback,
         screen_receiver,
@@ -604,7 +612,11 @@ pub fn edit_scrollback_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::EditScrollback(..) = i {
+            if let ScreenInstruction::EditScrollback {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -866,7 +878,7 @@ pub fn move_pane_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::MovePane,
         screen_receiver,
@@ -908,7 +920,12 @@ pub fn move_pane_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::MovePane(..) = i {
+            if let ScreenInstruction::MovePane {
+                target: PaneTarget::Focused(_),
+                movement: PaneMovement::Next,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -942,9 +959,9 @@ pub fn move_pane_with_direction_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::MovePaneLeft,
+        ScreenInstruction::MovePane,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -984,7 +1001,12 @@ pub fn move_pane_with_direction_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::MovePaneLeft(..) = i {
+            if let ScreenInstruction::MovePane {
+                target: PaneTarget::Focused(_),
+                movement: PaneMovement::Direction(Direction::Left),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1019,7 +1041,7 @@ pub fn clear_screen_plugin_command() {
     };
     let received_screen_instructions = Watched::new(vec![]);
 
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::ClearScreen,
         screen_receiver,
@@ -1061,7 +1083,11 @@ pub fn clear_screen_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ClearScreen(..) = i {
+            if let ScreenInstruction::ClearScreen {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1096,9 +1122,9 @@ pub fn scroll_up_plugin_command() {
     };
     let received_screen_instructions = Watched::new(vec![]);
 
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::ScrollUp,
+        ScreenInstruction::Scroll,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1138,7 +1164,12 @@ pub fn scroll_up_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ScrollUp(..) = i {
+            if let ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(_),
+                motion: ScrollMotion::Up,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1172,9 +1203,9 @@ pub fn scroll_down_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::ScrollDown,
+        ScreenInstruction::Scroll,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1214,7 +1245,12 @@ pub fn scroll_down_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ScrollDown(..) = i {
+            if let ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(_),
+                motion: ScrollMotion::Down,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1248,9 +1284,9 @@ pub fn scroll_to_top_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::ScrollToTop,
+        ScreenInstruction::Scroll,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1290,7 +1326,12 @@ pub fn scroll_to_top_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ScrollToTop(..) = i {
+            if let ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(_),
+                motion: ScrollMotion::ToTop,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1324,9 +1365,9 @@ pub fn scroll_to_bottom_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::ScrollToBottom,
+        ScreenInstruction::Scroll,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1366,7 +1407,12 @@ pub fn scroll_to_bottom_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ScrollToBottom(..) = i {
+            if let ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(_),
+                motion: ScrollMotion::ToBottom,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1400,9 +1446,9 @@ pub fn page_scroll_up_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::PageScrollUp,
+        ScreenInstruction::Scroll,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1442,7 +1488,12 @@ pub fn page_scroll_up_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::PageScrollUp(..) = i {
+            if let ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(_),
+                motion: ScrollMotion::PageUp,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1476,9 +1527,9 @@ pub fn page_scroll_down_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::PageScrollDown,
+        ScreenInstruction::Scroll,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1518,7 +1569,12 @@ pub fn page_scroll_down_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::PageScrollDown(..) = i {
+            if let ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(_),
+                motion: ScrollMotion::PageDown,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1552,9 +1608,9 @@ pub fn toggle_focus_fullscreen_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::ToggleActiveTerminalFullscreen,
+        ScreenInstruction::ToggleFullscreen,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1594,7 +1650,12 @@ pub fn toggle_focus_fullscreen_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ToggleActiveTerminalFullscreen(..) = i {
+            if let ScreenInstruction::ToggleFullscreen {
+                target: PaneTarget::Focused(_),
+                no_ui: false,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1704,7 +1765,7 @@ pub fn toggle_pane_embed_or_eject_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::TogglePaneEmbedOrFloating,
         screen_receiver,
@@ -1746,7 +1807,11 @@ pub fn toggle_pane_embed_or_eject_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::TogglePaneEmbedOrFloating(..) = i {
+            if let ScreenInstruction::TogglePaneEmbedOrFloating {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -2008,7 +2073,7 @@ pub fn undo_rename_pane_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::UndoRenamePane,
         screen_receiver,
@@ -2050,7 +2115,11 @@ pub fn undo_rename_pane_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::UndoRenamePane(..) = i {
+            if let ScreenInstruction::UndoRenamePane {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -2084,9 +2153,9 @@ pub fn close_focus_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::CloseFocusedPane,
+        ScreenInstruction::CloseFocus,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -2126,7 +2195,11 @@ pub fn close_focus_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::CloseFocusedPane(..) = i {
+            if let ScreenInstruction::CloseFocus {
+                target: PaneTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None

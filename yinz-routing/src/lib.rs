@@ -13,8 +13,11 @@ use yinz_bus::route::{ActionCompletionResult, NotificationEnd};
 use uuid::Uuid;
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_bus::{
-    os_input_output::ClientTransport, plugins::PluginInstruction, pty::PtyInstruction,
-    screen::ScreenInstruction, PaneId, ServerInstruction,
+    os_input_output::ClientTransport,
+    plugins::PluginInstruction,
+    pty::PtyInstruction,
+    screen::{PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion},
+    PaneId, ServerInstruction,
 };
 use yinz_errors::prelude::*;
 use yinz_types::geometry::{Direction, ResizeStrategy};
@@ -290,11 +293,11 @@ pub fn route_action(
                 .with_context(err_context)?;
         },
         Action::Resize { resize, direction } => {
-            let screen_instr = ScreenInstruction::Resize(
-                client_id,
-                ResizeStrategy::new(resize, direction),
-                Some(NotificationEnd::new(completion_tx)),
-            );
+            let screen_instr = ScreenInstruction::ResizePane {
+                target: PaneTarget::Focused(client_id),
+                strategy: ResizeStrategy::new(resize, direction),
+                completion: Some(NotificationEnd::new(completion_tx)),
+            };
             senders
                 .send_to_screen(screen_instr)
                 .with_context(err_context)?;
@@ -403,17 +406,31 @@ pub fn route_action(
             let notification_end = Some(NotificationEnd::new(completion_tx));
 
             let screen_instr = match direction {
-                Some(Direction::Left) => {
-                    ScreenInstruction::MovePaneLeft(client_id, notification_end)
+                Some(Direction::Left) => ScreenInstruction::MovePane {
+                    target: PaneTarget::Focused(client_id),
+                    movement: PaneMovement::Direction(Direction::Left),
+                    completion: notification_end,
                 },
-                Some(Direction::Right) => {
-                    ScreenInstruction::MovePaneRight(client_id, notification_end)
+                Some(Direction::Right) => ScreenInstruction::MovePane {
+                    target: PaneTarget::Focused(client_id),
+                    movement: PaneMovement::Direction(Direction::Right),
+                    completion: notification_end,
                 },
-                Some(Direction::Up) => ScreenInstruction::MovePaneUp(client_id, notification_end),
-                Some(Direction::Down) => {
-                    ScreenInstruction::MovePaneDown(client_id, notification_end)
+                Some(Direction::Up) => ScreenInstruction::MovePane {
+                    target: PaneTarget::Focused(client_id),
+                    movement: PaneMovement::Direction(Direction::Up),
+                    completion: notification_end,
                 },
-                None => ScreenInstruction::MovePane(client_id, notification_end),
+                Some(Direction::Down) => ScreenInstruction::MovePane {
+                    target: PaneTarget::Focused(client_id),
+                    movement: PaneMovement::Direction(Direction::Down),
+                    completion: notification_end,
+                },
+                None => ScreenInstruction::MovePane {
+                    target: PaneTarget::Focused(client_id),
+                    movement: PaneMovement::Next,
+                    completion: notification_end,
+                },
             };
             senders
                 .send_to_screen(screen_instr)
@@ -421,18 +438,19 @@ pub fn route_action(
         },
         Action::MovePaneBackwards => {
             senders
-                .send_to_screen(ScreenInstruction::MovePaneBackwards(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::MovePane {
+                    target: PaneTarget::Focused(client_id),
+                    movement: PaneMovement::Previous,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ClearScreen => {
             senders
-                .send_to_screen(ScreenInstruction::ClearScreen(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ClearScreen {
+                    target: PaneTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::DumpScreen {
@@ -478,20 +496,21 @@ pub fn route_action(
         },
         Action::EditScrollback { ansi } => {
             senders
-                .send_to_screen(ScreenInstruction::EditScrollback(
-                    client_id,
+                .send_to_screen(ScreenInstruction::EditScrollback {
+                    target: PaneTarget::Focused(client_id),
                     ansi,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
 
         Action::ScrollUp => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollUp(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::Up,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollUpAt { position } => {
@@ -505,10 +524,11 @@ pub fn route_action(
         },
         Action::ScrollDown => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollDown(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::Down,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollDownAt { position } => {
@@ -522,18 +542,20 @@ pub fn route_action(
         },
         Action::ScrollToBottom => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollToBottom(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::ToBottom,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollToTop => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollToTop(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::ToTop,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollToPreviousPrompt => {
@@ -628,50 +650,56 @@ pub fn route_action(
         },
         Action::PageScrollUp => {
             senders
-                .send_to_screen(ScreenInstruction::PageScrollUp(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::PageUp,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::PageScrollDown => {
             senders
-                .send_to_screen(ScreenInstruction::PageScrollDown(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::PageDown,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::HalfPageScrollUp => {
             senders
-                .send_to_screen(ScreenInstruction::HalfPageScrollUp(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::HalfPageUp,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::HalfPageScrollDown => {
             senders
-                .send_to_screen(ScreenInstruction::HalfPageScrollDown(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Focused(client_id),
+                    motion: ScrollMotion::HalfPageDown,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleFocusFullscreen => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleActiveTerminalFullscreen(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleFullscreen {
+                    target: PaneTarget::Focused(client_id),
+                    no_ui: false,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleFocusNoUiFullscreen => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleActiveTerminalNoUiFullscreen(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleFullscreen {
+                    target: PaneTarget::Focused(client_id),
+                    no_ui: true,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleCommandPalette => {
@@ -881,10 +909,10 @@ pub fn route_action(
         },
         Action::TogglePaneEmbedOrFloating => {
             senders
-                .send_to_screen(ScreenInstruction::TogglePaneEmbedOrFloating(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::TogglePaneEmbedOrFloating {
+                    target: PaneTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleFloatingPanes => {
@@ -907,10 +935,10 @@ pub fn route_action(
         },
         Action::UndoRenamePane => {
             senders
-                .send_to_screen(ScreenInstruction::UndoRenamePane(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::UndoRenamePane {
+                    target: PaneTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::Run {
@@ -938,10 +966,10 @@ pub fn route_action(
         },
         Action::CloseFocus => {
             senders
-                .send_to_screen(ScreenInstruction::CloseFocusedPane(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::CloseFocus {
+                    target: PaneTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::NewTab {
@@ -1622,11 +1650,11 @@ pub fn route_action(
             name: name_bytes,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::RenamePane(
-                    PaneId::Terminal(pane_id),
-                    name_bytes,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::RenamePane {
+                    target: PaneTarget::PaneUnreported(PaneId::Terminal(pane_id)),
+                    name: name_bytes,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::RenamePluginPane {
@@ -1634,11 +1662,11 @@ pub fn route_action(
             name: name_bytes,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::RenamePane(
-                    PaneId::Plugin(pane_id),
-                    name_bytes,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::RenamePane {
+                    target: PaneTarget::PaneUnreported(PaneId::Plugin(pane_id)),
+                    name: name_bytes,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::RenameTab {
@@ -1904,10 +1932,10 @@ pub fn route_action(
         },
         Action::TogglePanePinned => {
             senders
-                .send_to_screen(ScreenInstruction::TogglePanePinned(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::TogglePanePinned {
+                    target: PaneTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::StackPanes {
@@ -1998,66 +2026,74 @@ pub fn route_action(
         // Pane-targeting CLI-only variants
         Action::ScrollUpByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollUpWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::Up,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollDownByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollDownWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::Down,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollToTopByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollToTopWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::ToTop,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ScrollToBottomByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ScrollToBottomWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::ToBottom,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::PageScrollUpByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::PageScrollUpWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::PageUp,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::PageScrollDownByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::PageScrollDownWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::PageDown,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::HalfPageScrollUpByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::HalfPageScrollUpWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::HalfPageUp,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::HalfPageScrollDownByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::HalfPageScrollDownWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::Scroll {
+                    target: PaneTarget::Pane(pane_id),
+                    motion: ScrollMotion::HalfPageDown,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ResizeByPaneId {
@@ -2067,69 +2103,72 @@ pub fn route_action(
         } => {
             let resize_strategy = ResizeStrategy::new(resize, direction);
             senders
-                .send_to_screen(ScreenInstruction::ResizeWithPaneId(
-                    pane_id,
-                    resize_strategy,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ResizePane {
+                    target: PaneTarget::Pane(pane_id),
+                    strategy: resize_strategy,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::MovePaneByPaneId { pane_id, direction } => {
             senders
-                .send_to_screen(ScreenInstruction::MovePaneWithPaneIdCli(
-                    pane_id,
-                    direction,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::MovePane {
+                    target: PaneTarget::Pane(pane_id),
+                    movement: PaneMovement::next_or(direction),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::MovePaneBackwardsByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::MovePaneBackwardsWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::MovePane {
+                    target: PaneTarget::Pane(pane_id),
+                    movement: PaneMovement::Previous,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ClearScreenByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ClearScreenWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ClearScreen {
+                    target: PaneTarget::Pane(pane_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::EditScrollbackByPaneId { pane_id, ansi } => {
             senders
-                .send_to_screen(ScreenInstruction::EditScrollbackWithPaneId(
-                    pane_id,
+                .send_to_screen(ScreenInstruction::EditScrollback {
+                    target: PaneTarget::Pane(pane_id),
                     ansi,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleFocusFullscreenByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleFullscreenWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleFullscreen {
+                    target: PaneTarget::Pane(pane_id),
+                    no_ui: false,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleFocusNoUiFullscreenByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleNoUiFullscreenWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleFullscreen {
+                    target: PaneTarget::Pane(pane_id),
+                    no_ui: true,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::TogglePaneEmbedOrFloatingByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::TogglePaneEmbedOrFloating {
+                    target: PaneTarget::Pane(pane_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ClosePaneByRef { pane_ref } => {
@@ -2142,24 +2181,24 @@ pub fn route_action(
         },
         Action::CloseFocusByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::CloseFocusWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::CloseFocus {
+                    target: PaneTarget::Pane(pane_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::RenamePaneByPaneId { pane_id, name } => {
             let instruction = match pane_id {
-                Some(pane_id) => ScreenInstruction::RenamePaneWithPaneId(
-                    pane_id,
+                Some(pane_id) => ScreenInstruction::RenamePane {
+                    target: PaneTarget::Pane(pane_id),
                     name,
-                    Some(NotificationEnd::new(completion_tx)),
-                ),
-                None => ScreenInstruction::RenameActivePane(
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                },
+                None => ScreenInstruction::RenamePane {
+                    target: PaneTarget::Focused(client_id),
                     name,
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                },
             };
             senders
                 .send_to_screen(instruction)
@@ -2167,18 +2206,18 @@ pub fn route_action(
         },
         Action::UndoRenamePaneByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::UndoRenamePaneWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::UndoRenamePane {
+                    target: PaneTarget::Pane(pane_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::TogglePanePinnedByPaneId { pane_id } => {
             senders
-                .send_to_screen(ScreenInstruction::TogglePanePinnedWithPaneId(
-                    pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::TogglePanePinned {
+                    target: PaneTarget::Pane(pane_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         // Tab-targeting CLI-only variants

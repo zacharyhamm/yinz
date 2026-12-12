@@ -3,11 +3,15 @@ source: yinz-plugin-host/src/./unit/plugin_tests/pane_id_commands.rs
 expression: "format!(\"{:#?}\", screen_instruction)"
 ---
 Some(
-    PageScrollUpInPaneId(
-        Terminal(
-            TerminalId(
-                2,
+    Scroll {
+        target: PaneUnreported(
+            Terminal(
+                TerminalId(
+                    2,
+                ),
             ),
         ),
-    ),
+        motion: PageUp,
+        completion: None,
+    },
 )

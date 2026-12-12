@@ -1754,7 +1754,10 @@ fn palette_float_and_embed_reveal_and_focus_the_captured_pane() {
             .unwrap()
             .0;
         match instruction {
-            ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(pane_id, completion) => {
+            ScreenInstruction::TogglePaneEmbedOrFloating {
+                target: PaneTarget::Pane(pane_id),
+                completion,
+            } => {
                 assert_eq!(pane_id, origin);
                 screen
                     .tab_containing_pane_mut(pane_id)
@@ -7886,7 +7889,10 @@ fn palette_nonzero_completion_without_message_does_not_focus_or_report_success()
         "Float/embed pane".into(),
     );
     match receiver.recv_timeout(Duration::from_secs(5)).unwrap().0 {
-        ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(_, mut completion) => {
+        ScreenInstruction::TogglePaneEmbedOrFloating {
+            target: PaneTarget::Pane(_),
+            mut completion,
+        } => {
             completion.as_mut().unwrap().set_exit_status(1);
             drop(completion);
         },

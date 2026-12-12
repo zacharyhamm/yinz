@@ -3,13 +3,15 @@ source: yinz-plugin-host/src/./unit/plugin_tests/self_and_pane_commands.rs
 expression: "format!(\"{:#?}\", new_tab_event)"
 ---
 Some(
-    RenamePane(
-        Terminal(
-            TerminalId(
-                1,
+    RenamePane {
+        target: PaneUnreported(
+            Terminal(
+                TerminalId(
+                    1,
+                ),
             ),
         ),
-        [
+        name: [
             110,
             101,
             119,
@@ -33,7 +35,7 @@ Some(
             109,
             101,
         ],
-        Some(
+        completion: Some(
             NotificationEnd {
                 channel: None,
                 exit_status: None,
@@ -44,5 +46,5 @@ Some(
                 stdout_message: None,
             },
         ),
-    ),
+    },
 )

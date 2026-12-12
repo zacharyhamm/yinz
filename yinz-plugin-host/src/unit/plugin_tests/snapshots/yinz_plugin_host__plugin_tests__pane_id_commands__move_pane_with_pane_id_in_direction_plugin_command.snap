@@ -3,12 +3,17 @@ source: yinz-plugin-host/src/./unit/plugin_tests/pane_id_commands.rs
 expression: "format!(\"{:#?}\", screen_instruction)"
 ---
 Some(
-    MovePaneWithPaneIdInDirection(
-        Terminal(
-            TerminalId(
-                2,
+    MovePane {
+        target: PaneUnreported(
+            Terminal(
+                TerminalId(
+                    2,
+                ),
             ),
         ),
-        Left,
-    ),
+        movement: Direction(
+            Left,
+        ),
+        completion: None,
+    },
 )

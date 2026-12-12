@@ -32,6 +32,17 @@ impl ScreenInstruction {
             // A report is acknowledged to its client only once queued, even during shutdown.
             Self::AgentReport(..) => Delivery::Required,
             Self::NativeRenderRequest(..)
+            | Self::Scroll { .. }
+            | Self::ClearScreen { .. }
+            | Self::MovePane { .. }
+            | Self::EditScrollback { .. }
+            | Self::ResizePane { .. }
+            | Self::RenamePane { .. }
+            | Self::UndoRenamePane { .. }
+            | Self::TogglePanePinned { .. }
+            | Self::TogglePaneEmbedOrFloating { .. }
+            | Self::ToggleFullscreen { .. }
+            | Self::CloseFocus { .. }
             | Self::SealNativePrefix(..)
             | Self::SetStructuredRenderSupport { .. }
             | Self::RenderFrameAck { .. }
@@ -50,7 +61,6 @@ impl ScreenInstruction {
             | Self::RenderWriterReady
             | Self::NewPane(..)
             | Self::OpenInPlaceEditor(..)
-            | Self::TogglePaneEmbedOrFloating(..)
             | Self::ToggleFloatingPanes(..)
             | Self::ShowFloatingPanes { .. }
             | Self::HideFloatingPanes { .. }
@@ -59,7 +69,6 @@ impl ScreenInstruction {
             | Self::PasteFromClient(..)
             | Self::TextFromClient(..)
             | Self::WriteCharacter(..)
-            | Self::Resize(..)
             | Self::SwitchFocus(..)
             | Self::FocusNextPane(..)
             | Self::FocusPreviousPane(..)
@@ -70,14 +79,7 @@ impl ScreenInstruction {
             | Self::MoveFocusUp(..)
             | Self::MoveFocusRight(..)
             | Self::MoveFocusRightOrNextTab(..)
-            | Self::MovePane(..)
-            | Self::MovePaneBackwards(..)
-            | Self::MovePaneUp(..)
-            | Self::MovePaneDown(..)
-            | Self::MovePaneRight(..)
-            | Self::MovePaneLeft(..)
             | Self::Exit
-            | Self::ClearScreen(..)
             | Self::DumpScreen(..)
             | Self::DumpLayout(..)
             | Self::DumpLayoutToPlugin { .. }
@@ -89,14 +91,9 @@ impl ScreenInstruction {
             | Self::UpdatePaneMetadata { .. }
             | Self::GetPaneInfo { .. }
             | Self::GetTabInfo { .. }
-            | Self::EditScrollback(..)
             | Self::GetPaneScrollback { .. }
-            | Self::ScrollUp(..)
             | Self::ScrollUpAt(..)
-            | Self::ScrollDown(..)
             | Self::ScrollDownAt(..)
-            | Self::ScrollToBottom(..)
-            | Self::ScrollToTop(..)
             | Self::ScrollToPreviousPrompt(..)
             | Self::ScrollToNextPrompt(..)
             | Self::SelectCommandAtScrollPosition(..)
@@ -109,14 +106,7 @@ impl ScreenInstruction {
             | Self::ReturnFromNotification(..)
             | Self::ToggleNotificationDetail(..)
             | Self::ClearCommandOutputFlash(..)
-            | Self::PageScrollUp(..)
-            | Self::PageScrollDown(..)
-            | Self::HalfPageScrollUp(..)
-            | Self::HalfPageScrollDown(..)
             | Self::ClearScroll(..)
-            | Self::CloseFocusedPane(..)
-            | Self::ToggleActiveTerminalFullscreen(..)
-            | Self::ToggleActiveTerminalNoUiFullscreen(..)
             | Self::TogglePaneFrames(..)
             | Self::ToggleCommandPalette(..)
             | Self::OpenAgents(..)
@@ -138,7 +128,6 @@ impl ScreenInstruction {
             | Self::SetPaneTitlePrefix(..)
             | Self::SetPaneSubtitle(..)
             | Self::SetPaneCaption(..)
-            | Self::UndoRenamePane(..)
             | Self::OpenInitialTabs { .. }
             | Self::NewTab(..)
             | Self::LayoutSpawnFailed(..)
@@ -228,8 +217,6 @@ impl ScreenInstruction {
             | Self::UnsuppressPane(..)
             | Self::UnsuppressOrExpandPane(..)
             | Self::FocusPaneWithId(..)
-            | Self::RenamePane(..)
-            | Self::RenameActivePane(..)
             | Self::RenameTab(..)
             | Self::CancelPluginPermission(..)
             | Self::RequestPluginPermissions(..)
@@ -275,29 +262,15 @@ impl ScreenInstruction {
             | Self::RerunCommandPane(..)
             | Self::RestartAgentPane { .. }
             | Self::RunCommandInPane(..)
-            | Self::ResizePaneWithId(..)
-            | Self::EditScrollbackForPaneWithId(..)
             | Self::WriteToPaneId(..)
             | Self::Paste(..)
             | Self::SetPaneColor(..)
             | Self::WriteKeyToPaneId(..)
             | Self::CopyTextToClipboard(..)
-            | Self::MovePaneWithPaneId(..)
-            | Self::MovePaneWithPaneIdInDirection(..)
-            | Self::ClearScreenForPaneId(..)
-            | Self::ScrollUpInPaneId(..)
-            | Self::ScrollDownInPaneId(..)
-            | Self::ScrollToTopInPaneId(..)
-            | Self::ScrollToBottomInPaneId(..)
-            | Self::PageScrollUpInPaneId(..)
-            | Self::PageScrollDownInPaneId(..)
-            | Self::TogglePaneIdFullscreen(..)
-            | Self::TogglePaneEmbedOrEjectForPaneId(..)
             | Self::CloseTabWithIndex(..)
             | Self::BreakPanesToNewTab { .. }
             | Self::BreakPanesToTabWithIndex { .. }
             | Self::ListClientsToPlugin(..)
-            | Self::TogglePanePinned(..)
             | Self::SetFloatingPanePinned(..)
             | Self::StackPanes(..)
             | Self::PaneTabsAction(..)
@@ -358,27 +331,7 @@ impl ScreenInstruction {
             | Self::UpdateBackgroundPluginSubscriptions(..)
             | Self::ClearHintTextCache
             | Self::BroadcastModeUpdate(..)
-            | Self::ScrollUpWithPaneId(..)
-            | Self::ScrollDownWithPaneId(..)
-            | Self::ScrollToTopWithPaneId(..)
-            | Self::ScrollToBottomWithPaneId(..)
-            | Self::PageScrollUpWithPaneId(..)
-            | Self::PageScrollDownWithPaneId(..)
-            | Self::HalfPageScrollUpWithPaneId(..)
-            | Self::HalfPageScrollDownWithPaneId(..)
-            | Self::ResizeWithPaneId(..)
-            | Self::MovePaneWithPaneIdCli(..)
-            | Self::MovePaneBackwardsWithPaneId(..)
-            | Self::ClearScreenWithPaneId(..)
-            | Self::EditScrollbackWithPaneId(..)
-            | Self::ToggleFullscreenWithPaneId(..)
-            | Self::ToggleNoUiFullscreenWithPaneId(..)
-            | Self::TogglePaneEmbedOrFloatingWithPaneId(..)
             | Self::ClosePaneByRef(..)
-            | Self::CloseFocusWithPaneId(..)
-            | Self::RenamePaneWithPaneId(..)
-            | Self::UndoRenamePaneWithPaneId(..)
-            | Self::TogglePanePinnedWithPaneId(..)
             | Self::UndoRenameTabWithTabId(..)
             | Self::ToggleActiveSyncTabWithTabId(..)
             | Self::ToggleFloatingPanesWithTabId(..)

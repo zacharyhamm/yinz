@@ -7,6 +7,7 @@ use super::{Screen, ScreenInstruction};
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
 use crate::route::NotificationEnd;
+use yinz_bus::screen::PaneTarget;
 
 impl Screen {
     /// Whether `pane_id` was a pane once and has since been closed, or names a plugin the
@@ -61,7 +62,10 @@ impl Screen {
     ) -> Option<ScreenInstruction> {
         use ScreenInstruction as I;
         match event {
-            I::CloseFocusWithPaneId(pane_id, completion) => match pane_id {
+            I::CloseFocus {
+                target: PaneTarget::Pane(pane_id),
+                completion,
+            } => match pane_id {
                 // Closing a headless plugin, or one still resolving its repository, unloads it;
                 // the plugin thread reports the unload with `PluginUnloaded`, and the action is
                 // done once it is asked for.
@@ -70,30 +74,59 @@ impl Screen {
                     drop(completion);
                     None
                 },
-                _ => Some(I::CloseFocusWithPaneId(pane_id, completion)),
+                _ => Some(I::CloseFocus {
+                    target: PaneTarget::Pane(pane_id),
+                    completion,
+                }),
             },
-            // One pane, and a completion to answer.
-            I::RenamePane(pane_id, _, completion)
-            | I::RenamePaneWithPaneId(pane_id, _, completion)
-            | I::UndoRenamePaneWithPaneId(pane_id, completion)
-            | I::TogglePanePinnedWithPaneId(pane_id, completion)
-            | I::TogglePaneEmbedOrFloatingWithPaneId(pane_id, completion)
-            | I::ToggleFullscreenWithPaneId(pane_id, completion)
-            | I::ToggleNoUiFullscreenWithPaneId(pane_id, completion)
-            | I::ScrollUpWithPaneId(pane_id, completion)
-            | I::ScrollDownWithPaneId(pane_id, completion)
-            | I::ScrollToTopWithPaneId(pane_id, completion)
-            | I::ScrollToBottomWithPaneId(pane_id, completion)
-            | I::PageScrollUpWithPaneId(pane_id, completion)
-            | I::PageScrollDownWithPaneId(pane_id, completion)
-            | I::HalfPageScrollUpWithPaneId(pane_id, completion)
-            | I::HalfPageScrollDownWithPaneId(pane_id, completion)
-            | I::ResizeWithPaneId(pane_id, _, completion)
-            | I::MovePaneWithPaneIdCli(pane_id, _, completion)
-            | I::MovePaneBackwardsWithPaneId(pane_id, completion)
-            | I::ClearScreenWithPaneId(pane_id, completion)
-            | I::EditScrollbackWithPaneId(pane_id, _, completion)
-            | I::EditScrollbackForPaneWithId(pane_id, completion)
+            // One pane, and a completion to answer. A plugin command that names a pane by id
+            // (`PaneUnreported`) carries none, so only the log says why nothing happened.
+            I::RenamePane {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+                ..
+            }
+            | I::UndoRenamePane {
+                target: PaneTarget::Pane(pane_id),
+                completion,
+            }
+            | I::TogglePanePinned {
+                target: PaneTarget::Pane(pane_id),
+                completion,
+            }
+            | I::TogglePaneEmbedOrFloating {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+            }
+            | I::ToggleFullscreen {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+                ..
+            }
+            | I::Scroll {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+                ..
+            }
+            | I::ResizePane {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+                ..
+            }
+            | I::MovePane {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+                ..
+            }
+            | I::ClearScreen {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+            }
+            | I::EditScrollback {
+                target: PaneTarget::Pane(pane_id) | PaneTarget::PaneUnreported(pane_id),
+                completion,
+                ..
+            }
             | I::TogglePaneBorderless(pane_id, completion)
             | I::SetPaneBorderless(pane_id, _, completion)
             | I::WriteToPaneId(_, pane_id, completion)
@@ -150,18 +183,6 @@ impl Screen {
             | I::UnsuppressPane(pane_id, _)
             | I::UnsuppressOrExpandPane(pane_id, _)
             | I::SetFloatingPanePinned(pane_id, _)
-            | I::MovePaneWithPaneId(pane_id)
-            | I::MovePaneWithPaneIdInDirection(pane_id, _)
-            | I::ResizePaneWithId(_, pane_id)
-            | I::TogglePaneIdFullscreen(pane_id)
-            | I::TogglePaneEmbedOrEjectForPaneId(pane_id)
-            | I::ClearScreenForPaneId(pane_id)
-            | I::ScrollUpInPaneId(pane_id)
-            | I::ScrollDownInPaneId(pane_id)
-            | I::ScrollToTopInPaneId(pane_id)
-            | I::ScrollToBottomInPaneId(pane_id)
-            | I::PageScrollUpInPaneId(pane_id)
-            | I::PageScrollDownInPaneId(pane_id)
             | I::RevealPaneWithId(pane_id, _, _)
                 if let Some(plugin_id) = self.headless_plugin(pane_id) =>
             {

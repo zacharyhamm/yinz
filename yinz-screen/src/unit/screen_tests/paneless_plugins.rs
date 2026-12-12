@@ -2067,7 +2067,7 @@ impl Answers {
     }
 }
 
-/// `yinz action close-pane --pane-id plugin_N` sends `CloseFocusWithPaneId`. For a headless
+/// `yinz action close-pane --pane-id plugin_N` sends `CloseFocus` with a `Pane` target. For a headless
 /// plugin it unloads the plugin and answers, as `ClosePane` does, through the screen thread's
 /// dispatch rather than only through `close_pane_from_instruction`.
 #[test]
@@ -2086,10 +2086,10 @@ fn closing_a_headless_plugin_by_id_through_the_screen_thread_unloads_it() {
         })
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::CloseFocusWithPaneId(
-            PaneId::Plugin(PLUGIN),
-            answers.completion("close"),
-        ))
+        .send(ScreenInstruction::CloseFocus {
+            target: PaneTarget::Pane(PaneId::Plugin(PLUGIN)),
+            completion: answers.completion("close"),
+        })
         .unwrap();
 
     let answered = answers.wait_for(1);
@@ -2114,10 +2114,10 @@ fn closing_a_pane_id_that_never_existed_is_an_error() {
         PaneId::Terminal(TerminalId::new(99)),
     ] {
         mock.to_screen
-            .send(ScreenInstruction::CloseFocusWithPaneId(
-                pane_id,
-                answers.completion(&format!("{pane_id:?}")),
-            ))
+            .send(ScreenInstruction::CloseFocus {
+                target: PaneTarget::Pane(pane_id),
+                completion: answers.completion(&format!("{pane_id:?}")),
+            })
             .unwrap();
     }
     let answered = answers.wait_for(2);
@@ -2130,6 +2130,73 @@ fn closing_a_pane_id_that_never_existed_is_an_error() {
                 .as_deref()
                 .is_some_and(|error| error.contains("not found")),
             "{label}: {result:?}"
+        );
+    }
+}
+
+/// A pane-targeted instruction whose (operation, target kind) pair no producer sends is refused
+/// with an error naming both, instead of reaching a handler written for another kind.
+#[test]
+fn unsent_pane_target_combinations_are_refused_naming_the_operation_and_kind() {
+    let mut mock = MockScreen::new(SIZE);
+    let screen_thread = mock.run(None, vec![]);
+    let answers = Answers::new();
+    let target = PaneTarget::PaneUnreported(PaneId::Terminal(TerminalId::new(0)));
+    let c = |operation: &str| answers.completion(operation);
+    let refused = vec![
+        ScreenInstruction::Scroll {
+            target,
+            motion: ScrollMotion::HalfPageUp,
+            completion: c("Scroll HalfPageUp"),
+        },
+        ScreenInstruction::Scroll {
+            target,
+            motion: ScrollMotion::HalfPageDown,
+            completion: c("Scroll HalfPageDown"),
+        },
+        ScreenInstruction::MovePane {
+            target,
+            movement: PaneMovement::Previous,
+            completion: c("MovePane Previous"),
+        },
+        ScreenInstruction::EditScrollback {
+            target,
+            ansi: true,
+            completion: c("EditScrollback with ANSI"),
+        },
+        ScreenInstruction::UndoRenamePane {
+            target,
+            completion: c("UndoRenamePane"),
+        },
+        ScreenInstruction::TogglePanePinned {
+            target,
+            completion: c("TogglePanePinned"),
+        },
+        ScreenInstruction::ToggleFullscreen {
+            target,
+            no_ui: true,
+            completion: c("ToggleFullscreen without UI"),
+        },
+        ScreenInstruction::CloseFocus {
+            target,
+            completion: c("CloseFocus"),
+        },
+    ];
+    let count = refused.len();
+    for instruction in refused {
+        mock.to_screen.send(instruction).unwrap();
+    }
+    let answered = answers.wait_for(count);
+    mock.teardown(vec![screen_thread]);
+    assert_eq!(answered.len(), count, "{answered:?}");
+    for (operation, result) in answered {
+        assert_eq!(result.exit_status, Some(1), "{operation}");
+        assert_eq!(
+            result.error_message,
+            Some(format!(
+                "{operation} does not accept a PaneUnreported target"
+            )),
+            "{operation}"
         );
     }
 }
@@ -2153,20 +2220,53 @@ fn requests_for_a_headless_plugins_pane_say_it_runs_headless() {
         .unwrap();
     let c = |label: &str| answers.completion(label);
     let requests = vec![
-        ScreenInstruction::RenamePane(headless, b"name".to_vec(), c("rename")),
-        ScreenInstruction::RenamePaneWithPaneId(headless, b"name".to_vec(), c("rename by id")),
-        ScreenInstruction::UndoRenamePaneWithPaneId(headless, c("undo rename")),
-        ScreenInstruction::TogglePanePinnedWithPaneId(headless, c("pin")),
-        ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(headless, c("float")),
-        ScreenInstruction::ToggleFullscreenWithPaneId(headless, c("fullscreen")),
-        ScreenInstruction::ScrollUpWithPaneId(headless, c("scroll")),
-        ScreenInstruction::ResizeWithPaneId(
-            headless,
-            ResizeStrategy::new(Resize::Increase, None),
-            c("resize"),
-        ),
-        ScreenInstruction::MovePaneWithPaneIdCli(headless, Some(Direction::Left), c("move")),
-        ScreenInstruction::EditScrollbackWithPaneId(headless, false, c("edit scrollback")),
+        ScreenInstruction::RenamePane {
+            target: PaneTarget::PaneUnreported(headless),
+            name: b"name".to_vec(),
+            completion: c("rename"),
+        },
+        ScreenInstruction::RenamePane {
+            target: PaneTarget::Pane(headless),
+            name: b"name".to_vec(),
+            completion: c("rename by id"),
+        },
+        ScreenInstruction::UndoRenamePane {
+            target: PaneTarget::Pane(headless),
+            completion: c("undo rename"),
+        },
+        ScreenInstruction::TogglePanePinned {
+            target: PaneTarget::Pane(headless),
+            completion: c("pin"),
+        },
+        ScreenInstruction::TogglePaneEmbedOrFloating {
+            target: PaneTarget::Pane(headless),
+            completion: c("float"),
+        },
+        ScreenInstruction::ToggleFullscreen {
+            target: PaneTarget::Pane(headless),
+            no_ui: false,
+            completion: c("fullscreen"),
+        },
+        ScreenInstruction::Scroll {
+            target: PaneTarget::Pane(headless),
+            motion: ScrollMotion::Up,
+            completion: c("scroll"),
+        },
+        ScreenInstruction::ResizePane {
+            target: PaneTarget::Pane(headless),
+            strategy: ResizeStrategy::new(Resize::Increase, None),
+            completion: c("resize"),
+        },
+        ScreenInstruction::MovePane {
+            target: PaneTarget::Pane(headless),
+            movement: PaneMovement::next_or(Some(Direction::Left)),
+            completion: c("move"),
+        },
+        ScreenInstruction::EditScrollback {
+            target: PaneTarget::Pane(headless),
+            ansi: false,
+            completion: c("edit scrollback"),
+        },
         ScreenInstruction::WriteToPaneId(b"x".to_vec(), headless, c("write")),
         ScreenInstruction::TogglePaneBorderless(headless, c("borderless")),
         ScreenInstruction::SetPaneAgent(headless, None, c("agent")),

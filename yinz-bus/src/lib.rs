@@ -32,6 +32,7 @@ pub mod pty;
 pub mod pty_writer;
 pub mod route;
 pub mod screen;
+pub mod screen_target;
 pub mod scrollback_dump;
 pub mod server_instruction;
 pub mod session_layout_metadata;

@@ -11,7 +11,7 @@ use crate::pty::VteBytes;
 use crate::pty_writer::PtyWriteInstruction;
 use crate::route::NotificationEnd;
 use crate::screen::GuestModalOutcome;
-use crate::screen::ScreenInstruction;
+use crate::screen::{PaneTarget, ScreenInstruction};
 use crate::ui::loading_indication::LoadingIndication;
 use crate::ClientId;
 use std::time::Duration;
@@ -626,10 +626,10 @@ impl Tab {
                         },
                         Some(AdjustedInput::CloseThisPane) => {
                             self.senders
-                                .send_to_screen(ScreenInstruction::CloseFocusWithPaneId(
-                                    PaneId::Terminal(active_terminal_id),
-                                    completion_tx.take(),
-                                ))
+                                .send_to_screen(ScreenInstruction::CloseFocus {
+                                    target: PaneTarget::Pane(PaneId::Terminal(active_terminal_id)),
+                                    completion: completion_tx.take(),
+                                })
                                 .with_context(err_context)?;
                             should_update_ui = true;
                         },

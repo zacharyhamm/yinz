@@ -2536,8 +2536,14 @@ fn attachment_generation_retired_focus_commands_preserve_the_live_pane() {
     tab.handle_pty_bytes(TerminalId::new(1), b"still-running".to_vec())
         .unwrap();
     for instruction in [
-        ScreenInstruction::ClearScreen(old, None),
-        ScreenInstruction::CloseFocusedPane(old, None),
+        ScreenInstruction::ClearScreen {
+            target: PaneTarget::Focused(old),
+            completion: None,
+        },
+        ScreenInstruction::CloseFocus {
+            target: PaneTarget::Focused(old),
+            completion: None,
+        },
     ] {
         assert!(process_instruction(&mut screen, &mut state, instruction)
             .unwrap()
@@ -2555,7 +2561,10 @@ fn attachment_generation_retired_focus_commands_preserve_the_live_pane() {
     assert!(process_instruction(
         &mut screen,
         &mut state,
-        ScreenInstruction::ClearScreen(cli, None)
+        ScreenInstruction::ClearScreen {
+            target: PaneTarget::Focused(cli),
+            completion: None
+        }
     )
     .unwrap()
     .is_continue());
@@ -2563,7 +2572,10 @@ fn attachment_generation_retired_focus_commands_preserve_the_live_pane() {
     assert!(process_instruction(
         &mut screen,
         &mut state,
-        ScreenInstruction::CloseFocusedPane(cli, None)
+        ScreenInstruction::CloseFocus {
+            target: PaneTarget::Focused(cli),
+            completion: None
+        }
     )
     .unwrap()
     .is_continue());

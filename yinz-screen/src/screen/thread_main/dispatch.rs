@@ -1,4 +1,6 @@
 use super::*;
+use yinz_bus::screen::{PaneMovement, PaneTarget, ScrollMotion};
+use yinz_types::geometry::Direction;
 
 pub(super) fn dispatch(
     screen: &mut Screen,
@@ -100,11 +102,299 @@ pub(super) fn dispatch(
         ScreenInstruction::OpenInPlaceEditor(pid, client_tab_index_or_pane_id) => {
             panes::open_in_place_editor(state, screen, pid, client_tab_index_or_pane_id)?
         },
-        ScreenInstruction::TogglePaneEmbedOrFloating(client_id, _completion_tx) => {
-            active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| tab
-                    .toggle_pane_embed_or_floating(client_id), ?);
-            screen.log_and_report_session_state()?;
-            screen.render()?;
+        ScreenInstruction::Scroll {
+            target,
+            motion,
+            mut completion,
+        } => match (target, motion) {
+            (PaneTarget::Focused(client_id), ScrollMotion::Up) => {
+                input::scroll_up(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::Down) => {
+                input::scroll_down(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::ToBottom) => {
+                input::scroll_to_bottom(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::ToTop) => {
+                input::scroll_to_top(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::PageUp) => {
+                input::page_scroll_up(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::PageDown) => {
+                input::page_scroll_down(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::HalfPageUp) => {
+                input::half_page_scroll_up(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), ScrollMotion::HalfPageDown) => {
+                input::half_page_scroll_down(screen, client_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), ScrollMotion::Up) => {
+                input::scroll_up_in_pane_id(screen, pane_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), ScrollMotion::Down) => {
+                input::scroll_down_in_pane_id(screen, pane_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), ScrollMotion::ToTop) => {
+                input::scroll_to_top_in_pane_id(screen, pane_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), ScrollMotion::ToBottom) => {
+                input::scroll_to_bottom_in_pane_id(screen, pane_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), ScrollMotion::PageUp) => {
+                input::page_scroll_up_in_pane_id(screen, pane_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), ScrollMotion::PageDown) => {
+                input::page_scroll_down_in_pane_id(screen, pane_id)?
+            },
+            (
+                target @ PaneTarget::PaneUnreported(_),
+                ScrollMotion::HalfPageUp | ScrollMotion::HalfPageDown,
+            ) => Screen::refuse_pane_target(&format!("Scroll {motion:?}"), target, &mut completion),
+            (PaneTarget::Pane(pane_id), ScrollMotion::Up) => {
+                input::scroll_up_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::Down) => {
+                input::scroll_down_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::ToTop) => {
+                input::scroll_to_top_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::ToBottom) => {
+                input::scroll_to_bottom_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::PageUp) => {
+                input::page_scroll_up_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::PageDown) => {
+                input::page_scroll_down_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::HalfPageUp) => {
+                input::half_page_scroll_up_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), ScrollMotion::HalfPageDown) => {
+                input::half_page_scroll_down_with_pane_id(screen, pane_id, completion)?
+            },
+        },
+        ScreenInstruction::ClearScreen {
+            target,
+            mut completion,
+        } => match target {
+            PaneTarget::Focused(client_id) => panes::clear_screen(screen, client_id)?,
+            PaneTarget::PaneUnreported(pane_id) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.clear_screen_for_pane_id(pane_id);
+                }
+                screen.render()?;
+            },
+            PaneTarget::Pane(pane_id) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.clear_screen_by_pane_id(pane_id).non_fatal();
+                } else {
+                    Screen::report_pane_not_found(pane_id, &mut completion);
+                }
+                screen.render()?;
+            },
+        },
+        ScreenInstruction::MovePane {
+            target,
+            movement,
+            mut completion,
+        } => match (target, movement) {
+            (PaneTarget::Focused(client_id), PaneMovement::Next) => {
+                panes::move_pane(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), PaneMovement::Previous) => {
+                panes::move_pane_backwards(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), PaneMovement::Direction(Direction::Down)) => {
+                panes::move_pane_down(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), PaneMovement::Direction(Direction::Up)) => {
+                panes::move_pane_up(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), PaneMovement::Direction(Direction::Right)) => {
+                panes::move_pane_right(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), PaneMovement::Direction(Direction::Left)) => {
+                panes::move_pane_left(screen, client_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), PaneMovement::Next) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.move_pane(pane_id);
+                }
+                screen.render()?;
+            },
+            (PaneTarget::PaneUnreported(pane_id), PaneMovement::Direction(direction)) => {
+                panes::move_pane_with_pane_id_in_direction(screen, pane_id, direction)?
+            },
+            (target @ PaneTarget::PaneUnreported(_), PaneMovement::Previous) => {
+                Screen::refuse_pane_target("MovePane Previous", target, &mut completion)
+            },
+            (PaneTarget::Pane(pane_id), PaneMovement::Next) => {
+                panes::move_pane_with_pane_id_cli(screen, pane_id, None, completion)?
+            },
+            (PaneTarget::Pane(pane_id), PaneMovement::Direction(direction)) => {
+                panes::move_pane_with_pane_id_cli(screen, pane_id, Some(direction), completion)?
+            },
+            (PaneTarget::Pane(pane_id), PaneMovement::Previous) => {
+                panes::move_pane_backwards_with_pane_id(screen, pane_id, completion)?
+            },
+        },
+        ScreenInstruction::EditScrollback {
+            target,
+            ansi,
+            mut completion,
+        } => match (target, ansi) {
+            (PaneTarget::Focused(client_id), ansi) => {
+                input::edit_scrollback(screen, client_id, ansi, completion)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), false) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.edit_scrollback_for_pane_with_id(pane_id, completion)
+                        .non_fatal();
+                }
+                screen.render()?;
+            },
+            (target @ PaneTarget::PaneUnreported(_), true) => {
+                Screen::refuse_pane_target("EditScrollback with ANSI", target, &mut completion)
+            },
+            (PaneTarget::Pane(pane_id), ansi) => {
+                input::edit_scrollback_with_pane_id(screen, pane_id, ansi, completion)?
+            },
+        },
+        ScreenInstruction::ResizePane {
+            target,
+            strategy,
+            completion,
+        } => match target {
+            PaneTarget::Focused(client_id) => layout::resize(screen, client_id, strategy)?,
+            PaneTarget::PaneUnreported(pane_id) => {
+                screen.resize_pane_with_id(strategy, pane_id)?;
+            },
+            PaneTarget::Pane(pane_id) => {
+                layout::resize_with_pane_id(screen, pane_id, strategy, completion)?
+            },
+        },
+        ScreenInstruction::RenamePane {
+            target,
+            name,
+            completion,
+        } => match target {
+            PaneTarget::Focused(client_id) => {
+                panes::rename_active_pane(screen, name, client_id, completion)?
+            },
+            PaneTarget::PaneUnreported(pane_id) => panes::rename_pane(screen, pane_id, name)?,
+            PaneTarget::Pane(pane_id) => {
+                panes::rename_pane_with_pane_id(screen, pane_id, name, completion)?
+            },
+        },
+        ScreenInstruction::UndoRenamePane {
+            target,
+            mut completion,
+        } => match target {
+            PaneTarget::Focused(client_id) => {
+                active_tab_and_connected_client_id!(
+                    screen,
+                    client_id,
+                    |tab: &mut Tab, client_id: ClientId| tab.undo_active_rename_pane(client_id), ?
+                );
+                screen.render()?;
+            },
+            PaneTarget::Pane(pane_id) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.undo_rename_pane_by_pane_id(pane_id);
+                } else {
+                    Screen::report_pane_not_found(pane_id, &mut completion);
+                }
+                screen.render()?;
+            },
+            target @ PaneTarget::PaneUnreported(_) => {
+                Screen::refuse_pane_target("UndoRenamePane", target, &mut completion)
+            },
+        },
+        ScreenInstruction::TogglePanePinned {
+            target,
+            mut completion,
+        } => match target {
+            PaneTarget::Focused(client_id) => {
+                screen.toggle_pane_pinned(client_id);
+            },
+            PaneTarget::Pane(pane_id) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.toggle_pane_pinned_by_pane_id(pane_id);
+                } else {
+                    Screen::report_pane_not_found(pane_id, &mut completion);
+                }
+            },
+            target @ PaneTarget::PaneUnreported(_) => {
+                Screen::refuse_pane_target("TogglePanePinned", target, &mut completion)
+            },
+        },
+        ScreenInstruction::TogglePaneEmbedOrFloating { target, completion } => match target {
+            PaneTarget::Focused(client_id) => {
+                active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| tab
+                        .toggle_pane_embed_or_floating(client_id), ?);
+                screen.log_and_report_session_state()?;
+                screen.render()?;
+            },
+            PaneTarget::PaneUnreported(pane_id) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, None)
+                        .non_fatal();
+                }
+                screen.sync_nested_guest_fullscreen_state();
+                screen.render()?;
+            },
+            PaneTarget::Pane(pane_id) => {
+                panes::toggle_pane_embed_or_floating_with_pane_id(screen, pane_id, completion)?
+            },
+        },
+        ScreenInstruction::ToggleFullscreen {
+            target,
+            no_ui,
+            mut completion,
+        } => match (target, no_ui) {
+            (PaneTarget::Focused(client_id), false) => {
+                panes::toggle_active_terminal_fullscreen(screen, client_id)?
+            },
+            (PaneTarget::Focused(client_id), true) => {
+                panes::toggle_active_terminal_no_ui_fullscreen(screen, client_id)?
+            },
+            (PaneTarget::PaneUnreported(pane_id), false) => {
+                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
+                    tab.toggle_pane_fullscreen(pane_id);
+                }
+                // Rendering no longer reconciles nested guests, so a zoomed guest
+                // must learn here that its host left fullscreen.
+                screen.sync_nested_guest_fullscreen_state();
+                screen.render()?;
+            },
+            (target @ PaneTarget::PaneUnreported(_), true) => {
+                Screen::refuse_pane_target("ToggleFullscreen without UI", target, &mut completion)
+            },
+            (PaneTarget::Pane(pane_id), false) => {
+                panes::toggle_fullscreen_with_pane_id(screen, pane_id, completion)?
+            },
+            (PaneTarget::Pane(pane_id), true) => {
+                panes::toggle_no_ui_fullscreen_with_pane_id(screen, pane_id, completion)?
+            },
+        },
+        ScreenInstruction::CloseFocus {
+            target,
+            mut completion,
+        } => match target {
+            PaneTarget::Focused(client_id) => {
+                input::close_focused_pane(screen, client_id, completion)?
+            },
+            PaneTarget::Pane(pane_id) => {
+                input::close_focus_with_pane_id(screen, pane_id, completion)?
+            },
+            target @ PaneTarget::PaneUnreported(_) => {
+                Screen::refuse_pane_target("CloseFocus", target, &mut completion)
+            },
         },
         ScreenInstruction::ToggleFloatingPanes(client_id, default_shell, completion_tx) => {
             panes::toggle_floating_panes(screen, client_id, default_shell, completion_tx)?
@@ -197,9 +487,6 @@ pub(super) fn dispatch(
             client_id,
             completion,
         )?,
-        ScreenInstruction::Resize(client_id, strategy, _completion_tx) => {
-            layout::resize(screen, client_id, strategy)?
-        },
         ScreenInstruction::SwitchFocus(client_id, _completion_tx) => {
             input::switch_focus(screen, client_id)?
         },
@@ -229,9 +516,6 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::MoveFocusUp(client_id, _completion_tx) => {
             input::move_focus_up(screen, client_id, _completion_tx)?
-        },
-        ScreenInstruction::ClearScreen(client_id, _completion_tx) => {
-            panes::clear_screen(screen, client_id)?
         },
         ScreenInstruction::DumpScreen(
             file,
@@ -357,9 +641,6 @@ pub(super) fn dispatch(
         ScreenInstruction::ListClientsToPlugin(plugin_id, client_id, generation) => {
             plugins::list_clients_to_plugin(screen, plugin_id, client_id, generation)?
         },
-        ScreenInstruction::EditScrollback(client_id, ansi, completion_tx) => {
-            input::edit_scrollback(screen, client_id, ansi, completion_tx)?
-        },
         ScreenInstruction::GetPaneScrollback {
             pane_id,
             client_id,
@@ -372,41 +653,11 @@ pub(super) fn dispatch(
             get_full_scrollback,
             response_channel,
         )?,
-        ScreenInstruction::ScrollUp(client_id, _completion_tx) => {
-            input::scroll_up(screen, client_id)?
-        },
-        ScreenInstruction::MovePane(client_id, _completion_tx) => {
-            panes::move_pane(screen, client_id)?
-        },
-        ScreenInstruction::MovePaneBackwards(client_id, _completion_tx) => {
-            panes::move_pane_backwards(screen, client_id)?
-        },
-        ScreenInstruction::MovePaneDown(client_id, _completion_tx) => {
-            panes::move_pane_down(screen, client_id)?
-        },
-        ScreenInstruction::MovePaneUp(client_id, _completion_tx) => {
-            panes::move_pane_up(screen, client_id)?
-        },
-        ScreenInstruction::MovePaneRight(client_id, _completion_tx) => {
-            panes::move_pane_right(screen, client_id)?
-        },
-        ScreenInstruction::MovePaneLeft(client_id, _completion_tx) => {
-            panes::move_pane_left(screen, client_id)?
-        },
         ScreenInstruction::ScrollUpAt(point, client_id, _completion_tx) => {
             input::scroll_up_at(screen, point, client_id)?
         },
-        ScreenInstruction::ScrollDown(client_id, _completion_tx) => {
-            input::scroll_down(screen, client_id)?
-        },
         ScreenInstruction::ScrollDownAt(point, client_id, _completion_tx) => {
             input::scroll_down_at(screen, point, client_id)?
-        },
-        ScreenInstruction::ScrollToBottom(client_id, _completion_tx) => {
-            input::scroll_to_bottom(screen, client_id)?
-        },
-        ScreenInstruction::ScrollToTop(client_id, _completion_tx) => {
-            input::scroll_to_top(screen, client_id)?
         },
         ScreenInstruction::ScrollToPreviousPrompt(client_id, _completion_tx) => {
             input::scroll_to_previous_prompt(screen, client_id)?
@@ -453,18 +704,6 @@ pub(super) fn dispatch(
             }
             screen.render()?;
         },
-        ScreenInstruction::PageScrollUp(client_id, _completion_tx) => {
-            input::page_scroll_up(screen, client_id)?
-        },
-        ScreenInstruction::PageScrollDown(client_id, _completion_tx) => {
-            input::page_scroll_down(screen, client_id)?
-        },
-        ScreenInstruction::HalfPageScrollUp(client_id, _completion_tx) => {
-            input::half_page_scroll_up(screen, client_id)?
-        },
-        ScreenInstruction::HalfPageScrollDown(client_id, _completion_tx) => {
-            input::half_page_scroll_down(screen, client_id)?
-        },
         ScreenInstruction::ClearScroll(None, client_id)
             if screen.palette.palette_owns_input(client_id)
                 || screen.permissions.permission_modal_open(client_id) => {},
@@ -474,9 +713,6 @@ pub(super) fn dispatch(
             }
         },
         ScreenInstruction::ClearScroll(None, client_id) => input::clear_scroll(screen, client_id)?,
-        ScreenInstruction::CloseFocusedPane(client_id, completion_tx) => {
-            input::close_focused_pane(screen, client_id, completion_tx)?
-        },
         ScreenInstruction::SetSelectable(pid, selectable) => {
             panes::set_selectable(state, screen, pid, selectable)?
         },
@@ -526,20 +762,6 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::SetPaneCaption(pane_id, caption) => {
             panes::set_pane_caption(state, screen, pane_id, caption)?
-        },
-        ScreenInstruction::UndoRenamePane(client_id, _completion_tx) => {
-            active_tab_and_connected_client_id!(
-                screen,
-                client_id,
-                |tab: &mut Tab, client_id: ClientId| tab.undo_active_rename_pane(client_id), ?
-            );
-            screen.render()?;
-        },
-        ScreenInstruction::ToggleActiveTerminalFullscreen(client_id, _completion_tx) => {
-            panes::toggle_active_terminal_fullscreen(screen, client_id)?
-        },
-        ScreenInstruction::ToggleActiveTerminalNoUiFullscreen(client_id, _completion_tx) => {
-            panes::toggle_active_terminal_no_ui_fullscreen(screen, client_id)?
         },
         ScreenInstruction::TogglePaneFrames(_completion_tx) => panes::toggle_pane_frames(screen)?,
         ScreenInstruction::SetPaneFrameStyle(pane_frame_style, _completion_tx) => {
@@ -1213,12 +1435,6 @@ pub(super) fn dispatch(
             client_id,
             completion_tx,
         )?,
-        ScreenInstruction::RenamePane(pane_id, new_name, _completion_tx) => {
-            panes::rename_pane(screen, pane_id, new_name)?
-        },
-        ScreenInstruction::RenameActivePane(new_name, client_id, completion_tx) => {
-            panes::rename_active_pane(screen, new_name, client_id, completion_tx)?
-        },
         ScreenInstruction::RenameTab(tab_index, new_name, _completion_tx) => {
             tabs::rename_tab(screen, tab_index, new_name)?
         },
@@ -1566,16 +1782,6 @@ pub(super) fn dispatch(
         ScreenInstruction::RunCommandInPane(terminal_pane_id, run_command, keep_scrollback) => {
             panes::run_command_in_pane(screen, terminal_pane_id, run_command, keep_scrollback)?
         },
-        ScreenInstruction::ResizePaneWithId(resize, pane_id) => {
-            screen.resize_pane_with_id(resize, pane_id)?;
-        },
-        ScreenInstruction::EditScrollbackForPaneWithId(pane_id, completion_tx) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.edit_scrollback_for_pane_with_id(pane_id, completion_tx)
-                    .non_fatal();
-            }
-            screen.render()?;
-        },
         ScreenInstruction::WriteToPaneId(bytes, pane_id, _completion) => {
             screen
                 .write_to_pane_id(&None, bytes, false, pane_id, None, _completion)
@@ -1707,56 +1913,6 @@ pub(super) fn dispatch(
         ScreenInstruction::CopyTextToClipboard(text, plugin_id) => {
             input::copy_text_to_clipboard(screen, text, plugin_id)?
         },
-        ScreenInstruction::MovePaneWithPaneId(pane_id) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.move_pane(pane_id);
-            }
-            screen.render()?;
-        },
-        ScreenInstruction::MovePaneWithPaneIdInDirection(pane_id, direction) => {
-            panes::move_pane_with_pane_id_in_direction(screen, pane_id, direction)?
-        },
-        ScreenInstruction::ClearScreenForPaneId(pane_id) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.clear_screen_for_pane_id(pane_id);
-            }
-            screen.render()?;
-        },
-        ScreenInstruction::ScrollUpInPaneId(pane_id) => {
-            input::scroll_up_in_pane_id(screen, pane_id)?
-        },
-        ScreenInstruction::ScrollDownInPaneId(pane_id) => {
-            input::scroll_down_in_pane_id(screen, pane_id)?
-        },
-        ScreenInstruction::ScrollToTopInPaneId(pane_id) => {
-            input::scroll_to_top_in_pane_id(screen, pane_id)?
-        },
-        ScreenInstruction::ScrollToBottomInPaneId(pane_id) => {
-            input::scroll_to_bottom_in_pane_id(screen, pane_id)?
-        },
-        ScreenInstruction::PageScrollUpInPaneId(pane_id) => {
-            input::page_scroll_up_in_pane_id(screen, pane_id)?
-        },
-        ScreenInstruction::PageScrollDownInPaneId(pane_id) => {
-            input::page_scroll_down_in_pane_id(screen, pane_id)?
-        },
-        ScreenInstruction::TogglePaneIdFullscreen(pane_id) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.toggle_pane_fullscreen(pane_id);
-            }
-            // Rendering no longer reconciles nested guests, so a zoomed guest
-            // must learn here that its host left fullscreen.
-            screen.sync_nested_guest_fullscreen_state();
-            screen.render()?;
-        },
-        ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(pane_id) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, None)
-                    .non_fatal();
-            }
-            screen.sync_nested_guest_fullscreen_state();
-            screen.render()?;
-        },
         ScreenInstruction::CloseTabWithIndex(tab_index) => {
             tabs::close_tab_with_index(screen, tab_index)?
         },
@@ -1790,9 +1946,6 @@ pub(super) fn dispatch(
             client_id,
             completion_tx,
         )?,
-        ScreenInstruction::TogglePanePinned(client_id, _completion_tx) => {
-            screen.toggle_pane_pinned(client_id);
-        },
         ScreenInstruction::SetFloatingPanePinned(pane_id, should_be_pinned) => {
             screen.set_floating_pane_pinned(pane_id, should_be_pinned);
         },
@@ -2028,82 +2181,8 @@ pub(super) fn dispatch(
             screen.broadcast_mode_update(mode_info, target_client_id)?;
         },
         // Pane-targeting CLI handlers,
-        ScreenInstruction::ScrollUpWithPaneId(pane_id, _completion_tx) => {
-            input::scroll_up_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::ScrollDownWithPaneId(pane_id, _completion_tx) => {
-            input::scroll_down_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::ScrollToTopWithPaneId(pane_id, _completion_tx) => {
-            input::scroll_to_top_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::ScrollToBottomWithPaneId(pane_id, _completion_tx) => {
-            input::scroll_to_bottom_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::PageScrollUpWithPaneId(pane_id, _completion_tx) => {
-            input::page_scroll_up_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::PageScrollDownWithPaneId(pane_id, _completion_tx) => {
-            input::page_scroll_down_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::HalfPageScrollUpWithPaneId(pane_id, _completion_tx) => {
-            input::half_page_scroll_up_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::HalfPageScrollDownWithPaneId(pane_id, _completion_tx) => {
-            input::half_page_scroll_down_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::ResizeWithPaneId(pane_id, strategy, _completion_tx) => {
-            layout::resize_with_pane_id(screen, pane_id, strategy, _completion_tx)?
-        },
-        ScreenInstruction::MovePaneWithPaneIdCli(pane_id, direction, _completion_tx) => {
-            panes::move_pane_with_pane_id_cli(screen, pane_id, direction, _completion_tx)?
-        },
-        ScreenInstruction::MovePaneBackwardsWithPaneId(pane_id, _completion_tx) => {
-            panes::move_pane_backwards_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::ClearScreenWithPaneId(pane_id, mut _completion_tx) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.clear_screen_by_pane_id(pane_id).non_fatal();
-            } else {
-                Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-            }
-            screen.render()?;
-        },
-        ScreenInstruction::EditScrollbackWithPaneId(pane_id, ansi, completion_tx) => {
-            input::edit_scrollback_with_pane_id(screen, pane_id, ansi, completion_tx)?
-        },
-        ScreenInstruction::ToggleFullscreenWithPaneId(pane_id, _completion_tx) => {
-            panes::toggle_fullscreen_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::ToggleNoUiFullscreenWithPaneId(pane_id, _completion_tx) => {
-            panes::toggle_no_ui_fullscreen_with_pane_id(screen, pane_id, _completion_tx)?
-        },
-        ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(pane_id, completion_tx) => {
-            panes::toggle_pane_embed_or_floating_with_pane_id(screen, pane_id, completion_tx)?
-        },
         ScreenInstruction::ClosePaneByRef(reference, completion_tx) => {
             input::close_pane_by_ref(screen, reference, completion_tx)?
-        },
-        ScreenInstruction::CloseFocusWithPaneId(pane_id, completion_tx) => {
-            input::close_focus_with_pane_id(screen, pane_id, completion_tx)?
-        },
-        ScreenInstruction::RenamePaneWithPaneId(pane_id, name, _completion_tx) => {
-            panes::rename_pane_with_pane_id(screen, pane_id, name, _completion_tx)?
-        },
-        ScreenInstruction::UndoRenamePaneWithPaneId(pane_id, mut _completion_tx) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.undo_rename_pane_by_pane_id(pane_id);
-            } else {
-                Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-            }
-            screen.render()?;
-        },
-        ScreenInstruction::TogglePanePinnedWithPaneId(pane_id, mut _completion_tx) => {
-            if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                tab.toggle_pane_pinned_by_pane_id(pane_id);
-            } else {
-                Screen::report_pane_not_found(pane_id, &mut _completion_tx);
-            }
         },
         // Tab-targeting CLI handlers,
         ScreenInstruction::UndoRenameTabWithTabId(tab_id, _completion_tx) => {

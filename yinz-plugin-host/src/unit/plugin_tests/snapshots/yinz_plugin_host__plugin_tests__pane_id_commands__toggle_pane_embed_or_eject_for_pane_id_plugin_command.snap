@@ -3,11 +3,14 @@ source: yinz-plugin-host/src/./unit/plugin_tests/pane_id_commands.rs
 expression: "format!(\"{:#?}\", screen_instruction)"
 ---
 Some(
-    TogglePaneEmbedOrEjectForPaneId(
-        Terminal(
-            TerminalId(
-                2,
+    TogglePaneEmbedOrFloating {
+        target: PaneUnreported(
+            Terminal(
+                TerminalId(
+                    2,
+                ),
             ),
         ),
-    ),
+        completion: None,
+    },
 )

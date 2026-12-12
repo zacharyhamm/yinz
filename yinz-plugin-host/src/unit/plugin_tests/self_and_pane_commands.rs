@@ -557,7 +557,7 @@ pub fn rename_terminal_pane_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::RenamePane,
         screen_receiver,
@@ -599,7 +599,11 @@ pub fn rename_terminal_pane_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::RenamePane(..) = i {
+            if let ScreenInstruction::RenamePane {
+                target: PaneTarget::PaneUnreported(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -633,7 +637,7 @@ pub fn rename_plugin_pane_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::RenamePane,
         screen_receiver,
@@ -675,7 +679,11 @@ pub fn rename_plugin_pane_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::RenamePane(..) = i {
+            if let ScreenInstruction::RenamePane {
+                target: PaneTarget::PaneUnreported(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None

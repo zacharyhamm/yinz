@@ -1193,9 +1193,13 @@ fn a_vanished_pane_drops_its_items_actions() {
     .take(2)
     .collect();
     assert!(
-        routed
-            .iter()
-            .any(|instruction| matches!(instruction, ScreenInstruction::CloseFocusedPane(..))),
+        routed.iter().any(|instruction| matches!(
+            instruction,
+            ScreenInstruction::CloseFocus {
+                target: PaneTarget::Focused(_),
+                ..
+            }
+        )),
         "got {routed:?}"
     );
 }

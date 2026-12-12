@@ -3,12 +3,15 @@ source: yinz-plugin-host/src/./unit/plugin_tests/pane_id_commands.rs
 expression: "format!(\"{:#?}\", rerun_command_pane_event)"
 ---
 Some(
-    EditScrollbackForPaneWithId(
-        Terminal(
-            TerminalId(
-                2,
+    EditScrollback {
+        target: PaneUnreported(
+            Terminal(
+                TerminalId(
+                    2,
+                ),
             ),
         ),
-        None,
-    ),
+        ansi: false,
+        completion: None,
+    },
 )

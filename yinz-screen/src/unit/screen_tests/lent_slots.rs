@@ -132,14 +132,17 @@ fn ctrl_c_on_the_held_gate_leaves_the_hook_in_the_slot_over_its_suppressed_agent
         from_tab
             .try_iter()
             .find_map(|(instruction, _)| match instruction {
-                ScreenInstruction::CloseFocusWithPaneId(id, done) => Some((id, done)),
+                ScreenInstruction::CloseFocus {
+                    target: PaneTarget::Pane(id),
+                    completion: done,
+                } => Some((id, done)),
                 _ => None,
             })
     else {
         panic!("Ctrl-C on a held pane did not ask to close it");
     };
     assert_eq!(closing, GATE);
-    // What `CloseFocusWithPaneId` does on the screen thread.
+    // What `CloseFocus` with a `Pane` target does on the screen thread.
     screen.close_pane_explicitly(closing, done);
 
     assert_eq!(suppressed(&screen, GATE), None, "the gate is closed");

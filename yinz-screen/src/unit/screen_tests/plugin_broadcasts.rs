@@ -98,11 +98,11 @@ fn queued_plugin_output_follows_the_retained_source_through_disconnects() {
             .recv_timeout(yinz_test_support::default_timeout())
             .unwrap()
             .is_some());
-        send(ScreenInstruction::RenamePane(
-            PaneId::Plugin(PLUGIN_2),
-            b"ready-after-placement".to_vec(),
-            None,
-        ));
+        send(ScreenInstruction::RenamePane {
+            target: PaneTarget::PaneUnreported(PaneId::Plugin(PLUGIN_2)),
+            name: b"ready-after-placement".to_vec(),
+            completion: None,
+        });
         let (cursor, frame) = received.wait_until(
             "watcher sees plugin after queued output replay",
             yinz_test_support::default_timeout(),

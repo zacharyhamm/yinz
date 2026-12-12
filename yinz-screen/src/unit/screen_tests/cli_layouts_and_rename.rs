@@ -717,13 +717,11 @@ pub fn rename_active_pane_without_a_connected_client_reports_an_error() {
     let _ = mock_screen
         .to_screen
         .send(ScreenInstruction::RemoveClient(client_id));
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::RenameActivePane(
-            "my-new-name".as_bytes().to_vec(),
-            client_id,
-            None,
-        ));
+    let _ = mock_screen.to_screen.send(ScreenInstruction::RenamePane {
+        target: PaneTarget::Focused(client_id),
+        name: "my-new-name".as_bytes().to_vec(),
+        completion: None,
+    });
     let reported = wait_for_reported_error_mentioning(&received_server_instructions, "--pane-id");
     mock_screen.teardown(vec![server_thread, screen_thread]);
     assert!(

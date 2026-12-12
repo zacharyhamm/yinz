@@ -263,21 +263,28 @@ fn pane_id_mutation_exits_guest_fullscreen(
 
 #[test]
 fn plugin_fullscreen_toggle_on_zoomed_guest_sends_exit_frame() {
-    pane_id_mutation_exits_guest_fullscreen(|guest, _| {
-        ScreenInstruction::TogglePaneIdFullscreen(guest)
+    pane_id_mutation_exits_guest_fullscreen(|guest, _| ScreenInstruction::ToggleFullscreen {
+        target: PaneTarget::PaneUnreported(guest),
+        no_ui: false,
+        completion: None,
     });
 }
 
 #[test]
 fn plugin_fullscreen_toggle_on_zoomed_guest_sibling_sends_exit_frame() {
-    pane_id_mutation_exits_guest_fullscreen(|_, sibling| {
-        ScreenInstruction::TogglePaneIdFullscreen(sibling)
+    pane_id_mutation_exits_guest_fullscreen(|_, sibling| ScreenInstruction::ToggleFullscreen {
+        target: PaneTarget::PaneUnreported(sibling),
+        no_ui: false,
+        completion: None,
     });
 }
 
 #[test]
 fn plugin_eject_of_zoomed_guest_sends_exit_frame() {
     pane_id_mutation_exits_guest_fullscreen(|guest, _| {
-        ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(guest)
+        ScreenInstruction::TogglePaneEmbedOrFloating {
+            target: PaneTarget::PaneUnreported(guest),
+            completion: None,
+        }
     });
 }

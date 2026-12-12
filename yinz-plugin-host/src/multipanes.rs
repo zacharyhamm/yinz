@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use tokio::sync::oneshot;
 use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
 use yinz_bus::route::NotificationEnd;
-use yinz_bus::screen::ScreenInstruction;
+use yinz_bus::screen::{PaneTarget, ScreenInstruction};
 use yinz_plugin_protocol::TypedReply;
 use yinz_routing::wait_for_action_completion;
 use yinz_runtime::errors::prelude::*;
@@ -179,11 +179,11 @@ fn create(env: &PluginEnv, request: CreateMultipane) -> Result<Option<MultipaneI
     for (slot, child) in info.children.into_iter().zip(request.children) {
         if let Err(error) = launch(env, slot, child, reserved.contains(&slot)) {
             env.senders
-                .send_to_screen(ScreenInstruction::RenamePane(
-                    slot,
-                    format!("Launch failed: {error}").into_bytes(),
-                    None,
-                ))
+                .send_to_screen(ScreenInstruction::RenamePane {
+                    target: PaneTarget::PaneUnreported(slot),
+                    name: format!("Launch failed: {error}").into_bytes(),
+                    completion: None,
+                })
                 .non_fatal();
         }
     }

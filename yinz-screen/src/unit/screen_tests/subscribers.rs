@@ -1077,12 +1077,10 @@ fn close_pane_notifies_subscribers_via_instruction() {
         });
     std::thread::sleep(std::time::Duration::from_millis(100));
 
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::CloseFocusedPane(
-            crate::ClientId::new(1),
-            None,
-        ));
+    let _ = mock_screen.to_screen.send(ScreenInstruction::CloseFocus {
+        target: PaneTarget::Focused(crate::ClientId::new(1)),
+        completion: None,
+    });
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     mock_screen.teardown(vec![server_thread, plugin_thread, screen_thread]);

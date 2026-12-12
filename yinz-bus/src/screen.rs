@@ -11,6 +11,7 @@ use crate::loading_indication::LoadingIndication;
 use crate::plugins::{DumpSessionLayoutResponse, PluginId, PluginRenderAsset};
 use crate::pty::{AdoptedTabPanes, ClientTabIndexOrPaneId, ReplacedPane, VteBytes};
 use crate::route::NotificationEnd;
+pub use crate::screen_target::{PaneMovement, PaneTarget, ScrollMotion};
 use crate::warp::ReleasedPaneForWarp;
 use crate::ClientId;
 use crate::PaneId;
@@ -129,7 +130,60 @@ pub enum ScreenInstruction {
         bool,                    // set_blocking
     ),
     OpenInPlaceEditor(PaneId, ClientTabIndexOrPaneId),
-    TogglePaneEmbedOrFloating(ClientId, Option<NotificationEnd>),
+    /// Scroll a pane. `ScrollUpAt` and `ScrollDownAt` address a point instead.
+    Scroll {
+        target: PaneTarget,
+        motion: ScrollMotion,
+        completion: Option<NotificationEnd>,
+    },
+    ClearScreen {
+        target: PaneTarget,
+        completion: Option<NotificationEnd>,
+    },
+    MovePane {
+        target: PaneTarget,
+        movement: PaneMovement,
+        completion: Option<NotificationEnd>,
+    },
+    /// Open a pane's scrollback in the editor, with ANSI styling when `ansi` is set.
+    EditScrollback {
+        target: PaneTarget,
+        ansi: bool,
+        completion: Option<NotificationEnd>,
+    },
+    ResizePane {
+        target: PaneTarget,
+        strategy: ResizeStrategy,
+        completion: Option<NotificationEnd>,
+    },
+    RenamePane {
+        target: PaneTarget,
+        name: Vec<u8>,
+        completion: Option<NotificationEnd>,
+    },
+    UndoRenamePane {
+        target: PaneTarget,
+        completion: Option<NotificationEnd>,
+    },
+    TogglePanePinned {
+        target: PaneTarget,
+        completion: Option<NotificationEnd>,
+    },
+    TogglePaneEmbedOrFloating {
+        target: PaneTarget,
+        completion: Option<NotificationEnd>,
+    },
+    /// Toggle a pane's fullscreen, hiding the UI as well when `no_ui` is set.
+    ToggleFullscreen {
+        target: PaneTarget,
+        no_ui: bool,
+        completion: Option<NotificationEnd>,
+    },
+    /// Close a pane, as closing the focused pane does.
+    CloseFocus {
+        target: PaneTarget,
+        completion: Option<NotificationEnd>,
+    },
     ToggleFloatingPanes(ClientId, Option<TerminalAction>, Option<NotificationEnd>),
     ShowFloatingPanes {
         client_id: ClientId,
@@ -166,7 +220,6 @@ pub enum ScreenInstruction {
         Option<NotificationEnd>,
     ), // bool ->
     // is_kitty_keyboard_protocol
-    Resize(ClientId, ResizeStrategy, Option<NotificationEnd>),
     SwitchFocus(ClientId, Option<NotificationEnd>),
     FocusNextPane(ClientId, Option<NotificationEnd>),
     FocusPreviousPane(ClientId, Option<NotificationEnd>),
@@ -177,14 +230,7 @@ pub enum ScreenInstruction {
     MoveFocusUp(ClientId, Option<NotificationEnd>),
     MoveFocusRight(ClientId, Option<NotificationEnd>),
     MoveFocusRightOrNextTab(ClientId, Option<NotificationEnd>),
-    MovePane(ClientId, Option<NotificationEnd>),
-    MovePaneBackwards(ClientId, Option<NotificationEnd>),
-    MovePaneUp(ClientId, Option<NotificationEnd>),
-    MovePaneDown(ClientId, Option<NotificationEnd>),
-    MovePaneRight(ClientId, Option<NotificationEnd>),
-    MovePaneLeft(ClientId, Option<NotificationEnd>),
     Exit,
-    ClearScreen(ClientId, Option<NotificationEnd>),
     DumpScreen(
         Option<String>,
         ClientId,
@@ -236,19 +282,14 @@ pub enum ScreenInstruction {
         tab_id: TabId,
         response_channel: crossbeam::channel::Sender<Option<TabInfo>>,
     },
-    EditScrollback(ClientId, bool, Option<NotificationEnd>),
     GetPaneScrollback {
         pane_id: PaneId,
         client_id: ClientId,
         get_full_scrollback: bool,
         response_channel: crossbeam::channel::Sender<PaneScrollbackResponse>,
     },
-    ScrollUp(ClientId, Option<NotificationEnd>),
     ScrollUpAt(Position, ClientId, Option<NotificationEnd>),
-    ScrollDown(ClientId, Option<NotificationEnd>),
     ScrollDownAt(Position, ClientId, Option<NotificationEnd>),
-    ScrollToBottom(ClientId, Option<NotificationEnd>),
-    ScrollToTop(ClientId, Option<NotificationEnd>),
     ScrollToPreviousPrompt(ClientId, Option<NotificationEnd>),
     ScrollToNextPrompt(ClientId, Option<NotificationEnd>),
     SelectCommandAtScrollPosition(ClientId, Option<NotificationEnd>),
@@ -262,14 +303,7 @@ pub enum ScreenInstruction {
     ToggleNotificationDetail(ClientId, Option<NotificationEnd>),
     /// The feedback flash `CopyLastCommandOutput` painted has run its course.
     ClearCommandOutputFlash(PaneId),
-    PageScrollUp(ClientId, Option<NotificationEnd>),
-    PageScrollDown(ClientId, Option<NotificationEnd>),
-    HalfPageScrollUp(ClientId, Option<NotificationEnd>),
-    HalfPageScrollDown(ClientId, Option<NotificationEnd>),
     ClearScroll(Option<PaneId>, ClientId),
-    CloseFocusedPane(ClientId, Option<NotificationEnd>),
-    ToggleActiveTerminalFullscreen(ClientId, Option<NotificationEnd>),
-    ToggleActiveTerminalNoUiFullscreen(ClientId, Option<NotificationEnd>),
     TogglePaneFrames(Option<NotificationEnd>),
     ToggleCommandPalette(ClientId, Option<NotificationEnd>),
     OpenAgents(ClientId, Option<NotificationEnd>),
@@ -328,7 +362,6 @@ pub enum ScreenInstruction {
     SetPaneSubtitle(PaneId, Option<String>),
     /// Restore the default caption and shared entries carried with a transferred pane.
     SetPaneCaption(PaneId, String),
-    UndoRenamePane(ClientId, Option<NotificationEnd>),
     /// Reserve the entire opening before any asynchronous layout can land or fail.
     OpenInitialTabs {
         origin: InitialTabOrigin,
@@ -693,8 +726,6 @@ pub enum ScreenInstruction {
     FocusPaneWithId(PaneId, bool, bool, ClientId, Option<NotificationEnd>), // bools:
     // should_float_if_hidden,
     // should_be_in_place_if_hidden
-    RenamePane(PaneId, Vec<u8>, Option<NotificationEnd>),
-    RenameActivePane(Vec<u8>, ClientId, Option<NotificationEnd>),
     RenameTab(TabNumber, Vec<u8>, Option<NotificationEnd>),
     CancelPluginPermission(u64),
     RequestPluginPermissions(
@@ -931,8 +962,6 @@ pub enum ScreenInstruction {
     },
     RunCommandInPane(TerminalId, RunCommand, bool), // u32 - terminal pane id, bool - keep_scrollback;
     // runs a *different* command in an existing command pane
-    ResizePaneWithId(ResizeStrategy, PaneId),
-    EditScrollbackForPaneWithId(PaneId, Option<NotificationEnd>),
     WriteToPaneId(Vec<u8>, PaneId, Option<NotificationEnd>),
     Paste(Vec<u8>, Option<PaneId>, ClientId, Option<NotificationEnd>),
     SetPaneColor(
@@ -949,17 +978,6 @@ pub enum ScreenInstruction {
         Option<NotificationEnd>,
     ),
     CopyTextToClipboard(String, PluginId), // String - text to copy, u32 - plugin_id
-    MovePaneWithPaneId(PaneId),
-    MovePaneWithPaneIdInDirection(PaneId, Direction),
-    ClearScreenForPaneId(PaneId),
-    ScrollUpInPaneId(PaneId),
-    ScrollDownInPaneId(PaneId),
-    ScrollToTopInPaneId(PaneId),
-    ScrollToBottomInPaneId(PaneId),
-    PageScrollUpInPaneId(PaneId),
-    PageScrollDownInPaneId(PaneId),
-    TogglePaneIdFullscreen(PaneId),
-    TogglePaneEmbedOrEjectForPaneId(PaneId),
     CloseTabWithIndex(TabPosition),
     BreakPanesToNewTab {
         pane_ids: Vec<PaneId>,
@@ -977,7 +995,6 @@ pub enum ScreenInstruction {
         completion_tx: Option<NotificationEnd>,
     },
     ListClientsToPlugin(PluginId, ClientId, Option<u64>),
-    TogglePanePinned(ClientId, Option<NotificationEnd>),
     SetFloatingPanePinned(PaneId, bool),
     StackPanes(Vec<PaneId>, ClientId, Option<NotificationEnd>),
     PaneTabsAction(i8, ClientId, Option<NotificationEnd>),
@@ -1150,30 +1167,10 @@ pub enum ScreenInstruction {
     ClearHintTextCache,
     BroadcastModeUpdate(ModeInfo, Option<ClientId>), // ModeInfo, optional specific client_id (None = all clients)
     // Pane-targeting CLI variants
-    ScrollUpWithPaneId(PaneId, Option<NotificationEnd>),
-    ScrollDownWithPaneId(PaneId, Option<NotificationEnd>),
-    ScrollToTopWithPaneId(PaneId, Option<NotificationEnd>),
-    ScrollToBottomWithPaneId(PaneId, Option<NotificationEnd>),
-    PageScrollUpWithPaneId(PaneId, Option<NotificationEnd>),
-    PageScrollDownWithPaneId(PaneId, Option<NotificationEnd>),
-    HalfPageScrollUpWithPaneId(PaneId, Option<NotificationEnd>),
-    HalfPageScrollDownWithPaneId(PaneId, Option<NotificationEnd>),
-    ResizeWithPaneId(PaneId, ResizeStrategy, Option<NotificationEnd>),
-    MovePaneWithPaneIdCli(PaneId, Option<Direction>, Option<NotificationEnd>),
-    MovePaneBackwardsWithPaneId(PaneId, Option<NotificationEnd>),
-    ClearScreenWithPaneId(PaneId, Option<NotificationEnd>),
-    EditScrollbackWithPaneId(PaneId, bool, Option<NotificationEnd>),
-    ToggleFullscreenWithPaneId(PaneId, Option<NotificationEnd>),
-    ToggleNoUiFullscreenWithPaneId(PaneId, Option<NotificationEnd>),
-    TogglePaneEmbedOrFloatingWithPaneId(PaneId, Option<NotificationEnd>),
     ClosePaneByRef(
         yinz_types::internal_ids::SupervisorId,
         Option<NotificationEnd>,
     ),
-    CloseFocusWithPaneId(PaneId, Option<NotificationEnd>),
-    RenamePaneWithPaneId(PaneId, Vec<u8>, Option<NotificationEnd>),
-    UndoRenamePaneWithPaneId(PaneId, Option<NotificationEnd>),
-    TogglePanePinnedWithPaneId(PaneId, Option<NotificationEnd>),
     // Tab-targeting CLI variants
     UndoRenameTabWithTabId(TabId, Option<NotificationEnd>),
     ToggleActiveSyncTabWithTabId(TabId, Option<NotificationEnd>),

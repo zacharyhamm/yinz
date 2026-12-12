@@ -1,7 +1,7 @@
 use super::*;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_bus::pty::{PtyInstruction, ReplacedPane};
-use yinz_bus::screen::ScreenInstruction;
+use yinz_bus::screen::{PaneTarget, ScreenInstruction};
 use yinz_types::data::Event;
 
 #[test]
@@ -3313,7 +3313,10 @@ fn ctrl_c_on_a_held_command_in_a_lent_slot_restores_the_hook_over_its_agent() {
     let closing = screen
         .try_iter()
         .find_map(|(instruction, _)| match instruction {
-            ScreenInstruction::CloseFocusWithPaneId(id, completion) => Some((id, completion)),
+            ScreenInstruction::CloseFocus {
+                target: PaneTarget::Pane(id),
+                completion,
+            } => Some((id, completion)),
             _ => None,
         });
     let Some((closing, completion)) = closing else {

@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
-use yinz_bus::screen::ScreenInstruction;
+use yinz_bus::screen::{PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion};
 use yinz_bus::{
     channels::SenderWithContext,
     thread_bus::{Bus, ThreadSenders},
     ServerInstruction,
 };
 use yinz_storage::data_access::DataAccess;
+use yinz_types::geometry::Direction;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 use {
     yinz_types::data::Event, yinz_types::data::InputMode, yinz_types::data::ModeInfo,

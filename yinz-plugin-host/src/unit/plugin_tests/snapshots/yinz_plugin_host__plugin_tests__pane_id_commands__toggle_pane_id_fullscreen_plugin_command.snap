@@ -3,11 +3,15 @@ source: yinz-plugin-host/src/./unit/plugin_tests/pane_id_commands.rs
 expression: "format!(\"{:#?}\", screen_instruction)"
 ---
 Some(
-    TogglePaneIdFullscreen(
-        Terminal(
-            TerminalId(
-                2,
+    ToggleFullscreen {
+        target: PaneUnreported(
+            Terminal(
+                TerminalId(
+                    2,
+                ),
             ),
         ),
-    ),
+        no_ui: false,
+        completion: None,
+    },
 )

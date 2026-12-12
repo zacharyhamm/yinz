@@ -542,7 +542,11 @@ fn agent_exit_captures_the_custom_title_with_host_and_checkout_prefixes() {
     let pane = PaneId::Terminal(TERMINAL_2);
     let fired = hooks_fired_by(vec![
         new_pane(2, None),
-        ScreenInstruction::RenamePane(pane, b"Review topic".to_vec(), None),
+        ScreenInstruction::RenamePane {
+            target: PaneTarget::PaneUnreported(pane),
+            name: b"Review topic".to_vec(),
+            completion: None,
+        },
         ScreenInstruction::UpdatePaneHost(TERMINAL_2, Some("build-box".to_owned())),
         ScreenInstruction::SetPaneTitlePrefix(pane, Some("topic".to_owned())),
         hold(2, agent_command("/work/topic")),
