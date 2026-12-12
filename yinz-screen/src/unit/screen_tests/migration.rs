@@ -1690,3 +1690,551 @@ fn check_mixed_slot_placement(damage: Option<StateDamage>) {
         );
     }
 }
+
+mod admission {
+    //! What a migration lets through, pinned per variant to the lists the screen kept before
+    //! each instruction's profile replaced them.
+    use super::*;
+    use crate::screen::migration::Stage::{self, *};
+    use yinz_bus::loading_indication::LoadingIndication;
+    use yinz_bus::pty::{AdoptedTabPanes, ReplacedPane};
+    use yinz_types::data::{HeldTerminal, NewPanePlacement, WarpPlacement, WarpedAgentInput};
+    use yinz_types::internal_ids::SessionName;
+    use yinz_types::pane_tabs::PaneTabsId;
+
+    const CLIENT: ClientId = ClientId::new(1);
+    const PLUGIN: PluginId = PluginId::new(5);
+    const TERMINAL: TerminalId = TerminalId::new(1);
+    const PANE: PaneId = PaneId::Terminal(TERMINAL);
+    const SIZE: Size = Size { rows: 24, cols: 80 };
+
+    const EVERY_STAGE: &[Stage] = &[
+        Pausing, Releasing, Released, Adopting, Adopted, Finishing, Repairing, Recovery, Recovering,
+    ];
+    /// Finishing and repairing let everything through, so that plugins can complete their
+    /// startup work; no other stage lets these in.
+    const FINISHING: &[Stage] = &[Finishing, Repairing];
+    const ONCE_ADOPTED: &[Stage] = &[Adopted, Finishing, Repairing];
+    const WHILE_ADOPTING: &[Stage] = &[Adopting, Finishing, Repairing];
+
+    /// Each instruction, whether it runs while a migration prepares, and the handoff stages
+    /// it runs in.
+    fn instructions() -> Vec<(ScreenInstruction, bool, &'static [Stage])> {
+        use ScreenInstruction as I;
+        let reply = || std::sync::mpsc::channel().0;
+        vec![
+            // The handoff itself, output, rendering and queries.
+            (
+                I::SessionMigration(ScreenRequest::InputDrained {
+                    operation: operation(),
+                    result: Ok(vec![]),
+                }),
+                true,
+                EVERY_STAGE,
+            ),
+            (I::Exit, true, EVERY_STAGE),
+            (I::PtyBytes(TERMINAL, vec![]), true, EVERY_STAGE),
+            (I::Render, true, EVERY_STAGE),
+            (I::RenderToClients, true, EVERY_STAGE),
+            (I::RenderWriterReady, true, EVERY_STAGE),
+            (I::RemoveClient(CLIENT), true, EVERY_STAGE),
+            (
+                I::ForwardHostQuery {
+                    pane_id: PANE,
+                    query: HostQuery::TextAreaPixelSize,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ForwardedReplyFromHost {
+                    token: 0,
+                    reply_bytes: vec![],
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ResumePaneAfterForward {
+                    pane_id: PANE,
+                    reply_bytes: vec![],
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::Notify(String::new(), None, None, None),
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::DumpLayoutToPlugin {
+                    plugin_id: PLUGIN,
+                    tab_index: None,
+                    response_channel: crossbeam::channel::unbounded().0,
+                    trace: Default::default(),
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetCellPixelSize {
+                    client_id: CLIENT,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetClientTimezone {
+                    client_id: CLIENT,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ReportClientTimezones {
+                    plugin_id: PLUGIN,
+                    client_id: CLIENT,
+                    instance: Default::default(),
+                    generation: None,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetFocusedPaneInfo {
+                    client_id: CLIENT,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetPaneInfo {
+                    pane_id: PANE,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetTabInfo {
+                    tab_id: TabId::new(0),
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetPaneScrollback {
+                    pane_id: PANE,
+                    client_id: CLIENT,
+                    get_full_scrollback: false,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ListPanes {
+                    show_all: false,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ListTabs {
+                    client_id: CLIENT,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ListNotifications {
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::GetCurrentTabInfo {
+                    client_id: CLIENT,
+                    response_channel: crossbeam::channel::unbounded().0,
+                },
+                true,
+                EVERY_STAGE,
+            ),
+            (
+                I::ListClientsToPlugin(PLUGIN, CLIENT, None),
+                true,
+                EVERY_STAGE,
+            ),
+            (I::ReportCellPixelSize(PLUGIN, CLIENT), true, EVERY_STAGE),
+            // A destination attachment sizing and repainting the adopted session.
+            (I::AddClient(CLIENT, SIZE, None, None), true, ONCE_ADOPTED),
+            (I::RecomputeTabSize(CLIENT, SIZE), false, ONCE_ADOPTED),
+            (I::RequestRepaint(CLIENT), false, ONCE_ADOPTED),
+            // Placement of panes and plugins.
+            (
+                I::ApplyLayout(Box::new(ApplyLayoutRequest {
+                    layout: TiledPaneLayout::default(),
+                    floating_panes_layout: vec![],
+                    new_pane_pids: vec![],
+                    new_floating_pane_pids: vec![],
+                    adopted_terminals: vec![],
+                    new_plugin_ids: HashMap::new(),
+                    tab_id: TabId::new(0),
+                    should_change_focus_to_new_tab: false,
+                    client_id: CLIENT,
+                    completion_tx: None,
+                    blocking_terminal: None,
+                })),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (
+                I::AddPlugin(Box::new(AddPluginRequest {
+                    should_float: None,
+                    should_be_in_place: false,
+                    replaced: ReplacedPane::Close,
+                    run_plugin_or_alias: RunPluginOrAlias::default(),
+                    pane_title: None,
+                    tab_id: None,
+                    plugin_id: PLUGIN,
+                    pane_id_to_replace: None,
+                    cwd: None,
+                    start_suppressed: false,
+                    floating_pane_coordinates: None,
+                    should_focus_plugin: None,
+                    client_id: None,
+                    completion_tx: None,
+                    stated_overlay_placement: None,
+                })),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (I::PluginBytes(vec![]), true, WHILE_ADOPTING),
+            (I::SetSelectable(PANE, true), true, WHILE_ADOPTING),
+            (
+                I::SetMouseSelectionSupport(PANE, true),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (
+                I::ShowPluginCursor(PLUGIN, CLIENT, None),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (I::SetPaneCaption(PANE, String::new()), true, WHILE_ADOPTING),
+            (I::SetPaneAgent(PANE, None, None), true, WHILE_ADOPTING),
+            (
+                I::RestoreHeldPane(
+                    PANE,
+                    HeldTerminal {
+                        command: RunCommand::default(),
+                        first_run: false,
+                        exit_status: None,
+                    },
+                ),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (
+                I::RestoreWarpedAgentInput(
+                    PANE,
+                    WarpedAgentInput {
+                        kind: String::new(),
+                        conversation: String::new(),
+                        consumed: false,
+                    },
+                ),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (I::RequestPaneRedraw(TERMINAL), true, WHILE_ADOPTING),
+            (
+                I::HoldPane(PANE, None, RunCommand::default()),
+                true,
+                WHILE_ADOPTING,
+            ),
+            (
+                I::LayoutSpawnFailed(TabId::new(0), None),
+                true,
+                WHILE_ADOPTING,
+            ),
+            // Work in flight, finished while a migration prepares.
+            (
+                I::CommitAgentLaunch {
+                    terminal_id: TERMINAL,
+                    reply: reply(),
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::ReleaseAgentLaunch {
+                    terminal_id: TERMINAL,
+                    reply: reply(),
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::ClaimAgentLaunch {
+                    terminal_id: TERMINAL,
+                    command: RunCommand::default(),
+                    reply: std::sync::mpsc::channel().0,
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::RegisterAgentLaunch {
+                    spawned: Default::default(),
+                    reply: reply(),
+                },
+                true,
+                FINISHING,
+            ),
+            (I::WarpReplayFinished(TERMINAL), true, FINISHING),
+            (I::RemotePaneReady(TERMINAL), true, FINISHING),
+            (
+                I::NewPane(Box::new(NewPaneRequest {
+                    pane_id: PANE,
+                    initial_pane_title: None,
+                    hold_for_command: None,
+                    invoked_with: None,
+                    new_pane_placement: NewPanePlacement::default(),
+                    start_suppressed: false,
+                    client_or_tab_index: ClientTabIndexOrPaneId::ClientId(CLIENT),
+                    completion_tx: None,
+                    set_blocking: false,
+                })),
+                true,
+                FINISHING,
+            ),
+            (
+                I::OpenInPlaceEditor(PANE, ClientTabIndexOrPaneId::ClientId(CLIENT)),
+                true,
+                FINISHING,
+            ),
+            (I::CloseSelf(PLUGIN, CLIENT), true, FINISHING),
+            // A pane's own exit closes it; a close a client asked for waits.
+            (I::ClosePane(PANE, None, None, Some(0)), true, FINISHING),
+            (
+                I::ClosePane(PANE, Some(CLIENT), None, None),
+                false,
+                FINISHING,
+            ),
+            (I::ConfirmTerminalPlacement(TERMINAL, 0), true, FINISHING),
+            (
+                I::OverrideLayoutComplete(Box::new(OverrideLayoutCompleteRequest {
+                    tab_results: vec![],
+                    failed_tabs: vec![],
+                    tab_cleanup: Default::default(),
+                    retain_existing_terminal_panes: false,
+                    retain_existing_plugin_panes: false,
+                    client_id: CLIENT,
+                    completion_tx: None,
+                })),
+                true,
+                FINISHING,
+            ),
+            (
+                I::PluginPaneless {
+                    plugin_id: PLUGIN,
+                    run: Box::default(),
+                    completion: None,
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::PluginResolving {
+                    plugin_id: PLUGIN,
+                    run: Box::default(),
+                    completion: None,
+                },
+                true,
+                FINISHING,
+            ),
+            (I::PluginFailed(PLUGIN), true, FINISHING),
+            (I::PluginRecovered(PLUGIN), true, FINISHING),
+            (I::PluginUnloaded(PLUGIN), true, FINISHING),
+            (
+                I::UpdatePluginLocation(PLUGIN, RunPluginLocation::File(PathBuf::new())),
+                true,
+                FINISHING,
+            ),
+            (
+                I::UpdatePluginLoadingStage(PLUGIN, LoadingIndication::default()),
+                true,
+                FINISHING,
+            ),
+            (
+                I::StartPluginLoadingIndication(PLUGIN, LoadingIndication::default()),
+                true,
+                FINISHING,
+            ),
+            (
+                I::StartClientPluginLoadingIndication(PLUGIN, CLIENT, LoadingIndication::default()),
+                true,
+                FINISHING,
+            ),
+            (I::StartPluginLoadingAnimation(PLUGIN), true, FINISHING),
+            (I::StopPluginLoadingAnimation(PLUGIN), true, FINISHING),
+            (I::RequestStateUpdateForPlugins, true, FINISHING),
+            (I::PaneWarpFinished(0), true, FINISHING),
+            (
+                I::AdoptedPaneFinished(yinz_bus::warp::AdoptedPaneFinish {
+                    terminal_id: TERMINAL,
+                    recovery: String::new(),
+                    held: false,
+                    hold: None,
+                    placed: crossbeam::channel::unbounded().0,
+                }),
+                true,
+                FINISHING,
+            ),
+            (
+                I::PaneReleasedForWarp {
+                    terminal_id: TERMINAL,
+                    to_session: SessionName::new("destination"),
+                    placement: WarpPlacement::FocusedTab,
+                    client_id: CLIENT,
+                    released: Err(String::new()),
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::AdoptedPaneReady {
+                    hold: None,
+                    placed: crossbeam::channel::unbounded().0,
+                    terminal_id: TERMINAL,
+                    payload: Box::default(),
+                    placement: WarpPlacement::FocusedTab,
+                    client_id: CLIENT,
+                    cmd: RunCommand::default(),
+                    buffered: vec![],
+                    child_exit_status: None,
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::TabReleasedForWarp {
+                    tab_index: TabId::new(0),
+                    released: vec![],
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::AdoptedTabReady {
+                    is_rollback: false,
+                    response_channel: None,
+                    hold: None,
+                    placement: None,
+                    payload: Box::default(),
+                    adopted: Box::new(AdoptedTabPanes {
+                        tiled: vec![],
+                        floating: vec![],
+                    }),
+                    client_id: CLIENT,
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::ReplacePane(Box::new(ReplacePaneRequest {
+                    new_pane_id: PANE,
+                    hold_for_command: None,
+                    pane_title: None,
+                    invoked_with: None,
+                    replaced: ReplacedPane::Close,
+                    client_id_tab_index_or_pane_id: ClientTabIndexOrPaneId::ClientId(CLIENT),
+                    completion_tx: None,
+                })),
+                true,
+                FINISHING,
+            ),
+            (
+                I::OverlayTabCwd {
+                    id: PaneTabsId(0),
+                    cwd: None,
+                    caller_cwd: None,
+                    caller_terminal_pane_id: None,
+                    caller_terminal_pane_ref: None,
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::PaneTabLoaded {
+                    id: PaneTabsId(0),
+                    index: 0,
+                    generation: 0,
+                    result: Err(String::new()),
+                    client_id: CLIENT,
+                },
+                true,
+                FINISHING,
+            ),
+            (I::AddWatcherClient(CLIENT, SIZE), true, FINISHING),
+            (I::RemoveWatcherClient(CLIENT), true, FINISHING),
+            (I::AgentSpawned(Default::default()), true, FINISHING),
+            (
+                I::AgentWorktreeResolved {
+                    cwd: PathBuf::new(),
+                    generation: 0,
+                    root: None,
+                },
+                true,
+                FINISHING,
+            ),
+            (
+                I::UpdateBackgroundPluginSubscriptions(PLUGIN, CLIENT, HashSet::new()),
+                true,
+                FINISHING,
+            ),
+            // No list named it: it waits behind the whole migration.
+            (
+                I::WriteCharacter(None, vec![], false, CLIENT, None),
+                false,
+                FINISHING,
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_instruction_runs_at_the_points_of_a_migration_it_ran_at_before() {
+        let mut screen = create_new_screen(SIZE, false, false);
+        let points = std::iter::once(None).chain(EVERY_STAGE.iter().copied().map(Some));
+        for point in points {
+            for (instruction, preparing, stages) in instructions() {
+                let label: &'static str = (&instruction).into();
+                let expected = match point {
+                    None => preparing,
+                    Some(stage) => stages.contains(&stage),
+                };
+                screen.transfer.enter_migration_stage_for_test(point);
+                let admitted = screen.defer_for_migration(instruction).is_some();
+                assert_eq!(
+                    admitted,
+                    expected,
+                    "{label} at {}",
+                    point.map_or("preparation".to_owned(), |stage| format!("{stage:?}"))
+                );
+                assert_eq!(
+                    screen.transfer.migration_deferred.len(),
+                    usize::from(!admitted)
+                );
+            }
+        }
+    }
+}

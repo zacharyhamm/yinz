@@ -11,6 +11,7 @@ use crate::loading_indication::LoadingIndication;
 use crate::plugins::{DumpSessionLayoutResponse, PluginId, PluginRenderAsset};
 use crate::pty::{AdoptedTabPanes, ClientTabIndexOrPaneId, ReplacedPane, VteBytes};
 use crate::route::NotificationEnd;
+pub use crate::screen_profile::{Migrating, MigrationAdmission, PaneRefs, Profile};
 pub use crate::screen_target::{PaneMovement, PaneTarget, ScrollMotion, SwapDirection, TabTarget};
 use crate::warp::ReleasedPaneForWarp;
 use crate::ClientId;

@@ -9,7 +9,7 @@ use std::{
 use yinz_bus::{
     migration::{self, PtyRequest, Reply, ScreenRequest},
     pty::PtyInstruction,
-    screen::ScreenInstruction,
+    screen::{Migrating, ScreenInstruction},
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
@@ -19,8 +19,8 @@ use yinz_types::{
     session_migration::*,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
     Pausing,
     Releasing,
     Released,
@@ -1515,98 +1515,15 @@ impl super::MigrationController {
 }
 
 impl super::MigrationController {
-    fn preparation_admits(event: &ScreenInstruction) -> bool {
-        matches!(
-            event,
-            ScreenInstruction::SessionMigration(_)
-                | ScreenInstruction::Exit
-                | ScreenInstruction::PtyBytes(..)
-                | ScreenInstruction::Render
-                | ScreenInstruction::RenderToClients
-                | ScreenInstruction::RenderWriterReady
-                | ScreenInstruction::Notify(..)
-                | ScreenInstruction::RemoveClient(..)
-                | ScreenInstruction::RemoveWatcherClient(..)
-                | ScreenInstruction::AddClient(..)
-                | ScreenInstruction::AddWatcherClient(..)
-                | ScreenInstruction::ApplyLayout(..)
-                | ScreenInstruction::LayoutSpawnFailed(..)
-                | ScreenInstruction::OverrideLayoutComplete(..)
-                | ScreenInstruction::NewPane(..)
-                | ScreenInstruction::ReplacePane(..)
-                | ScreenInstruction::OpenInPlaceEditor(..)
-                | ScreenInstruction::ConfirmTerminalPlacement(..)
-                | ScreenInstruction::ClaimAgentLaunch { .. }
-                | ScreenInstruction::RegisterAgentLaunch { .. }
-                | ScreenInstruction::CommitAgentLaunch { .. }
-                | ScreenInstruction::ReleaseAgentLaunch { .. }
-                | ScreenInstruction::RemotePaneReady(..)
-                | ScreenInstruction::HoldPane(..)
-                | ScreenInstruction::ClosePane(_, None, None, _)
-                | ScreenInstruction::CloseSelf(..)
-                | ScreenInstruction::RestoreHeldPane(..)
-                | ScreenInstruction::RestoreWarpedAgentInput(..)
-                | ScreenInstruction::RequestPaneRedraw(..)
-                | ScreenInstruction::WarpReplayFinished(..)
-                | ScreenInstruction::PaneWarpFinished(_)
-                | ScreenInstruction::PaneReleasedForWarp { .. }
-                | ScreenInstruction::TabReleasedForWarp { .. }
-                | ScreenInstruction::AdoptedPaneReady { .. }
-                | ScreenInstruction::AdoptedPaneFinished(..)
-                | ScreenInstruction::AdoptedTabReady { .. }
-                | ScreenInstruction::AddPlugin(..)
-                | ScreenInstruction::PluginPaneless { .. }
-                | ScreenInstruction::PluginResolving { .. }
-                | ScreenInstruction::PluginFailed(..)
-                | ScreenInstruction::PluginRecovered(..)
-                | ScreenInstruction::PluginUnloaded(..)
-                | ScreenInstruction::PluginBytes(..)
-                | ScreenInstruction::UpdatePluginLocation(..)
-                | ScreenInstruction::UpdatePluginLoadingStage(..)
-                | ScreenInstruction::StartPluginLoadingIndication(..)
-                | ScreenInstruction::StartClientPluginLoadingIndication(..)
-                | ScreenInstruction::StartPluginLoadingAnimation(..)
-                | ScreenInstruction::StopPluginLoadingAnimation(..)
-                | ScreenInstruction::SetSelectable(..)
-                | ScreenInstruction::SetMouseSelectionSupport(..)
-                | ScreenInstruction::ShowPluginCursor(..)
-                | ScreenInstruction::SetPaneCaption(..)
-                | ScreenInstruction::SetPaneAgent(..)
-                | ScreenInstruction::PaneTabLoaded { .. }
-                | ScreenInstruction::OverlayTabCwd { .. }
-                | ScreenInstruction::RequestStateUpdateForPlugins
-                | ScreenInstruction::UpdateBackgroundPluginSubscriptions(..)
-                | ScreenInstruction::AgentSpawned(..)
-                | ScreenInstruction::AgentWorktreeResolved { .. }
-                | ScreenInstruction::ForwardHostQuery { .. }
-                | ScreenInstruction::ForwardedReplyFromHost { .. }
-                | ScreenInstruction::ResumePaneAfterForward { .. }
-                | ScreenInstruction::DumpLayoutToPlugin { .. }
-                | ScreenInstruction::GetCellPixelSize { .. }
-                | ScreenInstruction::GetClientTimezone { .. }
-                | ScreenInstruction::ReportClientTimezones { .. }
-                | ScreenInstruction::GetFocusedPaneInfo { .. }
-                | ScreenInstruction::GetPaneInfo { .. }
-                | ScreenInstruction::GetTabInfo { .. }
-                | ScreenInstruction::GetPaneScrollback { .. }
-                | ScreenInstruction::ListPanes { .. }
-                | ScreenInstruction::ListTabs { .. }
-                | ScreenInstruction::ListNotifications { .. }
-                | ScreenInstruction::GetCurrentTabInfo { .. }
-                | ScreenInstruction::ListClientsToPlugin(..)
-                | ScreenInstruction::ReportCellPixelSize(..)
-        )
-    }
-}
-
-impl super::MigrationController {
+    /// Holds `event` back in order unless its profile admits it at this point of the
+    /// migration.
     pub(super) fn defer_for_migration(
         &mut self,
-        event: ScreenInstruction,
+        mut event: ScreenInstruction,
         replayed: bool,
     ) -> Option<ScreenInstruction> {
         let Some(state) = &self.migration else {
-            if self.preparing_migration.is_some() && !Self::preparation_admits(&event) {
+            if self.preparing_migration.is_some() && !event.profile().migration.preparing {
                 self.migration_deferred.push_back(event);
                 return None;
             }
@@ -1632,63 +1549,70 @@ impl super::MigrationController {
             }
             return Some(event);
         }
-        let allowed = matches!(
-            &event,
-            ScreenInstruction::SessionMigration(_)
-                | ScreenInstruction::Exit
-                | ScreenInstruction::PtyBytes(..)
-                | ScreenInstruction::Render
-                | ScreenInstruction::RenderToClients
-                | ScreenInstruction::RenderWriterReady
-                | ScreenInstruction::RemoveClient(..)
-                | ScreenInstruction::ForwardHostQuery { .. }
-                | ScreenInstruction::ForwardedReplyFromHost { .. }
-                | ScreenInstruction::ResumePaneAfterForward { .. }
-                | ScreenInstruction::Notify(..)
-                | ScreenInstruction::DumpLayoutToPlugin { .. }
-                | ScreenInstruction::GetCellPixelSize { .. }
-                | ScreenInstruction::GetClientTimezone { .. }
-                | ScreenInstruction::ReportClientTimezones { .. }
-                | ScreenInstruction::GetFocusedPaneInfo { .. }
-                | ScreenInstruction::GetPaneInfo { .. }
-                | ScreenInstruction::GetTabInfo { .. }
-                | ScreenInstruction::GetPaneScrollback { .. }
-                | ScreenInstruction::ListPanes { .. }
-                | ScreenInstruction::ListTabs { .. }
-                | ScreenInstruction::ListNotifications { .. }
-                | ScreenInstruction::GetCurrentTabInfo { .. }
-                | ScreenInstruction::ListClientsToPlugin(..)
-                | ScreenInstruction::ReportCellPixelSize(..)
-        ) || matches!(state.stage, Stage::Adopted | Stage::Finishing)
-            && matches!(
-                &event,
-                ScreenInstruction::AddClient(..)
-                    | ScreenInstruction::RecomputeTabSize(..)
-                    | ScreenInstruction::RequestRepaint(..)
-            )
-            || matches!(state.stage, Stage::Adopting | Stage::Finishing)
-                && matches!(
-                    &event,
-                    ScreenInstruction::ApplyLayout(..)
-                        | ScreenInstruction::AddPlugin(..)
-                        | ScreenInstruction::PluginBytes(..)
-                        | ScreenInstruction::SetSelectable(..)
-                        | ScreenInstruction::SetMouseSelectionSupport(..)
-                        | ScreenInstruction::ShowPluginCursor(..)
-                        | ScreenInstruction::SetPaneCaption(..)
-                        | ScreenInstruction::SetPaneAgent(..)
-                        | ScreenInstruction::RestoreHeldPane(..)
-                        | ScreenInstruction::RestoreWarpedAgentInput(..)
-                        | ScreenInstruction::RequestPaneRedraw(..)
-                        | ScreenInstruction::HoldPane(..)
-                        | ScreenInstruction::LayoutSpawnFailed(..)
-                );
+        let allowed = match event.profile().migration.migrating {
+            Migrating::Always => true,
+            Migrating::Adopted => matches!(state.stage, Stage::Adopted | Stage::Finishing),
+            Migrating::Adopting => matches!(state.stage, Stage::Adopting | Stage::Finishing),
+            Migrating::Never => false,
+        };
         if allowed {
             Some(event)
         } else {
             self.migration_deferred.push_back(event);
             None
         }
+    }
+}
+
+#[cfg(test)]
+impl super::MigrationController {
+    /// Puts the controller at `stage` of a handoff, or preparing one when `stage` is `None`,
+    /// without the work that reaches it, so a test can ask what each point admits.
+    pub(super) fn enter_migration_stage_for_test(&mut self, stage: Option<Stage>) {
+        self.migration_deferred.clear();
+        let Some(stage) = stage else {
+            self.migration = None;
+            self.preparing_migration = Some("admission test".into());
+            return;
+        };
+        self.preparing_migration = None;
+        self.migration = Some(MigrationState {
+            operation: "admission test".into(),
+            path: PathBuf::new(),
+            stage,
+            snapshot: SessionMigrationSnapshot {
+                format: SESSION_MIGRATION_FORMAT,
+                operation: "admission test".into(),
+                inventory: SessionMigrationInventory {
+                    format: SESSION_MIGRATION_FORMAT,
+                    session_name: yinz_types::internal_ids::SessionName::new("source"),
+                    instance_id: String::new(),
+                    tabs: vec![],
+                    clients: vec![],
+                    remote_hosts: vec![],
+                    global_last_active_tab: TabId::new(0),
+                    tab_group_preferences: vec![],
+                    paneless_plugins: vec![],
+                    display_size: None,
+                },
+                phase: MigrationPhase::Prepared,
+                tabs: vec![],
+                mapping: Default::default(),
+                errors: vec![],
+                ownership: vec![],
+            },
+            prepared: vec![],
+            held: HashMap::new(),
+            deadline: Instant::now(),
+            release_reply: None,
+            adoption_reply: None,
+            finish_replies: vec![],
+            pending_tabs: HashMap::new(),
+            replay_tabs: HashSet::new(),
+            pending_host_drain: None,
+            forward_agent_reports: false,
+            destination_pane_metadata: false,
+        });
     }
 }
 

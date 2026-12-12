@@ -19,6 +19,10 @@ mod instruction_label_tests;
 #[path = "./unit/pty_exit_tests.rs"]
 mod pty_exit_tests;
 
+#[cfg(test)]
+#[path = "./unit/screen_profile_tests.rs"]
+mod screen_profile_tests;
+
 pub mod background_jobs;
 pub mod delivery;
 pub mod frame_color_override;
@@ -32,6 +36,7 @@ pub mod pty;
 pub mod pty_writer;
 pub mod route;
 pub mod screen;
+pub mod screen_profile;
 pub mod screen_target;
 pub mod scrollback_dump;
 pub mod server_instruction;

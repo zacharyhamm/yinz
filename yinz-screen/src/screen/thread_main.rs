@@ -31,7 +31,7 @@ use crate::{ClientId, ServerInstruction};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
-use yinz_bus::screen::{PaneTarget, TabTarget};
+use yinz_bus::screen::TabTarget;
 use yinz_config::config::Config;
 use yinz_config::screen_config::ScreenConfig;
 use yinz_ipc::get_mode_info;
@@ -240,77 +240,25 @@ pub fn screen_thread_main(
     Ok(())
 }
 
+/// Whether `event` reports for an attachment the session has already retired, and so is
+/// dropped. These reports can precede AddClient or wait behind it, so they are admitted against
+/// the listener's registry. ACK, seal and removal still address their retired owner.
+pub(super) fn reported_by_retired_attachment(
+    screen: &Screen,
+    event: &mut ScreenInstruction,
+) -> bool {
+    event
+        .profile()
+        .attachment
+        .is_some_and(|owner| !screen.core.bus.senders.session.owns_attachment(owner))
+}
+
 pub(super) fn process_instruction(
     screen: &mut Screen,
     state: &mut EventLoopState,
-    event: ScreenInstruction,
+    mut event: ScreenInstruction,
 ) -> Result<std::ops::ControlFlow<()>> {
-    // These reports can precede AddClient or wait behind it. Admit them against the
-    // listener's registry. ACK, seal and removal still address their retired owner.
-    let recipient = match &event {
-        ScreenInstruction::Reconfigure { client_id, .. } if *client_id != ClientId::NONE => {
-            Some(*client_id)
-        },
-        ScreenInstruction::PaletteThemeSaved { client, .. }
-        | ScreenInstruction::GoToTab {
-            tab: TabTarget::Number(_) | TabTarget::Id(_),
-            client: Some(client),
-            ..
-        }
-        | ScreenInstruction::GoToTabName(_, _, _, Some(client), _)
-        | ScreenInstruction::FocusPaneWithId(_, _, _, client, _)
-        | ScreenInstruction::CloseFocus {
-            target: PaneTarget::Focused(client),
-            ..
-        }
-        | ScreenInstruction::ClearScreen {
-            target: PaneTarget::Focused(client),
-            ..
-        }
-        | ScreenInstruction::ConfirmQuit(client, _)
-        | ScreenInstruction::SwitchTabNext(client, _)
-        | ScreenInstruction::SwitchTabPrev(client, _)
-        | ScreenInstruction::ToggleTab(client, _)
-        | ScreenInstruction::ChangeMode(_, _, client, _)
-        | ScreenInstruction::MouseEvent(_, client, _)
-        | ScreenInstruction::ResetAgentEscape(client)
-        | ScreenInstruction::WriteCharacter(_, _, _, client, _)
-        | ScreenInstruction::TextFromClient(_, client, _)
-        | ScreenInstruction::PasteFromClient(_, client, _)
-        | ScreenInstruction::AddRedPaneFrameColorOverride(Some(client), ..)
-        | ScreenInstruction::ClearPaneFrameColorOverride(Some(client), _)
-        | ScreenInstruction::AddClient(client, ..)
-        | ScreenInstruction::AddWatcherClient(client, _)
-        | ScreenInstruction::WatcherTerminalResize(client, _)
-        | ScreenInstruction::RecomputeTabSize(client, _)
-        | ScreenInstruction::RequestRepaint(client)
-        | ScreenInstruction::TerminalPixelDimensions(client, _)
-        | ScreenInstruction::TerminalForegroundColor(client, _)
-        | ScreenInstruction::TerminalBackgroundColor(client, _)
-        | ScreenInstruction::TerminalColorRegisters(client, _)
-        | ScreenInstruction::HostTerminalThemeChanged(client, _)
-        | ScreenInstruction::HostTerminalFocusChanged(client, _)
-        | ScreenInstruction::NativeRenderRequest(client, _)
-        | ScreenInstruction::ClearMouseHelpText(client)
-        | ScreenInstruction::DesktopNotificationResponse(_, client)
-        | ScreenInstruction::NestedSessionMessageFromHost {
-            client_id: client, ..
-        }
-        | ScreenInstruction::SetKittyGraphicsSupport {
-            client_id: client, ..
-        }
-        | ScreenInstruction::SetSixelSupport {
-            client_id: client, ..
-        }
-        | ScreenInstruction::SetSynchronizedOutputSupport {
-            client_id: client, ..
-        }
-        | ScreenInstruction::SetStructuredRenderSupport {
-            client_id: client, ..
-        } => Some(*client),
-        _ => None,
-    };
-    if recipient.is_some_and(|owner| !screen.core.bus.senders.session.owns_attachment(owner)) {
+    if reported_by_retired_attachment(screen, &mut event) {
         return Ok(std::ops::ControlFlow::Continue(()));
     }
     // Tab and pane senders share this scope through placement confirmation.

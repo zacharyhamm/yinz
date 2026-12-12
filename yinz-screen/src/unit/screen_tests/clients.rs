@@ -2007,3 +2007,129 @@ fn attachment_generation_late_asset_cannot_complete_the_replacements_blocker() {
         );
     }
 }
+
+/// Every report the screen admits against the attachment registry, as its client.
+fn attachment_reports(client: ClientId) -> Vec<ScreenInstruction> {
+    use yinz_types::render_negotiation::Request;
+    use ScreenInstruction as I;
+    let size = Size { cols: 80, rows: 24 };
+    vec![
+        I::Reconfigure {
+            client_id: client,
+            keybinds: Keybinds::default(),
+            config: ScreenConfig::from_config(&Config::default()),
+        },
+        I::PaletteThemeSaved {
+            client,
+            request: uuid::Uuid::nil(),
+            result: Ok(()),
+        },
+        I::GoToTab {
+            tab: TabTarget::Number(TabNumber::new(1)),
+            client: Some(client),
+            completion: None,
+        },
+        I::GoToTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            client: Some(client),
+            completion: None,
+        },
+        I::GoToTabName("tab".into(), None, false, Some(client), None),
+        I::FocusPaneWithId(
+            PaneId::Terminal(TerminalId::new(1)),
+            false,
+            false,
+            client,
+            None,
+        ),
+        I::CloseFocus {
+            target: PaneTarget::Focused(client),
+            completion: None,
+        },
+        I::ClearScreen {
+            target: PaneTarget::Focused(client),
+            completion: None,
+        },
+        I::ConfirmQuit(client, None),
+        I::SwitchTabNext(client, None),
+        I::SwitchTabPrev(client, None),
+        I::ToggleTab(client, None),
+        I::ChangeMode(InputMode::Normal, None, client, None),
+        I::MouseEvent(
+            MouseEvent::new_left_press_event(Position::new(0, 0)),
+            client,
+            None,
+        ),
+        I::ResetAgentEscape(client),
+        I::WriteCharacter(None, vec![], false, client, None),
+        I::TextFromClient(String::new(), client, None),
+        I::PasteFromClient(String::new(), client, None),
+        I::AddRedPaneFrameColorOverride(Some(client), vec![], None),
+        I::ClearPaneFrameColorOverride(Some(client), vec![]),
+        I::AddClient(client, size, None, None),
+        I::AddWatcherClient(client, size),
+        I::WatcherTerminalResize(client, size),
+        I::RecomputeTabSize(client, size),
+        I::RequestRepaint(client),
+        I::TerminalPixelDimensions(client, PixelDimensions::default()),
+        I::TerminalForegroundColor(client, String::new()),
+        I::TerminalBackgroundColor(client, String::new()),
+        I::TerminalColorRegisters(client, vec![]),
+        I::HostTerminalThemeChanged(client, yinz_types::style::HostTerminalThemeMode::Dark),
+        I::HostTerminalFocusChanged(client, true),
+        I::NativeRenderRequest(client, Request::Withdraw),
+        I::ClearMouseHelpText(client),
+        I::DesktopNotificationResponse(vec![], client),
+        I::NestedSessionMessageFromHost {
+            client_id: client,
+            message: yinz_ipc::nested_session::NestedSessionMessage::Pong,
+        },
+        I::SetKittyGraphicsSupport {
+            client_id: client,
+            supported: true,
+        },
+        I::SetSixelSupport {
+            client_id: client,
+            supported: true,
+        },
+        I::SetSynchronizedOutputSupport {
+            client_id: client,
+            supported: true,
+        },
+        I::SetStructuredRenderSupport {
+            client_id: client,
+            supported: true,
+        },
+    ]
+}
+
+#[test]
+fn reports_from_a_retired_attachment_are_dropped_and_others_are_not() {
+    use crate::screen::thread_main::reported_by_retired_attachment;
+    use yinz_types::render_negotiation::AttachmentGeneration;
+    let screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    let live = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
+    let retired = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
+    let owners = screen.core.bus.senders.session.clone();
+    owners.register_attachment(live);
+    owners.register_attachment(retired);
+    owners.retire_attachment(retired);
+    for (client, dropped) in [(retired, true), (live, false)] {
+        for mut instruction in attachment_reports(client) {
+            let label: &'static str = (&instruction).into();
+            assert_eq!(
+                reported_by_retired_attachment(&screen, &mut instruction),
+                dropped,
+                "{label} from {client:?}"
+            );
+        }
+    }
+    // A scroll of the focused pane is not among those reports, so it is dispatched even when
+    // its client's attachment has been retired.
+    let mut scroll = ScreenInstruction::Scroll {
+        target: PaneTarget::Focused(retired),
+        motion: ScrollMotion::Up,
+        completion: None,
+    };
+    assert!(!reported_by_retired_attachment(&screen, &mut scroll));
+}
