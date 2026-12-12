@@ -794,7 +794,10 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
     let history = response.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(history.len(), 1);
     if cancel_layout {
-        send(ScreenInstruction::CloseTabWithId(pending_tab, None));
+        send(ScreenInstruction::CloseTab {
+            tab: TabTarget::Id(pending_tab),
+            completion: None,
+        });
     } else {
         send(ScreenInstruction::ApplyLayout(
             TiledPaneLayout::default(),

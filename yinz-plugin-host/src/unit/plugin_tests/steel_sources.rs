@@ -567,7 +567,7 @@ fn steel_headless_hooks_deliver_the_first_payload_after_async_permissions_and_re
     };
     let observed = |name: &str| {
         harness.log.wait_until_described("the detached client's headless Scheme hook changed the tab", Duration::from_secs(20), |log| {
-            log.iter().any(|instruction| matches!(instruction, ScreenInstruction::RenameTabWithId(_, bytes, _) if bytes == name.as_bytes())).then_some(())
+            log.iter().any(|instruction| matches!(instruction, ScreenInstruction::RenameTab { tab: TabTarget::Id(_), name: bytes, .. } if bytes == name.as_bytes())).then_some(())
         }, |log| format!("{log:?}"))
     };
     harness

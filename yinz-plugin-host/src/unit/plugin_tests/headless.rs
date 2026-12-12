@@ -1009,7 +1009,7 @@ fn a_headless_hook_that_declares_no_pane_hears_every_firing_with_no_pane_record(
             })
             .unwrap();
         session.wait_for("the hook names the firing", |i| {
-            matches!(i, ScreenInstruction::RenameTabWithId(_, name, _)
+            matches!(i, ScreenInstruction::RenameTab { tab: TabTarget::Id(_), name, .. }
                 if *name == format!("pane_exit:{pane}").into_bytes())
         });
     }
@@ -1563,9 +1563,11 @@ fn pane_render_report(t1: &str, t2: &str) -> PluginInstruction {
 fn tab_names(log: &[ScreenInstruction]) -> Vec<String> {
     log.iter()
         .filter_map(|instruction| match instruction {
-            ScreenInstruction::RenameTabWithId(_, name, _) => {
-                Some(String::from_utf8_lossy(name).into_owned())
-            },
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Id(_),
+                name,
+                completion: _,
+            } => Some(String::from_utf8_lossy(name).into_owned()),
             _ => None,
         })
         .collect()

@@ -594,8 +594,8 @@ impl Screen {
     ///
     /// `tab_id` is an ID - the `Screen::tabs` BTreeMap key - and never a display
     /// position. Callers holding a position must convert first with
-    /// [`Screen::get_tab_id_at_position`]; see the `BreakPanesToTabWithIndex` handler,
-    /// and `CloseTabWithIndex` for the same pattern. The module header documents the
+    /// [`Screen::get_tab_id_at_position`]; see the `BreakPanesToTab` `Position` handler,
+    /// and the `CloseTab` `Position` handler for the same pattern. The module header documents the
     /// id/position/index convention.
     ///
     /// The ordering here is load-bearing. The destination is confirmed to exist

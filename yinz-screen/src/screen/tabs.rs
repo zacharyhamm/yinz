@@ -435,15 +435,15 @@ impl Screen {
         }
     }
 
-    /// Refuse a pane-targeted instruction whose target kind none of its producers sends, as a
-    /// missing pane is reported: an error naming the operation and the kind goes to the log and,
-    /// with exit status 1, to the completion.
-    pub(super) fn refuse_pane_target(
+    /// Refuse a pane- or tab-targeted instruction whose target kind none of its producers sends,
+    /// as a missing pane is reported: an error naming the operation and the kind goes to the log
+    /// and, with exit status 1, to the completion.
+    pub(super) fn refuse_target(
         operation: &str,
-        target: yinz_bus::screen::PaneTarget,
+        kind: &str,
         completion_tx: &mut Option<NotificationEnd>,
     ) {
-        let message = format!("{operation} does not accept a {} target", target.kind());
+        let message = format!("{operation} does not accept a {kind} target");
         log::error!("{message}");
         if let Some(completion_tx) = completion_tx.as_mut() {
             completion_tx.set_exit_status(1);
@@ -616,8 +616,8 @@ impl Screen {
     /// where it belongs and asks for nothing. A pane left on a tab nobody is on therefore stays
     /// there, unseen, until somebody wanders onto that tab.
     ///
-    /// With no client to follow - a background tab closed by `CloseTabWithIndex`, or a cli
-    /// action - the lowest surviving tab id, which is the rule
+    /// With no client to follow - a background tab closed by `CloseTab` with a `Position`
+    /// target, or a cli action - the lowest surviving tab id, which is the rule
     /// [`Screen::move_suppressed_panes_from_closed_tab`] uses for the same situation.
     ///
     /// A panel that had a client's keys **keeps them**: `close_tab_by_id` extracts it while that

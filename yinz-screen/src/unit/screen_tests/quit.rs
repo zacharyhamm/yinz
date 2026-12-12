@@ -1544,9 +1544,18 @@ fn all_tab_close_instructions_confirm_before_destroying_the_last_tab() {
         ))
         .unwrap();
     let requests = [
-        ScreenInstruction::CloseTab(client, None),
-        ScreenInstruction::CloseTabWithId(TabId::new(0), None),
-        ScreenInstruction::CloseTabWithIndex(yinz_types::internal_ids::TabPosition::new(0)),
+        ScreenInstruction::CloseTab {
+            tab: TabTarget::Focused(client),
+            completion: None,
+        },
+        ScreenInstruction::CloseTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            completion: None,
+        },
+        ScreenInstruction::CloseTab {
+            tab: TabTarget::Position(yinz_types::internal_ids::TabPosition::new(0)),
+            completion: None,
+        },
     ];
     for request in requests {
         mock.to_screen.send(request).unwrap();
@@ -2213,7 +2222,11 @@ fn navigating_by_stable_id_recovers_suppressed_terminal_through_screen_thread() 
     let small_size = Size { cols: 80, rows: 4 };
     for instruction in [
         ScreenInstruction::RecomputeTabSize(client, small_size),
-        ScreenInstruction::GoToTabWithId(TabId::new(0), Some(client), None),
+        ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            client: Some(client),
+            completion: None,
+        },
         ScreenInstruction::PtyBytes(TerminalId::new(9), b" still active".to_vec()),
     ] {
         mock.to_screen.send(instruction).unwrap();
@@ -2228,11 +2241,11 @@ fn navigating_by_stable_id_recovers_suppressed_terminal_through_screen_thread() 
         .send(ScreenInstruction::RecomputeTabSize(client, size))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::GoToTabWithId(
-            TabId::new(0),
-            Some(client),
-            None,
-        ))
+        .send(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            client: Some(client),
+            completion: None,
+        })
         .unwrap();
     // Output received after navigation is rendered only if post-instruction settlement kept us here.
     mock.to_screen

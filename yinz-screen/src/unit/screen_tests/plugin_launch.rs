@@ -397,14 +397,20 @@ fn start_or_reload_plugin_uses_the_acting_clients_tab_and_detached_first_tab() {
     }
     // Removing tab zero proves that the detached fallback uses a real tab, not a default id.
     mock.to_screen
-        .send(ScreenInstruction::CloseTabWithId(FIRST_TAB, None))
+        .send(ScreenInstruction::CloseTab {
+            tab: TabTarget::Id(FIRST_TAB),
+            completion: None,
+        })
         .unwrap();
     let instruction = || ScreenInstruction::StartOrReloadPluginPane(plugin(), None, SECOND, None);
     assert!(
         matches!(dispatch(&mock, &ptys, instruction()), Some(PtyInstruction::ReloadPlugin { tab_index, .. }) if tab_index == SECOND_TAB)
     );
     mock.to_screen
-        .send(ScreenInstruction::CloseTabWithId(SECOND_TAB, None))
+        .send(ScreenInstruction::CloseTab {
+            tab: TabTarget::Id(SECOND_TAB),
+            completion: None,
+        })
         .unwrap();
     assert_rejected(&mock, &ptys, instruction(), "No active tab");
     for launch in pane_launches(SECOND, Some(SECOND_TAB), false) {

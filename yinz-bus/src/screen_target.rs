@@ -1,12 +1,15 @@
-//! What a screen instruction addresses: the pane a client has focused, or a pane named by id.
+//! What a screen instruction addresses: the pane or tab a client has focused, or one named by
+//! id, position or number.
 //!
-//! Each family of pane operations is one [`ScreenInstruction`](crate::screen::ScreenInstruction)
-//! variant carrying a [`PaneTarget`], instead of a variant per way of naming the pane. Every
-//! (operation, target kind) pair a producer sends dispatches to the handler that operation always
-//! had for that kind; a pair no producer sends is refused on the instruction's completion.
+//! Each family of pane or tab operations is one
+//! [`ScreenInstruction`](crate::screen::ScreenInstruction) variant carrying a [`PaneTarget`] or
+//! [`TabTarget`], instead of a variant per way of naming the pane or tab. Every (operation,
+//! target kind) pair a producer sends dispatches to the handler that operation always had for that
+//! kind; a pair no producer sends is refused on the instruction's completion.
 
 use crate::{ClientId, PaneId};
 use yinz_types::geometry::Direction;
+use yinz_types::internal_ids::{TabId, TabNumber, TabPosition};
 
 /// The pane a pane-targeted screen instruction acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,4 +64,39 @@ impl PaneMovement {
     pub fn next_or(direction: Option<Direction>) -> Self {
         direction.map_or(Self::Next, Self::Direction)
     }
+}
+
+/// The tab a tab-targeted screen instruction acts on. Each kind keeps the index type its
+/// producers always used: a tab's stable id, its 0-based display position, or the 1-based number
+/// a user types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabTarget {
+    /// The tab this client has active.
+    Focused(ClientId),
+    /// The tab with this stable id.
+    Id(TabId),
+    /// The tab at this 0-based display position.
+    Position(TabPosition),
+    /// The tab with this 1-based number.
+    Number(TabNumber),
+}
+
+impl TabTarget {
+    /// The name of this target's kind, for an error that refuses it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Focused(_) => "Focused",
+            Self::Id(_) => "Id",
+            Self::Position(_) => "Position",
+            Self::Number(_) => "Number",
+        }
+    }
+}
+
+/// Which way a [`ScreenInstruction::SwapLayout`](crate::screen::ScreenInstruction::SwapLayout)
+/// steps through a tab's swap layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapDirection {
+    Next,
+    Previous,
 }

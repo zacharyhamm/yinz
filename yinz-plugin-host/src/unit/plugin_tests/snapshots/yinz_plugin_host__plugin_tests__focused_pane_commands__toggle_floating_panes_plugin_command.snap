@@ -3,12 +3,14 @@ source: yinz-plugin-host/src/./unit/plugin_tests/focused_pane_commands.rs
 expression: "format!(\"{:#?}\", toggle_floating_panes_event)"
 ---
 Some(
-    ToggleFloatingPanes(
-        ClientId(
-            1,
+    ToggleFloatingPanes {
+        tab: Focused(
+            ClientId(
+                1,
+            ),
         ),
-        None,
-        Some(
+        default_shell: None,
+        completion: Some(
             NotificationEnd {
                 channel: None,
                 exit_status: None,
@@ -19,5 +21,5 @@ Some(
                 stdout_message: None,
             },
         ),
-    ),
+    },
 )

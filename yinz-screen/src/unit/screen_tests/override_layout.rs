@@ -503,11 +503,11 @@ fn queued_switch_during_override(another_tab_pending: bool, failed_tabs: Vec<Tab
     // Switch, completion and queries share a FIFO; no render timing is involved.
     mock_screen
         .to_screen
-        .send(ScreenInstruction::GoToTab(
-            TabNumber::new(2),
-            Some(client_id),
-            None,
-        ))
+        .send(ScreenInstruction::GoToTab {
+            tab: TabTarget::Number(TabNumber::new(2)),
+            client: Some(client_id),
+            completion: None,
+        })
         .unwrap();
     let focused_tab = || {
         let (tx, rx) = crossbeam::channel::bounded(1);
@@ -838,11 +838,11 @@ fn layout_spawn_failure_preserves_moved_panes_and_releases_navigation() {
                 .unwrap();
         }
         mock.to_screen
-            .send(ScreenInstruction::GoToTab(
-                TabNumber::new(2),
-                Some(client),
-                None,
-            ))
+            .send(ScreenInstruction::GoToTab {
+                tab: TabTarget::Number(TabNumber::new(2)),
+                client: Some(client),
+                completion: None,
+            })
             .unwrap();
         let focused_tab = || {
             let (tx, rx) = channels::bounded(1);
@@ -913,7 +913,10 @@ fn layout_spawn_failure_preserves_moved_panes_and_releases_navigation() {
                 .join("\n")
                 .contains("output while pending"));
             mock.to_screen
-                .send(ScreenInstruction::CloseTabWithId(pending_tab, None))
+                .send(ScreenInstruction::CloseTab {
+                    tab: TabTarget::Id(pending_tab),
+                    completion: None,
+                })
                 .unwrap();
             assert!(tab_info().is_none(), "explicit close still removes the tab");
         }

@@ -712,7 +712,10 @@ fn assert_deferred_reload_preserves_initialization_and_errors(
             completion: None,
         },
         ScreenInstruction::RemoveClient(CLIENT),
-        ScreenInstruction::CloseTabWithId(TabId::new(0), None),
+        ScreenInstruction::CloseTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            completion: None,
+        },
         ScreenInstruction::AddPlugin(
             Some(true),
             false,
@@ -2198,6 +2201,103 @@ fn unsent_pane_target_combinations_are_refused_naming_the_operation_and_kind() {
             )),
             "{operation}"
         );
+    }
+}
+
+/// A tab-targeted instruction whose (operation, target kind) pair no producer sends is refused
+/// with an error naming both, instead of reaching a handler that reads another index type.
+#[test]
+fn unsent_tab_target_combinations_are_refused_naming_the_operation_and_kind() {
+    use yinz_types::geometry::Direction;
+    use yinz_types::internal_ids::{TabNumber, TabPosition};
+    let mut mock = MockScreen::new(SIZE);
+    let screen_thread = mock.run(None, vec![]);
+    let answers = Answers::new();
+    let client = ClientId::new(1);
+    let c = |label: &str| answers.completion(label);
+    let refused = vec![
+        (
+            "GoToTab does not accept a Focused target",
+            ScreenInstruction::GoToTab {
+                tab: TabTarget::Focused(client),
+                client: Some(client),
+                completion: c("GoToTab does not accept a Focused target"),
+            },
+        ),
+        (
+            "CloseTab does not accept a Number target",
+            ScreenInstruction::CloseTab {
+                tab: TabTarget::Number(TabNumber::new(1)),
+                completion: c("CloseTab does not accept a Number target"),
+            },
+        ),
+        (
+            "RenameTab does not accept a Position target",
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Position(TabPosition::new(0)),
+                name: b"name".to_vec(),
+                completion: c("RenameTab does not accept a Position target"),
+            },
+        ),
+        (
+            "UndoRenameTab does not accept a Number target",
+            ScreenInstruction::UndoRenameTab {
+                tab: TabTarget::Number(TabNumber::new(1)),
+                completion: c("UndoRenameTab does not accept a Number target"),
+            },
+        ),
+        (
+            "ToggleActiveSyncTab does not accept a Position target",
+            ScreenInstruction::ToggleActiveSyncTab {
+                tab: TabTarget::Position(TabPosition::new(0)),
+                completion: c("ToggleActiveSyncTab does not accept a Position target"),
+            },
+        ),
+        (
+            "ToggleFloatingPanes does not accept a Number target",
+            ScreenInstruction::ToggleFloatingPanes {
+                tab: TabTarget::Number(TabNumber::new(1)),
+                default_shell: None,
+                completion: c("ToggleFloatingPanes does not accept a Number target"),
+            },
+        ),
+        (
+            "SwapLayout does not accept a Position target",
+            ScreenInstruction::SwapLayout {
+                tab: TabTarget::Position(TabPosition::new(0)),
+                direction: SwapDirection::Next,
+                completion: c("SwapLayout does not accept a Position target"),
+            },
+        ),
+        (
+            "MoveTab Up does not accept a Focused target",
+            ScreenInstruction::MoveTab {
+                tab: TabTarget::Focused(client),
+                direction: Direction::Up,
+                completion: c("MoveTab Up does not accept a Focused target"),
+            },
+        ),
+        (
+            "BreakPanesToTab does not accept a Number target",
+            ScreenInstruction::BreakPanesToTab {
+                pane_ids: vec![PaneId::Terminal(TerminalId::new(0))],
+                tab: TabTarget::Number(TabNumber::new(1)),
+                should_change_focus_to_target_tab: false,
+                client_id: client,
+                completion_tx: c("BreakPanesToTab does not accept a Number target"),
+            },
+        ),
+    ];
+    let count = refused.len();
+    for (_, instruction) in refused {
+        mock.to_screen.send(instruction).unwrap();
+    }
+    let answered = answers.wait_for(count);
+    mock.teardown(vec![screen_thread]);
+    assert_eq!(answered.len(), count, "{answered:?}");
+    for (expected, result) in answered {
+        assert_eq!(result.exit_status, Some(1), "{expected}");
+        assert_eq!(result.error_message.as_deref(), Some(expected.as_str()));
     }
 }
 

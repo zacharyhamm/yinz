@@ -46,11 +46,11 @@ fn project_changes_publish_group_names_for_manually_named_tabs() {
         .send(ScreenInstruction::SetCliEventSubscribersPresent(true))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::RenameTabWithId(
-            TabId::new(0),
-            b"notes".to_vec(),
-            None,
-        ))
+        .send(ScreenInstruction::RenameTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            name: b"notes".to_vec(),
+            completion: None,
+        })
         .unwrap();
     for project in ["x", "y"] {
         mock.to_screen

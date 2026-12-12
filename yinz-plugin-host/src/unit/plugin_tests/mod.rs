@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
-use yinz_bus::screen::{PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion};
+use yinz_bus::screen::{
+    PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion, SwapDirection, TabTarget,
+};
 use yinz_bus::{
     channels::SenderWithContext,
     thread_bus::{Bus, ThreadSenders},

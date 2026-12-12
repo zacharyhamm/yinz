@@ -651,9 +651,11 @@ fn permission_round_trip(status: PermissionStatus, expected: &str) -> Vec<String
         .finish()
         .iter()
         .filter_map(|instruction| match instruction {
-            ScreenInstruction::RenameTabWithId(_, name, _) => {
-                Some(String::from_utf8(name.clone()).unwrap())
-            },
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Id(_),
+                name,
+                completion: _,
+            } => Some(String::from_utf8(name.clone()).unwrap()),
             _ => None,
         })
         .collect()

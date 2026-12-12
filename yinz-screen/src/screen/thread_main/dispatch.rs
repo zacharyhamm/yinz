@@ -1,5 +1,5 @@
 use super::*;
-use yinz_bus::screen::{PaneMovement, PaneTarget, ScrollMotion};
+use yinz_bus::screen::{PaneMovement, PaneTarget, ScrollMotion, SwapDirection, TabTarget};
 use yinz_types::geometry::Direction;
 
 pub(super) fn dispatch(
@@ -152,7 +152,11 @@ pub(super) fn dispatch(
             (
                 target @ PaneTarget::PaneUnreported(_),
                 ScrollMotion::HalfPageUp | ScrollMotion::HalfPageDown,
-            ) => Screen::refuse_pane_target(&format!("Scroll {motion:?}"), target, &mut completion),
+            ) => Screen::refuse_target(
+                &format!("Scroll {motion:?}"),
+                target.kind(),
+                &mut completion,
+            ),
             (PaneTarget::Pane(pane_id), ScrollMotion::Up) => {
                 input::scroll_up_with_pane_id(screen, pane_id, completion)?
             },
@@ -231,7 +235,7 @@ pub(super) fn dispatch(
                 panes::move_pane_with_pane_id_in_direction(screen, pane_id, direction)?
             },
             (target @ PaneTarget::PaneUnreported(_), PaneMovement::Previous) => {
-                Screen::refuse_pane_target("MovePane Previous", target, &mut completion)
+                Screen::refuse_target("MovePane Previous", target.kind(), &mut completion)
             },
             (PaneTarget::Pane(pane_id), PaneMovement::Next) => {
                 panes::move_pane_with_pane_id_cli(screen, pane_id, None, completion)?
@@ -259,7 +263,7 @@ pub(super) fn dispatch(
                 screen.render()?;
             },
             (target @ PaneTarget::PaneUnreported(_), true) => {
-                Screen::refuse_pane_target("EditScrollback with ANSI", target, &mut completion)
+                Screen::refuse_target("EditScrollback with ANSI", target.kind(), &mut completion)
             },
             (PaneTarget::Pane(pane_id), ansi) => {
                 input::edit_scrollback_with_pane_id(screen, pane_id, ansi, completion)?
@@ -312,7 +316,7 @@ pub(super) fn dispatch(
                 screen.render()?;
             },
             target @ PaneTarget::PaneUnreported(_) => {
-                Screen::refuse_pane_target("UndoRenamePane", target, &mut completion)
+                Screen::refuse_target("UndoRenamePane", target.kind(), &mut completion)
             },
         },
         ScreenInstruction::TogglePanePinned {
@@ -330,7 +334,7 @@ pub(super) fn dispatch(
                 }
             },
             target @ PaneTarget::PaneUnreported(_) => {
-                Screen::refuse_pane_target("TogglePanePinned", target, &mut completion)
+                Screen::refuse_target("TogglePanePinned", target.kind(), &mut completion)
             },
         },
         ScreenInstruction::TogglePaneEmbedOrFloating { target, completion } => match target {
@@ -372,9 +376,11 @@ pub(super) fn dispatch(
                 screen.sync_nested_guest_fullscreen_state();
                 screen.render()?;
             },
-            (target @ PaneTarget::PaneUnreported(_), true) => {
-                Screen::refuse_pane_target("ToggleFullscreen without UI", target, &mut completion)
-            },
+            (target @ PaneTarget::PaneUnreported(_), true) => Screen::refuse_target(
+                "ToggleFullscreen without UI",
+                target.kind(),
+                &mut completion,
+            ),
             (PaneTarget::Pane(pane_id), false) => {
                 panes::toggle_fullscreen_with_pane_id(screen, pane_id, completion)?
             },
@@ -393,11 +399,152 @@ pub(super) fn dispatch(
                 input::close_focus_with_pane_id(screen, pane_id, completion)?
             },
             target @ PaneTarget::PaneUnreported(_) => {
-                Screen::refuse_pane_target("CloseFocus", target, &mut completion)
+                Screen::refuse_target("CloseFocus", target.kind(), &mut completion)
             },
         },
-        ScreenInstruction::ToggleFloatingPanes(client_id, default_shell, completion_tx) => {
-            panes::toggle_floating_panes(screen, client_id, default_shell, completion_tx)?
+        // Each (family, tab kind) pair calls the handler of the variant it replaced, and the
+        // completion drops after that handler returns. A pair no producer sends is refused.
+        ScreenInstruction::GoToTab {
+            tab,
+            client,
+            mut completion,
+        } => match tab {
+            TabTarget::Number(tab_index) => tabs::go_to_tab(state, screen, tab_index, client)?,
+            TabTarget::Id(tab_id) => tabs::go_to_tab_with_id(screen, tab_id, client)?,
+            TabTarget::Focused(_) | TabTarget::Position(_) => {
+                Screen::refuse_target("GoToTab", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::CloseTab {
+            tab,
+            mut completion,
+        } => match tab {
+            TabTarget::Focused(client_id) => tabs::close_tab(screen, client_id)?,
+            TabTarget::Id(tab_id) => tabs::close_tab_with_id(state, screen, tab_id)?,
+            TabTarget::Position(tab_index) => tabs::close_tab_with_index(screen, tab_index)?,
+            TabTarget::Number(_) => Screen::refuse_target("CloseTab", tab.kind(), &mut completion),
+        },
+        ScreenInstruction::RenameTab {
+            tab,
+            name,
+            mut completion,
+        } => match tab {
+            TabTarget::Number(tab_index) => tabs::rename_tab(screen, tab_index, name)?,
+            TabTarget::Id(tab_id) => tabs::rename_tab_with_id(screen, tab_id, name)?,
+            TabTarget::Focused(_) | TabTarget::Position(_) => {
+                Screen::refuse_target("RenameTab", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::UndoRenameTab {
+            tab,
+            mut completion,
+        } => match tab {
+            TabTarget::Focused(client_id) => {
+                screen.undo_active_rename_tab(client_id)?;
+                screen.render()?;
+            },
+            TabTarget::Id(tab_id) => tabs::undo_rename_tab_with_tab_id(screen, tab_id, completion)?,
+            TabTarget::Position(_) | TabTarget::Number(_) => {
+                Screen::refuse_target("UndoRenameTab", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::ToggleActiveSyncTab {
+            tab,
+            mut completion,
+        } => match tab {
+            TabTarget::Focused(client_id) => tabs::toggle_active_sync_tab(screen, client_id)?,
+            TabTarget::Id(tab_id) => {
+                tabs::toggle_active_sync_tab_with_tab_id(screen, tab_id, completion)?
+            },
+            TabTarget::Position(_) | TabTarget::Number(_) => {
+                Screen::refuse_target("ToggleActiveSyncTab", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::ToggleFloatingPanes {
+            tab,
+            default_shell,
+            mut completion,
+        } => match tab {
+            TabTarget::Focused(client_id) => {
+                panes::toggle_floating_panes(screen, client_id, default_shell, completion)?
+            },
+            TabTarget::Id(tab_id) => {
+                tabs::toggle_floating_panes_with_tab_id(screen, tab_id, default_shell, completion)?
+            },
+            TabTarget::Position(_) | TabTarget::Number(_) => {
+                Screen::refuse_target("ToggleFloatingPanes", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::SwapLayout {
+            tab,
+            direction,
+            mut completion,
+        } => match (tab, direction) {
+            (TabTarget::Focused(client_id), SwapDirection::Previous) => {
+                layout::previous_swap_layout(screen, client_id)?
+            },
+            (TabTarget::Focused(client_id), SwapDirection::Next) => {
+                layout::next_swap_layout(screen, client_id)?
+            },
+            (TabTarget::Id(tab_id), SwapDirection::Previous) => {
+                layout::previous_swap_layout_with_tab_id(screen, tab_id, completion)?
+            },
+            (TabTarget::Id(tab_id), SwapDirection::Next) => {
+                layout::next_swap_layout_with_tab_id(screen, tab_id, completion)?
+            },
+            (TabTarget::Position(_) | TabTarget::Number(_), _) => {
+                Screen::refuse_target("SwapLayout", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::MoveTab {
+            tab,
+            direction,
+            mut completion,
+        } => match (tab, direction) {
+            (TabTarget::Focused(client_id), Direction::Left) => {
+                tabs::move_tab_left(state, screen, client_id, completion)?
+            },
+            (TabTarget::Focused(client_id), Direction::Right) => {
+                tabs::move_tab_right(state, screen, client_id, completion)?
+            },
+            (TabTarget::Id(tab_id), direction) => {
+                tabs::move_tab_with_tab_id(state, screen, tab_id, direction, completion)?
+            },
+            (TabTarget::Focused(_), Direction::Up | Direction::Down) => Screen::refuse_target(
+                &format!("MoveTab {direction:?}"),
+                tab.kind(),
+                &mut completion,
+            ),
+            (TabTarget::Position(_) | TabTarget::Number(_), _) => {
+                Screen::refuse_target("MoveTab", tab.kind(), &mut completion)
+            },
+        },
+        ScreenInstruction::BreakPanesToTab {
+            pane_ids,
+            tab,
+            should_change_focus_to_target_tab,
+            client_id,
+            mut completion_tx,
+        } => match tab {
+            TabTarget::Id(tab_id) => tabs::break_panes_to_tab_with_id(
+                screen,
+                pane_ids,
+                tab_id,
+                should_change_focus_to_target_tab,
+                client_id,
+                completion_tx,
+            )?,
+            TabTarget::Position(tab_index) => tabs::break_panes_to_tab_with_index(
+                screen,
+                pane_ids,
+                tab_index,
+                should_change_focus_to_target_tab,
+                client_id,
+                completion_tx,
+            )?,
+            TabTarget::Focused(_) | TabTarget::Number(_) => {
+                Screen::refuse_target("BreakPanesToTab", tab.kind(), &mut completion_tx)
+            },
         },
         ScreenInstruction::ShowFloatingPanes {
             client_id,
@@ -775,9 +922,6 @@ pub(super) fn dispatch(
             screen.switch_tab_prev(None, true, client_id)?;
             screen.render()?;
         },
-        ScreenInstruction::CloseTab(client_id, _completion_tx) => {
-            tabs::close_tab(screen, client_id)?
-        },
         ScreenInstruction::OpenInitialTabs {
             origin,
             cwd,
@@ -862,9 +1006,6 @@ pub(super) fn dispatch(
                 .non_fatal();
             screen.render()?;
         },
-        ScreenInstruction::GoToTab(tab_index, client_id, _completion_tx) => {
-            tabs::go_to_tab(state, screen, tab_index, client_id)?
-        },
         ScreenInstruction::GoToTabName(
             tab_name,
             default_shell,
@@ -881,16 +1022,6 @@ pub(super) fn dispatch(
         )?,
         ScreenInstruction::UpdateTabName(c, client_id, completion_tx) => {
             tabs::update_tab_name(screen, c, client_id, completion_tx)?
-        },
-        ScreenInstruction::UndoRenameTab(client_id, _completion_tx) => {
-            screen.undo_active_rename_tab(client_id)?;
-            screen.render()?;
-        },
-        ScreenInstruction::MoveTabLeft(client_id, completion_tx) => {
-            tabs::move_tab_left(state, screen, client_id, completion_tx)?
-        },
-        ScreenInstruction::MoveTabRight(client_id, completion_tx) => {
-            tabs::move_tab_right(state, screen, client_id, completion_tx)?
         },
         ScreenInstruction::RequestRepaint(client_id) => {
             screen.request_client_repaint(client_id)?;
@@ -1018,9 +1149,6 @@ pub(super) fn dispatch(
             screen.change_mode_for_all_clients(input_mode, base_mode)?;
             screen.render()?;
         },
-        ScreenInstruction::ToggleActiveSyncTab(client_id, _completion_tx) => {
-            tabs::toggle_active_sync_tab(screen, client_id)?
-        },
         ScreenInstruction::MouseEvent(event, client_id, _completion_tx) => {
             screen.handle_mouse_event(event, client_id);
         },
@@ -1133,12 +1261,6 @@ pub(super) fn dispatch(
             }
             screen.render()?;
             screen.log_and_report_session_state()?;
-        },
-        ScreenInstruction::PreviousSwapLayout(client_id, _completion_tx) => {
-            layout::previous_swap_layout(screen, client_id)?
-        },
-        ScreenInstruction::NextSwapLayout(client_id, _completion_tx) => {
-            layout::next_swap_layout(screen, client_id)?
         },
         ScreenInstruction::OverrideLayout(
             cwd,
@@ -1435,38 +1557,12 @@ pub(super) fn dispatch(
             client_id,
             completion_tx,
         )?,
-        ScreenInstruction::RenameTab(tab_index, new_name, _completion_tx) => {
-            tabs::rename_tab(screen, tab_index, new_name)?
-        },
-        ScreenInstruction::GoToTabWithId(tab_id, client_id, _completion_tx) => {
-            tabs::go_to_tab_with_id(screen, tab_id, client_id)?
-        },
-        ScreenInstruction::RenameTabWithId(tab_id, new_name, _completion_tx) => {
-            tabs::rename_tab_with_id(screen, tab_id, new_name)?
-        },
         ScreenInstruction::SetProjectContext(projects, panes, sources) => {
             panes::set_project_context(screen, projects, panes, sources)?
         },
         ScreenInstruction::SetTabProjects(tab_projects) => {
             tabs::set_tab_projects(screen, tab_projects)?
         },
-        ScreenInstruction::CloseTabWithId(tab_id, _completion_tx) => {
-            tabs::close_tab_with_id(state, screen, tab_id)?
-        },
-        ScreenInstruction::BreakPanesToTabWithId {
-            pane_ids,
-            tab_id,
-            should_change_focus_to_target_tab,
-            client_id,
-            completion_tx,
-        } => tabs::break_panes_to_tab_with_id(
-            screen,
-            pane_ids,
-            tab_id,
-            should_change_focus_to_target_tab,
-            client_id,
-            completion_tx,
-        )?,
         ScreenInstruction::RequestPluginPermissions(plugin_id, plugin_permission) => {
             screen.open_permission_modal(plugin_id, plugin_permission);
             screen.render()?;
@@ -1913,9 +2009,6 @@ pub(super) fn dispatch(
         ScreenInstruction::CopyTextToClipboard(text, plugin_id) => {
             input::copy_text_to_clipboard(screen, text, plugin_id)?
         },
-        ScreenInstruction::CloseTabWithIndex(tab_index) => {
-            tabs::close_tab_with_index(screen, tab_index)?
-        },
         ScreenInstruction::BreakPanesToNewTab {
             pane_ids,
             default_shell,
@@ -1929,20 +2022,6 @@ pub(super) fn dispatch(
             default_shell,
             should_change_focus_to_new_tab,
             new_tab_name,
-            client_id,
-            completion_tx,
-        )?,
-        ScreenInstruction::BreakPanesToTabWithIndex {
-            pane_ids,
-            tab_index,
-            should_change_focus_to_new_tab,
-            client_id,
-            completion_tx,
-        } => tabs::break_panes_to_tab_with_index(
-            screen,
-            pane_ids,
-            tab_index,
-            should_change_focus_to_new_tab,
             client_id,
             completion_tx,
         )?,
@@ -2185,24 +2264,6 @@ pub(super) fn dispatch(
             input::close_pane_by_ref(screen, reference, completion_tx)?
         },
         // Tab-targeting CLI handlers,
-        ScreenInstruction::UndoRenameTabWithTabId(tab_id, _completion_tx) => {
-            tabs::undo_rename_tab_with_tab_id(screen, tab_id, _completion_tx)?
-        },
-        ScreenInstruction::ToggleActiveSyncTabWithTabId(tab_id, _completion_tx) => {
-            tabs::toggle_active_sync_tab_with_tab_id(screen, tab_id, _completion_tx)?
-        },
-        ScreenInstruction::ToggleFloatingPanesWithTabId(tab_id, default_shell, completion_tx) => {
-            tabs::toggle_floating_panes_with_tab_id(screen, tab_id, default_shell, completion_tx)?
-        },
-        ScreenInstruction::PreviousSwapLayoutWithTabId(tab_id, _completion_tx) => {
-            layout::previous_swap_layout_with_tab_id(screen, tab_id, _completion_tx)?
-        },
-        ScreenInstruction::NextSwapLayoutWithTabId(tab_id, _completion_tx) => {
-            layout::next_swap_layout_with_tab_id(screen, tab_id, _completion_tx)?
-        },
-        ScreenInstruction::MoveTabWithTabId(tab_id, direction, _completion_tx) => {
-            tabs::move_tab_with_tab_id(state, screen, tab_id, direction, _completion_tx)?
-        },
         ScreenInstruction::FocusHostSession(client_id, _completion_tx) => {
             nested::focus_host_session(screen, client_id)?
         },

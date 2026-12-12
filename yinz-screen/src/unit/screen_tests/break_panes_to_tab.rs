@@ -221,7 +221,7 @@ fn break_panes_to_tab_reports_failure_when_only_some_panes_moved() {
     assert_eq!(outcome.affected_tab_id(), None);
 }
 
-/// The `BreakPanesToTabWithIndex` handler takes a 0-based display position, which it
+/// The `BreakPanesToTab` handler for a `Position` target takes a 0-based display position, which it
 /// must convert to a stable id before moving anything. This is the exact call that
 /// destroyed a pane in the field: position 1 addressed a tab whose id was 3, and the
 /// mover then looked up tab *id* 1, found nothing, and dropped the pane it had already

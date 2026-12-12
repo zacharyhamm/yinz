@@ -11,7 +11,7 @@ use crate::loading_indication::LoadingIndication;
 use crate::plugins::{DumpSessionLayoutResponse, PluginId, PluginRenderAsset};
 use crate::pty::{AdoptedTabPanes, ClientTabIndexOrPaneId, ReplacedPane, VteBytes};
 use crate::route::NotificationEnd;
-pub use crate::screen_target::{PaneMovement, PaneTarget, ScrollMotion};
+pub use crate::screen_target::{PaneMovement, PaneTarget, ScrollMotion, SwapDirection, TabTarget};
 use crate::warp::ReleasedPaneForWarp;
 use crate::ClientId;
 use crate::PaneId;
@@ -184,7 +184,53 @@ pub enum ScreenInstruction {
         target: PaneTarget,
         completion: Option<NotificationEnd>,
     },
-    ToggleFloatingPanes(ClientId, Option<TerminalAction>, Option<NotificationEnd>),
+    /// Make a tab active. `client` is a workaround for producers that have no client to name
+    /// (please do not copy it); producers send `Number` or `Id` targets.
+    GoToTab {
+        tab: TabTarget,
+        client: Option<ClientId>,
+        completion: Option<NotificationEnd>,
+    },
+    CloseTab {
+        tab: TabTarget,
+        completion: Option<NotificationEnd>,
+    },
+    RenameTab {
+        tab: TabTarget,
+        name: Vec<u8>,
+        completion: Option<NotificationEnd>,
+    },
+    UndoRenameTab {
+        tab: TabTarget,
+        completion: Option<NotificationEnd>,
+    },
+    ToggleActiveSyncTab {
+        tab: TabTarget,
+        completion: Option<NotificationEnd>,
+    },
+    ToggleFloatingPanes {
+        tab: TabTarget,
+        default_shell: Option<TerminalAction>,
+        completion: Option<NotificationEnd>,
+    },
+    SwapLayout {
+        tab: TabTarget,
+        direction: SwapDirection,
+        completion: Option<NotificationEnd>,
+    },
+    MoveTab {
+        tab: TabTarget,
+        direction: Direction,
+        completion: Option<NotificationEnd>,
+    },
+    /// Move panes into an existing tab, named by `Id` or `Position`.
+    BreakPanesToTab {
+        pane_ids: Vec<PaneId>,
+        tab: TabTarget,
+        should_change_focus_to_target_tab: bool,
+        client_id: ClientId,
+        completion_tx: Option<NotificationEnd>,
+    },
     ShowFloatingPanes {
         client_id: ClientId,
         tab_id: Option<TabId>,
@@ -412,14 +458,11 @@ pub enum ScreenInstruction {
     LayoutSpawnFailed(TabId, Option<crate::route::AgentTabPlacement>),
     SwitchTabNext(ClientId, Option<NotificationEnd>),
     SwitchTabPrev(ClientId, Option<NotificationEnd>),
-    ToggleActiveSyncTab(ClientId, Option<NotificationEnd>),
-    CloseTab(ClientId, Option<NotificationEnd>),
     TabGroup(
         yinz_types::input::actions::Action,
         ClientId,
         Option<NotificationEnd>,
     ),
-    GoToTab(TabNumber, Option<ClientId>, Option<NotificationEnd>), // this Option is a hacky workaround, please do not copy this behaviour
     GoToTabName(
         String,
         Option<TerminalAction>, // default_shell
@@ -429,21 +472,8 @@ pub enum ScreenInstruction {
     ),
     ToggleTab(ClientId, Option<NotificationEnd>),
     UpdateTabName(Vec<u8>, ClientId, Option<NotificationEnd>),
-    UndoRenameTab(ClientId, Option<NotificationEnd>),
-    MoveTabLeft(ClientId, Option<NotificationEnd>),
-    MoveTabRight(ClientId, Option<NotificationEnd>),
-    GoToTabWithId(TabId, Option<ClientId>, Option<NotificationEnd>),
-    CloseTabWithId(TabId, Option<NotificationEnd>),
-    RenameTabWithId(TabId, Vec<u8>, Option<NotificationEnd>),
     SetTabProjects(BTreeMap<TabId, String>),
     SetProjectContext(Vec<String>, Vec<(PaneId, String)>, BTreeMap<String, String>),
-    BreakPanesToTabWithId {
-        pane_ids: Vec<PaneId>,
-        tab_id: TabId,
-        should_change_focus_to_target_tab: bool,
-        client_id: ClientId,
-        completion_tx: Option<NotificationEnd>,
-    },
     RequestRepaint(ClientId),
     RecomputeTabSize(ClientId, Size),
     TerminalPixelDimensions(ClientId, PixelDimensions),
@@ -564,8 +594,6 @@ pub enum ScreenInstruction {
         pane_id: TerminalId,
         notifications: Vec<PendingNotification>,
     },
-    PreviousSwapLayout(ClientId, Option<NotificationEnd>),
-    NextSwapLayout(ClientId, Option<NotificationEnd>),
     OverrideLayout(
         Option<PathBuf>,        // cwd (applies to all tabs)
         Option<TerminalAction>, // default_shell (applies to all tabs)
@@ -726,7 +754,6 @@ pub enum ScreenInstruction {
     FocusPaneWithId(PaneId, bool, bool, ClientId, Option<NotificationEnd>), // bools:
     // should_float_if_hidden,
     // should_be_in_place_if_hidden
-    RenameTab(TabNumber, Vec<u8>, Option<NotificationEnd>),
     CancelPluginPermission(u64),
     RequestPluginPermissions(
         PluginId, // plugin_id
@@ -978,19 +1005,11 @@ pub enum ScreenInstruction {
         Option<NotificationEnd>,
     ),
     CopyTextToClipboard(String, PluginId), // String - text to copy, u32 - plugin_id
-    CloseTabWithIndex(TabPosition),
     BreakPanesToNewTab {
         pane_ids: Vec<PaneId>,
         default_shell: Option<TerminalAction>,
         should_change_focus_to_new_tab: bool,
         new_tab_name: Option<String>,
-        client_id: ClientId,
-        completion_tx: Option<NotificationEnd>,
-    },
-    BreakPanesToTabWithIndex {
-        pane_ids: Vec<PaneId>,
-        tab_index: TabPosition,
-        should_change_focus_to_new_tab: bool,
         client_id: ClientId,
         completion_tx: Option<NotificationEnd>,
     },
@@ -1171,13 +1190,6 @@ pub enum ScreenInstruction {
         yinz_types::internal_ids::SupervisorId,
         Option<NotificationEnd>,
     ),
-    // Tab-targeting CLI variants
-    UndoRenameTabWithTabId(TabId, Option<NotificationEnd>),
-    ToggleActiveSyncTabWithTabId(TabId, Option<NotificationEnd>),
-    ToggleFloatingPanesWithTabId(TabId, Option<TerminalAction>, Option<NotificationEnd>),
-    PreviousSwapLayoutWithTabId(TabId, Option<NotificationEnd>),
-    NextSwapLayoutWithTabId(TabId, Option<NotificationEnd>),
-    MoveTabWithTabId(TabId, Direction, Option<NotificationEnd>),
     FocusHostSession(ClientId, Option<NotificationEnd>),
     FocusGuestSession(ClientId, Option<NotificationEnd>),
     ToggleHostFullscreen(ClientId, Option<NotificationEnd>),

@@ -16,7 +16,7 @@ use yinz_bus::{
     os_input_output::ClientTransport,
     plugins::PluginInstruction,
     pty::PtyInstruction,
-    screen::{PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion},
+    screen::{PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion, SwapDirection, TabTarget},
     PaneId, ServerInstruction,
 };
 use yinz_errors::prelude::*;
@@ -917,11 +917,11 @@ pub fn route_action(
         },
         Action::ToggleFloatingPanes => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleFloatingPanes(
-                    client_id,
-                    default_shell.clone(),
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleFloatingPanes {
+                    tab: TabTarget::Focused(client_id),
+                    default_shell: default_shell.clone(),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::PaneNameInput { input } => {
@@ -1053,27 +1053,27 @@ pub fn route_action(
         },
         Action::ToggleActiveSyncTab => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleActiveSyncTab(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleActiveSyncTab {
+                    tab: TabTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::CloseTab => {
             senders
-                .send_to_screen(ScreenInstruction::CloseTab(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::CloseTab {
+                    tab: TabTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::GoToTab { index } => {
             senders
-                .send_to_screen(ScreenInstruction::GoToTab(
-                    index,
-                    Some(client_id),
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::GoToTab {
+                    tab: TabTarget::Number(index),
+                    client: Some(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::GoToTabName { name, create } => {
@@ -1099,48 +1099,50 @@ pub fn route_action(
         },
         Action::UndoRenameTab => {
             senders
-                .send_to_screen(ScreenInstruction::UndoRenameTab(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::UndoRenameTab {
+                    tab: TabTarget::Focused(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::GoToTabById { id } => {
             senders
-                .send_to_screen(ScreenInstruction::GoToTabWithId(
-                    id,
-                    Some(client_id),
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::GoToTab {
+                    tab: TabTarget::Id(id),
+                    client: Some(client_id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::CloseTabById { id } => {
             senders
-                .send_to_screen(ScreenInstruction::CloseTabWithId(
-                    id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::CloseTab {
+                    tab: TabTarget::Id(id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::RenameTabById { id, name } => {
             senders
-                .send_to_screen(ScreenInstruction::RenameTabWithId(
-                    id,
-                    name.into_bytes(),
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::RenameTab {
+                    tab: TabTarget::Id(id),
+                    name: name.into_bytes(),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::MoveTab { direction } => {
             let screen_instr = match direction {
-                Direction::Left | Direction::Up => ScreenInstruction::MoveTabLeft(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ),
-                Direction::Right | Direction::Down => ScreenInstruction::MoveTabRight(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ),
+                Direction::Left | Direction::Up => ScreenInstruction::MoveTab {
+                    tab: TabTarget::Focused(client_id),
+                    direction: Direction::Left,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                },
+                Direction::Right | Direction::Down => ScreenInstruction::MoveTab {
+                    tab: TabTarget::Focused(client_id),
+                    direction: Direction::Right,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                },
             };
             senders
                 .send_to_screen(screen_instr)
@@ -1413,18 +1415,20 @@ pub fn route_action(
         Action::ToggleMouseMode => drop(completion_tx), // Handled client side
         Action::PreviousSwapLayout => {
             senders
-                .send_to_screen(ScreenInstruction::PreviousSwapLayout(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::SwapLayout {
+                    tab: TabTarget::Focused(client_id),
+                    direction: SwapDirection::Previous,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::NextSwapLayout => {
             senders
-                .send_to_screen(ScreenInstruction::NextSwapLayout(
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::SwapLayout {
+                    tab: TabTarget::Focused(client_id),
+                    direction: SwapDirection::Next,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::OverrideLayout {
@@ -1674,11 +1678,11 @@ pub fn route_action(
             name: name_bytes,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::RenameTab(
-                    tab_position,
-                    name_bytes,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::RenameTab {
+                    tab: TabTarget::Number(tab_position),
+                    name: name_bytes,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::BreakPane => {
@@ -2223,52 +2227,54 @@ pub fn route_action(
         // Tab-targeting CLI-only variants
         Action::UndoRenameTabByTabId { id } => {
             senders
-                .send_to_screen(ScreenInstruction::UndoRenameTabWithTabId(
-                    id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::UndoRenameTab {
+                    tab: TabTarget::Id(id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleActiveSyncTabByTabId { id } => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleActiveSyncTabWithTabId(
-                    id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleActiveSyncTab {
+                    tab: TabTarget::Id(id),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::ToggleFloatingPanesByTabId { id } => {
             senders
-                .send_to_screen(ScreenInstruction::ToggleFloatingPanesWithTabId(
-                    id,
-                    default_shell.clone(),
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::ToggleFloatingPanes {
+                    tab: TabTarget::Id(id),
+                    default_shell: default_shell.clone(),
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::PreviousSwapLayoutByTabId { id } => {
             senders
-                .send_to_screen(ScreenInstruction::PreviousSwapLayoutWithTabId(
-                    id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::SwapLayout {
+                    tab: TabTarget::Id(id),
+                    direction: SwapDirection::Previous,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::NextSwapLayoutByTabId { id } => {
             senders
-                .send_to_screen(ScreenInstruction::NextSwapLayoutWithTabId(
-                    id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::SwapLayout {
+                    tab: TabTarget::Id(id),
+                    direction: SwapDirection::Next,
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
         Action::MoveTabByTabId { id, direction } => {
             senders
-                .send_to_screen(ScreenInstruction::MoveTabWithTabId(
-                    id,
+                .send_to_screen(ScreenInstruction::MoveTab {
+                    tab: TabTarget::Id(id),
                     direction,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                    completion: Some(NotificationEnd::new(completion_tx)),
+                })
                 .with_context(err_context)?;
         },
     }

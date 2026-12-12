@@ -136,11 +136,11 @@ fn background_permission_clients_and_inactive_tab() {
         .unwrap();
     attach(&mock, TabId::new(1));
     mock.to_screen
-        .send(ScreenInstruction::GoToTabWithId(
-            TabId::new(0),
-            Some(CLIENT),
-            None,
-        ))
+        .send(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(TabId::new(0)),
+            client: Some(CLIENT),
+            completion: None,
+        })
         .unwrap();
     let other = ClientId::new(2);
     mock.to_screen
@@ -162,11 +162,11 @@ fn background_permission_clients_and_inactive_tab() {
         (TabId::new(1), PaneId::Terminal(TerminalId::new(1)))
     );
     mock.to_screen
-        .send(ScreenInstruction::GoToTabWithId(
-            TabId::new(1),
-            Some(CLIENT),
-            None,
-        ))
+        .send(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(TabId::new(1)),
+            client: Some(CLIENT),
+            completion: None,
+        })
         .unwrap();
     assert_prompt(&renders);
     assert_eq!(

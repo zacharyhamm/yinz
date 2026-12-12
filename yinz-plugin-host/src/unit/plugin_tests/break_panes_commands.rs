@@ -26,9 +26,9 @@ pub fn close_tab_with_index_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::CloseTabWithIndex,
+        ScreenInstruction::CloseTab,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -68,7 +68,11 @@ pub fn close_tab_with_index_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::CloseTabWithIndex(..) = i {
+            if let ScreenInstruction::CloseTab {
+                tab: TabTarget::Position(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -180,7 +184,7 @@ pub fn break_panes_to_tab_with_index_plugin_command() {
     let received_screen_instructions = Watched::new(vec![]);
     let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::BreakPanesToTabWithIndex,
+        ScreenInstruction::BreakPanesToTab,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -220,7 +224,11 @@ pub fn break_panes_to_tab_with_index_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::BreakPanesToTabWithIndex { .. } = i {
+            if let ScreenInstruction::BreakPanesToTab {
+                tab: TabTarget::Position(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -256,7 +264,7 @@ pub fn break_panes_to_tab_with_id_plugin_command() {
     let received_screen_instructions = Watched::new(vec![]);
     let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::BreakPanesToTabWithId,
+        ScreenInstruction::BreakPanesToTab,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -300,7 +308,11 @@ pub fn break_panes_to_tab_with_id_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::BreakPanesToTabWithId { .. } = i {
+            if let ScreenInstruction::BreakPanesToTab {
+                tab: TabTarget::Id(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None

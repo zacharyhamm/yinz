@@ -31,7 +31,7 @@ use crate::{ClientId, ServerInstruction};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
-use yinz_bus::screen::PaneTarget;
+use yinz_bus::screen::{PaneTarget, TabTarget};
 use yinz_config::config::Config;
 use yinz_config::screen_config::ScreenConfig;
 use yinz_ipc::get_mode_info;
@@ -252,9 +252,12 @@ pub(super) fn process_instruction(
             Some(*client_id)
         },
         ScreenInstruction::PaletteThemeSaved { client, .. }
-        | ScreenInstruction::GoToTab(_, Some(client), _)
+        | ScreenInstruction::GoToTab {
+            tab: TabTarget::Number(_) | TabTarget::Id(_),
+            client: Some(client),
+            ..
+        }
         | ScreenInstruction::GoToTabName(_, _, _, Some(client), _)
-        | ScreenInstruction::GoToTabWithId(_, Some(client), _)
         | ScreenInstruction::FocusPaneWithId(_, _, _, client, _)
         | ScreenInstruction::CloseFocus {
             target: PaneTarget::Focused(client),

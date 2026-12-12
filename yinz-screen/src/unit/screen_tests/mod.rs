@@ -13,7 +13,7 @@ use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
     TerminalProcesses, TerminalSupervision,
 };
-use yinz_bus::screen::{PaneMovement, PaneTarget, ScrollMotion};
+use yinz_bus::screen::{PaneMovement, PaneTarget, ScrollMotion, SwapDirection, TabTarget};
 use yinz_test_support::Watched;
 use yinz_types::internal_ids::NotificationId;
 use yinz_types::internal_ids::ProcessId;

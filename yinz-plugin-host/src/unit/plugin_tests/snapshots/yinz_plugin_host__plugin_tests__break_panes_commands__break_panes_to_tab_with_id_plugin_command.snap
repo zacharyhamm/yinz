@@ -3,7 +3,7 @@ source: yinz-plugin-host/src/./unit/plugin_tests/break_panes_commands.rs
 expression: "format!(\"{:#?}\", screen_instruction)"
 ---
 Some(
-    BreakPanesToTabWithId {
+    BreakPanesToTab {
         pane_ids: [
             Terminal(
                 TerminalId(
@@ -16,8 +16,10 @@ Some(
                 ),
             ),
         ],
-        tab_id: TabId(
-            2,
+        tab: Id(
+            TabId(
+                2,
+            ),
         ),
         should_change_focus_to_target_tab: true,
         client_id: ClientId(

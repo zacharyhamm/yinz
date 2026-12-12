@@ -26,7 +26,7 @@ pub fn toggle_active_tab_sync_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::ToggleActiveSyncTab,
         screen_receiver,
@@ -68,7 +68,11 @@ pub fn toggle_active_tab_sync_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ToggleActiveSyncTab(..) = i {
+            if let ScreenInstruction::ToggleActiveSyncTab {
+                tab: TabTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -102,7 +106,7 @@ pub fn close_focused_tab_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::CloseTab,
         screen_receiver,
@@ -144,7 +148,11 @@ pub fn close_focused_tab_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::CloseTab(..) = i {
+            if let ScreenInstruction::CloseTab {
+                tab: TabTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -178,7 +186,7 @@ pub fn undo_rename_tab_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::UndoRenameTab,
         screen_receiver,
@@ -220,7 +228,11 @@ pub fn undo_rename_tab_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::UndoRenameTab(..) = i {
+            if let ScreenInstruction::UndoRenameTab {
+                tab: TabTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -254,9 +266,9 @@ pub fn previous_swap_layout_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::PreviousSwapLayout,
+        ScreenInstruction::SwapLayout,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -296,7 +308,12 @@ pub fn previous_swap_layout_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::PreviousSwapLayout(..) = i {
+            if let ScreenInstruction::SwapLayout {
+                tab: TabTarget::Focused(_),
+                direction: SwapDirection::Previous,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -330,9 +347,9 @@ pub fn next_swap_layout_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::NextSwapLayout,
+        ScreenInstruction::SwapLayout,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -372,7 +389,12 @@ pub fn next_swap_layout_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::NextSwapLayout(..) = i {
+            if let ScreenInstruction::SwapLayout {
+                tab: TabTarget::Focused(_),
+                direction: SwapDirection::Next,
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -558,7 +580,7 @@ pub fn go_to_tab() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::GoToTab,
         screen_receiver,
@@ -600,7 +622,11 @@ pub fn go_to_tab() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::GoToTab(..) = i {
+            if let ScreenInstruction::GoToTab {
+                tab: TabTarget::Number(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None

@@ -176,7 +176,11 @@ pub(super) fn move_tab_left(
         state
             .pending
             .waiting_for_tab
-            .push(ScreenInstruction::MoveTabLeft(client_id, completion_tx));
+            .push(ScreenInstruction::MoveTab {
+                tab: TabTarget::Focused(client_id),
+                direction: Direction::Left,
+                completion: completion_tx,
+            });
     }
     Ok(())
 }
@@ -195,7 +199,11 @@ pub(super) fn move_tab_right(
         state
             .pending
             .waiting_for_tab
-            .push(ScreenInstruction::MoveTabRight(client_id, completion_tx));
+            .push(ScreenInstruction::MoveTab {
+                tab: TabTarget::Focused(client_id),
+                direction: Direction::Right,
+                completion: completion_tx,
+            });
     }
     Ok(())
 }
@@ -435,7 +443,7 @@ pub(super) fn break_panes_to_tab_with_index(
 ) -> Result<()> {
     // tab_index here means display position (0-based) per API convention,
     // and the callee is id-space, so it must be mapped to a stable ID -
-    // the same conversion CloseTabWithIndex does
+    // the same conversion `CloseTab` with a `Position` target does
     let Some(tab_id) = screen.get_tab_id_at_position(tab_index) else {
         log::error!("Failed to find tab at position: {}", tab_index);
         return Ok(()); // affected_tab_id stays None, signalling failure
@@ -572,11 +580,11 @@ pub(super) fn move_tab_with_tab_id(
         state
             .pending
             .waiting_for_tab
-            .push(ScreenInstruction::MoveTabWithTabId(
-                tab_id,
+            .push(ScreenInstruction::MoveTab {
+                tab: TabTarget::Id(tab_id),
                 direction,
-                _completion_tx,
-            ));
+                completion: _completion_tx,
+            });
     }
     Ok(())
 }

@@ -1524,9 +1524,11 @@ fn tab_names_set(instructions: &[ScreenInstruction]) -> Vec<String> {
     instructions
         .iter()
         .filter_map(|instruction| match instruction {
-            ScreenInstruction::RenameTabWithId(_, name, _) => {
-                Some(String::from_utf8_lossy(name).to_string())
-            },
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Id(_),
+                name,
+                completion: _,
+            } => Some(String::from_utf8_lossy(name).to_string()),
             _ => None,
         })
         .collect()
@@ -1598,9 +1600,9 @@ pub fn a_headless_hook_is_loaded_on_first_fire_and_receives_the_event() {
     let client_id = ClientId::new(1);
 
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::RenameTabWithId,
+        ScreenInstruction::RenameTab,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1655,9 +1657,9 @@ pub fn a_second_firing_reuses_the_headless_hook_instance() {
     let client_id = ClientId::new(1);
 
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::RenameTabWithId,
+        ScreenInstruction::RenameTab,
         screen_receiver,
         2,
         &PermissionType::ChangeApplicationState,
@@ -1760,9 +1762,9 @@ pub fn session_start_fires_for_the_initiating_client() {
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
 
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::RenameTabWithId,
+        ScreenInstruction::RenameTab,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -1827,7 +1829,10 @@ pub fn a_client_attaching_while_a_hook_waits_on_its_permission_does_not_lose_the
                             cache_path: Some(cache_path.clone()),
                         });
                     },
-                    ScreenInstruction::RenameTabWithId(..) => {
+                    ScreenInstruction::RenameTab {
+                        tab: TabTarget::Id(_),
+                        ..
+                    } => {
                         log.lock().push(instruction);
                         break;
                     },
@@ -1900,7 +1905,10 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
                             cache_path: Some(cache_path.clone()),
                         });
                     },
-                    ScreenInstruction::RenameTabWithId(..) => {
+                    ScreenInstruction::RenameTab {
+                        tab: TabTarget::Id(_),
+                        ..
+                    } => {
                         renames += 1;
                         log.lock().push(instruction);
                         if renames == 2 {

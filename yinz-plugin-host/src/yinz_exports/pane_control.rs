@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use yinz_bus::pty::PtyInstruction;
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::{
-    NotificationClick, PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion,
+    NotificationClick, PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion, TabTarget,
 };
 use yinz_plugin_protocol::TypedReply;
 use yinz_routing::wait_for_action_completion;
@@ -49,11 +49,11 @@ pub(super) fn update_pane_metadata(
 
 pub(super) fn switch_tab_to(env: &PluginEnv, tab_idx: TabNumber) {
     env.senders
-        .send_to_screen(ScreenInstruction::GoToTab(
-            tab_idx,
-            Some(env.client_id),
-            None,
-        ))
+        .send_to_screen(ScreenInstruction::GoToTab {
+            tab: TabTarget::Number(tab_idx),
+            client: Some(env.client_id),
+            completion: None,
+        })
         .with_context(|| {
             format!(
                 "failed to switch to tab {tab_idx} from plugin {}",
@@ -905,9 +905,10 @@ pub(super) fn toggle_pane_embed_or_eject_for_pane_id(env: &PluginEnv, pane_id: P
 }
 
 pub(super) fn close_tab_with_index(env: &PluginEnv, tab_index: TabPosition) {
-    let _ = env
-        .senders
-        .send_to_screen(ScreenInstruction::CloseTabWithIndex(tab_index));
+    let _ = env.senders.send_to_screen(ScreenInstruction::CloseTab {
+        tab: TabTarget::Position(tab_index),
+        completion: None,
+    });
 }
 
 pub(super) fn break_panes_to_new_tab(
@@ -960,11 +961,11 @@ pub(super) fn break_panes_to_tab_with_index(
 
     let result = env
         .senders
-        .send_to_screen(ScreenInstruction::BreakPanesToTabWithIndex {
+        .send_to_screen(ScreenInstruction::BreakPanesToTab {
             pane_ids,
-            tab_index,
+            tab: TabTarget::Position(tab_index),
             client_id: env.client_id,
-            should_change_focus_to_new_tab,
+            should_change_focus_to_target_tab: should_change_focus_to_new_tab,
             completion_tx,
         });
 
@@ -979,11 +980,11 @@ pub(super) fn break_panes_to_tab_with_index(
 
 pub(super) fn switch_tab_to_id(env: &PluginEnv, tab_id: TabId) {
     env.senders
-        .send_to_screen(ScreenInstruction::GoToTabWithId(
-            tab_id,
-            Some(env.client_id),
-            None,
-        ))
+        .send_to_screen(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(tab_id),
+            client: Some(env.client_id),
+            completion: None,
+        })
         .with_context(|| {
             format!(
                 "failed to switch to tab {} from plugin {}",
@@ -996,19 +997,20 @@ pub(super) fn switch_tab_to_id(env: &PluginEnv, tab_id: TabId) {
 
 pub(super) fn go_to_tab_with_id(env: &PluginEnv, tab_id: TabId) {
     env.senders
-        .send_to_screen(ScreenInstruction::GoToTabWithId(
-            tab_id,
-            Some(env.client_id),
-            None,
-        ))
+        .send_to_screen(ScreenInstruction::GoToTab {
+            tab: TabTarget::Id(tab_id),
+            client: Some(env.client_id),
+            completion: None,
+        })
         .with_context(|| format!("failed to go to tab {} from plugin {}", tab_id, env.name()))
         .non_fatal();
 }
 
 pub(super) fn close_tab_with_id(env: &PluginEnv, tab_id: TabId) {
-    let _ = env
-        .senders
-        .send_to_screen(ScreenInstruction::CloseTabWithId(tab_id, None));
+    let _ = env.senders.send_to_screen(ScreenInstruction::CloseTab {
+        tab: TabTarget::Id(tab_id),
+        completion: None,
+    });
 }
 
 pub(super) fn set_tab_projects(env: &PluginEnv, tab_projects: BTreeMap<TabId, String>) {
@@ -1019,8 +1021,11 @@ pub(super) fn set_tab_projects(env: &PluginEnv, tab_projects: BTreeMap<TabId, St
 }
 
 pub(super) fn rename_tab_with_id(env: &PluginEnv, tab_id: TabId, new_name: &str) {
-    let rename_tab_action =
-        ScreenInstruction::RenameTabWithId(tab_id, new_name.as_bytes().to_vec(), None);
+    let rename_tab_action = ScreenInstruction::RenameTab {
+        tab: TabTarget::Id(tab_id),
+        name: new_name.as_bytes().to_vec(),
+        completion: None,
+    };
     env.senders
         .send_to_screen(rename_tab_action)
         .with_context(|| format!("Failed to rename tab {}", tab_id))
@@ -1039,9 +1044,9 @@ pub(super) fn break_panes_to_tab_with_id(
 
     let result = env
         .senders
-        .send_to_screen(ScreenInstruction::BreakPanesToTabWithId {
+        .send_to_screen(ScreenInstruction::BreakPanesToTab {
             pane_ids,
-            tab_id,
+            tab: TabTarget::Id(tab_id),
             should_change_focus_to_target_tab,
             client_id: env.client_id,
             completion_tx,

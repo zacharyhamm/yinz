@@ -7,7 +7,7 @@ use super::{Screen, ScreenInstruction};
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
 use crate::route::NotificationEnd;
-use yinz_bus::screen::PaneTarget;
+use yinz_bus::screen::{PaneTarget, TabTarget};
 
 impl Screen {
     /// Whether `pane_id` was a pane once and has since been closed, or names a plugin the
@@ -156,13 +156,9 @@ impl Screen {
                 completion_tx: completion,
                 ..
             }
-            | I::BreakPanesToTabWithIndex {
+            | I::BreakPanesToTab {
                 pane_ids,
-                completion_tx: completion,
-                ..
-            }
-            | I::BreakPanesToTabWithId {
-                pane_ids,
+                tab: TabTarget::Id(_) | TabTarget::Position(_),
                 completion_tx: completion,
                 ..
             } if let Some(plugin_id) = self.first_headless_plugin(pane_ids.iter().copied()) => {

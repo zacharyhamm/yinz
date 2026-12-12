@@ -1714,7 +1714,13 @@ fn palette_dispatch_does_not_wait_for_the_screen_thread() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     assert!(
-        matches!(instruction, ScreenInstruction::RenameTabWithId(..)),
+        matches!(
+            instruction,
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Id(_),
+                ..
+            }
+        ),
         "{instruction:?}"
     );
 }

@@ -26,7 +26,7 @@ pub fn switch_to_tab_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::GoToTab,
         screen_receiver,
@@ -68,7 +68,11 @@ pub fn switch_to_tab_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::GoToTab(..) = i {
+            if let ScreenInstruction::GoToTab {
+                tab: TabTarget::Number(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -717,7 +721,7 @@ pub fn rename_tab_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::RenameTab,
         screen_receiver,
@@ -759,7 +763,11 @@ pub fn rename_tab_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::RenameTab(..) = i {
+            if let ScreenInstruction::RenameTab {
+                tab: TabTarget::Number(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None

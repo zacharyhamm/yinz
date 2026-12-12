@@ -9,7 +9,7 @@ use super::{
 use crate::background_jobs::BackgroundJob;
 use crate::os_input_output::ReleasedPane;
 use crate::plugins::PluginInstruction;
-use crate::screen::ScreenInstruction;
+use crate::screen::{ScreenInstruction, TabTarget};
 use crate::ServerInstruction;
 use yinz_bus::pty::{PendingSpawn, PtyInstruction};
 use yinz_bus::warp::ReleasedPaneForWarp;
@@ -170,7 +170,11 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
             PtyInstruction::GoToTab(tab_index, client_id) => {
                 pty.bus
                     .senders
-                    .send_to_screen(ScreenInstruction::GoToTab(tab_index, Some(client_id), None))
+                    .send_to_screen(ScreenInstruction::GoToTab {
+                        tab: TabTarget::Number(tab_index),
+                        client: Some(client_id),
+                        completion: None,
+                    })
                     .with_context(|| {
                         format!("failed to move client {} to tab {}", client_id, tab_index)
                     })?;

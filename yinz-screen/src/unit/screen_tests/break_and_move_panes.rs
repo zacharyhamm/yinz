@@ -809,11 +809,11 @@ pub fn screen_can_break_plugin_pane_to_a_new_tab() {
         None,
         None,
     ));
-    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab(
-        yinz_types::internal_ids::TabNumber::new(2),
-        Some(crate::ClientId::new(1)),
-        None,
-    ));
+    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab {
+        tab: TabTarget::Number(yinz_types::internal_ids::TabNumber::new(2)),
+        client: Some(crate::ClientId::new(1)),
+        completion: None,
+    });
     let moved = wait_for_settled_render(
         &received_server_instructions,
         size,
@@ -822,11 +822,11 @@ pub fn screen_can_break_plugin_pane_to_a_new_tab() {
     );
     let checkpoint = received_server_instructions.lock().len();
     // move back to make sure the other pane is in the previous tab
-    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab(
-        yinz_types::internal_ids::TabNumber::new(1),
-        Some(crate::ClientId::new(1)),
-        None,
-    ));
+    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab {
+        tab: TabTarget::Number(yinz_types::internal_ids::TabNumber::new(1)),
+        client: Some(crate::ClientId::new(1)),
+        completion: None,
+    });
     let stayed = wait_for_render_after(
         &received_server_instructions,
         size,
@@ -836,11 +836,11 @@ pub fn screen_can_break_plugin_pane_to_a_new_tab() {
     );
     let checkpoint = received_server_instructions.lock().len();
     // move forward to make sure the broken pane is in the previous tab
-    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab(
-        yinz_types::internal_ids::TabNumber::new(2),
-        Some(crate::ClientId::new(1)),
-        None,
-    ));
+    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab {
+        tab: TabTarget::Number(yinz_types::internal_ids::TabNumber::new(2)),
+        client: Some(crate::ClientId::new(1)),
+        completion: None,
+    });
 
     let returned = wait_for_render_after(
         &received_server_instructions,

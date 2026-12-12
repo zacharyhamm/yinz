@@ -1856,9 +1856,9 @@ fn move_to_tab_returns_affected_id_or_null() {
                 &mut env,
                 json!({"BreakPanesToTabWithId":[[{"Terminal":7}],41,focus]}),
                 |instruction| {
-                    let ScreenInstruction::BreakPanesToTabWithId {
+                    let ScreenInstruction::BreakPanesToTab {
                         pane_ids,
-                        tab_id,
+                        tab: yinz_bus::screen::TabTarget::Id(tab_id),
                         should_change_focus_to_target_tab,
                         client_id,
                         completion_tx: Some(mut done),

@@ -61,7 +61,15 @@ impl ScreenInstruction {
             | Self::RenderWriterReady
             | Self::NewPane(..)
             | Self::OpenInPlaceEditor(..)
-            | Self::ToggleFloatingPanes(..)
+            | Self::BreakPanesToTab { .. }
+            | Self::CloseTab { .. }
+            | Self::GoToTab { .. }
+            | Self::MoveTab { .. }
+            | Self::RenameTab { .. }
+            | Self::SwapLayout { .. }
+            | Self::ToggleActiveSyncTab { .. }
+            | Self::ToggleFloatingPanes { .. }
+            | Self::UndoRenameTab { .. }
             | Self::ShowFloatingPanes { .. }
             | Self::HideFloatingPanes { .. }
             | Self::AreFloatingPanesVisible { .. }
@@ -133,22 +141,12 @@ impl ScreenInstruction {
             | Self::LayoutSpawnFailed(..)
             | Self::SwitchTabNext(..)
             | Self::SwitchTabPrev(..)
-            | Self::ToggleActiveSyncTab(..)
-            | Self::CloseTab(..)
             | Self::TabGroup(..)
-            | Self::GoToTab(..)
             | Self::GoToTabName(..)
             | Self::ToggleTab(..)
             | Self::UpdateTabName(..)
-            | Self::UndoRenameTab(..)
-            | Self::MoveTabLeft(..)
-            | Self::MoveTabRight(..)
-            | Self::GoToTabWithId(..)
-            | Self::CloseTabWithId(..)
-            | Self::RenameTabWithId(..)
             | Self::SetTabProjects(..)
             | Self::SetProjectContext(..)
-            | Self::BreakPanesToTabWithId { .. }
             | Self::RequestRepaint(..)
             | Self::RecomputeTabSize(..)
             | Self::TerminalPixelDimensions(..)
@@ -189,8 +187,6 @@ impl ScreenInstruction {
             | Self::SetClientTimezone(..)
             | Self::SetClientHostTerminalEnv(..)
             | Self::ForwardDesktopNotifications { .. }
-            | Self::PreviousSwapLayout(..)
-            | Self::NextSwapLayout(..)
             | Self::OverrideLayout(..)
             | Self::QueryTabNames(..)
             | Self::NewTiledPluginPane(..)
@@ -217,7 +213,6 @@ impl ScreenInstruction {
             | Self::UnsuppressPane(..)
             | Self::UnsuppressOrExpandPane(..)
             | Self::FocusPaneWithId(..)
-            | Self::RenameTab(..)
             | Self::CancelPluginPermission(..)
             | Self::RequestPluginPermissions(..)
             | Self::BreakPane(..)
@@ -267,9 +262,7 @@ impl ScreenInstruction {
             | Self::SetPaneColor(..)
             | Self::WriteKeyToPaneId(..)
             | Self::CopyTextToClipboard(..)
-            | Self::CloseTabWithIndex(..)
             | Self::BreakPanesToNewTab { .. }
-            | Self::BreakPanesToTabWithIndex { .. }
             | Self::ListClientsToPlugin(..)
             | Self::SetFloatingPanePinned(..)
             | Self::StackPanes(..)
@@ -332,12 +325,6 @@ impl ScreenInstruction {
             | Self::ClearHintTextCache
             | Self::BroadcastModeUpdate(..)
             | Self::ClosePaneByRef(..)
-            | Self::UndoRenameTabWithTabId(..)
-            | Self::ToggleActiveSyncTabWithTabId(..)
-            | Self::ToggleFloatingPanesWithTabId(..)
-            | Self::PreviousSwapLayoutWithTabId(..)
-            | Self::NextSwapLayoutWithTabId(..)
-            | Self::MoveTabWithTabId(..)
             | Self::FocusHostSession(..)
             | Self::FocusGuestSession(..)
             | Self::ToggleHostFullscreen(..) => Delivery::BestEffort,

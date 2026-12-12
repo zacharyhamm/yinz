@@ -1922,7 +1922,7 @@ pub fn toggle_floating_panes_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
         ScreenInstruction::ToggleFloatingPanes,
         screen_receiver,
@@ -1964,7 +1964,11 @@ pub fn toggle_floating_panes_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ToggleFloatingPanes(..) = i {
+            if let ScreenInstruction::ToggleFloatingPanes {
+                tab: TabTarget::Focused(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None
@@ -1997,9 +2001,9 @@ pub fn toggle_floating_panes_with_tab_id_plugin_command() {
         rows: 20,
     };
     let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
+    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
         received_screen_instructions,
-        ScreenInstruction::ToggleFloatingPanesWithTabId,
+        ScreenInstruction::ToggleFloatingPanes,
         screen_receiver,
         1,
         &PermissionType::ChangeApplicationState,
@@ -2039,7 +2043,11 @@ pub fn toggle_floating_panes_with_tab_id_plugin_command() {
         .lock()
         .iter()
         .find_map(|i| {
-            if let ScreenInstruction::ToggleFloatingPanesWithTabId(..) = i {
+            if let ScreenInstruction::ToggleFloatingPanes {
+                tab: TabTarget::Id(_),
+                ..
+            } = i
+            {
                 Some(i.clone())
             } else {
                 None

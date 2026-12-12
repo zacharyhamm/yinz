@@ -66,7 +66,7 @@ fn steel_worker_permission_grant_retains_the_parents_run_commands_grant() {
     );
     let log = harness.finish();
     assert!(log.iter().any(|instruction| matches!(instruction,
-        ScreenInstruction::RenameTabWithId(_, name, _) if name == b"worker changed tab")));
+        ScreenInstruction::RenameTab { tab: TabTarget::Id(_), name, .. } if name == b"worker changed tab")));
     let requests: Vec<_> = log
         .iter()
         .filter_map(|instruction| match instruction {

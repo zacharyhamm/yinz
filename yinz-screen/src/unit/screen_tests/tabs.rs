@@ -1332,11 +1332,11 @@ fn a_tab_number_queued_while_a_tab_loads_keeps_its_position() {
         .unwrap();
     mock_screen
         .to_screen
-        .send(ScreenInstruction::GoToTab(
-            TabNumber::new(1),
-            Some(client_id),
-            None,
-        ))
+        .send(ScreenInstruction::GoToTab {
+            tab: TabTarget::Number(TabNumber::new(1)),
+            client: Some(client_id),
+            completion: None,
+        })
         .unwrap();
     mock_screen
         .to_screen
