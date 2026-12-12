@@ -1682,10 +1682,17 @@ production limits.
 
 **Run the checks.** Use Linux with a non-root owner, writable temporary
 filesystem, stable Rust, the configured linker, `protoc`, nextest, Python
-3.9 or newer and cached locked dependencies. Start with the isolated
-native build from `cargo x build` in this worktree's own real `target/`.
-The strict attachment check needs native mount evidence on all three
-paths. Load the preflight definition once in the same shell, then run
+3.9 or newer and cached locked dependencies. The strict attachment check
+needs native mount evidence on all three paths.
+
+Use this worktree's own real `target/` directory. For initial setup or
+if `target/debug/yinz` is missing, run the
+[guarded build](#verifying-steel-after-ready) example with `--exec-xtask`
+from the worktree root. It checks locked offline metadata and both IPC
+contracts before starting xtask. If a check fails, stop without
+regenerating files.
+
+Load the preflight definition once in the same shell, then run
 each labeled command separately from the worktree root. Each checks
 locked offline metadata, output paths and both IPC contracts before
 xtask. Stop on preflight failure and restore the missing prerequisite
