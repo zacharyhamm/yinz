@@ -38,7 +38,7 @@ impl Perform for Grid {
             // everything from the cell to its left - distinguishable from an ordinary cell.
             let (x, y) = (self.cursor.x.saturating_sub(1), self.cursor.y);
             if let Some(row) = self.viewport.get_mut(y) {
-                row.writing(&self.agent_theme);
+                row.writing(&self.agent_theme.active);
                 // Not unconditional: with linewrap disabled at the right edge `add_character`
                 // drops the character on the floor, and there is no cell to annotate.
                 if row.character_at(x).map(|character| character.character) == Some(PLACEHOLDER) {

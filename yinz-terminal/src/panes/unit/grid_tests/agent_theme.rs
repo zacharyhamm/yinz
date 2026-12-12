@@ -485,8 +485,10 @@ fn handoff_padding_preserves_legacy_continuation_and_wrap() {
         // Save/restore must span palette chunks as well as styles.
         event(&mut source_grid, "two", Some(source("codex", Role::Error)));
         let row = source_grid.viewport.back_mut().unwrap();
-        row.palettes
-            .set(row.width() + 1..usize::MAX, Some(&source_grid.agent_theme));
+        row.palettes.set(
+            row.width() + 1..usize::MAX,
+            Some(&source_grid.agent_theme.active),
+        );
         let legacy = source_grid.serialize(Some(0)).unwrap();
         let (contents, metadata) = source_grid.serialize_handoff(Some(0), 100_000).unwrap();
         assert!(metadata.as_ref().unwrap().valid(&contents));
@@ -622,7 +624,10 @@ fn mixed_handoff_restores_history_before_active_launch_and_recompiles_all_palett
         .iter()
         .any(|c| c.0 == 'A' && c.1 == Some(AnsiCode::RgbCode((55, 66, 77)))));
     event(&mut adopted, "one", None);
-    assert_eq!(adopted.agent_launch.as_ref().unwrap().launch_id, "two");
+    assert_eq!(
+        adopted.agent_theme.launch.as_ref().unwrap().launch_id,
+        "two"
+    );
     event(&mut adopted, "two", None);
     feed_bytes(&mut adopted, b"\x1b[32mZ");
     assert!(painted(&mut adopted)
@@ -765,8 +770,8 @@ fn codex_local_queries_enrich_existing_cells_frames_and_handoff_without_output()
         Some(AnsiCode::RgbCode((34, 36, 45)))
     );
     let capture = grid.serialize(None).unwrap();
-    let learned = grid.agent_launch.as_ref().unwrap().snapshot.clone();
-    let updates = std::mem::take(&mut grid.pending_agent_theme_updates);
+    let learned = grid.agent_theme.launch.as_ref().unwrap().snapshot.clone();
+    let updates = std::mem::take(&mut grid.agent_theme.pending_updates);
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0].launch_id, "codex-run");
     assert!(!updates[0]
@@ -778,7 +783,7 @@ fn codex_local_queries_enrich_existing_cells_frames_and_handoff_without_output()
         .any(|d| d.token == "codex.terminal.composer-plan"));
     assert_eq!(updates[1].snapshot.as_ref(), Some(&learned));
     feed_bytes(&mut grid, b"\x1b]10;?;?\x07");
-    assert!(grid.pending_agent_theme_updates.is_empty());
+    assert!(grid.agent_theme.pending_updates.is_empty());
     grid.lock_renders();
     for (theme, expected) in [
         (
@@ -801,7 +806,7 @@ fn codex_local_queries_enrich_existing_cells_frames_and_handoff_without_output()
             retained[0].application_styles(raw).background,
             Some(AnsiCode::RgbCode(expected))
         );
-        assert_eq!(grid.agent_launch.as_ref().unwrap().snapshot, learned);
+        assert_eq!(grid.agent_theme.launch.as_ref().unwrap().snapshot, learned);
         assert_eq!(grid.serialize(None).unwrap(), capture);
     }
     grid.unlock_renders();
@@ -854,20 +859,21 @@ fn codex_observations_learn_baseline_answers_for_the_active_launch_only() {
             b"\x1b]11;rgb:1212/1414/1e1e\x07".to_vec(),
         ]
     );
-    let learned = grid.agent_launch.as_ref().unwrap().snapshot.clone();
+    let learned = grid.agent_theme.launch.as_ref().unwrap().snapshot.clone();
     assert_ne!(learned, codex_palette());
-    grid.pending_agent_theme_updates.clear();
+    grid.agent_theme.pending_updates.clear();
 
     // A new launch starts from its own palette: answers given to the previous run
     // are not carried over.
     event(&mut grid, "new", Some(codex_palette()));
     assert_eq!(
-        grid.agent_launch.as_ref().unwrap().snapshot,
+        grid.agent_theme.launch.as_ref().unwrap().snapshot,
         codex_palette()
     );
     feed_bytes(&mut grid, b"\x1b]10;?\x07");
     assert!(!grid
-        .agent_launch
+        .agent_theme
+        .launch
         .as_ref()
         .unwrap()
         .snapshot
@@ -875,10 +881,10 @@ fn codex_observations_learn_baseline_answers_for_the_active_launch_only() {
         .iter()
         .any(|d| d.target == Some(Role::Surface.into())));
     feed_bytes(&mut grid, b"\x1b]11;?\x07");
-    let updates = std::mem::take(&mut grid.pending_agent_theme_updates);
+    let updates = std::mem::take(&mut grid.agent_theme.pending_updates);
     assert!(!updates.is_empty());
     assert!(updates.iter().all(|update| update.launch_id == "new"));
-    assert_eq!(grid.agent_launch.as_ref().unwrap().snapshot, learned);
+    assert_eq!(grid.agent_theme.launch.as_ref().unwrap().snapshot, learned);
     feed_bytes(&mut grid, b"\x1b[48;2;46;48;57mX");
     assert!(painted(&mut grid)
         .iter()
@@ -1342,13 +1348,16 @@ fn managed_launch_wins_over_detection_and_delayed_resolution() {
     grid.update_detected_agent_theme(Some(detected("one", None)));
     event(&mut grid, "managed", Some(source("codex", Role::Error)));
     grid.update_detected_agent_theme(Some(detected("one", Some(source("codex", Role::Success)))));
-    assert_eq!(grid.agent_launch.as_ref().unwrap().launch_id, "managed");
+    assert_eq!(
+        grid.agent_theme.launch.as_ref().unwrap().launch_id,
+        "managed"
+    );
     event(&mut grid, "managed", None);
     grid.update_detected_agent_theme(Some(detected("one", Some(source("codex", Role::Success)))));
-    assert!(grid.agent_launch.is_none());
+    assert!(grid.agent_theme.launch.is_none());
     grid.update_detected_agent_theme(Some(detected("two", Some(source("codex", Role::Success)))));
     assert_eq!(
-        grid.agent_launch.as_ref().unwrap().launch_id,
+        grid.agent_theme.launch.as_ref().unwrap().launch_id,
         "detected:two"
     );
     event(
@@ -1358,7 +1367,7 @@ fn managed_launch_wins_over_detection_and_delayed_resolution() {
     );
     grid.update_detected_agent_theme(None);
     assert_eq!(
-        grid.agent_launch.as_ref().unwrap().launch_id,
+        grid.agent_theme.launch.as_ref().unwrap().launch_id,
         "managed-again"
     );
 }
@@ -1370,7 +1379,7 @@ fn pending_detection_keeps_terminal_color_observations() {
     grid.observe_agent_terminal_color(10, (210, 211, 212));
     grid.observe_agent_terminal_color(11, (10, 11, 12));
     grid.update_detected_agent_theme(Some(detected("one", Some(source("codex", Role::Success)))));
-    let snapshot = &grid.agent_launch.as_ref().unwrap().snapshot;
+    let snapshot = &grid.agent_theme.launch.as_ref().unwrap().snapshot;
     assert!(snapshot
         .definitions
         .iter()
@@ -1381,7 +1390,7 @@ fn pending_detection_keeps_terminal_color_observations() {
         .any(|d| d.token == "codex.terminal.background"));
     let original = snapshot.clone();
     grid.update_detected_agent_theme(Some(detected("one", Some(source("codex", Role::Error)))));
-    assert_eq!(grid.agent_launch.as_ref().unwrap().snapshot, original);
+    assert_eq!(grid.agent_theme.launch.as_ref().unwrap().snapshot, original);
 }
 
 #[test]
@@ -1412,7 +1421,8 @@ fn pending_detection_resolves_after_handoff_with_original_color_observations() {
     );
     assert!(text.iter().all(|cell| cell.1 == SUCCESS));
     assert!(restored
-        .agent_launch
+        .agent_theme
+        .launch
         .as_ref()
         .unwrap()
         .snapshot

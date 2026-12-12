@@ -289,7 +289,8 @@ impl Grid {
                 if let Some(images_to_reap) = self.sixel_grid.clear() {
                     self.sixel_grid.reap_images(images_to_reap);
                 }
-                self.kitty_grid
+                self.kitty
+                    .grid
                     .clear_visible_placements(self.lines_above.len());
             } else if clear_type == 3 {
                 let dropped_rows = self.lines_above.len();
@@ -300,7 +301,7 @@ impl Grid {
                 // Only the images that lived in the scrollback go with it - the ones on screen
                 // are untouched, per "the other commands to erase text must have no effect on
                 // graphics".
-                self.kitty_grid.drop_scrollback_rows(dropped_rows);
+                self.kitty.grid.drop_scrollback_rows(dropped_rows);
                 self.kitty_invalidate_anchors();
             }
         };
@@ -322,13 +323,13 @@ impl Grid {
                     1049 => {
                         if let Some(mut alternate_screen_state) = self.alternate_screen_state.take()
                         {
-                            self.kitty_grid.teardown();
+                            self.kitty.grid.teardown();
                             alternate_screen_state.apply_contents_to(
                                 &mut self.lines_above,
                                 &mut self.viewport,
                                 &mut self.cursor,
                                 &mut self.sixel_grid,
-                                &mut self.kitty_grid,
+                                &mut self.kitty.grid,
                                 &mut self.supports_kitty_keyboard_protocol,
                             );
                         }
@@ -438,9 +439,9 @@ impl Grid {
                             &mut self.sixel_grid,
                             SixelGrid::new(self.character_cell_size.clone(), sixel_image_store),
                         );
-                        let kitty_image_store = self.kitty_grid.kitty_image_store.clone();
+                        let kitty_image_store = self.kitty.grid.kitty_image_store.clone();
                         let alternate_kittygrid = std::mem::replace(
-                            &mut self.kitty_grid,
+                            &mut self.kitty.grid,
                             KittyGrid::new(self.character_cell_size.clone(), kitty_image_store),
                         );
                         self.invalidate_scroll_offset();

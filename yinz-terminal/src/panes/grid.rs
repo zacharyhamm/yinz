@@ -1,5 +1,7 @@
+mod agent_theme;
 mod csi;
 mod highlights;
+mod kitty;
 mod migration;
 mod mouse;
 mod osc;
@@ -8,6 +10,9 @@ mod selection;
 mod vt;
 mod web_terminal;
 
+use agent_theme::AgentThemeTracker;
+use kitty::KittyState;
+
 pub use highlights::CompiledHighlight;
 #[cfg(test)]
 use row::Osc133Marker;
@@ -15,21 +20,11 @@ use row::Osc133MarkerKind;
 pub use row::Row;
 
 use super::kitty_graphics::diacritic_value;
-use super::kitty_graphics::format_kitty_error;
-use super::kitty_graphics::format_kitty_reply;
-use super::kitty_graphics::KittyAction;
-use super::kitty_graphics::KittyCommand;
 use super::kitty_graphics::KittyCommandParser;
-use super::kitty_graphics::KittyError;
-use super::kitty_graphics::KittyErrorCode;
 use super::kitty_graphics::KittyGrid;
 use super::kitty_graphics::KittyHostSupport;
 use super::kitty_graphics::KittyImageChunk;
 use super::kitty_graphics::KittyImageStore;
-use super::kitty_graphics::KittyPlacement;
-use super::kitty_graphics::KittyReplyData;
-use super::kitty_graphics::KittyRowsBelowTheViewport;
-use super::kitty_graphics::KittyVerticalAnchor;
 use super::kitty_graphics::PLACEHOLDER;
 use super::sixel::PixelRect;
 use super::sixel::SixelGrid;
@@ -42,7 +37,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use yinz_runtime::errors::prelude::*;
@@ -784,9 +778,7 @@ pub struct Grid {
     title_stack: Vec<String>,
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     sixel_grid: SixelGrid,
-    kitty_grid: KittyGrid,
-    kitty_parser: KittyCommandParser,
-    kitty_host_support: KittyHostSupport,
+    kitty: KittyState,
     sixel_host_support: bool,
     changed_colors: Option<[Option<AnsiCode>; 256]>,
     pub(crate) should_render: bool,
@@ -813,15 +805,7 @@ pub struct Grid {
     pub(crate) height: usize,
     pub(crate) pending_messages_to_pty: Vec<Vec<u8>>,
     selection: Selection,
-    agent_theme: Rc<crate::agent_theme::SourcePalette>,
-    agent_palettes: Vec<std::rc::Weak<crate::agent_theme::SourcePalette>>,
-    agent_launch: Option<yinz_types::agent::theme::AgentThemeLaunch>,
-    detected_theme_interval: Option<String>,
-    pending_agent_theme_updates: Vec<yinz_types::agent::theme::AgentThemeEvent>,
-    history_replay: Option<(
-        yinz_types::agent::theme::AgentThemeHandoff,
-        Vec<Rc<crate::agent_theme::SourcePalette>>,
-    )>,
+    agent_theme: AgentThemeTracker,
     copied_text_selection: Option<Selection>,
     text_selection_active: bool,
     title: Option<String>,
@@ -1154,7 +1138,8 @@ impl Debug for Grid {
                 .unwrap()
         };
         for image_coordinates in self
-            .kitty_grid
+            .kitty
+            .grid
             .image_cell_coordinates_in_viewport(self.height, self.lines_above.len())
         {
             let (image_top_edge, image_bottom_edge, image_left_edge, image_right_edge) =
@@ -1243,12 +1228,7 @@ impl Grid {
             terminal_emulator_color_codes,
             output_buffer: Default::default(),
             selection: Default::default(),
-            agent_theme: Rc::new(crate::agent_theme::SourcePalette::new(None, style)),
-            agent_palettes: vec![],
-            agent_launch: None,
-            detected_theme_interval: None,
-            pending_agent_theme_updates: vec![],
-            history_replay: None,
+            agent_theme: AgentThemeTracker::new(style),
             title_stack: vec![],
             title: None,
             changed_colors: None,
@@ -1263,9 +1243,11 @@ impl Grid {
             character_cell_size,
             search_results: Default::default(),
             sixel_grid,
-            kitty_grid,
-            kitty_parser: KittyCommandParser::new(),
-            kitty_host_support: KittyHostSupport::Supported,
+            kitty: KittyState {
+                grid: kitty_grid,
+                parser: KittyCommandParser::new(),
+                host_support: KittyHostSupport::Supported,
+            },
             sixel_host_support: true,
             pending_clipboard_updates: vec![],
             program_status_revision: 0,
@@ -1497,342 +1479,6 @@ impl Grid {
         }
         y_coordinates
     }
-    fn kitty_canonical_line_starts(&self) -> Vec<usize> {
-        let mut starts = Vec::new();
-        for (wrapped_row, row) in self
-            .lines_above
-            .iter()
-            .chain(self.viewport.iter())
-            .chain(self.lines_below.iter())
-            .enumerate()
-        {
-            if row.is_canonical {
-                starts.push(wrapped_row);
-            }
-        }
-        starts
-    }
-    fn kitty_anchor_from_pixel_y(
-        pixel_y: isize,
-        cell_height: isize,
-        starts: &[usize],
-    ) -> KittyVerticalAnchor {
-        let wrapped_row = pixel_y.div_euclid(cell_height);
-        let canonical_line = match starts.binary_search(&wrapped_row.max(0).try_into().unwrap_or(0))
-        {
-            Ok(index) => index,
-            Err(index) => index.saturating_sub(1),
-        };
-        let line_start_px = *starts.get(canonical_line).unwrap_or(&0) as isize * cell_height;
-        KittyVerticalAnchor {
-            canonical_line,
-            offset_px_from_line_start: pixel_y - line_start_px,
-        }
-    }
-    fn kitty_pixel_y_from_anchor(
-        anchor: &KittyVerticalAnchor,
-        cell_height: isize,
-        starts: &[usize],
-    ) -> Option<isize> {
-        starts
-            .get(anchor.canonical_line)
-            .map(|line_start| *line_start as isize * cell_height + anchor.offset_px_from_line_start)
-    }
-    /// Rebuild the placements that unicode placeholder cells stand for.
-    ///
-    /// Spec, "Unicode placeholders": a virtual placement is a prototype, and the cells printing
-    /// [`PLACEHOLDER`] are what instantiate it. Each cell names an image through its foreground
-    /// colour, a placement of that image through its underline colour, and its own row and column
-    /// within the image through combining marks - inheriting any of the three from the cell to its
-    /// left when it does not spell them out.
-    ///
-    /// Derived wholesale from the viewport rather than maintained incrementally: the cells *are*
-    /// the placement, so erasing a line, scrolling, resizing and reflowing all fall out correctly
-    /// with no hook in any of them. Costs nothing until a client actually creates a virtual
-    /// placement, which is the gate on the first line.
-    fn kitty_refresh_placeholder_placements(&mut self) {
-        // Relative placements are re-derived here too: their parents move with the grid, and a
-        // virtual parent's position comes from the placeholder cells this rebuilds.
-        if !self.kitty_grid.has_virtual_placements() {
-            if let Some(cell) = *self.character_cell_size.borrow() {
-                self.kitty_grid.resolve_relative_placements(cell);
-            }
-            return;
-        }
-        let cell = match *self.character_cell_size.borrow() {
-            Some(cell) => cell,
-            None => return,
-        };
-        let runs = self.kitty_placeholder_runs();
-        let starts = self.kitty_canonical_line_starts();
-        let scrollback_rows = self.lines_above.len();
-        let mut live_uids = HashSet::with_capacity(runs.len());
-        let mut derived = Vec::with_capacity(runs.len());
-        for run in runs {
-            // The raster is already fitted to the whole `c` x `r` box. Crop at cell
-            // boundaries, matching the screen positions below; dividing it into `r`
-            // equal strips would leave gaps whenever the fitted height is smaller.
-            let (fit_w, fit_h) = run.fitted_px;
-            let slice_x = run.column_in_image as usize * cell.width;
-            let slice_y = run.row_in_image as usize * cell.height;
-            let end_x = ((run.column_in_image as usize + run.span) * cell.width).min(fit_w);
-            let end_y = ((run.row_in_image as usize + 1) * cell.height).min(fit_h);
-            if slice_x >= end_x || slice_y >= end_y {
-                continue;
-            }
-            let slice_w = end_x - slice_x;
-            let slice_h = end_y - slice_y;
-            let key = (
-                run.image_id,
-                run.placement_id,
-                scrollback_rows + run.screen_row,
-                run.screen_column,
-            );
-            live_uids.insert(key);
-            let placement_uid = self.kitty_grid.placeholder_uid(key);
-            let display_rect = PixelRect {
-                x: run.screen_column * cell.width,
-                y: ((scrollback_rows + run.screen_row) * cell.height) as isize,
-                width: slice_w,
-                height: slice_h,
-            };
-            let vertical_anchor =
-                Self::kitty_anchor_from_pixel_y(display_rect.y, cell.height as isize, &starts);
-            derived.push(KittyPlacement {
-                image_id: run.image_id,
-                placement_id: run.placement_id,
-                placement_uid,
-                internal_id: run.internal_id,
-                display_rect,
-                position_cell_size: cell,
-                source_rect: PixelRect {
-                    x: slice_x,
-                    y: slice_y as isize,
-                    width: slice_w,
-                    height: slice_h,
-                },
-                emit_x: slice_x,
-                emit_y: slice_y,
-                scaled_px: Some(run.fitted_px),
-                dest_cells: (run.span as u16, 1),
-                variant_key: run.variant_key,
-                cell_offset: (0, 0),
-                z_index: run.z_index,
-                vertical_anchor,
-                is_placeholder: true,
-                relative_to: None,
-            });
-        }
-        self.kitty_grid.retain_placeholder_uids(&live_uids);
-        self.kitty_grid.set_placeholder_placements(derived);
-        self.kitty_grid.resolve_relative_placements(cell);
-    }
-    /// Walk the viewport and coalesce adjacent placeholder cells into the runs each of which
-    /// becomes one placement. A run is broken by anything that is not the next column of the same
-    /// row of the same placement - a gap, a different image, a jump in the image column.
-    fn kitty_placeholder_runs(&self) -> Vec<KittyPlaceholderRun> {
-        let mut runs: Vec<KittyPlaceholderRun> = Vec::new();
-        for (screen_row, row) in self.viewport.iter().enumerate() {
-            let mut previous: Option<ResolvedPlaceholderCell> = None;
-            for screen_column in 0..self.width {
-                let resolved = self.kitty_resolve_placeholder_cell(row, screen_column, &previous);
-                if let Some(cell) = &resolved {
-                    {
-                        let continues_the_run = previous
-                            .as_ref()
-                            .zip(runs.last())
-                            .map(|(previous, run)| {
-                                previous.image_id == cell.image_id
-                                    && previous.placement_id == cell.placement_id
-                                    && previous.row_in_image == cell.row_in_image
-                                    && previous.column_in_image + 1 == cell.column_in_image
-                                    && run.screen_row == screen_row
-                                    && run.screen_column + run.span == screen_column
-                            })
-                            .unwrap_or(false);
-                        if continues_the_run {
-                            if let Some(run) = runs.last_mut() {
-                                run.span += 1;
-                            }
-                        } else if let Some(virtual_placement) = self
-                            .kitty_grid
-                            .virtual_placements()
-                            .iter()
-                            .find(|candidate| {
-                                candidate.image_id == cell.image_id
-                                    && candidate.placement_id == cell.placement_id
-                            })
-                        {
-                            runs.push(KittyPlaceholderRun {
-                                image_id: cell.image_id,
-                                placement_id: cell.placement_id,
-                                internal_id: virtual_placement.internal_id,
-                                variant_key: virtual_placement.variant_key(),
-                                fitted_px: virtual_placement.fitted_px,
-                                z_index: virtual_placement.z_index,
-                                row_in_image: cell.row_in_image,
-                                column_in_image: cell.column_in_image,
-                                screen_row,
-                                screen_column,
-                                span: 1,
-                            });
-                        }
-                    }
-                }
-                previous = resolved;
-            }
-        }
-        runs
-    }
-    /// Decode one cell, if it is a placeholder naming a virtual placement that exists.
-    ///
-    /// A stale placeholder left in the scrollback must not conjure up whatever image happens to
-    /// hold its id now, so a cell whose image is unknown resolves to nothing.
-    fn kitty_resolve_placeholder_cell(
-        &self,
-        row: &Row,
-        screen_column: usize,
-        previous: &Option<ResolvedPlaceholderCell>,
-    ) -> Option<ResolvedPlaceholderCell> {
-        let character = row.character_at(screen_column)?;
-        if character.character != PLACEHOLDER {
-            return None;
-        }
-        let foreground = character.styles.foreground;
-        let underline_colour = character.styles.underline_color;
-        let mark = row.placeholder_mark_at(screen_column).unwrap_or_default();
-        // Spec: "If no diacritics are present, and the previous placeholder cell has the same
-        // foreground and underline colors, then the row of the current cell will be the row of the
-        // cell to the left, the column will be the column of the cell to the left plus one, and
-        // the most significant image ID byte will be the most significant image ID byte of the
-        // cell to the left."
-        let inherited = previous.as_ref().filter(|previous| {
-            previous.foreground == foreground && previous.underline_colour == underline_colour
-        });
-        let row_in_image = mark
-            .row_in_image
-            .or_else(|| inherited.map(|previous| previous.row_in_image))?;
-        let column_in_image = match mark.column_in_image {
-            Some(column) => column,
-            // A cell with only a row mark takes the next column of that row.
-            None => inherited
-                .filter(|previous| previous.row_in_image == row_in_image)
-                .map(|previous| previous.column_in_image + 1)?,
-        };
-        let id_most_significant_byte = mark
-            .id_most_significant_byte
-            .or_else(|| inherited.map(|previous| previous.id_most_significant_byte))
-            .unwrap_or(0);
-        let image_id = kitty_image_id_from_colour(foreground)?
-            | ((id_most_significant_byte as u32 & 0xff) << 24);
-        // Spec: "You can also specify a placement ID using the underline color (if it's omitted or
-        // zero, the terminal may choose any virtual placement of the given image)."
-        let requested_placement_id = kitty_image_id_from_colour(underline_colour).unwrap_or(0);
-        let placement_id = self
-            .kitty_grid
-            .virtual_placements()
-            .iter()
-            .find(|candidate| {
-                candidate.image_id == image_id
-                    && (requested_placement_id == 0
-                        || candidate.placement_id == requested_placement_id)
-            })
-            .map(|candidate| candidate.placement_id)?;
-        Some(ResolvedPlaceholderCell {
-            image_id,
-            placement_id,
-            row_in_image,
-            column_in_image,
-            id_most_significant_byte,
-            foreground,
-            underline_colour,
-        })
-    }
-    fn kitty_rows_below_the_viewport(&self) -> Option<KittyRowsBelowTheViewport> {
-        if self.lines_below.is_empty() {
-            None
-        } else {
-            let first_row = self.lines_above.len() + self.viewport.len();
-            Some(KittyRowsBelowTheViewport {
-                first_row,
-                total_rows: first_row + self.lines_below.len(),
-            })
-        }
-    }
-    fn kitty_settle_placements_below_the_viewport(&mut self) -> bool {
-        let rows_below_the_viewport = self.kitty_rows_below_the_viewport();
-        self.kitty_grid
-            .settle_placements_below_the_viewport(rows_below_the_viewport)
-    }
-    /// Rows moved, so every placement's canonical-line anchor may be out of date. Pixel positions
-    /// stay authoritative and are already adjusted by whatever moved the rows, so the anchors are
-    /// only marked stale here and rederived by [`Self::kitty_ensure_anchors`] when something
-    /// reads them. That keeps line feeds and scrollback scrolling from walking the whole grid.
-    ///
-    /// Settling placements below the viewport compares the previous rows-below frame with the
-    /// current one, so it has to stay eager at every call site.
-    fn kitty_invalidate_anchors(&mut self) {
-        self.kitty_settle_placements_below_the_viewport();
-        if self.kitty_grid.placement_count() > 0 {
-            self.kitty_grid.mark_anchors_stale();
-        }
-    }
-    /// Rederive every placement's anchor from its pixel position if the anchors are stale. Run
-    /// before anything reads `vertical_anchor`.
-    fn kitty_ensure_anchors(&mut self) {
-        if !self.kitty_grid.anchors_stale() {
-            return;
-        }
-        if self.kitty_grid.placement_count() == 0 {
-            self.kitty_grid.clear_anchors_stale();
-            return;
-        }
-        let cell_height = match *self.character_cell_size.borrow() {
-            Some(cell) => cell.height as isize,
-            // Without a cell size there is no pixel row to derive from; stay stale until the host
-            // supplies one.
-            None => return,
-        };
-        // An empty list (a viewport made only of continuation rows after `ESC[3J`) anchors every
-        // placement to the top of the grid: line 0 at row 0, offset by its pixel row. That is the
-        // canonical line `change_size` makes of the first viewport row when the width changes.
-        let starts = self.kitty_canonical_line_starts();
-        for placement in self.kitty_grid.placements_mut() {
-            placement.vertical_anchor =
-                Self::kitty_anchor_from_pixel_y(placement.display_rect.y, cell_height, &starts);
-        }
-        self.kitty_grid.note_anchors_rebuilt();
-    }
-    fn kitty_reproject_all_from_anchor(&mut self) {
-        let rows_below_the_viewport = self.kitty_rows_below_the_viewport();
-        self.kitty_grid
-            .note_rows_below_the_viewport(rows_below_the_viewport);
-        if self.kitty_grid.placement_count() == 0 {
-            return;
-        }
-        let cell_height = match *self.character_cell_size.borrow() {
-            Some(cell) => cell.height as isize,
-            None => return,
-        };
-        // `change_size` derives the anchors from the pre-reflow pixels before it rewraps any row.
-        // Deriving them here, from post-reflow pixels, would be wrong.
-        debug_assert!(
-            !self.kitty_grid.anchors_stale(),
-            "kitty anchors must be derived before the reflow that reprojects them"
-        );
-        let starts = self.kitty_canonical_line_starts();
-        let line_count = starts.len();
-        self.kitty_grid
-            .retain_placements(|placement| placement.vertical_anchor.canonical_line < line_count);
-        for placement in self.kitty_grid.placements_mut() {
-            if let Some(pixel_y) =
-                Self::kitty_pixel_y_from_anchor(&placement.vertical_anchor, cell_height, &starts)
-            {
-                placement.display_rect.y = pixel_y;
-                placement.position_cell_size.height = cell_height as usize;
-            }
-        }
-    }
 
     pub fn scroll_up_one_line(&mut self) -> bool {
         self.scroll_up_rows(1, false).found_search_match
@@ -1867,7 +1513,7 @@ impl Grid {
             let transferred_rows_height = rows_above.transfer_to_viewport(
                 &mut self.lines_above,
                 &mut self.viewport,
-                &mut self.kitty_grid,
+                &mut self.kitty.grid,
                 1,
                 self.width,
             );
@@ -1894,7 +1540,7 @@ impl Grid {
         rows_above.return_to_lines_above(
             &mut self.lines_above,
             &mut self.sixel_grid,
-            &mut self.kitty_grid,
+            &mut self.kitty.grid,
         );
         if scrolled.steps > 0 {
             // A single-row scroll settles the placements below the viewport and marks the anchors
@@ -1933,7 +1579,8 @@ impl Grid {
             } else {
                 match self.lines_above.pop_back() {
                     Some(mut last_line_above) => {
-                        self.kitty_grid
+                        self.kitty
+                            .grid
                             .merge_rows_into_line_start(self.lines_above.len(), 1);
                         last_line_above.append(&mut line_to_push_up);
                         last_line_above
@@ -1941,7 +1588,7 @@ impl Grid {
                     None => {
                         // in this case, this line was not canonical but its beginning line was
                         // dropped out of scope, so we make it canonical and push it up
-                        self.kitty_grid.insert_canonical_anchor_line_at_front();
+                        self.kitty.grid.insert_canonical_anchor_line_at_front();
                         line_to_push_up.canonical()
                     },
                 }
@@ -1950,7 +1597,7 @@ impl Grid {
             let dropped_line_width = bounded_push(
                 &mut self.lines_above,
                 &mut self.sixel_grid,
-                &mut self.kitty_grid,
+                &mut self.kitty.grid,
                 line_to_push_up,
             );
             if let Some(width) = dropped_line_width {
@@ -2036,7 +1683,7 @@ impl Grid {
     }
     pub fn character_cell_size_possibly_changed(&mut self) {
         self.sixel_grid.character_cell_size_possibly_changed();
-        self.kitty_grid.character_cell_size_possibly_changed();
+        self.kitty.grid.character_cell_size_possibly_changed();
         self.kitty_invalidate_anchors();
     }
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
@@ -2068,7 +1715,7 @@ impl Grid {
             if self.lines_above.is_empty()
                 && let Some(first_row) = self.viewport.front_mut()
             {
-                first_row.writing(&self.agent_theme);
+                first_row.writing(&self.agent_theme.active);
                 first_row.is_canonical = true;
             }
             let cursor_canonical_line_index = self.cursor_canonical_line_index(&self.cursor);
@@ -2211,7 +1858,7 @@ impl Grid {
                         &mut self.lines_above,
                         &mut self.viewport,
                         &mut self.sixel_grid,
-                        &mut self.kitty_grid,
+                        &mut self.kitty.grid,
                         row_count_to_transfer,
                         new_columns,
                     );
@@ -2239,7 +1886,7 @@ impl Grid {
                         &mut self.viewport,
                         &mut self.lines_above,
                         &mut self.sixel_grid,
-                        &mut self.kitty_grid,
+                        &mut self.kitty.grid,
                         row_count_to_transfer,
                         new_columns,
                     );
@@ -2302,7 +1949,7 @@ impl Grid {
     /// row, scrollback being viewed, a short viewport, or a synchronized-output frame.
     fn rows_that_must_be_resent(&self) -> Option<Vec<usize>> {
         let shiftable = self.sixel_grid.image_coordinates().next().is_none()
-            && self.kitty_grid.placement_count() == 0
+            && self.kitty.grid.placement_count() == 0
             && self.search_results.selections.is_empty()
             && self.selection.is_empty()
             && self.plugin_highlights.is_empty()
@@ -2357,7 +2004,7 @@ impl Grid {
         if self.kitty_settle_placements_below_the_viewport() {
             self.kitty_invalidate_anchors();
         }
-        let kitty_image_chunks = self.kitty_grid.viewport_kitty_chunks(
+        let kitty_image_chunks = self.kitty.grid.viewport_kitty_chunks(
             self.height,
             self.lines_above.len(),
             self.width,
@@ -2429,14 +2076,15 @@ impl Grid {
                 .map(|c| (crate::agent_theme::fit_legacy_contents(c, budget), None))
         };
         if !self
-            .agent_palettes
+            .agent_theme
+            .palettes
             .iter()
             .any(|p| p.upgrade().is_some_and(|p| p.has_snapshot()))
         {
             return serialize_legacy();
         }
         let mut metadata = AgentThemeHandoff::default();
-        if let Some(active) = &self.agent_launch {
+        if let Some(active) = &self.agent_theme.launch {
             metadata.active = Some(HandoffLaunch {
                 launch_id: active.launch_id.clone(),
                 palette: metadata.intern(&active.snapshot),
@@ -2552,12 +2200,12 @@ impl Grid {
             }
             return Ok(Some((chunks, None, sixel, kitty)));
         }
-        self.kitty_grid.release_completed_frame();
+        self.kitty.grid.release_completed_frame();
         if let Some(alternate) = self.alternate_screen_state.as_mut() {
             alternate.kitty_grid.release_completed_frame();
         }
         // Retry resizes that could not fit alongside the protected completed frame.
-        self.kitty_grid.character_cell_size_possibly_changed();
+        self.kitty.grid.character_cell_size_possibly_changed();
         let raw_vte_output = String::new();
 
         let (mut character_chunks, sixel_image_chunks, kitty_image_chunks) =
@@ -2858,7 +2506,7 @@ impl Grid {
                 scroll_region_bottom,
                 Row::from_columns(columns)
                     .canonical()
-                    .with_agent_theme(Some(self.agent_theme.clone())),
+                    .with_agent_theme(Some(self.agent_theme.active.clone())),
             );
         }
         self.output_buffer
@@ -2877,7 +2525,7 @@ impl Grid {
                 scroll_region_bottom,
                 Row::from_columns(columns)
                     .canonical()
-                    .with_agent_theme(Some(self.agent_theme.clone())),
+                    .with_agent_theme(Some(self.agent_theme.active.clone())),
             );
         }
         self.output_buffer
@@ -2895,7 +2543,7 @@ impl Grid {
             self.viewport.push_back(
                 Row::from_columns(columns)
                     .canonical()
-                    .with_agent_theme(Some(self.agent_theme.clone()))
+                    .with_agent_theme(Some(self.agent_theme.active.clone()))
                     .with_bg_color(
                         character
                             .styles
@@ -2984,50 +2632,6 @@ impl Grid {
         );
         outcome
     }
-    fn kitty_row_snapshot(&mut self) -> KittyRowSnapshot {
-        self.kitty_settle_placements_below_the_viewport();
-        KittyRowSnapshot {
-            lines_above_len: self.lines_above.len(),
-            front_drops: self.kitty_grid.front_drops(),
-            merged_rows: self.kitty_grid.merged_rows(),
-            split_rows: self.kitty_grid.split_rows(),
-        }
-    }
-    fn kitty_region_scroll(
-        &mut self,
-        region_top: usize,
-        region_bottom: usize,
-        n: isize,
-        before: KittyRowSnapshot,
-        preserve_above_region_top: bool,
-    ) {
-        let cell_size = { *self.character_cell_size.borrow() };
-        if let Some(character_cell_size) = cell_size {
-            let cell_h = character_cell_size.height as isize;
-            let already_shifted_rows = (self.kitty_grid.front_drops() - before.front_drops)
-                as isize
-                + (self.kitty_grid.merged_rows() - before.merged_rows) as isize
-                - (self.kitty_grid.split_rows() - before.split_rows) as isize;
-            let la_delta = (self.lines_above.len() as isize - before.lines_above_len as isize)
-                + already_shifted_rows;
-            let la_delta_px = la_delta * cell_h;
-            let viewport_top_row = before.lines_above_len as isize - already_shifted_rows;
-            let region_top_px = (viewport_top_row + region_top as isize) * cell_h;
-            let region_bottom_px = (viewport_top_row + region_bottom as isize + 1) * cell_h;
-            let viewport_top_px = viewport_top_row * cell_h;
-            self.kitty_grid.apply_region_scroll(
-                region_top_px,
-                region_bottom_px,
-                n * cell_h,
-                la_delta_px,
-                viewport_top_px,
-                preserve_above_region_top,
-            );
-            self.kitty_grid
-                .note_rows_below_the_viewport_shifted(la_delta);
-            self.kitty_invalidate_anchors();
-        }
-    }
     fn scroll_region_up_at_bottom(&mut self, new_row: Row, offset_hyperlinks: bool) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         if scroll_region_top >= self.viewport.len() {
@@ -3099,7 +2703,7 @@ impl Grid {
             let new_row = Row::new()
                 .canonical()
                 .with_bg_color(scroll_bg)
-                .with_agent_theme(Some(self.agent_theme.clone()));
+                .with_agent_theme(Some(self.agent_theme.active.clone()));
             self.scroll_region_up_at_bottom(new_row, false);
             self.kitty_invalidate_anchors();
             return true;
@@ -3142,7 +2746,7 @@ impl Grid {
         // width has been checked beforehand)
         match self.viewport.get_mut(self.cursor.y) {
             Some(row) => {
-                row.writing(&self.agent_theme);
+                row.writing(&self.agent_theme.active);
                 if self.insert_mode || should_insert_character {
                     row.insert_character_at(terminal_character, self.cursor.x);
                     if row.width() > self.width {
@@ -3180,7 +2784,7 @@ impl Grid {
                     self.viewport.push_back(Row::new().canonical());
                 }
                 let mut new_row = Row::new().canonical();
-                new_row.writing(&self.agent_theme);
+                new_row.writing(&self.agent_theme.active);
                 new_row.add_character_at(terminal_character, self.cursor.x);
                 self.viewport.push_back(new_row);
                 self.output_buffer.update_line(self.cursor.y);
@@ -3309,7 +2913,7 @@ impl Grid {
     }
     pub fn replace_characters_in_line_after_cursor(&mut self, replace_with: TerminalCharacter) {
         if let Some(row) = self.viewport.get_mut(self.cursor.y) {
-            row.writing(&self.agent_theme);
+            row.writing(&self.agent_theme.active);
             row.bg_color = replace_with
                 .styles
                 .background
@@ -3323,7 +2927,7 @@ impl Grid {
     }
     pub fn replace_characters_in_line_before_cursor(&mut self, replace_with: TerminalCharacter) {
         if let Some(row) = self.viewport.get_mut(self.cursor.y) {
-            row.writing(&self.agent_theme);
+            row.writing(&self.agent_theme.active);
             // A prefix erase leaves the tail's padding colour intact unless it reaches the edge.
             if self.cursor.x >= self.width.saturating_sub(1) {
                 row.bg_color = replace_with
@@ -3344,7 +2948,7 @@ impl Grid {
             .background
             .filter(|bg| !matches!(bg, AnsiCode::Reset));
         if let Some(cursor_row) = self.viewport.get_mut(self.cursor.y) {
-            cursor_row.writing(&self.agent_theme);
+            cursor_row.writing(&self.agent_theme.active);
             cursor_row.truncate(self.cursor.x);
             // The erase's background is the padding colour of every row it touches from
             // now on, and a colourless erase takes an earlier one away: the rows are
@@ -3353,7 +2957,7 @@ impl Grid {
             let replace_with_columns = VecDeque::from(vec![replace_with.clone(); self.width]);
             self.replace_characters_in_line_after_cursor(replace_with);
             for row in self.viewport.iter_mut().skip(self.cursor.y + 1) {
-                row.writing(&self.agent_theme);
+                row.writing(&self.agent_theme.active);
                 row.replace_columns(replace_with_columns.clone());
                 row.bg_color = erase_bg;
             }
@@ -3367,7 +2971,7 @@ impl Grid {
                         Row::new()
                             .canonical()
                             .with_bg_color(erase_bg)
-                            .with_agent_theme(Some(self.agent_theme.clone())),
+                            .with_agent_theme(Some(self.agent_theme.active.clone())),
                     );
                 }
             }
@@ -3385,7 +2989,7 @@ impl Grid {
             let replace_with_columns = VecDeque::from(vec![replace_with.clone(); self.width]);
             self.replace_characters_in_line_before_cursor(replace_with);
             for row in self.viewport.iter_mut().take(self.cursor.y) {
-                row.writing(&self.agent_theme);
+                row.writing(&self.agent_theme.active);
                 row.replace_columns(replace_with_columns.clone());
                 row.bg_color = erase_bg;
             }
@@ -3397,7 +3001,7 @@ impl Grid {
     }
     pub fn clear_cursor_line(&mut self) {
         if let Some(viewport_line) = self.viewport.get_mut(self.cursor.y) {
-            viewport_line.writing(&self.agent_theme);
+            viewport_line.writing(&self.agent_theme.active);
             viewport_line.replace_columns(VecDeque::new());
             viewport_line.bg_color = self
                 .cursor
@@ -3416,7 +3020,7 @@ impl Grid {
         let replace_with_columns = VecDeque::from(vec![replace_with.clone(); self.width]);
         self.replace_characters_in_line_after_cursor(replace_with);
         for row in &mut self.viewport {
-            row.writing(&self.agent_theme);
+            row.writing(&self.agent_theme.active);
             row.replace_columns(replace_with_columns.clone());
             row.bg_color = erase_bg;
         }
@@ -3432,7 +3036,7 @@ impl Grid {
             }
             let wrapped_row = Row::new()
                 .with_bg_color(self.cursor.pending_styles.background)
-                .with_agent_theme(Some(self.agent_theme.clone()));
+                .with_agent_theme(Some(self.agent_theme.active.clone()));
             self.scroll_region_up_at_bottom(wrapped_row, true);
         } else if self.cursor.y == self.height.saturating_sub(1) {
             // the cursor is on the last line of the screen but below the scroll region's
@@ -3448,7 +3052,7 @@ impl Grid {
                 self.viewport.push_back(line_wrapped_row);
                 self.output_buffer.update_line(self.cursor.y);
             } else if let Some(current_line) = self.viewport.get_mut(self.cursor.y) {
-                current_line.writing(&self.agent_theme);
+                current_line.writing(&self.agent_theme.active);
                 current_line.is_canonical = false;
             }
         }
@@ -3464,7 +3068,7 @@ impl Grid {
             self.pad_lines_until(self.cursor.y, pad_character.clone());
         }
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
-            current_row.writing(&self.agent_theme);
+            current_row.writing(&self.agent_theme.active);
             let mut effective_pad = pad_character;
             if let Some(bg_color) = current_row.bg_color
                 && matches!(
@@ -3491,7 +3095,7 @@ impl Grid {
             self.viewport.push_back(
                 Row::from_columns(columns)
                     .canonical()
-                    .with_agent_theme(Some(self.agent_theme.clone())),
+                    .with_agent_theme(Some(self.agent_theme.active.clone())),
             );
             self.output_buffer.update_line(self.viewport.len() - 1);
         }
@@ -3603,7 +3207,7 @@ impl Grid {
                     scroll_region_bottom,
                     Row::from_columns(columns)
                         .canonical()
-                        .with_agent_theme(Some(self.agent_theme.clone())),
+                        .with_agent_theme(Some(self.agent_theme.active.clone())),
                 );
             }
             self.output_buffer
@@ -3629,7 +3233,7 @@ impl Grid {
                     scroll_region_bottom,
                     Row::from_columns(columns)
                         .canonical()
-                        .with_agent_theme(Some(self.agent_theme.clone())),
+                        .with_agent_theme(Some(self.agent_theme.active.clone())),
                 );
             }
             self.output_buffer
@@ -3653,7 +3257,7 @@ impl Grid {
         let pad_until = std::cmp::min(self.width, self.cursor.x + count);
         self.pad_current_line_until(pad_until, empty_character.clone());
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
-            current_row.writing(&self.agent_theme);
+            current_row.writing(&self.agent_theme.active);
             for i in 0..count {
                 current_row.replace_character_at(empty_character.clone(), self.cursor.x + i);
             }
@@ -3667,7 +3271,7 @@ impl Grid {
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
-            current_row.writing(&self.agent_theme);
+            current_row.writing(&self.agent_theme.active);
             // pad row if needed
             if current_row.width_cached() < self.width {
                 let padding_count = self.width - current_row.width_cached();
@@ -3761,7 +3365,7 @@ impl Grid {
     pub fn take_pending_agent_theme_updates(
         &mut self,
     ) -> Vec<yinz_types::agent::theme::AgentThemeEvent> {
-        std::mem::take(&mut self.pending_agent_theme_updates)
+        std::mem::take(&mut self.agent_theme.pending_updates)
     }
     pub fn take_pending_forwarded_queries(&mut self) -> Vec<crate::host_query::HostQuery> {
         std::mem::take(&mut self.pending_forwarded_queries)
@@ -3859,10 +3463,10 @@ impl Grid {
         if let Some(images_to_reap) = self.sixel_grid.clear() {
             self.sixel_grid.reap_images(images_to_reap);
         }
-        self.kitty_grid.teardown();
-        let kitty_image_store = self.kitty_grid.kitty_image_store.clone();
-        self.kitty_grid = KittyGrid::new(self.character_cell_size.clone(), kitty_image_store);
-        self.kitty_parser.abort_pending();
+        self.kitty.grid.teardown();
+        let kitty_image_store = self.kitty.grid.kitty_image_store.clone();
+        self.kitty.grid = KittyGrid::new(self.character_cell_size.clone(), kitty_image_store);
+        self.kitty.parser.abort_pending();
         // A reset ends any frame in progress but keeps the capture budget set by
         // migration for the next synchronized frame.
         self.unlock_renders();
@@ -3884,13 +3488,13 @@ impl Grid {
             if let Some(image_ids_to_reap) = self.sixel_grid.clear() {
                 self.sixel_grid.reap_images(image_ids_to_reap);
             }
-            self.kitty_grid.teardown();
+            self.kitty.grid.teardown();
             alternate_screen_state.apply_contents_to(
                 &mut self.lines_above,
                 &mut self.viewport,
                 &mut self.cursor,
                 &mut self.sixel_grid,
-                &mut self.kitty_grid,
+                &mut self.kitty.grid,
                 &mut self.supports_kitty_keyboard_protocol,
             );
         }
@@ -3914,7 +3518,7 @@ impl Grid {
             &mut screen_rows,
             &mut preserved_lines,
             &mut self.sixel_grid,
-            &mut self.kitty_grid,
+            &mut self.kitty.grid,
             screen_row_count,
             self.width,
         );
@@ -3948,7 +3552,7 @@ impl Grid {
             &mut self.viewport,
             &mut self.lines_above,
             &mut self.sixel_grid,
-            &mut self.kitty_grid,
+            &mut self.kitty.grid,
             count,
             self.width,
         );
@@ -4001,238 +3605,6 @@ impl Grid {
                 self.render_full_viewport();
             }
         }
-    }
-    fn advance_cursor_after_kitty_placement(&mut self, cols: usize, rows: usize) -> KittyApcEffect {
-        let cursor_before = (self.cursor.x, self.cursor.y);
-        let mut down_steps = rows.saturating_sub(1);
-        let target_x = self.cursor.x + cols;
-        if target_x >= self.width {
-            self.cursor.x = 0;
-            down_steps += 1;
-        } else {
-            self.cursor.x = target_x;
-        }
-        let mut scrolled = false;
-        for _ in 0..down_steps {
-            scrolled |= self.add_canonical_line();
-        }
-        if scrolled || (self.cursor.x, self.cursor.y) != cursor_before {
-            KittyApcEffect::CursorOrTextChanged
-        } else {
-            KittyApcEffect::Unchanged
-        }
-    }
-    pub fn handle_kitty_apc(&mut self, raw: &[u8]) -> Option<Result<KittyApcEffect, KittyError>> {
-        if !self.kitty_host_support.protocol_is_enabled() {
-            return None;
-        }
-        self.kitty_grid.note_command_handled();
-        let parsed = self.kitty_parser.parse(raw)?;
-        let (result, was_query) = match parsed {
-            Ok(command) => {
-                let was_query = command.action == KittyAction::Query;
-                (self.execute_kitty_command(command), was_query)
-            },
-            Err(e) => (Err(e), false),
-        };
-        let reply_bytes = match &result {
-            Ok((reply, _)) => format_kitty_reply(reply, was_query),
-            Err(error) => format_kitty_error(error),
-        };
-        if let Some(reply_bytes) = reply_bytes {
-            self.pending_messages_to_pty.push(reply_bytes);
-        }
-        Some(result.map(|(_, effect)| effect))
-    }
-    fn execute_kitty_command(
-        &mut self,
-        command: KittyCommand,
-    ) -> Result<(KittyReplyData, KittyApcEffect), KittyError> {
-        let reply = match command.action {
-            KittyAction::Query => {
-                if self.kitty_host_support.host_supports_graphics() {
-                    Ok(KittyReplyData::from_command(&command))
-                } else {
-                    Err(KittyError {
-                        code: KittyErrorCode::Enotsupported,
-                        message: "kitty graphics not supported by host terminal".to_owned(),
-                        image_id: command.image_id,
-                        image_number: command.image_number,
-                        placement_id: command.placement_id,
-                        quiet: command.quiet,
-                    })
-                }
-            },
-            KittyAction::Delete => {
-                let cursor_cell = (self.cursor.x, self.cursor.y);
-                let viewport_cells = (self.width, self.height);
-                let scrollback_rows = self.lines_above.len();
-                let result =
-                    self.kitty_grid
-                        .delete(&command, cursor_cell, viewport_cells, scrollback_rows);
-                self.render_full_viewport();
-                self.mark_for_rerender();
-                result.map(|_| KittyReplyData::from_command(&command))
-            },
-            KittyAction::Frame => {
-                let image = match command.image.clone() {
-                    Some(image) => image,
-                    None => {
-                        return Err(KittyError {
-                            code: KittyErrorCode::Einval,
-                            message: "missing frame data".to_owned(),
-                            image_id: command.image_id,
-                            image_number: command.image_number,
-                            placement_id: command.placement_id,
-                            quiet: command.quiet,
-                        });
-                    },
-                };
-                let frame_number = self.kitty_grid.transmit_frame(&command, image)?;
-                self.render_full_viewport();
-                self.mark_for_rerender();
-                Ok(KittyReplyData {
-                    frame_number: Some(frame_number),
-                    ..KittyReplyData::from_command(&command)
-                })
-            },
-            KittyAction::Animate | KittyAction::Compose => {
-                if command.action == KittyAction::Animate {
-                    self.kitty_grid.animate(&command)?;
-                } else {
-                    self.kitty_grid.compose_frames(&command)?;
-                }
-                // Making a frame current, or composing onto the one that is, changes the pixels
-                // behind every placement of the image.
-                self.render_full_viewport();
-                self.mark_for_rerender();
-                Ok(KittyReplyData::from_command(&command))
-            },
-            KittyAction::Transmit => {
-                let image = match command.image.clone() {
-                    Some(image) => image,
-                    None => {
-                        return Err(KittyError {
-                            code: KittyErrorCode::Einval,
-                            message: "missing image data".to_owned(),
-                            image_id: command.image_id,
-                            image_number: command.image_number,
-                            placement_id: command.placement_id,
-                            quiet: command.quiet,
-                        });
-                    },
-                };
-                let placements_before = self.kitty_grid.placement_count();
-                match self.kitty_grid.transmit(&command, image) {
-                    Ok(assigned_id) => {
-                        if self.kitty_grid.placement_count() != placements_before {
-                            self.render_full_viewport();
-                            self.mark_for_rerender();
-                        }
-                        Ok(KittyReplyData {
-                            image_id: Some(assigned_id),
-                            image_number: command.image_number,
-                            placement_id: command.placement_id,
-                            frame_number: None,
-                            quiet: command.quiet,
-                        })
-                    },
-                    Err(e) => Err(e),
-                }
-            },
-            KittyAction::TransmitAndDisplay | KittyAction::Display => {
-                let placements_before = self.kitty_grid.placement_count();
-                let resolved = if command.action == KittyAction::TransmitAndDisplay {
-                    match command.image.clone() {
-                        Some(image) => self.kitty_grid.transmit(&command, image).map(|id| {
-                            let internal = *self
-                                .kitty_grid
-                                .pane_image_id_map()
-                                .get(&id)
-                                .expect("freshly transmitted image is mapped");
-                            (id, internal)
-                        }),
-                        None => Err(KittyError {
-                            code: KittyErrorCode::Einval,
-                            message: "missing image data".to_owned(),
-                            image_id: command.image_id,
-                            image_number: command.image_number,
-                            placement_id: command.placement_id,
-                            quiet: command.quiet,
-                        }),
-                    }
-                } else {
-                    self.kitty_grid.resolve_display_target(&command)
-                };
-                let (pane_image_id, internal) = resolved?;
-                if self.kitty_grid.placement_count() != placements_before {
-                    self.render_full_viewport();
-                    self.mark_for_rerender();
-                }
-                // A relative placement can name a virtual parent, whose position exists only as
-                // the placeholder cells standing for it. Those are derived from the grid on
-                // demand, so they have to be up to date before the parent can be resolved.
-                if command.is_relative() {
-                    self.kitty_refresh_placeholder_placements();
-                }
-                let cell = *self.character_cell_size.borrow();
-                // Virtual placements have no cursor anchor. Retain their source and requested
-                // dimensions even before the host has supplied pixel geometry.
-                let cursor_px = self.current_cursor_pixel_coordinates().unwrap_or((0, 0));
-                // A placeholder: the invalidation below marks the new placement's anchor stale,
-                // and it is derived from its pixel position before anything reads it.
-                let vertical_anchor = KittyVerticalAnchor {
-                    canonical_line: 0,
-                    offset_px_from_line_start: 0,
-                };
-                let dest_cells = self.kitty_grid.place(
-                    pane_image_id,
-                    internal,
-                    &command,
-                    cursor_px,
-                    cell,
-                    vertical_anchor,
-                )?;
-                // `None` covers virtual placements, which draw nothing until placeholder
-                // cells instantiate them, and relative placements, which use their parent
-                // as the anchor. Neither advances the cursor.
-                let effect = if let Some((cols, rows)) = dest_cells
-                    && !command.suppress_cursor_movement
-                {
-                    self.advance_cursor_after_kitty_placement(cols as usize, rows as usize)
-                } else {
-                    KittyApcEffect::Unchanged
-                };
-                self.kitty_invalidate_anchors();
-                self.render_full_viewport();
-                self.mark_for_rerender();
-                return Ok((
-                    KittyReplyData {
-                        image_id: Some(pane_image_id),
-                        image_number: command.image_number,
-                        placement_id: command.placement_id,
-                        frame_number: None,
-                        quiet: command.quiet,
-                    },
-                    effect,
-                ));
-            },
-        }?;
-        Ok((reply, KittyApcEffect::Unchanged))
-    }
-    pub fn kitty_commands_handled(&self) -> u64 {
-        self.kitty_grid.commands_handled()
-    }
-    /// Placements resolve lazily: unicode placeholder cells are read out of the grid on demand
-    /// rather than tracked as they are printed, so both of these refresh before answering.
-    pub fn kitty_placement_count(&mut self) -> usize {
-        self.kitty_refresh_placeholder_placements();
-        self.kitty_grid.placement_count()
-    }
-    pub fn kitty_placements(&mut self) -> &[KittyPlacement] {
-        self.kitty_refresh_placeholder_placements();
-        self.kitty_ensure_anchors();
-        self.kitty_grid.placements()
     }
 
     pub fn is_alternate_mode_active(&self) -> bool {
@@ -4300,7 +3672,8 @@ impl Grid {
         if let Some(budget) = self.provisional_budget.clone() {
             self.provisional_text = self.capture_provisional_text(budget);
         }
-        self.kitty_grid
+        self.kitty
+            .grid
             .protect_completed_frame(&self.completed_kitty);
         if let Some(alternate) = self.alternate_screen_state.as_mut() {
             alternate
@@ -4504,12 +3877,7 @@ impl Grid {
         }
     }
     pub fn apply_agent_theme_event(&mut self, event: yinz_types::agent::theme::AgentThemeEvent) {
-        let previous = self.agent_launch.clone();
-        event.apply(&mut self.agent_launch);
-        if self.agent_launch != previous {
-            let snapshot = self.agent_launch.as_ref().map(|a| a.snapshot.clone());
-            self.install_agent_palette(snapshot);
-        }
+        self.agent_theme.apply_event(event, self.style);
     }
     /// Out-of-band state never enters the VTE parser: a split escape sequence
     /// in the application's output must not consume a discovery notification.
@@ -4517,138 +3885,27 @@ impl Grid {
         &mut self,
         state: Option<yinz_types::agent::theme::DetectedAgentTheme>,
     ) {
-        use yinz_types::agent::theme::*;
-        let previous_interval = self.detected_theme_interval.clone();
-        self.detected_theme_interval = state.as_ref().map(|s| s.launch_id.clone());
-        let managed = self
-            .agent_launch
-            .as_ref()
-            .is_some_and(|launch| !launch.launch_id.starts_with(DETECTED_LAUNCH_PREFIX));
-        if managed {
-            return;
+        if self.agent_theme.update_detected(state, self.style) {
+            self.repaint_for_agent_theme();
         }
-        let Some(state) = state else {
-            if let Some(launch) = self
-                .agent_launch
-                .clone()
-                .filter(|a| a.launch_id.starts_with(DETECTED_LAUNCH_PREFIX))
-            {
-                let event = AgentThemeEvent {
-                    version: EVENT_VERSION,
-                    launch_id: launch.launch_id,
-                    snapshot: None,
-                };
-                self.apply_agent_theme_event(event.clone());
-                self.pending_agent_theme_updates.push(event);
-            }
-            return;
-        };
-        if !state.launch_id.starts_with(DETECTED_LAUNCH_PREFIX)
-            || !matches!(state.provider.as_str(), "claude" | "codex")
-        {
-            return;
-        }
-        let same = self
-            .agent_launch
-            .as_ref()
-            .is_some_and(|a| a.launch_id == state.launch_id);
-        // A managed launch took precedence over this interval. Its eventual end
-        // must not let a delayed detection result reactivate that same run.
-        if !same && previous_interval.as_ref() == Some(&state.launch_id) {
-            return;
-        }
-        if same
-            && !self
-                .agent_launch
-                .as_ref()
-                .is_some_and(|launch| launch.snapshot.is_detection_pending())
-        {
-            return;
-        }
-        if !same {
-            let snapshot = state
-                .snapshot
-                .clone()
-                .unwrap_or_else(|| AgentThemeSnapshot {
-                    version: SNAPSHOT_VERSION,
-                    provider: state.provider.clone(),
-                    provider_version: String::new(),
-                    theme: String::new(),
-                    provenance: vec![],
-                    definitions: vec![],
-                    collisions: vec![],
-                    availability: Availability::Unavailable(DETECTED_THEME_PENDING.into()),
-                });
-            self.apply_agent_theme_event(AgentThemeEvent {
-                version: EVENT_VERSION,
-                launch_id: state.launch_id.clone(),
-                snapshot: Some(snapshot),
-            });
-        } else if let Some(snapshot) = state.snapshot {
-            self.agent_theme.resolve(snapshot, self.style);
-            if let (Some(launch), Some(snapshot)) =
-                (&mut self.agent_launch, self.agent_theme.snapshot())
-            {
-                launch.snapshot = snapshot.clone();
-            }
-        } else {
-            return;
-        }
-        if let Some(launch) = &self.agent_launch {
-            self.pending_agent_theme_updates.push(AgentThemeEvent {
-                version: EVENT_VERSION,
-                launch_id: launch.launch_id.clone(),
-                snapshot: Some(launch.snapshot.clone()),
-            });
-        }
-        self.recompile_agent_theme();
-    }
-
-    fn install_agent_palette(
-        &mut self,
-        snapshot: Option<yinz_types::agent::theme::AgentThemeSnapshot>,
-    ) {
-        self.agent_theme = Rc::new(crate::agent_theme::SourcePalette::new(snapshot, self.style));
-        self.agent_palettes.retain(|p| p.strong_count() > 0);
-        self.agent_palettes.push(Rc::downgrade(&self.agent_theme));
     }
     pub fn begin_agent_run(&mut self) {
-        self.detected_theme_interval = None;
-        self.agent_launch = None;
-        self.install_agent_palette(None);
+        self.agent_theme.begin_run(self.style);
     }
     fn observe_agent_terminal_color(&mut self, code: u8, rgb: (u8, u8, u8)) {
-        if self.agent_launch.is_some()
-            && self
-                .agent_theme
-                .observe_terminal_color(code, rgb, self.style)
+        if self
+            .agent_theme
+            .observe_terminal_color(code, rgb, self.style)
         {
-            if let (Some(launch), Some(snapshot)) =
-                (&mut self.agent_launch, self.agent_theme.snapshot())
-            {
-                launch.snapshot = snapshot.clone();
-                self.pending_agent_theme_updates
-                    .push(yinz_types::agent::theme::AgentThemeEvent {
-                        version: yinz_types::agent::theme::EVENT_VERSION,
-                        launch_id: launch.launch_id.clone(),
-                        snapshot: Some(launch.snapshot.clone()),
-                    });
-            }
-            self.output_buffer.update_all_lines();
-            self.repaint_completed_text = true;
-            self.should_render = true;
+            self.repaint_for_agent_theme();
         }
     }
     fn recompile_agent_theme(&mut self) {
         self.agent_theme.recompile(self.style);
-        self.agent_palettes.retain(|palette| {
-            if let Some(palette) = palette.upgrade() {
-                palette.recompile(self.style);
-                true
-            } else {
-                false
-            }
-        });
+        self.repaint_for_agent_theme();
+    }
+    /// Redraw everything after the agent palettes changed.
+    fn repaint_for_agent_theme(&mut self) {
         self.output_buffer.update_all_lines();
         self.repaint_completed_text = true;
         self.should_render = true;
@@ -4677,7 +3934,7 @@ impl Grid {
         }
     }
     pub fn update_kitty_host_support(&mut self, supported: KittyHostSupport) {
-        self.kitty_host_support = supported;
+        self.kitty.host_support = supported;
     }
     pub fn update_sixel_host_support(&mut self, supported: bool) {
         self.sixel_host_support = supported;
@@ -4813,7 +4070,7 @@ impl Grid {
 impl Drop for Grid {
     fn drop(&mut self) {
         self.clear_completed_sixel();
-        self.kitty_grid.teardown();
+        self.kitty.grid.teardown();
         if let Some(alt) = self.alternate_screen_state.as_mut() {
             alt.kitty_grid.teardown();
         }

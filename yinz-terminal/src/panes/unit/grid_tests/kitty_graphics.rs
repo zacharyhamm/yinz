@@ -1590,11 +1590,11 @@ fn kitty_placement_anchor_survives_scroll_buffer_front_eviction() {
         anchored_line,
         kitty_marker_canonical_line_index(&grid).expect("marker must exist")
     );
-    let front_drops_before = grid.kitty_grid.front_drops();
+    let front_drops_before = grid.kitty.grid.front_drops();
 
     grid.change_size(5, 20);
 
-    let evicted_lines = grid.kitty_grid.front_drops() - front_drops_before;
+    let evicted_lines = grid.kitty.grid.front_drops() - front_drops_before;
     assert!(
         evicted_lines >= 5,
         "shrinking the viewport must evict rows from the front of a full scroll buffer"
@@ -2210,7 +2210,7 @@ fn completed_crop_protection_follows_its_alternate_buffer_owner() {
     session.ok("a=T,f=32,s=4,v=2,i=1,c=1,r=1,C=1", &[255; 32]);
     session.grid.render(0, 0, &Style::default()).unwrap();
     session.feed(b"\x1b[?2026h");
-    session.grid.kitty_grid.teardown();
+    session.grid.kitty.grid.teardown();
     session
         .grid
         .alternate_screen_state
@@ -2591,7 +2591,7 @@ fn kitty_feed_scrolling_output(
 fn kitty_anchors_rebuild_lazily_never_on_line_feeds_or_scrollback_scrolls() {
     let (mut grid, _kitty_image_store, mut vte_parser, mut interceptor) =
         kitty_wrapped_scrollback_setup(45);
-    let rebuilds_before = grid.kitty_grid.anchor_rebuilds();
+    let rebuilds_before = grid.kitty.grid.anchor_rebuilds();
 
     kitty_feed_scrolling_output(&mut grid, &mut vte_parser, &mut interceptor, 3000);
     assert!(
@@ -2606,20 +2606,20 @@ fn kitty_anchors_rebuild_lazily_never_on_line_feeds_or_scrollback_scrolls() {
     }
 
     assert_eq!(
-        grid.kitty_grid.placement_count(),
+        grid.kitty.grid.placement_count(),
         1,
         "the placement must still be alive in the scrollback"
     );
     assert_eq!(
-        grid.kitty_grid.anchor_rebuilds(),
+        grid.kitty.grid.anchor_rebuilds(),
         rebuilds_before,
         "line feeds, autowrap scrolls and scrollback scrolls must not walk the grid's canonical lines"
     );
-    assert!(grid.kitty_grid.anchors_stale());
+    assert!(grid.kitty.grid.anchors_stale());
 
     let anchor = grid.kitty_placements()[0].vertical_anchor;
     assert_eq!(
-        grid.kitty_grid.anchor_rebuilds(),
+        grid.kitty.grid.anchor_rebuilds(),
         rebuilds_before + 1,
         "observing the placements rederives the anchors exactly once"
     );
@@ -2634,7 +2634,7 @@ fn kitty_anchors_rebuild_lazily_never_on_line_feeds_or_scrollback_scrolls() {
         kitty_marker_absolute_cell_row(&grid)
     );
     assert_eq!(
-        grid.kitty_grid.anchor_rebuilds(),
+        grid.kitty.grid.anchor_rebuilds(),
         rebuilds_before + 1,
         "fresh anchors are not rederived again"
     );
@@ -2664,8 +2664,8 @@ fn kitty_anchors_rebuild_lazily_from_stale_state_through_front_eviction_and_refl
         &mut interceptor,
         &kitty_apc("a=T,f=24,s=20,v=20,i=1,C=1", &rgb_raster(20, 20)),
     );
-    let rebuilds_before = grid.kitty_grid.anchor_rebuilds();
-    let front_drops_before = grid.kitty_grid.front_drops();
+    let rebuilds_before = grid.kitty.grid.anchor_rebuilds();
+    let front_drops_before = grid.kitty.grid.front_drops();
 
     // Evicts rows from the front of the full scroll buffer while the anchors are stale, then
     // scrolls back and forth through the scrollback.
@@ -2677,11 +2677,11 @@ fn kitty_anchors_rebuild_lazily_from_stale_state_through_front_eviction_and_refl
         grid.scroll_down_one_line();
     }
     assert!(
-        grid.kitty_grid.front_drops() > front_drops_before,
+        grid.kitty.grid.front_drops() > front_drops_before,
         "the output must evict rows from the front of the scroll buffer"
     );
-    assert_eq!(grid.kitty_grid.anchor_rebuilds(), rebuilds_before);
-    assert!(grid.kitty_grid.anchors_stale());
+    assert_eq!(grid.kitty.grid.anchor_rebuilds(), rebuilds_before);
+    assert!(grid.kitty.grid.anchors_stale());
 
     for (rows, columns) in [(5, 13), (5, 20), (7, 9), (5, 20)] {
         grid.change_size(rows, columns);
@@ -2718,7 +2718,7 @@ fn kitty_anchors_rebuild_lazily_per_screen_across_the_alternate_screen() {
     let (mut grid, _kitty_image_store, mut vte_parser, mut interceptor) =
         kitty_wrapped_scrollback_setup(45);
     kitty_feed_scrolling_output(&mut grid, &mut vte_parser, &mut interceptor, 50);
-    assert!(grid.kitty_grid.anchors_stale());
+    assert!(grid.kitty.grid.anchors_stale());
 
     feed_kitty_bytes(&mut grid, &mut vte_parser, &mut interceptor, b"\x1b[?1049h");
     feed_kitty_bytes(
@@ -2728,7 +2728,7 @@ fn kitty_anchors_rebuild_lazily_per_screen_across_the_alternate_screen() {
         &kitty_apc("a=T,f=24,s=20,v=20,i=2,C=1", &rgb_raster(20, 20)),
     );
     assert_eq!(grid.kitty_placements().len(), 1);
-    assert!(!grid.kitty_grid.anchors_stale());
+    assert!(!grid.kitty.grid.anchors_stale());
     let primary_kitty_grid = &grid
         .alternate_screen_state
         .as_ref()
@@ -2782,7 +2782,7 @@ fn kitty_anchors_rebuild_lazily_when_erased_scrollback_leaves_no_line_start() {
         grid.viewport.iter().all(|row| !row.is_canonical),
         "the viewport must hold only continuation rows for this test to be meaningful"
     );
-    assert!(grid.kitty_grid.anchors_stale());
+    assert!(grid.kitty.grid.anchors_stale());
 
     grid.change_size(5, 10);
 

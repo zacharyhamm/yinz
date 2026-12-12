@@ -166,7 +166,7 @@ impl Grid {
                 if let Some(x) = self.cursor.x.checked_sub(1)
                     && let Some(row) = self.viewport.get_mut(self.cursor.y)
                 {
-                    row.writing(&self.agent_theme);
+                    row.writing(&self.agent_theme.active);
                     let index = row.absolute_character_index(x);
                     if let Some(character) = row.columns.get_mut(index) {
                         character.mark_implicit_blank();
@@ -420,7 +420,7 @@ impl Grid {
         use yinz_types::agent::theme::{AgentThemeHandoff, AgentThemeLaunch};
         match params.get(2).copied() {
             Some(b"begin") => {
-                self.history_replay = None;
+                self.agent_theme.history_replay = None;
                 if let Some(encoded) = params.get(3).filter(|v| v.len() <= 8 * 1024 * 1024)
                     && let Ok(bytes) = BASE64_DECODER.decode(encoded)
                     && let Ok(metadata) = serde_json::from_slice::<AgentThemeHandoff>(&bytes)
@@ -436,32 +436,33 @@ impl Grid {
                             ))
                         })
                         .collect();
-                    self.agent_palettes
+                    self.agent_theme
+                        .palettes
                         .extend(palettes.iter().map(Rc::downgrade));
                     self.begin_agent_run();
-                    self.history_replay = Some((metadata, palettes));
+                    self.agent_theme.history_replay = Some((metadata, palettes));
                 }
             },
             Some(b"select") => {
-                if let Some((_, palettes)) = &self.history_replay {
+                if let Some((_, palettes)) = &self.agent_theme.history_replay {
                     if params.get(3) == Some(&b"none".as_slice()) {
-                        self.install_agent_palette(None);
+                        self.agent_theme.install_palette(None, self.style);
                     } else if let Some(palette) = params
                         .get(3)
                         .and_then(|v| std::str::from_utf8(v).ok())
                         .and_then(|v| v.parse::<usize>().ok())
                         .and_then(|i| palettes.get(i))
                     {
-                        self.agent_theme = palette.clone();
+                        self.agent_theme.active = palette.clone();
                     }
                 }
             },
             Some(b"end") => {
-                if let Some((metadata, palettes)) = self.history_replay.take() {
+                if let Some((metadata, palettes)) = self.agent_theme.history_replay.take() {
                     self.begin_agent_run();
                     if let Some(active) = metadata.active {
-                        self.agent_theme = palettes[active.palette].clone();
-                        self.agent_launch = Some(AgentThemeLaunch {
+                        self.agent_theme.active = palettes[active.palette].clone();
+                        self.agent_theme.launch = Some(AgentThemeLaunch {
                             launch_id: active.launch_id,
                             snapshot: metadata.snapshots[active.palette].clone(),
                         });

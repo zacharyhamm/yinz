@@ -352,7 +352,7 @@ impl Grid {
 
     pub fn validate_migration(&self) -> Result<()> {
         anyhow::ensure!(
-            no_graphics(&self.sixel_grid, &self.kitty_grid)
+            no_graphics(&self.sixel_grid, &self.kitty.grid)
                 && self
                     .alternate_screen_state
                     .as_ref()
@@ -360,7 +360,7 @@ impl Grid {
                         &alternate.sixel_grid,
                         &alternate.kitty_grid
                     ))
-                && !self.kitty_parser.has_pending(),
+                && !self.kitty.parser.has_pending(),
             "terminal has graphics that this migration format cannot transfer"
         );
         anyhow::ensure!(
@@ -369,9 +369,9 @@ impl Grid {
                 && self.pending_nested_session_messages.is_empty()
                 && self.pending_clipboard_updates.is_empty()
                 && self.pending_desktop_notifications.is_empty()
-                && self.pending_agent_theme_updates.is_empty()
+                && self.agent_theme.pending_updates.is_empty()
                 && self.pending_osc7_cwd.is_none()
-                && self.history_replay.is_none(),
+                && self.agent_theme.history_replay.is_none(),
             "terminal has pending effects or host replies; retry after they are delivered"
         );
         Ok(())
@@ -379,7 +379,7 @@ impl Grid {
     pub fn migration_state(&self) -> Result<serde_json::Value> {
         self.validate_migration()?;
         let mut palettes = vec![];
-        let active_palette = palette_id(&self.agent_theme, &mut palettes);
+        let active_palette = palette_id(&self.agent_theme.active, &mut palettes);
         let lines_above = rows(&self.lines_above, &mut palettes);
         let viewport = rows(&self.viewport, &mut palettes);
         let lines_below = rows(&self.lines_below, &mut palettes);
@@ -441,8 +441,8 @@ impl Grid {
             width: self.width,
             height: self.height,
             selection: self.selection,
-            agent_launch: self.agent_launch.clone(),
-            detected_theme_interval: self.detected_theme_interval.clone(),
+            agent_launch: self.agent_theme.launch.clone(),
+            detected_theme_interval: self.agent_theme.detected_interval.clone(),
             copied_text_selection: self.copied_text_selection,
             text_selection_active: self.text_selection_active,
             title: self.title.clone(),
@@ -528,7 +528,7 @@ impl Grid {
                     ),
                     KittyGrid::new(
                         self.character_cell_size.clone(),
-                        self.kitty_grid.kitty_image_store.clone(),
+                        self.kitty.grid.kitty_image_store.clone(),
                     ),
                     alternate.supports_kitty_keyboard_protocol,
                 ))
@@ -569,8 +569,8 @@ impl Grid {
         self.lines_below = lines_below;
         self.alternate_screen_state = alternate;
         self.changed_colors = changed_colors;
-        self.agent_theme = active;
-        self.agent_palettes = palettes.iter().map(Rc::downgrade).collect();
+        self.agent_theme.active = active;
+        self.agent_theme.palettes = palettes.iter().map(Rc::downgrade).collect();
         self.horizontal_tabstops = state.horizontal_tabstops;
         self.cursor = state.cursor;
         self.cursor_is_hidden = state.cursor_is_hidden;
@@ -589,8 +589,8 @@ impl Grid {
         self.width = state.width;
         self.height = state.height;
         self.selection = state.selection;
-        self.agent_launch = state.agent_launch;
-        self.detected_theme_interval = state.detected_theme_interval;
+        self.agent_theme.launch = state.agent_launch;
+        self.agent_theme.detected_interval = state.detected_theme_interval;
         self.copied_text_selection = state.copied_text_selection;
         self.text_selection_active = state.text_selection_active;
         self.program_status =
