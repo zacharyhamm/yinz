@@ -5,8 +5,9 @@ mod diagnostics;
 mod protocol;
 mod server;
 
+pub use client::EvalError;
 pub(crate) use client::Process;
-pub use client::{EvalError, WorkerRuntime};
+pub use client::WorkerRuntime;
 pub use protocol::{Actor, LifecycleResult, SourceParams};
 #[doc(hidden)]
 pub use server::confine_process;
