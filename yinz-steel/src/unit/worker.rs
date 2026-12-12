@@ -1295,7 +1295,7 @@ fn worker_root_identity_and_diagnostics_survive_later_evals() {
             error.contains("resolve confined plugin target: "),
             "{error}"
         );
-        worker.load(json!({})).unwrap();
+        worker.load(json!({}), false).unwrap();
         let error = worker.update(json!({"Timer":0.0})).unwrap_err().to_string();
         let expected = if imported {
             "helper.scm:3:"

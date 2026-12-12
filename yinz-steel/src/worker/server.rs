@@ -6,7 +6,7 @@ use std::{
 };
 use yinz_plugin_protocol::frame::FrameError;
 
-use super::diagnostics::{Callback, Record};
+use super::diagnostics::Record;
 use super::protocol::{
     frame_error, FinishedError, FrameIo, Load, Operation, Output, Phase, Request, Response,
     SourceParams,

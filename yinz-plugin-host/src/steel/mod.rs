@@ -17,7 +17,9 @@ use serde_json::Value;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
-use yinz_steel::worker::{Actor, EvalError, LifecycleResult, SourceParams, WorkerRuntime as Runtime};
+use yinz_steel::worker::{
+    Actor, EvalError, LifecycleResult, SourceParams, WorkerRuntime as Runtime,
+};
 use yinz_steel::InterruptHandle;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
 
