@@ -23,6 +23,9 @@ impl FrameIo for Stdio {
     fn wire(&self) -> Option<&Mutex<Wire>> {
         self.0.as_ref()
     }
+    fn check_boundary(&self) -> Result<()> {
+        wire::boundary()
+    }
     fn input(&self) -> impl Read + '_ {
         wire::input()
     }
@@ -158,7 +161,7 @@ impl<T: FrameIo> Transport<T> {
             return wire
                 .lock()
                 .map_err(|_| anyhow!("runner state poisoned"))?
-                .callback(request);
+                .callback(request, self);
         }
         self.io
             .write_frame(Phase::CallbackRequest, &request)
@@ -169,11 +172,6 @@ impl<T: FrameIo> Transport<T> {
     }
 
     fn check_failure(&self) -> Result<()> {
-        if let Some(wire) = self.io.wire() {
-            wire.lock()
-                .map_err(|_| anyhow!("runner state poisoned"))?
-                .check()?;
-        }
         let failure = self
             .failure
             .lock()
@@ -181,6 +179,11 @@ impl<T: FrameIo> Transport<T> {
             .take();
         if let Some(failure) = failure {
             return Err(frame_error(failure.error, failure.phase));
+        }
+        if let Some(wire) = self.io.wire() {
+            wire.lock()
+                .map_err(|_| anyhow!("runner state poisoned"))?
+                .check()?;
         }
         Ok(())
     }
@@ -264,7 +267,7 @@ fn run(io: impl FrameIo) -> Result<()> {
     if let Some(wire) = transport.io.wire() {
         wire.lock()
             .map_err(|_| anyhow!("runner state poisoned"))?
-            .ready()?;
+            .ready(&transport.io)?;
     } else {
         transport
             .io
@@ -281,7 +284,7 @@ fn run(io: impl FrameIo) -> Result<()> {
         let (entry, request) = if let Some(wire) = transport.io.wire() {
             wire.lock()
                 .map_err(|_| anyhow!("runner state poisoned"))?
-                .read(&mut runtime)?
+                .read(&mut runtime, &transport.io)?
         } else {
             transport.io.read_outer()?
         };
@@ -586,7 +589,7 @@ fn send_result(
         return wire
             .lock()
             .map_err(|_| anyhow!("runner state poisoned"))?
-            .finish(result, output, logs);
+            .finish(io, result, output, logs);
     }
     let mut prefix = None;
     match layout.encoding {

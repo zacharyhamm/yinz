@@ -88,6 +88,7 @@ pub(crate) fn test_env() -> PluginEnv {
         layout_dir: None,
         user_plugin_dir: None,
         owned_steel: false,
+        reduced_steel: false,
         #[cfg(test)]
         strict_peer: None,
         #[cfg(test)]

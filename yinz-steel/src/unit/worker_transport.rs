@@ -1078,6 +1078,10 @@ fn worker_unix_transport_surface() {
     type SendActing =
         fn(&mut Transport, &mut Session<'_, UnixProcess>, &[u8; 25], &[u8], Instant) -> Result<()>;
     let _: SendActing = Transport::send_acting;
+    let _: fn(&mut Transport, &mut Session<'_, UnixProcess>, &[u8], Instant) -> Result<()> =
+        Transport::send_forbidden_reply;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    adapter::unix_partial_write();
     let _: fn(&mut Transport, &mut Session<'_, UnixProcess>, Instant) -> Result<Vec<u8>> =
         Transport::receive;
     let _: fn(&UnixProcess) -> Result<Option<std::process::ExitStatus>> = UnixProcess::status;
@@ -1782,6 +1786,13 @@ fn initialize_parent(worker: &mut WorkerRuntime) -> tempfile::TempDir {
 }
 
 fn initialize_with(worker: &mut WorkerRuntime, source: &str) -> tempfile::TempDir {
+    initialize_captures(worker, source).0
+}
+
+fn initialize_captures(
+    worker: &mut WorkerRuntime,
+    source: &str,
+) -> (tempfile::TempDir, String, String) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap().join("entry.scm");
     let location = v1::RunPluginLocation::File(path.clone());
@@ -1803,12 +1814,9 @@ fn initialize_with(worker: &mut WorkerRuntime, source: &str) -> tempfile::TempDi
         repository_root: None,
         location,
     };
-    worker
-        .initialize(identity, source, &path, params)
-        .unwrap()
-        .result
-        .unwrap();
-    root
+    let result = worker.initialize(identity, source, &path, params).unwrap();
+    result.result.unwrap();
+    (root, result.output, result.logs)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2073,24 +2081,7 @@ fn v1_strict_named_phases_and_bind_failure() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reduced(native: bool, host: Host) -> WorkerRuntime {
-    let path = std::path::PathBuf::from(std::env::var_os("YINZ_STEEL_HISTORY").unwrap());
-    let owner = WorkerRuntime::test_owner(&path, "steel_history").unwrap();
-    let mut command = Command::new(path);
-    command.args(["reduced-1", "8192", "2048", "2048", "256"]);
-    let mut runtime = WorkerRuntime::spawn_mode(
-        command,
-        host,
-        Reporter::default(),
-        true,
-        native,
-        None,
-        super::super::compat::Limits::REDUCED,
-        transport::Fixture::Normal,
-        None,
-    )
-    .unwrap();
-    runtime.owner = Some(owner);
-    runtime
+    WorkerRuntime::reduced_test(native, host, |_| Ok(())).unwrap()
 }
 
 #[test]
@@ -2148,7 +2139,10 @@ fn v1_matched_named_capture_fallback() {
             assert_eq!(bind.logs, "logB\n");
             assert_eq!(bind.result.is_err(), failure);
             if let Err(err) = bind.result {
-                assert!(err.to_string().contains("bind failed"))
+                assert!(err.to_string().contains("bind failed"));
+                assert!(w.failed);
+                assert!(w.acting(Entry::Enter(acting_client())).tick().is_err());
+                reaped(w.process_id());
             }
             let bytes = trace.lock().unwrap();
             if native {
@@ -2323,6 +2317,18 @@ fn v1_reduced_profile_agreement_and_refusal() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_split_initialize_and_root_failures() {
+    let mut parent = reduced(true, Box::new(|_, _, _| panic!()));
+    let trace = record_wire(&mut parent);
+    let (_root, output, logs) = initialize_captures(
+        &mut parent,
+        r#"(display (make-string 1200 (integer->char 0)))
+           (yinz-raw-display (make-string 200 (integer->char 0)) yinz-log-port)"#,
+    );
+    assert_eq!(output, "\0".repeat(1200));
+    assert_eq!(logs, "\0".repeat(200));
+    assert!(trace.lock().unwrap()[0].starts_with(b"YZC1"));
+    let pid = parent.process_id();
+    assert_recovery(&mut parent, pid);
     for valid in [true, false] {
         let mut w = reduced(true, Box::new(|_, _, _| panic!()));
         let trace = record_wire(&mut w);
@@ -2448,6 +2454,7 @@ fn v1_mixed_terminal_pair_limits() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_retained_partial_and_delayed_turns() {
+    queued_forbidden_terminal();
     for bytes in [&b"\0"[..], b"\0\0\0", b"\0\0\0\x02{}", b"YZC1"] {
         let mut w = worker();
         let _dir = initialize_parent(&mut w);
@@ -2466,6 +2473,21 @@ fn v1_retained_partial_and_delayed_turns() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_mode_selection_and_refusal() {
     let binary = super::super::tests::binary();
+    let by_path = WorkerRuntime::launch(
+        Launch::Strict(&binary),
+        Default::default(),
+        |_, _, _| panic!(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(!by_path.native);
+    assert!(by_path.image.is_none());
+    assert!(!by_path
+        .ready()
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|c| c == v1::NATIVE));
     let strict = worker();
     assert!(!strict
         .ready()
@@ -2543,4 +2565,63 @@ fn v1_startup_and_exchange_deadlines() {
     assert!(w.describe_names().is_err());
     assert!(w.failed);
     reaped(pid);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn queued_forbidden_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("peer");
+    yinz_test_support::write_warm_script(
+        &script,
+        r#"exec python3 -I -S -c '
+import json,struct,sys
+def frame(msg):
+    data=json.dumps(msg).encode()
+    return struct.pack(">I",len(data))+data
+def read():
+    n,=struct.unpack(">I",sys.stdin.buffer.read(4))
+    return json.loads(sys.stdin.buffer.read(n))
+assert read()["Hello"]["exchange_id"]==1
+sys.stdout.buffer.write(frame({"Ready":dict(exchange_id=1,version=1,runner=dict(name="peer",version="1"),capabilities=[])}))
+sys.stdout.buffer.flush()
+assert read()["Initialize"]["exchange_id"]==2
+sys.stdout.buffer.write(frame({"HostCall":dict(exchange_id=2,permission_id=None,command="GetYinzVersion")})+
+                        frame({"Finished":dict(exchange_id=2,value=dict(Ok="Unit"),output="",diagnostics="",render_requested=False,loaded=False)}))
+sys.stdout.buffer.flush()
+read()
+'"#,
+    );
+    let mut w = WorkerRuntime::new(&script, |_, _, _| panic!("forbidden dispatch")).unwrap();
+    let trace = record_wire(&mut w);
+    let path = dir.path().canonicalize().unwrap().join("entry.scm");
+    let params = super::super::tests::file_params(path.clone());
+    let identity = Initialization {
+        plugin: v1::Plugin {
+            id: 1,
+            generation: 1,
+            location: params.location.clone(),
+        },
+        role: v1::Role::Parent,
+        server: v1::ServerMetadata {
+            binary: "yinz".into(),
+            session: None,
+            incarnation: None,
+        },
+    };
+    let error = w.initialize(identity, "(void)", &path, params).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("forbidden HostCall"),
+        "{error:#}"
+    );
+    assert!(w.failed);
+    reaped(w.process_id());
+    let bytes = trace.lock().unwrap();
+    let mut input = bytes[1].as_slice();
+    let _: v1::HostMessage = STEEL_CODEC.read_json(&mut input).unwrap();
+    let v1::HostMessage::HostReply(reply) = STEEL_CODEC.read_json(&mut input).unwrap() else {
+        panic!()
+    };
+    assert_eq!((reply.exchange_id, reply.next_id), (2, 3));
+    assert!(reply.reply.unwrap_err().contains("unavailable"));
+    assert!(input.is_empty());
 }

@@ -918,6 +918,8 @@ pub struct PluginEnv {
     #[cfg(test)]
     pub(crate) owned_steel: bool,
     #[cfg(test)]
+    pub(crate) reduced_steel: bool,
+    #[cfg(test)]
     pub(crate) strict_peer: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) steel_fixture: Option<PathBuf>,
@@ -1411,8 +1413,16 @@ impl RunningPlugin {
 
     /// Call the plugin's `pipe` entrypoint, returning whether it asked to be re-rendered.
     /// `Ok(None)` means the plugin does not implement `pipe` at all, which is not an error.
-    pub fn pipe(&mut self, message: &PipeMessage) -> Result<Option<bool>> {
-        self.runtime.pipe(message).map(Some)
+    pub fn pipe(
+        &mut self,
+        message: &PipeMessage,
+        repl: Option<&crate::pipes::ReplDelivery>,
+    ) -> Result<Option<bool>> {
+        match repl {
+            Some(decision) => self.runtime.deliver_pipe(message, Some(decision)),
+            None => self.runtime.pipe(message),
+        }
+        .map(Some)
     }
 
     /// Call the plugin's `render` entrypoint and collect the frame it produced. The bytes are a

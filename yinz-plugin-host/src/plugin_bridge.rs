@@ -81,7 +81,7 @@ struct PipeDelivery {
     render_clients: Vec<ClientId>,
     message: PipeMessage,
     request: Option<PipeRequestId>,
-    owner: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
+    owner: Option<crate::pipes::ReplDelivery>,
 }
 
 impl EventOrPipeMessage {
@@ -1127,9 +1127,15 @@ impl PluginBridge {
                     .run_plugin_of_loading_plugin_id(plugin)
                     .cloned()
                     .or_else(|| self.run_plugin_of_plugin_id(plugin));
-                if run.is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "repl")) {
-                    self.repl_active.entry(plugin).or_insert_with(||Arc::new(std::sync::atomic::AtomicBool::new(true)));
-                    self.repl_pipe_owners.entry(plugin).or_insert_with(|| pipe.clone());
+                if run.is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "repl"))
+                    && let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.repl_pipe_owners.entry(plugin)
+                {
+                    entry.insert(pipe.clone());
+                    // Invalidate reserved broadcasts still waiting on the executor.
+                    if let Some(previous) = self.repl_active.remove(&plugin) {
+                        previous.store(false, Ordering::Release);
+                    }
                 }
             }
             let request = if let PipeSource::Cli(stream) = &message.source {
@@ -1205,18 +1211,21 @@ impl PluginBridge {
                     vec![owner]
                 },
                 message: message.clone(),
-                owner: self
-                    .repl_pipe_owners
-                    .get(&id)
-                    .filter(|_| {
-                        request.is_some_and(|r| self.pending_pipes.targeted(r, id))
-                            || matches!(
-                                message.name.as_str(),
-                                "__yinz_repl_eval" | "__yinz_repl_close"
-                            )
-                    })
-                    .cloned()
-                    .zip(self.repl_active.get(&id).cloned()),
+                owner: request.and_then(|request| {
+                    let targeted = self.pending_pipes.targeted(request, id);
+                    let reserved = matches!(message.name.as_str(), "__yinz_repl_eval" | "__yinz_repl_close");
+                    if !(targeted || reserved) {
+                        return None;
+                    }
+                    let owner = self.repl_pipe_owners.get(&id).cloned();
+                    if owner.is_none() && !self.run_plugin_of_plugin_id(id).is_some_and(|run|
+                        matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "repl"))
+                    {
+                        return None;
+                    }
+                    let valid = self.repl_active.entry(id).or_insert_with(|| Arc::new(AtomicBool::new(true))).clone();
+                    Some(crate::pipes::ReplDelivery { owner, valid, targeted })
+                }),
                 request,
             });
         }
@@ -1281,26 +1290,13 @@ impl PluginBridge {
                     let mut instance = instance.lock().unwrap();
                     let mut assets = vec![];
                     let unavailable = instance.is_unavailable();
-                    if !unavailable
-                        && let Some((bound, valid)) = &owner
-                        && let PipeSource::Cli(stream) = &message.source
-                        && (stream != bound || !valid.load(std::sync::atomic::Ordering::Acquire))
-                    {
-                        report_pipe_changes(
-                            &mut instance,
-                            HashMap::new(),
-                            request
-                                .map(|r| (r, Err("REPL belongs to a different CLI pipe".into()))),
-                            &senders,
-                        );
-                        return;
-                    }
                     let result = apply_pipe_message_to_plugin(
                         plugin,
                         client,
                         &render_clients,
                         &mut instance,
                         &message,
+                        owner.as_ref(),
                         request,
                         &mut assets,
                         &senders,

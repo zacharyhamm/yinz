@@ -156,6 +156,8 @@ impl Workers {
         let std::collections::hash_map::Entry::Vacant(slot) = workers.entry(name.clone()) else {
             bail!("worker {name:?} already running")
         };
+        #[cfg(test)]
+        tests::check_spawn(&path, &name)?;
         let thread = thread::Builder::new()
             .name(format!("plugin-worker-{generation}"))
             .spawn(move || {

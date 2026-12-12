@@ -36,9 +36,10 @@ use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 mod wire;
 pub use wire::Initialization;
 use yinz_plugin_protocol::v1;
+use yinz_runtime::own_binary::VerifiedImage;
 pub enum Launch<'a> {
     Strict(&'a Path),
-    VerifiedImage(&'a Path),
+    VerifiedImage(Arc<VerifiedImage>),
 }
 type Cancellation = [Arc<std::sync::atomic::AtomicBool>; 2];
 type Host = Box<dyn FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send>;
@@ -100,6 +101,7 @@ type Trace = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
 type Observer = Arc<dyn Fn(Observation) -> Instant + Send + Sync>;
 
 pub struct WorkerRuntime {
+    image: Option<Arc<VerifiedImage>>,
     #[cfg(any(test, feature = "test-support"))]
     owner: Option<(std::fs::File, std::fs::File)>,
     #[cfg(any(test, feature = "test-support"))]
@@ -524,11 +526,22 @@ impl WorkerRuntime {
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let (path, native) = match launch {
-            Launch::Strict(p) => (p, false),
-            Launch::VerifiedImage(p) => (p, true),
+        let (command, image) = match launch {
+            Launch::Strict(path) => (Command::new(path), None),
+            Launch::VerifiedImage(image) => (Command::new(image.checked_path()?), Some(image)),
         };
-        let mut command = Command::new(path);
+        let mut runtime = Self::launch_command(command, image.is_some(), cancel, host, sink)?;
+        runtime.image = image;
+        Ok(runtime)
+    }
+
+    fn launch_command(
+        mut command: Command,
+        native: bool,
+        cancel: Cancellation,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
         command.arg(ARG);
         let host = Box::new(host);
         let reporter = Reporter::new(Box::new(sink));
@@ -601,6 +614,7 @@ impl WorkerRuntime {
         let mut runtime = Self {
             #[cfg(any(test, feature = "test-support"))]
             owner: None,
+            image: None,
             #[cfg(test)]
             trace: tests::START_TRACE.take(),
             #[cfg(all(not(test), feature = "test-support"))]

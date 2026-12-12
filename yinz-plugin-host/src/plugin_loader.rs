@@ -725,6 +725,8 @@ impl PluginLoader {
             #[cfg(test)]
             owned_steel: self.owned_steel,
             #[cfg(test)]
+            reduced_steel: false,
+            #[cfg(test)]
             strict_peer: self.strict_peer.clone(),
             #[cfg(test)]
             steel_fixture: self.steel_fixture.clone(),

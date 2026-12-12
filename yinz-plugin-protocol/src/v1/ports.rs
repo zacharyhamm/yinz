@@ -102,6 +102,9 @@ pub const PORTS: PortLimits = PortLimits {
     display: 16 << 20,
     log: 4 << 20,
 };
+/// Required Err text for the synchronized EvalLimit detail.
+pub const EVAL_LIMIT: &str =
+    "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
 pub const INIT_LIMIT: &str = "worker initialization error exceeds public frame limit";
 
 impl Finished {

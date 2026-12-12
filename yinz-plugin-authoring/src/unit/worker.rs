@@ -195,8 +195,10 @@ fn v1_launch_origin_requires_verified_image() {
     let binary = std::env::current_exe().unwrap();
     let pin = pin_executable(&binary, None).unwrap();
     assert!(!pin.verified_image().unwrap());
+    assert!(pin.image().is_none());
     let borrowed = pin_executable(&binary, Some(&binary)).unwrap();
     assert!(!borrowed.verified_image().unwrap());
+    assert!(borrowed.image().is_none());
     #[cfg(target_os = "linux")]
     {
         generation_identity::verify(pin.path()).unwrap();

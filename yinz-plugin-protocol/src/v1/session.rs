@@ -109,6 +109,7 @@ impl Actor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Expected {
     Init,
+    Bind,
     Unit,
     Frame,
     Status,
@@ -359,7 +360,9 @@ impl Session {
             Ok(value) => {
                 ensure!(f.error_detail.is_none(), "detail on success");
                 let kind = match value {
-                    Value::Unit if p.expected == Expected::Init => Expected::Init,
+                    Value::Unit if matches!(p.expected, Expected::Init | Expected::Bind) => {
+                        p.expected
+                    },
                     Value::Unit => Expected::Unit,
                     Value::Frame(_) | Value::Unchanged => Expected::Frame,
                     Value::Status(_) => Expected::Status,
@@ -369,7 +372,7 @@ impl Session {
                 };
                 ensure!(p.expected == kind, "unexpected runner result");
             },
-            Err(_) => {
+            Err(message) => {
                 ensure!(
                     !f.render_requested && !f.loaded && f.busy != Some(true),
                     "state on failed operation"
@@ -378,7 +381,8 @@ impl Session {
                     None => {},
                     Some(ErrorDetail::Entry) if p.acting => {},
                     Some(ErrorDetail::EvalLimit)
-                        if matches!(p.expected, Expected::Init | Expected::Eval) => {},
+                        if matches!(p.expected, Expected::Init | Expected::Eval)
+                            && message == EVAL_LIMIT => {},
                     Some(ErrorDetail::Setup(_)) if p.expected == Expected::Init => {},
                     Some(ErrorDetail::InitErrorLimit(_)) if f.worker_init.is_some() => {},
                     _ => bail!("invalid error detail"),
@@ -387,21 +391,26 @@ impl Session {
         }
         if matches!(
             p.expected,
-            Expected::Init | Expected::Pane | Expected::Names | Expected::Eval
+            Expected::Init | Expected::Bind | Expected::Pane | Expected::Names | Expected::Eval
         ) {
             ensure!(
                 !f.render_requested && !f.loaded,
                 "unexpected lifecycle flags"
             );
         }
-        self.failed = p.expected == Expected::Init && f.value.is_err();
-        self.completed = p.expected != Expected::Init;
-        self.pending = None;
-        Ok(())
+        self.complete_sent(f.value.is_ok())
     }
 }
 
 impl Session {
+    /// A failed initialization or a forbidden exchange closes this session.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    /// Module evaluation precedes the optional native binding continuation.
+    pub fn evaluating_module(&self) -> bool {
+        self.pending.is_some_and(|p| p.expected == Expected::Init)
+    }
     pub fn generation(&self) -> Option<u64> {
         self.generation
     }
@@ -418,9 +427,11 @@ impl Session {
 
 impl Session {
     /// Runner-side completion after the response was successfully flushed.
-    pub fn complete_sent(&mut self) -> Result<()> {
+    pub fn complete_sent(&mut self, success: bool) -> Result<()> {
         let p = self.pending(self.id)?;
-        self.completed = p.expected != Expected::Init;
+        let initializing = matches!(p.expected, Expected::Init | Expected::Bind);
+        self.failed = initializing && !success;
+        self.completed = !initializing;
         self.pending = None;
         Ok(())
     }
@@ -445,7 +456,7 @@ impl Session {
         );
         self.id = next;
         self.pending = Some(Pending {
-            expected: Expected::Unit,
+            expected: Expected::Bind,
             acting: false,
             reply: false,
         });

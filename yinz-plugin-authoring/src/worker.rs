@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_runtime::errors::prelude::*;
+use yinz_runtime::own_binary::{generation_identity, VerifiedImage};
 use yinz_types::authoring::{PluginCheckMode, PluginCheckReport};
-mod generation_identity;
 
 /// Call while holding the installation's shared data lock, before snapshotting
 /// builtin sources or pinning workers. Explicit test executables are independent
@@ -140,7 +140,7 @@ static PINNED_EXECUTABLE: std::sync::Mutex<std::sync::Weak<PinnedExecutable>> =
 /// Test runners can instead own a shared snapshot for all their test processes.
 #[derive(Debug)]
 pub struct PinnedExecutable {
-    verified: bool,
+    image: Option<std::sync::Arc<VerifiedImage>>,
     path: PathBuf,
     _directory: Option<tempfile::TempDir>,
 }
@@ -150,10 +150,13 @@ impl PinnedExecutable {
         &self.path
     }
     pub fn verified_image(&self) -> Result<bool> {
-        if self.verified {
-            generation_identity::verify(&self.path)?;
+        if let Some(image) = &self.image {
+            anyhow::ensure!(image.checked_path()? == self.path, "worker image changed");
         }
-        Ok(self.verified)
+        Ok(self.image.is_some())
+    }
+    pub fn image(&self) -> Option<std::sync::Arc<VerifiedImage>> {
+        self.image.clone()
     }
 }
 
@@ -168,32 +171,25 @@ pub fn pin_server_executable() -> Result<std::sync::Arc<PinnedExecutable>> {
     }
     if let Some(pinned) = existing.upgrade() {
         anyhow::ensure!(
-            installed == pinned.verified,
+            installed == pinned.verified_image()?,
             "worker executable origin changed while pinned"
         );
-        if pinned.verified {
-            generation_identity::verify(&pinned.path)?;
-        }
         return Ok(pinned);
     }
-    let binary = unpinned_server_executable()?;
-    #[cfg(target_os = "linux")]
-    let binary = if std::env::var_os("YINZ_COMPILATION_WORKER").is_none() {
-        PathBuf::from("/proc/self/exe")
+    let pinned = if installed {
+        let image = std::sync::Arc::new(VerifiedImage::retain_current()?);
+        PinnedExecutable {
+            path: image.checked_path()?.to_owned(),
+            image: Some(image),
+            _directory: None,
+        }
     } else {
-        binary
+        let test_generation = std::env::var_os("YINZ_TEST_WORKER_GENERATION");
+        pin_executable(
+            &unpinned_server_executable()?,
+            test_generation.as_deref().map(Path::new),
+        )?
     };
-    // Only an explicit test worker may borrow the runner's snapshot. Inherited
-    // test metadata must never change how a production server pins itself.
-    let test_generation = std::env::var_os("YINZ_TEST_WORKER_GENERATION")
-        .filter(|_| std::env::var_os("YINZ_COMPILATION_WORKER").is_some());
-    let mut pinned = pin_executable(&binary, test_generation.as_deref().map(Path::new))?;
-    if installed {
-        // Validate the copied inode too: another installation sharing this
-        // executable may publish while locking a different builtin directory.
-        generation_identity::verify(&pinned.path)?;
-        pinned.verified = true;
-    }
     let pinned = std::sync::Arc::new(pinned);
     *existing = std::sync::Arc::downgrade(&pinned);
     Ok(pinned)
@@ -213,7 +209,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
             // owns cleanup, even when a test exits without unwinding server threads.
             // Copying here would allocate a full debug binary per nextest process.
             return Ok(PinnedExecutable {
-                verified: false,
+                image: None,
                 path: generation,
                 _directory: None,
             });
@@ -229,7 +225,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
             // This resolves the running inode, even after its installed path is
             // replaced. The parent outlives every supervised worker.
             return Ok(PinnedExecutable {
-                verified: false,
+                image: None,
                 path: format!("/proc/{}/exe", std::process::id()).into(),
                 _directory: None,
             });
@@ -242,7 +238,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
     let path = directory.path().join("yinz");
     std::fs::copy(binary, &path).context("retain worker executable generation")?;
     Ok(PinnedExecutable {
-        verified: false,
+        image: None,
         path,
         _directory: Some(directory),
     })

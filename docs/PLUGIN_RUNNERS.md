@@ -966,7 +966,10 @@ interpreting opaque JSON.
 Finished value wraps Unit, Frame(text), Unchanged, Status {finished},
 Eval {values}, Pane or Names in Ok, or contains Err with a string.
 The optional error_detail distinguishes Entry, EvalLimit, Setup causes
-and the strict named limit. A web edit carries written, keep and suffix
+and the strict named limit. EvalLimit requires the exact Err string
+`result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB`
+during Eval or module evaluation. Failed initialization, including binding,
+ends the session after the terminal is flushed. A web edit carries written, keep and suffix
 (Replace or Unchanged). An Unchanged render omits only that recipient's
 asset. Frame with an empty string sends an explicit empty asset.
 

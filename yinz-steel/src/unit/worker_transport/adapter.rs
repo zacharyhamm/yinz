@@ -2088,7 +2088,7 @@ fn stderr_waits_for_second_receive() {
 
 #[test]
 fn actor_call_transfer() {
-    let mut w = worker();
+    let mut w = history();
     w.probe = Some(Probe {
         capture_wire: true,
         short_write: true,
@@ -2103,4 +2103,62 @@ fn actor_call_transfer() {
     let probe = w.probe.as_ref().unwrap();
     assert_eq!(probe.io.writes, 29 + 15);
     check_transfer(&mut w, 2, r#"{"Call":"Tick"}"#, false);
+
+    let mut shipping = worker();
+    let _root = initialize_parent(&mut shipping);
+    shipping.probe = Some(Probe {
+        short_write: true,
+        capture_wire: true,
+        ..Default::default()
+    });
+    shipping
+        .acting(Entry::Enter(acting_client()))
+        .tick()
+        .unwrap()
+        .result
+        .unwrap();
+    let probe = shipping.probe.as_ref().unwrap();
+    assert_eq!(probe.io.writes, probe.written.len());
+    let mut bytes = probe.written.as_slice();
+    assert_eq!(
+        STEEL_CODEC.read_json::<Value>(&mut bytes).unwrap(),
+        json!({"Call":{"exchange_id":3,"generation":1,"actor":acting_client(),"operation":"Tick"}})
+    );
+    assert!(bytes.is_empty());
+}
+
+pub(super) fn unix_partial_write() {
+    let (cmd, socket, _child) = command();
+    let (process, mut transport) = unix::Transport::spawn(cmd).unwrap();
+    let mut buf = [0; 32];
+    let n = socket.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], process.pid().to_string().as_bytes());
+    let trace: Trace = Arc::new(move |writing, bytes| {
+        assert!(writing);
+        assert_eq!(bytes, &[0; 25]);
+        // Require the child to acknowledge the stdout byte before resuming.
+        socket.send(b"oX").unwrap();
+        let mut ack = [0; 2];
+        assert_eq!(socket.recv(&mut ack).unwrap(), 2);
+        assert_eq!(&ack, b"oX");
+    });
+    let mut io = Session {
+        process: &*process,
+        cancel: None,
+        observer: None,
+        pressure: &mut None,
+        probe: &mut None,
+        trace: Some(&trace),
+        diagnostics: &mut Diagnostics::new(Reporter::default()),
+    };
+    let deadline = Instant::now() + LIMIT;
+    transport.boundary(&mut io, deadline).unwrap();
+    let error = transport
+        .send_acting(&mut io, &[0; 25], b"unsent", deadline)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unexpected worker output"),
+        "{error:#}"
+    );
+    process.terminate();
 }

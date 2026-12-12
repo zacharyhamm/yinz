@@ -20,7 +20,7 @@ pub(super) fn input() -> impl Read {
     Input
 }
 
-fn boundary() -> Result<()> {
+pub(super) fn boundary() -> Result<()> {
     let mut fd = libc::pollfd {
         fd: 0,
         events: libc::POLLIN,
@@ -78,17 +78,17 @@ impl Wire {
             fatal: None,
         })
     }
-    pub(super) fn ready(&self) -> Result<()> {
-        self.send(v::RunnerMessage::Ready(self.session.ready().clone()))
+    pub(super) fn ready(&self, io: &impl FrameIo) -> Result<()> {
+        self.send(io, v::RunnerMessage::Ready(self.session.ready().clone()))
     }
-    fn send(&self, msg: v::RunnerMessage) -> Result<()> {
+    fn send(&self, io: &impl FrameIo, msg: v::RunnerMessage) -> Result<()> {
         let bytes = self
             .limits
             .codec()
             .encode_json(&msg)
             .context("encode runner message")?;
-        boundary()?;
-        let mut out = io::stdout().lock();
+        io.check_boundary()?;
+        let mut out = io.output();
         out.write_all(&bytes).context("write runner message")?;
         out.flush().context("flush runner message")
     }
@@ -156,12 +156,16 @@ impl Wire {
         boundary()?;
         self.session.continue_init(id, next)
     }
-    pub(super) fn read(&mut self, runtime: &mut Runtime) -> Result<(Option<Entry>, Request)> {
+    pub(super) fn read(
+        &mut self,
+        runtime: &mut Runtime,
+        io: &impl FrameIo,
+    ) -> Result<(Option<Entry>, Request)> {
         if let Some(name) = self.bind.take() {
             return Ok((None, Request::Call(Operation::BindWorker(name))));
         }
         let id = self.session.next_id()?;
-        let (private, mut reader) = self.record(id, 0)?;
+        let (private, mut reader) = Self::record_from(io.input(), self.native, id, 0)?;
         let message = if !private {
             self.limits
                 .codec()
@@ -202,12 +206,12 @@ impl Wire {
                 location_ref == generation && generation != 0,
                 "invalid configured location reference"
             );
-            let (private, mut reader) = self.record(id, 0)?;
+            let (private, mut reader) = Self::record_from(io.input(), self.native, id, 0)?;
             ensure!(private, "missing SMeta control");
             let Native::SMeta(server) = self.limits.codec().read_json(&mut reader)? else {
                 bail!("expected SMeta")
             };
-            let (private, mut reader) = self.record(id, 0)?;
+            let (private, mut reader) = Self::record_from(io.input(), self.native, id, 0)?;
             ensure!(private, "missing SRoot control");
             let Native::SRoot(source) = self.limits.codec().read_json(&mut reader)? else {
                 bail!("expected SRoot")
@@ -226,7 +230,7 @@ impl Wire {
                 runner: serde_json::to_value(source)?,
             })
         };
-        boundary()?;
+        io.check_boundary()?;
         match message {
             v::HostMessage::Initialize(init) => {
                 self.session.initialize(&init)?;
@@ -269,15 +273,21 @@ impl Wire {
         }
     }
     pub(super) fn check(&mut self) -> Result<()> {
-        if let Some(e) = &self.fatal {
-            bail!("{e:#}")
+        if let Some(e) = self.fatal.take() {
+            self.fatal = Some(anyhow!("previous Steel callback failed"));
+            return Err(e);
         }
         Ok(())
     }
-    pub(super) fn callback(&mut self, request: Response) -> Result<Request> {
+    pub(super) fn callback<T: FrameIo>(
+        &mut self,
+        request: Response,
+        transport: &Transport<T>,
+    ) -> Result<Request> {
         self.callback_with(request, |state, msg, original| {
             let private = v::measure(&msg)? > state.limits.ports.frame;
-            if private {
+            let io = &transport.io;
+            let frame = if private {
                 let v::RunnerMessage::HostCall(c) = msg else {
                     unreachable!()
                 };
@@ -290,15 +300,27 @@ impl Wire {
                         g: original.filter(|n| *n != 38),
                     },
                 };
-                state.private(None, piece)?;
+                io.stage_frame(Phase::CallbackRequest, &piece)
             } else {
-                state.send(msg)?;
+                io.stage_frame(Phase::CallbackRequest, &msg)
             }
+            .map_err(|e| transport.callback_error(e, Phase::CallbackRequest))?;
+            state.limits.codec().checked_size(frame.len() - 4)?;
+            io.check_boundary()?;
             let id = state.session.current();
+            {
+                let mut out = io.output();
+                if private {
+                    out.write_all(&control(id, 0))
+                        .context("write callback correlation")?;
+                }
+                out.write_all(&frame).context("write Steel callback")?;
+                out.flush().context("flush Steel callback")?;
+            }
             let next = state.session.next_id()?;
-            let (private, reader) = state.record(id, next)?;
+            let (private, reader) = Self::record_from(io.input(), state.native, id, next)?;
             let reply = state.decode_reply(private, reader)?;
-            boundary()?;
+            io.check_boundary()?;
             Ok(reply)
         })
     }
@@ -372,6 +394,8 @@ impl Wire {
                 .context("invalid Steel callback context")?
                 .to_string();
         }
+        // Preserve the payload for the guest. Only the command selects its reply model.
+        let kind = crate::binary::reply_kind(&command);
         let call = v::HostCall {
             exchange_id: self.session.current(),
             actor,
@@ -386,7 +410,13 @@ impl Wire {
                 ensure!(self.session.host_call(c)?, "unexpected host callback")
             }
             let r = transfer(self, message, original)?;
-            self.session.reply(&r)?;
+            let mut next = self.session.clone();
+            next.reply(&r)?;
+            if let (Some(kind), Ok(value)) = (kind, &r.reply) {
+                yinz_plugin_protocol::decode_typed_reply(&kind, value.clone())
+                    .context("invalid Steel host success")?;
+            }
+            self.session = next;
             Ok(Request::HostReply(r.reply))
         };
         exchange().map_err(|error| {
@@ -395,7 +425,13 @@ impl Wire {
             anyhow!(text)
         })
     }
-    pub(super) fn finish(&mut self, arm: Arm, output: String, logs: Logs) -> Result<()> {
+    pub(super) fn finish(
+        &mut self,
+        io: &impl FrameIo,
+        arm: Arm,
+        output: String,
+        logs: Logs,
+    ) -> Result<()> {
         self.check()?;
         let worker = self.session.is_worker();
         let mut f = compat::terminal(
@@ -406,6 +442,7 @@ impl Wire {
             output,
             logs,
         )?;
+        let evaluating = self.session.evaluating_module();
         if self.init {
             if matches!(f.value, Ok(v::Value::Eval(_))) {
                 f.value = Ok(v::Value::Unit)
@@ -456,9 +493,11 @@ impl Wire {
         }
         if f.worker_init.is_none() && v::measure(&f)? > self.limits.ports.frame - 13 {
             if self.native {
-                let kind = match f.value {
-                    Ok(v::Value::Eval(_)) => protocol::ResultKind::Eval,
-                    _ => protocol::ResultKind::Lifecycle,
+                let success = f.value.is_ok();
+                let kind = if evaluating || matches!(f.value, Ok(v::Value::Eval(_))) {
+                    protocol::ResultKind::Eval
+                } else {
+                    protocol::ResultKind::Lifecycle
                 };
                 let finished = compat::finished(f, kind)?;
                 let output = finished.output.decode(crate::MAX_RENDER_BYTES)?;
@@ -481,7 +520,7 @@ impl Wire {
                     logs: finished.logs,
                 };
                 self.private(prefix, Native::SFinish1(last))?;
-                self.session.complete_sent()?;
+                self.session.complete_sent(success)?;
                 return Ok(());
             }
             f.value = Err(protocol::FINISHED_LIMIT_MESSAGE.into());
@@ -490,8 +529,9 @@ impl Wire {
             f.busy = worker.then_some(false);
             f.error_detail = None;
         }
-        self.send(v::RunnerMessage::Finished(f))?;
-        self.session.complete_sent()?;
+        let success = f.value.is_ok();
+        self.send(io, v::RunnerMessage::Finished(f))?;
+        self.session.complete_sent(success)?;
         Ok(())
     }
 }

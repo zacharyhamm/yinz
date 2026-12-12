@@ -366,6 +366,9 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn wire(&self) -> Option<&std::sync::Mutex<super::server::Wire>> {
         None
     }
+    fn check_boundary(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn input(&self) -> impl Read + '_;
     fn output(&self) -> impl Write + '_;
 
@@ -523,8 +526,7 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn executed(&self, _result: &anyhow::Result<Output>) {}
 }
 
-pub(super) const FINISHED_LIMIT_MESSAGE: &str =
-    "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+pub(super) use yinz_plugin_protocol::v1::EVAL_LIMIT as FINISHED_LIMIT_MESSAGE;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

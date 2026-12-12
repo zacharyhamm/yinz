@@ -130,6 +130,18 @@ impl Transport {
         let result = self.0.send(&frame[HEADER_LEN..], deadline, io);
         self.finish(io, result)
     }
+    pub(super) fn send_forbidden_reply(
+        &mut self,
+        io: &mut Session<'_>,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let result = self
+            .0
+            .send_forbidden_reply(&frame[HEADER_LEN..], deadline, io);
+        self.finish(io, result)
+    }
+
     pub(super) fn send_acting(
         &mut self,
         io: &mut Session<'_>,

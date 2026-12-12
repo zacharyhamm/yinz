@@ -174,7 +174,7 @@ pub(crate) fn observe(path: &Path, step: Step) {
     let sender = OBSERVERS.lock().unwrap().get(path).cloned();
     let Some(sender) = sender else { return };
     // Only gate guest entry. Never hold the registry lock across a wait.
-    if matches!(step, Step::Bind | Step::Job(_)) {
+    if matches!(step, Step::Bind | Step::Job(_)) && !FAIL_SPAWN.lock().unwrap().contains_key(path) {
         let (release, wait) = mpsc::channel();
         if sender.send((step, Some(release))).is_ok() {
             assert_ne!(
@@ -185,6 +185,20 @@ pub(crate) fn observe(path: &Path, step: Step) {
     } else {
         let _ = sender.send((step, None));
     }
+}
+
+static FAIL_SPAWN: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+pub(super) fn check_spawn(path: &Path, name: &str) -> Result<()> {
+    if FAIL_SPAWN
+        .lock()
+        .unwrap()
+        .get(path)
+        .is_some_and(|target| target == name)
+    {
+        bail!("injected spawn failure for {name}");
+    }
+    Ok(())
 }
 
 pub(crate) struct Observations {
@@ -219,6 +233,13 @@ impl Observations {
         ));
     }
 
+    pub(crate) fn fail_spawn(&self, name: &str) {
+        FAIL_SPAWN
+            .lock()
+            .unwrap()
+            .insert(self.path.clone(), name.into());
+    }
+
     pub(crate) fn spawned(&self) {
         self.next(Step::Spawn);
     }
@@ -226,6 +247,7 @@ impl Observations {
 
 impl Drop for Observations {
     fn drop(&mut self) {
+        FAIL_SPAWN.lock().unwrap().remove(&self.path);
         OBSERVERS.lock().unwrap().remove(&self.path);
     }
 }
@@ -278,6 +300,10 @@ pub(crate) const BOTH: usize = A_BYTES + B_BYTES;
 
 impl Live {
     pub(crate) fn new(source: &str) -> Self {
+        Self::with_transport(source, false)
+    }
+
+    pub(crate) fn with_transport(source: &str, native: bool) -> Self {
         LazyLock::force(&INSTALL);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("worker.scm");
@@ -285,6 +311,7 @@ impl Live {
         let task = Task::new();
         let observations = Observations::new(&path);
         let mut env = crate::test_env::test_env();
+        env.owned_steel = native;
         env.plugin_config.path = path.with_file_name("configured.scm");
         env.resolved_source_path = Some(path.clone());
         let identity = env.log_identity();

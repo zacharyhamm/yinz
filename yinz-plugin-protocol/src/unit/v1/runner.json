@@ -11,7 +11,7 @@
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Pane":true}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Names":["one"]}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":"Entry"}},
-{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":"EvalLimit"}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":"EvalLimit"}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":{"Setup":["cause"]}}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"a","edit":{"written":1,"keep":1,"suffix":"Unchanged"}}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"a","edit":{"written":1,"keep":1,"suffix":{"Replace":"last"}}}},
@@ -19,5 +19,7 @@
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"last","diagnostics":"","busy":true,"worker_init":{"phase":"bind","eval":{"output":"first","diagnostics":"log"}}}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"worker initialization error exceeds public frame limit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"bind","eval":{"output":"first","diagnostics":"log"}},"error_detail":{"InitErrorLimit":"bind"}}},
 {"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"failed"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"eval","eval":{"output":"first","diagnostics":"log"}}}},
-{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"worker initialization error exceeds public frame limit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"eval","eval":{"output":"first","diagnostics":"log"}},"error_detail":{"InitErrorLimit":"eval"}}}
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"worker initialization error exceeds public frame limit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"eval","eval":{"output":"first","diagnostics":"log"}},"error_detail":{"InitErrorLimit":"eval"}}},
+{"Finished":{"exchange_id":2,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"bind","diagnostics":"log","busy":false,"worker_init":{"phase":"bind","eval":{"output":{"base64_utf8":"AAAAAAAAAAAA"},"diagnostics":"log"}}}},
+{"Finished":{"exchange_id":2,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":{"base64_utf8":"AAAAAAAAAAAA"},"diagnostics":{"base64_utf8":"AAAAAAAAAAAA"},"busy":false,"worker_init":{"phase":"bind","eval":{"output":{"base64_utf8":"AAAAAAAAAAAA"},"diagnostics":{"base64_utf8":"AAAAAAAAAAAA"}}}}}
 ]

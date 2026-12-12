@@ -1,9 +1,9 @@
 //! Validate the executable generation while holding the builtin installation lock.
+use crate::errors::prelude::*;
 use std::path::Path;
-use yinz_runtime::errors::prelude::*;
 
 #[cfg(target_os = "linux")]
-pub(super) fn verify(binary: &Path) -> Result<()> {
+pub fn verify(binary: &Path) -> Result<()> {
     verify_linux_paths(binary, Path::new("/proc/self/exe"))
 }
 
@@ -35,7 +35,7 @@ fn verify_linux_paths(installed: &Path, running: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn verify(binary: &Path) -> Result<()> {
+pub fn verify(binary: &Path) -> Result<()> {
     unsafe extern "C" {
         // A byte pointer avoids libc's deprecated historical Mach header types.
         fn _dyld_get_image_header(index: u32) -> *const u8;
@@ -61,7 +61,7 @@ pub(super) fn verify(binary: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn verify(_: &Path) -> Result<()> {
+pub fn verify(_: &Path) -> Result<()> {
     bail!("cannot verify an installed server generation on this platform")
 }
 

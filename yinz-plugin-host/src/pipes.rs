@@ -212,20 +212,49 @@ pub fn report_pipe_changes(
     }
 }
 
-pub fn apply_pipe_message_to_plugin(
+/// Snapshot of the bridge decision for this recipient, including an unclaimed broadcast.
+pub(crate) struct ReplDelivery {
+    pub owner: Option<String>,
+    pub valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub targeted: bool,
+}
+
+impl ReplDelivery {
+    fn accepts(&self, stream: &str, name: &str) -> bool {
+        self.valid.load(std::sync::atomic::Ordering::Acquire)
+            && match &self.owner {
+                Some(owner) => owner == stream,
+                None => !self.targeted && name == "__yinz_repl_eval",
+            }
+    }
+}
+
+pub(crate) fn apply_pipe_message_to_plugin(
     plugin_id: PluginId,
     client_id: ClientId,
     render_clients: &[ClientId],
     running_plugin: &mut RunningPlugin,
     pipe_message: &PipeMessage,
+    repl: Option<&ReplDelivery>,
     request: Option<PipeRequestId>,
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: &ThreadSenders,
 ) -> Result<()> {
+    let unavailable = running_plugin.is_unavailable();
     if let (Some(request), PipeSource::Cli(stream)) = (request, &pipe_message.source) {
+        if !unavailable
+            && repl.is_some_and(|decision| !decision.accepts(stream, &pipe_message.name))
+        {
+            report_pipe_changes(
+                running_plugin,
+                HashMap::new(),
+                Some((request, Err("REPL belongs to a different CLI pipe".into()))),
+                senders,
+            );
+            return Ok(());
+        }
         running_plugin.pipe_requests.insert(stream.clone(), request);
     }
-    let unavailable = running_plugin.is_unavailable();
     let env = running_plugin.env();
     let reserved = matches!(&env.plugin_config.location,yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.to_string()=="repl")
         && matches!(
@@ -252,7 +281,7 @@ pub fn apply_pipe_message_to_plugin(
         );
         running_plugin.env_mut().client_id = client_id;
         let render = running_plugin
-            .pipe(pipe_message)
+            .pipe(pipe_message, repl)
             .with_context(|| format!("Failed to apply pipe to plugin {plugin_id}"))?;
         if render == Some(true) && running_plugin.has_area() {
             plugin_render_assets.extend(render_plugin_for_clients(

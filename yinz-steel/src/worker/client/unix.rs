@@ -42,6 +42,7 @@ pub(super) struct Transport {
     output: ChildStdout,
     errors: ChildStderr,
     received: Vec<u8>,
+    guarded: bool,
 }
 impl Transport {
     pub(super) fn stderr(&mut self) -> &mut ChildStderr {
@@ -79,6 +80,7 @@ impl Transport {
                 output,
                 errors,
                 received: Vec::new(),
+                guarded: false,
             },
         ))
     }
@@ -120,12 +122,12 @@ impl Transport {
         let bytes = self.receive_record(io, deadline, Some(&mut prefix))?;
         Ok((prefix, bytes))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn boundary(
         &mut self,
         io: &mut Session<'_, Process>,
         deadline: Instant,
     ) -> Result<()> {
+        self.guarded = true;
         self.check_alive(io, deadline)?;
         anyhow::ensure!(self.received.is_empty(), "unexpected retained worker bytes");
         match self.output.read(&mut [0; 1]) {
@@ -142,6 +144,18 @@ impl Transport {
         deadline: Instant,
     ) -> Result<()> {
         self.send_parts(io, &[], frame, deadline)
+    }
+
+    pub(super) fn send_forbidden_reply(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let guarded = std::mem::replace(&mut self.guarded, false);
+        let result = self.send(io, frame, deadline);
+        self.guarded = guarded;
+        result
     }
 
     pub(super) fn send_acting(
@@ -167,7 +181,11 @@ impl Transport {
                 if let Some(probe) = io.probe {
                     probe.send_check(deadline);
                 }
-                self.check_alive(io, deadline)?;
+                if self.guarded {
+                    self.boundary(io, deadline)?;
+                } else {
+                    self.check_alive(io, deadline)?;
+                }
                 let written = self.input.write(remaining);
                 #[cfg(any(test, feature = "test-support"))]
                 if let (Some(trace), Ok(n)) = (io.trace, &written) {

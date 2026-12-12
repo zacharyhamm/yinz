@@ -1610,10 +1610,13 @@ fn actor_call_group_captures() {
 
 use yinz_plugin_protocol::v1 as v;
 fn acting_wire() -> Wire {
+    acting_mode(true)
+}
+fn acting_mode(native: bool) -> Wire {
     let mut w = Wire::new(
         super::super::compat::Limits::REDUCED,
-        v::Hello::new(true),
-        v::Ready::steel(true),
+        v::Hello::new(native),
+        v::Ready::steel(native),
     )
     .unwrap();
     w.session
@@ -1678,6 +1681,10 @@ fn v1_grants_and_control_boundaries() {
 
 #[test]
 fn v1_nested_failure_is_sticky() {
+    for native in [false, true] {
+        shipping_callback_failure(native, false);
+        shipping_callback_failure(native, true);
+    }
     for bytes in [
         vec![],
         legacy_frame("{"),
@@ -1719,8 +1726,31 @@ fn v1_caught_refusal_and_matched_error_recover() {
         assert_eq!(actual, reply);
         w.check().unwrap();
     }
+    for (command, reply) in [
+        (json!({"FsRead":{}}), Err("file unavailable".into())),
+        (json!({"FsRead":{}}), Ok(json!({"$yinz-bytes":"AID/"}))),
+        (
+            json!("GetSessionEnvironmentVariables"),
+            Ok(json!({"$yinz-bytes":"%"})),
+        ),
+    ] {
+        let out = w
+            .callback_with(Response::BareHostCall(command), |state, _, _| {
+                Ok(v::HostReply {
+                    exchange_id: state.session.current(),
+                    next_id: state.session.next_id()?,
+                    reply: reply.clone(),
+                })
+            })
+            .unwrap();
+        let Request::HostReply(actual) = out else {
+            panic!()
+        };
+        assert_eq!(actual, reply);
+        w.check().unwrap();
+    }
     w.session
-        .finish(&mut v::Finished::success(5, v::Value::Unit))
+        .finish(&mut v::Finished::success(8, v::Value::Unit))
         .unwrap();
 }
 
@@ -1762,4 +1792,170 @@ fn v1_guest_scope_original_cost_and_normalization() {
         .unwrap();
         w.check().unwrap();
     }
+}
+
+// A completed initialization, then one acting Eval, a finite catch and a queued
+// later turn. Only the outer loop advances the input cursor.
+struct CallbackIo {
+    wire: Mutex<Wire>,
+    input: Mutex<Cursor<Vec<u8>>>,
+    output: Mutex<Vec<u8>>,
+    events: Mutex<Vec<&'static str>>,
+    reserve_fault: bool,
+}
+impl Read for &CallbackIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.input.lock().unwrap().read(buf)
+    }
+}
+impl Write for &CallbackIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.output.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl FrameIo for Arc<CallbackIo> {
+    fn wire(&self) -> Option<&Mutex<Wire>> {
+        Some(&self.wire)
+    }
+    fn input(&self) -> impl Read + '_ {
+        self.as_ref()
+    }
+    fn output(&self) -> impl Write + '_ {
+        self.as_ref()
+    }
+    fn staging(&self, phase: Phase, value: &impl serde::Serialize) {
+        assert_eq!(phase, Phase::CallbackRequest);
+        let msg = serde_json::to_value(value).unwrap();
+        self.events.lock().unwrap().push(if msg.get("H").is_some() {
+            "private"
+        } else {
+            assert!(msg.get("HostCall").is_some());
+            "public"
+        });
+    }
+    fn reserve(
+        &self,
+        phase: Phase,
+        bytes: &mut Vec<u8>,
+        size: usize,
+    ) -> std::result::Result<(), TryReserveError> {
+        if self.reserve_fault && phase == Phase::CallbackRequest {
+            return Err(capacity_overflow());
+        }
+        bytes.try_reserve_exact(size)
+    }
+    fn publish(&self, bytes: &[u8]) -> bool {
+        assert_eq!(
+            bytes,
+            format!(
+                "\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError {}\x1f\n",
+                capacity_overflow()
+            )
+            .as_bytes()
+        );
+        self.events.lock().unwrap().push("record");
+        true
+    }
+    fn entering(&self, _: &Response) {
+        self.events.lock().unwrap().push("enter");
+    }
+    fn provisional(&self, pending: bool) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(if pending { "suppressed" } else { "provisional" });
+    }
+}
+fn shipping_callback_failure(native: bool, reserve_fault: bool) {
+    let mut wire = acting_mode(native);
+    wire.session
+        .finish(&mut v::Finished::success(3, v::Value::Unit))
+        .unwrap();
+    let command = if native && reserve_fault {
+        // A legacy-eligible callback whose public envelope exceeds the reduced frame.
+        r#"(make-string 8114 #\x)"#
+    } else {
+        r#"(hash "FsRead" (hash))"#
+    };
+    let source = format!(
+        r#"(with-handler (lambda (e) #f) (yinz-command {command}))
+        (with-handler (lambda (e) #f) (yinz-command "GetYinzVersion"))"#
+    );
+    let call = |id| {
+        v::CODEC
+            .encode_json(&json!({"Call":{
+                "exchange_id": id, "generation": 1, "actor":{"id":7,"generation":null},
+                "operation":{"Eval":{"source":source}}
+            }}))
+            .unwrap()
+    };
+    let mut input = call(4);
+    if !reserve_fault {
+        // Fit the private body while forcing the public envelope over 8192.
+        let marker = "%".repeat(if native { 8130 } else { 1 });
+        let reply = Ok(json!({"$yinz-bytes":marker}));
+        let public = v::HostMessage::HostReply(v::HostReply {
+            exchange_id: 4,
+            next_id: 5,
+            reply: reply.clone(),
+        });
+        let codec = FrameCodec::new(8192);
+        if native {
+            assert!(v::measure(&public).unwrap() > 8192);
+            input.extend(super::super::compat::control(4, 5));
+            input.extend(codec.encode_json(&Request::HostReply(reply)).unwrap());
+        } else {
+            input.extend(codec.encode_json(&public).unwrap());
+        }
+    }
+    let expected = input.len();
+    input.extend(call(6));
+    let io = Arc::new(CallbackIo {
+        wire: Mutex::new(wire),
+        input: Mutex::new(Cursor::new(input)),
+        output: Mutex::default(),
+        events: Mutex::default(),
+        reserve_fault,
+    });
+    let error = run(io.clone()).unwrap_err();
+    assert_eq!(
+        io.input.lock().unwrap().position() as usize,
+        expected,
+        "{error:#}"
+    );
+    let out = io.output.lock().unwrap();
+    let mut bytes = out.as_slice();
+    assert!(matches!(
+        v::CODEC.read_json(&mut bytes).unwrap(),
+        v::RunnerMessage::Ready(_)
+    ));
+    if reserve_fault {
+        assert_reserve(&error, Phase::CallbackRequest);
+        assert_eq!(
+            *io.events.lock().unwrap(),
+            [
+                "enter",
+                if native { "private" } else { "public" },
+                "record",
+                "provisional",
+                "enter",
+                "suppressed"
+            ]
+        );
+    } else {
+        assert!(
+            format!("{error:#}").contains("decoding FsRead success reply"),
+            "{error:#}"
+        );
+        assert_eq!(*io.events.lock().unwrap(), ["enter", "public", "enter"]);
+        assert!(matches!(
+            v::CODEC.read_json(&mut bytes).unwrap(),
+            v::RunnerMessage::HostCall(_)
+        ));
+    }
+    assert!(bytes.is_empty());
+    assert_eq!(io.wire.lock().unwrap().session.current(), 4);
 }

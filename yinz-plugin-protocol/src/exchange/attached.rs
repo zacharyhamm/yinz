@@ -280,6 +280,20 @@ impl AttachedExchange {
         self.send_from(payload, deadline, hooks, 0)
     }
 
+    /// One final diagnostic after a forbidden HostCall. The caller must retire
+    /// without reading or granting another turn, even if this write fails.
+    pub fn send_forbidden_reply(
+        &mut self,
+        payload: &[u8],
+        deadline: Instant,
+        hooks: &mut impl SteelHooks,
+    ) -> Result<(), AttachedError> {
+        let guarded = std::mem::replace(&mut self.guarded, false);
+        let result = self.send(payload, deadline, hooks);
+        self.guarded = guarded;
+        result
+    }
+
     /// Same-build Steel requests only. The prelude is outside the JSON budget.
     pub fn send_acting(
         &mut self,

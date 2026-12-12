@@ -1698,7 +1698,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
             let parent = *first.get_or_init(|| generation) == generation;
             let locked = source_lock_blocked(&observed);
             let (stage, value) = match phase {
-                Phase::Ready => {
+                Phase::Ready(_) => {
                     if !parent {
                         // The loader must be gone before this worker even begins Eval.
                         if gate
@@ -2872,6 +2872,16 @@ fn v1_worker_guard_release_and_phase_budgets() {
     let tree = plugins.join("builtins");
     write_generation(&tree, "probe.scm", "stationary");
     let path = tree.join("probe.scm");
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{source} (display parent-label) (display worker-label)"),
+    )
+    .unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let expected = format!(
+        "parent/entry-stationary/dep-stationary/{url}worker/entry-stationary/dep-stationary/{url}"
+    );
     let id = PluginId::new(52);
     test.bridge.cancel_token(id);
     test.bridge.plugin_executor.register_plugin(id);
@@ -2912,33 +2922,56 @@ fn v1_worker_guard_release_and_phase_budgets() {
     let (release, gate) = mpsc::sync_channel(1);
     let gate = Mutex::new(gate);
     let first = std::sync::OnceLock::new();
+    let traces = Arc::new(Mutex::new(HashMap::new()));
+    let recorded = traces.clone();
     let _watch = observe(&path, move |g, p| {
-        if matches!(p, Phase::Ready) && g != *first.get_or_init(|| g) {
-            gate.lock()
-                .unwrap()
-                .recv_timeout(rv::default_timeout())
-                .unwrap();
-        }
+        let parent = *first.get_or_init(|| g) == g;
         let locked = source_lock_blocked(&lock);
         match p {
-            Phase::Ready => {},
-            Phase::Evaluated(runtime) => {
-                tx.send((g, "evaluated", locked)).unwrap();
-                if first.get() == Some(&g) {
-                    return;
+            Phase::Ready(runtime) => {
+                if !parent {
+                    gate.lock()
+                        .unwrap()
+                        .recv_timeout(rv::default_timeout())
+                        .unwrap();
                 }
-                let tx = tx.clone();
-                let lock = lock.clone();
-                let once = std::sync::Once::new();
-                runtime.observe(move |event| {
-                    if let yinz_steel::worker::Observation::Budget(start, end) = event {
-                        assert_eq!(end - start, Duration::from_secs(30));
-                        once.call_once(|| {
-                            let _ = tx.send((g, "budget", source_lock_blocked(&lock)));
-                        });
+                let trace = Arc::new(Mutex::new(Vec::new()));
+                recorded.lock().unwrap().insert(g, trace.clone());
+                runtime.trace_wire(move |write, bytes| {
+                    if !write {
+                        trace.lock().unwrap().extend_from_slice(bytes);
                     }
-                    std::time::Instant::now()
                 });
+                if !parent {
+                    let tx = tx.clone();
+                    let lock = lock.clone();
+                    runtime.observe(move |event| {
+                        if let yinz_steel::worker::Observation::Budget(start, end) = event {
+                            assert_eq!(end - start, Duration::from_secs(30));
+                            let _ = tx.send((g, "budget", source_lock_blocked(&lock)));
+                        }
+                        std::time::Instant::now()
+                    });
+                }
+            },
+            Phase::Evaluated(_) => {
+                let trace = recorded.lock().unwrap()[&g].clone();
+                let bytes = std::mem::take(&mut *trace.lock().unwrap());
+                let mut frame = bytes.as_slice();
+                let kind = if parent {
+                    "Finished"
+                } else {
+                    assert_eq!(&frame[..4], b"YZC1");
+                    assert_eq!(&frame[4..12], &2u64.to_be_bytes());
+                    frame = &frame[20..];
+                    "Evaluated"
+                };
+                let msg: serde_json::Value = yinz_plugin_protocol::v1::CODEC
+                    .read_json(&mut frame)
+                    .unwrap();
+                assert!(frame.is_empty());
+                assert_eq!(msg[kind]["output"], expected);
+                tx.send((g, "evaluated", locked)).unwrap();
             },
             Phase::Released => tx.send((g, "released", locked)).unwrap(),
         }
@@ -2949,17 +2982,27 @@ fn v1_worker_guard_release_and_phase_budgets() {
     let next = || rx.recv_timeout(rv::default_timeout()).unwrap();
     let (parent, phase, locked) = next();
     assert_eq!((phase, locked), ("evaluated", true));
-    let worker = loop {
-        let (g, phase, locked) = next();
-        if g != parent {
-            assert_eq!((phase, locked), ("evaluated", true));
-            break g;
-        }
-    };
+    let (worker, phase, locked) = next();
+    assert_ne!(parent, worker);
+    assert_eq!((phase, locked), ("budget", true));
+    assert_eq!(next(), (worker, "evaluated", true));
     assert_eq!(next(), (worker, "released", false));
     assert!(!source_lock_blocked(&plugins));
-    obs.next(Step::Bind).unwrap().send(()).unwrap();
+    let bind = obs.next(Step::Bind).unwrap();
+    assert!(traces.lock().unwrap()[&worker].lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+    obs.no_more();
+    bind.send(()).unwrap();
     obs.next(Step::Bound(false));
+    let metadata = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .reload_metadata(id)
+        .unwrap();
+    assert_eq!(metadata.resolved_source_path.as_ref(), Some(&path));
+    assert_eq!(metadata.config.location, run.location);
     let (g, phase, locked) = next();
     assert_eq!((g, phase, locked), (worker, "budget", false));
     test.bridge.unload_plugin(id).unwrap();
@@ -3001,6 +3044,64 @@ fn v1_configured_git_location_and_split_lifetime() {
     assert_eq!(init["root"], path.parent().unwrap().to_str().unwrap());
     instance.dispose_with_cleanup(false);
     assert!(instance.is_disposed());
+    let mut previous = instance.generation();
+    for revision in [
+        GitRevision::Branch("topic".repeat(1600)),
+        GitRevision::Tag("tag".repeat(2700)),
+    ] {
+        use crate::steel::source_observation::{observe, Phase};
+        let mut env = crate::test_env::test_env();
+        env.reduced_steel = true;
+        env.plugin_config = instance.env().plugin_config.clone();
+        let RunPluginLocation::Git(git) = &mut env.plugin_config.location else {
+            panic!()
+        };
+        git.revision = Some(revision);
+        let configured = env.plugin_config.location.clone();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let writes = trace.clone();
+        let _watch = observe(&path, move |_, phase| {
+            if let Phase::Ready(runtime) = phase {
+                let writes = writes.clone();
+                runtime.trace_wire(move |send, bytes| {
+                    if send {
+                        writes.lock().unwrap().extend_from_slice(bytes);
+                    }
+                });
+            }
+        });
+        let mut split =
+            crate::steel::SteelPlugin::new("(void)", &path, env, Arc::default()).unwrap();
+        assert_ne!(split.generation(), previous);
+        previous = split.generation();
+        assert_eq!(split.env().plugin_config.location, configured);
+        let bytes = trace.lock().unwrap();
+        let mut rest = bytes.as_slice();
+        for tag in ["SInit", "SMeta", "SRoot"] {
+            assert_eq!(&rest[..4], b"YZC1");
+            assert_eq!(&rest[4..12], &2u64.to_be_bytes());
+            rest = &rest[20..];
+            let part: serde_json::Value = yinz_plugin_protocol::v1::CODEC
+                .read_json(&mut rest)
+                .unwrap();
+            assert!(part.get(tag).is_some());
+            if tag == "SInit" {
+                assert_eq!(part[tag]["generation"], previous);
+                assert_eq!(part[tag]["location_ref"], previous);
+                assert_eq!(part[tag]["role"], "parent");
+            } else if tag == "SRoot" {
+                assert_eq!(
+                    part[tag]["root"]["location"]["Git"]["revision"]["Commit"],
+                    "a".repeat(40)
+                );
+                assert_eq!(part[tag]["root"]["entry"], path.to_str().unwrap());
+            }
+        }
+        assert!(rest.is_empty());
+        drop(bytes);
+        split.dispose_with_cleanup(false);
+        assert!(split.is_disposed());
+    }
 }
 
 #[test]
@@ -3045,14 +3146,118 @@ fn v1_strict_named_publication_and_cleanup() {
 
 #[test]
 fn v1_worker_disposal_at_startup_boundaries() {
-    for native in [true, false] {
+    use crate::steel::source_observation::{observe, Phase};
+    for (native, target) in [
+        (false, "ready"),
+        (true, "ready"),
+        (true, "eval"),
+        (true, "checkpoint"),
+        (true, "bind"),
+    ] {
         let mut test = TestBridge::new();
         let mut ctx=test.context(54,1,r#"(yinz-register-workers (hash "task" (lambda (a b) #f))) (define (load cfg) (error "load stopped"))"#);
         ctx.owned_steel = native;
+        let (arrival, entered) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let gate = Arc::new(Mutex::new(gate));
+        let first = std::sync::OnceLock::new();
+        let watch = observe(&ctx.plugin_config.path, move |g, phase| {
+            if g == *first.get_or_init(|| g) {
+                return;
+            }
+            let arrival = arrival.clone();
+            let gate = gate.clone();
+            let hold = move || {
+                arrival.send(g).unwrap();
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(rv::default_timeout())
+                    .unwrap();
+            };
+            match phase {
+                Phase::Ready(_) if target == "ready" => hold(),
+                Phase::Evaluated(_) if target == "checkpoint" => hold(),
+                Phase::Ready(runtime) if matches!(target, "eval" | "bind") => {
+                    let budgets = std::sync::atomic::AtomicUsize::new(0);
+                    runtime.observe(move |event| {
+                        if matches!(event, yinz_steel::worker::Observation::Budget(..))
+                            && budgets.fetch_add(1, Ordering::Relaxed)
+                                == usize::from(target == "bind")
+                        {
+                            hold();
+                        }
+                        std::time::Instant::now()
+                    });
+                },
+                _ => {},
+            }
+        });
         let held = HeldLoad::start(&test, ctx);
-        let (result, count) = held.finish();
+        let old = entered.recv_timeout(rv::default_timeout()).unwrap();
+        held.release.send(()).unwrap();
+        let r = test.owner().wait(|r| {
+            r.events
+                .iter()
+                .any(|e| matches!(e, rv::Event::Send(_, "worker exit", true)))
+        });
+        let id = r.id("worker:task");
+        assert!(r.joined(id).is_none());
+        assert!(held.done.try_recv().is_err());
+        release.send(()).unwrap();
+        let (result, count) = held.wait();
         assert!(format!("{:#}", result.unwrap_err()).contains("load stopped"));
         assert_eq!(count, 0);
         assert!(test.bridge.all_plugin_ids().is_empty());
+        let report = test.owner().wait(|r| r.joined(id).is_some());
+        assert_eq!(report.joined(id), Some(true));
+        drop(watch);
+        let replacement = test.context(54, 1, "(void)");
+        let (tx, rx) = mpsc::channel();
+        let _watch = observe(&replacement.plugin_config.path, move |g, phase| {
+            if matches!(phase, Phase::Evaluated(_)) {
+                tx.send(g).unwrap();
+            }
+        });
+        test.load(replacement).unwrap();
+        assert_ne!(rx.recv_timeout(rv::default_timeout()).unwrap(), old);
+    }
+
+    // Fail before creating the second or third thread. The loader itself must
+    // cancel and collect all previous starts before reporting the error.
+    for (fail, started) in [
+        ("second", &["first"][..]),
+        ("third", &["first", "second"][..]),
+    ] {
+        let mut test = TestBridge::new();
+        let ctx = test.context(
+            55,
+            1,
+            r#"
+            (define (handler a b) #f)
+            (yinz-register-workers (hash "first" handler "second" handler "third" handler))
+            (set! yinz-worker-names (lambda () '("first" "second" "third")))"#,
+        );
+        let obs = crate::background_worker::tests::Observations::new(&ctx.plugin_config.path);
+        obs.fail_spawn(fail);
+        let error = test.load(ctx).unwrap_err();
+        assert!(format!("{error:#}").contains(&format!("injected spawn failure for {fail}")));
+        assert!(test.bridge.all_plugin_ids().is_empty());
+        let report = test.owner().wait(|r| {
+            r.events
+                .iter()
+                .filter(|e| matches!(e, rv::Event::Joined(..)))
+                .count()
+                >= started.len()
+        });
+        for name in started {
+            assert_eq!(
+                report.joined(report.id(&format!("worker:{name}"))),
+                Some(true)
+            );
+        }
+        assert!(!report
+            .events
+            .iter()
+            .any(|e| matches!(e,rv::Event::Spawn(_,name,_) if name == &format!("worker:{fail}"))));
     }
 }

@@ -486,16 +486,16 @@ impl SteelPlugin {
             }
             Ok(())
         };
-        let launch = if let Some(pin) = &env.worker_image
-            && pin.verified_image()?
-        {
-            yinz_steel::worker::Launch::VerifiedImage(pin.path())
+        let launch = if let Some(image) = env.worker_image.as_ref().and_then(|pin| pin.image()) {
+            yinz_steel::worker::Launch::VerifiedImage(image)
         } else {
             yinz_steel::worker::Launch::Strict(&binary)
         };
         let cancellation = [env.cancel.clone(), client_cancel.clone()];
         #[cfg(test)]
-        let runtime = if env.owned_steel {
+        let runtime = if env.reduced_steel {
+            Runtime::reduced_test(true, host_callback, report)
+        } else if env.owned_steel {
             Runtime::owned_test(&binary, host_callback, report)
         } else if env.steel_fixture.is_some() {
             Runtime::historical_with_stderr(&binary, host_callback, report)
@@ -514,7 +514,13 @@ impl SteelPlugin {
             env.require_capability("workers")?;
         }
         #[cfg(test)]
-        source_observation::report(&source_path, generation, source_observation::Phase::Ready);
+        let mut runtime = runtime;
+        #[cfg(test)]
+        source_observation::report(
+            &source_path,
+            generation,
+            source_observation::Phase::Ready(&mut runtime),
+        );
         let identity = crate::host_bridge::server_identity(&env.server_session)?;
         let initialization = yinz_steel::worker::Initialization {
             plugin: yinz_plugin_protocol::v1::Plugin {
@@ -862,9 +868,17 @@ impl SteelPlugin {
     }
 
     pub fn pipe(&mut self, message: &PipeMessage) -> Result<bool> {
+        self.deliver_pipe(message, None)
+    }
+
+    pub(crate) fn deliver_pipe(
+        &mut self,
+        message: &PipeMessage,
+        access: Option<&crate::pipes::ReplDelivery>,
+    ) -> Result<bool> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Pipe");
-        if let Some(changed) = self.repl_pipe(message)? {
+        if let Some(changed) = self.repl_pipe(message, access)? {
             return Ok(changed);
         }
         self.env().require_capability("pipe")?;

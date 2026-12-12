@@ -11625,6 +11625,10 @@ fn v1_render_assets_distinguish_unchanged_empty_and_tick() {
 }
 
 fn targeted_repl(cached: bool, eval: bool, competitor: &str) {
+    check_repl_owner(cached, eval, competitor, None)
+}
+
+fn check_repl_owner(cached: bool, eval: bool, competitor: &str, broadcast: Option<bool>) {
     let mut test = TestBridge::new();
     let client = probe_client();
     test.connect(&[client]);
@@ -11653,9 +11657,34 @@ fn targeted_repl(cached: bool, eval: bool, competitor: &str) {
             )
             .unwrap();
     };
+    let broadcast_first = |test: &mut TestBridge| {
+        let queued = broadcast?;
+        let gate = (queued && !cached).then(|| test.hold_executor(plugin));
+        let message = PipeMessage::new(
+            PipeSource::Cli("broadcast".into()),
+            "__yinz_repl_eval",
+            &Some("42".into()),
+            &None,
+            false,
+        );
+        test.bridge
+            .pipe_messages(vec![(None, Some(client), message)], shutdown.clone(), None)
+            .unwrap();
+        assert!(!test.bridge.repl_pipe_owners.contains_key(&plugin));
+        if !queued {
+            test.settle(plugin);
+            let output = test.receiver::<ServerInstruction>().try_iter().filter(|(msg, _)| {
+                matches!(msg, ServerInstruction::CliPipeOutput(stream, _) if stream == "broadcast")
+            }).count();
+            assert_eq!(output, 1);
+            assert_eq!(test.pipe_acknowledgements(), ["broadcast"]);
+        }
+        gate
+    };
     if cached {
         test.bridge.loading_plugins.insert((plugin, run));
         test.bridge.cache_plugin_events(plugin);
+        assert!(broadcast_first(&mut test).is_none());
         deliver(&mut test, "A", "ordinary");
         assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
         deliver(&mut test, "B", competitor);
@@ -11666,19 +11695,31 @@ fn targeted_repl(cached: bool, eval: bool, competitor: &str) {
             .unwrap();
     } else {
         test.load(ctx).unwrap();
+        let gate = broadcast_first(&mut test);
         deliver(&mut test, "A", "ordinary");
+        if let Some(gate) = gate {
+            gate.send(()).unwrap();
+        }
         assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
         deliver(&mut test, "B", competitor);
     }
     test.settle(plugin);
     let mut failures = test.pipe_failures();
     failures.sort();
-    assert_eq!(failures, ["A", "B"]);
+    if broadcast == Some(true) {
+        assert_eq!(failures, ["A", "B", "broadcast"]);
+    } else {
+        assert_eq!(failures, ["A", "B"]);
+    }
     assert!(!test.bridge.pending_pipes.has_recipient(plugin));
     let before = wire_ops(&log);
+    assert_eq!(
+        before.iter().filter(|op| op.as_str() == "Eval").count(),
+        usize::from(broadcast == Some(false))
+    );
     assert!(!before
         .iter()
-        .any(|op| matches!(op.as_str(), "Eval" | "Pipe" | "Unload")));
+        .any(|op| matches!(op.as_str(), "Pipe" | "Unload")));
     test.bridge.cli_pipes_disconnected(&["B".into()]);
     assert_eq!(test.bridge.repl_pipe_owners[&plugin], "A");
     deliver(&mut test, "A", "__yinz_repl_eval");
@@ -11707,12 +11748,16 @@ fn targeted_repl(cached: bool, eval: bool, competitor: &str) {
 }
 #[test]
 fn v1_repl_targeted_owner_after_pipe_refusal() {
+    for queued in [false, true] {
+        check_repl_owner(false, true, "__yinz_repl_close", Some(queued));
+    }
     for name in ["__yinz_repl_eval", "__yinz_repl_close"] {
         targeted_repl(false, true, name)
     }
 }
 #[test]
 fn v1_repl_targeted_owner_across_cached_replay() {
+    check_repl_owner(true, true, "__yinz_repl_eval", Some(true));
     for name in ["__yinz_repl_close", "__yinz_repl_eval"] {
         targeted_repl(true, true, name)
     }

@@ -24,12 +24,15 @@ pub fn decode(value: &Value) -> Result<Vec<u8>> {
     Ok(yinz_types::compact_bytes::decode(value)?)
 }
 
+pub(crate) fn reply_kind(command: &Value) -> Option<CommandType> {
+    command
+        .as_str()
+        .or_else(|| command.as_object()?.keys().next().map(String::as_str))
+        .and_then(|name| name.parse().ok())
+}
+
 pub(crate) fn reply(command: &Value, value: &Value) -> Result<SteelVal> {
-    let kind = command
-        .as_object()
-        .and_then(|command| command.keys().next())
-        .and_then(|name| name.parse::<CommandType>().ok());
-    match kind {
+    match reply_kind(command) {
         Some(kind) if has_typed_reply(&kind) => {
             crate::bridge::to_typed(value, |path| is_reply_byte_path(&kind, path))
         },

@@ -563,6 +563,15 @@ impl Host {
     }
 
     fn start_with(source: &str, repl: bool, peer: Option<&SteelPeer>) -> Self {
+        Self::start_mode(source, repl, peer, false)
+    }
+
+    // Standalone display eligibility requires the negotiated compact encoding.
+    fn compatible(source: &str, repl: bool) -> Self {
+        Self::start_mode(source, repl, None, true)
+    }
+
+    fn start_mode(source: &str, repl: bool, peer: Option<&SteelPeer>, native: bool) -> Self {
         install_capture();
         let direct = rv::direct().expect("fresh direct owner");
         direct
@@ -597,6 +606,7 @@ impl Host {
         if let Some(peer) = peer {
             peer.configure(&mut env, &path);
         }
+        env.owned_steel = native;
         let plugin = SteelPlugin::new(source, &path, env, Default::default()).unwrap();
         Self {
             plugin,
@@ -840,7 +850,7 @@ fn load_fixture(a: usize, b: usize, x: usize, ch: &str) -> Host {
 // Load and its initial render request now share a typed operation. Exercise
 // the same limits across two operations by writing during actor entry too.
 fn load_with_prelude(a: usize, b: usize, x: usize, ch: &str, prelude: usize) -> Host {
-    Host::start(
+    Host::compatible(
         &format!(
             r#"(yinz-declare-pane)
 (define runs 0)
@@ -935,7 +945,7 @@ fn steel_load_preserves_grouped_output_limit() {
 
 #[test]
 fn steel_update_preserves_output_limit() {
-    let mut host = Host::start(
+    let mut host = Host::compatible(
         r#"(yinz-declare-pane)
 (define runs 0)
 (define (update event)
@@ -995,7 +1005,7 @@ fn steel_update_preserves_output_limit() {
 #[test]
 fn steel_output_limit_stops_batch() {
     for fit in [true, false] {
-        let host = Host::start(
+        let host = Host::compatible(
             &format!(
                 r#"(yinz-declare-pane)
 (define runs 0)
@@ -1131,7 +1141,7 @@ fn connected_repl_combined_overflow_recovers() {
 
 #[test]
 fn connected_repl_preserves_legacy_replies() {
-    let mut host = Host::start(
+    let mut host = Host::compatible(
         r#"(define runs 0)
 (define (huge) (display (make-string 16777216 (integer->char 0))))
 (define (fail) (error "poll-failed"))
@@ -1434,8 +1444,9 @@ mod worker_frames {
         "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
 
     fn wrapped(callback: &str, body: &str) -> Live {
-        Live::new(&format!(
-            r#"
+        Live::with_transport(
+            &format!(
+                r#"
             (define state "")
             (define gate (yinz-deferred))
             (define (unload) (yinz-log "guest unload"))
@@ -1453,7 +1464,9 @@ mod worker_frames {
               (unless (and (equal? (yinz-worker-name) "task") (not yinz-worker-pending))
                 (error "delegate did not complete"))
               {body}))"#
-        ))
+            ),
+            true,
+        )
     }
 
     fn boundary(callback: &str, over: bool) {
@@ -2237,7 +2250,7 @@ fn connected_repl_stderr_at_poll_error() {
 }
 
 fn description_host(pane: &str, names: &str) -> Host {
-    Host::start(
+    Host::compatible(
         &format!(
             r#"
         (set! yinz-pane-declared? (lambda (cfg) {pane}))
@@ -2566,6 +2579,15 @@ fn actor_call_terminal_publication() {
 #[test]
 fn actor_call_load_entry_writes() {
     let mut host = load_with_prelude(1, 2, 3, r"#\p", 4);
+    assert!(host
+        .plugin
+        .env()
+        .runner
+        .as_ref()
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|cap| cap == yinz_plugin_protocol::v1::NATIVE));
     host.plugin.load(&Default::default(), true).unwrap();
     assert_eq!(host.logs(), ["pppppppxxx", "load log", "arm log"]);
     assert_eq!(host.plugin.render(3, 10).unwrap(), b"2");

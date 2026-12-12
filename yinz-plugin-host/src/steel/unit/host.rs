@@ -14,7 +14,7 @@ mod direct_replies;
 pub(crate) mod source_observation {
     use super::*;
     pub(crate) enum Phase<'a> {
-        Ready,
+        Ready(&'a mut Runtime),
         Evaluated(&'a mut Runtime),
         Released,
     }
@@ -4496,7 +4496,7 @@ fn v1_prepublication_cancellation_and_worker_failure() {
     let cancel = Arc::new(AtomicBool::new(false));
     let tripped = cancel.clone();
     let _watch = source_observation::observe(&path, move |_, phase| {
-        assert!(matches!(phase, source_observation::Phase::Ready));
+        assert!(matches!(phase, source_observation::Phase::Ready(_)));
         tripped.store(true, Ordering::Release);
     });
     let error = SteelPlugin::new("(error \"entered\")", &path, env(), cancel)

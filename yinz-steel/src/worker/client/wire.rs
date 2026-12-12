@@ -91,7 +91,7 @@ impl WorkerRuntime {
             &mut Charges::default(),
             false,
         );
-        if result.is_err() {
+        if !matches!(&result, Ok(outcome) if outcome.result.is_ok()) {
             self.poison()
         }
         Ok(result?.lifecycle(false))
@@ -235,7 +235,9 @@ impl WorkerRuntime {
             &mut Charges::default(),
             false,
         );
-        if !matches!(&outcome,Ok(result) if result.result.is_ok()) {
+        if !matches!(&outcome,Ok(result) if result.result.is_ok())
+            || self.wire.as_ref().is_some_and(v::Session::failed)
+        {
             self.poison()
         }
         Ok(outcome?.map(|_| Vec::new()))
@@ -407,7 +409,8 @@ impl WorkerRuntime {
                         .codec()
                         .encode_json(&v::HostMessage::HostReply(r))?;
                     if !allowed {
-                        let _ = self.send_frame(&frame, deadline);
+                        let (x, mut io) = self.split();
+                        let _ = x.send_forbidden_reply(&mut io, &frame, deadline);
                         bail!("forbidden HostCall")
                     }
                     self.boundary(deadline)?;
@@ -493,7 +496,7 @@ impl Charges {
             layout.encoding == encoding && layout.compact_output == marked,
             "noncanonical native terminal"
         );
-        let terminal = compat::terminal(
+        let mut terminal = compat::terminal(
             state.current(),
             state.is_worker(),
             state.expects_names(),
@@ -501,6 +504,11 @@ impl Charges {
             text,
             logs,
         )?;
+        if state.evaluating_module()
+            && matches!(&terminal.value, Ok(v::Value::Eval(values)) if values.values.is_empty())
+        {
+            terminal.value = Ok(v::Value::Unit);
+        }
         ensure!(
             v::measure(&terminal)? > limits.ports.frame - 13,
             "redundant private result"
@@ -528,6 +536,36 @@ impl Charges {
 
 #[cfg(any(test, feature = "test-support"))]
 impl WorkerRuntime {
+    /// Matched, closed test profile on the retained test-only image.
+    #[doc(hidden)]
+    pub fn reduced_test(
+        native: bool,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("YINZ_STEEL_HISTORY").context("missing test image")?,
+        );
+        let owner = Self::test_owner(&path, "steel_history")?;
+        let mut command = Command::new(path);
+        command.args(["reduced-1", "8192", "2048", "2048", "256"]);
+        let mut runtime = Self::spawn_mode(
+            command,
+            Box::new(host),
+            Reporter::new(Box::new(sink)),
+            true,
+            native,
+            None,
+            compat::Limits::REDUCED,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            transport::Fixture::Normal,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            None,
+        )?;
+        runtime.owner = Some(owner);
+        Ok(runtime)
+    }
+
     /// Verify the retained file and inherited lease independently of the executable name.
     pub fn owned_test(
         binary: &Path,
@@ -535,12 +573,8 @@ impl WorkerRuntime {
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         let owner = Self::test_owner(binary, "yinz")?;
-        let mut worker = Self::launch(
-            Launch::VerifiedImage(binary),
-            Default::default(),
-            host,
-            sink,
-        )?;
+        let mut worker =
+            Self::launch_command(Command::new(binary), true, Default::default(), host, sink)?;
         worker.owner = Some(owner);
         Ok(worker)
     }
