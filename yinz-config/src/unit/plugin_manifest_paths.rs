@@ -1602,18 +1602,26 @@ const CASE_PREFIX: &str = "plugin_manifest::path_tests::";
 const FD_CEILING: usize = 2;
 const CALLER_HEADROOM: usize = 8;
 
+fn isolated_child(full_case: &str) -> Option<std::process::Output> {
+    if std::env::var(CENSUS_MARKER).as_deref() == Ok(full_case) {
+        return None;
+    }
+    Some(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", full_case, "--nocapture"])
+            .env(CENSUS_MARKER, full_case)
+            .output()
+            .unwrap(),
+    )
+}
+
 fn isolated(case: &str, test: impl FnOnce(Census)) {
     let full_case = format!("{CASE_PREFIX}{case}");
-    if std::env::var(CENSUS_MARKER).as_deref() == Ok(&full_case) {
+    let Some(output) = isolated_child(&full_case) else {
         test(Census::capped());
         println!("completed descriptor census for {full_case}");
         return;
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &full_case, "--nocapture"])
-        .env(CENSUS_MARKER, &full_case)
-        .output()
-        .unwrap();
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1631,21 +1639,33 @@ type Inventory = BTreeMap<RawFd, Metadata>;
 
 struct Census {
     limit: RawFd,
+    #[cfg(target_os = "linux")]
+    capture: Option<roster::Capture>,
 }
 
 impl Census {
-    fn capped() -> Self {
+    fn limits() -> io::Result<libc::rlimit> {
         let mut limits = MaybeUninit::<libc::rlimit>::uninit();
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) },
-            0
-        );
-        let mut limits = unsafe { limits.assume_init() };
-        limits.rlim_cur = limits.rlim_max.min(64);
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);
-        let census = Self {
-            limit: RawFd::try_from(limits.rlim_cur).unwrap(),
-        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { limits.assume_init() })
+    }
+
+    fn cap(mut limits: libc::rlimit, ceiling: libc::rlim_t) -> io::Result<Self> {
+        limits.rlim_cur = limits.rlim_max.min(ceiling);
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            limit: limits.rlim_cur as RawFd,
+            #[cfg(target_os = "linux")]
+            capture: None,
+        })
+    }
+
+    fn capped() -> Self {
+        let census = Self::cap(Self::limits().unwrap(), 64).unwrap();
         assert!(census.inventory().len() + FD_CEILING + CALLER_HEADROOM < census.limit as usize);
         census
     }
@@ -3119,9 +3139,20 @@ impl<'a> Monitor<'a> {
         if self.peak.get() < extra.len() {
             self.peak.set(extra.len());
             let probes: Vec<_> = (0..CALLER_HEADROOM)
-                .map(|_| File::open(".").unwrap())
+                .map(|_| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(capture) = &self.census.capture {
+                        return open_at(capture.team, c".", SEARCH).expect("live fixture headroom");
+                    }
+                    OwnedFd::from(File::open(".").unwrap())
+                })
                 .collect();
-            assert_eq!(self.census.inventory().len(), live.len() + CALLER_HEADROOM);
+            let with_probes = self.census.inventory();
+            assert_eq!(with_probes.len(), live.len() + CALLER_HEADROOM);
+            #[cfg(target_os = "linux")]
+            if let Some(capture) = &self.census.capture {
+                capture.headroom(&live, &with_probes);
+            }
             drop(probes);
             assert_eq!(self.census.inventory(), live);
         }
@@ -3145,6 +3176,10 @@ impl<'a> Monitor<'a> {
             .count();
         assert_eq!(readable, self.closed.get() + self.dropped.get());
         self.census.restored(&self.baseline, &[]);
+        #[cfg(target_os = "linux")]
+        if let Some(capture) = &self.census.capture {
+            capture.finished(self);
+        }
     }
 
     fn change(&self, site: &Site) -> Option<Change> {
@@ -3266,6 +3301,10 @@ impl Observations for Monitor<'_> {
             } else {
                 native_dispatch(request)
             };
+            #[cfg(target_os = "linux")]
+            if let Some(capture) = &self.census.capture {
+                capture.dispatched(self.events.borrow().len(), current, request, &reply);
+            }
             if matches!(request.call, Call::Scoped(_))
                 && let Err(raw) = reply
                 && super::paths::native::unsupported(raw)
@@ -3635,8 +3674,29 @@ struct Layout {
 
 impl Layout {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        Self::try_new().unwrap()
+    }
+
+    fn try_new() -> Result<Self, (&'static str, io::Error)> {
+        let dir = tempfile::tempdir().map_err(|e| ("tempdir", e))?;
+        match Self::populate(dir.path()) {
+            Ok([repo, tools, nested, unrelated, branch, selected]) => Ok(Self {
+                dir,
+                repo,
+                tools,
+                nested,
+                unrelated,
+                branch,
+                selected,
+            }),
+            Err(error) => {
+                dir.close().expect("clean up incomplete manifest layout");
+                Err(error)
+            },
+        }
+    }
+
+    fn populate(root: &Path) -> Result<[File; 6], (&'static str, io::Error)> {
         for path in [
             "repo/tools/detour",
             "repo/inside",
@@ -3650,7 +3710,7 @@ impl Layout {
             "spare",
             "shared",
         ] {
-            fs::create_dir_all(root.join(path)).unwrap();
+            fs::create_dir_all(root.join(path)).map_err(|e| (path, e))?;
         }
         for path in [
             "repo/tools",
@@ -3662,19 +3722,19 @@ impl Layout {
             "branch/shared",
             "shared",
         ] {
-            File::create(root.join(path).join("plugin.py")).unwrap();
+            File::create(root.join(path).join("plugin.py")).map_err(|e| (path, e))?;
         }
-        let open = |path: &str| File::open(root.join(path)).unwrap();
-        Self {
-            repo: open("repo"),
-            tools: open("repo/tools"),
-            nested: open("repo/team/nested"),
-            unrelated: open("unrelated"),
-            branch: open("branch"),
-            selected: open("branch/tools"),
-            dir,
-        }
+        let open = |path: &'static str| File::open(root.join(path)).map_err(|e| (path, e));
+        Ok([
+            open("repo")?,
+            open("repo/tools")?,
+            open("repo/team/nested")?,
+            open("unrelated")?,
+            open("branch")?,
+            open("branch/tools")?,
+        ])
     }
+
     fn stat(&self, path: &str) -> Metadata {
         path_stat(self.dir.path().join(path))
     }
@@ -6388,3 +6448,25 @@ build_output_case!(build_output_recovery, recovery);
 build_output_case!(build_output_capabilities, capabilities);
 build_output_case!(build_output_cutoffs, cutoffs);
 build_output_case!(build_output_resources, resources);
+
+#[cfg(target_os = "linux")]
+#[path = "plugin_manifest_roster.rs"]
+mod roster;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_native_evidence_roster() {
+    roster::run();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_roster_accounting() {
+    roster::accounting();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_roster_diagnostics() {
+    roster::diagnostics();
+}

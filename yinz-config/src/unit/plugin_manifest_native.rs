@@ -10,12 +10,12 @@ use super::*;
 use NativeAttachment::*;
 
 #[cfg(target_os = "linux")]
-const DUAL: u32 = 0x5101;
+pub(super) const DUAL: u32 = 0x5101;
 #[cfg(target_os = "linux")]
 const ORDINARY: u32 = 0x1101;
 
 #[cfg(target_os = "linux")]
-fn probe(fd: RawFd, name: &CStr, flags: i32, mask: u32) -> Result<libc::statx, i32> {
+pub(super) fn probe(fd: RawFd, name: &CStr, flags: i32, mask: u32) -> Result<libc::statx, i32> {
     let mut st: libc::statx = unsafe { std::mem::zeroed() };
     if unsafe { libc::syscall(libc::SYS_statx, fd, name.as_ptr(), flags, mask, &mut st) } != 0 {
         Err(errno())
@@ -25,7 +25,7 @@ fn probe(fd: RawFd, name: &CStr, flags: i32, mask: u32) -> Result<libc::statx, i
 }
 
 #[cfg(target_os = "linux")]
-fn mount(st: &libc::statx) -> Option<(MountIdKind, u64)> {
+pub(super) fn mount(st: &libc::statx) -> Option<(MountIdKind, u64)> {
     match st.stx_mask & 0x5000 {
         0 => None,
         0x1000 => Some((MountIdKind::Ordinary, st.stx_mnt_id)),
@@ -1297,7 +1297,7 @@ fn check_terminal(run: &Sample, expected: Metadata, observed: Metadata, mixed: b
     }
 }
 
-fn scoped_probe(fd: RawFd, name: &CStr) -> Result<Metadata, i32> {
+pub(super) fn scoped_probe(fd: RawFd, name: &CStr) -> Result<Metadata, i32> {
     #[cfg(target_os = "linux")]
     let result = {
         let how = [SEARCH as u64, 0, 0x0c];

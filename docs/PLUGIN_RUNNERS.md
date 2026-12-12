@@ -1565,6 +1565,79 @@ synthetic changes and unavailable capabilities. A strict pass requires
 the minimum on all three paths. Record any unavailable optional native
 branch for follow-up on a capable host.
 
+#### Linux manifest-path evidence roster
+
+Declare the required cases before running the fixture. In
+`yinz-config/src/unit/plugin_manifest_roster.rs`, give each `Required` entry
+in `REQUIRED` a unique stable ID, operand, observation kind and expected
+outcome. Keep that list independent of the runner and its output. The
+current fixture holds `repo` as root and `repo/team/nested` as base.
+
+| ID | Operand | Kind | Expected outcome |
+|---|---|---|---|
+| `regular-popped` | `../bin/plugin.py` | `Native` | `Confirmed` regular file under `team/bin` |
+| `declared-gap` | `../missing/output` | `Native` | `MissingBuildOutput` for the intermediate name `missing` under live `team` |
+
+Run from the isolated worktree root with a private target, cached locked
+dependencies, current IPC generation, Rust, a linker, `protoc` and nextest.
+Use an ordinary owner with a writable temporary filesystem. Run the
+guarded acceptance check and the ordinary control separately.
+
+```sh
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_native_evidence_roster)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_native_evidence_roster)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+```
+
+Both commands measure the current layout. Search and enumeration must
+recover `team` and `nested`. Held and named statx results must identify the
+same objects with type, inode and comparable mount IDs. The live parent
+needs a usable `NAME_MAX` for both suffix names. The isolated child caps
+the inherited soft `RLIMIT_NOFILE` at 64. After fixture holds, it needs 11
+free slots for three validation descriptors and eight caller descriptors.
+Scoped opens may use the existing ordinary retry only when the
+scoped operation is unsupported (`ENOSYS`, `EOPNOTSUPP` or `EINVAL`).
+
+**Complete.** Require one selected passing test. Read whole lines beginning
+with `YINZ_PATH_ROSTER ` from that invocation. The parent checks child exit
+and decodes the same typed report the child verified before emission.
+Expect a `Preflight` line with `Measured`, exactly one `Case` line per ID
+with `kind` equal to `Native`, `status` equal to `Complete` and `restored`
+true, then `YINZ_PATH_ROSTER "Restored"`. The measurements include filesystem
+magic and device, effective IDs, owners, modes, link counts, statx masks
+and mount kind and ID, lookup and scoped results, name limit, inherited
+soft and hard limits, effective limit and occupied, available, required
+and simultaneously opened slots.
+
+Each dispatch tuple gives its ordinal, stage, side and observation.
+`Initial` and `Closing` each start with a followed whole lookup and cover
+`Original` and `Rooted`. Expect four matching no-follow terminals for the
+regular file. The gap has two whole ENOENT results and four no-follow
+candidate/recheck pairs, with `Candidate` first and `ReplayCandidate` on
+the other walks. Check liveness and four agreeing `NameMax` calls.
+Ordinals increase even when values match or descriptor numbers recur.
+Each case reports the validation peak, spare slots, acquisitions and
+releases, stream transfers and closes. Restoration covers fd-to-object
+identity and flags after each case and the outer inventory after teardown.
+
+**Incomplete or failed.** Reject missing, malformed, unexpected, repeated
+or mismatched records and any validation or cleanup failure. Inspect the
+reported case and operation, correct the fixture or verifier and rerun
+the entire selector. Never combine partial runs, count generic census
+messages or use historical host observations. In-memory controls use
+`Modeled` records against explicitly modeled requirements. Scripted reads,
+forced retries and edited replies cannot fill native slots.
+
+**Unavailable.** An ordinary run may report a measured prerequisite
+failure after clean teardown with zero completed cases. It supplies no
+attestation. Check the operation, observed value or errno and required
+capability. Use an owner and filesystem with the reported access and
+statx support, or free the required descriptor slots, then rerun guarded.
+The guarded check fails on unavailable prerequisites.
+
+`BuildOutput` remains provisional. No runner or build executes here.
+#510 retains opaque descriptor qualification and the full native matrix.
+
 #### Focused build-output checks
 
 Run each guarded case independently. Use a real per-worktree target, current

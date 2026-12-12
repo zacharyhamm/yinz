@@ -96,7 +96,19 @@ pub(super) fn output(base: &File, root: &File, path: &str, parent: &File, gap: &
     let limit = unsafe { libc::fpathconf(fd, libc::_PC_NAME_MAX) };
     assert!(limit > 0);
     let result = validate(base, root, &m);
-    primary(&result, libc::ENOENT);
+    check_output(&result, base, root, path, fd, gap, limit as usize);
+}
+
+pub(super) fn check_output(
+    result: &Validation<'_, '_>,
+    base: &File,
+    root: &File,
+    path: &str,
+    fd: RawFd,
+    gap: &str,
+    limit: usize,
+) {
+    primary(result, libc::ENOENT);
     let Verdict::BuildOutput { proof, .. } = &result.outcome else {
         panic!("{result}")
     };
@@ -105,7 +117,7 @@ pub(super) fn output(base: &File, root: &File, path: &str, parent: &File, gap: &
         panic!("{result}")
     };
     assert_eq!(proof.root, held(root.as_raw_fd()));
-    assert_eq!(proof.name_max, limit as usize);
+    assert_eq!(proof.name_max, limit);
     assert_eq!(absent.repeated_whole.errno, libc::ENOENT);
     for (stage, route, rooted) in [
         (Initial, &absent.initial, &proof.initial),
@@ -436,15 +448,15 @@ pub(super) fn diagnostics(_: &Census) {
     ));
 }
 
-const GAP: &str = "../missing/output";
+pub(super) const GAP: &str = "../missing/output";
 
-struct Trace<'a> {
-    result: Validation<'a, 'a>,
-    events: Vec<Event>,
+pub(super) struct Trace<'a> {
+    pub(super) result: Validation<'a, 'a>,
+    pub(super) events: Vec<Event>,
     peak: usize,
 }
 
-fn trace<'a>(
+pub(super) fn trace<'a>(
     census: &Census,
     t: &'a Layout,
     m: &'a PluginManifest,
@@ -489,7 +501,7 @@ fn trace<'a>(
     }
 }
 
-fn control(trace: &Trace<'_>) {
+pub(super) fn control(trace: &Trace<'_>) {
     let Verdict::BuildOutput { proof, .. } = &trace.result.outcome else {
         panic!("{}", trace.result)
     };
