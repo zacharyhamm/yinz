@@ -246,7 +246,7 @@ impl AttachedExchange {
         op.receive()
     }
 
-    /// Final queued-aware drain, selected by the caller only on EOF or exit.
+    /// Borrow for bounded diagnostic drains on EOF, exit or after retirement.
     pub fn diagnostics(&mut self) -> DiagnosticPipe<'_> {
         DiagnosticPipe {
             stderr: self.exchange.stderr.as_mut().expect("attached stderr"),

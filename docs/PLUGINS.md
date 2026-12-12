@@ -293,6 +293,13 @@ A failed identity remains available for inspection and reload, including after i
 `plugins log TARGET` reports runtime status and labels existing log lines as historical output.
 It distinguishes `not loaded` from a loaded plugin with no log lines. Without an available session, runtime status is unknown.
 
+Steel startup and call failures and worker disposal can leave historical
+`[stderr]` lines under the owning source. Each line includes the Steel path,
+`[generation=N]` and, for named workers, `[worker="NAME"]`. Use the same
+`plugins log TARGET` lookup after a reload or a failed start. The host keeps
+the first 64 KiB of ordinary stderr per process. It escapes lone carriage
+returns and displays invalid or split UTF-8 as `�`.
+
 ## Answer a permission request
 
 All plugin permission requests use a host-owned modal above the current tab, including requests from headless plugins.

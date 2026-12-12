@@ -44,6 +44,10 @@ pub(super) struct Transport {
     received: Vec<u8>,
 }
 impl Transport {
+    pub(super) fn stderr(&mut self) -> &mut ChildStderr {
+        &mut self.errors
+    }
+
     pub(super) fn spawn(mut command: Command) -> Result<(Arc<Process>, Self)> {
         let child = command
             .stdin(Stdio::piped())

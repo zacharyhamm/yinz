@@ -16,8 +16,9 @@ impl Process {
         if !self.0.stopped() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(diagnostics.ordinary());
-        if let Some(cause) = diagnostics.terminal() {
+        let (ordinary, terminal) = diagnostics.admission();
+        let stderr = String::from_utf8_lossy(&ordinary);
+        if let Some(cause) = terminal {
             bail!("{cause}\nstderr: {stderr}");
         }
         if let Some(status) = self.0.reaped_status() {
@@ -67,6 +68,10 @@ fn setup_error(error: SetupError) -> anyhow::Error {
 
 pub(super) struct Transport(pub(super) AttachedExchange);
 impl Transport {
+    pub(super) fn stderr(&mut self) -> &mut ChildStderr {
+        self.0.diagnostics().stderr
+    }
+
     pub(super) fn spawn(command: Command) -> Result<(Arc<Process>, Self)> {
         let exchange =
             FrameExchange::spawn_steel_compatible(command, STEEL_CODEC).map_err(setup_error)?;

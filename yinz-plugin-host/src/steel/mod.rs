@@ -124,6 +124,24 @@ fn log_tag(identity: &str, path: &Path) -> String {
     tag
 }
 
+fn stderr_tag(base: &str, generation: u64, worker: Option<&str>) -> String {
+    let mut tag = format!("{base} [generation={generation}]");
+    if let Some(name) = worker {
+        tag.push_str(" [worker=\"");
+        for c in name.chars() {
+            match c {
+                ']' => tag.push_str("\\u{5d}"),
+                '"' | '\\' => tag.extend(c.escape_default()),
+                c if c.is_control() => tag.extend(c.escape_default()),
+                c => tag.push(c),
+            }
+        }
+        tag.push_str("\"]");
+    }
+    tag.push_str(" [stderr]");
+    tag
+}
+
 fn publish(tag: &str, text: &str) {
     for line in text.lines() {
         log::info!("{tag} {line}");
@@ -285,7 +303,7 @@ impl SteelPlugin {
         env: PluginEnv,
         client_cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
-        Self::with_generation(source, path, env, client_cancel, next_generation()?)
+        Self::with_generation(source, path, env, client_cancel, next_generation()?, None)
     }
 
     fn with_generation(
@@ -294,6 +312,7 @@ impl SteelPlugin {
         mut env: PluginEnv,
         client_cancel: Arc<AtomicBool>,
         generation: u64,
+        worker: Option<&str>,
     ) -> Result<Self> {
         let started = Instant::now();
         if env.cancel.load(Ordering::Acquire) || client_cancel.load(Ordering::Acquire) {
@@ -330,17 +349,37 @@ impl SteelPlugin {
         crate::reply_verifier::register(&env);
         let host: HostEnv = Arc::default();
         let commands = host.clone();
+        let tag = log_tag(&env.log_identity(), &env.plugin_config.path);
+        let stderr = stderr_tag(&tag, generation, worker);
+        #[cfg(test)]
+        let binary = match &env.steel_fixture {
+            Some(path) => path.clone(),
+            None => crate::plugin_authoring::worker::server_executable()?,
+        };
+        #[cfg(not(test))]
         let binary = crate::plugin_authoring::worker::server_executable()?;
         let worker_started = Instant::now();
-        let runtime = Runtime::new(&binary, move |command| {
-            let mut host = commands
-                .lock()
-                .map_err(|_| anyhow!("Steel host lock poisoned"))?;
-            let env = host
-                .as_mut()
-                .context("host commands are unavailable during module initialization")?;
-            dispatch(env, command)
-        });
+        let runtime = Runtime::new_with_stderr(
+            &binary,
+            move |command| {
+                let mut host = commands
+                    .lock()
+                    .map_err(|_| anyhow!("Steel host lock poisoned"))?;
+                let env = host
+                    .as_mut()
+                    .context("host commands are unavailable during module initialization")?;
+                dispatch(env, command)
+            },
+            move |bytes| {
+                let text = String::from_utf8_lossy(bytes);
+                if text.contains('\r') {
+                    publish(&stderr, &text.replace("\r\n", "\n").replace('\r', "\\r"));
+                } else {
+                    publish(&stderr, &text);
+                }
+                Ok(())
+            },
+        );
         log::info!(
             "startup: {} plugin={} client={} generation={generation} phase=worker_ready elapsed={:?} ok={}",
             env.log_identity(), env.plugin_id, env.client_id, worker_started.elapsed(), runtime.is_ok()
@@ -354,7 +393,6 @@ impl SteelPlugin {
             session: Some(identity.server_session),
             incarnation: Some(identity.server_incarnation.to_owned()),
         })?;
-        let tag = log_tag(&env.log_identity(), &env.plugin_config.path);
         publish(&tag, &metadata.output);
         publish(&tag, &metadata.logs);
         metadata.result?;

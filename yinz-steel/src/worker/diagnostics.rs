@@ -1,10 +1,13 @@
 //! Steel's private stderr diagnostic. No stdout frame is possible when
 //! allocation of the frame itself failed.
 use super::MAX_ERRORS;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::borrow::Cow;
 use std::{
     fmt::{self, Write},
     io,
     os::fd::AsRawFd,
+    panic::{catch_unwind, AssertUnwindSafe},
     time::{Duration, Instant},
 };
 
@@ -147,12 +150,64 @@ fn parse(bytes: &[u8]) -> Option<(&'static str, &str)> {
     valid_detail(detail.as_bytes()).then_some((HOST, detail))
 }
 
+type Sink = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
+
+/// Neither a reporter nor its destructor may unwind through worker cleanup.
+#[derive(Default)]
+pub(super) struct Reporter(Option<Sink>);
+
+fn best_effort(f: impl FnOnce()) -> bool {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(()) => true,
+        Err(payload) => {
+            // A user panic payload can itself panic in Drop.
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(secondary);
+            }
+            false
+        },
+    }
+}
+
+impl Reporter {
+    pub(super) fn new(sink: Sink) -> Self {
+        Self(Some(sink))
+    }
+
+    fn close(&mut self) {
+        if let Some(sink) = self.0.take() {
+            best_effort(|| drop(sink));
+        }
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// Late stderr can complete a provisional record or introduce a new terminal.
+// Refused calls must still see the diagnostic as it was before retirement.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Admission {
+    stable: usize,
+    provisional: Vec<u8>,
+    had_terminal: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Diagnostics {
     ordinary: Vec<u8>,
     candidate: Vec<u8>,
     prefix: usize,
     terminal: Option<String>,
+    attempted: usize,
+    reporter: Reporter,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    admission: Option<Admission>,
+    retiring: bool,
+    eof: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +235,112 @@ impl Diagnostics {
         self.terminal.as_deref()
     }
 
+    pub(super) fn new(reporter: Reporter) -> Self {
+        Self {
+            reporter,
+            ..Self::default()
+        }
+    }
+
+    fn stable(&self) -> usize {
+        if self.candidate.is_empty() {
+            self.ordinary.len()
+        } else {
+            self.prefix
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn admission(&self) -> (Cow<'_, [u8]>, Option<&str>) {
+        let Some(saved) = &self.admission else {
+            return (Cow::Borrowed(self.ordinary()), self.terminal());
+        };
+        let mut bytes = Cow::Borrowed(&self.ordinary[..saved.stable]);
+        if !saved.provisional.is_empty() {
+            bytes.to_mut().extend_from_slice(&saved.provisional);
+        }
+        (
+            bytes,
+            if saved.had_terminal {
+                self.terminal()
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(super) fn offer(&mut self) {
+        if !self.retiring {
+            self.report(self.eof);
+        }
+    }
+
+    fn report(&mut self, final_input: bool) {
+        if final_input {
+            self.candidate.clear();
+        }
+        let end = self.stable();
+        if let Some(sink) = &mut self.reporter.0
+            && self.attempted < end
+        {
+            let bytes = &self.ordinary[self.attempted..end];
+            self.attempted = end;
+            if !best_effort(|| drop(sink(bytes))) {
+                self.reporter.close();
+            }
+        }
+        if final_input {
+            self.reporter.close();
+        }
+    }
+
+    pub(super) fn retire(&mut self, pipe: &mut std::process::ChildStderr, last: bool) {
+        if self.reporter.0.is_none() || (!last && self.retiring) {
+            return;
+        }
+        let available = if self.eof { 0 } else { queued(pipe) };
+        self.retire_with(last, available, |buffer| io::Read::read(pipe, buffer));
+    }
+
+    fn retire_with(
+        &mut self,
+        last: bool,
+        available: usize,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) {
+        self.retiring = true;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !last {
+            let stable = self.stable();
+            self.admission = Some(Admission {
+                stable,
+                provisional: self.ordinary[stable..].to_vec(),
+                had_terminal: self.terminal.is_some(),
+            });
+        }
+        if !self.eof {
+            // The initiating fault has already been selected. Keep any progress.
+            let _ = self.drain(Drain::Status, available, |buffer, _| read(buffer));
+        }
+        self.report(last || self.eof);
+    }
+
+    // Only a prefix that can still pass parse may delay publication. Check
+    // even bytes beyond retention, where a mismatch releases the capped overlap.
+    fn accepts(&self, byte: u8) -> bool {
+        let mut at = self.candidate.len();
+        for field in [START, HOST, ERROR] {
+            if let Some(expected) = field.as_bytes().get(at) {
+                return byte == *expected;
+            }
+            at -= field.len();
+        }
+        if self.candidate.last() == Some(&0x1f) {
+            return byte == b'\n';
+        }
+        (at < DETAIL && (b' '..=b'~').contains(&byte)) || (at > 0 && byte == 0x1f)
+    }
+
     fn feed(&mut self, bytes: &[u8]) {
         // Candidates count as ordinary until the complete terminator arrives.
         // RS cannot occur inside a valid record, so it always starts afresh.
@@ -192,6 +353,10 @@ impl Diagnostics {
                 self.ordinary.push(byte);
             }
             if byte != 0x1e && self.candidate.is_empty() {
+                continue;
+            }
+            if !self.accepts(byte) {
+                self.candidate.clear();
                 continue;
             }
             self.candidate.push(byte);
@@ -224,7 +389,10 @@ impl Diagnostics {
             attempts += 1;
             let limit = remaining.min(buffer.len());
             match read(&mut buffer[..limit], &self.ordinary) {
-                Ok(0) => break,
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                },
                 Ok(n) => {
                     self.feed(&buffer[..n]);
                     remaining -= n;

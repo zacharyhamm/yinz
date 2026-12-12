@@ -672,6 +672,8 @@ impl PluginLoader {
             input_pipes_to_block: Arc::new(Mutex::new(HashSet::new())),
             layout_dir: self.layout_dir.clone(),
             user_plugin_dir: self.user_plugin_dir.clone(),
+            #[cfg(test)]
+            steel_fixture: None,
             resolved_source_path: None,
             default_mode: self.default_mode,
             subscriptions: Arc::new(Mutex::new(HashSet::new())),

@@ -24,7 +24,7 @@ use yinz_plugin_protocol::frame::{FrameError, HEADER_LEN};
 use yinz_types::data::PermissionStatus;
 
 use super::{
-    diagnostics::{queued, Diagnostics, Drain},
+    diagnostics::{queued, Diagnostics, Drain, Reporter},
     protocol::{
         self, frame_error, Arm, Encoding, Finished, FinishedError, Load, Logs, Operation, Output,
         Phase, Request, Response, ResultKind, SourceParams, Suffix, STEEL_CODEC,
@@ -293,11 +293,25 @@ impl WorkerRuntime {
         binary: &Path,
         host: impl FnMut(Value) -> Result<Value> + Send + 'static,
     ) -> Result<Self> {
+        Self::start(binary, Box::new(host), Reporter::default())
+    }
+
+    /// Report newly retained ordinary stderr on failure and retirement.
+    pub fn new_with_stderr(
+        binary: &Path,
+        host: impl FnMut(Value) -> Result<Value> + Send + 'static,
+        sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start(binary, Box::new(host), Reporter::new(Box::new(sink)))
+    }
+
+    fn start(binary: &Path, host: Host, reporter: Reporter) -> Result<Self> {
         let mut command = Command::new(binary);
         command.arg(ARG);
-        Self::spawn(
+        Self::spawn_reporting(
             command,
-            Box::new(host),
+            host,
+            reporter,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             transport::Fixture::Normal,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -305,9 +319,20 @@ impl WorkerRuntime {
         )
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn spawn(
         command: Command,
         host: Host,
+        private: transport::Fixture,
+        startup: Option<&mut tests::native_startup::Launch>,
+    ) -> Result<Self> {
+        Self::spawn_reporting(command, host, Reporter::default(), private, startup)
+    }
+
+    fn spawn_reporting(
+        command: Command,
+        host: Host,
+        reporter: Reporter,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         private: transport::Fixture,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] mut startup: Option<
@@ -326,7 +351,7 @@ impl WorkerRuntime {
             failed: false,
             process,
             transport,
-            diagnostics: Diagnostics::default(),
+            diagnostics: Diagnostics::new(reporter),
             host,
             #[cfg(test)]
             probe: None,
@@ -406,10 +431,10 @@ impl WorkerRuntime {
         path: Option<&Path>,
         root: Option<Box<SourceParams>>,
     ) -> Result<Outcome<Vec<String>, EvalError>> {
-        anyhow::ensure!(
-            source.len() <= MAX_SOURCE_BYTES,
-            "Steel source exceeds 8 MiB"
-        );
+        if source.len() > MAX_SOURCE_BYTES {
+            self.diagnostics.offer();
+            bail!("Steel source exceeds 8 MiB");
+        }
         Ok(self
             .request(
                 Operation::Eval {
@@ -550,9 +575,10 @@ impl WorkerRuntime {
         poll: bool,
     ) -> Result<Outcome<Output, EvalError>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.process
-            .admit(&self.diagnostics)
-            .inspect_err(|_| self.failed = true)?;
+        self.process.admit(&self.diagnostics).inspect_err(|_| {
+            self.failed = true;
+            self.diagnostics.offer();
+        })?;
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
         let kind = operation.kind();
         let mut charges = self.group.unwrap_or_default();
@@ -569,6 +595,7 @@ impl WorkerRuntime {
         };
         let frame = self
             .stage(&request)
+            .inspect_err(|_| self.diagnostics.offer())
             .map_err(|error| frame_error(error, Phase::ParentRequest))?;
         drop(request);
         match self.exchange(frame, deadline, kind, &mut charges) {
@@ -576,11 +603,15 @@ impl WorkerRuntime {
                 if let Some(group) = &mut self.group {
                     *group = charges;
                 }
+                if result.result.is_err() {
+                    self.diagnostics.offer();
+                }
                 Ok(result)
             },
             Err(error) => {
                 self.failed = true;
                 self.process.terminate();
+                self.diagnostics.retire(self.transport.stderr(), false);
                 Err(error)
             },
         }
@@ -611,7 +642,7 @@ impl WorkerRuntime {
             let response = self.receive(deadline)?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             if let Some(w) = self.probe.as_mut().and_then(|p| p.watch.as_mut()) {
-                w.dispatch(&response);
+                w.dispatch(&response, self.diagnostics.ordinary());
             }
             match response {
                 Response::Finished(finished) => return charges.finish(kind, None, finished),
@@ -782,6 +813,7 @@ impl Drop for WorkerRuntime {
             guard.mark(Cause::Drop);
         }
         self.process.terminate();
+        self.diagnostics.retire(self.transport.stderr(), true);
     }
 }
 

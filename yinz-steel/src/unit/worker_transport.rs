@@ -1057,6 +1057,9 @@ fn worker_unix_transport_surface() {
     let _: fn(&UnixProcess) -> u32 = UnixProcess::pid;
     type HostCallback = fn(Value) -> Result<Value>;
     let _: fn(&Path, HostCallback) -> Result<Runtime> = Runtime::new;
+    type StderrCallback = fn(&[u8]) -> std::io::Result<()>;
+    let _: fn(&Path, HostCallback, StderrCallback) -> Result<Runtime> = Runtime::new_with_stderr;
+    let _: fn(&mut Transport) -> &mut ChildStderr = Transport::stderr;
     let _: fn(&Runtime) -> InterruptHandle = Runtime::interruption_handle;
     let _: fn(&mut Runtime, &str) -> Result<Outcome<Vec<String>>> = Runtime::eval;
     type EvalWithPath = fn(&mut Runtime, &str, Option<&Path>) -> Result<Outcome<Vec<String>>>;

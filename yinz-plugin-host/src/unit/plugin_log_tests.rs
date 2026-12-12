@@ -559,6 +559,10 @@ struct Host {
 
 impl Host {
     fn start(source: &str, repl: bool) -> Self {
+        Self::start_with(source, repl, None)
+    }
+
+    fn start_with(source: &str, repl: bool, peer: Option<&SteelPeer>) -> Self {
         install_capture();
         let direct = rv::direct().expect("fresh direct owner");
         direct
@@ -590,6 +594,9 @@ impl Host {
         let (tx, server) = channels::unbounded();
         env.senders.to_server = Some(SenderWithContext::new(tx));
         env.senders.session.register_attachment(env.client_id);
+        if let Some(peer) = peer {
+            peer.configure(&mut env, &path);
+        }
         let plugin = SteelPlugin::new(source, &path, env, Default::default()).unwrap();
         Self {
             plugin,
@@ -1591,4 +1598,564 @@ mod worker_frames {
             w.finish(false);
         }
     }
+}
+
+use crate::plugin_map::PluginEnv;
+use std::{
+    fs,
+    os::unix::net::UnixDatagram,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+// The direct child records milestones outside the protocol pipes. Every
+// receipt precedes the response it authorizes. No parent-side reader thread.
+const STEEL_PEER: &str = r#"
+import os,signal
+signal.signal(signal.SIGALRM,signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGALRM})
+signal.alarm(40)
+import json,socket
+os.chdir(os.path.dirname(__file__))
+control=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+control.bind("exit")
+with open("child","w") as f:
+    json.dump([os.getppid(),os.getpid(),os.getpgrp()],f)
+mode,entry,location,name=json.load(open("case"))
+def receipt(phase):
+    with open("phases","a") as f:
+        print(phase,file=f)
+def stderr(phase,data):
+    assert os.write(2,data)==len(data)
+    receipt(phase)
+def send(body):
+    assert len(body)<508
+    assert os.write(1,len(body).to_bytes(4,"big")+body)==len(body)+4
+def finish(value,output="",logs="",error=False):
+    result={"Err" if error else "Ok":value}
+    send(json.dumps({"Finished":dict(result=result,output=output,logs=logs)}).encode())
+def read(n):
+    assert 0<n<=65536
+    data=b""
+    while len(data)<n:
+        chunk=os.read(0,n-len(data))
+        assert chunk
+        data+=chunk
+    return data
+def request(group,op):
+    req=json.loads(read(int.from_bytes(read(4),"big")))
+    assert list(req)==[group] and list(req[group])==[op], req
+    return req[group][op]
+def hold():
+    assert control.recv(1)==b"x"
+    os._exit(25)
+def fail(phase):
+    stderr(phase,phase.encode()+b"-fd2\r\n\nbad\xff\rend")
+    send(b"{")
+    hold()
+def enter():
+    method,args=request("Call","Invoke")
+    assert method=="yinz-async-enter" and len(args)==1
+    finish({"Value":None})
+def update():
+    enter()
+    request("Next","Update")
+if mode in ("before","named-before"):
+    fail(mode)
+finish("Ready")
+assert isinstance(request("Call","Metadata"),dict)
+finish("Unit")
+ev=request("Call","Eval")
+assert ev==dict(source="module",path=entry,root=dict(entry=entry,repository_root=None,location=location)),ev
+receipt("rooted")
+if mode=="old":
+    stderr("old",b"old-fd2\n")
+finish({"Eval":[]})
+if mode=="old":
+    hold()
+if mode=="named-bind":
+    assert request("Call","Invoke")==["yinz-worker-bind",[name]]
+    fail(mode)
+if mode=="repl":
+    for source in ("first","second"):
+        enter()
+        assert request("Next","Eval")==dict(source=source,path=None,root=None)
+        first=source=="first"
+        finish({"Eval":["eval-value" if first else "quiet"]},"eval-display/" if first else "","eval-log\n" if first else "")
+        assert json.loads(read(int.from_bytes(read(4),"big")))=={"Poll":"Tick"}
+        if first:
+            stderr("poll",b"repl-fd2\n")
+            finish("poll-error","poll-display","poll-log\n",True)
+        else:
+            receipt("reuse")
+            finish({"Lifecycle":{"render_requested":False,"loaded":False}})
+    hold()
+update()
+if mode=="exit":
+    stderr("exit",b"exit-fd2")
+    os._exit(23)
+if mode=="terminal":
+    stderr("terminal",b"term-\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\nfd2")
+    hold()
+assert mode=="after"
+stderr("guest",b"guest-fd2\n")
+finish("guest-error","guest-display","guest-log\n",True)
+enter()
+assert request("Next","Render")==[3,10]
+receipt("render")
+finish({"Rld0":"visible"},"","render-log\n")
+update()
+fail(mode)
+"#;
+
+const WORKER_NAME: &str = "n]é\"\\\n\t";
+const WORKER_LABEL: &str = r#" [worker="n\u{5d}é\"\\\n\t"]"#;
+const CASE_LIMIT: Duration = Duration::from_secs(20);
+
+struct SteelPeer {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    mode: &'static str,
+    started: Instant,
+    worker: Option<rv::Witness>,
+}
+
+impl SteelPeer {
+    fn new(mode: &'static str) -> Self {
+        install_capture();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("main.scm"), "module").unwrap();
+        fs::write(root.join("peer.py"), STEEL_PEER).unwrap();
+        yinz_test_support::write_warm_script(&root.join("peer"), r#"exec python3 -I -S "$0.py""#);
+        Self {
+            _dir: dir,
+            root,
+            mode,
+            started: Instant::now(),
+            worker: None,
+        }
+    }
+
+    fn configure(&self, env: &mut PluginEnv, entry: &Path) {
+        env.steel_fixture = Some(self.root.join("peer"));
+        let case = json!([self.mode, entry, env.plugin_config.location, WORKER_NAME]);
+        fs::write(self.root.join("case"), case.to_string()).unwrap();
+    }
+
+    fn env(&self) -> PluginEnv {
+        let mut env = test_env();
+        let path = self.root.join("main.scm");
+        env.plugin_cwd = self.root.clone();
+        env.resolved_source_path = Some(path.clone());
+        env.plugin_config.path = self.root.join("configured\npath.scm");
+        env.plugin_config.location = RunPluginLocation::Git(GitPlugin {
+            repo: format!("https://example.com/{}.git", self.mode),
+            entrypoint: "main.scm".into(),
+            revision: None,
+        });
+        env.senders.session.register_attachment(env.client_id);
+        env
+    }
+
+    fn start(&self) -> anyhow::Result<SteelPlugin> {
+        let mut env = self.env();
+        self.configure(&mut env, &self.root.join("main.scm"));
+        SteelPlugin::new(
+            "module",
+            &self.root.join("main.scm"),
+            env,
+            Default::default(),
+        )
+    }
+
+    fn child(&self) -> Option<i32> {
+        let [parent, pid, group]: [i32; 3] =
+            serde_json::from_slice(&fs::read(self.root.join("child")).ok()?).ok()?;
+        (pid > 1 && parent == std::process::id() as i32 && group == pid).then_some(pid)
+    }
+
+    fn phases(&self, expected: &[&str]) -> i32 {
+        assert!(self.started.elapsed() < CASE_LIMIT);
+        let pid = self.child().expect("direct peer and process group");
+        let phases = fs::read_to_string(self.root.join("phases")).unwrap();
+        assert_eq!(phases.lines().collect::<Vec<_>>(), expected);
+        pid
+    }
+
+    fn live(&self, phases: &[&str]) -> i32 {
+        let pid = self.phases(phases);
+        assert_eq!(peek_child(pid), Ok(true));
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        pid
+    }
+
+    fn reaped(&self, phases: &[&str]) {
+        assert_eq!(peek_child(self.phases(phases)), Err(libc::ECHILD));
+    }
+
+    fn tag(&self) -> String {
+        let env = self.env();
+        let marker = crate::plugin_authoring::LogIdentity::new(
+            &env.plugin_config.location,
+            &self.root.join("main.scm"),
+            &self.root,
+        )
+        .marker();
+        format!(
+            "{marker} [steel:{}/configured\\npath.scm]",
+            self.root.display()
+        )
+    }
+
+    fn check(&self, generation: u64, named: bool, payloads: &[&str]) {
+        let name = if named { WORKER_LABEL } else { "" };
+        let tag = self.tag();
+        let expected: Vec<_> = payloads
+            .iter()
+            .map(|line| format!("{tag} [generation={generation}]{name} [stderr] {line}"))
+            .collect();
+        let env = self.env();
+        env.plugin_aliases.lock().unwrap().aliases.insert(
+            "current".into(),
+            RunPlugin {
+                location: env.plugin_config.location.clone(),
+                ..Default::default()
+            },
+        );
+        let RunPluginLocation::Git(repo) = &env.plugin_config.location else {
+            unreachable!()
+        };
+        let records = capture().0.get();
+        let actual: Vec<_> = records
+            .iter()
+            .filter(|line| line.starts_with(&tag) && line.contains(" [stderr] "))
+            .collect();
+        assert_eq!(actual, expected.iter().collect::<Vec<_>>(), "{records:?}");
+        let file = self.root.join("log");
+        fs::write(&file, records.join("\n")).unwrap();
+        for target in ["current", "./main.scm", &repo.descriptor()] {
+            let logs = plugin_log_lines(&env, target, 100, &file).unwrap();
+            assert_eq!(
+                logs.lines()
+                    .filter(|line| line.contains(" [stderr] "))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{target}"
+            );
+        }
+        for decoy in ["./other/main.scm", "./configured\npath.scm"] {
+            assert!(plugin_log_lines(&env, decoy, 100, &file)
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+// Ok(true) means still running. Leave every status for the process owner.
+fn peek_child(pid: i32) -> Result<bool, i32> {
+    for _ in 0..8 {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0
+        {
+            return Ok(info.si_signo == 0);
+        }
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap();
+        if e != libc::EINTR {
+            return Err(e);
+        }
+    }
+    Err(libc::EINTR)
+}
+
+impl Drop for SteelPeer {
+    fn drop(&mut self) {
+        // Declared before the owner. Never race a timed-out named worker.
+        if let Some(witness) = &self.worker {
+            let report = witness.snapshot();
+            if !report.events.iter().any(|e| matches!(e, rv::Event::Spawn(id,role,_) if role.starts_with("worker:") && report.joined(*id).is_some())) {
+                return;
+            }
+        }
+        let Some(pid) = self.child() else { return };
+        if peek_child(pid).is_err() {
+            return;
+        }
+        if let Ok(socket) = UnixDatagram::unbound() {
+            let _ = socket.set_nonblocking(true);
+            let _ = socket.send_to(b"x", self.root.join("exit"));
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            let n = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            if n == pid
+                || (n < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if !std::thread::panicking() {
+            panic!("required fixture rescue for {pid}");
+        }
+    }
+}
+
+fn decode_failure(error: anyhow::Error) {
+    assert_eq!(
+        error.to_string(),
+        "decode Steel worker response",
+        "{error:#}"
+    );
+    assert_eq!(error.chain().count(), 2);
+    let cause = error.downcast_ref::<serde_json::Error>().unwrap();
+    assert!(cause.is_eof());
+    assert_eq!((cause.line(), cause.column()), (1, 1));
+}
+
+fn stderr_records() -> Vec<String> {
+    capture()
+        .0
+        .get()
+        .into_iter()
+        .filter(|s| s.contains(" [stderr] "))
+        .collect()
+}
+
+#[test]
+fn steel_stderr_before_ready() {
+    let peer = SteelPeer::new("before");
+    let count = crate::steel::runtime_count();
+    decode_failure(peer.start().err().unwrap());
+    assert_eq!(crate::steel::runtime_count(), count);
+    peer.reaped(&["before"]);
+    let records = capture().0.get();
+    let ready = records
+        .iter()
+        .find(|s| s.contains("phase=worker_ready") && s.ends_with("ok=false"))
+        .unwrap();
+    let generation = ready
+        .split_once("generation=")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    peer.check(generation, false, &["before-fd2", "", "bad�\\rend"]);
+    assert_eq!(stderr_records().len(), 3);
+}
+
+#[test]
+fn steel_stderr_after_ready() {
+    let old = SteelPeer::new("old");
+    let peer = SteelPeer::new("after");
+    let mut first = old.start().unwrap();
+    let mut plugin = peer.start().unwrap();
+    assert_eq!(first.env().plugin_id, plugin.env().plugin_id);
+    let generation = plugin.generation();
+    assert_ne!(first.generation(), generation);
+    assert!(stderr_records().is_empty());
+    first.dispose_with_cleanup(false);
+    old.reaped(&["rooted", "old"]);
+    old.check(first.generation(), false, &["old-fd2"]);
+    let event = Event::CustomMessage("input".into(), "".into());
+    let err = plugin.update(&event).unwrap_err();
+    assert_eq!(err.to_string(), "guest-error");
+    let pid = peer.live(&["rooted", "guest"]);
+    peer.check(generation, false, &["guest-fd2"]);
+    assert_eq!(plugin.render(3, 10).unwrap(), b"visible");
+    assert_eq!(peer.live(&["rooted", "guest", "render"]), pid);
+    assert_eq!(plugin.generation(), generation);
+    let base = peer.tag() + " ";
+    let lines: Vec<_> = capture()
+        .0
+        .get()
+        .into_iter()
+        .filter_map(|s| s.strip_prefix(&base).map(str::to_owned))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            format!("[generation={generation}] [stderr] guest-fd2"),
+            "guest-display".into(),
+            "guest-log".into(),
+            "render-log".into()
+        ]
+    );
+    decode_failure(plugin.update(&event).unwrap_err());
+    peer.reaped(&["rooted", "guest", "render", "after"]);
+    let expected = ["guest-fd2", "after-fd2", "", "bad�\\rend"];
+    peer.check(generation, false, &expected);
+    assert!(plugin.update(&event).is_err());
+    plugin.dispose_with_cleanup(false);
+    peer.check(generation, false, &expected);
+    assert_eq!(stderr_records().len(), 5);
+}
+
+#[test]
+fn named_worker_stderr_source() {
+    let mut generations = vec![];
+    for mode in ["named-before", "named-bind"] {
+        let mut peer = SteelPeer::new(mode);
+        let mut task = Task::new();
+        task.owner.deadline = peer.started + CASE_LIMIT;
+        let witness = task.owner.witness.clone();
+        peer.worker = Some(witness.clone());
+        let workers = &task.workers;
+        let mut env = peer.env();
+        peer.configure(&mut env, &peer.root.join("main.scm"));
+        env.workers = Some(workers.clone());
+        let identity = env.log_identity();
+        let scope = task.owner.scope();
+        workers
+            .spawn(
+                WORKER_NAME.into(),
+                "module",
+                &peer.root.join("main.scm"),
+                env,
+                None,
+            )
+            .unwrap();
+        drop(scope);
+        let ids = workers.generations().unwrap();
+        assert_eq!(ids.len(), 1);
+        let generation = ids[0];
+        assert_ne!(generation, workers.parent_generation);
+        assert!(!generations.contains(&generation));
+        generations.push(generation);
+        let sentinel = format!("{mode}-fd2");
+        let error = format!("{identity} \t failed: decode Steel worker response: EOF while parsing a value at line 1 column 1");
+        let line = format!(
+            "{} [generation={generation}]{WORKER_LABEL} [stderr] {sentinel}",
+            peer.tag()
+        );
+        capture().0.wait_until_described(
+            "worker decode failure and stderr",
+            Duration::from_secs(10),
+            |lines| {
+                (lines.contains(&line)
+                    && lines.iter().any(|s| {
+                        s.contains(&identity) && s.contains("decode Steel worker response")
+                    }))
+                .then_some(())
+            },
+            |lines| format!("{lines:#?}"),
+        );
+        assert!(
+            capture().0.get().contains(&error),
+            "{:?}",
+            capture().0.get()
+        );
+        peer.check(generation, true, &[&sentinel, "", "bad�\\rend"]);
+        drop(task);
+        let report = witness.snapshot();
+        report.clean();
+        assert_eq!(
+            report.joined(report.id(&format!("worker:{WORKER_NAME}"))),
+            Some(true)
+        );
+        peer.reaped(if mode == "named-before" {
+            &["named-before"]
+        } else {
+            &["rooted", "named-bind"]
+        });
+        peer.check(generation, true, &[&sentinel, "", "bad�\\rend"]);
+    }
+    assert_eq!(stderr_records().len(), 6);
+}
+
+#[test]
+fn steel_stderr_exit_and_terminal() {
+    for mode in ["exit", "terminal"] {
+        let peer = SteelPeer::new(mode);
+        let mut plugin = peer.start().unwrap();
+        let error = plugin
+            .update(&Event::CustomMessage("input".into(), "".into()))
+            .unwrap_err();
+        let stderr = if mode == "exit" {
+            assert!(
+                matches!(
+                    error.to_string().as_str(),
+                    "Steel worker exited: exit-fd2"
+                        | "Steel worker exited with exit status: 23: exit-fd2"
+                ),
+                "{error:#}"
+            );
+            "exit-fd2"
+        } else {
+            assert_eq!(error.to_string(),"Steel worker CallbackRequest HostCall: serialize Steel worker frame: reserve frame encoding buffer (EncodeReserve): TryReserveError: first\nstderr: term-fd2");
+            "term-fd2"
+        };
+        peer.reaped(&["rooted", mode]);
+        peer.check(plugin.generation(), false, &[stderr]);
+        plugin.dispose_with_cleanup(false);
+        peer.check(plugin.generation(), false, &[stderr]);
+    }
+    assert_eq!(stderr_records().len(), 2);
+}
+
+#[test]
+fn connected_repl_stderr_at_poll_error() {
+    let peer = SteelPeer::new("repl");
+    let mut host = Host::start_with("module", true, Some(&peer));
+    let generation = host.plugin.generation();
+    assert_eq!(
+        host.eval("first"),
+        json!({"values":["eval-value"],"output":"eval-display/poll-display","error":"poll-error"})
+    );
+    let pid = peer.live(&["rooted", "poll"]);
+    let stderr = format!("{}[generation={generation}] [stderr] repl-fd2", host.tag);
+    let lines = capture().0.get();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|s| s.starts_with(&host.tag))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            stderr.clone(),
+            format!("{}eval-log", host.tag),
+            format!("{}poll-log", host.tag)
+        ]
+    );
+    assert!(!lines.iter().any(|s| s.contains("-display")));
+    let file = host.dir.path().join("log");
+    fs::write(&file, lines.join("\n")).unwrap();
+    let logs = plugin_log_lines(host.plugin.env(), "yinz:repl", 100, &file).unwrap();
+    assert_eq!(
+        logs.lines()
+            .filter(|s| s.contains("repl-fd2"))
+            .collect::<Vec<_>>(),
+        [&stderr]
+    );
+    assert!(
+        !plugin_log_lines(host.plugin.env(), "yinz:other", 100, &file)
+            .unwrap()
+            .contains("repl-fd2")
+    );
+    assert_eq!(host.eval("second"), json!({"values":["quiet"],"output":""}));
+    assert_eq!(host.plugin.generation(), generation);
+    assert_eq!(peer.live(&["rooted", "poll", "reuse"]), pid);
+    host.plugin.dispose_with_cleanup(false);
+    peer.reaped(&["rooted", "poll", "reuse"]);
+    assert_eq!(stderr_records(), [stderr]);
+    assert_eq!(
+        capture()
+            .0
+            .get()
+            .iter()
+            .filter(|s| s.contains("repl-fd2"))
+            .count(),
+        1
+    );
 }

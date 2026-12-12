@@ -108,3 +108,191 @@ fn bounded_drain_errors_and_progress() {
     assert_eq!(d.terminal(), Some(CAUSE));
     assert_eq!(d.ordinary(), &data[..MAX_ERRORS]);
 }
+
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+struct Attempts(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl Attempts {
+    fn scanner(&self) -> Diagnostics {
+        let attempts = self.clone();
+        Diagnostics::new(Reporter::new(Box::new(move |bytes| {
+            attempts.0.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        })))
+    }
+
+    fn take(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[test]
+fn ordinary_publication_cursor_and_bound() {
+    let attempts = Attempts::default();
+    for split in 0..=HOST.len() {
+        let mut d = attempts.scanner();
+        d.offer();
+        d.feed(b"plain");
+        d.feed(&HOST[..split]);
+        d.offer();
+        d.offer();
+        assert_eq!(attempts.take(), [b"plain"]);
+        d.feed(&HOST[split..]);
+        d.feed(LATER);
+        d.feed(b"!!\x1eY");
+        d.offer();
+        assert_eq!(attempts.take(), [b"!!"]);
+        d.retire_with(true, 0, |_| Err(io::ErrorKind::WouldBlock.into()));
+        assert_eq!(attempts.take(), [b"\x1eY"]);
+        assert_eq!(d.terminal(), Some(CAUSE));
+        assert_eq!(d.ordinary(), b"plain!!\x1eY");
+    }
+    for n in [MAX_ERRORS - 1, MAX_ERRORS, MAX_ERRORS + 1] {
+        let mut d = attempts.scanner();
+        let expected = vec![b'a'; n.min(MAX_ERRORS)];
+        d.feed(&vec![b'a'; n]);
+        d.offer();
+        assert_eq!(attempts.take(), std::slice::from_ref(&expected));
+        d.feed(HOST);
+        d.feed(b"!overshoot");
+        d.offer();
+        d.feed(LATER);
+        d.offer();
+        assert_eq!(d.terminal(), Some(CAUSE));
+        assert_eq!(d.ordinary().len(), MAX_ERRORS);
+        assert_eq!(&d.ordinary()[..expected.len()], expected);
+        if n < MAX_ERRORS {
+            assert_eq!(attempts.take(), [b"!"]);
+        } else {
+            assert!(attempts.take().is_empty());
+        }
+    }
+}
+
+#[test]
+fn reserved_prefix_viability() {
+    let attempts = Attempts::default();
+    let fixed = &HOST[..HOST.len() - b"overflow\x1f\n".len()];
+    let mut cases: Vec<_> = (0..fixed.len())
+        .map(|i| (fixed[..i].to_vec(), b'?'))
+        .collect();
+    for bad in [0x1f, 0xff, 0, b'\n'] {
+        cases.push((fixed.to_vec(), bad));
+    }
+    cases.push(([fixed, &[b'!'; 256]].concat(), b'!'));
+    cases.push(([fixed, b"x\x1f"].concat(), b'?'));
+    for (prefix, bad) in cases {
+        for capped in [false, true] {
+            let mut d = attempts.scanner();
+            let mut expected = vec![b'.'; if capped { MAX_ERRORS - prefix.len() } else { 3 }];
+            d.feed(&expected);
+            d.feed(&prefix);
+            d.offer();
+            assert_eq!(attempts.take(), std::slice::from_ref(&expected));
+            d.feed(&[bad]);
+            d.offer();
+            let mut exposed = prefix.clone();
+            if !capped {
+                exposed.push(bad);
+            }
+            expected.extend_from_slice(&exposed);
+            if exposed.is_empty() {
+                assert!(attempts.take().is_empty());
+            } else {
+                assert_eq!(attempts.take(), [exposed]);
+            }
+            d.offer();
+            d.feed(HOST);
+            d.offer();
+            assert!(attempts.take().is_empty());
+            assert_eq!(d.terminal(), Some(CAUSE));
+            assert_eq!(d.ordinary(), expected);
+        }
+    }
+    for detail in ["x".to_string(), "~".repeat(256)] {
+        let record = Record::new(&detail);
+        let bytes = record.bytes();
+        for split in 0..=bytes.len() {
+            for n in [4, MAX_ERRORS - 2] {
+                let mut d = attempts.scanner();
+                let before = vec![b'.'; n];
+                d.feed(&before);
+                d.feed(&bytes[..split]);
+                d.offer();
+                assert_eq!(attempts.take(), [before]);
+                d.feed(&bytes[split..]);
+                d.feed(LATER);
+                d.feed(b"ok");
+                d.offer();
+                assert_eq!(attempts.take(), [b"ok"]);
+                assert_eq!(&d.ordinary()[n..], b"ok");
+                assert!(d.terminal().unwrap().ends_with(&detail));
+            }
+        }
+    }
+    let mut d = attempts.scanner();
+    d.feed(&HOST[..HOST.len() - 1]);
+    d.feed(&HOST[..2]);
+    d.offer();
+    assert_eq!(attempts.take(), [&HOST[..HOST.len() - 1]]);
+    d.retire_with(false, 0, |_| Ok(0));
+    assert_eq!(attempts.take(), [&HOST[..2]]);
+    assert!(d.terminal().is_none());
+}
+
+#[test]
+fn retirement_read_limits_and_faults() {
+    let attempts = Attempts::default();
+    for stop in [
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::BrokenPipe,
+    ] {
+        let mut d = attempts.scanner();
+        let mut bytes = &b"x\x1eY"[..];
+        let mut calls = 0;
+        d.retire_with(false, 0, |buf| {
+            calls += 1;
+            if bytes.is_empty() {
+                return Err(stop.into());
+            }
+            bytes.read(&mut buf[..1])
+        });
+        assert_eq!(
+            calls,
+            if stop == io::ErrorKind::Interrupted {
+                19
+            } else {
+                4
+            }
+        );
+        assert_eq!(attempts.take(), [b"x"]);
+        let mut rest = &HOST[2..];
+        d.retire_with(true, 0, |buf| rest.read(buf));
+        assert_eq!(d.ordinary(), b"x");
+        assert_eq!(d.terminal(), Some(CAUSE));
+        assert!(attempts.take().is_empty());
+    }
+    let mut d = attempts.scanner();
+    d.feed(b"live\x1eY");
+    d.drain(Drain::Live, 0, |_, _| Ok(0)).unwrap();
+    d.offer();
+    assert_eq!(attempts.take(), [b"live\x1eY"]);
+    d.retire_with(true, 0, |_| panic!("read after stderr EOF"));
+    assert!(attempts.take().is_empty());
+
+    for queued in [0, MAX_ERRORS + 123] {
+        let mut d = attempts.scanner();
+        let mut total = 0;
+        d.retire_with(true, queued, |buf| {
+            assert!(buf.len() <= 4096);
+            total += buf.len();
+            buf.fill(b'x');
+            Ok(buf.len())
+        });
+        assert_eq!(total, queued.max(MAX_ERRORS));
+        assert_eq!(attempts.take(), [vec![b'x'; MAX_ERRORS]]);
+    }
+}

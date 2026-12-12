@@ -48,7 +48,8 @@ pub(crate) fn run(
     receiver: Receiver<Message>,
     source_guard: Option<Arc<std::fs::File>>,
 ) -> Result<()> {
-    let mut plugin = SteelPlugin::with_generation(source, path, env, cancel, generation)?;
+    let mut plugin =
+        SteelPlugin::with_generation(source, path, env, cancel, generation, Some(name))?;
     // Finished(Eval) confirms graph loading and the worker now retains its own root.
     drop(source_guard);
     #[cfg(test)]

@@ -343,6 +343,20 @@ through the existing process owner, even if the guest never returns. Only an
 observed exit or stdout EOF adds that evidence to the diagnostic. Cleanup
 does not supply the cause.
 
+The plugin host reports newly retained ordinary bytes on a failed operation
+(including a recoverable guest error) and on retirement, starting before Ready.
+Successful calls defer reporting. Each byte gets one best-effort attempt within
+the same 64 KiB lifetime budget, separate from display and log captures.
+Only a suffix that could still complete a reserved record stays provisional.
+A contradiction, even beyond the cap and without a newline, makes its retained
+bytes eligible immediately. Complete valid records never enter this log.
+
+After a transport failure the owner retires the process before taking a bounded
+nonblocking stderr snapshot with the exit drain limits below. If stderr remains
+open, disposal takes one last snapshot and reports any incomplete suffix.
+Neither late records nor logging failures change the selected error. Idle
+interruptions leave queued bytes for disposal. Refused calls do no extra I/O.
+
 Live drains make at most 16 reads of up to 4096 bytes. Without a record,
 the deadline check still precedes the child status check. After observing
 exit or stdout EOF, the parent drains again without waiting for pipe closure.

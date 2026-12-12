@@ -117,6 +117,10 @@ enum Event {
     Parsed(usize, usize),
     Decode(Vec<u8>),
     Dispatch,
+    Stderr(Vec<u8>),
+    RetainedStderr(Vec<u8>),
+    Release(usize),
+    Attempt(Vec<u8>, bool),
     Callback,
     Returned,
     Live,
@@ -504,6 +508,12 @@ impl Peer {
 
 enum Gate {
     Quiet,
+    Exchange(Vec<u8>, Vec<u8>),
+    Pair(Vec<u8>),
+    Late(Vec<u8>),
+    LateReserve,
+    DiagnosticFault,
+    LateTerminal,
     Prefix(Vec<u8>, Vec<u8>, bool),
     PrefixInterrupt(InterruptHandle),
     Reply(Vec<u8>),
@@ -560,8 +570,13 @@ impl Watch {
     pub(in crate::worker::client) fn decode(&self, payload: &[u8]) {
         self.peer.record(Event::Decode(payload.to_vec()));
     }
-    pub(in crate::worker::client) fn dispatch(&self, response: &Response) {
-        if let Gate::PrefixInterrupt(handle) = &self.gate {
+    pub(in crate::worker::client) fn dispatch(&self, response: &Response, ordinary: &[u8]) {
+        if let Gate::Pair(_) = &self.gate {
+            assert!(matches!(response, Response::Prefix(_)));
+            self.peer.record(Event::RetainedStderr(ordinary.to_vec()));
+        } else if let Gate::Exchange(..) = &self.gate {
+            assert!(matches!(response, Response::Finished(_)));
+        } else if let Gate::PrefixInterrupt(handle) = &self.gate {
             assert!(matches!(response, Response::Prefix(_)));
             handle.interrupt();
         } else if let Gate::Prefix(_, terminal, _) = &self.gate {
@@ -586,6 +601,26 @@ impl Watch {
         if stream == Some(PipeStream::Stdout) && std::mem::take(&mut self.first) {
             self.peer.consumed();
             match &self.gate {
+                Gate::Exchange(stderr, reply) => {
+                    if !stderr.is_empty() {
+                        self.peer.send(b'e', stderr);
+                    }
+                    if !reply.is_empty() {
+                        self.peer.write(reply);
+                    }
+                },
+                Gate::Pair(_) => {
+                    self.peer.send(b'e', MARKER);
+                    self.peer
+                        .write(&legacy_frame(r#"{"Prefix":{"Err":"held"}}"#));
+                },
+                Gate::Late(bytes) => {
+                    self.peer.send(b'e', bytes);
+                    return Err(StreamFault::Header.error());
+                },
+                Gate::LateReserve => self.peer.write(&text("body")[..9]),
+                Gate::DiagnosticFault => self.peer.send(b'e', MARKER),
+                Gate::LateTerminal => self.peer.send(b'e', TERMINAL),
                 Gate::PrefixInterrupt(_) => self
                     .peer
                     .write(&legacy_frame(r#"{"Prefix":{"Err":"interrupted"}}"#)),
@@ -618,6 +653,10 @@ impl Watch {
         cap: usize,
     ) -> Result<(), TryReserveError> {
         self.peer.record(Event::Growth(len, n, cap));
+        if matches!(self.gate, Gate::LateReserve) {
+            self.peer.send(b'e', &[MARKER, TERMINAL].concat());
+            return Err(capacity_overflow());
+        }
         if matches!(self.gate, Gate::Reserve(_)) {
             assert!(!std::mem::replace(&mut self.injected, true));
             return Err(capacity_overflow());
@@ -630,13 +669,26 @@ impl Watch {
         pipe: &mut ChildStderr,
         buf: &mut [u8],
     ) -> io::Result<usize> {
-        let result = if self.now.is_some() && matches!(self.gate, Gate::Expire(_, true)) {
+        let result = if (self.now.is_some() && matches!(self.gate, Gate::Expire(_, true)))
+            || (!self.first && matches!(self.gate, Gate::DiagnosticFault))
+        {
             assert_eq!(site, Drain::Live);
             assert!(!std::mem::replace(&mut self.injected, true));
             Err(io::Error::other(Marker(self.marker.clone())))
         } else {
             pipe.read(buf)
         };
+        if matches!(self.gate, Gate::LateTerminal)
+            && let Ok(n @ 1..) = result
+        {
+            assert_eq!(&buf[..n], TERMINAL);
+            self.peer.send(b'e', &[LATER, MARKER].concat());
+        }
+        if matches!(self.gate, Gate::Pair(_))
+            && let Ok(n @ 1..) = result
+        {
+            self.peer.record(Event::Stderr(buf[..n].to_vec()));
+        }
         self.peer.record(Event::Drain(
             site,
             result.as_ref().copied().map_err(io::Error::kind),
@@ -647,7 +699,17 @@ impl Watch {
         let p = &self.peer;
         match *event {
             Transfer::Send(d) => p.record(Event::Send(d)),
-            Transfer::Receive(d) => p.record(Event::Receive(d)),
+            Transfer::Receive(d) => {
+                p.record(Event::Receive(d));
+                if let Gate::Pair(reply) = &self.gate
+                    && !self.first
+                {
+                    let count = attempts(p).len();
+                    p.record(Event::Release(count));
+                    p.live();
+                    p.write(reply);
+                }
+            },
             Transfer::Write(_, bytes, r) => {
                 if let Ok(n) = r {
                     p.record(Event::Written(bytes[..*n].to_vec()));
@@ -744,6 +806,13 @@ impl Watch {
 }
 
 fn start(fault: Fault) -> (Arc<Peer>, Result<WorkerRuntime>) {
+    start_with(fault, |_| Reporter::default())
+}
+
+fn start_with(
+    fault: Fault,
+    reporter: impl FnOnce(&Arc<Peer>) -> Reporter,
+) -> (Arc<Peer>, Result<WorkerRuntime>) {
     let (cmd, socket, _child) = command();
     let p = Arc::new(Peer {
         socket,
@@ -762,12 +831,13 @@ fn start(fault: Fault) -> (Arc<Peer>, Result<WorkerRuntime>) {
         started: Instant::now(),
     });
     let callbacks = p.clone();
-    let runtime = WorkerRuntime::spawn(
+    let runtime = WorkerRuntime::spawn_reporting(
         cmd,
         Box::new(move |_| {
             callbacks.record(Event::Callback);
             bail!("unexpected callback")
         }),
+        reporter(&p),
         transport::Fixture::Observed(p.clone()),
         None,
     );
@@ -776,13 +846,26 @@ fn start(fault: Fault) -> (Arc<Peer>, Result<WorkerRuntime>) {
 
 fn fixture(fault: Fault, gate: Gate) -> (Arc<Peer>, WorkerRuntime, InterruptHandle) {
     let (p, result) = start(fault);
-    let mut w = result.unwrap();
+    observed(p, result.unwrap(), gate)
+}
+
+fn observed(
+    p: Arc<Peer>,
+    mut w: WorkerRuntime,
+    gate: Gate,
+) -> (Arc<Peer>, WorkerRuntime, InterruptHandle) {
     assert_eq!(w.process_id(), p.pid() as u32);
     assert_eq!(w.transport.0.cursor(), (0, 0, None));
     assert!(w.transport.pending().is_empty() && w.diagnostics.terminal().is_none());
     p.live();
     p.events.lock().unwrap().clear();
     p.armed.store(true, SeqCst);
+    watch(&p, &mut w, gate);
+    let h = w.interruption_handle();
+    (p, w, h)
+}
+
+fn watch(p: &Arc<Peer>, w: &mut WorkerRuntime, gate: Gate) {
     w.probe = Some(Probe {
         watch: Some(Watch {
             peer: p.clone(),
@@ -795,8 +878,6 @@ fn fixture(fault: Fault, gate: Gate) -> (Arc<Peer>, WorkerRuntime, InterruptHand
         }),
         ..Default::default()
     });
-    let h = w.interruption_handle();
-    (p, w, h)
 }
 
 fn operations(p: &Peer) -> Vec<Event> {
@@ -1598,4 +1679,408 @@ fn incomplete_prefix_never_publishes_a_result() {
         Gate::PrefixInterrupt(w.interruption_handle());
     assert!(w.render(1, 1).is_err());
     fatal(&p, w, h);
+}
+
+use crate::worker::MAX_ERRORS;
+
+const TERMINAL: &[u8] =
+    b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError first\x1f\n";
+const LATER: &[u8] =
+    b"\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError later\x1f\n";
+const CAUSE: &str = "Steel worker CallbackRequest HostCall: serialize Steel worker frame: reserve frame encoding buffer (EncodeReserve): TryReserveError: first";
+
+#[derive(Clone, Copy)]
+enum Sink {
+    Record,
+    Error,
+    Panic,
+}
+
+fn reporting(sink: Sink, gate: Gate) -> (Arc<Peer>, WorkerRuntime, InterruptHandle) {
+    let (p, result) = start_with(Fault::None, |peer| {
+        let peer = peer.clone();
+        Reporter::new(Box::new(move |bytes| {
+            peer.record(Event::Attempt(bytes.to_vec(), std::thread::panicking()));
+            match sink {
+                Sink::Record => Ok(()),
+                Sink::Error => Err(io::ErrorKind::BrokenPipe.into()),
+                Sink::Panic => panic!("reporter failure"),
+            }
+        }))
+    });
+    observed(p, result.unwrap(), gate)
+}
+
+fn attempts(p: &Peer) -> Vec<Vec<u8>> {
+    p.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(bytes, _) => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pending_stderr_failing_sink_during_unwind() {
+    for sink in [Sink::Error, Sink::Panic] {
+        let (p, mut w, h) = reporting(sink, Gate::Quiet);
+        p.send(b'e', MARKER);
+        p.live();
+        assert_eq!(queued(w.transport.stderr()), MARKER.len());
+        assert!(w.diagnostics.ordinary().is_empty());
+        assert!(attempts(&p).is_empty());
+        let token = Arc::new(());
+        let original = token.clone();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _owner = w;
+            std::panic::panic_any(original);
+        }))
+        .unwrap_err();
+        assert!(Arc::ptr_eq(
+            &token,
+            panic.downcast_ref::<Arc<()>>().unwrap()
+        ));
+        killed(&p);
+        assert_eq!(attempts(&p), [MARKER]);
+        assert!(p.history().ends_with(&[
+            Event::Reaped(libc::SIGKILL),
+            Event::Attempt(MARKER.to_vec(), true)
+        ]));
+        let before = operations(&p);
+        h.interrupt();
+        drop(h);
+        assert_eq!(operations(&p), before);
+        assert!(p.destroyed.load(SeqCst));
+        assert_eq!(attempts(&p), [MARKER]);
+    }
+}
+
+#[test]
+fn ordinary_stderr_on_exit() {
+    let (p, mut w, h) = reporting(Sink::Record, Gate::Exit);
+    let error = w.render(1, 1).unwrap_err();
+    assert!(
+        matches!(error.to_string().as_str(), STATUS | EOF),
+        "{error}"
+    );
+    p.reaped();
+    assert_eq!(attempts(&p), [MARKER]);
+    refused(&mut w);
+    finish(&p, w, h);
+    assert_eq!(attempts(&p), [MARKER]);
+
+    for interrupt in [false, true] {
+        let (p, mut w, h) = reporting(Sink::Record, Gate::Quiet);
+        let _writers = p.hold();
+        success(&p, &mut w, b"retained");
+        p.send(b'e', MARKER);
+        if interrupt {
+            h.interrupt();
+            killed(&p);
+            refused(&mut w);
+            refused(&mut w);
+            assert_eq!(attempts(&p), [b"retained"]);
+            assert_eq!(queued(w.transport.stderr()), MARKER.len());
+        }
+        drop(w);
+        killed(&p);
+        drop(h);
+        let expected = if interrupt {
+            vec![b"retained".to_vec(), MARKER.to_vec()]
+        } else {
+            vec![[b"retained".as_slice(), MARKER].concat()]
+        };
+        assert_eq!(attempts(&p), expected);
+    }
+}
+
+fn exchange(
+    p: &Arc<Peer>,
+    w: &mut WorkerRuntime,
+    bytes: &[u8],
+    reply: Vec<u8>,
+) -> Result<Outcome<LifecycleResult>> {
+    assert!(bytes.len() <= 512 && reply.len() <= 512);
+    watch(p, w, Gate::Exchange(bytes.to_vec(), reply));
+    w.render(1, 1)
+}
+
+fn reusable(p: &Peer, w: &WorkerRuntime) {
+    assert!(!w.failed && w.diagnostics.terminal().is_none());
+    assert_eq!(w.process_id(), p.pid() as u32);
+    p.live();
+}
+
+fn success(p: &Arc<Peer>, w: &mut WorkerRuntime, bytes: &[u8]) {
+    let out = exchange(p, w, bytes, text("ok")).unwrap();
+    assert_eq!(out.result.unwrap().frame.as_deref(), Some("ok"));
+    assert!(out.output.is_empty() && out.logs.is_empty());
+    reusable(p, w);
+}
+
+fn recoverable(p: &Arc<Peer>, w: &mut WorkerRuntime, bytes: &[u8]) {
+    let reply =
+        legacy_frame(r#"{"Finished":{"result":{"Err":"guest"},"output":"display","logs":"logs"}}"#);
+    let out = exchange(p, w, bytes, reply).unwrap();
+    assert_eq!(out.result.unwrap_err().to_string(), "guest");
+    assert_eq!(out.output, "display");
+    assert_eq!(out.logs, "logs");
+    reusable(p, w);
+}
+
+fn fill(p: &Arc<Peer>, w: &mut WorkerRuntime) -> Vec<u8> {
+    let filler = vec![b'.'; MAX_ERRORS - 2];
+    let mut retained = 0;
+    for bytes in filler.chunks(512) {
+        success(p, w, bytes);
+        retained += bytes.len();
+        assert_eq!(w.diagnostics.ordinary().len(), retained);
+    }
+    assert!(attempts(p).is_empty());
+    filler
+}
+
+#[test]
+fn stderr_across_recoverable_failures() {
+    let (p, mut w, h) = reporting(Sink::Error, Gate::Quiet);
+    success(&p, &mut w, b"early");
+    assert!(attempts(&p).is_empty());
+    recoverable(&p, &mut w, b"-guest");
+    assert_eq!(attempts(&p), [b"early-guest"]);
+    success(&p, &mut w, b"unsent");
+    watch(&p, &mut w, Gate::Quiet);
+    w.probe.as_mut().unwrap().fault = Some(Stage::Call);
+    let e = w.render(1, 1).unwrap_err();
+    assert_reserve(&e, Phase::ParentRequest);
+    assert_eq!(w.probe.as_ref().unwrap().io, PipeActivity::default());
+    reusable(&p, &w);
+    assert_eq!(attempts(&p), [b"early-guest".as_slice(), b"unsent"]);
+    recoverable(&p, &mut w, b"last\x1eY");
+    let mut expected = vec![
+        b"early-guest".to_vec(),
+        b"unsent".to_vec(),
+        b"last".to_vec(),
+    ];
+    assert_eq!(attempts(&p), expected);
+    drop(w);
+    killed(&p);
+    drop(h);
+    expected.push(b"\x1eY".to_vec());
+    assert_eq!(attempts(&p), expected);
+}
+
+#[test]
+fn stderr_impossible_without_lf() {
+    for bytes in [
+        b"\x1eXordinary".to_vec(),
+        [&TERMINAL[..TERMINAL.len() - 2], b"\xff"].concat(),
+    ] {
+        let (p, mut w, h) = reporting(Sink::Record, Gate::Quiet);
+        recoverable(&p, &mut w, &bytes);
+        assert_eq!(attempts(&p), std::slice::from_ref(&bytes));
+        assert_eq!(w.diagnostics.ordinary(), bytes);
+        success(&p, &mut w, b"");
+        recoverable(&p, &mut w, b"");
+        drop(w);
+        killed(&p);
+        drop(h);
+        assert_eq!(attempts(&p), [bytes]);
+    }
+}
+
+#[test]
+fn stderr_mismatch_past_retention() {
+    let (p, mut w, h) = reporting(Sink::Record, Gate::Quiet);
+    let filler = fill(&p, &mut w);
+    recoverable(&p, &mut w, b"\x1eYINZ");
+    assert_eq!(attempts(&p), std::slice::from_ref(&filler));
+    recoverable(&p, &mut w, b"X");
+    let expected = vec![filler, b"\x1eY".to_vec()];
+    assert_eq!(attempts(&p), expected);
+    recoverable(&p, &mut w, b"beyond");
+    assert_eq!(attempts(&p), expected);
+    let error = exchange(&p, &mut w, TERMINAL, vec![]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("{CAUSE}\nstderr: {}", w.diagnostic())
+    );
+    assert_eq!(w.diagnostics.ordinary(), expected.concat());
+    assert_eq!(w.diagnostics.ordinary().len(), MAX_ERRORS);
+    fatal(&p, w, h);
+    assert_eq!(attempts(&p), expected);
+}
+
+#[test]
+fn stderr_split_reserved_across_failures() {
+    for capped in [false, true] {
+        let (p, mut w, h) = reporting(Sink::Record, Gate::Quiet);
+        let ordinary = if capped {
+            fill(&p, &mut w)
+        } else {
+            MARKER.to_vec()
+        };
+        let prefix = if capped { &[][..] } else { MARKER };
+        recoverable(&p, &mut w, &[prefix, &TERMINAL[..5]].concat());
+        assert_eq!(attempts(&p), std::slice::from_ref(&ordinary));
+        recoverable(&p, &mut w, &TERMINAL[5..TERMINAL.len() - 1]);
+        assert_eq!(attempts(&p), std::slice::from_ref(&ordinary));
+        let error = exchange(
+            &p,
+            &mut w,
+            &[b"\n".as_slice(), LATER, b"!"].concat(),
+            vec![],
+        )
+        .unwrap_err();
+        let expected = vec![ordinary, b"!".to_vec()];
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{CAUSE}\nstderr: {}",
+                String::from_utf8_lossy(&expected.concat())
+            )
+        );
+        assert_eq!(attempts(&p), expected);
+        fatal(&p, w, h);
+        assert_eq!(attempts(&p), expected);
+    }
+}
+
+#[test]
+fn stderr_retirement_preserves_fault() {
+    let (p, mut w, h) = reporting(Sink::Error, Gate::DiagnosticFault);
+    let error = w.render(1, 1).unwrap_err();
+    assert_eq!(error.to_string(), "read Steel worker diagnostics");
+    let cause = error.downcast_ref::<io::Error>().unwrap();
+    let marker = cause.get_ref().unwrap().downcast_ref::<Marker>().unwrap();
+    let watch_marker = &w.probe.as_ref().unwrap().watch.as_ref().unwrap().marker;
+    assert!(Arc::ptr_eq(&marker.0, watch_marker));
+    assert_eq!(attempts(&p), [MARKER]);
+    fatal(&p, w, h);
+
+    let (p, mut w, h) = reporting(Sink::Error, Gate::LateTerminal);
+    let error = w.render(1, 1).unwrap_err();
+    assert_eq!(error.to_string(), format!("{CAUSE}\nstderr: "));
+    assert_eq!(w.render(1, 1).unwrap_err().to_string(), error.to_string());
+    assert_eq!(attempts(&p), [MARKER]);
+    fatal(&p, w, h);
+    assert_eq!(attempts(&p), [MARKER]);
+
+    for reserve in [true, false] {
+        let gate = if reserve {
+            Gate::LateReserve
+        } else {
+            Gate::Late([MARKER, TERMINAL].concat())
+        };
+        let (p, mut w, h) = reporting(Sink::Error, gate);
+        let error = w.render(1, 1).unwrap_err();
+        if reserve {
+            assert_reserve(&error, Phase::ParentResponse);
+        } else {
+            StreamFault::Header.assert_cause(&error, "read Steel worker response");
+        }
+        assert_eq!(w.diagnostics.terminal(), Some(CAUSE));
+        assert_eq!(attempts(&p), [MARKER]);
+        let status = ExitStatus::from_raw(libc::SIGKILL);
+        assert_eq!(
+            w.render(1, 1).unwrap_err().to_string(),
+            format!("Steel worker exited with {status}: ")
+        );
+        fatal(&p, w, h);
+        assert_eq!(attempts(&p), [MARKER]);
+    }
+    for complete in [false, true] {
+        let (p, mut w, h) = reporting(Sink::Record, Gate::Quiet);
+        let [_stdout, stderr] = p.hold();
+        let mut writer = std::fs::File::from(stderr);
+        success(&p, &mut w, b"saved\x1eY");
+        watch(&p, &mut w, Gate::Late(b"INZ".to_vec()));
+        let err = w.render(1, 1).unwrap_err();
+        StreamFault::Header.assert_cause(&err, "read Steel worker response");
+        assert_eq!(attempts(&p), [b"saved"]);
+        killed(&p);
+        if complete {
+            writer.write_all(&TERMINAL[5..]).unwrap();
+        }
+        let status = ExitStatus::from_raw(libc::SIGKILL);
+        assert_eq!(
+            w.render(1, 1).unwrap_err().to_string(),
+            format!("Steel worker exited with {status}: saved\x1eY")
+        );
+        finish(&p, w, h);
+        if complete {
+            assert_eq!(attempts(&p), [b"saved"]);
+        } else {
+            assert_eq!(attempts(&p), [b"saved", b"\x1eYINZ"]);
+        }
+    }
+}
+
+#[test]
+fn stderr_waits_for_second_receive() {
+    for second in [
+        r#"{"Finished":{"result":"Prefixed","output":"","logs":""}}"#,
+        "{",
+    ] {
+        let (p, mut w, h) = reporting(Sink::Record, Gate::Pair(legacy_frame(second)));
+        let error = w.render(1, 1).unwrap_err();
+        if second == "{" {
+            assert_eq!(error.to_string(), "decode Steel worker response");
+            let cause = error.downcast_ref::<serde_json::Error>().unwrap();
+            assert!(cause.is_eof());
+            assert_eq!((cause.line(), cause.column()), (1, 1));
+        } else {
+            assert_eq!(error.to_string(), "invalid Steel result framing");
+        }
+        assert!(w.failed);
+        let log = p.history();
+        let d = call_budget(&log);
+        // call_budget checks every pre-write (header and body, including
+        // retries) and the exact call bytes. No send may follow receive.
+        assert_eq!(
+            log.iter()
+                .filter(|e| matches!(e, Event::Deadline(_)))
+                .count(),
+            1
+        );
+        let order: Vec<_> = log
+            .into_iter()
+            .skip_while(|event| !matches!(event, Event::Receive(_)))
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Deadline(_)
+                        | Event::Send(_)
+                        | Event::Receive(_)
+                        | Event::Stderr(_)
+                        | Event::RetainedStderr(_)
+                        | Event::Dispatch
+                        | Event::Release(_)
+                        | Event::Decode(_)
+                        | Event::Callback
+                        | Event::Reaped(_)
+                        | Event::Attempt(..)
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                Event::Receive(d),
+                Event::Stderr(MARKER.to_vec()),
+                Event::Decode(br#"{"Prefix":{"Err":"held"}}"#.to_vec()),
+                Event::RetainedStderr(MARKER.to_vec()),
+                Event::Dispatch,
+                Event::Receive(d),
+                Event::Release(0),
+                Event::Decode(second.as_bytes().to_vec()),
+                Event::Reaped(libc::SIGKILL),
+                Event::Attempt(MARKER.to_vec(), false)
+            ]
+        );
+        fatal(&p, w, h);
+        assert_eq!(attempts(&p), [MARKER]);
+    }
 }
