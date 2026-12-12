@@ -1063,3 +1063,26 @@ fn file_plugins_survive_saved_layouts_with_directory_fallback() {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "manifest_build_output.rs"]
+mod build_output;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_build_output_public_api() {
+    build_output::public_api();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires standalone native Cargo, rustc, linker and clean temporary ancestors"]
+fn manifest_cargo_build_output() {
+    build_output::cargo_output();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_cargo_fixture_cleanup() {
+    build_output::cleanup();
+}

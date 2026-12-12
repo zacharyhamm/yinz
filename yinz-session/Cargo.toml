@@ -24,5 +24,8 @@ tempfile = { workspace = true }
 insta = "1.48"
 hegeltest = "0.29.3"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
 [features]
 attachment-test-support = []

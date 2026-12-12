@@ -1346,7 +1346,7 @@ the original declarations and observations remain available through the API.
 
 #### Missing names and dangling links
 
-A failed whole lookup keeps its native cause in `OriginalError`. For
+By default a failed whole lookup keeps its native cause in `OriginalError`. For
 `ENOENT`, #590 adds separate evidence in `ManifestPathValidation::absence`.
 Discovery still returns the original failure immediately. Validation starts
 from the borrowed manifest directory and walks the unchanged declaration
@@ -1379,8 +1379,77 @@ diagnosis. Only a followed whole lookup can fall back from `statx` to
 
 Both corroborated outcomes retain descriptor-free initial and closing routes
 and the repeated whole observation. All work uses the same allowance and
-descriptor limit. Absence evidence establishes neither containment nor
-permission to create generated outputs (#514). Opaque aliases remain #510.
+descriptor limit. A `Missing` observation alone can describe a path outside
+the root. Only the additional checks below qualify a build output.
+
+#### Provisional launch paths before build
+
+Use `ManifestPathDeclaration::pre_build_launch(source, &manifest)` with
+`validate_manifest_path(declaration, manifest_parent, containment_root)`.
+The lookup starts in the held manifest directory. Supply that descriptor
+again for local containment, or the independently held repository root for
+Git. Only the same manifest's declared build enables this exception for a
+path-based exec command or a configured runner's entrypoint. A slashless
+command remains a lookup. The ordinary constructors, build program and
+agent provider still require existing files for path operands. Discovery
+and admission are unchanged.
+
+Only an initial native whole-path `ENOENT` can yield `BuildOutput`. This
+provisional outcome retains the original error and a descriptor-free
+`ManifestBuildProof`. The declaration retains the source, spelling and
+argv. The two original walks and their exact gap positions remain in
+`absence`. No file was selected. This proves neither writability nor
+permission to create, open or execute anything. Use the same declaration's
+`existing_only()` for fresh strict validation after the build and again
+before launch, even if the first validation returned `Confirmed`.
+
+* Each pass checks the base, root and deepest directory using held identity,
+  attachment and an independent `fstat` of the same object with a positive
+  link count. Counts can change. The last actual root arrival, native parent
+  hops, absolute restarts, search ascent and name recovery follow the regular
+  proof. Both passes check the recovered prefix even if a parent hop cancels
+  an edge. From the held root each pass must reach the same live parent and
+  observe the same raw name absent twice. A link-supplied gap stays
+  `Dangling`. A witnessed departure or self-parent short of the root must
+  also survive closing.
+* The original and rooted cursors each query `fpathconf(_PC_NAME_MAX)` in
+  both passes. All four results must agree on a positive byte limit. A
+  return of -1 with cleared errno means indeterminate. A failed query retains
+  its errno. Neither permits guessing a limit. Assume ordinary descendants
+  on this filesystem and check the first missing name and every remaining
+  name, including the last, against the inclusive limit. Preserve repeated
+  separators and dots. A later `..` cannot be resolved through an absent
+  directory. Continue checking for excessive lengths and otherwise refuse at
+  that hop. The original native lookup determines whole-path length errors.
+  No flattened or absolute spelling is required.
+* On refusal the primary `OriginalError` retains the actual whole-lookup
+  cause. Inspect `absence` and `build_refusal` for the stopping operation,
+  contradiction, insufficient evidence, outside witness or suffix problem.
+  A hidden excessive name reports its byte span, length and limit without
+  a synthetic errno. An outside witness takes precedence over suffix limits.
+  Native `ENOTDIR`, `EACCES`, `ELOOP` and `ENAMETOOLONG` remain native errors.
+
+During recovery, a listing of the exact gap in its corroborated parent is
+incompatible with the negative proof. A positive no-follow stat records
+unexpected presence and the observed metadata. Even a following `ENOENT`
+stops immediately with `ListedThenMissing` at `Recovery/EntryNamedStat`.
+The diagnostic keeps that errno and the original gap position separately
+from the initial whole miss and the child being recovered. A vanished
+unrelated sibling can still be skipped. Listings never establish absence.
+
+All passes share the 65,536 units described above. Each read costs one unit.
+EOF and read failure have no record cost. For a returned name of n bytes,
+including dot entries, scanning and copying each cost `ceil((n+1)/64)`
+units including the terminator. The scan pays before each block and stops
+at the first NUL within the record. Matching and diagnostic storage reserve
+four units per started 64 name bytes before filtering. Each recovered
+spelling copy is charged separately. A stat overlapping an original
+binding or the gap must reserve two units together for the call and first
+comparison, even on failure. With one left neither runs. Further overlaps
+pay individually. The negative walk also pays for declaration processing,
+components, held queries, limit comparisons and the suffix scan. Recovery
+drops the listing stream before opening the matched child. The same three
+extra descriptors suffice through closing. Opaque aliases remain #510.
 
 #### Native attachment checks
 
@@ -1449,6 +1518,56 @@ synthetic changes and unavailable capabilities. A strict pass requires
 the minimum on all three paths. Record any unavailable optional native
 branch for follow-up on a capable host.
 
+#### Focused build-output checks
+
+Run each guarded case independently. Use a real per-worktree target, current
+IPC generation, cached locked dependencies, native Rust tools, a linker,
+`protoc` and nextest. The ignored Cargo check also needs a writable private
+temporary directory outside any workspace with no ancestor Cargo config.
+It uses a fresh Cargo home and a clean offline child environment.
+
+```sh
+(
+    export YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 CARGO_NET_OFFLINE=true
+    for case_name in layouts links parents permissions limits diagnostics conflicts recovery capabilities cutoffs resources closing_loss
+    do
+        cargo --locked --offline x test -- --locked --offline -p yinz-config --lib \
+            -E "test(=plugin_manifest::path_tests::build_output_${case_name})" \
+            --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture || exit "$?"
+    done
+    for case_name in manifest_build_output_public_api manifest_cargo_fixture_cleanup manifest_cargo_build_output
+    do
+        mode=default
+        if [ "$case_name" = manifest_cargo_build_output ]; then mode=only; fi
+        cargo --locked --offline x test -- --locked --offline -p yinz-session --lib \
+            -E "test(=file_plugins::${case_name})" --run-ignored "$mode" \
+            --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture || exit "$?"
+    done
+)
+```
+
+The #514 development run used x86_64 Linux 7.3.6-3-cachyos, uid 1000,
+a btrfs checkout and target, tmpfs fixtures, Rust and Cargo 1.100.0,
+nextest 0.9.148 and protoc 36.2. The locked native build and 37 separately
+selected tests passed, including the 15 cases above, existing strict
+consumer, confirmation, native reader, link and absence regressions,
+Linux attachment and link checks, and both dependency graph checks.
+Linux supplied unique mount IDs and successful scoped opens through closing
+for all three attachment paths. An ordinary-only request returned ordinary
+IDs. Bubblewrap with user namespaces and masked procfs passed for plain,
+linked, dangling and outside paths. Search and enumeration denials were
+effective. The measured limits were 255 name bytes and 4,096 path bytes.
+A short relative gap succeeded with a 4,313-byte absolute spelling refused.
+Both present and missing endpoints worked with a 2,009-byte operand and
+a 3,003-byte link target whose flattened spelling was too long.
+
+The listed-gap contradiction, changes in delivered metadata or limits,
+closing selection loss and forced fallbacks used scripted observations on
+stationary fixtures. The nested gap trace fit exactly in 221 units, or 233
+with forced scoped retries, and peaked at three extra descriptors. The
+listed gap required two units after a 49-unit prefix. Each one-short case
+stopped before dispatch. macOS and APFS were not exercised in this run.
+
 #405 owns manifest selection. #453 owns opening and reading manifest files and
 composing the completed validator. #522 owns named containment and closing
 confirmation, #518 platform attachment evidence, #517 link traversal, #514
@@ -1491,6 +1610,14 @@ permissions "ReadApplicationState"
 name "My plugin"
 version "1.0"
 ```
+
+The standalone offline check built this dependency-free binary three times
+without overriding Cargo's output directory. Before the first build the
+gap was `target` at bytes `[2,8)`. Removing only the binary between checks
+made `my-plugin` at `[17,26)` the gap. Moving only the release directory
+aside made `release` at `[9,16)` the gap. Cargo created
+`target/release/my-plugin` and strict validation confirmed it after each
+build. The fixture never launched the binary.
 
 ## Permissions
 

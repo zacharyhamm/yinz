@@ -26,6 +26,8 @@ enum Edit {
     #[cfg(target_os = "linux")]
     Gap,
     #[cfg(target_os = "linux")]
+    Mixed,
+    #[cfg(target_os = "linux")]
     Open(i32),
 }
 
@@ -38,6 +40,8 @@ struct Control {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 enum ResultAt {
+    NameMax(super::super::ManifestNameLimit),
+    Liveness(Metadata, libc::nlink_t),
     Tuple(Metadata),
     Open(usize, RawFd, Metadata),
     Bytes(Vec<u8>),
@@ -88,6 +92,16 @@ impl Bill {
     // helper, remaining counter or reported total participates in this sum.
     fn units(&self) -> usize {
         let s = &self.site;
+        if s.operation == Op::DeclarationBytes {
+            return 10;
+        }
+        // Ordered recovery uses short jump, nested and team entries.
+        if s.operation == Op::MatchEntry {
+            return 4;
+        }
+        if s.operation == Op::CopyRecoveredSite {
+            return 2;
+        }
         if let Some(len) = self.copied {
             return len.div_ceil(64);
         }
@@ -219,6 +233,9 @@ impl Log {
                 },
                 _ => panic!("{s}"),
             },
+            Call::NameMax | Call::Liveness => {
+                assert_eq!(held(r.fd), s.from.or(s.expected).unwrap())
+            },
             Call::Stat => match s.operation {
                 Op::BaseHeldStat => assert_eq!(r.fd, self.base),
                 Op::RootHeldStat => assert_eq!(r.fd, self.root),
@@ -234,6 +251,8 @@ impl Log {
             #[cfg(target_os = "linux")]
             Ok(Reply::Qualified(fd)) => self.acquire(fd.as_raw_fd(), libc::S_IFREG),
             Ok(Reply::Metadata(m)) => ResultAt::Tuple(*m),
+            Ok(Reply::NameMax(limit)) => ResultAt::NameMax(*limit),
+            Ok(Reply::Liveness(m, n)) => ResultAt::Liveness(*m, *n),
             Ok(Reply::Link(t)) => ResultAt::Bytes(t.as_bytes().to_vec()),
             Err(e) => ResultAt::Error(*e),
             #[cfg(target_os = "macos")]
@@ -498,6 +517,19 @@ fn alter(result: &mut NativeResult, edit: Edit) {
         },
         #[cfg(target_os = "linux")]
         Edit::Open(_) => unreachable!(),
+        #[cfg(target_os = "linux")]
+        Edit::Mixed => {
+            let Ok(Reply::Metadata(m)) = result else {
+                panic!()
+            };
+            let NativeAttachment::Mount { kind, .. } = &mut m.attachment else {
+                panic!()
+            };
+            *kind = match kind {
+                MountIdKind::Unique => MountIdKind::Ordinary,
+                MountIdKind::Ordinary => MountIdKind::Unique,
+            };
+        },
         #[cfg(target_os = "linux")]
         Edit::Gap => {
             let Ok(Reply::Metadata(m)) = result else {
@@ -967,7 +999,22 @@ impl<'a> Fixture<'a> {
         fallback: Option<i32>,
         expected: Option<&Bill>,
     ) -> Sample<'_> {
-        let decl = Declaration::command(Path::new(LABEL), &self.command);
+        self.checked_decl(
+            Declaration::command(Path::new(LABEL), &self.command),
+            limit,
+            change,
+            fallback,
+            expected,
+        )
+    }
+    fn checked_decl<'decl>(
+        &'decl self,
+        decl: Declaration<'decl>,
+        limit: usize,
+        change: Option<(usize, Edit)>,
+        fallback: Option<i32>,
+        expected: Option<&Bill>,
+    ) -> Sample<'decl> {
         let path = cstr(decl.spelling());
         let base = self.base.as_raw_fd();
         let root = self.root.as_raw_fd();
@@ -1042,7 +1089,7 @@ impl<'a> Fixture<'a> {
         assert_eq!(value.declaration.spelling(), decl.spelling());
         assert!(std::ptr::eq(
             value.declaration.args().unwrap(),
-            self.command.args.as_slice()
+            decl.args().unwrap()
         ));
         assert_eq!(value.initial_partial, None);
         if l.bills.first().is_some_and(|b| b.paid) {
@@ -1071,7 +1118,14 @@ impl<'a> Fixture<'a> {
                             | Op::Resume
                             | Op::Replay
                             | Op::Adopt
+                            | Op::DeclarationBytes
+                            | Op::Suffix
                             | Op::Read
+                            | Op::ScanEntry
+                            | Op::CopyEntry
+                            | Op::MatchEntry
+                            | Op::CopyRecovered
+                            | Op::CopyRecoveredSite
                     ),
                     "{b:?}"
                 );
@@ -1652,9 +1706,16 @@ fn jump(conflict: bool, bounds: bool) {
         (bill.owners, bill.units(), bill.compared, s.peak),
         (2, 2, true, 3)
     );
-    assert_eq!(s.bills[i - 1].site.operation, Op::Read);
+    assert_eq!(s.bills[i - 4].site.operation, Op::Read);
+    for (offset, op) in [Op::ScanEntry, Op::CopyEntry, Op::MatchEntry]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(s.bills[i - 3 + offset].site.operation, op);
+        assert_eq!(s.bills[i + 2 + offset].site.operation, op);
+    }
     assert_eq!(s.bills[i + 1].site.operation, Op::Read);
-    assert_eq!(s.bills[i + 2].site.name.as_deref(), Some(c"nested"));
+    assert_eq!(s.bills[i + 5].site.name.as_deref(), Some(c"nested"));
     assert_eq!(
         s.calls(Initial, Recovery, Op::ForwardSearchOpen)[0]
             .site
@@ -2312,6 +2373,7 @@ pub(super) fn strict_child(case: &str, mask: bool) {
         Census::capped();
         assert!(capable(true));
         qualification_case(!mask);
+        super::outputs::linked(&Census::capped());
         negative_control(DANGLING);
         negative_control(SUFFIX);
         other_routes(false, false);
@@ -2355,6 +2417,7 @@ pub(super) fn strict_child(case: &str, mask: bool) {
         "{stdout}\n{stderr}"
     );
     assert!(stderr.contains("closing success") && stderr.contains("multiple resets restored"));
+    assert!(stderr.contains("plain, linked, dangling and outside build outputs restored"));
     for path in [DANGLING, SUFFIX] {
         assert!(stderr.contains(&format!("{path} native absence x2 restored")));
     }
@@ -2393,6 +2456,13 @@ pub(super) fn length() {
             witness_stat(base.as_raw_fd(), Some(&cstr(&flat)), 0),
             Err(libc::ENAMETOOLONG)
         );
+        let gap = path.replace("end", "gap");
+        assert_eq!(
+            witness_stat(base.as_raw_fd(), Some(&cstr(flat.replace("end", "gap"))), 0),
+            Err(libc::ENAMETOOLONG)
+        );
+        super::outputs::output(&base, &base, &gap, &File::open(&dest).unwrap(), "gap");
+        eprintln!("expanded length build gap restored");
         let f = Fixture::new(&base, &base, &path, &[raw.as_bytes()]);
         let s = f.good();
         let r = &s.proof().original;
@@ -2622,6 +2692,11 @@ pub(super) fn completed(case: &str, output: &str) {
         return;
     }
     let require = |marker: &str| assert!(output.contains(marker), "missing {marker} in {output}");
+    if case == "build_output_closing_loss" {
+        require("declared-build loss restored");
+    } else if case.starts_with("build_output_") {
+        require(&format!("{case} restored"));
+    }
     if let Some(test) = case.strip_prefix("ordinary_absence_") {
         let bounds = test == "cutoffs";
         match test {
@@ -2734,6 +2809,8 @@ pub(super) fn completed(case: &str, output: &str) {
             require("Initial fallback ENOENT, dangling restored");
         },
         "ordinary_link_length" => {
+            #[cfg(target_os = "linux")]
+            require("expanded length build gap restored");
             #[cfg(target_os = "linux")]
             require("2009 native success, 5007 flattened ENAMETOOLONG, 3003 bytes retained");
         },
@@ -3124,7 +3201,21 @@ pub(super) fn missing_suffix() {
 
 impl Fixture<'_> {
     fn edited(&self, control: &Sample<'_>, i: usize, edit: Edit) -> Sample<'_> {
-        let result = self.checked(LIMIT, Some((i, edit)), None, Some(&control.bills[i]));
+        self.edited_decl(
+            Declaration::command(Path::new(LABEL), &self.command),
+            control,
+            i,
+            edit,
+        )
+    }
+    fn edited_decl<'a>(
+        &'a self,
+        decl: Declaration<'a>,
+        control: &Sample<'_>,
+        i: usize,
+        edit: Edit,
+    ) -> Sample<'a> {
+        let result = self.checked_decl(decl, LIMIT, Some((i, edit)), None, Some(&control.bills[i]));
         assert_eq!(&result.bills[..i], &control.bills[..i]);
         result.prefix(control, i + 1);
         assert_ne!(result.bills[i].delivered, control.bills[i].delivered);
@@ -3350,10 +3441,35 @@ pub(super) fn unexpected_owner(bounds: bool) {
 pub(super) fn closing_loss(bounds: bool) {
     let tree = NegativeTree::new();
     let f = tree.case(LIVE);
-    let control = f.good();
+    loss(
+        &f,
+        Declaration::command(Path::new(LABEL), &f.command),
+        bounds,
+    );
+}
+
+pub(super) fn prebuild_loss() {
+    let tree = NegativeTree::new();
+    let f = tree.case(LIVE);
+    let mut manifest = super::outputs::manifest(LIVE);
+    manifest.launch = ManifestLaunch::Exec(f.command.clone());
+    let decl = Declaration::pre_build_launch(Path::new(LABEL), &manifest);
+    let ManifestLaunch::Exec(cmd) = &manifest.launch else {
+        panic!()
+    };
+    assert!(std::ptr::eq(decl.args().unwrap(), cmd.args.as_slice()));
+    assert_eq!(decl.spelling(), LIVE);
+    loss(&f, decl, false);
+    eprintln!("declared-build loss restored");
+}
+
+fn loss(f: &Fixture<'_>, decl: Declaration<'_>, bounds: bool) {
+    let control = f.checked_decl(decl, LIMIT, None, None, None);
+    control.verify(f, &control.proof().original, true);
     let i = control.index(|b| b.at(Closing, Original, Op::WholeStat));
     let edit = Edit::Error(libc::ENOENT);
-    let bad = f.edited(&control, i, edit);
+    let bad = f.edited_decl(decl, &control, i, edit);
+    assert!(bad.value.build_refusal.is_none());
     assert_eq!(bad.bills.len(), i + 1);
     let selected = control.value.initial_selection.unwrap();
     assert_eq!(bad.value.initial_selection, Some(selected));
@@ -3399,6 +3515,7 @@ pub(super) fn closing_loss(bounds: bool) {
             .cloned()
             .collect::<Vec<_>>()
     );
+    assert!(!d.scoped.is_empty());
     if bounds {
         f.negative_sweep(&bad, Some((i, edit)));
     }
@@ -3884,4 +4001,92 @@ pub(super) fn absence_views() {
         assert!(view.len() <= 5120 && !view.contains("kept"));
     }
     eprintln!("bounded missing, dangling and uncertainty views restored");
+}
+
+pub(super) fn build_faults() {
+    let tree = NegativeTree::new();
+    let m = super::outputs::manifest(SUFFIX);
+    let decl = Declaration::pre_build_launch(Path::new(LABEL), &m);
+    let f = Fixture::new(&tree.tools, &tree.tools, SUFFIX, &[b"folder"]);
+    let good = f.checked_decl(decl, LIMIT, None, None, None);
+    assert!(matches!(good.value.outcome, Verdict::BuildOutput { .. }));
+    for stage in [Initial, Closing] {
+        let link = good.index(|b| b.at(stage, Original, Op::LinkRecheck));
+        let lost = f.edited_decl(decl, &good, link, Edit::Error(libc::ENOENT));
+        assert_eq!(
+            super::outputs::stopped(&lost.value).repeated_whole,
+            (stage == Closing).then_some(native_miss(NAMED))
+        );
+        assert_eq!(
+            super::outputs::stopped(&lost.value).reason,
+            Stop::LostBinding
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let q = good.index(|b| b.at(stage, Original, Op::QualificationOpen));
+            let unavailable = f.edited_decl(decl, &good, q, Edit::MissError(libc::ENOSYS));
+            let d = super::outputs::stopped(&unavailable.value);
+            assert_eq!(
+                (d.stage, d.operation, d.errno),
+                (stage, Op::QualificationOpen, Some(libc::ENOSYS))
+            );
+            assert_eq!(unavailable.bills.len(), q + 1);
+            let root = good.index(|b| b.at(stage, Rooted, Op::RootHeldStat));
+            for edit in [Edit::Gap, Edit::Mixed, Edit::Attachment] {
+                let bad = f.edited_decl(decl, &good, root, edit);
+                let d = super::outputs::stopped(&bad.value);
+                assert!(matches!(
+                    (edit, d.reason),
+                    (Edit::Gap, Stop::Evidence(EvidenceGap::Partial(_)))
+                        | (Edit::Mixed, Stop::Evidence(EvidenceGap::Incomparable))
+                        | (Edit::Attachment, Stop::Changed)
+                ));
+            }
+            let whole = good.index(|b| b.at(stage, Original, Op::WholeStat));
+            let fallback = f.edited_decl(decl, &good, whole, Edit::MissError(libc::ENOSYS));
+            let Verdict::BuildOutput { original_error, .. } = &fallback.value.outcome else {
+                panic!("{}", fallback.value)
+            };
+            let Some(Absence::Missing(p)) = &fallback.value.absence else {
+                panic!()
+            };
+            assert_eq!(
+                original_error.statx_errno,
+                (stage == Initial).then_some(libc::ENOSYS)
+            );
+            assert_eq!(
+                p.repeated_whole.statx_errno,
+                (stage == Closing).then_some(libc::ENOSYS)
+            );
+            assert_eq!(
+                fallback.bills[whole + 1].native,
+                Some(NativeOperation::Fstatat)
+            );
+            assert_eq!(fallback.bills[whole + 1].raw, Some(MISS));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let root = good.index(|b| {
+                b.at(stage, Rooted, Op::RootHeldStat) && b.native == Some(NativeOperation::Fstatfs)
+            });
+            let bad = f.edited_decl(decl, &good, root, Edit::Error(libc::EIO));
+            assert_eq!(
+                super::outputs::stopped(&bad.value).native,
+                Some(NativeOperation::Fstatfs)
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let m = super::outputs::manifest(LIVE);
+        let decl = Declaration::pre_build_launch(Path::new(LABEL), &m);
+        let f = tree.case(LIVE);
+        let selected = f.checked_decl(decl, LIMIT, None, None, None);
+        let lost = f.edited_decl(decl, &selected, 0, Edit::Error(libc::ENOENT));
+        let d = super::outputs::stopped(&lost.value);
+        assert_eq!(
+            (d.operation, d.reason),
+            (Op::QualificationOpen, Stop::Changed)
+        );
+    }
 }

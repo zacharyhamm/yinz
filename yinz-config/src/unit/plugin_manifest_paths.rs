@@ -105,6 +105,8 @@ fn open_at(fd: RawFd, name: &CStr, flags: i32) -> Result<OwnedFd, i32> {
 enum CallRecord {
     StatAt(CString, i32),
     Stat,
+    Liveness,
+    NameMax,
     OpenAt(CString, i32),
     ReadLink(CString, usize),
     #[cfg(target_os = "linux")]
@@ -123,6 +125,8 @@ impl From<Request<'_>> for RequestRecord {
         let call = match value.call {
             Call::StatAt { name, flags } => CallRecord::StatAt(name.to_owned(), flags),
             Call::Stat => CallRecord::Stat,
+            Call::Liveness => CallRecord::Liveness,
+            Call::NameMax => CallRecord::NameMax,
             Call::ReadLink { name, capacity } => CallRecord::ReadLink(name.to_owned(), capacity),
             #[cfg(target_os = "linux")]
             Call::Qualify(name) => CallRecord::Qualify(name.to_owned()),
@@ -143,6 +147,8 @@ impl From<Request<'_>> for RequestRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Observation {
+    Liveness(Metadata, libc::nlink_t),
+    NameMax(super::ManifestNameLimit),
     Metadata(Metadata),
     Directory(RawFd),
     Error(i32),
@@ -163,6 +169,8 @@ fn object_stat(value: Metadata) -> Metadata {
 
 fn observe(result: &NativeResult) -> Observation {
     match result {
+        Ok(Reply::Liveness(m, n)) => Observation::Liveness(*m, *n),
+        Ok(Reply::NameMax(limit)) => Observation::NameMax(*limit),
         Ok(Reply::Metadata(stat)) => Observation::Metadata(*stat),
         Ok(Reply::Directory(fd)) => Observation::Directory(fd.as_raw_fd()),
         Err(errno) => Observation::Error(*errno),
@@ -2980,6 +2988,16 @@ impl Event {
     // Independent count of attempted operations, acquisition reserves and
     // comparison events. Entry comparisons are recorded after their stat.
     fn units(&self) -> usize {
+        if self.site.operation == Op::DeclarationBytes {
+            return 10;
+        }
+        // Team controls have only short (one-block) records.
+        if self.site.operation == Op::MatchEntry {
+            return 4;
+        }
+        if self.site.operation == Op::CopyRecoveredSite {
+            return 2;
+        }
         self.extra()
             + 1
             + usize::from(
@@ -3011,10 +3029,16 @@ enum Reads {
     End,
     Error,
     Raw(Option<usize>),
+    Listed(&'static CStr),
+    Siblings,
+    Sized(usize),
 }
 
 #[derive(Clone, Copy)]
 enum Change {
+    Limit(super::ManifestNameLimit),
+    Links(libc::nlink_t),
+    Present(Metadata),
     Fail(i32),
     Replace(Metadata),
 }
@@ -3042,6 +3066,7 @@ struct Monitor<'a> {
     dropped: Cell<usize>,
     releasing: Cell<Option<(RawFd, bool)>>,
     raw: Cell<usize>,
+    copies: RefCell<Vec<usize>>,
     script: Script,
     events: RefCell<Vec<Event>>,
     changes: Cell<usize>,
@@ -3064,6 +3089,7 @@ impl<'a> Monitor<'a> {
             dropped: Cell::default(),
             releasing: Cell::default(),
             raw: Cell::default(),
+            copies: RefCell::default(),
             events: RefCell::default(),
             changes: Cell::default(),
             masked: Cell::default(),
@@ -3191,6 +3217,9 @@ impl Observations for Monitor<'_> {
                 assert_eq!(self.active.borrow()[&request.fd], current);
             },
             Call::Stat => {},
+            Call::Liveness if self.changes.get() == 0 => assert_eq!(site.expected, Some(current)),
+            Call::Liveness => {},
+            Call::NameMax => assert_eq!(site.from, Some(current)),
             Call::ReadLink { .. } => panic!("link read in plain control"),
             #[cfg(target_os = "linux")]
             Call::Qualify(_) => panic!("qualification in plain control"),
@@ -3253,7 +3282,18 @@ impl Observations for Monitor<'_> {
             {
                 assert_eq!(m.object(), current.object());
             }
-            if let Some(Change::Replace(tuple)) = change {
+            if let Some(Change::Limit(limit)) = change {
+                assert!(matches!(reply, Ok(Reply::NameMax(_))));
+                Ok(Reply::NameMax(limit))
+            } else if let Some(Change::Links(n)) = change {
+                let Ok(Reply::Liveness(object, _)) = reply else {
+                    panic!()
+                };
+                Ok(Reply::Liveness(object, n))
+            } else if let Some(Change::Present(tuple)) = change {
+                assert!(matches!(reply, Err(libc::ENOENT)));
+                Ok(Reply::Metadata(tuple))
+            } else if let Some(Change::Replace(tuple)) = change {
                 assert!(matches!(reply,Ok(Reply::Metadata(m)) if m!=tuple));
                 Ok(Reply::Metadata(tuple))
             } else {
@@ -3317,6 +3357,19 @@ impl Observations for Monitor<'_> {
             Reads::Team if site.position == 1 => Some(Ok(Some(
                 [c"tools", c"team"][site.entry.unwrap()].to_owned(),
             ))),
+            Reads::Listed(first) => Some(Ok(Some(
+                match (site.position, site.entry.unwrap()) {
+                    (0, 0) => first,
+                    (0, 1) => c"nested",
+                    (1, 0) => c"team",
+                    _ => panic!("{site}"),
+                }
+                .to_owned(),
+            ))),
+            Reads::Siblings => Some(Ok(Some(c"unrelated".to_owned()))),
+            Reads::Sized(len) => Some(Ok(
+                (self.copies.borrow().is_empty()).then(|| cstr(vec![b'a'; len]))
+            )),
             Reads::End => Some(Ok(None)),
             Reads::Error => Some(Err(libc::EIO)),
             Reads::Raw(_) => {
@@ -3332,6 +3385,28 @@ impl Observations for Monitor<'_> {
                 None
             },
             _ => None,
+        }
+    }
+
+    fn copied_entry(&self, name: &CStr) {
+        self.copies.borrow_mut().push(name.to_bytes().len());
+    }
+
+    fn payment(&self, site: &Site, _units: usize, paid: bool) {
+        if paid
+            && matches!(
+                site.operation,
+                Op::DeclarationBytes
+                    | Op::TargetComponent
+                    | Op::Suffix
+                    | Op::ScanEntry
+                    | Op::CopyEntry
+                    | Op::MatchEntry
+                    | Op::CopyRecovered
+                    | Op::CopyRecoveredSite
+            )
+        {
+            self.record(site, None, false);
         }
     }
 
@@ -4864,10 +4939,15 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
         run.index(Initial, Recovery, Op::ForwardSearchOpen, Some(c"nested")),
         at + 6
     );
-    assert_eq!(run.logical_cost(at), 54);
+    assert_eq!(run.logical_cost(at), 54 + 3 * 6);
     // Through root stat 31, ascent 10, recovery 35, three joins, rooted
     // prefix and endpoint 31, closing original/root/replay 24 + 2 + 31.
-    assert_eq!(run.logical_cost(run.events.len()), 167);
+    // Five short records, two recovered copies, and three rooted edge
+    // copies (two spellings each) on both passes.
+    assert_eq!(
+        run.logical_cost(run.events.len()),
+        167 + 5 * 6 + 2 + 3 * 2 * 2
+    );
     assert_eq!(run.peak, 3);
     let failure = Some((at, Change::Fail(libc::ENOENT)));
     let failed = case.run(LIMIT, failure);
@@ -4886,7 +4966,7 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
         (d.expected, d.named, d.original_held, d.observed),
         (Some(nested), Some(nested), Some(nested), None)
     );
-    assert_eq!(failed.logical_cost(failed.events.len()), 56);
+    assert_eq!(failed.logical_cost(failed.events.len()), 56 + 3 * 6);
     let short = case.run(failed.cost(failed.events.len()), None);
     let d = short.stop(Stop::Exhausted, None);
     assert_eq!(d.original, Some(later));
@@ -4923,6 +5003,7 @@ fn check_site(actual: &Site, expected: &Site) {
     assert_eq!(actual.ancestry_witness, expected.ancestry_witness);
     assert_eq!(actual.recovered_prefix, expected.recovered_prefix);
     assert_eq!(actual.recovering, expected.recovering);
+    assert_eq!(actual.listed_gap, expected.listed_gap);
     assert_eq!(actual.original_held, expected.original_held);
 }
 
@@ -4949,7 +5030,7 @@ impl Case<'_> {
         assert_eq!(run.changes, 1);
         let raw = match change {
             Change::Fail(e) => Some(e),
-            Change::Replace(_) => None,
+            _ => None,
         };
         let d = run.stop(reason, raw);
         let hit = target.site.operation == Op::EntryNamedStat && target.site.original.is_some();
@@ -5014,6 +5095,7 @@ impl Case<'_> {
                     assert_eq!(attempt.returned, Some(Observation::Error(e)));
                 }
             },
+            _ => panic!("unexpected strict change"),
         }
         assert_eq!(d.named, target.site.named);
         d.clone()
@@ -5403,7 +5485,13 @@ fn recovery_entry_parent(case: &Case<'_>, run: &Run<'_>, t: &Layout) {
         .attempt()
         .genuine(Observation::Metadata(t.stat("repo/tools")));
     assert_eq!(run.events[tools + 1].site.operation, Op::Read);
-    assert_eq!(run.events[tools + 2].site.name.as_deref(), Some(c"team"));
+    for (i, op) in [Op::ScanEntry, Op::CopyEntry, Op::MatchEntry]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(run.events[tools + 2 + i].site.operation, op);
+    }
+    assert_eq!(run.events[tools + 5].site.name.as_deref(), Some(c"team"));
     let conflict = case.run(LIMIT, Some((tools, Change::Replace(nested))));
     assert_eq!(conflict.changes, 1);
     let d = conflict.stop(Stop::Changed, None);
@@ -5802,22 +5890,44 @@ fn confirmation_native_readdir_errno() {
                 assert_eq!(monitor.dropped.get(), 0);
                 let calls = monitor.raw.get();
                 let events = monitor.events.borrow();
-                assert_eq!(calls + 2, events.len());
+                assert_eq!(
+                    calls,
+                    events
+                        .iter()
+                        .filter(|e| e.site.operation == Op::Read)
+                        .count()
+                );
                 assert_eq!(events[0].site.operation, Op::ReadableOpen);
                 assert_eq!(events[1].site.operation, Op::Adopt);
-                (result, calls)
+                (result, calls, monitor.copies.into_inner())
             };
-            let (_, calls) = read(20);
+            let (_, calls, lengths) = read(128);
+            assert_eq!(lengths.len(), calls - 1);
+            let mut prefix = 3;
+            for (index, len) in lengths.iter().enumerate() {
+                let blocks = (len + 1).div_ceil(64);
+                for (offset, operation) in [(0, Op::ScanEntry), (blocks, Op::CopyEntry)] {
+                    let (blocked, count, copied) = read(prefix + 1 + offset);
+                    assert_eq!((count, copied.as_slice()), (index + 1, &lengths[..index]));
+                    let d = blocked.unwrap_err();
+                    assert_eq!(
+                        (d.reason, d.operation, d.errno),
+                        (Stop::Exhausted, operation, None)
+                    );
+                }
+                prefix += 1 + 2 * blocks;
+            }
             assert!((2..=16).contains(&calls));
-            let prefix = 2 + 1 + calls - 1;
-            let (blocked, count) = read(prefix);
+            let (blocked, count, copied) = read(prefix);
+            assert_eq!(copied, lengths);
             assert_eq!(count, calls - 1);
             let d = blocked.unwrap_err();
             assert_eq!(
                 (d.reason, d.operation, d.errno),
                 (Stop::Exhausted, Op::Read, None)
             );
-            let (paid, count) = read(prefix + 1);
+            let (paid, count, copied) = read(prefix + 1);
+            assert_eq!(copied, lengths);
             assert_eq!(count, calls);
             if error_at.is_some() {
                 assert_eq!(calls, 2);
@@ -6240,3 +6350,41 @@ absence_test!(ordinary_absence_routes, absence_routes);
 absence_test!(ordinary_absence_views, absence_views);
 #[cfg(target_os = "linux")]
 absence_test!(ordinary_absence_linux_limit, absence_limit);
+
+#[path = "plugin_manifest_outputs.rs"]
+mod outputs;
+
+#[test]
+fn build_output_closing_loss() {
+    isolated("build_output_closing_loss", |_| {
+        links::portable(links::prebuild_loss)
+    });
+}
+
+macro_rules! build_output_case {
+    ($case:ident, $run:ident) => {
+        #[test]
+        fn $case() {
+            isolated(stringify!($case), |census| {
+                links::portable(|| {
+                    let before = census.inventory();
+                    outputs::$run(&census);
+                    census.restored(&before, &[]);
+                    eprintln!("{} restored", stringify!($case));
+                });
+            });
+        }
+    };
+}
+
+build_output_case!(build_output_layouts, layouts);
+build_output_case!(build_output_links, linked);
+build_output_case!(build_output_parents, parents);
+build_output_case!(build_output_permissions, permissions);
+build_output_case!(build_output_limits, limits);
+build_output_case!(build_output_diagnostics, diagnostics);
+build_output_case!(build_output_conflicts, conflicts);
+build_output_case!(build_output_recovery, recovery);
+build_output_case!(build_output_capabilities, capabilities);
+build_output_case!(build_output_cutoffs, cutoffs);
+build_output_case!(build_output_resources, resources);

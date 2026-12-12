@@ -67,6 +67,7 @@ pub enum NativeOperation {
     Fstatat,
     Fstat,
     Fstatfs,
+    Fpathconf,
     OpenAt,
     ScopedOpen,
     Readlinkat,
@@ -105,10 +106,21 @@ impl NativePathMetadata {
     }
 }
 
+/// Result of querying the live parent. No default is substituted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestNameLimit {
+    Bytes(usize),
+    Indeterminate,
+    Failed(i32),
+    Unusable(libc::c_long),
+}
+
 impl Call<'_> {
     pub(in super::super) fn operation(self) -> NativeOperation {
         use NativeOperation::*;
         match self {
+            Self::Liveness => Fstat,
+            Self::NameMax => Fpathconf,
             #[cfg(target_os = "linux")]
             Self::StatAt { .. } | Self::Stat => Statx,
             #[cfg(target_os = "linux")]
@@ -259,6 +271,24 @@ fn open(fd: RawFd, name: &CStr, flags: i32, scoped: bool) -> NativeResult {
     Ok(Reply::Directory(unsafe { OwnedFd::from_raw_fd(raw) }))
 }
 
+// POSIX distinguishes an indeterminate limit from failure only via errno.
+pub(in super::super) fn name_limit(query: impl FnOnce() -> libc::c_long) -> ManifestNameLimit {
+    let slot = validation::errno_slot();
+    // SAFETY: this thread owns its errno slot. No tracing or other calls
+    // intervene between the query and the capture.
+    let (value, saved) = unsafe {
+        *slot = 0;
+        let value = query();
+        (value, *slot)
+    };
+    match value {
+        -1 if saved == 0 => ManifestNameLimit::Indeterminate,
+        -1 => ManifestNameLimit::Failed(saved),
+        1.. => ManifestNameLimit::Bytes(value as usize),
+        _ => ManifestNameLimit::Unusable(value),
+    }
+}
+
 pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
     let fd = request.fd;
     let mut stat = MaybeUninit::<libc::stat>::uninit();
@@ -269,6 +299,14 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
         unsafe { libc::fstatat(fd, name.as_ptr(), out, flags) }
     };
     let status = match request.call {
+        Call::NameMax => {
+            // SAFETY: the cursor owns or borrows fd through this call.
+            return Ok(Reply::NameMax(name_limit(|| unsafe {
+                libc::fpathconf(fd, libc::_PC_NAME_MAX)
+            })));
+        },
+        // SAFETY: fstat writes the whole stat buffer on success.
+        Call::Liveness => unsafe { libc::fstat(fd, stat.as_mut_ptr()) },
         Call::OpenAt { name, flags } => return open(fd, name, flags, false),
         Call::Scoped(name) => return open(fd, name, SEARCH_FLAGS, true),
         Call::ReadLink { name, capacity } => {
@@ -317,6 +355,17 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
     checked_return(status)?;
     // SAFETY: fstatat or fstat initialized the buffer.
     let stat = unsafe { stat.assume_init() };
+    if request.call == Call::Liveness {
+        return Ok(Reply::Liveness(
+            NativePathMetadata {
+                file_type: stat.st_mode & libc::S_IFMT,
+                device: stat.st_dev,
+                inode: stat.st_ino,
+                attachment: NativeAttachment::Object,
+            },
+            stat.st_nlink,
+        ));
+    }
     Ok(Reply::Metadata(NativePathMetadata {
         file_type: stat.st_mode & libc::S_IFMT,
         device: stat.st_dev,

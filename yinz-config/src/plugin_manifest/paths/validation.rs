@@ -49,6 +49,15 @@ pub enum ValidationOperation {
     ReadableOpen,
     Adopt,
     Read,
+    ScanEntry,
+    CopyEntry,
+    MatchEntry,
+    CopyRecovered,
+    CopyRecoveredSite,
+    Liveness,
+    NameMax,
+    Suffix,
+    DeclarationBytes,
     EntryNamedStat,
     Join(ManifestJoinKind),
 }
@@ -76,6 +85,9 @@ pub enum ValidationReason {
     LostBinding,
     Exhausted,
     NoMatchingEntry,
+    InvalidRecord,
+    Detached,
+    ListedThenMissing,
     RepeatedBinding,
     RepeatedParent,
 }
@@ -119,10 +131,14 @@ pub struct ManifestPathDiagnostic {
     /// Which no-follow lookup stopped a negative walk. The operation gives
     /// the role (ForwardNamedStat or TerminalNamedStat).
     pub absence_check: Option<AbsenceCheck>,
+    /// Negative overlap during name recovery, independent of the sought child.
+    pub listed_gap: Option<ManifestPathLinkRole>,
     pub errno: Option<i32>,
     pub native: Option<NativeOperation>,
     /// Separate from the errno of an actual whole-operand lookup failure.
     pub statx_errno: Option<i32>,
+    /// The closing whole miss if a later negative observation stopped replay.
+    pub repeated_whole: Option<ManifestNativeMiss>,
     pub scoped: Vec<ScopedAttempt>,
     pub position: usize,
     /// Search-only ancestry witness, separate from candidate name recovery.
@@ -147,7 +163,7 @@ pub struct ManifestPathDiagnostic {
     pub link_comparison: Option<LinkComparison>,
     pub expected_target: Option<ManifestLinkTarget>,
     pub observed_target: Option<ManifestLinkTarget>,
-    /// Range within the active target at a component work cutoff.
+    /// Range within the active target, or the declaration during a suffix cutoff.
     pub target_range: Option<Range<usize>>,
 }
 
@@ -275,6 +291,11 @@ pub enum ManifestValidationOutcome<'fd> {
         joins: Vec<ManifestPathJoin>,
     },
     Confirmed(Box<ManifestPathProof>),
+    /// Point-in-time negative evidence only. Never permission to create or launch.
+    BuildOutput {
+        original_error: Box<ManifestPathDiagnostic>,
+        proof: Box<ManifestBuildProof>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +326,7 @@ pub struct ManifestAbsentRoute {
     pub qualification: Option<ManifestNativeMiss>,
     pub candidate: ManifestNativeMiss,
     pub recheck: ManifestNativeMiss,
+    pub limit: Option<ManifestNameLimit>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -321,7 +343,7 @@ pub enum ManifestAbsenceUncertainty {
     Stopped(Box<ManifestPathDiagnostic>),
 }
 
-/// Supplemental, point-in-time evidence for an OriginalError. This never
+/// Supplemental evidence for a whole-operand ENOENT. By itself this never
 /// authorizes creating a file or implies containment under the supplied root.
 #[derive(PartialEq, Eq)]
 pub enum ManifestPathAbsence {
@@ -360,8 +382,9 @@ impl fmt::Display for ManifestAbsenceUncertainty {
             Self::ClosingSelectionLost => f.write_str("ClosingSelectionLost"),
             Self::Stopped(d) => write!(
                 f,
-                "{:?} {:?} {:?} at {} {:?}, native {:?}, errno {:?}, auxiliary statx errno {:?}",
+                "{:?} {:?} {:?} {:?} at {} {:?}, native {:?}, errno {:?}, auxiliary statx errno {:?}",
                 d.stage,
+                d.side,
                 d.operation,
                 d.absence_check,
                 d.position,
@@ -384,7 +407,92 @@ impl fmt::Display for ManifestPathAbsence {
     }
 }
 
+/// Root-side observations at the joined deepest directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManifestRootedGap {
+    pub candidate: ManifestNativeMiss,
+    pub recheck: ManifestNativeMiss,
+    pub limit: ManifestNameLimit,
+}
+
+/// The corresponding original chronology is in [ManifestPathValidation::absence].
+pub struct ManifestBuildProof {
+    pub root: Tuple,
+    pub arrival: Option<usize>,
+    pub ancestry: Vec<ManifestParentRelation>,
+    pub recovered: Vec<ManifestDirectoryEdge>,
+    pub endpoint: Vec<ManifestDirectoryEdge>,
+    pub joins: Vec<ManifestPathJoin>,
+    pub scoped: Vec<ScopedAttempt>,
+    pub initial: ManifestRootedGap,
+    pub closing: ManifestRootedGap,
+    pub name_max: usize,
+}
+
+/// Supplemental refusal for an eligible launch. The original whole-operand
+/// error and the negative walk (or its exact stopping site) remain separate.
+pub enum ManifestBuildRefusal {
+    Outside {
+        root: Tuple,
+        witness: ManifestOutsideWitness,
+    },
+    Limit {
+        stage: ValidationStage,
+        side: ValidationSide,
+        observed: ManifestNameLimit,
+    },
+    LimitChanged {
+        stage: ValidationStage,
+        side: ValidationSide,
+        expected: usize,
+        observed: usize,
+    },
+    TooLong {
+        component: ManifestPathComponent,
+        bytes: usize,
+        limit: usize,
+    },
+    UnresolvedParent(ManifestPathComponent),
+    Contradiction,
+    Insufficient,
+}
+
+impl fmt::Display for ManifestBuildRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Outside { .. } => f.write_str("Outside"),
+            Self::Limit {
+                stage,
+                side,
+                observed,
+            } => write!(f, "{stage:?} {side:?} fpathconf {observed:?}"),
+            Self::LimitChanged {
+                stage,
+                side,
+                expected,
+                observed,
+            } => write!(
+                f,
+                "{stage:?} {side:?} NAME_MAX changed from {expected} to {observed}"
+            ),
+            Self::TooLong {
+                component,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "name at {:?} has {bytes} bytes, limit {limit}",
+                component.range()
+            ),
+            Self::UnresolvedParent(name) => write!(f, "unresolved parent at {:?}", name.range()),
+            Self::Contradiction => f.write_str("Contradiction"),
+            Self::Insufficient => f.write_str("Insufficient"),
+        }
+    }
+}
+
 pub struct ManifestPathValidation<'decl, 'fd> {
+    pub build_refusal: Option<ManifestBuildRefusal>,
     pub declaration: ManifestPathDeclaration<'decl>,
     /// Successful followed whole-operand metadata, including nonregular results.
     pub initial_selection: Option<Tuple>,
@@ -394,6 +502,18 @@ pub struct ManifestPathValidation<'decl, 'fd> {
     /// and any successful initial selection remain available separately.
     pub absence: Option<ManifestPathAbsence>,
     pub outcome: ManifestValidationOutcome<'fd>,
+}
+
+impl fmt::Display for ManifestBuildProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "provisional, NAME_MAX {}, {} recovered, {} endpoint directories",
+            self.name_max,
+            self.recovered.len(),
+            self.endpoint.len()
+        )
+    }
 }
 
 impl fmt::Display for ManifestPathProof {
@@ -425,6 +545,10 @@ impl fmt::Display for ManifestValidationOutcome<'_> {
                 ManifestOutsideWitness::Departure { .. } => "Outside (departure)",
                 ManifestOutsideWitness::SelfParent { .. } => "Outside (self-parent)",
             }),
+            Self::BuildOutput {
+                original_error,
+                proof,
+            } => write!(f, "BuildOutput ({proof}) {original_error}"),
             Self::Confirmed(proof) => write!(f, "Confirmed {proof}"),
         }
     }
@@ -436,6 +560,9 @@ impl fmt::Display for ManifestPathValidation<'_, '_> {
             "{}: {:?} {}",
             self.declaration, self.initial_selection, self.outcome
         )?;
+        if let Some(reason) = &self.build_refusal {
+            write!(f, ", {reason}")?;
+        }
         if let Some(absence) = &self.absence {
             write!(f, ", {absence}")?;
         }
@@ -453,6 +580,8 @@ macro_rules! summary_debug {
     )*};
 }
 summary_debug!(
+    ManifestBuildRefusal,
+    ManifestBuildProof,
     ManifestAbsentRoute,
     ManifestAbsenceProof,
     ManifestAbsenceUncertainty,
@@ -475,9 +604,11 @@ impl Site {
             position,
             reason: Reason::Native,
             absence_check: None,
+            listed_gap: None,
             errno: None,
             native: None,
             statx_errno: None,
+            repeated_whole: None,
             scoped: Vec::new(),
             ancestry_witness: false,
             recovered_prefix: false,
@@ -635,6 +766,8 @@ pub(in super::super) trait Observations {
     fn read(&self, _site: &Site) -> Option<Result<Option<CString>, i32>> {
         None
     }
+    #[cfg(test)]
+    fn copied_entry(&self, _name: &CStr) {}
     #[cfg(test)]
     fn raw_read_error(&self, _cleared: i32) -> Option<i32> {
         None
@@ -865,14 +998,24 @@ impl<'a> Proof<'a> {
         expected: Tuple,
         observed: Tuple,
     ) -> ProofResult<()> {
+        self.join_at(&mut site, kind, expected, observed)
+    }
+
+    fn join_at(
+        &mut self,
+        site: &mut Site,
+        kind: ManifestJoinKind,
+        expected: Tuple,
+        observed: Tuple,
+    ) -> ProofResult<()> {
         site.comparison = Some(kind);
-        self.compare(&mut site, expected, observed)?;
+        self.compare(site, expected, observed)?;
         self.joins.push(ManifestPathJoin {
             stage: site.stage,
             kind,
             position: site.position,
-            original_index: site.original.map(|p| p.index),
-            related_index: site.related.map(|p| p.index),
+            original_index: site.original.as_ref().map(|p| p.index),
+            related_index: site.related.as_ref().map(|p| p.index),
             recovered_prefix: site.recovered_prefix,
             expected,
             observed,
@@ -928,12 +1071,52 @@ impl<'a> Proof<'a> {
         }
     }
 
-    fn read(&mut self, site: &Site, stream: &Stream<'_>) -> ProofResult<Option<CString>> {
+    fn read(&mut self, site: &Site, stream: &mut Stream<'_>) -> ProofResult<Option<CString>> {
         self.charge(site, 1)?;
-        self.observations
-            .read(site)
-            .unwrap_or_else(|| stream.native_read())
-            .map_err(|e| site.io(e))
+        if let Some(result) = self.observations.read(site) {
+            let Some(name) = result.map_err(|e| site.io(e))? else {
+                return Ok(None);
+            };
+            let bytes = name.as_bytes_with_nul();
+            // SAFETY: scripted bytes remain owned throughout the copy.
+            return unsafe { self.record_name(site, bytes.as_ptr(), bytes.len()) }.map(Some);
+        }
+        stream.native_read(self, site)
+    }
+
+    // SAFETY: the caller must retain exclusive access to the record. Bytes
+    // through the first NUL are initialized and within the supplied extent.
+    unsafe fn record_name(
+        &mut self,
+        site: &Site,
+        ptr: *const u8,
+        extent: usize,
+    ) -> ProofResult<CString> {
+        let mut work = site.clone();
+        work.operation = Op::ScanEntry;
+        for index in 0..extent {
+            if index % 64 == 0 {
+                self.charge(&work, 1)?;
+            }
+            // SAFETY: stop before padding, within the checked record.
+            if unsafe { *ptr.add(index) } == 0 {
+                if index == 0 {
+                    break;
+                }
+                work.operation = Op::CopyEntry;
+                let len = index + 1;
+                self.charge(&work, len.div_ceil(64))?;
+                // SAFETY: exactly one final NUL, checked above.
+                let owned = unsafe {
+                    CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(ptr, len))
+                }
+                .to_owned();
+                #[cfg(test)]
+                self.observations.copied_entry(&owned);
+                return Ok(owned);
+            }
+        }
+        Err(work.stop(Reason::InvalidRecord))
     }
 }
 
@@ -986,7 +1169,7 @@ impl Drop for Stream<'_> {
     }
 }
 
-fn errno_slot() -> *mut libc::c_int {
+pub(in super::super) fn errno_slot() -> *mut libc::c_int {
     // SAFETY: these accessors return the calling thread's errno location.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -999,7 +1182,7 @@ fn errno_slot() -> *mut libc::c_int {
 }
 
 impl Stream<'_> {
-    fn native_read(&self) -> Result<Option<CString>, i32> {
+    fn native_read(&mut self, proof: &mut Proof<'_>, site: &Site) -> ProofResult<Option<CString>> {
         // SAFETY: the current thread's errno slot remains valid through the call.
         // No tracing, allocations, or even another errno accessor before capture.
         unsafe {
@@ -1018,10 +1201,21 @@ impl Stream<'_> {
             };
             if entry.is_null() {
                 let saved = *slot;
-                return if saved == 0 { Ok(None) } else { Err(saved) };
+                return if saved == 0 {
+                    Ok(None)
+                } else {
+                    Err(site.io(saved))
+                };
             }
-            // readdir owns the terminated name until the next stream operation.
-            Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr()).to_owned()))
+            // d_reclen includes the header and any trailing padding. Avoid a
+            // reference to the whole dirent (the returned record can be shorter).
+            let offset = std::mem::offset_of!(libc::dirent, d_name);
+            let extent = usize::from((*entry).d_reclen)
+                .checked_sub(offset)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| site.stop(Reason::InvalidRecord))?;
+            let ptr = entry.cast::<u8>().add(offset);
+            proof.record_name(site, ptr, extent).map(Some)
         }
     }
 }
@@ -1049,10 +1243,10 @@ pub(in super::super) fn read_fixture(
         scoped: Vec::new(),
     };
     let mut site = Site::new(Initial, Recovery, Op::ReadableOpen, 0);
-    let stream = proof.stream(&mut site, parent)?;
+    let mut stream = proof.stream(&mut site, parent)?;
     site.operation = Op::Read;
     let mut names = Vec::new();
-    while let Some(name) = proof.read(&site, &stream)? {
+    while let Some(name) = proof.read(&site, &mut stream)? {
         names.push(name);
     }
     Ok(names)
@@ -1093,6 +1287,8 @@ struct Originals {
     predecessors: Vec<Tuple>,
     targets: HashMap<(ObjectKey, Arc<CStr>), (OriginalPosition, ManifestLinkTarget)>,
     restart: Option<Tuple>,
+    pre_build: bool,
+    gap: Option<(Tuple, OriginalPosition, ManifestPathLinkRole)>,
 }
 
 impl Originals {
@@ -1227,13 +1423,37 @@ impl Originals {
     }
 }
 
-impl ManifestOriginalRoute {
+// Borrow either kind of original chronology without constructing a
+// successful terminal selection for a negative endpoint.
+struct Route<'a> {
+    original: Replay<'a>,
+    root: Tuple,
+    arrival: Option<usize>,
+    ancestry: Vec<ManifestParentRelation>,
+    recovered: Vec<ManifestDirectoryEdge>,
+    endpoint: Vec<ManifestDirectoryEdge>,
+}
+
+impl ManifestAbsentRoute {
+    fn replay(&self) -> Replay<'_> {
+        Replay {
+            base: self.base,
+            steps: &self.steps,
+            endpoint: &self.position.component,
+            parent: self.parent,
+            terminal: self.role == ManifestPathLinkRole::Terminal,
+            named: None,
+        }
+    }
+}
+
+impl Replay<'_> {
     fn expected(&self, index: usize) -> Tuple {
         match self.steps.get(index) {
             Some(Step::Forward { held, .. }) => *held,
             Some(Step::Parent { to, .. }) => *to,
             Some(Step::Link { named, .. }) => *named,
-            None => self.named,
+            None => unreachable!("step index"),
         }
     }
 
@@ -1503,6 +1723,13 @@ impl Proof<'_> {
         } else {
             records.record(self, &mut start, base_held, selection)?;
         }
+        if records.pre_build {
+            let mut work = Site::new(stage, Original, Op::DeclarationBytes, 0);
+            work.from = Some(base_held);
+            // Linear tokenization, validation, copies, binding indexes and
+            // positional replay of the immutable declaration.
+            self.charge(&work, path.to_bytes().len().div_ceil(64) * 10)?;
+        }
         let mut cursor = Cursor::Base(base);
         let mut current = base_held;
         let mut steps = Vec::new();
@@ -1542,6 +1769,9 @@ impl Proof<'_> {
                 self.charge(&site, 1)?;
                 site.observed_target = None;
                 site.target_range = None;
+            }
+            if records.pre_build && source.link.is_none() {
+                self.charge(&site, 1)?;
             }
             if part == b"." {
                 continue;
@@ -1616,19 +1846,34 @@ impl Proof<'_> {
                                 )
                             },
                         };
+                        let role = if last {
+                            ManifestPathLinkRole::Terminal
+                        } else {
+                            ManifestPathLinkRole::Intermediate
+                        };
+                        let limit = if records.pre_build
+                            && name.origin() == ManifestPathOrigin::Declaration
+                        {
+                            self.live(&start, base, base_held)?;
+                            self.live(&site, cursor.as_fd(), current)?;
+                            if stage == Initial {
+                                records.gap =
+                                    Some((current, site.original.clone().expect("gap"), role));
+                            }
+                            Some(self.name_limit(&site, cursor.as_fd())?)
+                        } else {
+                            None
+                        };
                         return Ok(OriginalWalk::Absent(ManifestAbsentRoute {
                             base: base_held,
                             steps,
                             parent: current,
                             position: site.original.expect("named candidate"),
-                            role: if last {
-                                ManifestPathLinkRole::Terminal
-                            } else {
-                                ManifestPathLinkRole::Intermediate
-                            },
+                            role,
                             qualification,
                             candidate,
                             recheck,
+                            limit,
                         }));
                     },
                 };
@@ -1727,39 +1972,218 @@ impl Proof<'_> {
         }
     }
 
-    fn absence(&mut self, base: BorrowedFd<'_>, path: &CStr) -> ProofResult<ManifestPathAbsence> {
-        let mut records = Originals::default();
+    fn live(&mut self, source: &Site, fd: BorrowedFd<'_>, held: Tuple) -> ProofResult<()> {
+        let mut site = source.clone();
+        site.operation = Op::Liveness;
+        site.expected = Some(held);
+        site.absence_check = None;
+        let Reply::Liveness(object, links) = self.request(
+            &site,
+            Request {
+                fd: fd.as_raw_fd(),
+                phase: None,
+                call: Call::Liveness,
+            },
+        )?
+        else {
+            unreachable!("fstat reply")
+        };
+        site.native = Some(NativeOperation::Fstat);
+        site.observed = Some(object);
+        self.charge(&site, 1)?;
+        self.observations.comparison(&site);
+        // fstat supplies the object and link count on this same held fd.
+        // Attachment comes independently from the required held stat.
+        if held.file_type != libc::S_IFDIR || object.object() != held.object() {
+            return Err(site.stop(Reason::Changed));
+        }
+        if links == 0 {
+            return Err(site.stop(Reason::Detached));
+        }
+        Ok(())
+    }
+
+    fn name_limit(&mut self, source: &Site, fd: BorrowedFd<'_>) -> ProofResult<ManifestNameLimit> {
+        let mut site = source.clone();
+        site.operation = Op::NameMax;
+        site.absence_check = None;
+        let Reply::NameMax(limit) = self.request(
+            &site,
+            Request {
+                fd: fd.as_raw_fd(),
+                phase: None,
+                call: Call::NameMax,
+            },
+        )?
+        else {
+            unreachable!("fpathconf reply")
+        };
+        Ok(limit)
+    }
+
+    fn absence(
+        &mut self,
+        base: BorrowedFd<'_>,
+        path: &CStr,
+        root: Option<BorrowedFd<'_>>,
+        refusal: &mut Option<ManifestBuildRefusal>,
+    ) -> ProofResult<(ManifestPathAbsence, Option<Box<ManifestBuildProof>>)> {
+        let mut records = Originals {
+            pre_build: root.is_some(),
+            ..Originals::default()
+        };
         let OriginalWalk::Absent(initial) = self.original(base, path, None, &mut records, None)?
         else {
             unreachable!("a negative walk rejects a present endpoint")
+        };
+        let replay = initial.replay();
+        let pending = if let Some(root) = root.filter(|_| records.gap.is_some()) {
+            Some((root, self.contain(base, root, &records, replay)?))
+        } else {
+            None
         };
         let whole = Site::new(Closing, Original, Op::WholeStat, 0);
         let repeated_whole = match self.request(&whole, followed(base, path)) {
             Err(error) => error.miss()?,
             Ok(reply) => return Err(whole.unexpected_presence(reply.selection())),
         };
-        let replay = Replay {
-            base: initial.base,
-            steps: &initial.steps,
-            endpoint: &initial.position.component,
-            parent: initial.parent,
-            terminal: initial.role == ManifestPathLinkRole::Terminal,
-            named: None,
+        let after_repeat = |mut error: Box<Site>| {
+            error.repeated_whole = Some(repeated_whole);
+            error
         };
-        let OriginalWalk::Absent(closing) =
-            self.original(base, path, None, &mut records, Some(replay))?
+        let OriginalWalk::Absent(closing) = self
+            .original(base, path, None, &mut records, Some(replay))
+            .map_err(after_repeat)?
         else {
             unreachable!("a negative replay rejects a present endpoint")
         };
+        let mut output = None;
+        if let Some((root, (route, outside, first))) = pending {
+            let last = self
+                .close_route(
+                    base,
+                    root,
+                    &records,
+                    &route,
+                    closing.replay(),
+                    outside.as_ref(),
+                )
+                .map_err(after_repeat)?;
+            if let Some(witness) = outside {
+                *refusal = Some(ManifestBuildRefusal::Outside {
+                    root: route.root,
+                    witness,
+                });
+            } else {
+                let first = first.expect("contained gap");
+                let last = last.expect("closing gap");
+                match self
+                    .suffix(path, &initial, &closing, &first, &last)
+                    .map_err(after_repeat)?
+                {
+                    Err(reason) => *refusal = Some(reason),
+                    Ok(name_max) => {
+                        output = Some(Box::new(ManifestBuildProof {
+                            root: route.root,
+                            arrival: route.arrival,
+                            ancestry: route.ancestry,
+                            recovered: route.recovered,
+                            endpoint: route.endpoint,
+                            joins: std::mem::take(&mut self.joins),
+                            scoped: std::mem::take(&mut self.scoped),
+                            initial: first,
+                            closing: last,
+                            name_max,
+                        }))
+                    },
+                }
+            }
+        }
         let proof = Box::new(ManifestAbsenceProof {
             initial,
             repeated_whole,
             closing,
         });
-        Ok(match proof.initial.position.component.origin() {
-            ManifestPathOrigin::Declaration => ManifestPathAbsence::Missing(proof),
-            ManifestPathOrigin::Link(link) => ManifestPathAbsence::Dangling { link, proof },
-        })
+        Ok((
+            match proof.initial.position.component.origin() {
+                ManifestPathOrigin::Declaration => ManifestPathAbsence::Missing(proof),
+                ManifestPathOrigin::Link(link) => ManifestPathAbsence::Dangling { link, proof },
+            },
+            output,
+        ))
+    }
+
+    fn suffix(
+        &mut self,
+        path: &CStr,
+        initial: &ManifestAbsentRoute,
+        closing: &ManifestAbsentRoute,
+        first: &ManifestRootedGap,
+        last: &ManifestRootedGap,
+    ) -> ProofResult<Result<usize, ManifestBuildRefusal>> {
+        use ManifestBuildRefusal::*;
+        let mut expected = None;
+        for (stage, side, observed) in [
+            (Initial, Original, initial.limit.expect("eligible")),
+            (Initial, Rooted, first.limit),
+            (Closing, Original, closing.limit.expect("eligible")),
+            (Closing, Rooted, last.limit),
+        ] {
+            let mut check = Site::new(stage, side, Op::NameMax, initial.position.index);
+            check.native = Some(NativeOperation::Fpathconf);
+            self.charge(&check, 1)?;
+            self.observations.comparison(&check);
+            let ManifestNameLimit::Bytes(value) = observed else {
+                return Ok(Err(Limit {
+                    stage,
+                    side,
+                    observed,
+                }));
+            };
+            if let Some(prior) = expected
+                && prior != value
+            {
+                return Ok(Err(LimitChanged {
+                    stage,
+                    side,
+                    expected: prior,
+                    observed: value,
+                }));
+            }
+            expected = Some(value);
+        }
+        let limit = expected.expect("four observations");
+        let bytes = path.to_bytes();
+        let mut span = Span {
+            offset: initial.position.component.range.start,
+        };
+        let mut site = Site::new(Closing, Original, Op::Suffix, initial.position.index);
+        site.original = Some(initial.position.clone());
+        self.charge(&site, (bytes.len() - span.offset).div_ceil(64))?;
+        let mut parent = None;
+        while let Some(range) = span.next(bytes) {
+            site.target_range = Some(range.clone());
+            self.charge(&site, 1)?;
+            let part = &bytes[range.clone()];
+            if part.len() > limit {
+                self.charge(&site, 3 * part.len().div_ceil(64))?;
+                return Ok(Err(TooLong {
+                    component: ManifestPathComponent::new(part, range),
+                    bytes: part.len(),
+                    limit,
+                }));
+            }
+            if part == b".." && parent.is_none() {
+                parent = Some(range);
+            }
+        }
+        if let Some(range) = parent {
+            self.charge(&site, 3)?;
+            return Ok(Err(UnresolvedParent(ManifestPathComponent::new(
+                b"..", range,
+            ))));
+        }
+        Ok(Ok(limit))
     }
 
     fn ascend(
@@ -1836,7 +2260,7 @@ impl Proof<'_> {
         &mut self,
         base: BorrowedFd<'_>,
         records: &Originals,
-        route: &mut ManifestPathProof,
+        route: &mut Route<'_>,
     ) -> ProofResult<()> {
         let mut cursor = Cursor::Base(base);
         let site = Site::new(Initial, Recovery, Op::BaseHeldStat, 0);
@@ -1883,20 +2307,24 @@ impl Proof<'_> {
         site.recovering = Some(relation);
         site.from = Some(relation.parent);
         site.expected = Some(relation.child);
-        let stream = self.stream(&mut site, parent)?;
+        let mut stream = self.stream(&mut site, parent)?;
         site.operation = Op::Read;
         let bindings = records.bindings.get(&relation.parent.object());
         for entry in 0.. {
             site.entry = Some(entry);
             let name = self
-                .read(&site, &stream)?
+                .read(&site, &mut stream)?
                 .ok_or_else(|| site.stop(Reason::NoMatchingEntry))?;
+            let mut probe = site.clone();
+            probe.operation = Op::MatchEntry;
+            // Reserve hashing, positive and negative matching and diagnostic
+            // spelling before filtering. The first tuple comparison is separate.
+            self.charge(&probe, 4 * name.as_bytes().len().div_ceil(64))?;
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let mut probe = site.clone();
             probe.operation = Op::EntryNamedStat;
-            probe.name = Some(name.clone());
+
             let mut matches = bindings
                 .and_then(|b| b.get(name.as_c_str()))
                 .into_iter()
@@ -1911,7 +2339,32 @@ impl Proof<'_> {
                     probe.original_held = Some(*named);
                 }
             }
-            let result = self.stat(&probe, parent, no_follow(&name));
+            if let Some((directory, position, role)) = &records.gap
+                && directory.object() == relation.parent.object()
+                && position.component.as_c_str() == name.as_c_str()
+            {
+                probe.original = Some(position.clone());
+                probe.listed_gap = Some(*role);
+                probe.expected = None;
+                probe.check(*directory, relation.parent)?;
+            }
+            probe.name = Some(name);
+            let result = self.stat(
+                &probe,
+                parent,
+                no_follow(probe.name.as_deref().expect("entry")),
+            );
+            if probe.listed_gap.is_some() {
+                return Err(match result {
+                    Ok(found) => probe.unexpected_presence(NativeSelection::Complete(found)),
+                    Err(mut error) => {
+                        if error.errno == Some(libc::ENOENT) {
+                            error.reason = Reason::ListedThenMissing;
+                        }
+                        error
+                    },
+                });
+            }
             let found = match result {
                 Err(e) if probe.named.is_none() && e.errno == Some(libc::ENOENT) => continue,
                 other => other?,
@@ -1920,11 +2373,15 @@ impl Proof<'_> {
                 // The stat prepaid only the first binding. Leave that binding
                 // on the probe as context for any independent parent joins.
                 probe.check(expected, found)?;
+                // Keep one owned name even if the same binding was visited
+                // many times. Restore the first position for parent joins.
+                let first = probe.original.take();
                 for (position, named) in matches {
-                    let mut binding = probe.clone();
-                    binding.original = Some(position.clone());
-                    self.compare(&mut binding, *named, found)?;
+                    probe.original = Some(position.clone());
+                    self.compare(&mut probe, *named, found)?;
                 }
+                probe.original = first;
+                probe.observed = None;
             }
             records.corroborate(&probe, found)?;
             // Even a sibling we would skip supplies a predecessor for the
@@ -1936,8 +2393,8 @@ impl Proof<'_> {
                 probe.named = Some(found);
                 for (hop, saved_parent) in hops {
                     probe.original = Some(hop.clone());
-                    self.join(
-                        probe.clone(),
+                    self.join_at(
+                        &mut probe,
                         ManifestJoinKind::EntryParent,
                         *saved_parent,
                         relation.parent,
@@ -1948,16 +2405,20 @@ impl Proof<'_> {
                 continue;
             }
             drop(stream);
-            site.name = Some(name.clone());
+            site.name = probe.name;
             site.named = Some(relation.child);
             site.operation = Op::ForwardSearchOpen;
-            let reached = self.open(&site, parent, search(&name))?;
+            let reached = self.open(
+                &site,
+                parent,
+                search(site.name.as_deref().expect("matching entry")),
+            )?;
             site.operation = Op::ForwardHeldStat;
             site.check(
                 relation.child,
                 self.stat(&site, reached.as_fd(), Call::Stat)?,
             )?;
-            return Ok(name);
+            return Ok(site.name.expect("matching entry"));
         }
         unreachable!("bounded stream")
     }
@@ -1968,9 +2429,13 @@ impl Proof<'_> {
     // prefix remain independent evidence even after a parent pops an edge.
     fn endpoint(
         &mut self,
-        route: &mut ManifestPathProof,
+        route: &mut Route<'_>,
         stage: ValidationStage,
     ) -> ProofResult<Option<usize>> {
+        for (index, edge) in route.recovered.iter().enumerate() {
+            let site = Site::new(stage, Rooted, Op::CopyRecovered, index);
+            self.charge(&site, edge.name.as_bytes().len().div_ceil(64))?;
+        }
         route.endpoint.clone_from(&route.recovered);
         for (index, step) in route
             .original
@@ -2013,7 +2478,7 @@ impl Proof<'_> {
                     if edge.original.is_none() {
                         let kind = ManifestJoinKind::RecoveredParent;
                         let mut site =
-                            Site::new(Initial, Recovery, Op::Join(kind), route.endpoint.len());
+                            Site::new(stage, Recovery, Op::Join(kind), route.endpoint.len());
                         site.original = Some(OriginalPosition {
                             index,
                             component: name.clone(),
@@ -2031,10 +2496,10 @@ impl Proof<'_> {
     fn rooted_walk(
         &mut self,
         root: BorrowedFd<'_>,
-        route: &ManifestPathProof,
+        route: &Route<'_>,
         stage: ValidationStage,
         prefix: bool,
-    ) -> ProofResult<()> {
+    ) -> ProofResult<Option<ManifestRootedGap>> {
         let mut cursor = Cursor::Base(root);
         let mut parent = route.root;
         let edges = if prefix {
@@ -2048,8 +2513,13 @@ impl Proof<'_> {
             if let Some(original) = &edge.original {
                 site.set_component(original.clone());
             } else {
+                // Both the working site and the scoped-attempt log own a copy.
+                site.operation = Op::CopyRecoveredSite;
+                self.charge(&site, 2 * edge.name.as_bytes().len().div_ceil(64))?;
+                site.operation = Op::ForwardNamedStat;
                 site.name = Some(edge.name.clone());
             }
+            site.check(edge.parent, parent)?;
             site.expected = Some(edge.child);
             site.named = Some(edge.child);
             site.from = Some(parent);
@@ -2078,30 +2548,51 @@ impl Proof<'_> {
             let kind = ManifestJoinKind::RecoveredBase;
             let mut site = Site::new(stage, Rooted, Op::Join(kind), edges.len());
             site.recovered_prefix = true;
-            return self.join(site, kind, route.original.base, parent);
+            self.join(site, kind, route.original.base, parent)?;
+            return Ok(None);
         }
         let kind = ManifestJoinKind::TerminalParent;
         let mut site = Site::new(stage, Rooted, Op::Join(kind), edges.len());
         site.set_component(OriginalPosition {
             index: route.original.steps.len(),
-            component: route.original.terminal.clone(),
+            component: route.original.endpoint.clone(),
         });
         site.from = Some(parent);
-        self.join(site.clone(), kind, route.original.terminal_parent, parent)?;
-        site.operation = Op::TerminalNamedStat;
-        site.named = Some(route.original.named);
+        self.join(site.clone(), kind, route.original.parent, parent)?;
+        let name = route.original.endpoint.as_c_str();
+        site.operation = if route.original.terminal {
+            Op::TerminalNamedStat
+        } else {
+            Op::ForwardNamedStat
+        };
+        site.named = route.original.named;
         site.expected = site.named;
-        let terminal = self.stat(
-            &site,
-            cursor.as_fd(),
-            no_follow(route.original.terminal.as_c_str()),
-        )?;
-        site.check(route.original.named, terminal)
+        if let Some(expected) = site.named {
+            let terminal = self.stat(&site, cursor.as_fd(), no_follow(name))?;
+            site.check(expected, terminal)?;
+            return Ok(None);
+        }
+        self.live(&site, cursor.as_fd(), parent)?;
+        let mut miss = |check| {
+            site.absence_check = Some(check);
+            match self.stat(&site, cursor.as_fd(), no_follow(name)) {
+                Ok(found) => Err(site.unexpected_presence(NativeSelection::Complete(found))),
+                Err(error) => error.miss(),
+            }
+        };
+        let candidate = miss(AbsenceCheck::ReplayCandidate)?;
+        let recheck = miss(AbsenceCheck::Recheck)?;
+        let limit = self.name_limit(&site, cursor.as_fd())?;
+        Ok(Some(ManifestRootedGap {
+            candidate,
+            recheck,
+            limit,
+        }))
     }
 
     fn root_join(
         &mut self,
-        route: &ManifestPathProof,
+        route: &Route<'_>,
         stage: ValidationStage,
         root: Tuple,
     ) -> ProofResult<()> {
@@ -2129,9 +2620,9 @@ impl Proof<'_> {
     fn rooted(
         &mut self,
         root: BorrowedFd<'_>,
-        route: &ManifestPathProof,
+        route: &Route<'_>,
         stage: ValidationStage,
-    ) -> ProofResult<()> {
+    ) -> ProofResult<Option<ManifestRootedGap>> {
         if !route.recovered.is_empty() {
             self.rooted_walk(root, route, stage, true)?;
         }
@@ -2156,42 +2647,16 @@ impl Proof<'_> {
         else {
             unreachable!("a positive walk rejects a missing endpoint")
         };
-        let root_stat = Site::new(Initial, Rooted, Op::RootHeldStat, 0);
-        let held = self.stat(&root_stat, root, Call::Stat)?;
-        if base.as_raw_fd() == root.as_raw_fd() {
-            root_stat.check(original.base, held)?;
-        }
-        records.corroborate(&root_stat, held)?;
-        let arrival = original.arrival(&root_stat, held)?;
-        let mut route = ManifestPathProof {
-            original,
-            arrival,
-            root: held,
-            ancestry: Vec::new(),
-            recovered: Vec::new(),
-            endpoint: Vec::new(),
-            joins: Vec::new(),
-            scoped: Vec::new(),
+        let replay = Replay {
+            base: original.base,
+            steps: &original.steps,
+            endpoint: &original.terminal,
+            parent: original.terminal_parent,
+            terminal: true,
+            named: Some(original.named),
         };
-        let mut self_parent = false;
-        if arrival.is_none() {
-            route.ancestry = self.ascend(base, &records, held, None)?;
-            self_parent = !root_stat
-                .candidate(held, route.ancestry.last().expect("nonempty ascent").parent)?;
-            if !self_parent {
-                self.recover(base, &records, &mut route)?;
-            }
-        }
-        let mut departure = None;
-        if !self_parent {
-            self.root_join(&route, Initial, held)?;
-            departure = self.endpoint(&mut route, Initial)?;
-            if departure.is_none() {
-                self.rooted(root, &route, Initial)?;
-            }
-        }
-        let outside = self_parent || departure.is_some();
-        if !outside || route.original.linked() {
+        let (route, outside, _) = self.contain(base, root, &records, replay)?;
+        if outside.is_none() || replay.linked() {
             let mut whole = Site::new(Closing, Original, Op::WholeStat, 0);
             whole.expected = Some(selection);
             whole.check(
@@ -2199,66 +2664,156 @@ impl Proof<'_> {
                 self.selection(&whole, base, path, initial)?
                     .expect("closing checks even a nonregular result"),
             )?;
-            let replay = Replay {
-                base: route.original.base,
-                steps: &route.original.steps,
-                endpoint: &route.original.terminal,
-                parent: route.original.terminal_parent,
-                terminal: true,
-                named: Some(route.original.named),
-            };
             let OriginalWalk::Present(repeated) =
                 self.original(base, path, Some(selection), &mut records, Some(replay))?
             else {
                 unreachable!("a positive replay rejects a missing endpoint")
             };
-            let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
-            let observed = self.stat(&closing, root, Call::Stat)?;
-            closing.check(held, observed)?;
-            if repeated.arrival(&closing, observed)? != arrival {
-                return Err(closing.stop(Reason::Changed));
-            }
-            if self_parent {
-                self.ascend(base, &records, observed, Some(&route.ancestry))?;
-            } else {
-                self.root_join(&route, Closing, observed)?;
-                if let Some(index) = departure {
-                    // Recompute from the actual Closing movements. The public
-                    // Outside witness retains the Initial chronology.
-                    let initial = std::mem::replace(&mut route.original, repeated);
-                    if self.endpoint(&mut route, Closing)? != Some(index) {
-                        return Err(closing.stop(Reason::Changed));
-                    }
-                    route.original = initial;
-                } else {
-                    self.rooted(root, &route, Closing)?;
-                }
-            }
+            self.close_route(
+                base,
+                root,
+                &records,
+                &route,
+                Replay {
+                    base: repeated.base,
+                    steps: &repeated.steps,
+                    endpoint: &repeated.terminal,
+                    parent: repeated.terminal_parent,
+                    terminal: true,
+                    named: Some(repeated.named),
+                },
+                outside.as_ref(),
+            )?;
         }
-        if outside {
-            let witness = match departure {
-                Some(departure) => ManifestOutsideWitness::Departure {
-                    arrival: arrival.ok_or_else(|| root_stat.stop(Reason::Changed))?,
-                    departure,
-                },
-                None => ManifestOutsideWitness::SelfParent {
-                    ancestry: route.ancestry,
-                },
-            };
+        if let Some(witness) = outside {
             return Ok(Outside {
-                root: held,
-                original: Box::new(route.original),
+                root: route.root,
+                original: Box::new(original),
                 witness,
                 joins: std::mem::take(&mut self.joins),
             });
         }
-        route.joins = std::mem::take(&mut self.joins);
-        route.scoped = std::mem::take(&mut self.scoped);
-        Ok(Confirmed(Box::new(route)))
+        Ok(Confirmed(Box::new(ManifestPathProof {
+            root: route.root,
+            arrival: route.arrival,
+            ancestry: route.ancestry,
+            recovered: route.recovered,
+            endpoint: route.endpoint,
+            original,
+            joins: std::mem::take(&mut self.joins),
+            scoped: std::mem::take(&mut self.scoped),
+        })))
+    }
+
+    fn contain<'a>(
+        &mut self,
+        base: BorrowedFd<'_>,
+        root: BorrowedFd<'_>,
+        records: &Originals,
+        original: Replay<'a>,
+    ) -> ProofResult<(
+        Route<'a>,
+        Option<ManifestOutsideWitness>,
+        Option<ManifestRootedGap>,
+    )> {
+        let root_stat = Site::new(Initial, Rooted, Op::RootHeldStat, 0);
+        let held = self.stat(&root_stat, root, Call::Stat)?;
+        if base.as_raw_fd() == root.as_raw_fd() {
+            root_stat.check(original.base, held)?;
+        }
+        records.corroborate(&root_stat, held)?;
+        if original.named.is_none() {
+            self.live(&root_stat, root, held)?;
+        }
+        let arrival = original.arrival(&root_stat, held)?;
+        let mut route = Route {
+            original,
+            arrival,
+            root: held,
+            ancestry: Vec::new(),
+            recovered: Vec::new(),
+            endpoint: Vec::new(),
+        };
+        let mut self_parent = false;
+        if arrival.is_none() {
+            route.ancestry = self.ascend(base, records, held, None)?;
+            self_parent = !root_stat
+                .candidate(held, route.ancestry.last().expect("nonempty ascent").parent)?;
+            if !self_parent {
+                self.recover(base, records, &mut route)?;
+            }
+        }
+        let mut departure = None;
+        let mut gap = None;
+        if !self_parent {
+            self.root_join(&route, Initial, held)?;
+            departure = self.endpoint(&mut route, Initial)?;
+            if departure.is_none() {
+                gap = self.rooted(root, &route, Initial)?;
+            }
+        }
+        let outside = if self_parent {
+            Some(ManifestOutsideWitness::SelfParent {
+                ancestry: std::mem::take(&mut route.ancestry),
+            })
+        } else if let Some(departure) = departure {
+            Some(ManifestOutsideWitness::Departure {
+                arrival: arrival.ok_or_else(|| root_stat.stop(Reason::Changed))?,
+                departure,
+            })
+        } else {
+            None
+        };
+        Ok((route, outside, gap))
+    }
+
+    fn close_route(
+        &mut self,
+        base: BorrowedFd<'_>,
+        root: BorrowedFd<'_>,
+        records: &Originals,
+        route: &Route<'_>,
+        repeated: Replay<'_>,
+        outside: Option<&ManifestOutsideWitness>,
+    ) -> ProofResult<Option<ManifestRootedGap>> {
+        let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
+        let observed = self.stat(&closing, root, Call::Stat)?;
+        closing.check(route.root, observed)?;
+        if repeated.named.is_none() {
+            self.live(&closing, root, observed)?;
+        }
+        if repeated.arrival(&closing, observed)? != route.arrival {
+            return Err(closing.stop(Reason::Changed));
+        }
+        if let Some(ManifestOutsideWitness::SelfParent { ancestry }) = outside {
+            self.ascend(base, records, observed, Some(ancestry))?;
+            return Ok(None);
+        }
+        if repeated.named.is_none() && !route.ancestry.is_empty() {
+            self.ascend(base, records, observed, Some(&route.ancestry))?;
+        }
+        self.root_join(route, Closing, observed)?;
+        if let Some(ManifestOutsideWitness::Departure { departure, .. }) = outside {
+            let mut replay = Route {
+                original: repeated,
+                root: observed,
+                arrival: route.arrival,
+                ancestry: Vec::new(),
+                recovered: Vec::new(),
+                endpoint: Vec::new(),
+            };
+            if self.endpoint(&mut replay, Closing)? != Some(*departure) {
+                return Err(closing.stop(Reason::Changed));
+            }
+            return Ok(None);
+        }
+        // Replay::check_position joined every repeated position to this
+        // chronology. Reuse the retained names, including popped edges.
+        self.rooted(root, route, Closing)
     }
 }
 
-/// Confirm an existing named regular file at validation time. Supply the selected
+/// Validate an existing regular file or a provisional pre-build launch path. Supply the selected
 /// manifest directory in both roles for local declarations, or a separately held
 /// repository root for Git. No file content is opened. Ordinary links are resolved from their
 /// live parent. No validation descriptor escapes. Launch requires fresh resolution.
@@ -2271,8 +2826,15 @@ impl Proof<'_> {
 /// Missing or incomparable evidence is insufficient, while disagreement
 /// between comparable observations contradicts the proof.
 ///
-/// A native whole-operand ENOENT remains an OriginalError. After an initial
-/// miss, two original walks must corroborate the same absent name, including
+/// By default, a native whole-operand ENOENT remains an OriginalError.
+/// [ManifestPathDeclaration::pre_build_launch] can instead return
+/// [ManifestValidationOutcome::BuildOutput] for a declared build. The first
+/// missing declaration name must agree from both live directories through
+/// closing. Every unresolved name must fit the deepest parent's finite
+/// NAME_MAX in bytes. An unresolved parent hop cannot qualify. Revalidate
+/// [ManifestPathDeclaration::existing_only] after building and before launch.
+///
+/// After an initial miss, two original walks must corroborate the same absent name, including
 /// no-magic qualification on Linux for linked paths. Diagnostic failures
 /// (including exhaustion of the shared allowance) and loss of a positive
 /// selection at closing are separate uncertainty in [ManifestPathValidation::absence].
@@ -2299,6 +2861,7 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
 ) -> Result<ManifestPathValidation<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
     use ManifestValidationOutcome::*;
     let mut absence = None;
+    let mut build_refusal = None;
     let mut initial_selection = None;
     let outcome = match admitted_path(declaration)? {
         None => Lookup,
@@ -2324,10 +2887,36 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
                         use ManifestAbsenceUncertainty::*;
                         absence = Some(match error.stage {
                             Closing => ManifestPathAbsence::Uncertain(ClosingSelectionLost),
-                            Initial => proof.absence(base, &path).unwrap_or_else(|mut stop| {
-                                stop.finish_name();
-                                ManifestPathAbsence::Uncertain(Stopped(stop))
-                            }),
+                            Initial => match proof.absence(
+                                base,
+                                &path,
+                                declaration.pre_build.then_some(root),
+                                &mut build_refusal,
+                            ) {
+                                Ok((evidence, Some(proof))) => {
+                                    absence = Some(evidence);
+                                    return BuildOutput {
+                                        original_error: error,
+                                        proof,
+                                    };
+                                },
+                                Ok((evidence, None)) => evidence,
+                                Err(mut stop) => {
+                                    stop.finish_name();
+                                    if declaration.pre_build {
+                                        build_refusal = Some(match stop.reason {
+                                            Reason::Changed
+                                            | Reason::LostBinding
+                                            | Reason::ListedThenMissing => {
+                                                ManifestBuildRefusal::Contradiction
+                                            },
+                                            _ => ManifestBuildRefusal::Insufficient,
+                                        });
+                                        stop.scoped = std::mem::take(&mut proof.scoped);
+                                    }
+                                    ManifestPathAbsence::Uncertain(Stopped(stop))
+                                },
+                            },
                         });
                     }
                     error.scoped = proof.scoped;
@@ -2340,6 +2929,7 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
         },
     };
     Ok(ManifestPathValidation {
+        build_refusal,
         absence,
         declaration,
         initial_selection: initial_selection.and_then(NativeSelection::metadata),

@@ -204,7 +204,7 @@ impl Recorder {
             )
         };
         match r.call {
-            Call::Stat => true,
+            Call::Stat | Call::NameMax | Call::Liveness => true,
             Call::StatAt { name, flags: 0 } => whole(name),
             Call::StatAt { name, flags } => {
                 flags == NOFOLLOW

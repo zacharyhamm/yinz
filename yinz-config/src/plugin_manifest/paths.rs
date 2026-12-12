@@ -51,13 +51,35 @@ pub struct ManifestPathDeclaration<'a> {
     field: ManifestPathField,
     source_path: &'a Path,
     operand: DeclarationOperand<'a>,
+    pre_build: bool,
 }
 
 impl<'a> ManifestPathDeclaration<'a> {
+    /// Borrow the launch selected by this manifest. Only a declared build
+    /// enables provisional missing-output validation. Lookup stays a lookup.
+    pub fn pre_build_launch(source: &'a Path, manifest: &'a super::PluginManifest) -> Self {
+        use super::ManifestLaunch;
+        let mut declaration = match &manifest.launch {
+            ManifestLaunch::Exec(command) => Self::command(source, command),
+            ManifestLaunch::Configured { entrypoint, .. } => Self::entrypoint(source, entrypoint),
+        };
+        declaration.pre_build = manifest.build.is_some();
+        declaration
+    }
+
+    /// Require fresh existing-file validation after building and again before launch.
+    pub fn existing_only(self) -> Self {
+        Self {
+            pre_build: false,
+            ..self
+        }
+    }
+
     pub fn command(source_path: &'a Path, command: &'a ManifestCommand) -> Self {
         Self {
             field: ManifestPathField::Command,
             source_path,
+            pre_build: false,
             operand: DeclarationOperand::Program(command),
         }
     }
@@ -66,6 +88,7 @@ impl<'a> ManifestPathDeclaration<'a> {
         Self {
             field: ManifestPathField::Build,
             source_path,
+            pre_build: false,
             operand: DeclarationOperand::Program(command),
         }
     }
@@ -74,6 +97,7 @@ impl<'a> ManifestPathDeclaration<'a> {
         Self {
             field: ManifestPathField::Entrypoint,
             source_path,
+            pre_build: false,
             operand: DeclarationOperand::File(path),
         }
     }
@@ -82,6 +106,7 @@ impl<'a> ManifestPathDeclaration<'a> {
         Self {
             field: ManifestPathField::AgentProvider,
             source_path,
+            pre_build: false,
             operand: DeclarationOperand::File(path),
         }
     }
@@ -887,6 +912,8 @@ pub(super) enum Call<'a> {
         flags: i32,
     },
     Stat,
+    Liveness,
+    NameMax,
     OpenAt {
         name: &'a CStr,
         flags: i32,
@@ -913,6 +940,8 @@ pub(super) struct Request<'a> {
 
 #[derive(Debug)]
 pub(super) enum Reply {
+    Liveness(NativePathMetadata, libc::nlink_t),
+    NameMax(ManifestNameLimit),
     Metadata(NativePathMetadata),
     Directory(OwnedFd),
     Link(ManifestLinkTarget),
