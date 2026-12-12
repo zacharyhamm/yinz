@@ -290,12 +290,23 @@ impl Measured {
     }
 }
 
+// tempfile wraps mkdir errors with the path, preserving the kind but not a raw errno.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum SetupKind {
+    ReadOnlyFilesystem,
+    StorageFull,
+    QuotaExceeded,
+    PermissionDenied,
+    Unexpected(String),
+}
+
 // Only independently observed, recognized limitations can excuse an ordinary run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Shortfall {
     Owner(u32),
     Setup(i32),
+    WrappedSetup(SetupKind),
     Access(i32),
     Statx(i32),
     Mask(u32),
@@ -329,9 +340,13 @@ impl Unavailable {
         );
         let need = match self.observed {
             Owner(0) => "non-root effective uid",
-            Setup(libc::EROFS | libc::ENOSPC | libc::EDQUOT | libc::EACCES | libc::EMFILE) => {
-                "writable owned temporary layout and free descriptors"
-            },
+            Setup(libc::EROFS | libc::ENOSPC | libc::EDQUOT | libc::EACCES | libc::EMFILE)
+            | WrappedSetup(
+                SetupKind::ReadOnlyFilesystem
+                | SetupKind::StorageFull
+                | SetupKind::QuotaExceeded
+                | SetupKind::PermissionDenied,
+            ) => "writable owned temporary layout and free descriptors",
             Access(libc::EACCES | libc::EPERM) => "effective search, enumeration and lookup access",
             Statx(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM) => "working statx",
             Mask(mask) if !complete_mask(mask) => "type, inode and mount ID in statx mask",
@@ -443,10 +458,25 @@ fn verify(
 type Probe<T> = Result<T, Unavailable>;
 
 fn setup(operation: &str, error: io::Error) -> Unavailable {
+    if let Some(raw) = error.raw_os_error() {
+        return Unavailable::new(
+            "roster",
+            format!("setup {operation} errno"),
+            Shortfall::Setup(raw),
+        );
+    }
+    // Never infer an errno from the message or a broad kind such as Uncategorized.
+    let kind = match error.kind() {
+        io::ErrorKind::ReadOnlyFilesystem => SetupKind::ReadOnlyFilesystem,
+        io::ErrorKind::StorageFull => SetupKind::StorageFull,
+        io::ErrorKind::QuotaExceeded => SetupKind::QuotaExceeded,
+        io::ErrorKind::PermissionDenied => SetupKind::PermissionDenied,
+        other => SetupKind::Unexpected(format!("{other:?}")),
+    };
     Unavailable::new(
         "roster",
-        format!("setup {operation} errno"),
-        Shortfall::Setup(error.raw_os_error().expect("fixture setup errno")),
+        format!("setup {operation}: {error}"),
+        Shortfall::WrappedSetup(kind),
     )
 }
 
@@ -1373,7 +1403,48 @@ pub(super) fn accounting() {
     assert!(before.restored(&after).is_err());
 }
 
+fn setup_diagnostics() {
+    for raw in [libc::EROFS, libc::ENOSPC, libc::EDQUOT, libc::EACCES] {
+        let source = io::Error::from_raw_os_error(raw);
+        let message = format!("{source} at path /fixture");
+        let wrapped = io::Error::new(source.kind(), message.clone());
+        assert_eq!(wrapped.raw_os_error(), None);
+        let p = Preflight::Unavailable(setup("tempdir", wrapped));
+        let report = encode(&p, &[]).unwrap();
+        let ordinary = receive(&REQUIRED, true, report.as_bytes(), false).unwrap();
+        let guarded = receive(&REQUIRED, true, report.as_bytes(), true).unwrap_err();
+        for diagnostic in [ordinary, guarded.to_string()] {
+            for detail in [
+                "unavailable",
+                "roster setup tempdir",
+                &message,
+                "need writable",
+            ] {
+                assert!(diagnostic.contains(detail), "{diagnostic}");
+            }
+            assert!(!diagnostic.contains(PREFIX));
+        }
+        assert!(verify(&REQUIRED, Some(&p), &[], false, false).is_err());
+    }
+
+    let unexpected = io::Error::other("unexpected failure at path /fixture");
+    let p = Preflight::Unavailable(setup("tempdir", unexpected));
+    let report = encode(&p, &[]).unwrap();
+    for guarded in [false, true] {
+        let error = receive(&REQUIRED, true, report.as_bytes(), guarded).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("setup tempdir: unexpected failure at path /fixture"));
+    }
+
+    // A raw errno remains authoritative even when its kind is PermissionDenied.
+    let raw = |code| setup("open repo/team", io::Error::from_raw_os_error(code));
+    assert!(raw(libc::EMFILE).reason().is_ok());
+    assert!(raw(libc::EPERM).reason().is_err());
+}
+
 pub(super) fn diagnostics() {
+    setup_diagnostics();
     let (mut m, required, mut records) = modeled();
     for (op, observed) in [
         ("statx errno", Shortfall::Statx(libc::ENOSYS)),
