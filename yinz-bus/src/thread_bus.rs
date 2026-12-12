@@ -1,4 +1,18 @@
 //! Definitions and helpers for sending and receiving messages between threads.
+//!
+//! [`ThreadSenders`] holds a sender to each server thread. `send_to_screen` and `send_to_pty`
+//! deliver an instruction by the class its type declares in [`crate::delivery`]: a best-effort
+//! instruction sent after the session begins shutting down is dropped without an error, and a
+//! required one fails whenever it was not queued, so its producer can clean up. The call site
+//! does not choose. The other threads' instructions are all best-effort.
+//!
+//! An event for a plugin goes through [`ThreadSenders::send_plugin_event`], which hands an
+//! asynchronous completion to the reply mailbox of the runtime that started the operation (see
+//! [`crate::plugin_replies`]); `send_to_plugin` refuses a raw plugin event.
+//!
+//! Work that must reach no thread, such as a scratch pane grid, uses
+//! [`ThreadSenders::detached`]. Tests drain unwanted traffic with `ThreadSenders::sink`, which
+//! is built only for tests and the `test-support` feature.
 
 use crate::{
     background_jobs::BackgroundJob,

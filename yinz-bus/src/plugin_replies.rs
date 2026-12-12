@@ -5,6 +5,10 @@
 //! executor. [`ThreadSenders::send_plugin_event`] routes every such event through here, so a
 //! runtime in cleanup still receives the replies it is owed and a disposed one never sees them.
 //! [`ThreadSenders::send_to_plugin`] refuses a raw `PluginEvent`, which would skip the mailbox.
+//!
+//! An event with no generation is not a reply: `send_plugin_event` sends it as an ordinary
+//! `Update` for the plugin, to whichever runtime is current. Plugin notifications follow the
+//! bus's best-effort delivery (see [`crate::delivery`]).
 
 use crate::plugins::{PluginId, PluginInstruction};
 use crate::thread_bus::ThreadSenders;

@@ -74,6 +74,22 @@ pub struct InitialTab {
 ///
 /// `IntoStaticStr` yields the variant name, which panic and error reports use as the
 /// instruction's label (`screen_thread: Render`).
+///
+/// # Adding a variant
+///
+/// - Address a pane or a tab with a [`PaneTarget`] or [`TabTarget`] field on the operation's
+///   existing family, not with a new `*WithPaneId`, `*InPaneId` or `*WithTabId` variant.
+///   Dispatch refuses a target kind an operation does not handle, on its completion.
+/// - Carry a payload of more than about five fields as one boxed, named request struct,
+///   `Variant(Box<VariantRequest>)`, so that every field is moved by name.
+/// - Classify the variant in [`ScreenInstruction::profile`] (`screen_profile.rs`): when a
+///   migration lets it through, whether it reports for an attachment, and which panes it names
+///   for a headless plugin. That match has no wildcard arm, so the variant does not compile
+///   until it is classified.
+/// - Classify its delivery in [`ScreenInstruction::delivery`] (`delivery.rs`): make it
+///   [`Delivery::Required`](crate::delivery::Delivery::Required) when its producer must clean up
+///   or must not acknowledge after a failed delivery, so `send_to_screen` reports that failure
+///   even during shutdown.
 #[derive(Debug, Clone, strum_macros::IntoStaticStr)]
 pub enum ScreenInstruction {
     NativeRenderRequest(ClientId, yinz_types::render_negotiation::Request),
