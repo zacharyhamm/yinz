@@ -2402,9 +2402,13 @@ pub(super) fn bounds() {
     );
     #[cfg(target_os = "linux")]
     {
+        // Leave headroom for native lookup. At 39 links WholeStat could
+        // return ELOOP before the work we want to measure. Even counting
+        // only dots and target passes, 16 * (2 * 1800 + 11 * 57) = 67,632.
+        const LINKS: usize = 16;
         let mut names = String::from("file");
-        for i in 0..39 {
-            let next = if i == 38 {
+        for i in 0..LINKS {
+            let next = if i + 1 == LINKS {
                 "file".to_owned()
             } else {
                 format!("l{}", i + 1)
@@ -2416,11 +2420,14 @@ pub(super) fn bounds() {
         let f = Fixture::new(&base, &base, "./l0", &[names.as_bytes()]);
         let s = f.run(LIMIT, None, None);
         assert!(s.value.initial_selection.is_some());
+        assert_eq!(s.diagnostic().stage, Closing);
         assert_eq!(s.diagnostic().reason, Stop::Exhausted);
         assert_eq!(s.peak, 1);
         let paid = s.cost(s.bills.len() - 1);
         assert!(paid + s.bills.last().unwrap().cost > LIMIT);
-        eprintln!("39 links native selection, real limit stopped at {paid} units, peak 1 restored");
+        eprintln!(
+            "{LINKS} links native selection, real limit stopped at {paid} units, peak 1 restored"
+        );
     }
 }
 
