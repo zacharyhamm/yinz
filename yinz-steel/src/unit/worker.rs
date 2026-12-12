@@ -95,7 +95,6 @@ fn history_worker_releases_transcripts_between_refreshes() {
           (yinz-post-plugin name (yinz-json-string (hash "run" (hash "entries" (list (hash "text" (keep-newest entries))) "omitted_entries" (- (length entries) 1))))))
         (yinz-register-workers (hash "history" history-worker))
     "#).unwrap().result.unwrap();
-    assert_eq!(quiet(worker.describe_names().unwrap()), ["probe"]);
     worker
         .invoke("yinz-worker-bind", vec![json!("history")])
         .unwrap()
@@ -720,6 +719,7 @@ fn worker_sdk_discovers_binds_and_dispatches_named_worker() {
             .unwrap(),
         json!(["probe"])
     );
+    assert_eq!(quiet(worker.describe_names().unwrap()), ["probe"]);
     worker
         .invoke("yinz-worker-bind", vec![json!("probe")])
         .unwrap()
