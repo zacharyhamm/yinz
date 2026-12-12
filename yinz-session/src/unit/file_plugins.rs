@@ -549,6 +549,8 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
 
     let intermediate = parse_manifest(source, "runner \"exec\"\ncommand \"./é//./../nested/hop/name\" \"kept\"\nagent-provider \"./é//./../nested/hop/name\"\n").unwrap();
     let terminal = parse_manifest(source, "runner \"python\"\nentrypoint \"./é//./../nested/name-link\"\nbuild \"./é//./../nested/name-link\" \"kept\"\n").unwrap();
+    // Both spellings select the same file, even when the first link names a directory.
+    let selected = fs::metadata(shared.join("name")).unwrap();
     for (declaration, field, field_name, spelling, args, link_role, range, name_bytes, link_path) in [
         (
             Declaration::command(source, exec(&intermediate.launch)),
@@ -598,7 +600,7 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         let validation =
             validate_manifest_path(declaration, tools_fd.as_fd(), repo_fd.as_fd()).unwrap();
         declaration_matches(validation.declaration, field, field_name, spelling, args);
-        if unavailable(&validation, &tools_fd, &fs::metadata(&link_path).unwrap()) {
+        if unavailable(&validation, &tools_fd, &selected) {
             continue;
         }
         let Verdict::LinkHandoff {
@@ -613,10 +615,7 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         };
         assert_eq!(role, link_role);
         assert_component(&name, spelling, range.clone(), name_bytes);
-        assert_native(
-            validation.initial_selection.unwrap(),
-            &fs::metadata(shared.join("name")).unwrap(),
-        );
+        assert_native(validation.initial_selection.unwrap(), &selected);
         assert_native(named, &fs::symlink_metadata(&link_path).unwrap());
         assert_walk(&steps, spelling, &tools_stat, regular_walk);
         assert!(matches!(parent, ManifestPathParent::OwnedReached(_)));
@@ -639,7 +638,6 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         assert_eq!(role, link_role);
         assert_walk(&steps, original.spelling(), &tools_stat, regular_walk);
         assert_component(&name, original.spelling(), range, name_bytes);
-        let selected = fs::metadata(shared.join("name")).unwrap();
         assert_native(initial_selection, &selected);
         assert_native(named, &fs::symlink_metadata(link_path).unwrap());
         let live = live_stat(&parent);

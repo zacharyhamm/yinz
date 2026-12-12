@@ -4696,6 +4696,14 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
     assert_eq!(names(&proof.recovered), [c"team", c"nested"]);
     assert_eq!(names(&proof.endpoint), [c"team", c"bin"]);
     assert_eq!(
+        [proof.recovered[0].child, proof.recovered[1].child],
+        [team, nested]
+    );
+    assert_eq!(
+        [proof.endpoint[0].child, proof.endpoint[1].child],
+        [team, bin]
+    );
+    assert_eq!(
         proof.endpoint[1].original,
         Some(original_position(5, c"bin", 23))
     );
@@ -4722,7 +4730,11 @@ fn repeated_recovery(census: &Census, tree: &Layout, sweep: bool) {
                 (false, c"team", team),
                 (false, c"bin", bin)
             ]
-            .map(|(prefix, name, m)| (prefix, name, Some(Observation::Metadata(m))))
+            .map(|(prefix, name, m)| (
+                prefix,
+                name,
+                Some(Observation::Metadata(object_stat(m)))
+            ))
         );
     }
     let scans: Vec<_> = run
@@ -5245,13 +5257,8 @@ fn parent_contrasts(census: &Census, t: &Layout) {
         assert_eq!(run.changes, 1);
         let d = run.stop(Stop::Changed, None);
         assert_eq!(
-            (d.stage, d.operation, position(d), d.from),
-            (
-                Initial,
-                Op::ParentHeldStat,
-                Some(0..2),
-                Some(held(base.as_raw_fd()))
-            )
+            (d.stage, d.operation, position(d)),
+            (Initial, Op::ParentHeldStat, Some(0..2))
         );
         assert!(run.events.last().unwrap().comparison);
         assert_eq!(
@@ -5277,6 +5284,7 @@ fn parent_contrasts(census: &Census, t: &Layout) {
         let previous = &run.events[run.events.len() - 2];
         if path == RETURN {
             assert_eq!(d.side, Original);
+            assert_eq!(d.from, Some(object_stat(held(base.as_raw_fd()))));
             assert_eq!(d.related.as_ref().unwrap().component.range(), 11..16);
             assert_eq!((d.expected, d.observed), (Some(genuine), Some(spare)));
             assert_eq!(
@@ -5298,6 +5306,7 @@ fn parent_contrasts(census: &Census, t: &Layout) {
             );
         } else {
             assert_eq!(d.side, Recovery);
+            assert_eq!(d.from, Some(held(base.as_raw_fd())));
             assert_eq!((d.expected, d.observed), (Some(spare), Some(genuine)));
             assert!(
                 previous.matches(Initial, Recovery, Op::ParentHeldStat)
