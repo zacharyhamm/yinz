@@ -1331,9 +1331,11 @@ impl Proof<'_> {
                 let named = self
                     .stat(&site, cursor.as_fd(), no_follow(name.as_c_str()))
                     .map_err(|mut error| {
-                        // A repeated name can disappear before its second
-                        // successful observation, including on a detour.
+                        // A linked expansion relies on its prior bindings,
+                        // including detours. Preserve the plain walk's native
+                        // failure when a repeat stat itself is unavailable.
                         if stage == Initial
+                            && !records.targets.is_empty()
                             && error.errno == Some(libc::ENOENT)
                             && let Some((prior, binding)) = records
                                 .bindings
