@@ -60,10 +60,20 @@ fn plugin_frames_discard_osc52_clipboard_payloads_for_each_client() {
     for _ in 0..10 {
         for client in clients {
             pane.handle_plugin_bytes(client, b"\x1b]52;c;aGVsbG8=\x07".to_vec());
-            assert!(pane.grids[&client].pending_clipboard_updates.is_empty());
+            assert!(pane
+                .grids
+                .get_mut(&client)
+                .unwrap()
+                .take_pending_clipboard_updates()
+                .is_empty());
             pane.handle_plugin_bytes(client, b"\x1b]52;c;d29y".to_vec());
             pane.handle_plugin_bytes(client, b"bGQ=\x1b\\visible".to_vec());
-            assert!(pane.grids[&client].pending_clipboard_updates.is_empty());
+            assert!(pane
+                .grids
+                .get_mut(&client)
+                .unwrap()
+                .take_pending_clipboard_updates()
+                .is_empty());
             assert!(pane.dump_screen(false, Some(client)).contains("visible"));
         }
     }
@@ -890,9 +900,9 @@ fn a_plugins_kitty_replies_are_dropped_rather_than_queued_for_a_pty_it_does_not_
         ClientId::new(1),
         b"\x1b_Ga=q,i=31,s=1,v=1,t=d,f=24;AAAA\x1b\\".to_vec(),
     );
-    let grid = pane.grids.get(&ClientId::new(1)).expect("grid");
-    assert!(grid.pending_messages_to_pty.is_empty());
-    assert!(grid.pending_forwarded_queries.is_empty());
+    let grid = pane.grids.get_mut(&ClientId::new(1)).expect("grid");
+    assert!(grid.take_pending_messages_to_pty().is_empty());
+    assert!(!grid.has_pending_forwarded_queries());
 }
 
 /// A load old enough to be past the indicator's grace period, so it draws at once.

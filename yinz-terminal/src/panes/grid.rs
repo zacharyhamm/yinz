@@ -764,9 +764,9 @@ impl Drop for ProvisionalText {
 }
 
 pub struct Grid {
-    pub(crate) lines_above: VecDeque<Row>,
+    lines_above: VecDeque<Row>,
     pub(crate) viewport: VecDeque<Row>,
-    pub(crate) lines_below: VecDeque<Row>,
+    lines_below: VecDeque<Row>,
     horizontal_tabstops: BTreeSet<usize>,
     alternate_screen_state: Option<AlternateScreenState>,
     cursor: Cursor,
@@ -788,8 +788,8 @@ pub struct Grid {
     kitty_parser: KittyCommandParser,
     kitty_host_support: KittyHostSupport,
     sixel_host_support: bool,
-    pub changed_colors: Option<[Option<AnsiCode>; 256]>,
-    pub should_render: bool,
+    changed_colors: Option<[Option<AnsiCode>; 256]>,
+    pub(crate) should_render: bool,
     /// While synchronized output holds renders back, when that lock lapses. Process-local: a
     /// migrated lock is restored with a fresh deadline.
     render_lock_deadline: Option<std::time::Instant>,
@@ -801,50 +801,50 @@ pub struct Grid {
     completed_sixel: Vec<SixelImageChunk>,
     completed_kitty: Vec<KittyImageChunk>,
     repaint_completed_text: bool,
-    pub cursor_key_mode: bool, // DECCKM - when set, cursor keys should send ANSI direction codes (eg. "OD") instead of the arrow keys (eg. "[D")
-    pub bracketed_paste_mode: bool, // when set, paste instructions to the terminal should be escaped with a special sequence
-    pub erasure_mode: bool,         // ERM
-    pub sixel_scrolling: bool,      // DECSDM
-    pub insert_mode: bool,
-    pub disable_linewrap: bool,
-    pub new_line_mode: bool, // Automatic newline LNM
-    pub clear_viewport_before_rendering: bool,
-    pub width: usize,
-    pub height: usize,
-    pub pending_messages_to_pty: Vec<Vec<u8>>,
-    pub selection: Selection,
+    cursor_key_mode: bool, // DECCKM - when set, cursor keys should send ANSI direction codes (eg. "OD") instead of the arrow keys (eg. "[D")
+    bracketed_paste_mode: bool, // when set, paste instructions to the terminal should be escaped with a special sequence
+    erasure_mode: bool,         // ERM
+    sixel_scrolling: bool,      // DECSDM
+    insert_mode: bool,
+    disable_linewrap: bool,
+    new_line_mode: bool, // Automatic newline LNM
+    clear_viewport_before_rendering: bool,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pending_messages_to_pty: Vec<Vec<u8>>,
+    selection: Selection,
     agent_theme: Rc<crate::agent_theme::SourcePalette>,
     agent_palettes: Vec<std::rc::Weak<crate::agent_theme::SourcePalette>>,
     agent_launch: Option<yinz_types::agent::theme::AgentThemeLaunch>,
     detected_theme_interval: Option<String>,
-    pub pending_agent_theme_updates: Vec<yinz_types::agent::theme::AgentThemeEvent>,
+    pending_agent_theme_updates: Vec<yinz_types::agent::theme::AgentThemeEvent>,
     history_replay: Option<(
         yinz_types::agent::theme::AgentThemeHandoff,
         Vec<Rc<crate::agent_theme::SourcePalette>>,
     )>,
     copied_text_selection: Option<Selection>,
     text_selection_active: bool,
-    pub title: Option<String>,
-    pub is_scrolled: bool,
-    pub link_handler: Rc<RefCell<LinkHandler>>,
-    pub ring_bell: bool,
+    title: Option<String>,
+    pub(crate) is_scrolled: bool,
+    link_handler: Rc<RefCell<LinkHandler>>,
+    ring_bell: bool,
     scrollback_buffer_lines: usize,
-    pub mouse_mode: MouseMode,
-    pub mouse_tracking: MouseTracking,
-    pub focus_event_tracking: bool,
+    mouse_mode: MouseMode,
+    mouse_tracking: MouseTracking,
+    focus_event_tracking: bool,
     /// Has the app in this pane subscribed to host color-palette theme
     /// notifications via `CSI ? 2031 h`? When true, host-emitted DSR 997
     /// notifications (received by the client and forwarded as
     /// `ScreenInstruction::HostTerminalThemeChanged`) are pushed onto
     /// `pending_messages_to_pty` for this pane.
-    pub color_palette_notification_enabled: bool,
-    pub search_results: SearchResult,
-    pub pending_clipboard_updates: Vec<String>,
+    color_palette_notification_enabled: bool,
+    pub(crate) search_results: SearchResult,
+    pending_clipboard_updates: Vec<String>,
     program_status_revision: u64,
-    pub program_status: yinz_host_protocol::program_status::ProgramStatusRecords,
-    pub applicable_program_status: yinz_host_protocol::program_status::ProgramStatusRecords,
-    pub pending_osc7_cwd: Option<std::path::PathBuf>,
-    pub pending_desktop_notifications: Vec<PendingNotification>,
+    program_status: yinz_host_protocol::program_status::ProgramStatusRecords,
+    applicable_program_status: yinz_host_protocol::program_status::ProgramStatusRecords,
+    pending_osc7_cwd: Option<std::path::PathBuf>,
+    pending_desktop_notifications: Vec<PendingNotification>,
     notification_tracker: NotificationTracker,
     /// Whitelisted host-terminal queries intercepted from the app running
     /// in this pane (CSI 14t / 16t pixel-dim queries, OSC 52 clipboard
@@ -852,8 +852,8 @@ pub struct Grid {
     /// outside the pane; the reply is later routed back to this pane's pty.
     /// Color queries (OSC 10 / 11 / 4) are answered in the pane from the
     /// application baseline and never appear here.
-    pub pending_forwarded_queries: Vec<crate::host_query::HostQuery>,
-    pub pending_nested_session_messages: Vec<NestedSessionMessage>,
+    pending_forwarded_queries: Vec<crate::host_query::HostQuery>,
+    pending_nested_session_messages: Vec<NestedSessionMessage>,
     ui_component_bytes: Option<Vec<u8>>,
     nested_frame_bytes: Option<Vec<u8>>,
     xtgettcap_bytes: Option<Vec<u8>>,
@@ -862,7 +862,7 @@ pub struct Grid {
     arrow_fonts: bool,
     styled_underlines: bool,
     osc8_hyperlinks: bool,
-    pub supports_kitty_keyboard_protocol: bool, // has the app requested kitty keyboard support?
+    supports_kitty_keyboard_protocol: bool, // has the app requested kitty keyboard support?
     explicitly_disable_kitty_keyboard_protocol: bool, // has kitty keyboard support been explicitly
     // disabled by user config?
     click: Click,
@@ -872,16 +872,16 @@ pub struct Grid {
     /// palette-indexed / named variants silently, so this field can be
     /// converted to an `OSC 10` reply without fallibility and the
     /// render path can wrap it unconditionally.
-    pub pane_default_fg: Option<(u8, u8, u8)>,
+    pane_default_fg: Option<(u8, u8, u8)>,
     /// Pane-scoped override for the default background colour. Same
     /// invariant as `pane_default_fg`.
-    pub pane_default_bg: Option<(u8, u8, u8)>,
+    pane_default_bg: Option<(u8, u8, u8)>,
     application_fg: Option<(u8, u8, u8)>,
     application_bg: Option<(u8, u8, u8)>,
-    pub plugin_highlights: HashMap<PluginId, Vec<(String, CompiledHighlight)>>,
+    plugin_highlights: HashMap<PluginId, Vec<(String, CompiledHighlight)>>,
     // key: plugin_id (u32), inner vec: (pattern, compiled) pairs
-    pub hover_position: Option<Position>, // pane-relative cursor cell; None when outside pane
-    pub cached_hover_tooltip: Option<String>,
+    hover_position: Option<Position>, // pane-relative cursor cell; None when outside pane
+    cached_hover_tooltip: Option<String>,
     osc133_markers_seen: bool,
     osc133_command_selection: bool,
     /// The output of the last copied command, painted for a moment as feedback for
@@ -3703,12 +3703,119 @@ impl Grid {
     pub fn mark_for_rerender(&mut self) {
         self.should_render = true;
     }
+    /// Whether something changed since the pane last rendered this grid.
+    pub fn should_render(&self) -> bool {
+        self.should_render
+    }
+    pub fn set_should_render(&mut self, should_render: bool) {
+        self.should_render = should_render;
+    }
     /// Changes during parsing can be detected without constructing presentation snapshots.
     pub fn program_status_revision(&self) -> u64 {
         self.program_status_revision
     }
     fn advance_program_status_revision(&mut self) {
         self.program_status_revision = self.program_status_revision.wrapping_add(1);
+    }
+    /// Every program status the app in this pane reported, current or not.
+    pub fn program_status(&self) -> &yinz_host_protocol::program_status::ProgramStatusRecords {
+        &self.program_status
+    }
+    /// The reported statuses that still describe what the pane is doing.
+    pub fn applicable_program_status(
+        &self,
+    ) -> &yinz_host_protocol::program_status::ProgramStatusRecords {
+        &self.applicable_program_status
+    }
+    /// Forget the transient statuses and stop applying any, for a pane whose process exited.
+    ///
+    /// Outside the parse-time contract of [`Grid::program_status_revision`]: this neither
+    /// advances the revision nor asks for a render. The pane decides what to repaint and
+    /// whom to tell.
+    pub fn drop_transient_program_status(&mut self) {
+        self.program_status.drop_transient();
+        self.applicable_program_status.clear_all();
+    }
+    /// Stop applying every reported status, and return whether any was applied.
+    ///
+    /// Outside the parse-time contract of [`Grid::program_status_revision`]: this neither
+    /// advances the revision nor asks for a render. A caller that gets `true` back repaints
+    /// and notifies as it sees fit.
+    pub fn clear_applicable_program_status(&mut self) -> bool {
+        self.applicable_program_status.clear_all()
+    }
+    pub fn width(&self) -> usize {
+        self.width
+    }
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    /// Whether the viewport is scrolled back from the live bottom of the output.
+    pub fn is_scrolled(&self) -> bool {
+        self.is_scrolled
+    }
+    /// Bytes the grid has queued for the pane's pty, oldest first, leaving none queued.
+    pub fn take_pending_messages_to_pty(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_messages_to_pty)
+    }
+    pub fn take_pending_agent_theme_updates(
+        &mut self,
+    ) -> Vec<yinz_types::agent::theme::AgentThemeEvent> {
+        std::mem::take(&mut self.pending_agent_theme_updates)
+    }
+    pub fn take_pending_forwarded_queries(&mut self) -> Vec<crate::host_query::HostQuery> {
+        std::mem::take(&mut self.pending_forwarded_queries)
+    }
+    pub fn has_pending_forwarded_queries(&self) -> bool {
+        !self.pending_forwarded_queries.is_empty()
+    }
+    pub fn take_pending_nested_session_messages(&mut self) -> Vec<NestedSessionMessage> {
+        std::mem::take(&mut self.pending_nested_session_messages)
+    }
+    pub fn take_pending_clipboard_updates(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_clipboard_updates)
+    }
+    pub fn take_pending_desktop_notifications(&mut self) -> Vec<PendingNotification> {
+        std::mem::take(&mut self.pending_desktop_notifications)
+    }
+    pub fn take_pending_osc7_cwd(&mut self) -> Option<std::path::PathBuf> {
+        self.pending_osc7_cwd.take()
+    }
+    /// DECCKM: cursor keys send application sequences (`ESC O D`) rather than `ESC [ D`.
+    pub fn cursor_key_mode(&self) -> bool {
+        self.cursor_key_mode
+    }
+    /// Whether the app asked for pasted text wrapped in bracketed-paste markers.
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.bracketed_paste_mode
+    }
+    /// LNM: a line feed also returns the cursor to the first column.
+    pub fn new_line_mode(&self) -> bool {
+        self.new_line_mode
+    }
+    pub fn mouse_tracking(&self) -> &MouseTracking {
+        &self.mouse_tracking
+    }
+    /// Whether the app asked for the kitty keyboard protocol.
+    pub fn supports_kitty_keyboard_protocol(&self) -> bool {
+        self.supports_kitty_keyboard_protocol
+    }
+    /// The window title the app set (OSC 0 or 2, or popped from its title stack), if any.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+    pub fn search_results(&self) -> &SearchResult {
+        &self.search_results
+    }
+    pub fn cached_hover_tooltip(&self) -> Option<&str> {
+        self.cached_hover_tooltip.as_deref()
+    }
+    /// Whether the app rang the bell since the pane last cleared it.
+    pub fn ring_bell(&self) -> bool {
+        self.ring_bell
+    }
+    pub fn clear_ring_bell(&mut self) {
+        self.ring_bell = false;
     }
     pub fn reset_terminal_state(&mut self) {
         self.invalidate_scroll_offset();

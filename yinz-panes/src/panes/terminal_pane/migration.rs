@@ -49,7 +49,7 @@ impl TerminalPane {
     pub(super) fn fit_restored_grid(&mut self) {
         let rows = self.get_content_rows();
         let cols = self.get_content_columns();
-        if self.grid.height != rows || self.grid.width != cols {
+        if self.grid.height() != rows || self.grid.width() != cols {
             if self.banner.is_some() {
                 self.reflow_lines();
             } else {

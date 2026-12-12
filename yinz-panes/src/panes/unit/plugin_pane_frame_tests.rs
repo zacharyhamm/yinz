@@ -129,8 +129,8 @@ fn mixed_kitty_and_text_in_a_plugin_frame_preserve_placement_order() {
     assert_eq!(lines[1].trim_end(), "  BC");
     // The OSC 10 query is answered locally from the application baseline; plugin
     // panes have no PTY, so the reply is discarded like any other.
-    assert!(grid.pending_messages_to_pty.is_empty());
-    assert!(grid.pending_forwarded_queries.is_empty());
+    assert!(grid.take_pending_messages_to_pty().is_empty());
+    assert!(!grid.has_pending_forwarded_queries());
 }
 
 #[test]
@@ -197,11 +197,11 @@ fn runs_and_reconstructed_prefixes_preserve_plugin_output() {
         frame.extend_from_slice(b"head\x1b_Xignored\x1b\\tail\x1b_Gq=2,a=d,d=A\x1b\\end");
         pane.handle_plugin_bytes(client, frame);
 
-        let grid = pane.grids.get(&client).expect("plugin grid");
+        let grid = pane.grids.get_mut(&client).expect("plugin grid");
         assert_eq!(grid.dump_screen(false).trim_end(), "headtailend");
         assert_eq!(grid.kitty_commands_handled(), 1);
-        assert!(grid.pending_messages_to_pty.is_empty());
-        assert!(grid.pending_forwarded_queries.is_empty());
+        assert!(grid.take_pending_messages_to_pty().is_empty());
+        assert!(!grid.has_pending_forwarded_queries());
     }
 }
 

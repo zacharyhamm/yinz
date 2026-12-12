@@ -68,7 +68,7 @@ fn editing_a_search_preserves_options_and_replaces_old_matches() {
 
     for input in ["quam", "x", "\u{7f}", "\0", "quam"] {
         pane.update_search_term(input);
-        let search = &pane.grid.search_results;
+        let search = &pane.grid.search_results();
         assert!(search.case_insensitive, "after {input:?}");
         assert!(search.whole_word_only, "after {input:?}");
         assert!(search.wrap_search, "after {input:?}");
@@ -83,9 +83,9 @@ fn editing_a_search_preserves_options_and_replaces_old_matches() {
         }
     }
     pane.clear_search();
-    assert!(pane.grid.search_results.needle.is_empty());
-    assert!(pane.grid.search_results.selections.is_empty());
-    assert!(!pane.grid.search_results.has_modifiers_set());
+    assert!(pane.grid.search_results().needle.is_empty());
+    assert!(pane.grid.search_results().selections.is_empty());
+    assert!(!pane.grid.search_results().has_modifiers_set());
 }
 
 #[test]
@@ -274,8 +274,8 @@ pub fn searching_inside_and_scroll() {
         format!("{:?}", terminal_pane.grid)
     );
     assert_eq!(
-        terminal_pane.grid.search_results.active.as_ref(),
-        terminal_pane.grid.search_results.selections.last()
+        terminal_pane.grid.search_results().active.as_ref(),
+        terminal_pane.grid.search_results().selections.last()
     );
     // Scrolling up until a new search result appears
     terminal_pane.scroll_up(4);
@@ -283,8 +283,8 @@ pub fn searching_inside_and_scroll() {
     // Scrolling back down should give the same result as before
     terminal_pane.scroll_down(4);
     assert_eq!(
-        terminal_pane.grid.search_results.active.as_ref(),
-        terminal_pane.grid.search_results.selections.last()
+        terminal_pane.grid.search_results().active.as_ref(),
+        terminal_pane.grid.search_results().selections.last()
     );
     assert_snapshot!(
         "grid_copy_quam_highlighted_cursor_bottom",
@@ -293,10 +293,10 @@ pub fn searching_inside_and_scroll() {
 
     // Scrolling up until a the active marker goes out of view
     terminal_pane.scroll_up(5);
-    assert_eq!(terminal_pane.grid.search_results.active, None);
+    assert_eq!(terminal_pane.grid.search_results().active, None);
 
     terminal_pane.scroll_down(5);
-    assert_eq!(terminal_pane.grid.search_results.active, None);
+    assert_eq!(terminal_pane.grid.search_results().active, None);
     assert_snapshot!(
         "grid_copy_quam_highlighted",
         format!("{:?}", terminal_pane.grid)

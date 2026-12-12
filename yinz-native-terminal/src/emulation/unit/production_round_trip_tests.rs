@@ -839,8 +839,8 @@ mod shifts {
             if self.geometry {
                 let geometry = GeometryRecord {
                     panes: vec![PaneRect {
-                        cols: self.grid.width as u16,
-                        rows: self.grid.height as u16,
+                        cols: self.grid.width() as u16,
+                        rows: self.grid.height() as u16,
                         ..Default::default()
                     }],
                 };

@@ -319,7 +319,7 @@ pub struct TerminalPane {
 
 impl TerminalPaneIo for TerminalPane {
     fn drain_messages_to_pty(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.grid.pending_messages_to_pty)
+        self.grid.take_pending_messages_to_pty()
     }
     fn update_detected_agent_theme(
         &mut self,
@@ -328,13 +328,13 @@ impl TerminalPaneIo for TerminalPane {
         self.grid.update_detected_agent_theme(state);
     }
     fn drain_agent_theme_updates(&mut self) -> Vec<yinz_types::agent::theme::AgentThemeEvent> {
-        std::mem::take(&mut self.grid.pending_agent_theme_updates)
+        self.grid.take_pending_agent_theme_updates()
     }
     fn drain_forwarded_queries(&mut self) -> Vec<crate::host_query::HostQuery> {
-        std::mem::take(&mut self.grid.pending_forwarded_queries)
+        self.grid.take_pending_forwarded_queries()
     }
     fn drain_nested_session_messages(&mut self) -> Vec<NestedSessionMessage> {
-        std::mem::take(&mut self.grid.pending_nested_session_messages)
+        self.grid.take_pending_nested_session_messages()
     }
     fn arm_forward_pause(&mut self) {
         self.forward_paused = true;
@@ -354,13 +354,13 @@ impl TerminalPaneIo for TerminalPane {
         self.grid.push_color_palette_dsr(mode);
     }
     fn drain_clipboard_updates(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.grid.pending_clipboard_updates)
+        self.grid.take_pending_clipboard_updates()
     }
     fn drain_desktop_notifications(&mut self) -> Vec<PendingNotification> {
-        std::mem::take(&mut self.grid.pending_desktop_notifications)
+        self.grid.take_pending_desktop_notifications()
     }
     fn drain_osc7_cwd(&mut self) -> Option<std::path::PathBuf> {
-        self.grid.pending_osc7_cwd.take()
+        self.grid.take_pending_osc7_cwd()
     }
 }
 
@@ -598,8 +598,7 @@ impl TerminalPaneOps for TerminalPane {
         // would leave the resume hint up over a dead pane forever.
         self.suspended = false;
         self.is_held = Some((exit_status, is_first_run, run_command));
-        self.grid.program_status.drop_transient();
-        self.grid.applicable_program_status.clear_all();
+        self.grid.drop_transient_program_status();
         self.clear_waiting_pulse();
         if let Some(agent) = self.agent.as_mut() {
             agent.state = AgentState::Exited;
@@ -826,7 +825,7 @@ impl TerminalPaneOps for TerminalPane {
             self.web_terminal = None;
             self.last_hook_at_ms = None;
             if self.agent.is_some() || agent.is_none() {
-                self.grid.applicable_program_status.clear_all();
+                self.grid.clear_applicable_program_status();
             }
         }
         if let Some(agent) = &agent {
@@ -897,7 +896,7 @@ impl TerminalPaneOps for TerminalPane {
         let mut applicability_changed = false;
         self.agent_input_revision = self.agent_input_revision.wrapping_add(1);
         if is_enter {
-            applicability_changed = self.grid.applicable_program_status.clear_all();
+            applicability_changed = self.grid.clear_applicable_program_status();
             if applicability_changed {
                 self.set_should_render(true);
             }
@@ -908,10 +907,10 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn program_status(&self) -> yinz_types::program_status::ProgramStatusView {
         yinz_types::program_status::ProgramStatusView {
-            records: self.grid.program_status.all(),
+            records: self.grid.program_status().all(),
             current: self
                 .grid
-                .applicable_program_status
+                .applicable_program_status()
                 .deciding_record_matching(|record| {
                     record.app.as_ref().is_none_or(|app| {
                         self.agent.as_ref().is_none_or(|agent| {
@@ -926,7 +925,7 @@ impl TerminalPaneOps for TerminalPane {
         self.grid.program_status_revision()
     }
     fn retire_program_status(&mut self) {
-        self.grid.applicable_program_status.clear_all();
+        self.grid.clear_applicable_program_status();
         self.set_should_render(true);
     }
     fn set_title_prefix(&mut self, prefix: Option<String>) {
@@ -1015,7 +1014,7 @@ impl TerminalPaneOps for TerminalPane {
     }
 
     fn handle_pty_bytes(&mut self, bytes: VteBytes) {
-        self.grid.should_render = true;
+        self.grid.set_should_render(true);
         if self.forward_paused {
             // A host-forward initiated by this pane is outstanding.
             // Buffer the bytes; Tab drains them on resume.
@@ -1046,7 +1045,7 @@ impl TerminalPaneOps for TerminalPane {
                             &forwarded[..consumed],
                         );
                         self.parser_boundary.advance(&forwarded[..consumed]);
-                        if !self.grid.pending_forwarded_queries.is_empty() {
+                        if self.grid.has_pending_forwarded_queries() {
                             self.pending_pty_input.extend(&forwarded[consumed..]);
                             // The prefix may have spanned reads, so reconstruct it explicitly.
                             self.pending_pty_input.extend(b"\x1b_G");
@@ -1066,7 +1065,7 @@ impl TerminalPaneOps for TerminalPane {
                         // the cursor and text changes from the placement.
                         self.web_terminal = None;
                     }
-                    if !self.grid.pending_forwarded_queries.is_empty() {
+                    if self.grid.has_pending_forwarded_queries() {
                         // Grid produced a forward. Stop feeding; queue the
                         // un-fed remainder so Tab can replay it after the
                         // reply.
@@ -1090,7 +1089,7 @@ impl TerminalPaneOps for TerminalPane {
                 &forwarded[..consumed],
             );
             self.parser_boundary.advance(&forwarded[..consumed]);
-            if !self.grid.pending_forwarded_queries.is_empty() {
+            if self.grid.has_pending_forwarded_queries() {
                 self.pending_pty_input.extend(&forwarded[consumed..]);
                 self.pending_pty_input
                     .extend(self.kitty_interceptor.take_pending_prefix());
@@ -1110,7 +1109,7 @@ impl TerminalPaneOps for TerminalPane {
         // we send back the original input
 
         self.reset_selection(client_id);
-        if !self.grid.bracketed_paste_mode {
+        if !self.grid.bracketed_paste_mode() {
             // Yinz itself operates in bracketed paste mode, so the terminal sends these
             // instructions (bracketed paste start and bracketed paste end respectively)
             // when pasting input. We only need to make sure not to send them to terminal
@@ -1237,7 +1236,7 @@ impl TerminalPaneOps for TerminalPane {
                 }
             }
         } else {
-            if self.grid.supports_kitty_keyboard_protocol {
+            if self.grid.supports_kitty_keyboard_protocol() {
                 self.adjust_input_to_terminal_with_kitty_keyboard_protocol(
                     key_with_modifier,
                     raw_input_bytes,
@@ -1253,10 +1252,10 @@ impl TerminalPaneOps for TerminalPane {
         }
     }
     fn supports_bracketed_paste(&self) -> bool {
-        self.grid.bracketed_paste_mode
+        self.grid.bracketed_paste_mode()
     }
     fn terminal_emulator_wants_mouse(&self) -> bool {
-        self.grid.mouse_tracking != crate::panes::grid::MouseTracking::Off
+        *self.grid.mouse_tracking() != crate::panes::grid::MouseTracking::Off
     }
     fn is_alternate_mode_active(&self) -> bool {
         self.grid.is_alternate_mode_active()
@@ -1301,10 +1300,10 @@ impl TerminalPaneOps for TerminalPane {
         self.grid.update_sixel_host_support(supported);
     }
     fn has_bell(&self) -> bool {
-        self.grid.ring_bell
+        self.grid.ring_bell()
     }
     fn consume_bell(&mut self) {
-        self.grid.ring_bell = false;
+        self.grid.clear_ring_bell();
     }
     fn osc7_payload(&self) -> Option<&str> {
         self.grid.osc7_payload()
@@ -1334,13 +1333,13 @@ impl TerminalPaneOps for TerminalPane {
         self.grid.clear_screen()
     }
     fn clear_scroll(&mut self) {
-        if self.grid.is_scrolled {
+        if self.grid.is_scrolled() {
             self.grid.reset_viewport();
             self.set_should_render(true);
         }
     }
     fn is_scrolled(&self) -> bool {
-        self.grid.is_scrolled
+        self.grid.is_scrolled()
     }
     fn scroll_up(&mut self, count: usize) {
         self.grid.move_viewport_up(count);
@@ -1459,7 +1458,7 @@ impl TerminalPaneOps for TerminalPane {
         changed
     }
     fn cached_hover_tooltip(&self) -> Option<String> {
-        self.grid.cached_hover_tooltip.clone()
+        self.grid.cached_hover_tooltip().map(str::to_owned)
     }
     fn plugin_highlight_at(
         &self,
@@ -1544,11 +1543,11 @@ impl TerminalPaneOps for TerminalPane {
                         id: yinz_bus::agent_launch::new_incarnation(),
                         bytes,
                         live_offset: log.end,
-                        cols: self.grid.width,
-                        rows: self.grid.height,
+                        cols: self.grid.width(),
+                        rows: self.grid.height(),
                         supports_kitty_keyboard_protocol: self
                             .grid
-                            .supports_kitty_keyboard_protocol,
+                            .supports_kitty_keyboard_protocol(),
                     });
                     return Some(snapshot.part(0, &log.generation));
                 }
@@ -1556,12 +1555,12 @@ impl TerminalPaneOps for TerminalPane {
             },
         };
         Some(TerminalFrame {
-            cols: self.grid.width,
-            rows: self.grid.height,
+            cols: self.grid.width(),
+            rows: self.grid.height(),
             cursor: format!("{}:{}", log.generation, log.end),
             snapshot,
             snapshot_continues: false,
-            supports_kitty_keyboard_protocol: self.grid.supports_kitty_keyboard_protocol,
+            supports_kitty_keyboard_protocol: self.grid.supports_kitty_keyboard_protocol(),
             data,
         })
     }
@@ -1692,7 +1691,7 @@ impl Pane for TerminalPane {
         self.clear_pane_frame_color_override(Some(client_id));
     }
     fn prepare_content_replay(&mut self, _client_id: ClientId) {
-        self.grid.should_render = true;
+        self.grid.set_should_render(true);
         self.grid.replay_last_render();
     }
     fn invalidate_frame(&mut self, client_id: ClientId) {
@@ -1700,7 +1699,7 @@ impl Pane for TerminalPane {
     }
     fn prepare_full_render_for_client(&mut self, client_id: ClientId) {
         self.invalidate_frame(client_id);
-        self.grid.should_render = true;
+        self.grid.set_should_render(true);
         self.grid.render_full_viewport();
     }
     fn take_rendered_lines(&mut self) -> Option<crate::output::RenderedLines> {
@@ -1713,10 +1712,10 @@ impl Pane for TerminalPane {
         self.grid.viewport_scroll_state()
     }
     fn should_render(&self) -> bool {
-        self.grid.should_render
+        self.grid.should_render()
     }
     fn set_should_render(&mut self, should_render: bool) {
-        self.grid.should_render = should_render;
+        self.grid.set_should_render(should_render);
     }
     fn render_full_viewport(&mut self) {
         // this marks the pane for a full re-render, rather than just rendering the
@@ -1824,16 +1823,16 @@ impl Pane for TerminalPane {
             && !self.search_term.is_empty()
         {
             let mut modifier_text = String::new();
-            if self.grid.search_results.has_modifiers_set() {
+            if self.grid.search_results().has_modifiers_set() {
                 let mut modifiers = Vec::new();
                 modifier_text.push_str(" [");
-                if self.grid.search_results.case_insensitive {
+                if self.grid.search_results().case_insensitive {
                     modifiers.push("c")
                 }
-                if self.grid.search_results.whole_word_only {
+                if self.grid.search_results().whole_word_only {
                     modifiers.push("o")
                 }
-                if self.grid.search_results.wrap_search {
+                if self.grid.search_results().wrap_search {
                     modifiers.push("w")
                 }
                 modifier_text.push_str(&modifiers.join(", "));
@@ -1909,7 +1908,7 @@ impl Pane for TerminalPane {
         let pane_title = if self.pane_name.is_empty() && input_mode == InputMode::RenamePane {
             "Enter name..."
         } else if self.pane_name.is_empty() {
-            self.grid.title.as_deref().unwrap_or("")
+            self.grid.title().unwrap_or("")
         } else {
             &self.pane_name
         };
@@ -1950,9 +1949,9 @@ impl Pane for TerminalPane {
         let should_scroll = self.selection_scrolled_at.elapsed()
             >= time::Duration::from_millis(SELECTION_SCROLL_INTERVAL_MS);
         let cursor_at_the_bottom = to.line.get() < 0 && should_scroll;
-        let cursor_at_the_top = to.line.get() as usize >= self.grid.height && should_scroll;
+        let cursor_at_the_top = to.line.get() as usize >= self.grid.height() && should_scroll;
         let cursor_in_the_middle =
-            to.line.get() >= 0 && (to.line.get() as usize) < self.grid.height;
+            to.line.get() >= 0 && (to.line.get() as usize) < self.grid.height();
 
         // The further past the edge the pointer is, the more lines each step scrolls, up
         // to a cap: one line per interval made selecting a long scrollback a crawl.
@@ -1966,7 +1965,7 @@ impl Pane for TerminalPane {
             self.selection_scrolled_at = time::Instant::now();
             self.set_should_render(true);
         } else if cursor_at_the_top {
-            let overshoot = (to.line.get() as usize).saturating_sub(self.grid.height) + 1;
+            let overshoot = (to.line.get() as usize).saturating_sub(self.grid.height()) + 1;
             self.grid
                 .move_viewport_down(overshoot.clamp(1, MAX_LINES_PER_STEP));
             self.selection_scrolled_at = time::Instant::now();
@@ -1993,7 +1992,7 @@ impl Pane for TerminalPane {
             .grid
             .selection_cursor_coordinates()
             .map(|(column, line)| Position::new(line as i32, column as u16))
-            .unwrap_or_else(|| Position::new(self.grid.height.saturating_sub(1) as i32, 0));
+            .unwrap_or_else(|| Position::new(self.grid.height().saturating_sub(1) as i32, 0));
         self.grid.start_text_selection(position);
         self.set_should_render(true);
     }
@@ -2245,11 +2244,7 @@ impl Pane for TerminalPane {
     }
     fn current_title(&self) -> String {
         if self.pane_name.is_empty() {
-            self.grid
-                .title
-                .as_deref()
-                .unwrap_or(&self.pane_title)
-                .into()
+            self.grid.title().unwrap_or(&self.pane_title).into()
         } else {
             self.pane_name.to_owned()
         }
@@ -2258,7 +2253,7 @@ impl Pane for TerminalPane {
         crate::ui::agent_title::AgentTitle {
             state: self.agent.as_ref().map(|agent| {
                 self.grid
-                    .applicable_program_status
+                    .applicable_program_status()
                     .deciding_record_matching_ref(|_, app| {
                         app.is_none_or(|app| {
                             yinz_types::agent::kind_of(app).as_deref() == Some(agent.kind.as_str())
@@ -2309,7 +2304,7 @@ impl Pane for TerminalPane {
         self.has_explicit_title() || self.title_prefix.is_some() || self.running_program.is_some()
     }
     fn has_explicit_title(&self) -> bool {
-        !self.pane_name.is_empty() || self.grid.title.is_some()
+        !self.pane_name.is_empty() || self.grid.title().is_some()
     }
     fn rename(&mut self, buf: Vec<u8>) {
         self.pane_name = String::from_utf8_lossy(&buf).to_string();
@@ -2478,7 +2473,7 @@ impl TerminalPane {
     #[cfg(test)]
     pub(crate) fn ingest_per_byte(&mut self, bytes: &[u8]) {
         use crate::panes::kitty_graphics::InterceptorResult;
-        self.grid.should_render = true;
+        self.grid.set_should_render(true);
         for &byte in bytes {
             match self.kitty_interceptor.advance(byte) {
                 InterceptorResult::Forward(forward) => {
@@ -2719,7 +2714,7 @@ impl TerminalPane {
         raw_input_bytes: Vec<u8>,
         raw_input_bytes_are_kitty: bool,
     ) -> Option<AdjustedInput> {
-        if self.grid.new_line_mode {
+        if self.grid.new_line_mode() {
             let key_is_enter = raw_input_bytes.as_slice() == [13]
                 || key
                     .as_ref()
@@ -2732,7 +2727,7 @@ impl TerminalPane {
                 ));
             };
         }
-        if self.grid.cursor_key_mode {
+        if self.grid.cursor_key_mode() {
             let key_is_left_arrow = raw_input_bytes.as_slice() == LEFT_ARROW
                 || key
                     .as_ref()

@@ -840,7 +840,7 @@ fn migration_keeps_destination_geometry_and_reflows_into_it() {
     assert_eq!(target.get_content_offset(), offset);
     assert!(target.borderless());
     assert_eq!(
-        (target.grid.width, target.grid.height),
+        (target.grid.width(), target.grid.height()),
         (target.get_content_columns(), target.get_content_rows()),
         "restored grid must be reflowed into the destination's content rectangle"
     );
@@ -993,7 +993,11 @@ fn automatic_program_titles_follow_manual_then_osc_precedence() {
     assert_eq!(pane.display_title(), "yinz:topic: manual");
     pane.rename(vec![]);
     assert_eq!(pane.display_title(), "yinz:topic: editing main.rs");
-    pane.grid.title = None;
+    // The parser cannot clear an OSC title, so continue from a pane in the same state with
+    // none: the prefix and program above, and no manual name.
+    let mut pane = make_terminal_pane_for_bell();
+    pane.set_title_prefix(Some("yinz:topic".to_owned()));
+    pane.set_running_program(Some("-zsh".to_owned()));
     pane.set_remote_host(Some("build-box".to_owned()));
     assert_eq!(pane.display_title(), "build-box yinz:topic: zsh");
     for unknown in [None, Some("".to_owned()), Some("/".to_owned())] {
@@ -1041,7 +1045,7 @@ pub fn changing_the_remote_host_marks_the_pane_for_render() {
 pub fn display_title_prefixes_an_osc_title_with_the_hostname() {
     let mut terminal_pane = make_terminal_pane_for_bell();
     terminal_pane.set_remote_host(Some("myhost".to_owned()));
-    terminal_pane.grid.title = Some("my-shell".to_owned());
+    terminal_pane.handle_pty_bytes(b"\x1b]2;my-shell\x07".to_vec());
     assert_eq!(terminal_pane.display_title(), "myhost: my-shell");
 }
 
@@ -1061,7 +1065,7 @@ pub fn a_title_prefix_survives_every_kind_of_title() {
     let mut terminal_pane = make_terminal_pane_for_bell();
     terminal_pane.set_title_prefix(Some("yinz:topic".to_owned()));
     assert_eq!(terminal_pane.display_title(), "yinz:topic");
-    terminal_pane.grid.title = Some("running the tests".to_owned());
+    terminal_pane.handle_pty_bytes(b"\x1b]2;running the tests\x07".to_vec());
     assert_eq!(
         terminal_pane.display_title(),
         "yinz:topic: running the tests"
@@ -1086,7 +1090,7 @@ pub fn a_title_prefix_stays_out_of_the_raw_title() {
 #[test]
 pub fn a_title_prefix_can_be_dropped() {
     let mut terminal_pane = make_terminal_pane_for_bell();
-    terminal_pane.grid.title = Some("running the tests".to_owned());
+    terminal_pane.handle_pty_bytes(b"\x1b]2;running the tests\x07".to_vec());
     terminal_pane.set_title_prefix(Some("yinz:topic".to_owned()));
     terminal_pane.set_title_prefix(None);
     assert_eq!(terminal_pane.display_title(), "running the tests");
@@ -1100,7 +1104,7 @@ pub fn a_title_prefix_follows_the_hostname() {
     terminal_pane.set_remote_host(Some("myhost".to_owned()));
     terminal_pane.set_title_prefix(Some("yinz:topic".to_owned()));
     assert_eq!(terminal_pane.display_title(), "myhost yinz:topic");
-    terminal_pane.grid.title = Some("running the tests".to_owned());
+    terminal_pane.handle_pty_bytes(b"\x1b]2;running the tests\x07".to_vec());
     assert_eq!(
         terminal_pane.display_title(),
         "myhost yinz:topic: running the tests"
@@ -1115,7 +1119,7 @@ pub fn a_framed_title_leads_with_the_pane_id() {
     assert_eq!(terminal_pane.framed_title(), "[1] Pane #0");
     terminal_pane.set_title_prefix(Some("yinz:topic".to_owned()));
     assert_eq!(terminal_pane.framed_title(), "[1] yinz:topic");
-    terminal_pane.grid.title = Some("my-shell".to_owned());
+    terminal_pane.handle_pty_bytes(b"\x1b]2;my-shell\x07".to_vec());
     assert_eq!(terminal_pane.framed_title(), "[1] yinz:topic: my-shell");
 }
 
@@ -1375,7 +1379,7 @@ pub fn pane_geometry_follows_override_until_reset() {
         "every getter follows the override"
     );
     assert_eq!(
-        (terminal_pane.grid.width, terminal_pane.grid.height),
+        (terminal_pane.grid.width(), terminal_pane.grid.height()),
         (28, 9),
         "the grid is resized to the override's content area"
     );
@@ -1389,7 +1393,7 @@ pub fn pane_geometry_follows_override_until_reset() {
         "every getter is back on the pane's own geometry"
     );
     assert_eq!(
-        (terminal_pane.grid.width, terminal_pane.grid.height),
+        (terminal_pane.grid.width(), terminal_pane.grid.height()),
         (38, 7)
     );
 }
@@ -1453,7 +1457,7 @@ fn pane_width_cap_keeps_layout_but_limits_mouse_edges() {
     );
     assert_eq!(pane.render_geom(), geom_at(19, 0, 82, 20));
     assert_eq!((pane.get_content_x(), pane.get_content_columns()), (20, 80));
-    assert_eq!((pane.grid.width, pane.grid.height), (80, 18));
+    assert_eq!((pane.grid.width(), pane.grid.height()), (80, 18));
     for column in [0, 18, 101, 120] {
         let position = Position::new(2, column);
         assert!(!pane.contains(&position));
@@ -1479,7 +1483,7 @@ fn pane_width_cap_keeps_layout_but_limits_mouse_edges() {
     pane.set_max_content_width(0);
     assert_eq!(pane.current_geom(), requested);
     assert_eq!(pane.render_geom(), requested);
-    assert_eq!(pane.grid.width, 119);
+    assert_eq!(pane.grid.width(), 119);
 }
 
 #[test]
@@ -1668,7 +1672,7 @@ fn kitty_keyboard_input_keeps_native_bytes_unchanged() {
 
     let mut pane = create_guest_modal_pane();
     pane.handle_pty_bytes(b"\x1b[>1u".to_vec());
-    assert!(pane.grid.supports_kitty_keyboard_protocol);
+    assert!(pane.grid.supports_kitty_keyboard_protocol());
     for key in [
         KeyWithModifier::new(BareKey::Char('a')).with_shift_modifier(),
         KeyWithModifier::new(BareKey::Char('É')),
@@ -4110,7 +4114,7 @@ fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
                 "text": pane.grid.dump_screen(false),
                 "cursor": [x, y],
                 "visible": visible,
-                "newLineMode": pane.grid.new_line_mode,
+                "newLineMode": pane.grid.new_line_mode(),
                 "alternate": pane.grid.is_alternate_mode_active(),
             }));
             cursor = Some(frame.cursor);
@@ -4167,7 +4171,7 @@ fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
             "text": pane.grid.dump_screen(false),
             "cursor": [x, y],
             "visible": visible,
-            "newLineMode": pane.grid.new_line_mode,
+            "newLineMode": pane.grid.new_line_mode(),
             "alternate": pane.grid.is_alternate_mode_active(),
             "styles": styles,
         }));

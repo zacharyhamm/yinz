@@ -319,8 +319,8 @@ impl PluginPaneControl for PluginPane {
                     // A plugin has no pty to answer on, so a reply or a forwarded query has
                     // nowhere to go and would otherwise accumulate for the life of the pane.
                     // Plugins should pass `q=2`; this is the belt for the ones that do not.
-                    grid.pending_messages_to_pty.clear();
-                    grid.pending_forwarded_queries.clear();
+                    drop(grid.take_pending_messages_to_pty());
+                    drop(grid.take_pending_forwarded_queries());
                 },
             }
         }
@@ -330,7 +330,7 @@ impl PluginPaneControl for PluginPane {
 
         // Plugin frames have no clipboard-write consumer. Unlike terminal output, these
         // grids persist across renders without draining writes, so discard their payloads.
-        grid.pending_clipboard_updates.clear();
+        drop(grid.take_pending_clipboard_updates());
 
         self.should_render.insert(client_id, true);
     }
@@ -880,7 +880,7 @@ impl Pane for PluginPane {
         } else if self.pane_name.is_empty() {
             self.grids
                 .get(&client_id)
-                .and_then(|grid| grid.title.clone())
+                .and_then(|grid| grid.title().map(str::to_owned))
                 .unwrap_or_else(|| self.pane_title.clone())
         } else {
             self.pane_name.clone()
