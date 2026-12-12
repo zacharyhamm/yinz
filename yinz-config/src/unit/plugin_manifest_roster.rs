@@ -1,4 +1,6 @@
-//! Invocation-local Linux evidence for stationary, owned ordinary paths.
+//! Invocation-local Linux evidence. Only the stationary ordinary child runs live.
+#[path = "plugin_manifest_roster_matrix.rs"]
+mod matrix;
 use super::super::{
     paths::{
         native,
@@ -8,6 +10,7 @@ use super::super::{
 };
 use super::*;
 use anyhow::{bail, ensure, Context, Result as Check};
+pub(super) use matrix::{matrix as matrix_cases, reception, resources};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -16,7 +19,7 @@ const REQUIRED_SLOTS: usize = 3 + CALLER_HEADROOM;
 const MIN_NAME: usize = "missing".len();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Kind {
+enum Provenance {
     Native,
     Modeled,
 }
@@ -31,7 +34,6 @@ enum Expected {
 struct Required {
     id: &'static str,
     operand: &'static str,
-    kind: Kind,
     outcome: Expected,
 }
 
@@ -40,13 +42,11 @@ const REQUIRED: [Required; 2] = [
     Required {
         id: "regular-popped",
         operand: POPPED,
-        kind: Kind::Native,
         outcome: Expected::Confirmed,
     },
     Required {
         id: "declared-gap",
         operand: outputs::GAP,
-        kind: Kind::Native,
         outcome: Expected::MissingBuildOutput,
     },
 ];
@@ -79,13 +79,13 @@ enum Fact {
     Retry(Edge),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Stage {
     Initial,
     Closing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Side {
     Original,
     Rooted,
@@ -117,7 +117,7 @@ enum Status {
 struct Record {
     id: String,
     operand: String,
-    kind: Kind,
+    kind: Provenance,
     outcome: Expected,
     status: Status,
     dispatches: Vec<Hit>,
@@ -374,17 +374,65 @@ impl Unavailable {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Preflight {
     Measured(Measured),
+    Matrix(matrix::Probes),
     Unavailable(Unavailable),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Ordinary { guarded: bool },
+    Control,
+    Modeled,
+    Native,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    OrdinaryChild,
+    Inert,
+}
+
+#[derive(Clone, Copy)]
+struct Invocation {
+    profile: Profile,
+    origin: Origin,
+}
+
+const CONTROL: Invocation = Invocation {
+    profile: Profile::Control,
+    origin: Origin::Inert,
+};
+
+fn ordinary(guarded: bool) -> Invocation {
+    Invocation {
+        profile: Profile::Ordinary { guarded },
+        origin: Origin::OrdinaryChild,
+    }
+}
+
 fn verify(
-    required: &[Required],
-    preflight: Option<&Preflight>,
+    invocation: Invocation,
+    preflight: &Preflight,
     records: &[Record],
+    rows: &[matrix::Row],
     restored: bool,
-    guarded: bool,
 ) -> Check<()> {
-    ensure!(!required.is_empty(), "empty required roster");
+    ensure!(restored, "outer inventory or cleanup not restored");
+    let Invocation { profile, origin } = invocation;
+    let (guarded, kind) = match (profile, origin) {
+        (Profile::Native | Profile::Modeled, _) => {
+            ensure!(records.is_empty(), "ordinary records in matrix");
+            let Preflight::Matrix(probes) = preflight else {
+                bail!("missing matrix prerequisites")
+            };
+            return matrix::verify(profile, origin, probes, rows);
+        },
+        (Profile::Ordinary { guarded }, Origin::OrdinaryChild) => (guarded, Provenance::Native),
+        (Profile::Control, Origin::Inert) => (true, Provenance::Modeled),
+        _ => bail!("wrong invocation origin"),
+    };
+    ensure!(rows.is_empty(), "matrix records in ordinary roster");
+    let required = &REQUIRED;
     let mut pending = BTreeSet::new();
     for case in required {
         ensure!(
@@ -393,8 +441,9 @@ fn verify(
             case.id
         );
     }
-    ensure!(restored, "outer inventory or cleanup not restored");
-    let measured = match preflight.context("absent preflight")? {
+    ensure!(!pending.is_empty(), "empty required roster");
+    let measured = match preflight {
+        Preflight::Matrix(_) => bail!("unexpected matrix preflight"),
         Preflight::Unavailable(problem) => {
             ensure!(records.is_empty(), "unavailable mixed with case records");
             ensure!(
@@ -408,7 +457,7 @@ fn verify(
         Preflight::Measured(m) => m,
     };
     measured.check()?;
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
         let id = &record.id;
         let case = required
             .iter()
@@ -421,11 +470,10 @@ fn verify(
             record.status
         );
         ensure!(
-            record.kind == case.kind
-                && record.operand == case.operand
-                && record.outcome == case.outcome,
+            record.kind == kind && record.operand == case.operand && record.outcome == case.outcome,
             "{id} wrong kind, operand or outcome"
         );
+        ensure!(required[index].id == id, "out-of-order ordinary case {id}");
         let r = record.resources;
         ensure!(
             record.restored
@@ -1096,7 +1144,7 @@ fn execute(
         records.push(Record {
             id: id.into(),
             operand: operand.into(),
-            kind: Kind::Native,
+            kind: Provenance::Native,
             outcome,
             dispatches,
             resources: capture.resources.get().expect("Monitor::finish"),
@@ -1166,13 +1214,15 @@ fn child() -> (Preflight, Vec<Record>) {
 enum Line {
     Preflight(Preflight),
     Case(Record),
+    MatrixCase(matrix::Row),
     Restored,
 }
 
-fn encode(preflight: &Preflight, records: &[Record]) -> Check<String> {
+fn encode(preflight: &Preflight, records: &[Record], rows: &[matrix::Row]) -> Check<String> {
     let mut output = String::new();
     for line in std::iter::once(Line::Preflight(preflight.clone()))
         .chain(records.iter().cloned().map(Line::Case))
+        .chain(rows.iter().cloned().map(Line::MatrixCase))
         .chain(std::iter::once(Line::Restored))
     {
         output.push_str(PREFIX);
@@ -1182,11 +1232,12 @@ fn encode(preflight: &Preflight, records: &[Record]) -> Check<String> {
     Ok(output)
 }
 
-fn receive(required: &[Required], success: bool, stderr: &[u8], guarded: bool) -> Check<String> {
+fn receive(invocation: Invocation, success: bool, stderr: &[u8]) -> Check<String> {
     ensure!(success, "roster child failed");
     let report = std::str::from_utf8(stderr).context("invalid roster bytes")?;
     let mut preflight = None;
     let mut records = Vec::new();
+    let mut rows = Vec::new();
     let mut restored = false;
     for (i, line) in report.lines().enumerate() {
         let body = line.strip_prefix(PREFIX).context("missing roster prefix")?;
@@ -1195,17 +1246,19 @@ fn receive(required: &[Required], success: bool, stderr: &[u8], guarded: bool) -
         match entry {
             Line::Preflight(p) if i == 0 => preflight = Some(p),
             Line::Case(record) if preflight.is_some() && !restored => records.push(record),
+            Line::MatrixCase(row) if preflight.is_some() && !restored => rows.push(row),
             Line::Restored if preflight.is_some() && !restored => restored = true,
             _ => bail!("unexpected roster line {}", i + 1),
         }
     }
-    verify(required, preflight.as_ref(), &records, restored, guarded)?;
+    ensure!(restored, "missing final restoration");
     let preflight = preflight.context("missing roster preflight")?;
-    let canonical = encode(&preflight, &records)?;
+    let canonical = encode(&preflight, &records, &rows)?;
     ensure!(
         canonical == report,
         "truncated or noncanonical roster report"
     );
+    verify(invocation, &preflight, &records, &rows, restored)?;
     if let Preflight::Unavailable(problem) = preflight {
         return Ok(format!(
             "manifest roster unavailable, no completed cases: {}\n",
@@ -1218,17 +1271,18 @@ fn receive(required: &[Required], success: bool, stderr: &[u8], guarded: bool) -
 pub(super) fn run() {
     let full = format!("{CASE_PREFIX}linux_native_evidence_roster");
     let guarded = std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref() == Ok("1");
+    let invocation = ordinary(guarded);
     let Some(output) = isolated_child(&full) else {
         let (preflight, records) = child();
-        verify(&REQUIRED, Some(&preflight), &records, true, guarded).expect("child roster");
+        verify(invocation, &preflight, &records, &[], true).expect("child roster");
         eprint!(
             "{}",
-            encode(&preflight, &records).expect("child roster encoding")
+            encode(&preflight, &records, &[]).expect("child roster encoding")
         );
         return;
     };
-    let report = receive(&REQUIRED, output.status.success(), &output.stderr, guarded)
-        .unwrap_or_else(|error| {
+    let report =
+        receive(invocation, output.status.success(), &output.stderr).unwrap_or_else(|error| {
             let diagnostics = String::from_utf8_lossy(&output.stderr)
                 .lines()
                 .filter(|line| !line.contains(PREFIX))
@@ -1240,7 +1294,7 @@ pub(super) fn run() {
 }
 
 // Inert controls. No native observations, changes to limits or live descriptors.
-fn modeled() -> (Measured, [Required; 2], Vec<Record>) {
+fn modeled(fallback: bool) -> (Measured, Vec<Record>) {
     let witness = |inode, mode| Witness {
         inode,
         mode,
@@ -1249,7 +1303,7 @@ fn modeled() -> (Measured, [Required; 2], Vec<Record>) {
         held_mask: audit::DUAL,
         named_mask: audit::DUAL,
     };
-    let m = Measured {
+    let mut m = Measured {
         filesystem_magic: "0x1".into(),
         device: 1,
         euid: 1000,
@@ -1277,60 +1331,117 @@ fn modeled() -> (Measured, [Required; 2], Vec<Record>) {
         required: REQUIRED_SLOTS,
         simultaneous: REQUIRED_SLOTS,
     };
-    let required = REQUIRED.map(|r| Required {
-        kind: Kind::Modeled,
-        ..r
-    });
-    let records = required
-        .iter()
-        .map(|r| Record {
-            id: r.id.into(),
-            operand: r.operand.into(),
-            kind: Kind::Modeled,
-            outcome: r.outcome,
-            status: Status::Complete,
-            restored: true,
-            dispatches: modeled_hits(&m, r.outcome),
-            resources: Resources {
-                peak: 3,
-                spare: CALLER_HEADROOM,
-                acquired: 20,
-                released: 20,
-                transferred: 2,
-                closed: 2,
-            },
-        })
-        .collect();
-    (m, required, records)
-}
-
-fn modeled_hits(m: &Measured, outcome: Expected) -> Vec<Hit> {
-    m.expected(outcome)
-        .into_iter()
-        .enumerate()
-        .map(|(i, (stage, side, fact))| (i, stage, side, fact))
-        .collect()
+    use Edge::{Bin, Nested, Team};
+    use Fact::*;
+    use Side::{Original, Rooted};
+    let mut regular = Vec::new();
+    let mut gap = Vec::new();
+    let team = if fallback {
+        Scoped::Fallback(libc::ENOSYS)
+    } else {
+        Scoped::Opened
+    };
+    m.scoped_team_nested_bin[0] = team;
+    for pass in [Stage::Initial, Stage::Closing] {
+        let hit = |hits: &mut Vec<Hit>, side, fact| hits.push((hits.len(), pass, side, fact));
+        hit(&mut regular, Original, Whole);
+        hit(&mut regular, Original, Terminal);
+        let candidate = if pass == Stage::Initial {
+            Candidate
+        } else {
+            ReplayCandidate
+        };
+        for fact in [
+            Whole,
+            candidate,
+            Recheck,
+            LiveBase,
+            LiveParent,
+            NameMax(255),
+        ] {
+            hit(&mut gap, Original, fact)
+        }
+        hit(&mut gap, Rooted, LiveRoot);
+        for hits in [&mut regular, &mut gap] {
+            hit(hits, Rooted, ScopedOpen(Team, team));
+            if fallback {
+                hit(hits, Rooted, Retry(Team))
+            }
+            hit(hits, Rooted, ScopedOpen(Nested, Scoped::Opened));
+            hit(hits, Rooted, ScopedOpen(Team, team));
+            if fallback {
+                hit(hits, Rooted, Retry(Team))
+            }
+        }
+        hit(&mut regular, Rooted, ScopedOpen(Bin, Scoped::Opened));
+        hit(&mut regular, Rooted, Terminal);
+        for fact in [LiveParent, ReplayCandidate, Recheck, NameMax(255)] {
+            hit(&mut gap, Rooted, fact)
+        }
+    }
+    let record = |id: &str, operand: &str, outcome, dispatches| Record {
+        id: id.into(),
+        operand: operand.into(),
+        outcome,
+        dispatches,
+        kind: Provenance::Modeled,
+        status: Status::Complete,
+        restored: true,
+        resources: Resources {
+            peak: 3,
+            spare: 8,
+            acquired: 20,
+            released: 20,
+            transferred: 2,
+            closed: 2,
+        },
+    };
+    (
+        m,
+        vec![
+            record(
+                "regular-popped",
+                "../bin/plugin.py",
+                Expected::Confirmed,
+                regular,
+            ),
+            record(
+                "declared-gap",
+                "../missing/output",
+                Expected::MissingBuildOutput,
+                gap,
+            ),
+        ],
+    )
 }
 
 pub(super) fn accounting() {
-    let (m, required, records) = modeled();
+    let (m, records) = modeled(false);
     let p = Preflight::Measured(m);
-    let check = |req: &[Required], rows: &[Record]| verify(req, Some(&p), rows, true, false);
-    assert!(check(&[], &[]).is_err());
-    assert!(check(&[required[0], required[0]], &records).is_err());
-    assert!(verify(&required, None, &records, true, false).is_err());
-    assert!(verify(&required, Some(&p), &records, false, false).is_err());
-    assert!(check(&required, &[]).is_err());
-    assert!(check(&required, &records[..1]).is_err());
-    assert!(check(&[required[0], REQUIRED[1]], &records).is_err());
+    let check = |rows: &[Record]| verify(CONTROL, &p, rows, &[], true);
+    check(&records).unwrap();
+    let report = encode(&p, &records, &[]).unwrap();
+    assert_eq!(receive(CONTROL, true, report.as_bytes()).unwrap(), report);
+    assert!(verify(CONTROL, &p, &records, &[], false).is_err());
+    assert!(check(&[]).is_err());
+    assert!(check(&records[..1]).is_err());
 
     let reject = |change: fn(&mut Vec<Record>)| {
         let mut rows = records.clone();
         change(&mut rows);
-        assert!(check(&required, &rows).is_err(), "{rows:?}");
-        let report = encode(&p, &rows).unwrap();
-        assert!(receive(&required, true, report.as_bytes(), false).is_err());
+        let error = check(&rows).unwrap_err();
+        let report = encode(&p, &rows, &[]).unwrap();
+        assert_eq!(
+            receive(CONTROL, true, report.as_bytes())
+                .unwrap_err()
+                .to_string(),
+            error.to_string()
+        );
+        error
     };
+    assert!(reject(|v| v.swap(0, 1))
+        .to_string()
+        .contains("out-of-order"));
     reject(|v| v.push(v[0].clone()));
     reject(|v| v[1] = v[0].clone());
     reject(|v| {
@@ -1341,7 +1452,7 @@ pub(super) fn accounting() {
     reject(|v| v[0].status = Status::Failed);
     reject(|v| v[0].status = Status::Incomplete);
     reject(|v| v[0].operand = outputs::GAP.into());
-    reject(|v| v[1].kind = Kind::Native);
+    reject(|v| v[1].kind = Provenance::Native);
     reject(|v| v[0].outcome = Expected::MissingBuildOutput);
     reject(|v| {
         v[0].dispatches.pop();
@@ -1358,15 +1469,10 @@ pub(super) fn accounting() {
     reject(|v| v[1].resources.released -= 1);
     reject(|v| v[0].resources.spare -= 1);
 
-    let report = encode(&p, &records).unwrap();
-    assert_eq!(
-        receive(&required, true, report.as_bytes(), false).unwrap(),
-        report
-    );
     assert!(!report.contains("Native"));
-    assert!(receive(&required, true, &[], false).is_err());
-    assert!(receive(&REQUIRED, true, report.as_bytes(), false).is_err());
-    assert!(receive(&required, false, report.as_bytes(), false).is_err());
+    assert!(receive(CONTROL, true, &[]).is_err());
+    assert!(receive(ordinary(false), true, report.as_bytes()).is_err());
+    assert!(receive(CONTROL, false, report.as_bytes()).is_err());
     for malformed in [
         String::new(),
         format!("{PREFIX}invalid\n"),
@@ -1377,7 +1483,7 @@ pub(super) fn accounting() {
         report.replace(&format!("{PREFIX}\"Restored\"\n"), ""),
         report.replace("\"restored\":true", "\"restored\":true,\"extra\":1"),
     ] {
-        assert!(receive(&required, true, malformed.as_bytes(), false).is_err());
+        assert!(receive(CONTROL, true, malformed.as_bytes()).is_err());
     }
 
     let before = Snapshot {
@@ -1410,10 +1516,10 @@ fn setup_diagnostics() {
         let wrapped = io::Error::new(source.kind(), message.clone());
         assert_eq!(wrapped.raw_os_error(), None);
         let p = Preflight::Unavailable(setup("tempdir", wrapped));
-        let report = encode(&p, &[]).unwrap();
-        let ordinary = receive(&REQUIRED, true, report.as_bytes(), false).unwrap();
-        let guarded = receive(&REQUIRED, true, report.as_bytes(), true).unwrap_err();
-        for diagnostic in [ordinary, guarded.to_string()] {
+        let report = encode(&p, &[], &[]).unwrap();
+        let diagnostic = receive(ordinary(false), true, report.as_bytes()).unwrap();
+        let guarded = receive(ordinary(true), true, report.as_bytes()).unwrap_err();
+        for diagnostic in [diagnostic, guarded.to_string()] {
             for detail in [
                 "unavailable",
                 "roster setup tempdir",
@@ -1424,14 +1530,14 @@ fn setup_diagnostics() {
             }
             assert!(!diagnostic.contains(PREFIX));
         }
-        assert!(verify(&REQUIRED, Some(&p), &[], false, false).is_err());
+        assert!(verify(ordinary(false), &p, &[], &[], false).is_err());
     }
 
     let unexpected = io::Error::other("unexpected failure at path /fixture");
     let p = Preflight::Unavailable(setup("tempdir", unexpected));
-    let report = encode(&p, &[]).unwrap();
+    let report = encode(&p, &[], &[]).unwrap();
     for guarded in [false, true] {
-        let error = receive(&REQUIRED, true, report.as_bytes(), guarded).unwrap_err();
+        let error = receive(ordinary(guarded), true, report.as_bytes()).unwrap_err();
         assert!(error
             .to_string()
             .contains("setup tempdir: unexpected failure at path /fixture"));
@@ -1445,7 +1551,15 @@ fn setup_diagnostics() {
 
 pub(super) fn diagnostics() {
     setup_diagnostics();
-    let (mut m, required, mut records) = modeled();
+    let (m, records) = modeled(false);
+    verify(
+        CONTROL,
+        &Preflight::Measured(m.clone()),
+        &records,
+        &[],
+        true,
+    )
+    .unwrap();
     for (op, observed) in [
         ("statx errno", Shortfall::Statx(libc::ENOSYS)),
         ("statx mask", Shortfall::Mask(0x101)),
@@ -1461,15 +1575,21 @@ pub(super) fn diagnostics() {
         ("setup errno", Shortfall::Setup(libc::EROFS)),
     ] {
         let p = Preflight::Unavailable(Unavailable::new("declared-gap", op, observed));
-        let report = encode(&p, &[]).unwrap();
-        let ordinary = receive(&REQUIRED, true, report.as_bytes(), false).unwrap();
+        let report = encode(&p, &[], &[]).unwrap();
+        let diagnostic = receive(ordinary(false), true, report.as_bytes()).unwrap();
         for word in ["unavailable", "declared-gap", op, "observed", "need"] {
-            assert!(ordinary.contains(word), "{ordinary}");
+            assert!(diagnostic.contains(word), "{diagnostic}");
         }
-        assert!(!ordinary.contains(PREFIX));
-        assert!(receive(&REQUIRED, true, report.as_bytes(), true).is_err());
-        assert!(verify(&required, Some(&p), &records, true, false).is_err());
-        assert!(verify(&required, Some(&p), &[], false, false).is_err());
+        assert!(!diagnostic.contains(PREFIX));
+        assert!(receive(ordinary(true), true, report.as_bytes()).is_err());
+        let mixed = encode(&p, &records, &[]).unwrap();
+        for error in [
+            verify(ordinary(false), &p, &records, &[], true).unwrap_err(),
+            receive(ordinary(false), true, mixed.as_bytes()).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "unavailable mixed with case records");
+        }
+        assert!(verify(ordinary(false), &p, &[], &[], false).is_err());
     }
     for observed in [
         Shortfall::Statx(libc::EIO),
@@ -1481,19 +1601,12 @@ pub(super) fn diagnostics() {
         },
     ] {
         let p = Preflight::Unavailable(Unavailable::new("roster", "probe", observed));
-        assert!(verify(&required, Some(&p), &[], true, false).is_err());
+        assert!(verify(ordinary(false), &p, &[], &[], true).is_err());
     }
     let reject = |change: fn(&mut Measured)| {
         let mut bad = m.clone();
         change(&mut bad);
-        assert!(verify(
-            &required,
-            Some(&Preflight::Measured(bad)),
-            &records,
-            true,
-            false
-        )
-        .is_err());
+        assert!(verify(CONTROL, &Preflight::Measured(bad), &records, &[], true).is_err());
     };
     reject(|m| m.team.held_mask = 0x101);
     reject(|m| m.team.named_mask = 0x1101);
@@ -1503,15 +1616,23 @@ pub(super) fn diagnostics() {
     reject(|m| m.simultaneous -= 1);
     reject(|m| m.scoped_team_nested_bin[0] = Scoped::Fallback(libc::EIO));
 
-    m.scoped_team_nested_bin[0] = Scoped::Fallback(libc::ENOSYS);
-    let p = Preflight::Measured(m.clone());
-    assert!(verify(&required, Some(&p), &records, true, true).is_err());
-    for record in &mut records {
-        record.dispatches = modeled_hits(&m, record.outcome);
-    }
-    verify(&required, Some(&p), &records, true, true).unwrap();
-    records[1]
+    let (fallback, mut retried) = modeled(true);
+    let p = Preflight::Measured(fallback);
+    verify(CONTROL, &p, &retried, &[], true).unwrap();
+    let report = encode(&p, &retried, &[]).unwrap();
+    assert_eq!(receive(CONTROL, true, report.as_bytes()).unwrap(), report);
+    retried[1]
         .dispatches
         .retain(|hit| !matches!(hit.3, Fact::Retry(_)));
-    assert!(verify(&required, Some(&p), &records, true, false).is_err());
+    for bad in [&records, &retried] {
+        let error = verify(CONTROL, &p, bad, &[], true).unwrap_err();
+        assert!(error.to_string().contains("dispatches"));
+        let report = encode(&p, bad, &[]).unwrap();
+        assert_eq!(
+            receive(CONTROL, true, report.as_bytes())
+                .unwrap_err()
+                .to_string(),
+            error.to_string()
+        );
+    }
 }

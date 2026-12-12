@@ -1617,29 +1617,136 @@ branch for follow-up on a capable host.
 
 #### Linux manifest-path evidence roster
 
-Declare the required cases before running the fixture. In
-`yinz-config/src/unit/plugin_manifest_roster.rs`, give each `Required` entry
-in `REQUIRED` a unique stable ID, operand, observation kind and expected
-outcome. Keep that list independent of the runner and its output. The
-current fixture holds `repo` as root and `repo/team/nested` as base.
+Choose the profile before reading the report. The ordinary child runs
+only the two stationary #603 cases below. The guard changes how to handle
+a missing prerequisite. It never changes the roster. A private two-row
+control checks the same accounting with inert values.
+
+The Modeled and Native profiles require the same 17 cases in order. The
+trusted source of a run is separate from the provenance reported on the
+wire. Only Modeled can accept the inert matrix, even if someone changes
+every provenance field. This split contributes **0 of 17** qualifying
+native observations. #510 owns production discovery, named binding,
+exact liveness, native execution, full resource acceptance and all 17
+qualifying native observations before #453 can rely on that proof.
+
+| Case | Required evidence |
+|---|---|
+| `N-provider` | Provider identity, naming forms, mount success and expected scoped probe error |
+| `N-hint` | Hint and independently observed parent and exact name |
+| `N-dir-existing` | Held parent, exact terminal name and existing object |
+| `N-dir-missing` | Held parent and repeated absence of the same name |
+| `N-outside` | Outside route and refusal at that route |
+| `N-restricted-success` | Held and accessible controls, original and restricted access with successful lookup |
+| `N-restricted-unavailable` | Both controls in both phases, expected permission denial at the restricted lookup |
+| `N-long-inside` | Long route, terminal bytes and inside result |
+| `N-long-outside` | Long route and outside refusal |
+| `N-hardlink` | Both exact names and parent despite equal terminal identity |
+| `N-selection-change` | Original and different Closing selection, then stop |
+| `N-detached-directory` | Held directory and failed directory liveness |
+| `N-detached-root` | Live directory, held root and failed root liveness |
+| `N-deep` | Separate Initial and Closing depths, interior, leaf, reverse and rooted windows and both total and directory peaks |
+| `N-transition` | Last live owners, matching release and zero owned before Closing, fresh generations on reuse |
+| `N-headroom` | Eight distinct simultaneous spares alongside each reachable live set and all eight returned |
+| `N-restoration` | Separate cleanup for each success and refusal, including both detached cases |
+
+Each case carries the operand and kind. Observations identify pass, side,
+owner and generation, operation and position. Check ordinal order, selection
+source and naming form, typed objects with comparable mount IDs or specific
+errors, and the exact stopping operation and owner. A refusal can be
+`Complete` only with all its evidence. No later work may follow the stop
+except cleanup. Resource keys distinguish the subject, outcome, pass,
+window, depth and owner within each row. Check acquisitions, transfers,
+closes and releases, caller slots, objects and both sets of flags, modes
+and fixture and outer cleanup, including cases with zero activity. Both
+summary rows also require their own cleanup.
+
+The matrix controls first accept a complete Modeled report and check
+byte-for-byte reception. Native must reject it solely for provenance.
+Each omission must then produce the same exact deficit directly and
+through reception. For example, removing `N-hint` gives
+`MissingCase("N-hint")`. Removing just the restricted accessible check
+gives `MissingObservation` with the case and slot. Removing a Closing leaf
+sample from headroom gives `MissingResource` with the headroom row and the
+full deep-case key. A missing interior item takes precedence over any
+resulting shift in order. These inert depths, modes and counts set no
+production limits.
+
+**Ordinary baseline.** The fixture holds `repo` as root and
+`repo/team/nested` as base. Require this order in each capable run.
 
 | ID | Operand | Kind | Expected outcome |
 |---|---|---|---|
 | `regular-popped` | `../bin/plugin.py` | `Native` | `Confirmed` regular file under `team/bin` |
 | `declared-gap` | `../missing/output` | `Native` | `MissingBuildOutput` for the intermediate name `missing` under live `team` |
 
-Run from the isolated worktree root with a private target, cached locked
-dependencies, current IPC generation, Rust, a linker, `protoc` and nextest.
-Use an ordinary owner with a writable temporary filesystem. Run the
-guarded acceptance check and the ordinary control separately.
+**Run the checks.** Use Linux with a non-root owner, writable temporary
+filesystem, stable Rust, the configured linker, `protoc`, nextest, Python
+3.9 or newer and cached locked dependencies. Start with the isolated
+native build from `cargo x build` in this worktree's own real `target/`.
+The strict attachment check needs native mount evidence on all three
+paths. Load the preflight definition once in the same shell, then run
+each labeled command separately from the worktree root. Each checks
+locked offline metadata, output paths and both IPC contracts before
+xtask. Stop on preflight failure and restore the missing prerequisite
+before retrying. Require one selected passing test per command.
 
 ```sh
-env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_native_evidence_roster)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+yinz_roster_preflight='
+import json, os, subprocess, sys
+from pathlib import Path
+root = Path.cwd()
+target = root / "target"
+if any(k in os.environ for k in ("CARGO_TARGET_DIR","CARGO_BUILD_TARGET_DIR","CARGO_BUILD_BUILD_DIR")):
+    sys.exit("unexpected Cargo directory override")
+if not target.is_dir() or target.resolve() != target:
+    sys.exit("need a private worktree target")
+binary = target / "debug" / "yinz"
+if binary.resolve() != binary or not binary.is_file() or not os.access(binary,os.X_OK):
+    sys.exit("need the isolated native baseline build")
+m = json.loads(subprocess.check_output(["cargo","metadata","--locked","--offline","--format-version","1"]))
+if Path(m["workspace_root"]) != root or Path(m["target_directory"]) != target or Path(m.get("build_directory",str(target))) != target:
+    sys.exit("unexpected Cargo workspace or output path")
+subprocess.run([sys.executable,"-I","yinz-steel/src/unit/check_worker_native.py","--freshness-only"],check=True)
+os.execvp(sys.argv[1],sys.argv[1:])
+'
 
-env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_native_evidence_roster)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+# matrix
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_roster_matrix)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# resources
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_roster_resources)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# reception
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_roster_reception)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# accounting
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_roster_accounting)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# diagnostics
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_roster_diagnostics)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# guarded
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_native_evidence_roster)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# normal
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=0 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_native_evidence_roster)' --run-ignored default --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# strict-attachment
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::strict_linux_attachment)' --run-ignored only --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
 ```
 
-Both commands measure the current layout. Search and enumeration must
+Record the commit, host, filesystem, command, output and status separately
+for guarded, normal and strict-attachment. The ignored strict audit is
+independent of both ordinary invocations. Check discovery and validation
+agreement through closing on `./target/release/my-plugin`,
+`../shared/plugin.py` and `plugin.py`, including nested recovery and replay.
+Require `strict=true, completed 3/3`. Record optional native scoped results,
+fallback errnos and any unavailable branches separately from forced and
+synthetic controls. This audit emits no ordinary roster.
+
+Guarded and normal each measure their own layout.
+Search and enumeration must
 recover `team` and `nested`. Held and named statx results must identify the
 same objects with type, inode and comparable mount IDs. The live parent
 needs a usable `NAME_MAX` for both suffix names. The isolated child caps
@@ -1674,8 +1781,7 @@ identity and flags after each case and the outer inventory after teardown.
 or mismatched records and any validation or cleanup failure. Inspect the
 reported case and operation, correct the fixture or verifier and rerun
 the entire selector. Never combine partial runs, count generic census
-messages or use historical host observations. In-memory controls use
-`Modeled` records against explicitly modeled requirements. Scripted reads,
+messages or use historical host observations. Scripted reads,
 forced retries and edited replies cannot fill native slots.
 
 **Unavailable.** An ordinary run may report a measured prerequisite
@@ -1686,7 +1792,7 @@ statx support, or free the required descriptor slots, then rerun guarded.
 The guarded check fails on unavailable prerequisites.
 
 `BuildOutput` remains provisional. No runner or build executes here.
-#510 retains opaque descriptor qualification and the full native matrix.
+Keep every run separate. Never pool reports.
 
 #### Focused build-output checks
 

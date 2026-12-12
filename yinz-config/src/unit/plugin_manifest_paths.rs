@@ -6470,3 +6470,21 @@ fn linux_roster_accounting() {
 fn linux_roster_diagnostics() {
     roster::diagnostics();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_roster_matrix() {
+    roster::matrix_cases();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_roster_resources() {
+    roster::resources();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_roster_reception() {
+    roster::reception();
+}
