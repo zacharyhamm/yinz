@@ -3193,6 +3193,8 @@ fn typed_permission_delivery_preserves_order_and_dirty() {
 fn headless_private_permission_makes_selected_parent_ready_on_update() {
     use yinz_types::input::layout::{RunPlugin, RunPluginOrAlias};
     use yinz_types::web::{ApplicationPhase, SiteHandle};
+    let verifier = crate::reply_verifier::direct().expect("direct web parent");
+    let witness = verifier.witness();
     let (mut env, instructions) = controlled_env();
     env.surface = crate::plugin_panes::Surface::Headless;
     env.set_permissions([PermissionType::RunCommands].into());
@@ -3261,12 +3263,30 @@ fn headless_private_permission_makes_selected_parent_ready_on_update() {
     grant_request(&map, &running, &instructions);
     web.permissions_pending(id, load, &HashSet::new());
     check(ApplicationPhase::Loading, b"waiting");
+    // Watch only the new publication made by the private continuation.
+    witness.watch(&[CommandType::HttpPublish]);
     let redraw = running
         .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
         .unwrap();
     check(ApplicationPhase::Ready, b"granted");
     assert!(redraw);
     running.dispose();
+    // The verifier owner collects enqueue events when it drains the fixture.
+    drop(verifier);
+    let report = witness.snapshot();
+    report.direct_completed();
+    let [published] = report.checked.as_slice() else {
+        panic!("expected one grant publication: {report:?}");
+    };
+    let origin = &published.origin;
+    assert_eq!(
+        origin.callbacks,
+        ["Update(PermissionRequestResult)", "Permission"]
+    );
+    let request = origin.request.as_ref().expect("private permission request");
+    assert!(report.events.iter().any(|event| {
+        matches!(event, crate::reply_verifier::Event::Enqueue(key, _) if key == request)
+    }));
 }
 
 fn loaded_pane(env: PluginEnv, source: &str) -> RunningPlugin {
@@ -3377,6 +3397,9 @@ fn palette_delivery_returns_render_once() {
 #[test]
 fn web_delivery_returns_render_once() {
     use yinz_types::web::{WebAuth, WebMethod, WebReply, WebRequest};
+    let verifier = crate::reply_verifier::direct().expect("direct web parent");
+    let witness = verifier.witness();
+    witness.watch(&[CommandType::HttpRespond]);
     let mut env = env();
     let id = env.plugin_id;
     let web = env.web.clone();
@@ -3428,6 +3451,14 @@ fn web_delivery_returns_render_once() {
     }
     assert_eq!(running.render(5, 40).unwrap(), b"web");
     running.dispose();
+    drop(verifier);
+    let report = witness.snapshot();
+    report.direct_completed();
+    assert_eq!(report.checked.len(), 2);
+    for reply in &report.checked {
+        assert_eq!(reply.origin.callbacks, ["Web"]);
+        assert_eq!(reply.origin.site().generation, Some(generation));
+    }
 }
 
 fn attachment(id: u32, generation: u8) -> crate::ClientId {
