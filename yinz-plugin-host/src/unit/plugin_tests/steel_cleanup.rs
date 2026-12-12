@@ -1275,3 +1275,22 @@ fn watchdog(two_runs: bool, kind: Cmd, run: impl Fn(&Probe) + Send + Sync + 'sta
         }
     }
 }
+
+#[test]
+#[serial(plugin_tests)]
+fn actor_call_stationary_load_watchdog() {
+    watchdog(true, Cmd::SetSelectable, |probe| {
+        let mut harness = Harness::new(
+            "scm",
+            r#"
+          (yinz-declare-pane)
+          (define (load config) (yinz-command (hash "SetSelectable" #f)))
+          (define (render rows columns) "loaded")"#,
+            PermissionStatus::Granted,
+        );
+        probe.arm(&harness);
+        harness.load_shared();
+        probe.received(&mut harness);
+        harness.finish();
+    });
+}

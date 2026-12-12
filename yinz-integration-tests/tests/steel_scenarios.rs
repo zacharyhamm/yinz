@@ -854,6 +854,15 @@ fn steel_palette_network_discovery_is_async_and_obsolete_replies_are_ignored() {
 
 #[test]
 fn steel_palette_shared_clients_reload_and_unload_keep_separate_views() {
+    shared_palette_views(true);
+}
+
+#[test]
+fn actor_call_stationary_shared_palette() {
+    shared_palette_views(false);
+}
+
+fn shared_palette_views(reload: bool) {
     use yinz_integration_tests::keys;
     const TOGGLE: &[u8] = b"\x1b[112;7u";
     let directory = tempfile::tempdir().unwrap();
@@ -915,6 +924,10 @@ fn steel_palette_shared_clients_reload_and_unload_keep_separate_views() {
     other.wait_until("second remains at root", |grid| {
         grid.contains("original:beta") && !grid.contains("Private alpha")
     });
+    if !reload {
+        yinz.quit();
+        return;
+    }
     fs::write(&plugin, source.replace("\"original\"", "\"replacement\"")).unwrap();
     assert_eq!(
         yinz.run_cli_action(CliAction::StartOrReloadPlugin {

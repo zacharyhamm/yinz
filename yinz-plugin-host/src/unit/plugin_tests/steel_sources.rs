@@ -103,6 +103,16 @@ fn steel_filesystem_watch_events_reach_the_plugin_and_its_reloaded_replacement()
 #[test]
 #[serial(plugin_tests)]
 fn steel_scan_host_folder_answers_the_requesting_generation() {
+    check_directory(true);
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn actor_call_stationary_directory() {
+    check_directory(false);
+}
+
+fn check_directory(reload: bool) {
     let source = r#"
 (yinz-declare-pane)
 (define label "first")
@@ -124,6 +134,10 @@ fn steel_scan_host_folder_answers_the_requesting_generation() {
     harness.load();
     let frame = harness.rendered("first /host");
     assert_eq!(frame.trim_end(), "first /host/a.txt,/host/b.txt");
+    if !reload {
+        harness.finish();
+        return;
+    }
     std::fs::write(harness.directory.path().join("c.txt"), "").unwrap();
     std::fs::write(&harness.path, source.replace("\"first\"", "\"second\"")).unwrap();
     harness.reload();

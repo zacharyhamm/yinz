@@ -116,6 +116,11 @@ pub trait SteelHooks {
     }
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
+    fn write_limit(&self) -> usize {
+        usize::MAX
+    }
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
     fn fault(&mut self, _stream: Option<PipeStream>) -> io::Result<()> {
         Ok(())
     }
@@ -203,6 +208,33 @@ impl AttachedExchange {
         hooks: &mut impl SteelHooks,
     ) -> Result<(), AttachedError> {
         self.send_from(payload, deadline, hooks, 0)
+    }
+
+    /// Same-build Steel requests only. The prelude is outside the JSON budget.
+    pub fn send_acting(
+        &mut self,
+        prelude: &[u8; 25],
+        payload: &[u8],
+        deadline: Instant,
+        hooks: &mut impl SteelHooks,
+    ) -> Result<(), AttachedError> {
+        let size = self
+            .exchange
+            .codec
+            .checked_size(payload.len())
+            .map_err(AttachedError::Frame)?;
+        size.frame_len()
+            .checked_add(prelude.len())
+            .ok_or(AttachedError::Frame(FrameError::UnrepresentableLength))?;
+        let mut header = [0; 25 + HEADER_LEN];
+        header[..25].copy_from_slice(prelude);
+        header[25..].copy_from_slice(&size.header());
+        Operation {
+            session: self,
+            deadline,
+            hooks,
+        }
+        .send_parts(&header, payload, 0)
     }
 
     fn send_from(
@@ -455,15 +487,18 @@ impl<H: SteelHooks> SteelIo for Operation<'_, H> {
         self.alive()?;
         self.check_stop()
     }
-    fn write_part(
-        &mut self,
-        header: &[u8; HEADER_LEN],
-        payload: &[u8],
-        offset: usize,
-    ) -> io::Result<usize> {
+    fn write_part(&mut self, header: &[u8], payload: &[u8], offset: usize) -> io::Result<usize> {
         let x = &mut self.session.exchange;
         #[cfg(feature = "test-support")]
         self.hooks.fault(Some(PipeStream::Stdin))?;
+        #[cfg(feature = "test-support")]
+        let (header, payload) = {
+            let end = offset.saturating_add(self.hooks.write_limit());
+            (
+                &header[..end.min(header.len())],
+                &payload[..end.saturating_sub(header.len()).min(payload.len())],
+            )
+        };
         let result = x.write_part(header, payload, offset);
         #[cfg(feature = "test-support")]
         self.hooks

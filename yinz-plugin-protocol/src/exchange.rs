@@ -363,20 +363,15 @@ impl FrameExchange {
         }
     }
 
-    fn part<'a>(header: &'a [u8; HEADER_LEN], payload: &'a [u8], offset: usize) -> &'a [u8] {
-        if offset < HEADER_LEN {
+    fn part<'a>(header: &'a [u8], payload: &'a [u8], offset: usize) -> &'a [u8] {
+        if offset < header.len() {
             &header[offset..]
         } else {
-            &payload[offset - HEADER_LEN..]
+            &payload[offset - header.len()..]
         }
     }
 
-    fn write_part(
-        &mut self,
-        header: &[u8; HEADER_LEN],
-        payload: &[u8],
-        offset: usize,
-    ) -> io::Result<usize> {
+    fn write_part(&mut self, header: &[u8], payload: &[u8], offset: usize) -> io::Result<usize> {
         let bytes = Self::part(header, payload, offset);
         let result = self.write(bytes, offset);
         #[cfg(test)]

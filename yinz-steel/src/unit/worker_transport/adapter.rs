@@ -2084,3 +2084,22 @@ fn stderr_waits_for_second_receive() {
         assert_eq!(attempts(&p), [MARKER]);
     }
 }
+
+#[test]
+fn actor_call_transfer() {
+    let mut w = worker();
+    w.probe = Some(Probe {
+        capture_wire: true,
+        short_write: true,
+        ..Default::default()
+    });
+    w.acting(Entry::Enter(acting_client()))
+        .tick()
+        .unwrap()
+        .result
+        .unwrap();
+    // One byte per write forces offsets 0, 4, 25, 29 and every payload byte.
+    let probe = w.probe.as_ref().unwrap();
+    assert_eq!(probe.io.writes, 29 + 15);
+    check_transfer(&mut w, 2, r#"{"Call":"Tick"}"#, false);
+}

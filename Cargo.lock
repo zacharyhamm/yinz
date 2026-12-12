@@ -7847,6 +7847,7 @@ dependencies = [
  "tempfile",
  "unicode-width 0.2.2",
  "url",
+ "uuid",
  "yinz-config",
  "yinz-plugin-protocol",
  "yinz-runtime",

@@ -1089,3 +1089,431 @@ fn describe_legacy_value_accounting() {
         assert!(pane + admitted[1] + 3 - r#"{"Finished":{"Ok":{"Value":}}}"#.len() > MAX_FRAME);
     }
 }
+
+// Historical producer observations from #394, 70ea3ee0c36b7df203a3aae5d9625c7e8922eb72.
+// Measure the producer's projection with small samples. The bridge charges UTF-8
+// bytes, but the frame charges JSON escapes. Neither list has a fixed row count.
+fn update_list_size(value: Value, tag: &str, overhead: usize) -> usize {
+    let rows = &value[tag];
+    assert!(rows.is_array());
+    let list = serde_json::to_vec(rows).unwrap().len();
+
+    // Even combining the event discriminator and a packed attachment into
+    // one string under Call needs 43 bytes outside the unmodified list.
+    let mut actor = [1; 20];
+    actor[..4].copy_from_slice(&2_u32.to_be_bytes());
+    let encoded = crate::binary::encode(&actor).unwrap();
+    let packed = encoded[crate::binary::MARKER].as_str().unwrap();
+    let tuple = json!({"Call": [format!("X{packed}"), rows]});
+    let candidate = STEEL_CODEC.encode_json(&tuple).unwrap();
+    assert_eq!(candidate.len(), 4 + 43 + list);
+
+    let call = Request::Call(Operation::Update(value));
+    let frame = STEEL_CODEC.encode_json(&call).unwrap();
+    assert_eq!(frame.len(), 4 + overhead + list);
+    frame.len() - 4
+}
+
+#[test]
+fn initial_keybinds_can_fill_the_entire_update_budget() {
+    use yinz_types::data::{Event, InputMode};
+    use yinz_types::input::{actions::Action, keybinds::Keybinds};
+
+    let measure = |chars: &str| {
+        let mut bindings = Keybinds::default();
+        bindings.get_input_mode_mut(&InputMode::Normal).insert(
+            "a".parse().unwrap(),
+            vec![Action::WriteChars {
+                chars: chars.into(),
+            }],
+        );
+        let event = Event::InitialKeybinds(bindings.to_keybinds_vec());
+        let value = yinz_plugin_protocol::encode_event(&event).unwrap();
+        update_list_size(value, "InitialKeybinds", 40)
+    };
+    let fixed = measure("");
+    assert_eq!(fixed, 131);
+    assert_eq!(measure("\\a"), fixed + 3);
+    let escapes = 50_331_582;
+    let payload = fixed + 2 * escapes + 1;
+    assert!(escapes + 1 + fixed < crate::bridge::MAX_INPUT_BYTES);
+    assert_eq!(payload, MAX_FRAME);
+    assert!(STEEL_CODEC.checked_size(payload).is_ok());
+    assert!(STEEL_CODEC.checked_size(payload + 1).is_err());
+}
+
+#[test]
+fn folder_listing_can_fill_the_entire_update_budget() {
+    use yinz_types::data::{Event, FileMetadata};
+
+    // ScanHostFolder returns every entry with the same directory prefix.
+    // Backslashes are ordinary filename bytes on Unix, escaped once in JSON.
+    let prefix = format!("/host/{}", format!("{}/", "\\".repeat(200)).repeat(10));
+    let entry = |name: &str| {
+        let metadata = FileMetadata {
+            is_file: true,
+            ..FileMetadata::default()
+        };
+        (PathBuf::from(format!("{prefix}{name}")), Some(metadata))
+    };
+    let event = Event::FileSystemUpdate(vec![entry("00000"), entry("00001a")]);
+    let value = yinz_plugin_protocol::encode_event(&event).unwrap();
+    let rows = &value["FileSystemUpdate"];
+    let row = serde_json::to_vec(&rows[0]).unwrap().len();
+    assert_eq!(row, 4084);
+    assert_eq!(serde_json::to_vec(&rows[1]).unwrap().len(), row + 1);
+    let sample = update_list_size(value, "FileSystemUpdate", 41);
+    assert_eq!(sample, 41 + 2 + row + 1 + (row + 1));
+
+    // Five decimal digits give distinct names. Add one letter to 684 names.
+    let count = 24_642;
+    let payload = 41 + 2 + count * row + (count - 1) + 684;
+    let keys = "is_dir".len() + "is_file".len() + "is_symlink".len() + "len".len();
+    let text = "FileSystemUpdate".len() + count * (prefix.len() + 5 + keys) + 684;
+    assert!(text < crate::bridge::MAX_INPUT_BYTES);
+    assert_eq!(payload, MAX_FRAME);
+    assert!(STEEL_CODEC.checked_size(payload).is_ok());
+    assert!(STEEL_CODEC.checked_size(payload + 1).is_err());
+}
+
+fn boundary(base: usize, escapes: usize, stride: usize, ordinary: usize) {
+    let n = base
+        .checked_add(escapes.checked_mul(stride).unwrap())
+        .unwrap()
+        .checked_add(ordinary)
+        .unwrap();
+    assert_eq!(n, 100_663_296);
+    assert_eq!(
+        STEEL_CODEC.checked_size(n).unwrap().frame_len(),
+        100_663_300
+    );
+    assert!(STEEL_CODEC.checked_size(n + 1).is_err());
+}
+
+#[test]
+fn actor_call_legacy_matrix() {
+    // Literal JSON and independently counted field sizes. The last two flags
+    // indicate fresh and restore eligibility for Next.
+    for (op, base, fields, enter, restore) in [
+        (r#"{"Load":"\u001bx"}"#, 18, 9, true, false),
+        (r#"{"Ldr1":"\u001bx"}"#, 18, 9, true, false),
+        (r#"{"Update":"\u001bx"}"#, 20, 9, true, false),
+        (r#"{"Pipe":"\u001bx"}"#, 18, 9, true, false),
+        (r#"{"Palette":"\u001bx"}"#, 21, 9, true, false),
+        (r#"{"Web":"\u001bx"}"#, 17, 9, true, false),
+        (r#"{"Render":[24,100]}"#, 23, 2 + 3, true, false),
+        (
+            r#"{"BindNamedSteelWorkerToHandler":"w"}"#,
+            43,
+            3,
+            false,
+            false,
+        ),
+        (
+            r#"{"WorkerMessage":{"name":"w","payload":"\u001bx"}}"#,
+            47,
+            3 + 9,
+            true,
+            false,
+        ),
+        (
+            r#"{"DeliverEventToNamedSteelWorker":"\u001bx"}"#,
+            44,
+            9,
+            true,
+            false,
+        ),
+        (
+            r#"{"PermissionResult":{"id":"p","result":{"Ok":"Granted"}}}"#,
+            47,
+            3 + 16,
+            true,
+            true,
+        ),
+        (
+            r#"{"PermissionResult":{"id":"p","result":{"Ok":"Denied"}}}"#,
+            47,
+            3 + 15,
+            true,
+            true,
+        ),
+        (
+            r#"{"PermissionResult":{"id":"p","result":{"Err":"\u001bx"}}}"#,
+            47,
+            3 + 17,
+            true,
+            true,
+        ),
+        (
+            r#"{"RetireClient":{"id":4,"generation":null}}"#,
+            47,
+            1 + 4,
+            false,
+            false,
+        ),
+        (
+            r#"{"RetireClient":{"id":4,"generation":"11111111-1111-1111-1111-111111111111"}}"#,
+            47,
+            1 + 38,
+            false,
+            false,
+        ),
+        (r#""Tick""#, 15, 0, true, true),
+        (r#""Unload""#, 17, 0, true, false),
+        (r#""Cancel""#, 17, 0, false, true),
+        (r#""UnloadStatus""#, 23, 0, false, false),
+        (
+            r#"{"Eval":{"source":"42","path":null,"root":null}}"#,
+            45,
+            4 + 4 + 4,
+            true,
+            false,
+        ),
+        (
+            r#"{"Eval":{"source":"42","path":"a","root":{"entry":"a","repository_root":null,"location":{"File":"a"}}}}"#,
+            45,
+            4 + 3 + r#"{"entry":"a","repository_root":null,"location":{"File":"a"}}"#.len(),
+            false,
+            false,
+        ),
+        (
+            r#"{"Metadata":{"binary":"a","session":null,"incarnation":null}}"#,
+            22,
+            r#"{"binary":"a","session":null,"incarnation":null}"#.len(),
+            false,
+            false,
+        ),
+        (r#"{"Value":"x"}"#, 19, 3, false, false),
+        (
+            r#"{"DescribePaneV1":{"configuration":{}}}"#,
+            46,
+            2,
+            false,
+            false,
+        ),
+        (r#""DescribeNames""#, 24, 0, false, false),
+        (r#"{"Invoke":["x",["\u001bx"]]}"#, 23, 3 + 11, false, false),
+        (
+            r#"{"Invoke":["yinz-async-enter",[1]]}"#,
+            43,
+            1,
+            false,
+            false,
+        ),
+        (
+            r#"{"Invoke":["yinz-pane-declared?",[{}]]}"#,
+            46,
+            2,
+            false,
+            false,
+        ),
+        (
+            r#"{"Invoke":["yinz-worker-names",[]]}"#,
+            44,
+            0,
+            false,
+            false,
+        ),
+    ] {
+        for phase in ["Call", "Next", "Poll"] {
+            let literal = format!(r#"{{"{phase}":{op}}}"#);
+            let req: Request = serde_json::from_str(&literal).unwrap();
+            let frame = STEEL_CODEC.encode_json(&req).unwrap();
+            assert_eq!(frame, legacy_frame(&literal));
+            assert_eq!(literal.len(), 9 + op.len());
+            assert_eq!(literal.len(), base + fields, "{op}");
+            // Each additional ASCII byte inside a variable string costs one.
+            // For fixed/producer-bounded envelopes this tests only the codec.
+            let room = MAX_FRAME.checked_sub(base + fields).unwrap();
+            boundary(base + fields, room / 6, 6, room % 6);
+            let tick = op == r#""Tick""#;
+            for generation in [None, Some(uuid::Uuid::nil().to_string())] {
+                let actor = Actor {
+                    id: u32::MAX,
+                    generation,
+                };
+                assert_eq!(
+                    Entry::Enter(actor.clone())
+                        .encode(&req, frame.len())
+                        .is_ok(),
+                    enter && phase != "Poll"
+                );
+                assert_eq!(
+                    Entry::Restore(actor).encode(&req, frame.len()).is_ok(),
+                    restore && (phase == "Next" || tick)
+                );
+            }
+        }
+    }
+    assert_eq!(crate::MAX_SOURCE_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_WORKER_NAME_BYTES, 128);
+    assert!(23 + 2 * usize::MAX.to_string().len() < MAX_FRAME);
+}
+
+#[test]
+fn actor_call_producer_edges() {
+    use yinz_types::{
+        data::{Event, HttpVerb, PaneId, PipeMessage, PipeSource, PluginCommand},
+        internal_ids::PluginId,
+    };
+    let measure = |op| STEEL_CODEC.encode_json(&Request::Call(op)).unwrap().len() - 4;
+    let body = 4 * (64usize * 1024 * 1024).div_ceil(3);
+    assert_eq!(body, 89_478_488);
+    for (text, delta) in [("", 0), ("\x1bx", 7)] {
+        let config = json!({"x":text});
+        assert_eq!(measure(Operation::Load(config.clone())), 26 + delta);
+        assert_eq!(
+            measure(Operation::LoadWithRender(config.clone())),
+            26 + delta
+        );
+        assert_eq!(
+            measure(Operation::Describe {
+                configuration: config.clone()
+            }),
+            54 + delta
+        );
+        assert_eq!(
+            measure(Operation::Invoke(
+                "yinz-pane-declared?".into(),
+                vec![config]
+            )),
+            54 + delta
+        );
+        let mut pipe = PipeMessage::new(PipeSource::Keybind, "x", &Some(text.into()), &None, false);
+        assert_eq!(measure(Operation::Pipe(json!(pipe))), 106 + delta);
+        for source in [
+            PipeSource::Cli("cli".into()),
+            PipeSource::Plugin(PluginId::new(7)),
+        ] {
+            pipe.source = source;
+            pipe.payload = None;
+            pipe.args.insert("arg".into(), text.into());
+            pipe.is_private = true;
+            pipe.pane_id = Some(PaneId::Plugin(PluginId::new(9)));
+            assert_eq!(
+                measure(Operation::Pipe(json!(pipe))),
+                18 + serde_json::to_vec(&pipe).unwrap().len()
+            );
+        }
+        let context = std::collections::BTreeMap::from([("k".into(), text.into())]);
+        for (event, base) in [
+            (Event::PastedText(text.into()), 37),
+            (
+                Event::WebRequestResult(200, Default::default(), vec![], context.clone()),
+                77,
+            ),
+        ] {
+            let v = yinz_plugin_protocol::encode_event(&event).unwrap();
+            assert_eq!(measure(Operation::Update(v.clone())), base + delta);
+            assert_eq!(measure(Operation::WorkerEvent(v)), base + delta + 24);
+        }
+        let cmd = json!(PluginCommand::WebRequest(
+            "http://localhost/".into(),
+            HttpVerb::Get,
+            Default::default(),
+            vec![],
+            context,
+            None,
+            None
+        ));
+        let actor = Actor {
+            id: u32::MAX,
+            generation: Some(uuid::Uuid::nil().to_string()),
+        };
+        let scoped = scoped_payload_len(Some(&actor), &None, &cmd).unwrap();
+        assert!(scoped + 6 * 1_864_121 + 5 < MAX_FRAME);
+        // Even charging six bytes per UTF-16 unit, including all small
+        // envelope punctuation, this outbound context fits the command gate.
+        assert!(6 * (scoped + 1_864_121 + 5) < crate::bridge::MAX_INPUT_BYTES);
+    }
+    for (base, q, r) in [
+        (26, 16_777_211, 4),
+        (54, 16_777_207, 0),
+        (106, 16_777_198, 2),
+        (37, 16_777_209, 5),
+        (61, 16_777_205, 5),
+        (77 + body, 1_864_121, 5),
+        (101 + body, 1_864_117, 5),
+    ] {
+        boundary(base, q, 6, r);
+    }
+    boundary(131 + 24, 50_331_570, 2, 1);
+    boundary(41 + 24 + 2 + 24_641, 24_642, 4084, 660);
+}
+
+#[test]
+fn actor_call_header() {
+    assert_eq!(u32::from_be_bytes(*b"YZA1"), 1_499_087_153);
+    let req = Request::Next(Operation::Tick);
+    let frame = legacy_frame(r#"{"Next":"Tick"}"#);
+    for (id, generation, bytes) in [
+        (0, None, [0; 16]),
+        (u32::MAX, None, [0; 16]),
+        (7, Some(uuid::Uuid::nil().to_string()), [0; 16]),
+        (
+            7,
+            Some("ffffffff-ffff-ffff-ffff-ffffffffffff".into()),
+            [255; 16],
+        ),
+    ] {
+        let actor = Actor { id, generation };
+        for (mode, entry) in [
+            (1, Entry::Enter(actor.clone())),
+            (3, Entry::Restore(actor.clone())),
+        ] {
+            let tag = mode + u8::from(actor.generation.is_some());
+            let expected = [b"YZA1".as_slice(), &[tag], &id.to_be_bytes(), &bytes].concat();
+            let header = entry.encode(&req, 100_663_300).unwrap();
+            assert_eq!(header.as_slice(), expected);
+            assert_eq!(header.len() + 100_663_300, 100_663_325);
+            assert!(entry.encode(&req, 100_663_301).is_err());
+            let wire = [expected, frame.clone()].concat();
+            let (actual, inner) = Probe::input(wire.clone()).read_outer().unwrap();
+            assert_eq!(actual, Some(entry));
+            assert_eq!(STEEL_CODEC.encode_json(&inner).unwrap(), frame);
+            for end in 0..wire.len() {
+                assert!(Probe::input(wire[..end].to_vec()).read_outer().is_err());
+            }
+        }
+    }
+    let mut valid = [b"YZA1".as_slice(), &[1], &[0; 20], &[6, 0, 0, 1]].concat();
+    for (index, byte) in [(4, 0), (4, 5), (9, 1), (24, 1), (4, 1)] {
+        let mut bad = valid.clone();
+        bad[index] = byte;
+        let probe = Probe::input(bad);
+        assert!(probe.read_outer().is_err());
+        assert!(probe.reservations.lock().unwrap().is_empty());
+    }
+    valid[25..].copy_from_slice(b"YZA1");
+    assert!(Probe::input(valid.clone()).read_outer().is_err());
+    assert!(Probe::input(valid).read::<Request>().is_err());
+}
+
+#[test]
+fn actor_call_entry_result_layout() {
+    let plain = Arm::Ent("é\n".into());
+    let logs = Logs::Plain("log".into());
+    let cost = layout(&plain, 0, "display", &logs).unwrap();
+    let old = layout(
+        &Arm::Err(FinishedError::Message("é\n".into())),
+        0,
+        "display",
+        &logs,
+    )
+    .unwrap();
+    assert_eq!((cost.len, cost.legacy), (old.len, old.legacy));
+    assert_eq!(cost.encoding, Encoding::Plain);
+    assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"Ent":"é\n"}"#);
+    let compact = plain.compact().unwrap();
+    assert!(matches!(compact.decode().unwrap(),Arm::Ent(v) if v=="é\n"));
+    assert!(serde_json::from_str::<Arm>(r#"{"Ent":{"setup":"x","causes":[]}}"#).is_err());
+    assert!(
+        serde_json::from_str::<Arm>(r#"{"CompactEnt":{"$yinz-bytes":"!"}}"#)
+            .unwrap()
+            .decode()
+            .is_err()
+    );
+    assert_eq!(encoding(MAX_FRAME, MAX_FRAME + 1, true), Encoding::Prefix);
+    assert_eq!(encoding(MAX_FRAME + 1, 1, true), Encoding::Limit);
+    boundary(30, MAX_FRAME - 30, 1, 0);
+}

@@ -70,6 +70,10 @@ pub(super) struct Probe {
     fault: Option<Stage>,
     exchanges: usize,
     capture_wire: bool,
+    call_limit: Option<usize>,
+    synthetic_len: Option<usize>,
+    pub(super) source_len: Option<usize>,
+    pub(super) short_write: bool,
     written: Vec<u8>,
     clock: Option<CallClock>,
     stop_after_receive_poll: bool,
@@ -111,7 +115,15 @@ impl Probe {
         if let Some(clock) = &mut self.clock {
             clock.events.push(Timing::StageEntered);
         }
-        let result = STEEL_CODEC.encode_json_with_reserve(request, |bytes, additional| {
+        let codec = if phase == Stage::Call {
+            if let Some(len) = self.synthetic_len {
+                STEEL_CODEC.checked_size(len)?;
+            }
+            yinz_plugin_protocol::frame::FrameCodec::new(self.call_limit.unwrap_or(PAYLOAD_CAP))
+        } else {
+            STEEL_CODEC
+        };
+        let result = codec.encode_json_with_reserve(request, |bytes, additional| {
             if !bytes.is_empty() && std::mem::take(&mut first_growth) {
                 if self.fault == Some(phase) {
                     self.fault = None;
@@ -1037,7 +1049,7 @@ pub(in crate::worker) fn reject_render_pair(render: Output, logs: String) {
     let mut terminal = Finished::empty(Arm::Prefixed);
     terminal.logs = Logs::Plain(logs);
     let error = charges
-        .finish(ResultKind::Render, Some(Arm::Ok(render)), terminal)
+        .finish(ResultKind::Render, Some(Arm::Ok(render)), terminal, false)
         .unwrap_err();
     assert_eq!(error.to_string(), "invalid Steel result framing");
     assert!(!charges.completed);
@@ -1050,6 +1062,9 @@ fn worker_unix_transport_surface() {
     let _: fn(Command) -> Result<(Arc<UnixProcess>, Transport)> = Transport::spawn;
     let _: fn(&mut Transport, &mut Session<'_, UnixProcess>, &[u8], Instant) -> Result<()> =
         Transport::send;
+    type SendActing =
+        fn(&mut Transport, &mut Session<'_, UnixProcess>, &[u8; 25], &[u8], Instant) -> Result<()>;
+    let _: SendActing = Transport::send_acting;
     let _: fn(&mut Transport, &mut Session<'_, UnixProcess>, Instant) -> Result<Vec<u8>> =
         Transport::receive;
     let _: fn(&UnixProcess) -> Result<Option<std::process::ExitStatus>> = UnixProcess::status;
@@ -1478,4 +1493,269 @@ fn describe_expiry_reaps_each_stage() {
     assert_eq!(*clock.lock().unwrap(), (true, true));
     reaped(pid);
     assert!(w.describe_names().is_err());
+}
+
+fn acting_client() -> Actor {
+    Actor {
+        id: 7,
+        generation: Some("11111111-1111-1111-1111-111111111111".into()),
+    }
+}
+
+fn check_transfer(worker: &mut WorkerRuntime, tag: u8, literal: &str, nested: bool) {
+    let probe = worker.probe.take().unwrap();
+    assert_eq!(probe.exchanges, 1);
+    assert_eq!(probe.stages.len(), 1 + usize::from(nested));
+    let expected = [
+        b"YZA1".as_slice(),
+        &[tag, 0, 0, 0, 7],
+        &[17; 16],
+        &legacy_frame(literal),
+    ]
+    .concat();
+    assert_eq!(probe.call_sent.unwrap().bytes_written, expected.len());
+    assert_eq!(probe.written[..expected.len()], expected);
+    if nested {
+        assert_eq!(probe.stages[1].phase, Stage::HostReply);
+        assert_eq!(
+            probe.written[expected.len()..],
+            legacy_frame(r#"{"HostReply":{"Ok":null}}"#)
+        );
+    } else {
+        assert_eq!(probe.written.len(), expected.len());
+    }
+}
+
+fn boundary_call(load: Option<bool>) {
+    let mut w = WorkerRuntime::new(&super::super::tests::binary(), |actor, _, command| {
+        assert_eq!(actor, Some(acting_client()));
+        assert_eq!(command, "probe");
+        Ok(Value::Null)
+    })
+    .unwrap();
+    w.eval(
+        r#"(define entries 0) (define bodies 0)
+      (define enter yinz-async-enter)
+      (set! yinz-async-enter (lambda (a) (set! entries (+ entries 1)) (enter a)))
+      (define (run text)
+        (unless (equal? text "x") (error "changed input"))
+        (set! bodies (+ bodies 1)) (yinz-command "probe") #f)
+      (define (load c) (run (hash-ref c "x")))
+      (define (pipe p) (run (hash-ref p "payload")))"#,
+    )
+    .unwrap()
+    .result
+    .unwrap();
+    let pid = w.process_id();
+    let literal = match load {
+        Some(true) => r#"{"Call":{"Ldr1":{"x":"x"}}}"#,
+        Some(false) => r#"{"Call":{"Load":{"x":"x"}}}"#,
+        None => {
+            r#"{"Call":{"Pipe":{"source":"Keybind","name":"x","payload":"x","args":{},"is_private":false,"pane_id":null}}}"#
+        },
+    };
+    let mut group = w.group();
+    for (text, inject) in [("xx", false), ("x", true), ("x", false)] {
+        group.probe = Some(Probe {
+            capture_wire: true,
+            call_limit: Some(literal.len()),
+            synthetic_len: inject.then_some(PAYLOAD_CAP + 1),
+            ..Default::default()
+        });
+        let before = group.group;
+        let request = group.acting(Entry::Enter(acting_client()));
+        let result = match load {
+            Some(initial) => request.load(json!({"x":text}), initial),
+            None => {
+                use yinz_types::data::{PipeMessage, PipeSource};
+                let pipe =
+                    PipeMessage::new(PipeSource::Keybind, "x", &Some(text.into()), &None, false);
+                request.pipe(json!(pipe))
+            },
+        };
+        if inject || text == "xx" {
+            assert_eq!(
+                format!("{:#}", result.unwrap_err()),
+                "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
+            );
+            let probe = group.probe.take().unwrap();
+            assert_eq!(probe.exchanges, 0);
+            assert!(probe.written.is_empty());
+            assert_eq!(probe.io, PipeActivity::default());
+            assert_eq!(group.group, before);
+            assert!(!group.failed());
+        } else {
+            result.unwrap().result.unwrap();
+            check_transfer(&mut group, 2, literal, true);
+        }
+    }
+    assert_eq!(group.process_id(), pid);
+    for name in ["entries", "bodies"] {
+        assert_eq!(group.value(name).unwrap().result.unwrap(), 1);
+    }
+}
+
+#[test]
+fn actor_call_load_boundary() {
+    boundary_call(Some(false));
+    boundary_call(Some(true));
+}
+#[test]
+fn actor_call_pipe_boundary() {
+    boundary_call(None);
+}
+
+#[test]
+fn actor_call_unsent() {
+    let mut w = worker();
+    let pid = w.process_id();
+    let mut g = w.group();
+    let enter = Entry::Enter(acting_client());
+    let restore = Entry::Restore(acting_client());
+    // Refusal before the first exchange cannot create a Poll continuation.
+    let before = g.group;
+    g.probe = Some(Probe {
+        capture_wire: true,
+        source_len: Some(MAX_SOURCE_BYTES + 1),
+        ..Default::default()
+    });
+    let error = g.acting(enter.clone()).eval("42").unwrap_err();
+    assert_eq!(error.to_string(), "Steel source exceeds 8 MiB");
+    let probe = g.probe.take().unwrap();
+    assert_eq!(probe.exchanges, 0);
+    assert!(probe.stages.is_empty() && probe.written.is_empty());
+    assert_eq!(probe.io, PipeActivity::default());
+    assert!(!g.failed());
+    assert_eq!(g.group, before);
+    g.probe = Some(Probe {
+        capture_wire: true,
+        ..Default::default()
+    });
+    g.acting(restore.clone())
+        .repl_poll()
+        .unwrap()
+        .result
+        .unwrap();
+    check_transfer(&mut g, 4, r#"{"Call":"Tick"}"#, false);
+    g.eval("(define saved 42)").unwrap().result.unwrap();
+    for test in 0..5 {
+        let before = g.group;
+        g.probe = Some(Probe {
+            capture_wire: true,
+            fault: (test < 2).then_some(Stage::Call),
+            ..Default::default()
+        });
+        let error = match test {
+            0 => g.acting(restore.clone()).repl_poll().unwrap_err(),
+            1 => g.acting(enter.clone()).tick().unwrap_err(),
+            2 => g
+                .acting(Entry::Enter(Actor {
+                    id: 7,
+                    generation: Some("invalid".into()),
+                }))
+                .tick()
+                .unwrap_err(),
+            3 => g
+                .eval_request(
+                    "0",
+                    Some(Path::new(std::ffi::OsStr::from_bytes(b"\xff"))),
+                    None,
+                    Some(enter.clone()),
+                )
+                .unwrap_err(),
+            _ => g.acting(restore.clone()).update(json!(null)).unwrap_err(),
+        };
+        let probe = g.probe.take().unwrap();
+        assert_eq!(probe.io, PipeActivity::default());
+        assert_eq!(probe.exchanges, 0);
+        assert!(probe.written.is_empty());
+        assert_eq!(g.group, before);
+        assert!(!g.failed());
+        if test < 2 {
+            assert_reserve_error(&error, &probe.stages[0]);
+        }
+        assert_eq!(
+            g.acting(enter.clone())
+                .eval("saved")
+                .unwrap()
+                .result
+                .unwrap(),
+            ["42"]
+        );
+        assert_eq!(g.process_id(), pid);
+    }
+}
+
+#[test]
+fn actor_call_real_worker() {
+    let mut w = worker();
+    let mut g = w.group();
+    for (tag, op) in [
+        (2, r#"{"Call":"Tick"}"#),
+        (2, r#"{"Next":"Tick"}"#),
+        (4, r#"{"Poll":"Tick"}"#),
+    ] {
+        g.probe = Some(Probe {
+            capture_wire: true,
+            ..Default::default()
+        });
+        if tag == 4 {
+            g.acting(Entry::Restore(acting_client()))
+                .repl_poll()
+                .unwrap()
+                .result
+                .unwrap();
+        } else {
+            g.acting(Entry::Enter(acting_client()))
+                .tick()
+                .unwrap()
+                .result
+                .unwrap();
+        }
+        check_transfer(&mut g, tag, op, false);
+    }
+    assert_eq!(
+        g.value("%async-actor").unwrap().result.unwrap(),
+        acting_client().into_sdk()
+    );
+    drop(g);
+
+    // Never accept unsolicited, unnecessarily compact or redundant pairs.
+    let entry = || Arm::Ent("entry".into());
+    for (prefix, terminal, acting) in [
+        (None, entry(), false),
+        (None, entry().compact().unwrap(), true),
+        (Some(entry()), Arm::Prefixed, true),
+        (Some(entry()), entry(), true),
+        (None, Arm::Prefixed, true),
+    ] {
+        assert!(Charges::default()
+            .finish(
+                ResultKind::Render,
+                prefix,
+                Finished::empty(terminal),
+                acting
+            )
+            .is_err());
+    }
+    let mut charges = Charges {
+        display: 5,
+        escaped: 6,
+        ..Default::default()
+    };
+    let failure = charges
+        .finish(ResultKind::Render, None, Finished::empty(entry()), true)
+        .unwrap();
+    assert!(failure.entry_failed && failure.result.is_err());
+    assert_eq!((charges.display, charges.escaped), (5, 6));
+    let body = charges
+        .finish(
+            ResultKind::Render,
+            None,
+            Finished::empty(Arm::Err(FinishedError::Message("body".into()))),
+            true,
+        )
+        .unwrap();
+    assert!(!body.entry_failed && body.result.is_err());
+    assert_eq!((charges.display, charges.escaped), (0, 0));
 }

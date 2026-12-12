@@ -107,6 +107,19 @@ impl Transport {
         let result = self.0.send(&frame[HEADER_LEN..], deadline, io);
         self.finish(io, result)
     }
+    pub(super) fn send_acting(
+        &mut self,
+        io: &mut Session<'_>,
+        prelude: &[u8; 25],
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let result = self
+            .0
+            .send_acting(prelude, &frame[HEADER_LEN..], deadline, io);
+        self.finish(io, result)
+    }
+
     pub(super) fn receive(&mut self, io: &mut Session<'_>, deadline: Instant) -> Result<Vec<u8>> {
         let result = self.0.receive(deadline, io);
         self.finish(io, result)
@@ -187,6 +200,14 @@ impl SteelHooks for Session<'_> {
             return now;
         }
         Instant::now()
+    }
+    #[cfg(test)]
+    fn write_limit(&self) -> usize {
+        if self.probe.as_ref().is_some_and(|p| p.short_write) {
+            1
+        } else {
+            usize::MAX
+        }
     }
     #[cfg(test)]
     fn fault(&mut self, stream: Option<PipeStream>) -> std::io::Result<()> {

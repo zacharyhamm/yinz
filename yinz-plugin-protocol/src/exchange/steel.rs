@@ -110,12 +110,7 @@ impl FrameExchange {
 pub(super) trait SteelIo {
     type Failure;
     fn pre_write(&mut self) -> Result<(), Self::Failure>;
-    fn write_part(
-        &mut self,
-        header: &[u8; HEADER_LEN],
-        payload: &[u8],
-        offset: usize,
-    ) -> io::Result<usize>;
+    fn write_part(&mut self, header: &[u8], payload: &[u8], offset: usize) -> io::Result<usize>;
     fn write_error(&self, error: Option<io::Error>) -> Self::Failure;
     fn wait_write(&mut self) -> Result<(), Self::Failure>;
     fn drain(&mut self) -> Result<(), Self::Failure>;
@@ -124,12 +119,20 @@ pub(super) trait SteelIo {
         &mut self,
         payload: &[u8],
         size: FrameSize,
+        offset: usize,
+    ) -> Result<(), Self::Failure> {
+        self.send_parts(&size.header(), payload, offset)
+    }
+
+    fn send_parts(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
         mut offset: usize,
     ) -> Result<(), Self::Failure> {
-        let header = size.header();
-        while offset < size.frame_len() {
+        while offset < header.len() + payload.len() {
             self.pre_write()?;
-            match self.write_part(&header, payload, offset) {
+            match self.write_part(header, payload, offset) {
                 Ok(0) => return Err(self.write_error(None)),
                 Ok(n) => offset += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
@@ -175,12 +178,7 @@ impl SteelIo for Raw<'_> {
         }
         x.check_token(self.controls)
     }
-    fn write_part(
-        &mut self,
-        header: &[u8; HEADER_LEN],
-        payload: &[u8],
-        offset: usize,
-    ) -> io::Result<usize> {
+    fn write_part(&mut self, header: &[u8], payload: &[u8], offset: usize) -> io::Result<usize> {
         self.exchange.write_part(header, payload, offset)
     }
     fn write_error(&self, error: Option<io::Error>) -> ExchangeError {

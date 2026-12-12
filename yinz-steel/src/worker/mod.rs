@@ -11,10 +11,11 @@ pub use client::EvalError;
 pub use client::Observation;
 pub(crate) use client::Process;
 pub use client::WorkerRuntime;
-pub use client::{Group, LogBuffer, Outcome};
+pub use client::{Acting, Group, LogBuffer, Outcome};
 pub use protocol::check_output;
 pub use protocol::{
-    Actor, LifecycleResult, SourceParams, MAX_WORKERS, MAX_WORKER_NAME_BYTES, MIN_WORKER_NAME_BYTES,
+    Actor, Entry, LifecycleResult, SourceParams, MAX_WORKERS, MAX_WORKER_NAME_BYTES,
+    MIN_WORKER_NAME_BYTES,
 };
 #[doc(hidden)]
 pub use server::confine_process;

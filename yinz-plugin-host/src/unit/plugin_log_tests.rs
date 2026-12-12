@@ -1075,7 +1075,7 @@ fn connected_repl_keeps_eval_after_unsent_poll() {
     ] {
         // The transport test injects the reservation fault in the codec. Here
         // reproduce its outer error without sending Poll to the live worker.
-        host.plugin.next_repl_poll = Some(|_| Err(reserve_error()));
+        host.plugin.next_repl_poll = Some(|_, _| Err(reserve_error()));
         let reply = host.eval(&format!(
             r#"(begin (set! runs (+ runs 1)) (display "kept") (yinz-log "diagnostic") {last})"#
         ));
@@ -1092,9 +1092,9 @@ fn connected_repl_keeps_eval_after_unsent_poll() {
 #[test]
 fn connected_repl_propagates_worker_loss_before_poll() {
     let mut host = Host::start("", true);
-    host.plugin.next_repl_poll = Some(|worker| {
+    host.plugin.next_repl_poll = Some(|worker, entry| {
         worker.interruption_handle().interrupt();
-        let result = worker.repl_poll();
+        let result = worker.acting(entry).repl_poll();
         assert!(worker.failed());
         result
     });
@@ -1642,9 +1642,18 @@ def read(n):
         assert chunk
         data+=chunk
     return data
-def request(group,op):
-    req=json.loads(read(int.from_bytes(read(4),"big")))
-    assert list(req)==[group] and list(req[group])==[op], req
+def request(group,op,actor=None):
+    word=read(4)
+    if actor is not None:
+        assert word==b"YZA1", (op,word)
+        tag,client,generation=actor
+        assert read(21)==bytes([tag])+client.to_bytes(4,"big")+bytes([generation])*16
+        word=read(4)
+    req=json.loads(read(int.from_bytes(word,"big")))
+    assert list(req)==[group],req
+    if req[group]==op:
+        return None
+    assert list(req[group])==[op],req
     return req[group][op]
 def hold():
     assert control.recv(1)==b"x"
@@ -1653,13 +1662,10 @@ def fail(phase):
     stderr(phase,phase.encode()+b"-fd2\r\n\nbad\xff\rend")
     send(b"{")
     hold()
-def enter():
-    method,args=request("Call","Invoke")
-    assert method=="yinz-async-enter" and len(args)==1
-    finish({"Value":None})
 def update():
-    enter()
-    request("Next","Update")
+    request("Call","Update",(1,1,0))
+def state(**extra):
+    finish({"Lifecycle":dict(render_requested=False,loaded=False,**extra)})
 if mode in ("before","named-before"):
     fail(mode)
 finish("Ready")
@@ -1678,11 +1684,10 @@ if mode=="named-bind":
     fail(mode)
 if mode=="repl":
     for source in ("first","second"):
-        enter()
-        assert request("Next","Eval")==dict(source=source,path=None,root=None)
+        assert request("Call","Eval",(1,1,0))==dict(source=source,path=None,root=None)
         first=source=="first"
         finish({"Eval":["eval-value" if first else "quiet"]},"eval-display/" if first else "","eval-log\n" if first else "")
-        assert json.loads(read(int.from_bytes(read(4),"big")))=={"Poll":"Tick"}
+        request("Poll","Tick",(3,1,0))
         if first:
             stderr("poll",b"repl-fd2\n")
             finish("poll-error","poll-display","poll-log\n",True)
@@ -1690,7 +1695,75 @@ if mode=="repl":
             receipt("reuse")
             finish({"Lifecycle":{"render_requested":False,"loaded":False}})
     hold()
+a=(2,2,1)
+b=(2,2,2)
+n=(1,7,0)
+if mode=="wire":
+    assert request("Call","DescribePaneV1")=={"configuration":{}}
+    finish({"Value":True})
+    request("Call","DescribeNames")
+    finish({"Value":[]})
+    request("Call","Ldr1",a)
+    state()
+    request("Call","Update",b)
+    state()
+    request("Call","Pipe",b)
+    state()
+    request("Call","Web",b)
+    state()
+    # This recipient is outside the session. Its swept retirement is
+    # pure and completes before the fresh acting Next.
+    assert request("Call","RetireClient")==dict(id=2,generation="02020202-0202-0202-0202-020202020202")
+    state()
+    assert request("Next","Render",b)==[3,10]
+    receipt("wire")
+    finish({"Rld1":"visible"})
+    hold()
+if mode=="group":
+    request("Call","Update",b)
+    state()
+    assert request("Next","PermissionResult",(4,2,1))["id"]=="one"
+    state()
+    assert request("Call","PermissionResult",a)["id"]=="two"
+    state()
+    request("Next","Tick",(4,2,2))
+    receipt("group")
+    state()
+    hold()
+if mode=="cleanup":
+    request("Call","Unload",(1,1,0))
+    state()
+    for client in [a,n,b]:
+        request("Next","UnloadStatus")
+        state(unloaded=False)
+        request("Next","Update",client)
+        state()
+    request("Next","UnloadStatus")
+    state(unloaded=True)
+    request("Next","Cancel",(3,1,0))
+    receipt("cleanup")
+    state()
+    hold()
+if mode=="named":
+    assert request("Call","BindNamedSteelWorkerToHandler")==name
+    state()
+    assert request("Call","WorkerMessage",a)==dict(name="one",payload="data")
+    state(busy=True)
+    request("Call","DeliverEventToNamedSteelWorker",b)
+    state(busy=True)
+    request("Call","Tick",b)
+    state(busy=True)
+    assert request("Call","PermissionResult",a)["id"]=="answer"
+    state()
+    assert request("Call","WorkerMessage",b)["name"]=="two"
+    receipt("named")
+    finish({"Lifecycle":dict(render_requested=False,loaded=False)},logs="completed named wire")
+    hold()
 update()
+if mode=="invalid":
+    receipt("invalid")
+    finish({"Lifecycle":dict(render_requested=True,loaded=True,unloaded=True)},"partial","partial log")
+    hold()
 if mode=="exit":
     stderr("exit",b"exit-fd2")
     os._exit(23)
@@ -1704,8 +1777,7 @@ if mode=="terminal":
 assert mode=="after"
 stderr("guest",b"guest-fd2\n")
 finish("guest-error","guest-display","guest-log\n",True)
-enter()
-assert request("Next","Render")==[3,10]
+assert request("Call","Render",(1,1,0))==[3,10]
 receipt("render")
 finish({"Rld0":"visible"},"","render-log\n")
 update()
@@ -2297,4 +2369,224 @@ fn describe_capture_failure_precedence() {
         let error = display_edge(pane, 1, body).unwrap_err();
         assert!(error.to_string().contains(reason), "{error:#}");
     }
+}
+
+fn wire_actor(byte: u8) -> crate::ClientId {
+    crate::ClientId::for_attachment(
+        2,
+        yinz_types::render_negotiation::AttachmentGeneration([byte; 16]),
+    )
+}
+
+#[test]
+fn actor_call_host_wire() {
+    let peer = SteelPeer::new("wire");
+    let mut host = Host::start_with("module", false, Some(&peer));
+    let p = &mut host.plugin;
+    assert!(p.pane_declared(&Default::default()).unwrap());
+    assert!(p.worker_names().unwrap().is_empty());
+    p.env_mut().client_id = wire_actor(1);
+    p.load(&Default::default(), true).unwrap();
+    p.env_mut().client_id = wire_actor(2);
+    p.update(&Event::BeforeClose).unwrap();
+    p.pipe(&PipeMessage::new(
+        PipeSource::Keybind,
+        "x",
+        &None,
+        &None,
+        false,
+    ))
+    .unwrap();
+    p.web(json!({"id":1})).unwrap();
+    assert_eq!(p.render(3, 10).unwrap(), b"visible");
+    p.dispose_with_cleanup(false);
+    peer.reaped(&["rooted", "wire"]);
+}
+
+#[test]
+fn actor_call_host_group() {
+    use yinz_types::data::PermissionStatus;
+    let peer = SteelPeer::new("group");
+    let mut host = Host::start_with("module", false, Some(&peer));
+    let p = &mut host.plugin;
+    p.env_mut().client_id = wire_actor(2);
+    for id in ["one", "two"] {
+        {
+            let mut queue = p
+                .env()
+                .workers
+                .as_ref()
+                .unwrap()
+                .permissions
+                .lock()
+                .unwrap();
+            queue
+                .enqueue(crate::permissions::Request::new(
+                    p.generation(),
+                    wire_actor(1),
+                    vec![],
+                    id.into(),
+                ))
+                .unwrap();
+            assert_eq!(queue.next().unwrap().id, id);
+            assert!(queue.answered(&[], PermissionStatus::Granted));
+        }
+        if id == "one" {
+            p.update(&Event::PermissionRequestResult(PermissionStatus::Granted))
+                .unwrap();
+        } else {
+            p.tick().unwrap();
+        }
+        assert_eq!(p.env().client_id, wire_actor(2));
+    }
+    p.dispose_with_cleanup(false);
+    peer.reaped(&["rooted", "group"]);
+}
+
+#[test]
+fn actor_call_cleanup_wire() {
+    let peer = SteelPeer::new("cleanup");
+    let mut host = Host::start_with("module", false, Some(&peer));
+    let p = &mut host.plugin;
+    for client in [wire_actor(1), crate::ClientId::new(7), wire_actor(2)] {
+        p.env()
+            .senders
+            .send_plugin_event(
+                p.env().plugin_id,
+                client,
+                Some(p.generation()),
+                Event::BeforeClose,
+            )
+            .unwrap();
+    }
+    p.dispose_with_cleanup(true);
+    peer.reaped(&["rooted", "cleanup"]);
+}
+
+#[test]
+fn actor_call_named_wire() {
+    let mut peer = SteelPeer::new("named");
+    let task = Task::new();
+    let witness = task.owner.witness.clone();
+    peer.worker = Some(witness.clone());
+    let workers = &task.workers;
+    let mut env = peer.env();
+    let path = peer.root.join("main.scm");
+    peer.configure(&mut env, &path);
+    env.workers = Some(workers.clone());
+    let scope = task.owner.scope();
+    workers
+        .spawn(WORKER_NAME.into(), "module", &path, env, None)
+        .unwrap();
+    drop(scope);
+    let generation = workers.generations().unwrap()[0];
+    let (a, b) = (wire_actor(1), wire_actor(2));
+    workers
+        .post(WORKER_NAME, a, "one".into(), "data".into())
+        .unwrap();
+    workers
+        .post(WORKER_NAME, b, "two".into(), "data".into())
+        .unwrap();
+    workers.send(generation, Message::Event(b, Event::BeforeClose, None));
+    workers.send(generation, Message::Tick);
+    workers.send(
+        generation,
+        Message::Permission(crate::permissions::Completion {
+            request: crate::permissions::Request::new(generation, a, vec![], "answer".into()),
+            result: Ok(yinz_types::data::PermissionStatus::Granted),
+        }),
+    );
+    capture().0.wait_until(
+        "second job after private settlement",
+        Duration::from_secs(10),
+        |lines| {
+            lines
+                .iter()
+                .any(|line| line.ends_with("completed named wire"))
+                .then_some(())
+        },
+    );
+    drop(task);
+    witness.snapshot().clean();
+    peer.reaped(&["rooted", "named"]);
+}
+
+#[test]
+fn actor_call_terminal_publication() {
+    let peer = SteelPeer::new("invalid");
+    use yinz_types::input::layout::RunPluginOrAlias;
+    use yinz_types::web::{SiteHandle, StaticFile};
+    let mut env = peer.env();
+    let path = peer.root.join("main.scm");
+    peer.configure(&mut env, &path);
+    let id = env.plugin_id;
+    let site = SiteHandle::default();
+    let web = crate::web_host::WebHost::new(Some(site.clone()));
+    web.configure(&yinz_bus::web::WebPluginParams {
+        plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: env.plugin_config.location.clone(),
+            ..Default::default()
+        }),
+        site,
+        application: Default::default(),
+    });
+    web.reserve(id);
+    web.begin_load(id, 608);
+    env.web = web.clone();
+    let mut plugin = SteelPlugin::new("module", &path, env, Default::default()).unwrap();
+    web.publish_page(
+        id,
+        plugin.generation(),
+        "/".into(),
+        StaticFile {
+            bytes: b"ready".as_slice().into(),
+            content_type: "text/plain",
+            etag: "\"test\"".into(),
+        },
+    )
+    .unwrap();
+    assert!(!web.status().unwrap().ready());
+    let error = plugin.update(&Event::BeforeClose).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unexpected Steel operation response"),
+        "{error:#}"
+    );
+    assert!(!web.status().unwrap().ready());
+    assert!(!capture()
+        .0
+        .get()
+        .iter()
+        .any(|line| line.contains("partial")));
+    plugin.dispose_with_cleanup(false);
+    peer.reaped(&["rooted", "invalid"]);
+}
+
+#[test]
+fn actor_call_load_entry_writes() {
+    let mut host = load_with_prelude(1, 2, 3, r"#\p", 4);
+    host.plugin.load(&Default::default(), true).unwrap();
+    assert_eq!(host.logs(), ["pppppppxxx", "load log", "arm log"]);
+    assert_eq!(host.plugin.render(3, 10).unwrap(), b"2");
+}
+
+#[test]
+fn actor_call_armed_repl() {
+    let mut host = Host::start("(define runs 0)", true);
+    let setup = host.eval(
+        r#"(define armed #f) (define emissions 0)
+      (define saved-enter yinz-async-enter)
+      (set! yinz-async-enter (lambda (actor)
+        (when armed (set! armed #f) (set! emissions (+ emissions 1))
+          (display (make-string 1 (integer->char 0))))
+        (saved-enter actor)))"#,
+    );
+    assert!(setup.get("error").is_none(), "{setup}");
+    // This idle Poll has no queued Scheme jobs that switch their own origins.
+    host.quiet("(begin (set! armed #t) 0)", "0");
+    let reply = host.eval(r#"(begin (set! runs (+ runs 1)) (display "visible") 42)"#);
+    assert_eq!(reply, json!({"values":["42"],"output":"\0visible"}));
+    host.quiet("(if (and (= runs emissions) (not armed)) runs -1)", "1");
+    assert!(host.logs().is_empty());
 }

@@ -245,6 +245,16 @@ fn mode_update_payloads(instructions: &[ScreenInstruction]) -> (bool, bool) {
 #[test]
 #[serial(plugin_tests)]
 pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
+    check_reconfiguration(true);
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn actor_call_stationary_keybinds() {
+    check_reconfiguration(false);
+}
+
+fn check_reconfiguration(include_hook: bool) {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
@@ -349,6 +359,10 @@ pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
         )
     );
 
+    if !include_hook {
+        teardown.finish();
+        return;
+    }
     // Exercise the real plugin subscription path with a full-size raw hook.
     let mut raw = serde_json::json!({"hook_event_name":"UserPromptSubmit", "prompt":""});
     let overhead = raw.to_string().len();

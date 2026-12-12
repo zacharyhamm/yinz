@@ -11184,7 +11184,21 @@ fn owned_cli_repl_records_eval_output_and_unblock() {
     }
 }
 
+#[test]
+fn actor_call_pane_budget() {
+    let limit = 96 * 1024 * 1024;
+    assert_eq!(54 + 6 * 16_777_207, limit);
+    assert!(26 + 6 * 16_777_207 + 1 < limit);
+    for pane in [true, false] {
+        check_configuration(pane, 3);
+    }
+}
+
 fn check_prior_configuration(pane: bool) {
+    check_configuration(pane, 16_777_207);
+}
+
+fn check_configuration(pane: bool, escapes: usize) {
     let mut test = TestBridge::new();
     let id = PluginId::new(392);
     let client = ClientId::new(1);
@@ -11197,7 +11211,7 @@ fn check_prior_configuration(pane: bool) {
         (define original yinz-pane-declared?)
         (define (verify config)
           (unless (and (equal? (hash-keys->list config) (list "x"))
-                       (equal? (hash-ref config "x") (make-string 16777207 (integer->char 27))))
+                       (equal? (hash-ref config "x") (make-string {escapes} (integer->char 27))))
             (error "configuration changed")))
         (set! yinz-pane-declared? (lambda (config)
           (verify config)
@@ -11213,7 +11227,7 @@ fn check_prior_configuration(pane: bool) {
     let mut context = test.context(392, 1, &source);
     // The original pane Invoke spends 46 bytes on its envelope at exactly 96 MiB.
     let configuration =
-        PluginUserConfiguration::new(BTreeMap::from([("x".into(), "\u{1b}".repeat(16_777_207))]));
+        PluginUserConfiguration::new(BTreeMap::from([("x".into(), "\u{1b}".repeat(escapes))]));
     let scanned = yinz_steel::manifest::pane_declaration(&source)
         .unwrap()
         .applies(configuration.inner());

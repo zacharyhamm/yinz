@@ -12,7 +12,7 @@ use super::protocol::{
     Operation, Output, Phase, Request, Response, SourceParams, Suffix, WebLogs,
     FINISHED_LIMIT_MESSAGE,
 };
-use super::LifecycleResult;
+use super::{Entry, LifecycleResult};
 use crate::{modules::SourceRoot, Runtime};
 
 struct Stdio;
@@ -45,7 +45,69 @@ struct Transport<T> {
     failure: Mutex<Option<CallbackFailure>>,
 }
 
+struct EntryCapture {
+    display: String,
+    logs: Logs,
+    failure: Option<(String, Phase)>,
+}
+
 impl<T: FrameIo> Transport<T> {
+    // Checkpoint the old Invoke locally. Do not execute the body until
+    // the guest, both independent drains and the discarded return all pass.
+    fn enter(
+        &self,
+        runtime: &mut Runtime,
+        setter: &steel::RootedSteelVal,
+        entry: Entry,
+    ) -> Result<EntryCapture> {
+        let fresh = matches!(entry, Entry::Enter(_));
+        let (Entry::Enter(actor) | Entry::Restore(actor)) = entry;
+        let actor = actor.into_sdk();
+        let selected = runtime.select_actor(setter, &actor);
+        if !fresh && selected.is_ok() {
+            return Ok(EntryCapture {
+                display: String::new(),
+                logs: Logs::Plain(String::new()),
+                failure: None,
+            });
+        }
+        let result = selected.and_then(|()| {
+            runtime
+                .invoke("yinz-async-enter", vec![actor.clone()])
+                .map(Output::Value)
+        });
+        self.check_failure()?;
+        let mut result = result.map_err(operation_error);
+        let (display, logs) = drain(runtime, &mut result);
+        #[cfg(test)]
+        let (display, logs) = {
+            let (mut display, mut logs) = (display, logs);
+            self.io.entry_drain(&mut display, &mut logs);
+            (display, logs)
+        };
+        let (arm, display, logs) = finish_capture(result, display, logs);
+        let failure = match arm {
+            Arm::Err(FinishedError::Message(error)) => Some((error, Phase::Finished)),
+            Arm::Ok(value) => {
+                if admit_worker_value(&self.io, value)? {
+                    // A wrapper can change the actor before returning.
+                    runtime
+                        .select_actor(setter, &actor)
+                        .err()
+                        .map(|error| (format!("{error:#}"), Phase::Finished))
+                } else {
+                    Some((FINISHED_LIMIT_MESSAGE.into(), Phase::Fallback))
+                }
+            },
+            _ => unreachable!("entry produces a value or a message"),
+        };
+        Ok(EntryCapture {
+            display,
+            logs,
+            failure,
+        })
+    }
+
     fn exchange(&self, request: Response) -> Result<Request> {
         #[cfg(test)]
         self.io.entering(&request);
@@ -75,6 +137,18 @@ impl<T: FrameIo> Transport<T> {
         self.io
             .read_frame(Phase::CallbackReply)
             .map_err(|error| self.callback_error(error, Phase::CallbackReply))
+    }
+
+    fn check_failure(&self) -> Result<()> {
+        let failure = self
+            .failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(failure) = failure {
+            return Err(frame_error(failure.error, failure.phase));
+        }
+        Ok(())
     }
 
     fn callback_error(&self, error: FrameError, phase: Phase) -> anyhow::Error {
@@ -148,6 +222,7 @@ fn run(io: impl FrameIo) -> Result<()> {
         }
     })?;
     let pending = runtime.worker_pending_reader()?;
+    let setter = runtime.actor_setter()?;
     let mut bound = false;
     let mut sources = None;
     #[cfg(test)]
@@ -161,15 +236,14 @@ fn run(io: impl FrameIo) -> Result<()> {
         .map_err(|error| frame_error(error, Phase::Ready))?;
     let mut completed = false;
     let mut prior = 0;
+    let mut raw = 0;
     loop {
-        let request = transport
-            .io
-            .read_frame(Phase::Call)
-            .map_err(|error| frame_error(error, Phase::Call))?;
+        let (entry, request) = transport.io.read_outer()?;
         let mut operation = match request {
             Request::Call(op) => {
                 runtime.output.reset_charge()?;
                 runtime.logs.reset_charge()?;
+                raw = 0;
                 *runtime
                     .web_diagnostics
                     .lock()
@@ -185,7 +259,28 @@ fn run(io: impl FrameIo) -> Result<()> {
             },
             _ => anyhow::bail!("unexpected Steel host reply"),
         };
+        let mut display = String::new();
+        let mut diagnostics = Logs::Plain(String::new());
+        if let Some(entry) = entry {
+            let capture = transport.enter(&mut runtime, &setter, entry)?;
+            if let Some((message, phase)) = capture.failure {
+                raw += capture.logs.written();
+                prior = respond(
+                    &transport.io,
+                    Arm::Ent(message),
+                    prior,
+                    capture.display,
+                    capture.logs,
+                    phase,
+                )?;
+                completed = true;
+                continue;
+            }
+            display = capture.display;
+            diagnostics = capture.logs;
+        }
         if matches!(operation, Operation::Render(..)) {
+            display.clear();
             prior = 0;
         }
         let binding = matches!(operation, Operation::BindWorker(_));
@@ -213,14 +308,7 @@ fn run(io: impl FrameIo) -> Result<()> {
                 transport.io.executed(&result);
                 result
             });
-        let failure = transport
-            .failure
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(failure) = failure {
-            return Err(frame_error(failure.error, failure.phase));
-        }
+        transport.check_failure()?;
         // A saved reservation fault takes precedence over formatting any guest error.
         let result = match result {
             Ok(executed) => executed.map_err(operation_error),
@@ -247,8 +335,64 @@ fn run(io: impl FrameIo) -> Result<()> {
             other => other,
         };
         let (result, output, logs) = capture(&runtime, result);
-        prior = respond(&transport.io, result, prior, output, logs, phase)?;
+        if display.is_empty() {
+            display = output;
+        } else {
+            display.push_str(&output);
+        }
+        let logs = diagnostics.followed_by(logs, raw);
+        raw += logs.written();
+        prior = respond(&transport.io, result, prior, display, logs, phase)?;
         completed = true;
+    }
+}
+
+impl Logs {
+    fn written(&self) -> usize {
+        match self {
+            Self::Plain(text) => text.len(),
+            Self::Web(web) => web.written,
+        }
+    }
+
+    // The suffix is a snapshot, not another log record. Its keep offset
+    // includes previous Next calls as well as both halves of this request.
+    fn followed_by(self, body: Self, prior: usize) -> Self {
+        if matches!(&self, Self::Plain(text) if text.is_empty()) {
+            return body;
+        }
+        if matches!(&body, Self::Plain(text) if text.is_empty()) {
+            return self;
+        }
+        let written = self.written() + body.written();
+        let (mut raw, previous) = match self {
+            Self::Plain(text) => (text, None),
+            Self::Web(web) => (web.raw, Some(web.suffix)),
+        };
+        let (keep, suffix) = match body {
+            Self::Plain(text) => {
+                raw.push_str(&text);
+                let Some(suffix) = previous else {
+                    return Self::Plain(raw);
+                };
+                (prior + written, suffix)
+            },
+            Self::Web(web) => {
+                raw.push_str(&web.raw);
+                let suffix = match web.suffix {
+                    Suffix::Unchanged => previous.unwrap_or(Suffix::Unchanged),
+                    replace => replace,
+                };
+                (web.keep, suffix)
+            },
+        };
+        raw.truncate(raw.floor_char_boundary(keep.saturating_sub(prior).min(raw.len())));
+        Self::Web(WebLogs {
+            raw,
+            written,
+            keep,
+            suffix,
+        })
     }
 }
 
@@ -265,7 +409,15 @@ fn admit_worker_value(io: &impl FrameIo, value: Output) -> Result<bool> {
 }
 
 fn capture(runtime: &Runtime, mut result: Result<Output, FinishedError>) -> (Arm, String, Logs) {
-    let display = match &mut result {
+    let (display, logs) = drain(runtime, &mut result);
+    finish_capture(result, display, logs)
+}
+
+fn drain(
+    runtime: &Runtime,
+    result: &mut Result<Output, FinishedError>,
+) -> (Result<String>, Result<Logs>) {
+    let display = match result {
         Ok(Output::Eval(eval)) => Ok(std::mem::take(&mut eval.output)),
         _ => runtime.output.take(true),
     };
@@ -301,7 +453,7 @@ fn capture(runtime: &Runtime, mut result: Result<Output, FinishedError>) -> (Arm
             },
         })
     })();
-    finish_capture(result, display, logs)
+    (display, logs)
 }
 
 fn finish_capture(
@@ -365,6 +517,7 @@ fn send_result(
     match layout.encoding {
         Encoding::Limit => {
             let eval = matches!(result, Arm::Ok(Output::Eval(_)));
+            let entry = matches!(result, Arm::Ent(_));
             if matches!(
                 result,
                 Arm::Ok(Output::RenderBeforeLoad(_) | Output::RenderLoaded(_))
@@ -381,6 +534,8 @@ fn send_result(
             }
             result = if eval {
                 Arm::EvalLimit
+            } else if entry {
+                Arm::Ent(FINISHED_LIMIT_MESSAGE.into())
             } else {
                 Arm::Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()))
             };

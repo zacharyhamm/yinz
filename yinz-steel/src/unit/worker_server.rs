@@ -83,6 +83,8 @@ struct Fixture(Arc<Mutex<Script>>);
 
 struct Script {
     worker_setup: Option<String>,
+    drain_fault: (bool, bool),
+    entries: Vec<(String, String, String)>,
     staged: Vec<String>,
     steps: VecDeque<Step>,
     phase: Phase,
@@ -111,6 +113,8 @@ impl Fixture {
     fn new(steps: impl IntoIterator<Item = Step>) -> Self {
         Self(Arc::new(Mutex::new(Script {
             worker_setup: None,
+            drain_fault: (false, false),
+            entries: vec![],
             staged: vec![],
             steps: steps.into_iter().collect(),
             phase: Phase::Ready,
@@ -178,6 +182,15 @@ impl FrameIo for Fixture {
         }
     }
 
+    fn entry_drain(&self, display: &mut Result<String>, logs: &mut Result<Logs>) {
+        let (d, l) = std::mem::take(&mut self.lock().drain_fault);
+        if d {
+            *display = Err(anyhow!("display read"));
+        }
+        if l {
+            *logs = Err(anyhow!("log read"));
+        }
+    }
     fn callback_limit(&self) -> usize {
         self.lock().logical_limit
     }
@@ -254,7 +267,13 @@ impl FrameIo for Fixture {
                 assert_eq!(script.caps, [(Phase::Finished, 100_663_296)]);
                 assert_eq!(script.executions.last(), Some(&Execution::Text(16_777_216)));
             }
-            assert_eq!(serde_json::to_string(response).unwrap(), FALLBACK);
+            let expected = if matches!(script.steps.front(),Some(Step::Output { bytes,.. }) if bytes.is_empty())
+            {
+                FALLBACK.replace("\"Err\"", "\"Ent\"")
+            } else {
+                FALLBACK.into()
+            };
+            assert_eq!(serde_json::to_string(response).unwrap(), expected);
         }
     }
 
@@ -356,10 +375,12 @@ impl Write for &Fixture {
         } else {
             buffer.len()
         };
-        assert_eq!(
-            &buffer[..count],
-            &bytes[received.len()..received.len() + count]
-        );
+        if !bytes.is_empty() {
+            assert_eq!(
+                &buffer[..count],
+                &bytes[received.len()..received.len() + count]
+            );
+        }
         received.extend_from_slice(&buffer[..count]);
         script.writes.push((phase, count));
         Ok(count)
@@ -378,6 +399,21 @@ impl Write for &Fixture {
             panic!("unexpected {phase:?} flush");
         };
         assert_eq!(phase, expected);
+        if bytes.is_empty() {
+            let Response::Finished(Finished {
+                result: Arm::Ent(message),
+                output: protocol::Field::Plain(display),
+                logs: Logs::Plain(logs),
+            }) = protocol::STEEL_CODEC
+                .read_json(&mut received.as_slice())
+                .unwrap()
+            else {
+                panic!("missing entry failure")
+            };
+            script.entries.push((message, display, logs));
+            script.flushes.push(phase);
+            return Ok(());
+        }
         assert_eq!(received, bytes);
         script.flushes.push(phase);
         if fault == Some(StreamFault::Flush) {
@@ -1329,4 +1365,245 @@ fn describe_dispatch_and_drains() {
         fixture.lock().flushes,
         [Phase::Ready, Phase::Finished, Phase::Finished]
     );
+}
+
+fn acting_step(tag: u8, request: &str) -> Step {
+    input(
+        Phase::Call,
+        [
+            b"YZA1".as_slice(),
+            &[tag, 0, 0, 0, 7],
+            &[0; 16],
+            &legacy_frame(request),
+        ]
+        .concat(),
+    )
+}
+
+// The text of a guest exception contains engine diagnostics. Check its
+// discriminator, cause and both captures at flush, without fixing line numbers.
+fn entry_error(phase: Phase) -> Step {
+    Step::Output {
+        phase,
+        bytes: vec![],
+        received: vec![],
+        fault: None,
+    }
+}
+
+#[test]
+fn actor_call_entry_drain() {
+    for (display, logs) in [(true, false), (false, true), (true, true)] {
+        for throws in [false, true] {
+            let fixture = Fixture::new([
+                ready(),
+                acting_step(1, r#"{"Call":"Tick"}"#),
+                entry_error(Phase::Finished),
+                eval("bodies"),
+                eval_result("0"),
+                Step::End,
+            ]);
+            fixture.lock().drain_fault = (display, logs);
+            fixture.lock().worker_setup = Some(format!(
+                r#"
+              (define bodies 0)
+              (set! yinz-async-poll (lambda () (set! bodies (+ bodies 1)) #f))
+              (set! yinz-async-enter (lambda (a) (display "visible") (yinz-log "diagnostic") {}))"#,
+                if throws {
+                    r#"(error "hook threw")"#
+                } else {
+                    "json-null"
+                }
+            ));
+            fixture.complete();
+            let script = fixture.lock();
+            assert_eq!(
+                script.flushes,
+                [Phase::Ready, Phase::Finished, Phase::Finished]
+            );
+            let [(message, out, log)] = script.entries.as_slice() else {
+                panic!()
+            };
+            assert!(
+                message.contains(if throws {
+                    "hook threw"
+                } else if display {
+                    "reading Steel plugin output: display read"
+                } else {
+                    "reading Steel plugin diagnostics: log read"
+                }),
+                "{message}"
+            );
+            assert_eq!(out, if display { "" } else { "visible" });
+            assert_eq!(log, if logs { "" } else { "diagnostic\n" });
+        }
+    }
+}
+
+#[test]
+fn actor_call_entry_failures() {
+    for capped in [false, true] {
+        let phase = if capped {
+            Phase::Fallback
+        } else {
+            Phase::Finished
+        };
+        let fixture = Fixture::new([
+            ready(),
+            acting_step(1, r#"{"Call":"Tick"}"#),
+            entry_error(phase),
+            Step::End,
+        ]);
+        fixture.lock().worker_setup = Some(format!(
+            r#"
+          (set! yinz-async-poll (lambda () (yinz-command "forbidden")))
+          (set! yinz-async-enter (lambda (a) {}))"#,
+            if capped {
+                r#""ignored""#
+            } else {
+                r#"(error "entry failed")"#
+            }
+        ));
+        fixture.lock().cap_finished = capped;
+        fixture.complete();
+        let script = fixture.lock();
+        assert_eq!(script.flushes, [Phase::Ready, phase]);
+        assert!(script.executions.is_empty());
+        assert!(script.entries[0].0.contains(if capped {
+            FINISHED_LIMIT_MESSAGE
+        } else {
+            "entry failed"
+        }));
+    }
+    let pair = Pair::default();
+    send_result(
+        &pair,
+        Arm::Ent("primary".into()),
+        "visible".into(),
+        Logs::Plain("log".into()),
+        protocol::Layout {
+            legacy: 0,
+            encoding: Encoding::Prefix,
+            compact_output: false,
+            len: 0,
+            escaped_output: 7,
+        },
+        Phase::Finished,
+    )
+    .unwrap();
+    assert_eq!(*pair.flushes.lock().unwrap(), 1);
+    assert_eq!(
+        *pair.frames.lock().unwrap(),
+        [
+            legacy_frame(r#"{"Prefix":{"Ent":"primary"}}"#),
+            legacy_frame(r#"{"Finished":{"result":"Prefixed","output":"visible","logs":"log"}}"#)
+        ]
+    );
+}
+
+#[test]
+fn actor_call_entry_callback_reservation() {
+    let fixture = Fixture::new([ready(), acting_step(1, r#"{"Call":"Tick"}"#), eval("99")]);
+    fixture.lock().worker_setup = Some(
+        r#"(set! yinz-async-enter (lambda (a)
+        (with-handler (lambda (_) (error "secondary")) (yinz-command "probe"))))"#
+            .into(),
+    );
+    fixture.lock().reserve_fault = Some(Phase::CallbackRequest);
+    fixture.lock().publication = Some((
+        format!(
+            "\x1eYINZ-STEEL/1 CallbackRequest HostCall EncodeReserve TryReserveError {}\x1f\n",
+            capacity_overflow()
+        ),
+        true,
+    ));
+    assert_reserve(&fixture.run(), Phase::CallbackRequest);
+    let script = fixture.lock();
+    assert_unread_call(&script);
+    assert_eq!(script.events, ["enter", "published", "provisional"]);
+    assert_eq!(script.flushes, [Phase::Ready]);
+    assert!(script.staged.is_empty());
+}
+
+#[test]
+fn actor_call_outer_read() {
+    for (tag, req) in [
+        (1, r#"{"Next":"Tick"}"#),
+        (3, r#"{"Poll":"Tick"}"#),
+        (1, r#"{"Call":"UnloadStatus"}"#),
+        (1, r#"{"Call":{"DescribePaneV1":{"configuration":{}}}}"#),
+        (1, r#"{"Call":"DescribeNames"}"#),
+        (3, r#"{"Call":"Cancel"}"#),
+        (1, r#"{"Call":{"Invoke":["x",[]]}}"#),
+        (1, r#"{"HostReply":{"Ok":null}}"#),
+    ] {
+        let fixture = Fixture::new([ready(), acting_step(tag, req), eval("99")]);
+        let error = fixture.run();
+        assert!(error.to_string().contains("unexpected Steel"));
+        assert_unread_call(&fixture.lock());
+        assert_eq!(fixture.lock().flushes, [Phase::Ready]);
+    }
+    let fixture = Fixture::new([ready(), acting_step(1, r#"{"Call":"Tick"}"#)]);
+    fixture.lock().reserve_fault = Some(Phase::Call);
+    assert_reserve(&fixture.run(), Phase::Call);
+    assert_eq!(fixture.lock().reserve_hits, [(Phase::Call, 15)]);
+    assert_eq!(fixture.lock().reads.iter().map(|r| r.2).sum::<usize>(), 29);
+}
+
+#[test]
+fn actor_call_group_captures() {
+    let fixture = Fixture::new([
+        ready(),
+        acting_step(1, r#"{"Call":"Tick"}"#),
+        output(
+            Phase::Finished,
+            r#"{"Finished":{"result":{"Ok":{"Lifecycle":{"render_requested":false,"loaded":false}}},"output":"entrybody","logs":"a\nb\n"}}"#,
+        ),
+        acting_step(3, r#"{"Next":"Tick"}"#),
+        output(
+            Phase::Finished,
+            r#"{"Finished":{"result":{"Ok":{"Lifecycle":{"render_requested":false,"loaded":false}}},"output":"body","logs":"b\n"}}"#,
+        ),
+        Step::End,
+    ]);
+    fixture.lock().worker_setup = Some(
+        r#"
+      (set! yinz-async-enter (lambda (a) (display "entry") (yinz-log "a")))
+      (set! yinz-async-poll (lambda () (display "body") (yinz-log "b") #f))"#
+            .into(),
+    );
+    fixture.complete();
+    assert_eq!(
+        fixture.lock().flushes,
+        [Phase::Ready, Phase::Finished, Phase::Finished]
+    );
+    for replace in [false, true] {
+        let entry = Logs::Web(WebLogs {
+            raw: "aé".into(),
+            written: 3,
+            keep: 8,
+            suffix: Suffix::Replace("first".into()),
+        });
+        let body = Logs::Web(WebLogs {
+            raw: String::new(),
+            written: 1,
+            keep: 7,
+            suffix: if replace {
+                Suffix::Replace("last".into())
+            } else {
+                Suffix::Unchanged
+            },
+        });
+        let Logs::Web(WebLogs {
+            raw,
+            written,
+            keep,
+            suffix: Suffix::Replace(suffix),
+        }) = entry.followed_by(body, 5)
+        else {
+            panic!()
+        };
+        assert_eq!((raw.as_str(), written, keep), ("a", 4, 7));
+        assert_eq!(suffix, if replace { "last" } else { "first" });
+    }
 }

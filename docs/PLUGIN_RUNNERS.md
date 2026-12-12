@@ -271,6 +271,53 @@ inclusive encoded JSON payload limit is 100,663,296 bytes (96 MiB). The maximum
 complete frame is 100,663,300 bytes including the prefix. The worker keeps up to
 64 KiB of stderr and uses a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
 
+### Private Steel actor prelude (#608)
+
+Only a same-build outer request with an acting client has a 25-byte prelude
+immediately before the unchanged frame. The complete acting request is at
+most 100,663,325 bytes. An actorless request starts at the length word and
+still fits in 100,663,300 bytes. The child recognizes the prelude only at
+an outer request boundary. No prelude is valid on nested replies, startup,
+responses, shared raw exchanges or public v1 frames.
+
+| Offset | Bytes | Meaning |
+|---|---|---|
+| 0 | 4 | ASCII `YZA1` (1,499,087,153 as an invalid big-endian length) |
+| 4 | 1 | 1 enter numeric, 2 enter attached, 3 restore numeric, 4 restore attached |
+| 5 | 4 | Unsigned big-endian client number, including zero |
+| 9 | 16 | UUID bytes in canonical order for attached clients, zero padding for numeric clients |
+| 25 | 4 | Original big-endian JSON length, followed by that many bytes |
+
+All-zero UUIDs still identify attachments. Each operation uses one request
+and one exchange. The host stages the original JSON and checks the prelude
+before writing either. Local refusal sends no bytes, runs no entry hook and
+leaves the group unchanged. Only a validated terminal response publishes
+that operation's captures. A failed transfer cannot publish partial entry
+output. Earlier completed captures, dispatched commands and independent
+stderr diagnostics retain their effects.
+
+The worker selects both SDK actor fields with the original rooted setter
+before calling the live `yinz-async-enter` binding once for a fresh delivery.
+It drains both ports locally and checks the discarded return against its
+original standalone Value budget (30 bytes plus encoded value). Failure
+stops the operation before its body or state sample. A saved transport
+reservation failure takes priority, followed by guest error, display read
+and log read. The host receives the successful captures on ordinary failure.
+Only an acting exchange can return `Ent` or `CompactEnt`, with the same
+message and size rules as `Err` and `CompactErr`. A required result pair
+uses plain `Prefix(Ent)` and an immediate terminal reference.
+
+After success the setter reasserts the selected actor. Subsequent private
+answers, Tick after answers, REPL Poll and Cancel use the setter alone for
+outer entry. Scheme may still call the live binding while switching to a
+saved job or cleanup origin and back. The first private answer before Tick
+enters its requester. Each cleanup reply enters its own actor afresh and
+Cancel restores the unload actor. An unsent Eval can still be followed by
+a restore-only Tick, using Call when no request has completed. An entry
+failure on Eval skips polling.
+
+### Private Steel operations and results
+
 The first rooted Steel `Eval` carries the host-scanned entry text, diagnostic
 path, selected entry and optional repository root, and plugin location with
 the selected Git commit. After process confinement the child opens the root,
@@ -289,7 +336,9 @@ UnloadStatus, Cancel, BindWorker, WorkerMessage and WorkerEvent.
 There are no output or log requests. `Call` starts a callback budget, `Next`
 continues both ports and the REPL's `Poll` wraps Tick and continues only
 the log budget. Each operation transfers its own display. Render clears stale
-display before the hook. Deferred web diagnostics follow all raw log lines.
+display and entry writes only after entry succeeds. Entry and body share
+port charges and publish their fragments together. Deferred web diagnostics
+follow all raw log lines.
 The host replaces the provisional web suffix when later writes change it
 and publishes the final lines once under the plugin's source identity.
 
@@ -386,9 +435,10 @@ wait after the final group decision. A pending reap retries without another
 signal.
 
 The 30-second deadline starts before request staging and extends only by
-time spent handling host calls. The exchange writes one header for the
-staged payload. It keeps up to 8192 bytes of read-ahead and grows the body
-as bytes arrive. It can return an already admitted buffered reply without
+time spent handling host calls. The exchange writes the optional prelude
+and frame length as one header for the staged payload. It keeps up to 8192
+bytes of read-ahead and grows the body as bytes arrive. It can return an
+already admitted buffered reply without
 I/O. Fresh bytes must pass a live diagnostic drain and deadline check before
 decoding. After a poll or an incomplete read it tries stdout again before
 checking exit. Actual EOF and broken input fail immediately. A quiet open
@@ -505,7 +555,7 @@ compiler, make and Perl. [Build instructions](../README.md#install)
 
 | Rule | Status |
 |---|---|
-| A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. | **Decision** |
+| A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. The [private Steel actor prelude](#private-steel-actor-prelude-608) is outside the frame and excluded from v1. | **Decision** |
 | stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
 | Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
 | Limits are values the host advertises in `Hello`. The v1 defaults are a 96 MiB payload cap, 64 KiB stderr bound and 30 s call deadline. The host fails the call if a runner exceeds the advertised payload cap. | **Decision** |
@@ -755,8 +805,8 @@ depth, item and byte charges. Before staging a scoped callback, the worker
 counts the compact JSON bytes of the client number or null, permission ID or
 null and command, plus 71 bytes. With an attachment it also counts the encoded
 generation and uses 85 bytes of overhead. Both that total and the actual
-payload must fit 96 MiB, excluding the four-byte header. The separate
-`yinz-async-enter` call remains for inbound actor entry (#608).
+payload must fit 96 MiB, excluding the four-byte header. Inbound actor entry
+uses the private request prelude described above (#608).
 
 **Decision**: the acting-client invariants of
 `yinz-plugin-host/src/steel/CLAUDE.md` apply to every runner unchanged:
@@ -791,9 +841,9 @@ and `PermissionResult` retain their existing fields and also return `busy`.
 An omitted `busy` means false. Only `UnloadStatus` adds `unloaded`. Only
 `Render` adds frame text, which may be empty. Each operation returns its
 own captures (#395).
-A typical host callback takes two round trips for actor entry (#608) and
-the call. The host combines redraw requests across a compound delivery
-and publishes the final load state to the registered web
+A typical host callback takes one round trip including actor entry (#608).
+The host combines redraw requests across a compound delivery and publishes
+the final load state to the registered web
 parent generation after processing both captures. An ordinary permission update
 precedes its private answers. A tick delivers pending answers before polling.
 
@@ -824,7 +874,8 @@ and do not specify the v1 protocol.
 ### Host-call authority
 
 *Today* `SteelPlugin::with_runtime(allow_host)` leaves the plugin environment
-out of scope when `allow_host` is false, so host commands fail.
+out of scope when `allow_host` is false. Even in an enabled delivery only an
+acting operation makes the environment available to nested host commands.
 
 | Operation | Host calls | Acting client | Status |
 |---|---|---|---|

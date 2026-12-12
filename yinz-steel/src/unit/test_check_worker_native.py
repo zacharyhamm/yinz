@@ -65,6 +65,24 @@ class Preflight(unittest.TestCase):
         self.metadata.assert_called_once()
         self.launch.assert_called_once_with("cargo", args)
 
+    def test_actor_targets(self):
+        suffix = "-E test(=example) --user-config-file none --run-ignored default -j 1 --no-tests fail --retries 0".split()
+        protocol = ["test", *BUILD[5:], "-p", "yinz-plugin-protocol", "--lib",
+                    "--features", "process-supervisor,test-support"]
+        integration = ["integration-test", *BUILD[5:], "--test"]
+        for target in (protocol, *([*integration, t] for t in ("steel_plugins", "steel_scenarios", "cli"))):
+            args = [*BUILD[:4], *target, *suffix]
+            guard.main(["--exec-xtask", *args])
+            self.launch.assert_called_once_with("cargo", args)
+            self.launch.reset_mock()
+            with self.assertRaises(SystemExit):
+                guard.main(["--exec-xtask", *BUILD[:4], *target])
+        for target in (protocol[:-2], [*protocol[:-1], "test-support"],
+                       [*protocol[:-3], "--tests"], [*integration, "unknown"]):
+            with self.assertRaises(SystemExit):
+                guard.main(["--exec-xtask", *BUILD[:4], *target, *suffix])
+        self.launch.assert_not_called()
+
     def test_launch(self):
         guard.main(["--freshness-only"])
         self.metadata.assert_not_called()

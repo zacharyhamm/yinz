@@ -29,7 +29,7 @@ impl SteelPlugin {
             serde_json::json!({"values": [], "output": ""})
         } else {
             let source = message.payload.as_deref().unwrap_or_default();
-            let poll = |worker: &mut Group<'_>| worker.repl_poll();
+            let poll = |worker: &mut Group<'_>, entry| worker.acting(entry).repl_poll();
             #[cfg(test)]
             let poll = self.next_repl_poll.take().unwrap_or(poll);
             let mut reply = Value::Null;
@@ -66,12 +66,21 @@ impl SteelPlugin {
 }
 
 impl Callback<'_> {
-    fn evaluate(
+    pub(super) fn evaluate(
         &mut self,
         source: &str,
-        poll: impl FnOnce(&mut Group<'_>) -> Result<Outcome<LifecycleResult>>,
+        poll: impl FnOnce(&mut Group<'_>, Entry) -> Result<Outcome<LifecycleResult>>,
     ) -> Result<(Value, LifecycleResult)> {
-        let evaluation = self.worker.eval(source);
+        let evaluation = match self.acting(|worker| worker.eval(source)) {
+            Ok(outcome) if outcome.entry_failed => {
+                // Entry failed before Eval could own display or schedule a Poll.
+                return Err(self
+                    .collect(outcome)
+                    .err()
+                    .context("expected Steel entry failure")?);
+            },
+            other => other,
+        };
         let mut output = std::mem::take(&mut self.output);
         let values = match evaluation {
             Ok(mut outcome) => {
@@ -90,7 +99,7 @@ impl Callback<'_> {
         if values.is_err() && check_output(&output).is_err() {
             output.clear();
         }
-        let poll_result = match poll(&mut self.worker) {
+        let poll_result = match self.selected(self.client, false, poll) {
             Ok(mut outcome) => {
                 outcome.collect_logs(&mut self.logs);
                 if check_output(&outcome.output).is_ok() {
@@ -130,11 +139,12 @@ impl Callback<'_> {
 struct ReplyBytes {
     bytes: Vec<u8>,
     overflow: bool,
+    limit: usize,
 }
 
 impl std::io::Write for ReplyBytes {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_IPC_FRAME_LEN - self.bytes.len() {
+        if bytes.len() > self.limit - self.bytes.len() {
             self.overflow = true;
             return Err(std::io::Error::other("oversized REPL reply"));
         }
@@ -150,7 +160,14 @@ impl std::io::Write for ReplyBytes {
 }
 
 pub(super) fn encode_reply(pipe: &str, reply: &Value) -> Result<String> {
-    let mut encoded = ReplyBytes::default();
+    encode_bounded(pipe, reply, MAX_IPC_FRAME_LEN)
+}
+
+pub(super) fn encode_bounded(pipe: &str, reply: &Value, limit: usize) -> Result<String> {
+    let mut encoded = ReplyBytes {
+        limit,
+        ..Default::default()
+    };
     let result = serde_json::to_writer(&mut encoded, reply);
     if !encoded.overflow {
         result.context("encoding REPL pipe response")?;

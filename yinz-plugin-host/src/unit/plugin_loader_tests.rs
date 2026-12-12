@@ -1557,20 +1557,32 @@ fn retained_alias_keeps_cached_permissions_and_absolute_reload_identity() {
 
 #[test]
 fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
+    check_guard(
+        [
+            "tag",
+            "user",
+            "alias",
+            "site",
+            "publish",
+            "attachment",
+            "failure",
+            "cancel",
+        ],
+        false,
+    );
+}
+
+#[test]
+fn actor_call_stationary_guard() {
+    check_guard(["user", "failure", "cancel"], true);
+}
+
+fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) {
     use crate::steel::source_observation::{observe, Phase};
     use std::fs;
     use yinz_test_support::default_timeout;
 
-    for case in [
-        "tag",
-        "user",
-        "alias",
-        "site",
-        "publish",
-        "attachment",
-        "failure",
-        "cancel",
-    ] {
+    for case in cases {
         let mut test = TestBridge::new();
         let data = tempdir().unwrap();
         let data_dir = data.path().canonicalize().unwrap();
@@ -1671,7 +1683,7 @@ fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
             context = make_context(2);
             assert!(context.prefetched_source.is_none());
             write_generation(&tree, name, "new");
-        } else {
+        } else if !stationary {
             fs::write(&entry, r#"(error "reread the entry")"#).unwrap();
         }
 
@@ -2462,7 +2474,7 @@ mod description {
                     | Transport(Wire::Stage(
                         _,
                         "Describe" | "DescribeNames" | "pane Invoke" | "names Invoke" | "Load"
-                        | "Unload",
+                        | "Unload" | "entry Invoke",
                     )) => actual.push((*g, step.clone())),
                     _ => (),
                 }
@@ -2509,8 +2521,8 @@ mod description {
                     push(Host(RegistrationSkipped, false));
                 }
                 if matches!(case, Success | NoScan) {
-                    push(Transport(Wire::Stage("Next", "Load")));
-                    push(Transport(Wire::Stage("Next", "Unload")));
+                    push(Transport(Wire::Stage("Call", "Load")));
+                    push(Transport(Wire::Stage("Call", "Unload")));
                 }
                 push(Host(Disposed, false));
                 if live == old || case == Success {

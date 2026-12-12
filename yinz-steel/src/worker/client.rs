@@ -29,7 +29,7 @@ use super::{
         self, frame_error, Arm, Encoding, Finished, FinishedError, Load, Logs, Operation, Output,
         Phase, Request, Response, ResultKind, SourceParams, Suffix, STEEL_CODEC,
     },
-    Actor, LifecycleResult, ARG, DEADLINE,
+    Actor, Entry, LifecycleResult, ARG, DEADLINE,
 };
 use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
@@ -116,6 +116,8 @@ pub struct Outcome<T, E = anyhow::Error> {
     pub logs: String,
     /// The successful Eval took display before the legacy result exceeded its limit.
     pub eval_limit: bool,
+    /// Entry stopped before the operation (in particular Render or Eval) began.
+    pub entry_failed: bool,
     web: Option<(usize, Option<usize>)>,
 }
 
@@ -143,6 +145,7 @@ impl<T, E> Outcome<T, E> {
             output: self.output,
             logs: self.logs,
             eval_limit: self.eval_limit,
+            entry_failed: self.entry_failed,
             web: self.web,
         }
     }
@@ -166,7 +169,7 @@ impl<T, E> Outcome<T, E> {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Charges {
     completed: bool,
     display: usize,
@@ -181,6 +184,7 @@ impl Charges {
         kind: ResultKind,
         prefix: Option<Arm>,
         finished: Finished,
+        acting: bool,
     ) -> Result<Outcome<Output, EvalError>> {
         let Finished {
             result,
@@ -188,16 +192,29 @@ impl Charges {
             logs,
         } = finished;
         let paired = prefix.is_some();
+        let compact_entry = matches!(result, Arm::CompactEnt(_));
         let result = match (prefix, result) {
             (Some(arm), Arm::Prefixed) => arm,
             (None, result) => result.decode()?,
             _ => bail!("missing Steel result reference"),
         };
         result.validate(kind, paired)?;
+        anyhow::ensure!(
+            !acting || !matches!(result, Arm::Err(FinishedError::Setup { .. })),
+            "unexpected Steel setup response"
+        );
+        let entry_failed = matches!(result, Arm::Ent(_));
+        anyhow::ensure!(!entry_failed || acting, "unsolicited Steel entry failure");
+        if kind == ResultKind::Render && !entry_failed {
+            self.display = 0;
+            self.escaped = 0;
+        }
         let output = output.decode(crate::MAX_RENDER_BYTES - self.display)?;
         let layout = protocol::layout(&result, self.escaped, &output, &logs)?;
         anyhow::ensure!(
-            layout.encoding != Encoding::Limit && (layout.encoding == Encoding::Prefix) == paired,
+            layout.encoding != Encoding::Limit
+                && (layout.encoding == Encoding::Prefix) == paired
+                && (!entry_failed || compact_entry == (layout.encoding == Encoding::Compact)),
             "invalid Steel result framing"
         );
         let (logs, web) = match logs {
@@ -248,6 +265,7 @@ impl Charges {
         self.completed = true;
         let result = match result {
             Arm::Ok(value) => Ok(value),
+            Arm::Ent(message) => Err(EvalError::Evaluation(anyhow!(message))),
             Arm::Err(error) => Err(error.into()),
             Arm::EvalLimit => Err(EvalError::Evaluation(anyhow!(
                 protocol::FINISHED_LIMIT_MESSAGE
@@ -259,6 +277,7 @@ impl Charges {
             output,
             logs,
             eval_limit,
+            entry_failed,
             web,
         })
     }
@@ -311,7 +330,96 @@ fn value(output: Output) -> Value {
     value
 }
 
+/// Select an attachment for exactly one outer operation. Consuming the
+/// selection keeps it out of subsequent pure requests and nested replies.
+pub struct Acting<'a> {
+    worker: &'a mut WorkerRuntime,
+    entry: Entry,
+}
+
+impl Acting<'_> {
+    fn lifecycle(self, op: Operation) -> Result<Outcome<LifecycleResult>> {
+        Ok(self
+            .worker
+            .scoped_request(op, false, Some(self.entry))?
+            .lifecycle(false))
+    }
+
+    pub fn load(
+        self,
+        configuration: Value,
+        initial_render: bool,
+    ) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(
+            Load {
+                configuration,
+                initial_render,
+            }
+            .into(),
+        )
+    }
+    pub fn update(self, event: Value) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Update(event))
+    }
+    pub fn pipe(self, message: Value) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Pipe(message))
+    }
+    pub fn palette(self, message: Value) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Palette(message))
+    }
+    pub fn web(self, request: Value) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Web(request))
+    }
+    pub fn render(self, rows: usize, columns: usize) -> Result<Outcome<LifecycleResult>> {
+        Ok(self
+            .worker
+            .scoped_request(Operation::Render(rows, columns), false, Some(self.entry))?
+            .ordinary()
+            .map_result(|result| result.and_then(Output::into_render)))
+    }
+    pub fn worker_message(self, name: String, payload: String) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::WorkerMessage { name, payload })
+    }
+    pub fn worker_event(self, event: Value) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::WorkerEvent(event))
+    }
+    pub fn tick(self) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Tick)
+    }
+    pub fn permission_result(
+        self,
+        id: String,
+        result: Result<PermissionStatus, String>,
+    ) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::PermissionResult { id, result })
+    }
+    pub fn unload(self) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Unload)
+    }
+    pub fn cancel(self) -> Result<Outcome<LifecycleResult>> {
+        self.lifecycle(Operation::Cancel)
+    }
+    pub fn eval(self, source: &str) -> Result<Outcome<Vec<String>>> {
+        self.worker
+            .eval_request(source, None, None, Some(self.entry))
+            .map(|outcome| outcome.map_result(|result| result.map_err(EvalError::into_error)))
+    }
+    pub fn repl_poll(self) -> Result<Outcome<LifecycleResult>> {
+        Ok(self
+            .worker
+            .scoped_request(Operation::Tick, true, Some(self.entry))?
+            .lifecycle(false))
+    }
+}
+
 impl WorkerRuntime {
+    pub fn acting(&mut self, entry: Entry) -> Acting<'_> {
+        Acting {
+            worker: self,
+            entry,
+        }
+    }
+
     pub fn new(
         binary: &Path,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
@@ -436,7 +544,7 @@ impl WorkerRuntime {
         source: &str,
         path: Option<&Path>,
     ) -> Result<Outcome<Vec<String>>> {
-        self.eval_request(source, path, None)
+        self.eval_request(source, path, None, None)
             .map(|outcome| outcome.map_result(|result| result.map_err(EvalError::into_error)))
     }
 
@@ -447,7 +555,7 @@ impl WorkerRuntime {
         path: Option<&Path>,
         root: SourceParams,
     ) -> Result<Outcome<Vec<String>, EvalError>> {
-        self.eval_request(source, path, Some(Box::new(root)))
+        self.eval_request(source, path, Some(Box::new(root)), None)
     }
 
     fn eval_request(
@@ -455,19 +563,28 @@ impl WorkerRuntime {
         source: &str,
         path: Option<&Path>,
         root: Option<Box<SourceParams>>,
+        entry: Option<Entry>,
     ) -> Result<Outcome<Vec<String>, EvalError>> {
-        if source.len() > MAX_SOURCE_BYTES {
+        let source_len = source.len();
+        #[cfg(test)]
+        let source_len = self
+            .probe
+            .as_ref()
+            .and_then(|p| p.source_len)
+            .unwrap_or(source_len);
+        if source_len > MAX_SOURCE_BYTES {
             self.diagnostics.offer();
             bail!("Steel source exceeds 8 MiB");
         }
         Ok(self
-            .request(
+            .scoped_request(
                 Operation::Eval {
                     source: source.to_owned(),
                     path: path.map(Path::to_owned),
                     root,
                 },
                 false,
+                entry,
             )?
             .map(|output| {
                 let Output::Eval(eval) = output else {
@@ -608,6 +725,15 @@ impl WorkerRuntime {
     }
 
     fn request(&mut self, operation: Operation, poll: bool) -> Result<Outcome<Output, EvalError>> {
+        self.scoped_request(operation, poll, None)
+    }
+
+    fn scoped_request(
+        &mut self,
+        operation: Operation,
+        poll: bool,
+        entry: Option<Entry>,
+    ) -> Result<Outcome<Output, EvalError>> {
         let now = self.now();
         #[cfg(test)]
         let now = self
@@ -624,7 +750,7 @@ impl WorkerRuntime {
         if let Some(observer) = &self.observer {
             observer(Observation::Budget(now, deadline));
         }
-        self.request_before(operation, deadline, poll)
+        self.request_before(operation, deadline, poll, entry)
     }
 
     #[cfg(test)]
@@ -633,7 +759,9 @@ impl WorkerRuntime {
         operation: Operation,
         deadline: Instant,
     ) -> Result<Outcome<Output>> {
-        Ok(self.request_before(operation, deadline, false)?.ordinary())
+        Ok(self
+            .request_before(operation, deadline, false, None)?
+            .ordinary())
     }
 
     fn request_before(
@@ -641,6 +769,7 @@ impl WorkerRuntime {
         operation: Operation,
         deadline: Instant,
         poll: bool,
+        entry: Option<Entry>,
     ) -> Result<Outcome<Output, EvalError>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.process.admit(&self.diagnostics).inspect_err(|_| {
@@ -650,7 +779,7 @@ impl WorkerRuntime {
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
         let kind = operation.kind();
         let mut charges = self.group.unwrap_or_default();
-        if poll || kind == ResultKind::Render {
+        if poll {
             charges.display = 0;
             charges.escaped = 0;
         }
@@ -665,8 +794,12 @@ impl WorkerRuntime {
             .stage(&request)
             .inspect_err(|_| self.diagnostics.offer())
             .map_err(|error| frame_error(error, Phase::ParentRequest))?;
+        let prelude = entry
+            .map(|entry| entry.encode(&request, frame.len()))
+            .transpose()
+            .inspect_err(|_| self.diagnostics.offer())?;
         drop(request);
-        match self.exchange(frame, deadline, kind, &mut charges) {
+        match self.exchange(prelude, frame, deadline, kind, &mut charges) {
             Ok(result) => {
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(observer) = &self.observer {
@@ -691,6 +824,7 @@ impl WorkerRuntime {
 
     fn exchange(
         &mut self,
+        prelude: Option<protocol::Prelude>,
         frame: Vec<u8>,
         mut deadline: Instant,
         kind: ResultKind,
@@ -705,7 +839,13 @@ impl WorkerRuntime {
             assert_eq!(frame[..4], ((frame.len() - 4) as u32).to_be_bytes());
             frames.push(("call", frame.len() - 4));
         }
-        self.send_frame(&frame, deadline)?;
+        if let Some(header) = &prelude {
+            let (x, mut io) = self.split();
+            x.send_acting(&mut io, header, &frame, deadline)?;
+        } else {
+            self.send_frame(&frame, deadline)?;
+        }
+        drop(frame);
         #[cfg(test)]
         if let Some(probe) = &mut self.probe {
             probe.call_sent = Some(probe.io);
@@ -723,14 +863,20 @@ impl WorkerRuntime {
                     permission_id,
                     command,
                 } => (actor, permission_id, command),
-                Response::Finished(finished) => return charges.finish(kind, None, finished),
+                Response::Finished(finished) => {
+                    return charges.finish(kind, None, finished, prelude.is_some())
+                },
                 Response::Prefix(result) => {
                     result.validate(kind, true)?;
+                    anyhow::ensure!(
+                        !matches!(result, Arm::Ent(_)) || prelude.is_some(),
+                        "unsolicited Steel entry failure"
+                    );
                     // No new admission, callback dispatch or deadline between the pair.
                     let Response::Finished(finished) = self.receive(deadline)? else {
                         bail!("expected terminal Steel result reference")
                     };
-                    return charges.finish(kind, Some(result), finished);
+                    return charges.finish(kind, Some(result), finished, prelude.is_some());
                 },
             };
             let started = self.now();
@@ -777,6 +923,7 @@ impl WorkerRuntime {
                 Some(Operation::DescribeNames) => "DescribeNames",
                 Some(Operation::Invoke(name, _)) if name == "yinz-pane-declared?" => "pane Invoke",
                 Some(Operation::Invoke(name, _)) if name == "yinz-worker-names" => "names Invoke",
+                Some(Operation::Invoke(name, _)) if name == "yinz-async-enter" => "entry Invoke",
                 Some(Operation::Load(_) | Operation::LoadWithRender(_)) => "Load",
                 Some(Operation::Unload) => "Unload",
                 _ => "other",
@@ -841,6 +988,7 @@ impl WorkerRuntime {
                 Response::Finished(Finished {
                     result:
                         Arm::CompactErr(_)
+                        | Arm::CompactEnt(_)
                         | Arm::Ok(
                             Output::CompactEval(_)
                             | Output::CompactRld0(_)

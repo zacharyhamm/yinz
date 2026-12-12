@@ -705,6 +705,22 @@ impl Runtime {
         Ok(reader.as_rooted())
     }
 
+    fn actor_setter(&self) -> Result<steel::RootedSteelVal> {
+        let setter = self
+            .engine
+            .extract_value("yinz-async-enter")
+            .map_err(|error| anyhow!("finding Steel actor setter: {error}"))?;
+        anyhow::ensure!(setter.is_function(), "invalid Steel actor setter");
+        Ok(setter.as_rooted())
+    }
+
+    fn select_actor(&mut self, setter: &steel::RootedSteelVal, actor: &Value) -> Result<()> {
+        self.engine
+            .call_function_with_args(setter.value().clone(), vec![to_scheme(actor)?])
+            .map_err(|error| anyhow!("setting Steel actor: {error}"))?;
+        Ok(())
+    }
+
     fn worker_busy(&mut self, reader: &steel::RootedSteelVal) -> Result<bool> {
         let pending = self
             .engine

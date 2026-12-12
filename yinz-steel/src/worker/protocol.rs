@@ -31,6 +31,98 @@ impl Actor {
     }
 }
 
+/// Only the outer, same-build worker request accepts this prelude. The inner
+/// JSON frame, including its phase, still goes through the original codec.
+const MAGIC: [u8; 4] = *b"YZA1";
+pub(super) type Prelude = [u8; 25];
+const MAX_REQUEST: usize = 25 + 4 + MAX_FRAME;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Enter(Actor),
+    Restore(Actor),
+}
+
+impl Entry {
+    pub(super) fn validate(&self, request: &Request) -> anyhow::Result<()> {
+        use Operation::*;
+        let valid = match (self, request) {
+            (Self::Enter(_), Request::Call(op) | Request::Next(op)) => matches!(
+                op,
+                Load(_)
+                    | LoadWithRender(_)
+                    | Update(_)
+                    | Pipe(_)
+                    | Palette(_)
+                    | Web(_)
+                    | Render(..)
+                    | Eval { root: None, .. }
+                    | Unload
+                    | WorkerMessage { .. }
+                    | WorkerEvent(_)
+                    | Tick
+                    | PermissionResult { .. }
+            ),
+            (
+                Self::Restore(_),
+                Request::Call(Tick)
+                | Request::Poll(Tick)
+                | Request::Next(PermissionResult { .. } | Tick | Cancel),
+            ) => true,
+            _ => false,
+        };
+        ensure!(valid, "unexpected Steel actor entry");
+        Ok(())
+    }
+
+    pub(super) fn encode(&self, request: &Request, frame_len: usize) -> anyhow::Result<Prelude> {
+        self.validate(request)?;
+        let mut bytes = [0; 25];
+        ensure!(
+            frame_len
+                .checked_add(bytes.len())
+                .is_some_and(|n| n <= MAX_REQUEST),
+            "oversized Steel acting request"
+        );
+        bytes[..4].copy_from_slice(&MAGIC);
+        let (actor, tag) = match self {
+            Self::Enter(actor) => (actor, 1),
+            Self::Restore(actor) => (actor, 3),
+        };
+        bytes[4] = tag;
+        bytes[5..9].copy_from_slice(&actor.id.to_be_bytes());
+        if let Some(generation) = &actor.generation {
+            let uuid =
+                uuid::Uuid::parse_str(generation).context("invalid Steel acting attachment")?;
+            ensure!(
+                uuid.to_string() == *generation,
+                "noncanonical Steel acting attachment"
+            );
+            bytes[4] += 1;
+            bytes[9..].copy_from_slice(uuid.as_bytes());
+        }
+        Ok(bytes)
+    }
+
+    fn decode(bytes: [u8; 21]) -> anyhow::Result<Self> {
+        let id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let generation = match bytes[0] {
+            1 | 3 => {
+                ensure!(bytes[5..] == [0; 16], "invalid Steel actor padding");
+                None
+            },
+            2 | 4 => Some(uuid::Uuid::from_slice(&bytes[5..])?.to_string()),
+            _ => anyhow::bail!("invalid Steel actor tag"),
+        };
+        let actor = Actor { id, generation };
+        Ok(if bytes[0] <= 2 {
+            Self::Enter(actor)
+        } else {
+            Self::Restore(actor)
+        })
+    }
+}
+
 pub const MAX_WORKERS: usize = 16;
 pub const MIN_WORKER_NAME_BYTES: usize = 1;
 pub const MAX_WORKER_NAME_BYTES: usize = 128;
@@ -300,6 +392,10 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn setup(&self, _runtime: &mut crate::Runtime) {}
 
     #[cfg(test)]
+    fn entry_drain(&self, _display: &mut anyhow::Result<String>, _logs: &mut anyhow::Result<Logs>) {
+    }
+
+    #[cfg(test)]
     fn callback_limit(&self) -> usize {
         MAX_FRAME
     }
@@ -309,6 +405,49 @@ pub(super) trait FrameIo: Send + Sync + 'static {
 
     #[cfg(test)]
     fn provisional(&self, _pending: bool) {}
+
+    fn read_outer(&self) -> anyhow::Result<(Option<Entry>, Request)> {
+        #[cfg(test)]
+        let codec = self.codec(Phase::Call);
+        #[cfg(not(test))]
+        let codec = STEEL_CODEC;
+        let mut input = self.input();
+        let read_error = |error| frame_error(FrameError::ReadHeader(error), Phase::Call);
+        let mut length = [0; 4];
+        input.read_exact(&mut length).map_err(read_error)?;
+        let entry = if length == MAGIC {
+            let mut fields = [0; 21];
+            input.read_exact(&mut fields).map_err(read_error)?;
+            let entry = Entry::decode(fields)?;
+            input.read_exact(&mut length).map_err(read_error)?;
+            let size = codec
+                .decode_header(length)
+                .map_err(|e| frame_error(e, Phase::Call))?;
+            ensure!(
+                size.frame_len()
+                    .checked_add(25)
+                    .is_some_and(|n| n <= MAX_REQUEST),
+                "oversized Steel acting request"
+            );
+            Some(entry)
+        } else {
+            None
+        };
+        let mut frame = length.as_slice().chain(input);
+        #[cfg(not(test))]
+        let result = codec.read_json(&mut frame);
+        #[cfg(test)]
+        let result = codec.read_json_with_reserve(&mut frame, |bytes, size| {
+            self.reserve(Phase::Call, bytes, size)
+        });
+        #[cfg(test)]
+        self.observe_frame_error(Phase::Call, &result);
+        let request = result.map_err(|error| frame_error(error, Phase::Call))?;
+        if let Some(entry) = &entry {
+            entry.validate(&request)?;
+        }
+        Ok((entry, request))
+    }
 
     fn read_frame<T: DeserializeOwned>(&self, _phase: Phase) -> std::result::Result<T, FrameError> {
         #[cfg(not(test))]
@@ -410,6 +549,9 @@ pub(super) struct Finished {
 pub(super) enum Arm {
     Ok(Output),
     Err(FinishedError),
+    // Same costs as Err and CompactErr, but never a module setup error.
+    Ent(String),
+    CompactEnt(#[serde(deserialize_with = "object")] Marker),
     CompactErr(#[serde(deserialize_with = "object")] Marker),
     EvalLimit,
     Prefixed,
@@ -573,6 +715,7 @@ impl Arm {
             Self::Ok(CompactValueString(marker)) => Self::Ok(Value(serde_json::Value::String(
                 marker.decode(compact_bytes::MAX_BYTES)?,
             ))),
+            Self::CompactEnt(marker) => Self::Ent(marker.decode(MAX_FRAME)?),
             Self::CompactErr(marker) => {
                 Self::Err(FinishedError::Message(marker.decode(MAX_FRAME)?))
             },
@@ -617,7 +760,7 @@ impl Arm {
                     && eval.values.iter().map(String::len).sum::<usize>() <= MAX_EVAL_BYTES
             },
             Self::Err(FinishedError::Setup { .. }) => kind == ResultKind::Eval,
-            Self::Err(FinishedError::Message(_)) => true,
+            Self::Err(FinishedError::Message(_)) | Self::Ent(_) => true,
             Self::EvalLimit => !prefix && kind == ResultKind::Eval,
             _ => false,
         };
@@ -779,13 +922,16 @@ pub(super) fn layout(
             )
         },
         Arm::Ok(Output::RenderBeforeLoad(text) | Output::RenderLoaded(text))
+        | Arm::Ent(text)
         | Arm::Err(FinishedError::Message(text))
         | Arm::Ok(Output::Value(Value::String(text))) => {
             let (base, tag) = match result {
                 Arm::Ok(Output::RenderBeforeLoad(_) | Output::RenderLoaded(_)) => {
                     (r#"{"Ok":{"Rld0":""}}"#, r#"{"Ok":{"CompactRld0":}}"#)
                 },
-                Arm::Err(FinishedError::Message(_)) => (r#"{"Err":""}"#, r#"{"CompactErr":}"#),
+                Arm::Ent(_) | Arm::Err(FinishedError::Message(_)) => {
+                    (r#"{"Err":""}"#, r#"{"CompactErr":}"#)
+                },
                 _ => (
                     r#"{"Ok":{"Value":""}}"#,
                     r#"{"Ok":{"CompactValueString":}}"#,
@@ -835,6 +981,7 @@ fn encoding(legacy: usize, len: usize, compact: bool) -> Encoding {
 impl Arm {
     pub fn compact(self) -> anyhow::Result<Self> {
         Ok(match self {
+            Self::Ent(text) => Self::CompactEnt(Marker::new(text)?),
             Self::Err(FinishedError::Message(text)) => Self::CompactErr(Marker::new(text)?),
             Self::Ok(Output::RenderBeforeLoad(text)) => {
                 Self::Ok(Output::CompactRld0(Marker::new(text)?))

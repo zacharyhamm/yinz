@@ -18,8 +18,8 @@ use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
 use yinz_steel::worker::{
-    check_output, Actor, EvalError, Group, LifecycleResult, LogBuffer, Outcome, SourceParams,
-    WorkerRuntime as Runtime,
+    check_output, Acting, Actor, Entry, EvalError, Group, LifecycleResult, LogBuffer, Outcome,
+    SourceParams, WorkerRuntime as Runtime,
 };
 use yinz_steel::InterruptHandle;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
@@ -70,7 +70,7 @@ type HostEnv = Arc<Mutex<Option<PluginEnv>>>;
 struct EnvScope<'a> {
     env: &'a mut Option<PluginEnv>,
     host: HostEnv,
-    active: Arc<Mutex<bool>>,
+    previous: crate::ClientId,
 }
 
 impl Drop for EnvScope<'_> {
@@ -80,10 +80,16 @@ impl Drop for EnvScope<'_> {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        *self
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = false;
+        if let Some(env) = self.env {
+            env.client_id = self.previous;
+        }
+    }
+}
+
+struct ActiveScope(Arc<Mutex<bool>>);
+impl Drop for ActiveScope {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = false;
     }
 }
 
@@ -93,7 +99,7 @@ use describe_observation::{Event as Report, Probe};
 pub(crate) use tests::{describe_observation, source_observation};
 
 #[cfg(test)]
-type ReplPoll = fn(&mut Group<'_>) -> Result<Outcome<LifecycleResult>>;
+type ReplPoll = fn(&mut Group<'_>, Entry) -> Result<Outcome<LifecycleResult>>;
 
 pub struct SteelPlugin {
     #[cfg(test)]
@@ -158,19 +164,68 @@ struct Callback<'a> {
     #[cfg(test)]
     probe: Probe,
     worker: Group<'a>,
+    env: Option<&'a mut Option<PluginEnv>>,
+    host: HostEnv,
+    client: crate::ClientId,
+    entered: bool,
     output: String,
     logs: LogBuffer,
 }
 
 impl<'a> Callback<'a> {
-    fn new(runtime: &'a mut Runtime) -> Self {
+    fn new(
+        runtime: &'a mut Runtime,
+        env: Option<&'a mut Option<PluginEnv>>,
+        host: HostEnv,
+        client: crate::ClientId,
+    ) -> Self {
         Self {
             #[cfg(test)]
             probe: Probe::default(),
             worker: runtime.group(),
+            env,
+            host,
+            client,
+            entered: false,
             output: String::new(),
             logs: LogBuffer::default(),
         }
+    }
+
+    // Publish the environment only for the dynamic extent of this one
+    // operation. Pure calls (even within a delivery) cannot dispatch.
+    fn selected<T>(
+        &mut self,
+        client: crate::ClientId,
+        fresh: bool,
+        call: impl FnOnce(&mut Group<'_>, Entry) -> Result<T>,
+    ) -> Result<T> {
+        let env = self
+            .env
+            .as_deref_mut()
+            .context("missing Steel delivery environment")?;
+        let selected = env.as_mut().context("missing Steel environment")?;
+        selected.issued_actors.insert(client);
+        let previous = std::mem::replace(&mut selected.client_id, client);
+        *self.host.lock().unwrap_or_else(|e| e.into_inner()) = env.take();
+        let _scope = EnvScope {
+            env,
+            host: self.host.clone(),
+            previous,
+        };
+        let entry = if fresh {
+            Entry::Enter(actor_context(client))
+        } else {
+            Entry::Restore(actor_context(client))
+        };
+        self.entered = true;
+        call(&mut self.worker, entry)
+    }
+
+    fn acting<T>(&mut self, call: impl FnOnce(Acting<'_>) -> Result<T>) -> Result<T> {
+        self.selected(self.client, !self.entered, |worker, entry| {
+            call(worker.acting(entry))
+        })
     }
 
     fn collect<T>(&mut self, mut outcome: Outcome<T>) -> Result<T> {
@@ -235,8 +290,8 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
+    #[cfg(test)]
     fn invoke(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
-        #[cfg(test)]
         if matches!(name, "yinz-pane-declared?" | "yinz-worker-names") {
             self.probe.record(Report::Invoke(name.into()));
         }
@@ -251,7 +306,7 @@ impl<'a> Callback<'a> {
     }
 
     fn load(&mut self, config: Value, initial: bool) -> Result<LifecycleResult> {
-        let outcome = self.worker.load(config, initial)?;
+        let outcome = self.acting(|worker| worker.load(config, initial))?;
         self.collect(outcome)
     }
 
@@ -261,25 +316,28 @@ impl<'a> Callback<'a> {
     }
 
     fn worker_message(&mut self, name: String, payload: String) -> Result<LifecycleResult> {
-        let outcome = self.worker.worker_message(name, payload)?;
+        let outcome = self.acting(|worker| worker.worker_message(name, payload))?;
         self.collect(outcome)
     }
 
     fn worker_event(&mut self, event: Value) -> Result<LifecycleResult> {
-        let outcome = self.worker.worker_event(event)?;
+        let outcome = self.acting(|worker| worker.worker_event(event))?;
         self.collect(outcome)
     }
 
     fn tick(&mut self) -> Result<LifecycleResult> {
-        let outcome = self.worker.tick()?;
+        let outcome = self.acting(|worker| worker.tick())?;
         self.collect(outcome)
     }
     fn permission_result(
         &mut self,
+        client: crate::ClientId,
         id: String,
         result: Result<PermissionStatus, String>,
     ) -> Result<LifecycleResult> {
-        let outcome = self.worker.permission_result(id, result)?;
+        let outcome = self.selected(client, !self.entered, |worker, entry| {
+            worker.acting(entry).permission_result(id, result)
+        })?;
         self.collect(outcome)
     }
     fn retire_client(&mut self, actor: Actor) -> Result<LifecycleResult> {
@@ -291,37 +349,39 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
     fn cancel(&mut self) -> Result<LifecycleResult> {
-        let outcome = self.worker.cancel()?;
+        let outcome = self.acting(|worker| worker.cancel())?;
         self.collect(outcome)
     }
     fn unload(&mut self) -> Result<LifecycleResult> {
-        let outcome = self.worker.unload()?;
+        let outcome = self.acting(|worker| worker.unload())?;
         self.collect(outcome)
     }
 
     fn update(&mut self, event: Value) -> Result<LifecycleResult> {
-        let outcome = self.worker.update(event)?;
+        let outcome = self.acting(|worker| worker.update(event))?;
         self.collect(outcome)
     }
 
     fn pipe(&mut self, message: Value) -> Result<LifecycleResult> {
-        let outcome = self.worker.pipe(message)?;
+        let outcome = self.acting(|worker| worker.pipe(message))?;
         self.collect(outcome)
     }
 
     fn palette(&mut self, message: Value) -> Result<LifecycleResult> {
-        let outcome = self.worker.palette(message)?;
+        let outcome = self.acting(|worker| worker.palette(message))?;
         self.collect(outcome)
     }
 
     fn web(&mut self, request: Value) -> Result<LifecycleResult> {
-        let outcome = self.worker.web(request)?;
+        let outcome = self.acting(|worker| worker.web(request))?;
         self.collect(outcome)
     }
 
     fn render(&mut self, rows: usize, columns: usize) -> Result<LifecycleResult> {
-        let outcome = self.worker.render(rows, columns)?;
-        self.output.clear();
+        let outcome = self.acting(|worker| worker.render(rows, columns))?;
+        if !outcome.entry_failed {
+            self.output.clear();
+        }
         self.collect(outcome)
     }
 }
@@ -564,9 +624,6 @@ impl SteelPlugin {
         }
         let log_tag = log_tag(&self.env().log_identity(), &self.env().plugin_config.path);
         let client = self.env().client_id;
-        if allow_host {
-            self.env_mut().issued_actors.insert(client);
-        }
         {
             let mut active = self
                 .active
@@ -582,18 +639,7 @@ impl SteelPlugin {
             .render_owners
             .extract_if(|owner| !session.has_render_recipient(*owner))
             .collect();
-        let mut local_env = None;
-        let env = if allow_host {
-            &mut self.env
-        } else {
-            &mut local_env
-        };
-        *self.host.lock().unwrap_or_else(|error| error.into_inner()) = env.take();
-        let _scope = EnvScope {
-            env,
-            host: self.host.clone(),
-            active: self.active.clone(),
-        };
+        let _scope = ActiveScope(self.active.clone());
         let result = RUNTIMES.with(|runtimes| {
             let mut runtimes = runtimes
                 .try_borrow_mut()
@@ -601,7 +647,12 @@ impl SteelPlugin {
             let runtime = runtimes
                 .get_mut(&self.generation)
                 .context("Steel runtime is no longer available")?;
-            let mut callback = Callback::new(runtime);
+            let mut callback = Callback::new(
+                runtime,
+                allow_host.then_some(&mut self.env),
+                self.host.clone(),
+                client,
+            );
             #[cfg(test)]
             {
                 callback.probe = self.probe.clone();
@@ -609,9 +660,6 @@ impl SteelPlugin {
             let result = (|| {
                 for owner in retired {
                     callback.retire_client(actor_context(owner))?;
-                }
-                if allow_host {
-                    callback.invoke("yinz-async-enter", vec![actor_context(client).into_sdk()])?;
                 }
                 call(&mut callback)
             })();
@@ -863,7 +911,6 @@ impl SteelPlugin {
             });
             #[cfg(test)]
             let _callback = crate::reply_verifier::callback("Unload");
-            let cleanup_env = self.host.clone();
             self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {
@@ -878,18 +925,11 @@ impl SteelPlugin {
                     if let Ok((client, event)) =
                         replies.recv_timeout(remaining.min(Duration::from_millis(10)))
                     {
-                        if client.generation().is_some() {
-                            cleanup_env
-                                .lock()
-                                .to_anyhow()?
-                                .as_mut()
-                                .context("missing unload environment")?
-                                .issued_actors
-                                .insert(client);
-                        }
-                        runtime
-                            .invoke("yinz-async-enter", vec![actor_context(client).into_sdk()])?;
-                        runtime.update(crate::event::event_to_json(&event)?)?;
+                        let event = crate::event::event_to_json(&event)?;
+                        let outcome = runtime.selected(client, true, |worker, entry| {
+                            worker.acting(entry).update(event)
+                        })?;
+                        runtime.collect(outcome)?;
                     }
                 }
             })
@@ -1092,7 +1132,11 @@ fn deliver_permission(
 ) -> Result<LifecycleResult> {
     #[cfg(test)]
     let _permission = crate::reply_verifier::request("Permission", (&completion.request).into());
-    runtime.permission_result(completion.request.id, completion.result)
+    runtime.permission_result(
+        completion.request.client,
+        completion.request.id,
+        completion.result,
+    )
 }
 
 #[cfg(test)]

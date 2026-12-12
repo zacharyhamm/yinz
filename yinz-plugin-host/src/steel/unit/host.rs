@@ -4080,3 +4080,293 @@ pub(crate) mod describe_observation {
         }
     }
 }
+
+fn assert_sites(w: &crate::reply_verifier::Witness, env: &PluginEnv, actors: &[crate::ClientId]) {
+    let report = w.snapshot();
+    assert_eq!(report.checked.len(), actors.len(), "{report:?}");
+    for (check, actor) in report.checked.iter().zip(actors) {
+        assert_eq!(
+            check.origin.site(),
+            &crate::reply_verifier::Site {
+                actor: *actor,
+                ..crate::reply_verifier::Site::new(env)
+            }
+        );
+    }
+}
+
+#[test]
+fn actor_call_host_pre_hook_actor() {
+    let owner = crate::reply_verifier::direct().unwrap();
+    let witness = owner.witness();
+    witness.watch(&[CommandType::GetPluginIds]);
+    let mut p = plugin(
+        r#"
+      (define original yinz-async-enter)
+      (define gate #f)
+      (define old #f)
+      (define fail #f)
+      (define (record) (yinz-command "GetPluginIds"))
+      (define (wrapper actor)
+        (set! yinz-async-enter original)
+        (record)
+        (set! gate (yinz-deferred))
+        (yinz-then gate (lambda (_) (record)))
+        (when fail (error "early failure"))
+        (original old))
+      (define (update event)
+        (if old (record) (begin (set! old %async-actor) (set! yinz-async-enter wrapper))) #f)
+      (define (pipe msg)
+        (yinz-resolve! gate #t)
+        (yinz-async-poll)
+        (record)
+        (set! fail #t)
+        (set! yinz-async-enter wrapper)
+        #f)"#,
+    );
+    let (a, b) = (attachment(2, 1), attachment(2, 2));
+    p.env_mut().client_id = a;
+    p.update(&Event::BeforeClose).unwrap();
+    p.env_mut().client_id = b;
+    p.update(&Event::BeforeClose).unwrap();
+    p.env_mut().client_id = a;
+    p.pipe(&PipeMessage::new(
+        PipeSource::Keybind,
+        "resume",
+        &None,
+        &None,
+        false,
+    ))
+    .unwrap();
+    assert_eq!(p.env().client_id, a);
+    p.env_mut().client_id = b;
+    assert!(p
+        .update(&Event::BeforeClose)
+        .unwrap_err()
+        .to_string()
+        .contains("early failure"));
+    assert_eq!(p.env().client_id, b);
+    assert_sites(&witness, p.env(), &[b, b, b, a, b]);
+    p.dispose_with_cleanup(false);
+}
+
+#[test]
+fn actor_call_deferred_reuse() {
+    let owner = crate::reply_verifier::direct().unwrap();
+    let w = owner.witness();
+    w.watch(&[CommandType::GetPluginIds]);
+    let mut p = plugin(
+        r#"
+      (define gate #f)
+      (define (record) (yinz-command "GetPluginIds"))
+      (define (update event)
+        (if gate
+            (begin (record) (yinz-resolve! gate #t) (yinz-async-poll) (record))
+            (begin (set! gate (yinz-deferred)) (yinz-then gate (lambda (_) (record)))))
+        #f)"#,
+    );
+    let (a, b) = (attachment(2, 1), attachment(2, 2));
+    for client in [a, b] {
+        p.env_mut().client_id = client;
+        p.update(&Event::BeforeClose).unwrap();
+        assert_eq!(p.env().client_id, client);
+    }
+    assert_sites(&w, p.env(), &[b, a, b]);
+}
+
+#[test]
+fn actor_call_real_host_delivery() {
+    let mut p = plugin(
+        r#"
+      (yinz-declare-pane)
+      (define (load config) (void))
+      (define (render rows columns) (hash-ref %async-actor "generation"))"#,
+    );
+    let (tx, _rx) = channels::unbounded();
+    p.env_mut().senders.to_plugin = Some(SenderWithContext::new(tx));
+    p.env_mut().client_id = attachment(2, 1);
+    p.load(&Default::default(), true).unwrap();
+    for client in [attachment(2, 1), attachment(2, 2), attachment(2, 1)] {
+        p.env_mut().client_id = client;
+        p.env().senders.session.register_attachment(client);
+        assert_eq!(
+            p.render(3, 80).unwrap(),
+            actor_context(client).generation.unwrap().as_bytes()
+        );
+        assert_eq!(p.env().client_id, client);
+    }
+}
+
+#[test]
+fn actor_call_real_cleanup_cancel() {
+    let owner = crate::reply_verifier::direct().unwrap();
+    let w = owner.witness();
+    w.watch(&[CommandType::GetPluginIds]);
+    let mut p = plugin(
+        r#"
+      (define pending (yinz-deferred))
+      (define count 0)
+      (define (record) (yinz-command "GetPluginIds"))
+      (define (unload) (record) pending)
+      ;; During unload the SDK skips the ordinary update hook. Observe
+      ;; the event before deferred callbacks switch to their saved origins.
+      (define cache yinz-agent-cache-event)
+      (set! yinz-agent-cache-event (lambda (event)
+        (record)
+        (set! count (+ count 1))
+        (when (= count 3) (yinz-resolve! pending #t)) (cache event)))
+      (define cancel yinz-async-cancel)
+      (set! yinz-async-cancel (lambda () (record) (cancel)))"#,
+    );
+    let (tx, rx) = channels::unbounded();
+    p.env_mut().senders.to_plugin = Some(SenderWithContext::new(tx));
+    let u = attachment(2, 3);
+    p.env_mut().client_id = u;
+    let clients = [attachment(2, 1), crate::ClientId::new(7), attachment(2, 2)];
+    for client in clients {
+        p.env()
+            .senders
+            .send_plugin_event(
+                p.env().plugin_id,
+                client,
+                Some(p.generation()),
+                Event::BeforeClose,
+            )
+            .unwrap();
+    }
+    p.dispose_with_cleanup(true);
+    assert_eq!(p.env().client_id, u);
+    assert_sites(&w, p.env(), &[u, clients[0], clients[1], clients[2], u]);
+    let mut claimed = 0;
+    for (instruction, _) in rx.try_iter() {
+        if let PluginInstruction::PluginReply(_, _, _, _, reply) = instruction {
+            assert!(reply.claim().is_none());
+            claimed += 1;
+        }
+    }
+    assert_eq!(claimed, 3);
+}
+
+#[test]
+fn actor_call_pure_in_group() {
+    let mut p = plugin(
+        r#"
+        (define (attempt . ignored) (yinz-command "GetPluginIds"))
+        (set! yinz-async-retire attempt)
+        (set! yinz-async-unloaded attempt)
+        (define (update e) (attempt) #t)"#,
+    );
+    let actor = actor_context(p.env().client_id);
+    p.with_runtime(true, |c| {
+        assert!(c.update(json!("BeforeClose"))?.render_requested);
+        for error in [
+            c.retire_client(actor).unwrap_err(),
+            c.unload_status().unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("host commands are unavailable"),
+                "{error:#}"
+            );
+        }
+        c.tick()?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn actor_call_host_entry_failure() {
+    let mut p = plugin(
+        r#"
+      (yinz-declare-pane)
+      (define polls 0)
+      (define poll yinz-async-poll)
+      (set! yinz-async-poll (lambda () (set! polls (+ polls 1)) (poll)))
+      (define original yinz-async-enter)
+      (define (arm)
+        (set! yinz-async-enter (lambda (actor)
+          (set! yinz-async-enter original)
+          (display "early") (yinz-log "hook") (error "entry error"))) json-null)
+      (define (render rows cols) (error "render body"))
+      (arm)"#,
+    );
+    p.with_runtime(true, |c| {
+        let error = c
+            .evaluate("42", |_, _| panic!("entry failure polled"))
+            .unwrap_err();
+        assert!(error.to_string().contains("entry error"));
+        assert_eq!(c.output, "early");
+        assert_eq!(std::mem::take(&mut c.logs).finish(), "hook\n");
+        assert_eq!(c.value("polls")?, 0);
+        c.invoke("arm", vec![])?;
+        Ok(())
+    })
+    .unwrap();
+    p.with_runtime(true, |c| {
+        c.output.push_str("prior");
+        assert!(c
+            .render(2, 10)
+            .unwrap_err()
+            .to_string()
+            .contains("entry error"));
+        assert_eq!(c.output, "priorearly");
+        assert_eq!(std::mem::take(&mut c.logs).finish(), "hook\n");
+        Ok(())
+    })
+    .unwrap();
+    p.with_runtime(true, |c| {
+        c.output.push_str("stale");
+        assert!(c
+            .render(2, 10)
+            .unwrap_err()
+            .to_string()
+            .contains("render body"));
+        assert!(c.output.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    p.with_runtime(true, |c| {
+        let (reply, _) = c.evaluate(r#"(error "eval body")"#, |g, e| g.acting(e).repl_poll())?;
+        assert!(reply["error"].as_str().unwrap().contains("eval body"));
+        assert_eq!(c.value("polls")?, 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn actor_call_stationary_cancellation() {
+    let before = runtime_count();
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert!(SteelPlugin::new("", Path::new("test.scm"), env(), cancel).is_err());
+    let mut p = plugin(r#"(define (unload) (yinz-command "GetPluginIds"))"#);
+    p.client_cancel.store(true, Ordering::Release);
+    p.dispose_with_cleanup(true);
+    assert!(p.disposed && p.replies.is_none());
+    assert!(p.env().issued_actors.is_empty());
+    assert_eq!(runtime_count(), before);
+}
+
+#[test]
+fn actor_call_repl_reply_budget() {
+    use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
+    let reply = json!({"values":["42"],"output":"\0\n","error":"bad"});
+    let bytes = reply.to_string().len();
+    for pipe in ["p", "a-longer-pipe-name"] {
+        // Field 9 wraps two strings with one-byte tags. Near 64 MiB,
+        // the output and enclosing message each need four varint bytes.
+        let overhead = 1 + 4 + 1 + 1 + pipe.len() + 1 + 4;
+        let padding = MAX_IPC_FRAME_LEN.checked_sub(bytes + overhead).unwrap();
+        assert_eq!(bytes + padding + overhead, 64 * 1024 * 1024);
+        assert!(bytes + padding + 1 + overhead > MAX_IPC_FRAME_LEN);
+        assert_eq!(
+            repl::encode_bounded(pipe, &reply, bytes).unwrap(),
+            reply.to_string()
+        );
+        let fallback = repl::encode_bounded(pipe, &reply, bytes - 1).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&fallback).unwrap()["error"],
+            "REPL reply exceeds the 64 MiB IPC limit"
+        );
+    }
+}

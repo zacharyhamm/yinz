@@ -101,33 +101,54 @@ impl Transport {
         frame: &[u8],
         deadline: Instant,
     ) -> Result<()> {
-        let mut remaining = frame;
-        while !remaining.is_empty() {
-            #[cfg(test)]
-            if let Some(probe) = io.probe {
-                probe.send_check(deadline);
-            }
-            self.check_alive(io, deadline)?;
-            let written = self.input.write(remaining);
-            #[cfg(test)]
-            if let Some(probe) = io.probe {
-                probe.write(remaining, &written);
-            }
-            match written {
-                Ok(0) => bail!("Steel worker closed input"),
-                Ok(count) => remaining = &remaining[count..],
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.poll(io, deadline, true)?
-                },
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Err(error) => return Err(error).context("write Steel worker request"),
-            }
-            io.drain_errors(
-                &mut self.errors,
+        self.send_parts(io, &[], frame, deadline)
+    }
+
+    pub(super) fn send_acting(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        prelude: &[u8; 25],
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        self.send_parts(io, prelude, frame, deadline)
+    }
+
+    fn send_parts(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        prelude: &[u8],
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        for mut remaining in [prelude, frame] {
+            while !remaining.is_empty() {
                 #[cfg(test)]
-                &mut self.output,
-                Drain::Live,
-            )?;
+                if let Some(probe) = io.probe {
+                    probe.send_check(deadline);
+                }
+                self.check_alive(io, deadline)?;
+                let written = self.input.write(remaining);
+                #[cfg(test)]
+                if let Some(probe) = io.probe {
+                    probe.write(remaining, &written);
+                }
+                match written {
+                    Ok(0) => bail!("Steel worker closed input"),
+                    Ok(count) => remaining = &remaining[count..],
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        self.poll(io, deadline, true)?
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                    Err(error) => return Err(error).context("write Steel worker request"),
+                }
+                io.drain_errors(
+                    &mut self.errors,
+                    #[cfg(test)]
+                    &mut self.output,
+                    Drain::Live,
+                )?;
+            }
         }
         Ok(())
     }

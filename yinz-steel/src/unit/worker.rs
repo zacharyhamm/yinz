@@ -3104,3 +3104,129 @@ fn describe_names_interruption_reaps_worker() {
         Some(libc::ECHILD)
     );
 }
+
+#[test]
+fn actor_call_stationary_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let entry = root.join("main.scm");
+    let source = r#"(require "./constant.scm") answer"#;
+    std::fs::write(&entry, source).unwrap();
+    std::fs::write(
+        root.join("constant.scm"),
+        "(provide answer) (define answer 42)",
+    )
+    .unwrap();
+    let mut w = WorkerRuntime::new(&binary(), |_, _, _| panic!("unexpected callback")).unwrap();
+    let pid = w.process_id();
+    assert_eq!(
+        w.eval_with_source_root(source, Some(&entry), file_params(entry.clone()))
+            .unwrap()
+            .result
+            .unwrap()
+            .last()
+            .unwrap(),
+        "42"
+    );
+    assert_eq!(quiet(w.value("answer").unwrap()), 42);
+    assert!(w
+        .eval("(error \"ordinary failure\")")
+        .unwrap()
+        .result
+        .is_err());
+    assert_eq!(quiet(w.eval("answer").unwrap()), ["42"]);
+    assert_eq!(w.process_id(), pid);
+}
+
+#[test]
+fn actor_call_pre_hook_actor() {
+    use super::{Actor, Entry};
+    let a = Actor {
+        id: 2,
+        generation: Some(uuid::Uuid::from_bytes([1; 16]).to_string()),
+    };
+    let b = Actor {
+        id: 2,
+        generation: Some(uuid::Uuid::from_bytes([2; 16]).to_string()),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut w = WorkerRuntime::new(&binary(), move |actor, _, cmd| {
+        tx.send((actor.unwrap(), cmd)).unwrap();
+        Ok(json!(null))
+    })
+    .unwrap();
+    quiet(
+        w.acting(Entry::Enter(a.clone()))
+            .eval(
+                r#"
+        (define previous %async-actor)
+        (define original yinz-async-enter)
+        (define gate #f)
+        (define fail #f)
+        (define runs 0)
+        (define (wrapper actor)
+          (set! yinz-async-enter original)
+          (yinz-command "before")
+          (set! gate (yinz-deferred))
+          (yinz-then gate (lambda (_) (yinz-command "resumed")))
+          (when fail (error "before delegation"))
+          (original previous))
+        (set! yinz-async-enter wrapper)"#,
+            )
+            .unwrap(),
+    );
+    let body = r#"(begin (set! runs (+ runs 1)) (yinz-command "body") %async-client)"#;
+    assert_eq!(
+        quiet(w.acting(Entry::Enter(b.clone())).eval(body).unwrap()),
+        ["2"]
+    );
+    assert_eq!(
+        quiet(w.value("%async-actor").unwrap()),
+        b.clone().into_sdk()
+    );
+    quiet(w.acting(Entry::Enter(a.clone())).eval(r#"(begin (yinz-resolve! gate #t) (yinz-async-poll) (yinz-command "after") (set! fail #t) (set! yinz-async-enter wrapper))"#).unwrap());
+    let out = w.acting(Entry::Enter(b.clone())).eval(body).unwrap();
+    assert!(out.entry_failed);
+    assert!(out
+        .result
+        .unwrap_err()
+        .to_string()
+        .contains("before delegation"));
+    assert_eq!(quiet(w.value("runs").unwrap()), 1);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            (b.clone(), json!("before")),
+            (b.clone(), json!("body")),
+            (b.clone(), json!("resumed")),
+            (a, json!("after")),
+            (b, json!("before"))
+        ]
+    );
+}
+
+#[test]
+fn actor_call_eval_poll() {
+    use super::{Actor, Entry};
+    let actor = Actor {
+        id: u32::MAX,
+        generation: None,
+    };
+    let mut w = WorkerRuntime::new(&binary(), |_, _, _| panic!()).unwrap();
+    quiet(
+        w.eval(
+            r#"(define saved yinz-async-enter)
+      (set! yinz-async-enter (lambda (a) (display "entry") (yinz-log "e") (saved a)))"#,
+        )
+        .unwrap(),
+    );
+    let mut g = w.group();
+    let out = g
+        .acting(Entry::Enter(actor.clone()))
+        .eval(r#"(display "eval") (yinz-log "v") %async-client"#)
+        .unwrap();
+    assert_eq!(out.output, "entryeval");
+    assert_eq!(out.logs, "e\nv\n");
+    assert_eq!(out.result.unwrap(), ["4294967295"]);
+    quiet(g.acting(Entry::Restore(actor)).repl_poll().unwrap());
+}
