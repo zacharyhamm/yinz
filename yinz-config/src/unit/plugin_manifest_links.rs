@@ -1,7 +1,10 @@
 //! Invocation-local evidence for the linked public path. Independent probes
 //! use libc directly, outside the validator's payment and dispatch hooks.
 use super::super::{
-    paths::{native, validation::Native},
+    paths::{
+        native,
+        validation::{copy_name_fixture, Native},
+    },
     validate_manifest_path, LinkComparison, ManifestOriginalRoute, ManifestPathOrigin as Origin,
     ManifestPathValidation,
 };
@@ -53,6 +56,7 @@ struct Bill {
     raw: Option<ResultAt>,
     delivered: Option<ResultAt>,
     compared: bool,
+    copied: Option<usize>,
     boundary: bool,
     owners: usize,
 }
@@ -79,6 +83,9 @@ impl Bill {
     // helper, remaining counter or reported total participates in this sum.
     fn units(&self) -> usize {
         let s = &self.site;
+        if let Some(len) = self.copied {
+            return len.div_ceil(64);
+        }
         if let Some(r) = &self.request {
             return match &r.call {
                 CallRecord::OpenAt(..) => 2,
@@ -174,7 +181,7 @@ impl Log {
         let whole = |n: &CStr| assert_eq!((r.fd, n), (self.base, self.path.as_c_str()));
         let single = |n: &CStr| {
             assert!(self.names.contains(n.to_bytes()), "unexpected {n:?} at {s}");
-            assert_eq!(Some(n), s.name.as_deref());
+            assert_eq!(Some(n), self.bills.last().unwrap().site.name.as_deref());
         };
         match r.call {
             Call::StatAt { name, flags: 0 } => whole(name),
@@ -233,8 +240,19 @@ impl Log {
 pub(in super::super) fn payment(s: &Site, cost: usize, paid: bool) {
     with(|l| {
         assert!(l.bills.last().is_none_or(|b| b.paid));
+        let mut site = s.clone();
+        if matches!(s.side, Original | Rooted)
+            && !matches!(s.operation, Op::TargetComponent | Op::Resume)
+            && let Some(position) = &s.original
+            && matches!(position.component.origin(), Origin::Link(_))
+        {
+            // Only the recorder and a final public refusal need an owned
+            // diagnostic. Working sites must still share the component.
+            assert!(s.name.is_none());
+            site.name = Some(position.component.as_c_str().to_owned());
+        }
         l.bills.push(Bill {
-            site: s.clone(),
+            site,
             cost,
             paid,
             request: None,
@@ -243,9 +261,21 @@ pub(in super::super) fn payment(s: &Site, cost: usize, paid: bool) {
             raw: None,
             delivered: None,
             compared: false,
+            copied: None,
             boundary: false,
             owners: l.live.len(),
         });
+    });
+}
+pub(in super::super) fn copied_name(name: &CStr) {
+    with(|l| {
+        let b = l.last();
+        assert!(matches!(
+            b.site.operation,
+            Op::CopyEndpointName | Op::CopyScopedName
+        ));
+        assert_eq!(b.site.name.as_deref(), Some(name));
+        assert!(b.copied.replace(name.to_bytes().len()).is_none());
     });
 }
 pub(in super::super) fn comparison(s: &Site) {
@@ -566,6 +596,7 @@ impl Sample<'_> {
                 (&b.request, b.native, b.cost, b.owners, b.parent)
             );
             assert_eq!(a.raw, b.raw);
+            assert_eq!(a.copied, b.copied);
         }
     }
     fn verify(&self, f: &Fixture<'_>, route: &ManifestOriginalRoute, confirmed: bool) {
@@ -746,6 +777,18 @@ impl Sample<'_> {
             assert_eq!(self.calls(stage, Original, Op::LinkRecheck).len(), count);
             if confirmed {
                 let p = self.proof();
+                for b in self.bills.iter().filter(|b| {
+                    b.site.stage == stage && b.site.side == Rooted && !b.site.recovered_prefix
+                }) {
+                    if let Some(pos) = &b.site.original {
+                        let component = match route.steps.get(pos.index) {
+                            Some(Step::Forward { name, .. }) => name,
+                            None if pos.index == route.steps.len() => &route.terminal,
+                            _ => panic!("{b:?}"),
+                        };
+                        assert!(std::ptr::eq(pos.component.as_c_str(), component.as_c_str()));
+                    }
+                }
                 assert!(p.joins.iter().any(|j| j.stage == stage
                     && j.kind == Join::RootArrival
                     && j.observed == p.root));
@@ -874,7 +917,7 @@ impl<'a> Fixture<'a> {
         }
         for b in l.bills.iter().filter(|b| b.paid) {
             assert_eq!(b.cost, b.units(), "{b:?}");
-            if b.request.is_none() && !b.compared {
+            if b.request.is_none() && !b.compared && b.copied.is_none() {
                 assert!(
                     matches!(
                         b.site.operation,
@@ -895,7 +938,7 @@ impl<'a> Fixture<'a> {
             peak: l.peak,
         };
         if let Some(b) = sample.bills.last().filter(|b| !b.paid) {
-            assert!(b.request.is_none() && !b.compared);
+            assert!(b.request.is_none() && !b.compared && b.copied.is_none());
             let Verdict::Insufficient(d) = &sample.value.outcome else {
                 panic!("{}", sample.value)
             };
@@ -1060,6 +1103,9 @@ pub(super) fn full(bounds: bool) {
             tail.as_bytes(),
         );
         assert_eq!(route.terminal.declaration_range(), 11..15);
+        // Neither the declaration edge nor the shared target terminal
+        // needs an additional paid spelling.
+        assert!(s.bills.iter().all(|b| b.copied.is_none()));
         assert_eq!(s.peak, if cfg!(target_os = "linux") { 2 } else { 1 });
         for stage in [Initial, Closing] {
             let i = s.index(|b| b.at(stage, Original, Op::LinkRead));
@@ -1366,6 +1412,44 @@ fn jump(conflict: bool, bounds: bool) {
         |edges: &[ManifestDirectoryEdge]| edges.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&p.recovered), [cstr("team"), cstr("nested")]);
     assert_eq!(names(&p.endpoint), [cstr("team"), cstr("bin")]);
+    // The stationary target supplies one endpoint edge in Initial and a
+    // scoped attempt in each pass. The terminal shares its spelling.
+    let edge = b"bin";
+    let units = edge.chunks(64).count();
+    let copies: Vec<_> = s
+        .bills
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.copied.is_some())
+        .collect();
+    assert_eq!(copies.len(), 3);
+    for ((index, b), (stage, op)) in copies.into_iter().zip([
+        (Initial, Op::CopyEndpointName),
+        (Initial, Op::CopyScopedName),
+        (Closing, Op::CopyScopedName),
+    ]) {
+        assert!(b.at(stage, Rooted, op));
+        assert_eq!((b.site.position, b.site.from), (1, Some(from)));
+        assert_eq!(b.site.original.as_ref().unwrap().index, 2);
+        assert_eq!(b.site.name.as_deref(), Some(c"bin"));
+        assert_eq!((b.copied, b.cost), (Some(edge.len()), units));
+        if op == Op::CopyScopedName {
+            assert_eq!(s.bills[index + 1].native, Some(NativeOperation::ScopedOpen));
+        }
+        if bounds {
+            let before = s.cost(index);
+            let short = f.run(before + units - 1, None, None);
+            short.prefix(&s, index);
+            assert_eq!(short.bills.len(), index + 1);
+            assert!(!short.bills[index].paid);
+            check_site(short.diagnostic(), &b.site);
+            let fit = f.run(before + units, None, None);
+            fit.prefix(&s, index + 1);
+            assert_eq!(fit.bills.len(), index + 2);
+            check_site(fit.diagnostic(), &s.bills[index + 1].site);
+            eprintln!("jump {stage:?} {op:?} at {before} + {units} restored");
+        }
+    }
     let i = s.index(|b| b.site.operation == Op::EntryNamedStat);
     let bill = &s.bills[i];
     let hit = &bill.site;
@@ -2271,6 +2355,14 @@ pub(super) fn errors() {
 }
 
 pub(super) fn bounds() {
+    // Exercise the actual copy debit across block boundaries in memory.
+    // The native jump control below uses a three-byte edge.
+    for (length, price) in [(64, 1), (65, 2), (128, 2), (129, 3)] {
+        let name = cstr(vec![b'a'; length]);
+        let short = copy_name_fixture(&name, price - 1).unwrap_err();
+        assert_eq!((short.reason, short.errno), (Stop::Exhausted, None));
+        assert_eq!(copy_name_fixture(&name, price).unwrap(), name);
+    }
     other_routes(true, true);
     full(true);
     jump(true, true);
@@ -2352,6 +2444,9 @@ pub(super) fn completed(case: &str, output: &str) {
             assert_eq!(output.matches("single Closing").count(), 3);
             require("jump single inode edit");
             if case == "ordinary_link_bounds" {
+                require("jump Initial CopyEndpointName");
+                require("jump Initial CopyScopedName");
+                require("jump Closing CopyScopedName");
                 require("13 links with nested suffixes");
                 #[cfg(target_os = "linux")]
                 require("real limit stopped");

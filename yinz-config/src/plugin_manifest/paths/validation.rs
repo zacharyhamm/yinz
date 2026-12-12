@@ -36,6 +36,8 @@ pub enum ValidationOperation {
     TargetComponent,
     Resume,
     Replay,
+    CopyEndpointName,
+    CopyScopedName,
     BaseHeldStat,
     RootHeldStat,
     ForwardNamedStat,
@@ -375,6 +377,27 @@ impl Site {
         }
     }
 
+    // Keep the shared component on working sites, including clones made
+    // for comparisons and recoverable errors. PushTarget reserves a single
+    // diagnostic spelling, needed only if the failure leaves the validator.
+    fn expanded_name(&self) -> Option<&CStr> {
+        let component = &self.original.as_ref()?.component;
+        matches!(component.origin(), ManifestPathOrigin::Link(_)).then(|| component.as_c_str())
+    }
+
+    fn set_component(&mut self, position: OriginalPosition) {
+        self.name = (position.component.origin() == ManifestPathOrigin::Declaration)
+            .then(|| position.component.as_c_str().to_owned());
+        self.original = Some(position);
+    }
+
+    fn finish_name(&mut self) {
+        // TargetComponent and Resume identify the supplying link only.
+        if self.name.is_none() && !matches!(self.operation, Op::TargetComponent | Op::Resume) {
+            self.name = self.expanded_name().map(CStr::to_owned);
+        }
+    }
+
     fn stop(&self, reason: Reason) -> Box<Self> {
         Box::new(Self {
             reason,
@@ -619,11 +642,28 @@ impl<'a> Proof<'a> {
         self.open_fd(site, fd, call).map(Owner::new)
     }
 
+    // Both public proof records own a CString. Pay before copying even
+    // for an edge later popped by .. or a scoped attempt that fails.
+    fn copy_expanded_name(&mut self, site: &Site, name: &CStr) -> ProofResult<CString> {
+        self.charge(site, name.to_bytes().len().div_ceil(64))?;
+        let owned = name.to_owned();
+        #[cfg(test)]
+        links::copied_name(&owned);
+        Ok(owned)
+    }
+
     fn open_fd(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<OwnedFd> {
         if site.side == Rooted
             && site.operation == Op::ForwardSearchOpen
             && let Call::OpenAt { name, .. } = call
         {
+            let attempt_name = if let Some(expanded) = site.expanded_name() {
+                let mut copy = site.clone();
+                copy.operation = Op::CopyScopedName;
+                Some(self.copy_expanded_name(&copy, expanded)?)
+            } else {
+                None
+            };
             let scoped = self.request(
                 site,
                 Request {
@@ -637,7 +677,7 @@ impl<'a> Proof<'a> {
                     stage: site.stage,
                     recovered_prefix: site.recovered_prefix,
                     position: site.position,
-                    name: name.to_owned(),
+                    name: attempt_name.unwrap_or_else(|| name.to_owned()),
                     errno: scoped.as_ref().err().and_then(|e| e.errno),
                 });
             }
@@ -834,6 +874,17 @@ impl Stream<'_> {
     }
 }
 #[cfg(test)]
+pub(in super::super) fn copy_name_fixture(name: &CStr, remaining: usize) -> ProofResult<CString> {
+    Proof {
+        remaining,
+        observations: &Native,
+        joins: Vec::new(),
+        scoped: Vec::new(),
+    }
+    .copy_expanded_name(&Site::new(Initial, Rooted, Op::CopyEndpointName, 0), name)
+}
+
+#[cfg(test)]
 pub(in super::super) fn read_fixture(
     parent: BorrowedFd<'_>,
     remaining: usize,
@@ -990,8 +1041,7 @@ impl Originals {
                         // hop's predecessor, even if the next open would fail.
                         let mut overlap =
                             Site::new(Initial, Original, Op::ParentHeldStat, hop.index);
-                        overlap.name = Some(c"..".to_owned());
-                        overlap.original = Some(hop.clone());
+                        overlap.set_component(hop.clone());
                         overlap.related = Some(position.clone());
                         overlap.from = Some(reply);
                         proof.join(overlap, ManifestJoinKind::OriginalParent, from, *parent)?;
@@ -1307,8 +1357,7 @@ impl Proof<'_> {
                 name.origin = ManifestPathOrigin::Link(position.index);
                 name.declaration = position.component.declaration_range();
             }
-            site.name = Some(name.as_c_str().to_owned());
-            site.original = Some(OriginalPosition {
+            site.set_component(OriginalPosition {
                 index: steps.len(),
                 component: name.clone(),
             });
@@ -1365,7 +1414,7 @@ impl Proof<'_> {
                     site.operation = Op::PushTarget;
                     site.observed_target = Some(target.clone());
                     // One push plus a linear scan, CString validation and
-                    // copy, shared component storage and diagnostic spelling.
+                    // copy, shared component storage and one final diagnostic.
                     // Closing also compares each component with Initial.
                     let blocks = target.as_bytes().len().div_ceil(64);
                     self.charge(&site, 1 + blocks * (5 + usize::from(replay.is_some())))?;
@@ -1647,7 +1696,11 @@ impl Proof<'_> {
 impl Proof<'_> {
     // Derive only the endpoint suffix. The full chronology and recovered
     // prefix remain independent evidence even after a parent pops an edge.
-    fn endpoint(&mut self, route: &mut ManifestPathProof) -> ProofResult<Option<usize>> {
+    fn endpoint(
+        &mut self,
+        route: &mut ManifestPathProof,
+        stage: ValidationStage,
+    ) -> ProofResult<Option<usize>> {
         route.endpoint.clone_from(&route.recovered);
         for (index, step) in route
             .original
@@ -1660,15 +1713,25 @@ impl Proof<'_> {
                 Step::Link { .. } => {},
                 Step::Forward {
                     name, from, held, ..
-                } => route.endpoint.push(ManifestDirectoryEdge {
-                    name: name.as_c_str().to_owned(),
-                    parent: *from,
-                    child: *held,
-                    original: Some(OriginalPosition {
+                } => {
+                    let mut site =
+                        Site::new(stage, Rooted, Op::CopyEndpointName, route.endpoint.len());
+                    site.from = Some(*from);
+                    site.set_component(OriginalPosition {
                         index,
                         component: name.clone(),
-                    }),
-                }),
+                    });
+                    let spelling = match site.name.take() {
+                        Some(declared) => declared,
+                        None => self.copy_expanded_name(&site, name.as_c_str())?,
+                    };
+                    route.endpoint.push(ManifestDirectoryEdge {
+                        name: spelling,
+                        parent: *from,
+                        child: *held,
+                        original: site.original,
+                    });
+                },
                 Step::Parent { name, from, to } => {
                     if from.object() == to.object() {
                         // record() already corroborated both held observations.
@@ -1712,8 +1775,11 @@ impl Proof<'_> {
         for (index, edge) in edges.iter().enumerate() {
             let mut site = Site::new(stage, Rooted, Op::ForwardNamedStat, index);
             site.recovered_prefix = prefix;
-            site.original = edge.original.clone();
-            site.name = Some(edge.name.clone());
+            if let Some(original) = &edge.original {
+                site.set_component(original.clone());
+            } else {
+                site.name = Some(edge.name.clone());
+            }
             site.expected = Some(edge.child);
             site.named = Some(edge.child);
             site.from = Some(parent);
@@ -1746,11 +1812,10 @@ impl Proof<'_> {
         }
         let kind = ManifestJoinKind::TerminalParent;
         let mut site = Site::new(stage, Rooted, Op::Join(kind), edges.len());
-        site.original = Some(OriginalPosition {
+        site.set_component(OriginalPosition {
             index: route.original.steps.len(),
             component: route.original.terminal.clone(),
         });
-        site.name = Some(route.original.terminal.as_c_str().to_owned());
         site.from = Some(parent);
         self.join(site.clone(), kind, route.original.terminal_parent, parent)?;
         site.operation = Op::TerminalNamedStat;
@@ -1846,7 +1911,7 @@ impl Proof<'_> {
         let mut departure = None;
         if !self_parent {
             self.root_join(&route, Initial, held)?;
-            departure = self.endpoint(&mut route)?;
+            departure = self.endpoint(&mut route, Initial)?;
             if departure.is_none() {
                 self.rooted(root, &route, Initial)?;
             }
@@ -1876,7 +1941,7 @@ impl Proof<'_> {
                     // Recompute from the actual Closing movements. The public
                     // Outside witness retains the Initial chronology.
                     let initial = std::mem::replace(&mut route.original, repeated);
-                    if self.endpoint(&mut route)? != Some(index) {
+                    if self.endpoint(&mut route, Closing)? != Some(index) {
                         return Err(closing.stop(Reason::Changed));
                     }
                     route.original = initial;
@@ -1955,6 +2020,7 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
             proof
                 .validate(base, root, &path, &mut initial_selection)
                 .unwrap_or_else(|mut error| {
+                    error.finish_name();
                     error.scoped = proof.scoped;
                     match error.reason {
                         Reason::Native
