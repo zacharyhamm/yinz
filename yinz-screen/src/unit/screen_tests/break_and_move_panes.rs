@@ -1540,7 +1540,7 @@ pub fn send_cli_new_pane_in_place_with_close_replaced_pane() {
         .lock()
         .iter()
         .find(|instruction| matches!(instruction, PtyInstruction::SpawnInPlaceTerminal(..)))
-        .cloned();
+        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", spawn_in_place_instruction));
 }
@@ -1590,7 +1590,7 @@ pub fn send_cli_edit_in_place_with_close_replaced_pane() {
         .lock()
         .iter()
         .find(|instruction| matches!(instruction, PtyInstruction::SpawnInPlaceTerminal(..)))
-        .cloned();
+        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", spawn_in_place_instruction));
 }
@@ -1633,7 +1633,7 @@ pub fn send_cli_launch_or_focus_plugin_in_place_with_close_replaced_pane() {
         .lock()
         .iter()
         .find(|instruction| matches!(instruction, PtyInstruction::FillPluginCwd(..)))
-        .cloned();
+        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", fill_plugin_cwd_instruction));
 }

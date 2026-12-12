@@ -35,13 +35,23 @@ impl Shutdown {
 
 /// Sends messages on an [MPSC](std::sync::mpsc) channel, along with an [`ErrorContext`],
 /// blocking when the underlying channel is full.
-#[derive(Clone)]
 pub struct SenderWithContext<T> {
     sender: Sender<(T, ErrorContext)>,
     shutdown: Shutdown,
 }
 
-impl<T: Clone> SenderWithContext<T> {
+// Written out because `#[derive(Clone)]` would require `T: Clone`: cloning a sender never
+// clones a message.
+impl<T> Clone for SenderWithContext<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+}
+
+impl<T> SenderWithContext<T> {
     pub fn new(sender: Sender<(T, ErrorContext)>) -> Self {
         Shutdown::default().sender(sender)
     }

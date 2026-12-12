@@ -1824,17 +1824,13 @@ pub fn new_pane_plugin_command() {
     )]));
     pty_thread.join().unwrap();
     teardown();
-    let new_pane_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_pane_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     assert_snapshot!(format!("{:#?}", new_pane_event));
 }
 

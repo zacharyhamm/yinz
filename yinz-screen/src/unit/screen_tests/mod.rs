@@ -1145,6 +1145,37 @@ impl MockScreen {
     }
 }
 
+/// What a mock thread keeps of an instruction it receives. Like the clone it used to keep, the
+/// record carries no completion channel, so the waiter on the original hears it is done.
+trait Logged {
+    fn logged(self) -> Self;
+}
+
+impl Logged for PluginInstruction {
+    fn logged(self) -> Self {
+        self.clone()
+    }
+}
+
+impl Logged for PtyWriteInstruction {
+    fn logged(self) -> Self {
+        self.clone()
+    }
+}
+
+impl Logged for ServerInstruction {
+    fn logged(self) -> Self {
+        self.clone()
+    }
+}
+
+impl Logged for PtyInstruction {
+    fn logged(mut self) -> Self {
+        self.release_completion();
+        self
+    }
+}
+
 macro_rules! log_actions_in_thread {
     ( $arc_mutex_log:expr_2021, $exit_event:path, $receiver:expr_2021 ) => {
         std::thread::Builder::new()
@@ -1157,11 +1188,11 @@ macro_rules! log_actions_in_thread {
                         .expect("failed to receive event on channel");
                     match event {
                         $exit_event => {
-                            log.lock().push(event.clone());
+                            log.lock().push(Logged::logged(event));
                             break;
                         },
                         _ => {
-                            log.lock().push(event.clone());
+                            log.lock().push(Logged::logged(event));
                         },
                     }
                 }

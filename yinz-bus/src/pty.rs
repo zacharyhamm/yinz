@@ -6,7 +6,6 @@ use crate::{
     session_layout_metadata::SessionLayoutMetadata,
     ClientId, PaneId,
 };
-use std::sync::Arc;
 use std::time::Instant;
 use std::{collections::HashMap, path::PathBuf};
 use yinz_types::internal_ids::ProcessId;
@@ -220,35 +219,6 @@ impl std::fmt::Debug for SpawnedRerun {
     }
 }
 
-#[doc(hidden)]
-pub struct OneShot<T>(Arc<std::sync::Mutex<Option<T>>>);
-
-impl<T> OneShot<T> {
-    pub fn new(value: T) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(value))))
-    }
-
-    pub fn take(self) -> Result<T> {
-        self.0
-            .lock()
-            .to_anyhow()?
-            .take()
-            .context("pty worker result was already consumed")
-    }
-}
-
-impl<T> Clone for OneShot<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<T> std::fmt::Debug for OneShot<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OneShot(..)")
-    }
-}
-
 /// A re-run of a command in an existing pane, while its remote spawn is off
 /// the pty thread. Everything the completion needs was captured before the
 /// worker started, so the pty thread never has to read pane state that may
@@ -275,17 +245,16 @@ pub struct PendingTerminalSpawn {
     pub terminal_action: TerminalAction,
 }
 
-/// What a spawn worker hands back: the job, plus its result in a `OneShot` so
-/// a non-`Clone` reader can ride a `PtyInstruction`.
+/// What a spawn worker hands back: the job, plus its result by value.
 #[doc(hidden)]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum PendingSpawn {
-    Terminal(PendingTerminalSpawn, OneShot<Result<SpawnedTerminal>>),
-    Rerun(Box<PendingRerun>, OneShot<Result<SpawnedRerun>>),
+    Terminal(PendingTerminalSpawn, Result<SpawnedTerminal>),
+    Rerun(Box<PendingRerun>, Result<SpawnedRerun>),
 }
 
 /// Instructions related to PTYs (pseudoterminals).
-#[derive(Clone, Debug, strum_macros::IntoStaticStr)]
+#[derive(Debug, strum_macros::IntoStaticStr)]
 pub enum PtyInstruction {
     ManagedTerminalPlaced {
         terminal_id: TerminalId,
@@ -571,4 +540,109 @@ pub enum PtyInstruction {
     UpdateAndReportCwds,
     NotifyCwdFromOsc7(TerminalId, PathBuf),
     Exit,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl PtyInstruction {
+    /// Report this instruction's completion now, as a test's mock pty thread does when it
+    /// records the instruction: each completion handle is replaced by a copy without the
+    /// original's channel, and dropping the original tells its waiter the action is done. The
+    /// derived `Clone` this enum no longer has did the same when a mock logged a clone.
+    pub fn release_completion(&mut self) {
+        match self {
+            Self::StartAgentReservation { completion, .. } => *completion = completion.clone(),
+            Self::SpawnTerminal(_, _, _, _, _, completion, _)
+            | Self::OpenInPlaceEditor(_, _, _, completion)
+            | Self::NewTab(_, _, _, _, _, _, _, _, _, _, completion)
+            | Self::OverrideLayout(_, _, _, _, _, _, _, completion)
+            | Self::ClosePane(_, completion)
+            | Self::ReRunCommandInPane(_, _, completion)
+            | Self::DropToShellInPane {
+                completion_tx: completion,
+                ..
+            }
+            | Self::SpawnInPlaceTerminal(_, _, _, _, completion)
+            | Self::DumpLayout(_, _, completion)
+            | Self::SaveSessionToDisk {
+                completion_tx: completion,
+                ..
+            }
+            | Self::FillPluginCwd(_, _, _, _, _, _, _, _, _, _, _, _, _, completion, _)
+            | Self::ReloadPlugin {
+                completion_tx: completion,
+                ..
+            }
+            | Self::ListClientsMetadata(_, _, completion) => *completion = completion.clone(),
+            _ => {},
+        }
+    }
+
+    /// A copy of a logged request for a test snapshot, built field by field because
+    /// `PtyInstruction` is not `Clone`. A completion is copied as `NotificationEnd::clone`
+    /// copies one, without the original's channel, which is what those snapshots record. Only
+    /// the requests tests snapshot are covered; any other instruction gives `None`.
+    pub fn snapshot_copy(&self) -> Option<Self> {
+        match self {
+            Self::SpawnTerminal(
+                action,
+                name,
+                placement,
+                suppressed,
+                target,
+                completion,
+                blocking,
+            ) => Some(Self::SpawnTerminal(
+                action.clone(),
+                name.clone(),
+                placement.clone(),
+                *suppressed,
+                *target,
+                completion.clone(),
+                *blocking,
+            )),
+            Self::SpawnInPlaceTerminal(action, name, replaced, target, completion) => {
+                Some(Self::SpawnInPlaceTerminal(
+                    action.clone(),
+                    name.clone(),
+                    *replaced,
+                    *target,
+                    completion.clone(),
+                ))
+            },
+            Self::FillPluginCwd(
+                should_float,
+                in_place,
+                close_replaced_pane,
+                title,
+                run,
+                tab_id,
+                pane_to_replace,
+                client_id,
+                size,
+                skip_cache,
+                cwd,
+                should_focus,
+                coordinates,
+                completion,
+                overlay,
+            ) => Some(Self::FillPluginCwd(
+                *should_float,
+                *in_place,
+                *close_replaced_pane,
+                title.clone(),
+                run.clone(),
+                *tab_id,
+                *pane_to_replace,
+                *client_id,
+                *size,
+                *skip_cache,
+                cwd.clone(),
+                *should_focus,
+                coordinates.clone(),
+                completion.clone(),
+                overlay.clone(),
+            )),
+            _ => None,
+        }
+    }
 }

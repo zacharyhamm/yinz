@@ -449,10 +449,7 @@ fn run_spawn_job(
                 quit_cb,
             );
             let started = vec![pending.terminal_id];
-            (
-                PendingSpawn::Terminal(pending, OneShot::new(spawned)),
-                started,
-            )
+            (PendingSpawn::Terminal(pending, spawned), started)
         },
         SpawnJob::Rerun(pending) => {
             let spawned = match pending.pane_id {
@@ -498,7 +495,7 @@ fn run_spawn_job(
                 (Ok(_), PaneId::Terminal(terminal_id)) => vec![terminal_id],
                 _ => vec![],
             };
-            (PendingSpawn::Rerun(pending, OneShot::new(spawned)), started)
+            (PendingSpawn::Rerun(pending, spawned), started)
         },
     }
 }
@@ -1059,10 +1056,9 @@ impl Pty {
     fn handle_terminal_spawned(
         &mut self,
         pending: PendingTerminalSpawn,
-        spawned: OneShot<Result<SpawnedTerminal>>,
+        spawned: Result<SpawnedTerminal>,
     ) -> Result<()> {
         let terminal_id = pending.terminal_id;
-        let spawned = spawned.take()?;
         if let Some(gate) = self.bus.senders.launches.gate(terminal_id) {
             if spawned.as_ref().err().is_some_and(|error| {
                 matches!(
@@ -1258,14 +1254,14 @@ impl Pty {
     pub(crate) fn handle_rerun_spawned(
         &mut self,
         pending: PendingRerun,
-        spawned: OneShot<Result<SpawnedRerun>>,
+        spawned: Result<SpawnedRerun>,
     ) -> Result<()> {
         let PaneId::Terminal(terminal_id) = pending.pane_id else {
             return Ok(());
         };
         let current = self.reruns.get(&terminal_id).map(|state| state.generation);
         if current != Some(pending.generation) {
-            match spawned.take().and_then(|spawned| spawned) {
+            match spawned {
                 Ok(_) => self
                     .bus
                     .os_input
@@ -1292,7 +1288,6 @@ impl Pty {
             .remove(&terminal_id)
             .map(|state| state.queued)
             .unwrap_or_default();
-        let spawned = spawned.take()?;
         if spawned.is_err() {
             self.cancel_failed_startup_writes(
                 terminal_id,

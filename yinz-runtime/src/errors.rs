@@ -110,7 +110,7 @@ mod panic_context {
         sender: Option<&SenderWithContext<T>>,
         log_file: &std::path::Path,
     ) where
-        T: ErrorInstruction + Clone,
+        T: ErrorInstruction,
     {
         use std::{process, thread};
         let thread = thread::current();

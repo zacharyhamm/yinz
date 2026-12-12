@@ -1316,7 +1316,7 @@ fn place_launches(pty: &mut Pty) {
 /// Take the one `SpawnResolved(Rerun)` a worker sent back.
 fn resolved_rerun(
     pty_rx: &channels::Receiver<(PtyInstruction, ErrorContext)>,
-) -> (PendingRerun, OneShot<Result<SpawnedRerun>>) {
+) -> (PendingRerun, Result<SpawnedRerun>) {
     let (instruction, _) = pty_rx
         .recv_timeout(std::time::Duration::from_secs(1))
         .unwrap();
@@ -1486,45 +1486,6 @@ fn a_failed_spawn_for_a_closed_pane_does_not_fail_the_pty_thread() {
     assert!(
         pty_rx.try_recv().is_err(),
         "no rerun may be started for a closed pane"
-    );
-}
-
-/// The other way a stale completion can fail: the slot it rides in is empty. `take` is
-/// fallible on its own, and its error used to travel out of the handler and through
-/// `pty_thread_main`, which takes it fatally — for a pane that is already gone.
-#[test]
-fn an_empty_spawn_slot_for_a_closed_pane_does_not_fail_the_pty_thread() {
-    let mut os_api = MockOsApi::new();
-    os_api.transport_started = Arc::new(Barrier::new(2));
-    os_api.transport_release = Arc::new(Barrier::new(2));
-    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(os_api.clone());
-    let (pty_tx, pty_rx) = channels::unbounded();
-    pty.bus.senders.to_pty = Some(SenderWithContext::new(pty_tx));
-
-    assert!(pty
-        .request_rerun(
-            PaneId::Terminal(crate::TerminalId::new(41)),
-            ssh_command(),
-            None
-        )
-        .unwrap()
-        .is_none());
-    place_launches(&mut pty);
-    os_api.transport_started.wait();
-    assert!(pty
-        .close_pane(PaneId::Terminal(crate::TerminalId::new(41)))
-        .is_ok());
-    let closed_at = os_api.cleared_terminal_ids.lock().unwrap().len();
-    os_api.transport_release.wait();
-
-    let (pending, spawned) = resolved_rerun(&pty_rx);
-    // Drain the slot behind the handler's back, the way a double delivery would.
-    assert!(spawned.clone().take().is_ok());
-    pty.handle_rerun_spawned(pending, spawned)
-        .expect("an empty slot must not reach the pty thread");
-    assert!(
-        os_api.cleared_terminal_ids.lock().unwrap()[closed_at..].is_empty(),
-        "there is no reader to tear down when the slot is empty"
     );
 }
 

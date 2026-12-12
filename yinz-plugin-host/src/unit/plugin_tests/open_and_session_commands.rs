@@ -317,17 +317,13 @@ pub fn open_file_floating_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     // we do the replace below to avoid the randomness of the temporary folder in the snapshot
     // while still testing it
     assert_snapshot!(
@@ -404,17 +400,13 @@ pub fn open_file_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     // we do the replace below to avoid the randomness of the temporary folder in the snapshot
     // while still testing it
     assert_snapshot!(
@@ -492,17 +484,13 @@ pub fn open_file_with_line_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     // we do the replace below to avoid the randomness of the temporary folder in the snapshot
     // while still testing it
     assert_snapshot!(
@@ -579,17 +567,13 @@ pub fn open_file_with_line_floating_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     // we do the replace below to avoid the randomness of the temporary folder in the snapshot
     // while still testing it
     assert_snapshot!(
@@ -666,17 +650,13 @@ pub fn open_terminal_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     assert_snapshot!(format!("{:#?}", new_tab_event));
 }
 
@@ -749,17 +729,13 @@ pub fn open_terminal_floating_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     assert_snapshot!(format!("{:#?}", new_tab_event));
 }
 
@@ -832,17 +808,13 @@ pub fn open_command_pane_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     assert_snapshot!(format!("{:#?}", new_tab_event));
 }
 
@@ -915,16 +887,12 @@ pub fn open_command_pane_floating_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     assert_snapshot!(format!("{:#?}", new_tab_event));
 }

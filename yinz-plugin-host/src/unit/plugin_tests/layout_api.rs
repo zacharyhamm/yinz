@@ -1906,7 +1906,7 @@ pub fn edit_layout_plugin_command() {
         |instructions| {
             instructions.iter().skip(checkpoint).find_map(|i| {
                 if let PtyInstruction::SpawnInPlaceTerminal(..) = i {
-                    Some(i.clone())
+                    i.snapshot_copy()
                 } else {
                     None
                 }

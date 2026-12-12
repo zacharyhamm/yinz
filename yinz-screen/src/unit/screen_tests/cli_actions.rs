@@ -1566,7 +1566,7 @@ pub fn send_cli_new_pane_action_with_command_and_cwd() {
         .lock()
         .iter()
         .find(|instruction| matches!(instruction, PtyInstruction::SpawnTerminal(..)))
-        .cloned();
+        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:?}", new_pane_instruction));
 }
@@ -2471,7 +2471,7 @@ pub fn send_cli_launch_or_focus_plugin_action() {
         .lock()
         .iter()
         .find(|instruction| matches!(instruction, PtyInstruction::FillPluginCwd(..)))
-        .cloned();
+        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", pty_fill_plugin_cwd_instruction));
 }

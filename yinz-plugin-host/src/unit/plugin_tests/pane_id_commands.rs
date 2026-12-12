@@ -223,17 +223,13 @@ pub fn open_command_pane_background_plugin_command() {
     )]));
     pty_thread.join().unwrap(); // this might take a while if the cache is cold
     teardown();
-    let new_tab_event = received_pty_instructions
-        .lock()
-        .iter()
-        .find_map(|i| {
-            if let PtyInstruction::SpawnTerminal(..) = i {
-                Some(i.clone())
-            } else {
-                None
-            }
-        })
-        .clone();
+    let new_tab_event = received_pty_instructions.lock().iter().find_map(|i| {
+        if let PtyInstruction::SpawnTerminal(..) = i {
+            i.snapshot_copy()
+        } else {
+            None
+        }
+    });
     // we do the replace below to avoid the randomness of the temporary folder in the snapshot
     // while still testing it
     assert_snapshot!(
