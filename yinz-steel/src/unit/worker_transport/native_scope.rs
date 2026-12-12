@@ -294,12 +294,12 @@ pub(in crate::worker::client) struct Pressure {
     forbid: bool,
 }
 impl Pressure {
-    fn new(worker: &WorkerRuntime, scope: &Scope, case: Case) -> Self {
+    fn new(worker: &mut WorkerRuntime, scope: &Scope, case: Case) -> Self {
         assert!(worker.probe.is_none());
         Self {
             scope: scope.clone(),
             pid: worker.process_id().try_into().unwrap(),
-            fd: worker.input.as_raw_fd(),
+            fd: worker.transport.pipes().0.as_raw_fd(),
             blocked: None,
             seen: false,
             park: case == Interrupt,
@@ -390,28 +390,27 @@ fn own(
         // Mirror terminate up to the decision, without issuing either signal.
         // Check the decisions after EOF so even an erroneous grant cannot
         // unwind into termination of the still-running refused child.
-        let mut child = runtime.process.0.lock().unwrap();
-        decisions = Some([wrong_nonce, wrong_image].map(|expected| {
-            let enrolled = enroll(&child, expected);
-            assert!(runtime
-                .process
-                .try_wait(&mut child, Cause::Terminate)
-                .unwrap()
-                .is_none());
-            assert!(wait::live(pid as i32));
-            (enrolled, guard.permit(&child))
+        decisions = Some(runtime.process.0.inspect(|child| {
+            [wrong_nonce, wrong_image].map(|expected| {
+                let enrolled = enroll(child, expected);
+                assert!(guard
+                    .observe(Cause::Terminate, libc::WNOHANG, || child.try_wait())
+                    .unwrap()
+                    .is_none());
+                assert!(wait::live(pid as i32));
+                (enrolled, guard.permit(child))
+            })
         }));
-        drop(child);
         scope.mark("refused", 10);
     } else if case == Terminal {
         // The short-cutoff child has no more receipts. Wait for pipe EOF
         // before checking its real wait status, avoiding a busy six-second loop.
         fixture::await_eof(&ack, scope.at(9));
         wait::terminal(pid as i32, 38, scope.at(9));
-        assert!(!enroll(&runtime.process.0.lock().unwrap(), identity));
+        assert!(!runtime.process.0.inspect(|child| enroll(child, identity)));
         scope.mark("refused", 10);
     } else {
-        assert!(enroll(&runtime.process.0.lock().unwrap(), identity));
+        assert!(runtime.process.0.inspect(|child| enroll(child, identity)));
         scope.mark("enrolled", 10);
     }
     // Even the final Arc<Process> drop may lock the child. Publish only a
@@ -460,6 +459,7 @@ fn own(
                 Some("Steel wait expected Drop, observed Terminate")
             );
             assert!(process.upgrade().is_none());
+            assert_eq!(guard.cleanup(Cause::Terminate).2, 2);
             scope.mark("rejection_unwound", 10);
             return;
         },
@@ -492,7 +492,7 @@ fn own(
                     ..identity
                 }
             );
-            runtime.pressure = Some(Pressure::new(&runtime, scope, case));
+            runtime.pressure = Some(Pressure::new(&mut runtime, scope, case));
             round_trip(&mut runtime, scope);
             assert!(runtime.pressure.take().unwrap().seen);
             runtime.process.terminate();
@@ -509,7 +509,7 @@ fn own(
                     Ok(Value::Null)
                 }
             });
-            runtime.pressure = Some(Pressure::new(&runtime, scope, case));
+            runtime.pressure = Some(Pressure::new(&mut runtime, scope, case));
             let error = runtime.eval("(yinz-command \"await-531\")").err().unwrap();
             check_exit(&runtime, 36 << 8, error);
             scope.mark("exit_error", 48);
@@ -523,7 +523,7 @@ fn own(
             let mut sent = 0;
             loop {
                 assert!(now() < scope.at(12) && sent < frame.len());
-                match runtime.input.write(&frame[sent..]) {
+                match runtime.transport.pipes().0.write(&frame[sent..]) {
                     Ok(n) => {
                         assert!(n > 0);
                         sent += n;
@@ -534,11 +534,12 @@ fn own(
                 }
             }
             assert!(sent > 0);
-            runtime.pressure = Some(Pressure::new(&runtime, scope, case));
+            runtime.pressure = Some(Pressure::new(&mut runtime, scope, case));
             let deadline = Instant::now()
                 + Duration::from_secs(if case == Deadline { 2 } else { 20 })
                     .min(remaining(scope.at(35)));
-            let error = runtime.send_frame(&frame[sent..], deadline).unwrap_err();
+            let (x, mut io) = runtime.split();
+            let error = x.resume(&mut io, &frame, sent, deadline).unwrap_err();
             assert!(runtime.pressure.take().unwrap().seen);
             if case == Deadline {
                 assert!(Instant::now() >= deadline);

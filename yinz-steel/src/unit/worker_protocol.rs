@@ -20,7 +20,9 @@ pub(in crate::worker) fn capacity_overflow() -> TryReserveError {
 
 pub(in crate::worker) fn assert_reserve(error: &anyhow::Error, phase: Phase) {
     let (context, staged) = match phase {
-        Phase::Call | Phase::CallbackReply => ("read Steel worker frame", false),
+        Phase::Call | Phase::CallbackReply | Phase::ParentResponse => {
+            ("read Steel worker frame", false)
+        },
         _ => ("serialize Steel worker frame", true),
     };
     assert_eq!(error.to_string(), context);

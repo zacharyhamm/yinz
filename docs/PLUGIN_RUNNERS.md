@@ -303,8 +303,34 @@ the direct child and its original process group, spawns a supplied command and
 hands three owned nonblocking pipes to the caller. It confirms exit
 without reaping, makes the final saved-group signal attempt while the child
 identity is still reserved, then reaps. Setup failures preserve the initiating
-error and provide a cleanup retry owner when needed. Steel adopts the owner in
-#391.
+error and provide a cleanup retry owner when needed.
+
+Steel enables this feature on Linux and macOS (#391). Other Unix targets
+retain the local Steel client. The public worker API and message types are
+shared. The compilation worker remains independent.
+
+**Attached Steel worker.** Before reading the typed Ready response,
+`WorkerRuntime` attaches to a fresh Steel-compatible exchange. The runtime
+owns the pipes and parser. Interrupt handles share only the supervisor and
+stop request. Interruption synchronously retires the worker even while idle
+or in a host callback. A confirmed natural exit uses a nonblocking consuming
+wait after the final group decision. A pending reap retries without another
+signal.
+
+The 30-second deadline starts before request staging and extends only by
+time spent handling host calls. The exchange writes one header for the
+staged payload. It keeps up to 8192 bytes of read-ahead and grows the body
+as bytes arrive. It can return an already admitted buffered reply without
+I/O. Fresh bytes must pass a live diagnostic drain and deadline check before
+decoding. After a poll or an incomplete read it tries stdout again before
+checking exit. Actual EOF and broken input fail immediately. A quiet open
+pipe can still reveal a natural exit through the status check.
+
+The attached exchange hands the original I/O error to Steel for context
+and downcasting. An unsent local staging error or ordinary `Finished(Err)`
+keeps the worker synchronized. Failed startup, transport, callback reply
+staging or typed decoding retires it. Only the standalone raw policies below
+share stored errors and support terminal output recovery.
 
 The same feature exposes `exchange::FrameExchange`. Pass a `Command` and
 `FrameCodec` to `spawn` for the neutral policy (#523) or to
@@ -333,9 +359,8 @@ read otherwise ends live work while preserving aligned stdout.
 
 **Steel-compatible policy.** Establish the absolute deadline before staging.
 Only the caller adjusts it for time in host callbacks. The operation token
-is separate from Steel's process interrupt handle. Production adapter
-migration belongs to #391. Recovering raw output never makes a failed or
-interrupted Steel worker reusable.
+is separate from Steel's process interrupt handle. Recovering raw output
+never makes a failed or interrupted Steel worker reusable.
 
 - Before each write, drain stderr, check the deadline, check the token,
   then observe the child. After a running result, check only the token.

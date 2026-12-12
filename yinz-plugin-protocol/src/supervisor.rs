@@ -196,7 +196,7 @@ pub struct Retirement {
 #[derive(Debug)]
 enum Progress {
     Owned,
-    ReapPending,
+    ReapPending { nonblocking: bool },
     Finished(RetirementOutcome),
 }
 
@@ -209,6 +209,9 @@ pub struct ProcessSupervisor {
     child: Child,
     original_group: libc::pid_t,
     progress: Progress,
+    pub(crate) attached: bool,
+    #[cfg(feature = "test-support")]
+    pub(crate) observer: Option<Arc<dyn NativeObserver>>,
     attempted_signal: bool,
     observation: Option<ExitObservation>,
     initial_group: SignalOutcome,
@@ -235,17 +238,35 @@ impl ProcessSupervisor {
         if !fixture.as_ref().is_some_and(fixture::Context::gated_group) {
             command.process_group(0);
         }
-        let child = command
+        Self::acquire(
+            command,
+            Command::spawn,
+            #[cfg(test)]
+            fixture,
+            #[cfg(feature = "test-support")]
+            |_| None,
+        )
+    }
+
+    pub(crate) fn acquire(
+        mut command: Command,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+        #[cfg(test)] fixture: Option<fixture::Context>,
+        #[cfg(feature = "test-support")] observer: impl FnOnce(u32) -> Option<Arc<dyn NativeObserver>>,
+    ) -> Result<SpawnedRunner, SetupError> {
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(SetupError::Spawn)?;
+            .stderr(Stdio::piped());
+        let child = spawn(&mut command).map_err(SetupError::Spawn)?;
         let mut supervisor = Self {
             // On Unix Child::id comes from the positive pid_t returned by spawn.
             original_group: child.id() as libc::pid_t,
             child,
             progress: Progress::Owned,
+            attached: false,
+            #[cfg(feature = "test-support")]
+            observer: None,
             attempted_signal: false,
             observation: None,
             initial_group: SignalOutcome::Skipped,
@@ -261,6 +282,13 @@ impl ProcessSupervisor {
             fixture.after_spawn(&supervisor.child);
         }
 
+        #[cfg(feature = "test-support")]
+        {
+            supervisor.observer = observer(supervisor.child.id());
+            if let Some(o) = &supervisor.observer {
+                o.acquired(supervisor.child.id());
+            }
+        }
         match supervisor.take_pipes() {
             Ok(pipes) => Ok(SpawnedRunner { supervisor, pipes }),
             Err((stage, source)) => {
@@ -304,34 +332,97 @@ impl ProcessSupervisor {
     /// direct child's identity is held, and then reap that child. A pending
     /// reap resumes at the consuming wait. Reaped and lost outcomes are final.
     pub fn retire(&mut self) -> Retirement {
+        match self.retire_inner() {
+            Ok(report) => report,
+            Err((stage, error)) => self.wait_failed(stage, error),
+        }
+    }
+
+    // Attached callers need the initiating error by value, including ECHILD.
+    // Only the separate Lost report needs a copy of that errno.
+    pub(crate) fn attached_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        let result = match &self.progress {
+            Progress::Finished(outcome) => Ok(self.report(outcome.clone())),
+            Progress::ReapPending { .. } => self.retire_inner(),
+            Progress::Owned => match self.observe(WaitStage::Status, false) {
+                Ok(None) => return Ok(None),
+                Ok(Some(_)) => self.retire_inner(),
+                Err(error) => Err((WaitStage::Status, error)),
+            },
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = &self.observer
+            && let Ok(report) = &result
+        {
+            observer.outcome(report);
+        }
+        match result {
+            Ok(report) => match report.outcome {
+                RetirementOutcome::Reaped(status) => Ok(Some(status)),
+                RetirementOutcome::Lost(_) => Err(io::Error::from_raw_os_error(libc::ECHILD)),
+                RetirementOutcome::Pending(_) => Err(io::ErrorKind::WouldBlock.into()),
+            },
+            Err((stage, error)) => {
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    let _lost = self.wait_failed(stage, io::Error::from_raw_os_error(libc::ECHILD));
+                    #[cfg(feature = "test-support")]
+                    if let Some(observer) = &self.observer {
+                        observer.outcome(&_lost);
+                    }
+                } else if stage == WaitStage::Reap {
+                    #[cfg(feature = "test-support")]
+                    if let Some(observer) = &self.observer {
+                        observer.reap_pending();
+                    }
+                }
+                Err(error)
+            },
+        }
+    }
+
+    fn retire_inner(&mut self) -> Result<Retirement, (WaitStage, io::Error)> {
         match &self.progress {
-            Progress::Finished(outcome) => return self.report(outcome.clone()),
-            Progress::ReapPending => return self.reap(),
+            Progress::Finished(outcome) => return Ok(self.report(outcome.clone())),
+            Progress::ReapPending { nonblocking } => return self.reap(*nonblocking),
             Progress::Owned => {},
         }
-
-        match self.observe(WaitStage::RetirementEntry, false) {
-            Err(error) => return self.wait_failed(WaitStage::RetirementEntry, error),
-            Ok(Some(_)) => {},
-            Ok(None) => {
-                self.initial_group = self.signal(SignalStep::InitialGroup);
-                self.direct = self.signal(SignalStep::Direct);
-                let blocking = matches!(self.direct, SignalOutcome::Sent);
-                match self.observe(WaitStage::Confirmation, blocking) {
-                    Ok(Some(_)) => {},
-                    Ok(None) => {
-                        self.confirmation = Confirmation::Unconfirmed;
-                        return self
-                            .report(RetirementOutcome::Pending(PendingReason::ExitUnconfirmed));
-                    },
-                    Err(error) => return self.wait_failed(WaitStage::Confirmation, error),
-                }
-            },
+        let natural = self
+            .observe(WaitStage::RetirementEntry, false)
+            .map_err(|error| (WaitStage::RetirementEntry, error))?
+            .is_some();
+        if !natural {
+            #[cfg(feature = "test-support")]
+            if let Some(observer) = &self.observer
+                && observer.suppress_pair(&mut self.child)
+            {
+                // Qualified Steel rescue exercises the blocking Child wait itself.
+                return self.reap(false);
+            }
+            self.initial_group = self.signal(SignalStep::InitialGroup);
+            self.direct = self.signal(SignalStep::Direct);
+            let blocking = matches!(self.direct, SignalOutcome::Sent);
+            if self
+                .observe(WaitStage::Confirmation, blocking)
+                .map_err(|error| (WaitStage::Confirmation, error))?
+                .is_none()
+            {
+                self.confirmation = Confirmation::Unconfirmed;
+                return Ok(self.report(RetirementOutcome::Pending(PendingReason::ExitUnconfirmed)));
+            }
         }
         self.confirmation = Confirmation::Exited;
         self.final_group = self.signal(SignalStep::FinalGroup);
-        self.progress = Progress::ReapPending;
-        self.reap()
+        let nonblocking = self.attached
+            && natural
+            && matches!(
+                self.observation,
+                Some(ExitObservation {
+                    phase: ObservationPhase::BeforeSignalAttempt,
+                    ..
+                })
+            );
+        self.progress = Progress::ReapPending { nonblocking };
+        self.reap(nonblocking)
     }
 
     fn take_pipes(&mut self) -> Result<RunnerPipes, (PipeStage, io::Error)> {
@@ -340,18 +431,24 @@ impl ProcessSupervisor {
             PipeStream::Stdin,
             #[cfg(test)]
             self.fixture.as_ref(),
+            #[cfg(feature = "test-support")]
+            self.observer.as_deref(),
         )?;
         let stdout = Self::take_pipe(
             &mut self.child.stdout,
             PipeStream::Stdout,
             #[cfg(test)]
             self.fixture.as_ref(),
+            #[cfg(feature = "test-support")]
+            self.observer.as_deref(),
         )?;
         let stderr = Self::take_pipe(
             &mut self.child.stderr,
             PipeStream::Stderr,
             #[cfg(test)]
             self.fixture.as_ref(),
+            #[cfg(feature = "test-support")]
+            self.observer.as_deref(),
         )?;
         Ok(RunnerPipes {
             stdin,
@@ -364,6 +461,7 @@ impl ProcessSupervisor {
         pipe: &mut Option<T>,
         stream: PipeStream,
         #[cfg(test)] fixture: Option<&fixture::Context>,
+        #[cfg(feature = "test-support")] observer: Option<&dyn NativeObserver>,
     ) -> Result<T, (PipeStage, io::Error)> {
         let take = PipeStage {
             stream,
@@ -392,12 +490,20 @@ impl ProcessSupervisor {
         if let Some(fixture) = fixture {
             fixture.pipe_flags(get, fd).map_err(|error| (get, error))?;
         }
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = observer {
+            observer.pipe_flags(get).map_err(|error| (get, error))?;
+        }
         // The owned pipe keeps fd valid for both descriptor operations.
         let flags = retry_interrupted(|| syscall(unsafe { libc::fcntl(fd, libc::F_GETFL) }))
             .map_err(|error| (get, error))?;
         #[cfg(test)]
         if let Some(fixture) = fixture {
             fixture.pipe_flags(set, fd).map_err(|error| (set, error))?;
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = observer {
+            observer.pipe_flags(set).map_err(|error| (set, error))?;
         }
         retry_interrupted(|| {
             syscall(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })
@@ -414,7 +520,12 @@ impl ProcessSupervisor {
                 return fixture.observe(stage, pid, blocking);
             }
             let _ = stage;
-            wait_event(pid, blocking)?.terminal_exit(pid)
+            let native = || wait_event(pid, blocking)?.terminal_exit(pid);
+            #[cfg(feature = "test-support")]
+            if let Some(observer) = &self.observer {
+                return observer.wait(stage, pid, blocking, &mut { native });
+            }
+            native()
         })?;
         if let Some(exit) = exit {
             let phase = if self.attempted_signal {
@@ -449,6 +560,12 @@ impl ProcessSupervisor {
     }
 
     fn send_signal(&self, step: SignalStep, selector: libc::pid_t) -> io::Result<()> {
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = &self.observer {
+            return observer.signal(step, selector, libc::SIGKILL, &mut || {
+                native_signal(selector, libc::SIGKILL)
+            });
+        }
         #[cfg(test)]
         return fixture::send_signal(self.fixture.as_ref(), step, selector, libc::SIGKILL);
 
@@ -459,16 +576,44 @@ impl ProcessSupervisor {
         }
     }
 
-    fn reap(&mut self) -> Retirement {
-        match retry_interrupted(|| {
+    fn reap(&mut self, nonblocking: bool) -> Result<Retirement, (WaitStage, io::Error)> {
+        let status = retry_interrupted(|| {
             #[cfg(test)]
             if let Some(fixture) = &self.fixture {
-                return fixture.reap(&mut self.child);
+                return fixture.reap(&mut self.child).map(Some);
             }
-            self.child.wait()
-        }) {
-            Ok(status) => self.finish(RetirementOutcome::Reaped(status)),
-            Err(error) => self.wait_failed(WaitStage::Reap, error),
+            let child = &mut self.child;
+            #[cfg(feature = "test-support")]
+            let pid = child.id();
+            let mut consume = || {
+                if nonblocking {
+                    child.try_wait()
+                } else {
+                    child.wait().map(Some)
+                }
+            };
+            #[cfg(feature = "test-support")]
+            if let Some(observer) = &self.observer {
+                return observer.consume(pid, nonblocking, &mut consume);
+            }
+            consume()
+        })
+        .map_err(|error| (WaitStage::Reap, error))?;
+        Ok(match status {
+            Some(status) => self.finish(RetirementOutcome::Reaped(status)),
+            None => self.report(RetirementOutcome::Pending(PendingReason::ExitUnconfirmed)),
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    pub(crate) fn reaped_status(&self) -> Option<ExitStatus> {
+        match self.progress {
+            Progress::Finished(RetirementOutcome::Reaped(status)) => Some(status),
+            _ => None,
         }
     }
 
@@ -513,11 +658,16 @@ impl Drop for ProcessSupervisor {
     fn drop(&mut self) {
         self.close_attached_pipes();
         let _ = self.retire();
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = &self.observer {
+            observer.destroyed();
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignalStep {
+#[doc(hidden)]
+pub enum SignalStep {
     InitialGroup,
     Direct,
     FinalGroup,
@@ -611,3 +761,46 @@ pub(crate) mod fixture;
 #[cfg(test)]
 #[path = "unit/supervisor.rs"]
 mod tests;
+
+/// Per-owner fixture hooks. Acquisition precedes publication. After setup
+/// the owner serializes callbacks, so they must never block on fixture gates.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub trait NativeObserver: fmt::Debug + Send + Sync {
+    fn acquired(&self, _pid: u32) {}
+    fn pipe_flags(&self, _stage: PipeStage) -> io::Result<()> {
+        Ok(())
+    }
+    fn suppress_pair(&self, _child: &mut Child) -> bool {
+        false
+    }
+    fn wait(
+        &self,
+        _stage: WaitStage,
+        _pid: i32,
+        _blocking: bool,
+        native: &mut dyn FnMut() -> io::Result<Option<NativeExit>>,
+    ) -> io::Result<Option<NativeExit>> {
+        native()
+    }
+    fn signal(
+        &self,
+        step: SignalStep,
+        selector: i32,
+        signal: i32,
+        native: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()>;
+    fn consume(
+        &self,
+        pid: u32,
+        nonblocking: bool,
+        native: &mut dyn FnMut() -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<Option<ExitStatus>>;
+    fn cached(&self, retire: &mut dyn FnMut() -> Retirement) -> Retirement {
+        retire()
+    }
+    fn entry(&self, _status: bool) {}
+    fn outcome(&self, _report: &Retirement) {}
+    fn destroyed(&self) {}
+    fn reap_pending(&self) {}
+}

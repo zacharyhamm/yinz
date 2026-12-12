@@ -39,12 +39,12 @@ fn system_wait() -> Wait {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Call {
-    pid: pid_t,
-    flags: c_int,
-    result: pid_t,
-    error: c_int,
-    status: c_int,
+pub(super) struct Call {
+    pub(super) pid: pid_t,
+    pub(super) flags: c_int,
+    pub(super) result: pid_t,
+    pub(super) error: c_int,
+    pub(super) status: c_int,
     at: u64,
 }
 #[derive(Default)]
@@ -125,7 +125,7 @@ struct Progress {
     consumed: AtomicBool,
 }
 
-fn peek(pid: pid_t, flags: c_int) -> Result<Option<i32>, i32> {
+pub(super) fn peek(pid: pid_t, flags: c_int) -> Result<Option<i32>, i32> {
     if pid <= 1 {
         return Err(libc::EINVAL);
     }
@@ -228,6 +228,8 @@ pub(in crate::worker::client) struct Guard {
     revoked: AtomicBool,
     rescue: AtomicBool,
     evidence: Mutex<Evidence>,
+    group: Mutex<Option<(i32, i32)>>,
+    destroyed: AtomicBool,
     cause: Mutex<Option<Cause>>,
 }
 
@@ -245,6 +247,8 @@ impl Guard {
             revoked: false.into(),
             rescue: false.into(),
             evidence: Mutex::default(),
+            group: Mutex::default(),
+            destroyed: false.into(),
             cause: Mutex::default(),
         }
     }
@@ -331,6 +335,9 @@ impl Guard {
         flags: i32,
         operation: impl FnOnce() -> io::Result<Option<ExitStatus>>,
     ) -> io::Result<Option<ExitStatus>> {
+        if !ACTIVE.get().is_null() {
+            self.evidence().invalid = true;
+        }
         let enrolled = self.enrolled.swap(false, SeqCst);
         let mut trace = Trace {
             progress: &self.progress,
@@ -429,6 +436,7 @@ impl Guard {
     }
 
     pub(super) fn cleanup(&self, cause: Cause) -> (u64, bool, usize) {
+        assert!(self.destroyed.load(SeqCst));
         self.verify(cause, None);
         let e = *self.evidence();
         (
@@ -439,6 +447,7 @@ impl Guard {
     }
 
     pub(super) fn clean(&self) {
+        assert!(self.destroyed.load(SeqCst));
         let e = *self.evidence();
         assert!(!e.invalid && e.reap.is_some(), "{e:?}");
     }
@@ -673,4 +682,122 @@ pub(super) fn controls() {
         t.trace.count = count;
         assert_eq!(t.consumption(42, owner), None);
     }
+}
+
+use yinz_plugin_protocol::supervisor::{
+    NativeExit, NativeObserver, Retirement, RetirementOutcome, SignalStep, WaitStage,
+};
+
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Guard").field(&self.progress.pid).finish()
+    }
+}
+
+impl NativeObserver for Guard {
+    fn suppress_pair(&self, child: &mut Child) -> bool {
+        if !self.permit(child) {
+            self.failed_startup(child);
+            return true;
+        }
+        self.suppress()
+    }
+    fn wait(
+        &self,
+        stage: WaitStage,
+        pid: i32,
+        _blocking: bool,
+        native: &mut dyn FnMut() -> io::Result<Option<NativeExit>>,
+    ) -> io::Result<Option<NativeExit>> {
+        if self.revoked.load(SeqCst) || pid != self.progress.pid {
+            self.evidence().invalid = true;
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        let result = native();
+        if stage == WaitStage::Status && matches!(result, Ok(Some(_))) {
+            self.mark(Cause::Status);
+        }
+        result
+    }
+    fn signal(
+        &self,
+        step: SignalStep,
+        selector: i32,
+        signal: i32,
+        native: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let pid = self.progress.pid;
+        if self.revoked.load(SeqCst)
+            || signal != libc::SIGKILL
+            || selector
+                != if step == SignalStep::Direct {
+                    pid
+                } else {
+                    -pid
+                }
+        {
+            self.evidence().invalid = true;
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        // The live-only permit covers exactly the pair. It never authorizes
+        // another group signal against a terminal leader.
+        if step == SignalStep::FinalGroup {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        let result = native();
+        if step == SignalStep::InitialGroup {
+            *self.group.lock().unwrap() = Some((selector, if result.is_ok() { 0 } else { -1 }));
+        } else {
+            let (selector, group) = self.group.lock().unwrap().take().unwrap();
+            self.signals(selector, group, &result);
+        }
+        result
+    }
+    fn consume(
+        &self,
+        pid: u32,
+        nonblocking: bool,
+        native: &mut dyn FnMut() -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<Option<ExitStatus>> {
+        if pid != self.progress.pid as u32 || self.revoked.load(SeqCst) {
+            self.evidence().invalid = true;
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        self.observe(
+            self.cause(),
+            if nonblocking { libc::WNOHANG } else { 0 },
+            native,
+        )
+    }
+    fn cached(&self, retire: &mut dyn FnMut() -> Retirement) -> Retirement {
+        let mut report = None;
+        let _ = self.observe(self.cause(), 0, || {
+            let cached = retire();
+            let status = match cached.outcome {
+                RetirementOutcome::Reaped(status) => Some(status),
+                _ => None,
+            };
+            report = Some(cached);
+            Ok(status)
+        });
+        report.unwrap()
+    }
+    fn destroyed(&self) {
+        self.destroyed.store(true, SeqCst);
+    }
+}
+
+pub(super) fn traced_wait(
+    operation: impl FnOnce() -> io::Result<Option<ExitStatus>>,
+) -> (io::Result<Option<ExitStatus>>, Vec<Call>) {
+    let mut trace = Trace::default();
+    let nested = !ACTIVE.get().is_null();
+    let result = trace.run(operation);
+    // Empty is a failed observation, including a nested or overflowing trace.
+    let calls = if nested {
+        &[][..]
+    } else {
+        trace.calls.get(..trace.count).unwrap_or_default()
+    };
+    (result, calls.to_vec())
 }

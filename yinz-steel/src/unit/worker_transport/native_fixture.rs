@@ -150,8 +150,8 @@ pub(super) fn image() -> Image {
 pub(super) fn pipe() -> (File, File) {
     let (rx, tx) = io::pipe().unwrap();
     let pair = (File::from(OwnedFd::from(rx)), File::from(OwnedFd::from(tx)));
-    nonblocking(&pair.0).unwrap();
-    nonblocking(&pair.1).unwrap();
+    unix::nonblocking(&pair.0).unwrap();
+    unix::nonblocking(&pair.1).unwrap();
     pair
 }
 
@@ -364,7 +364,8 @@ impl Launch {
                 Ok(())
             });
         }
-        let runtime = WorkerRuntime::spawn(command, Box::new(Ok), true, None).unwrap();
+        let runtime =
+            WorkerRuntime::spawn(command, Box::new(Ok), transport::Fixture::Guarded, None).unwrap();
         let pid = runtime.process_id();
         (
             runtime,

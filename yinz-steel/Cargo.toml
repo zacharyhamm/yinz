@@ -30,6 +30,9 @@ yinz-types = { workspace = true }
 yinz-runtime = { workspace = true }
 steel = { package = "steel-core", git = "https://github.com/zacharyhamm/steel", branch = "yinz-0.8.3", version = "=0.8.3", default-features = false, features = ["std", "sync", "interrupt"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+yinz-plugin-protocol = { workspace = true, features = ["process-supervisor"] }
+
 [dev-dependencies]
 yinz-test-support = { path = "../yinz-test-support" }
 hegeltest = "0.29.3"

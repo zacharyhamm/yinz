@@ -626,11 +626,11 @@ fn start(case: Case) -> WorkerRuntime {
     control.challenge(until);
     let actual = Witness::receive(&ack, until);
     let guard = runtime.process.1.clone().unwrap();
-    assert!(guard.enroll(
-        &runtime.process.0.lock().unwrap(),
-        actual == identity && pin.current()
-    ));
-    assert!(runtime.received.is_empty() && runtime.diagnostics.ordinary().is_empty());
+    assert!(runtime
+        .process
+        .0
+        .inspect(|child| guard.enroll(child, actual == identity && pin.current())));
+    assert!(runtime.transport.pending().is_empty() && runtime.diagnostics.ordinary().is_empty());
     runtime.host = Box::new(|_| panic!("unexpected host dispatch"));
     runtime.probe = Some(Probe {
         diagnostic: Some(Observation {
@@ -660,8 +660,8 @@ fn verify(runtime: &mut WorkerRuntime, cause: Cause, code: Option<i32>) {
     let observed = observation(runtime);
     observed.guard.verify(cause, code);
     reaped(observed.identity.pid);
-    assert!(runtime.received.is_empty());
-    assert_eq!(runtime.output.read(&mut [0; 1]).unwrap(), 0);
+    assert!(runtime.transport.pending().is_empty());
+    assert_eq!(runtime.transport.pipes().1.read(&mut [0; 1]).unwrap(), 0);
     native_fixture::await_eof(&observation(runtime).ack, now() + TEN_SECONDS);
 }
 
@@ -679,7 +679,7 @@ fn callback(case: Case) {
     assert_eq!(probe.stages.len(), 1);
     assert_eq!(probe.body_appends, 0);
     verify(&mut runtime, Cause::Terminate, None);
-    assert_eq!(runtime.errors.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(runtime.transport.pipes().2.read(&mut [0; 1]).unwrap(), 0);
     for result in [runtime.take_output(), runtime.take_logs()] {
         assert_eq!(result.unwrap_err().to_string(), expected);
     }
@@ -714,7 +714,8 @@ fn publication_pressure_preserves_cause() {
     let observed = observation(&runtime);
     observed.send(READ);
     let filled = Witness::receive(&observed.ack, observed.until);
-    let total = available(&runtime.errors);
+    let total = available(runtime.transport.pipes().2);
+    let observed = observation(&runtime);
     assert!(total > 0 && total < 16 * 1024 * 1024);
     assert_eq!(
         filled,
@@ -727,11 +728,16 @@ fn publication_pressure_preserves_cause() {
     observed.live();
     observed.send(NEXT);
     observed.expect(RETURNED, 3);
-    assert_eq!(available(&runtime.errors), total);
+    assert_eq!(available(runtime.transport.pipes().2), total);
     runtime.process.terminate();
     verify(&mut runtime, Cause::Terminate, None);
     let mut actual = Vec::new();
-    runtime.errors.read_to_end(&mut actual).unwrap();
+    runtime
+        .transport
+        .pipes()
+        .2
+        .read_to_end(&mut actual)
+        .unwrap();
     assert_eq!(actual, vec![b'f'; total]);
 }
 
@@ -776,10 +782,10 @@ fn late(case: Case) {
     assert_eq!(observed.fault, case == Case::StatusFault);
     if expired || observed.fault {
         assert!(observed.final_bytes.is_empty());
-        assert_eq!(available(&runtime.errors), case.held().len());
+        assert_eq!(available(runtime.transport.pipes().2), case.held().len());
     } else {
         assert_eq!(observed.final_bytes, case.held());
-        assert_eq!(available(&runtime.errors), 0);
+        assert_eq!(available(runtime.transport.pipes().2), 0);
     }
     verify(
         &mut runtime,
@@ -811,10 +817,10 @@ fn eof(case: Case) {
     if case == Case::EofFault {
         assert!(observed.fault);
         StreamFault::Body.assert_cause(&error, "read Steel worker diagnostics");
-        assert_eq!(available(&runtime.errors), LAST.len());
+        assert_eq!(available(runtime.transport.pipes().2), LAST.len());
     } else {
         assert_eq!(observed.final_bytes, case.held());
-        assert_eq!(available(&runtime.errors), 0);
+        assert_eq!(available(runtime.transport.pipes().2), 0);
         let prefix = "p".repeat(case.padding().min(MAX_ERRORS));
         let expected = match case {
             Case::EofMarker | Case::FullMarker => format!(
@@ -859,7 +865,7 @@ fn diagnostic_failure_and_deadline_order() {
     let observed = observation(&runtime);
     observed.send(READ);
     observed.expect(QUEUED, 2);
-    assert_eq!(available(&runtime.errors), MARKER.len());
+    assert_eq!(available(runtime.transport.pipes().2), MARKER.len());
     let error = runtime
         .call_before(Operation::Output, Instant::now())
         .err()

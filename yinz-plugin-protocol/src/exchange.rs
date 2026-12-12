@@ -29,16 +29,26 @@
 //! Positive reads keep the bytes, drain stderr and check expiry before
 //! validating the header. Invalid headers and complete frames then precede
 //! interruption. Even a poll skipped for lack of time after a live status
-//! check must drain stderr before selecting expiry. Steel adapter adoption
-//! is separate (#391). Recovery here only serves raw output. Live transfers
-//! observe and retire a waitable child before returning a completed result.
+//! check must drain stderr before selecting expiry. Recovery here only serves
+//! raw output. Live transfers observe and retire a waitable child before
+//! returning a completed result.
 //!
 //! Process retirement leaves complete replies and unread stdout available.
 //! New receive controls bound unfinished reads only. A quiet Pending stream
 //! can resume. After reap or lost ownership the first quiet read permanently
 //! ends output, with a sticky truncation error for an incomplete frame.
+//!
+//! [Attaching](FrameExchange::attach) a fresh Steel exchange instead gives
+//! the typed runtime exclusive pipe access, owned errors and synchronous
+//! retirement. It reads before probing exit, retains up to 8192 bytes of
+//! read-ahead and delegates diagnostics to Steel. It has no raw recovery path.
 
+mod attached;
 mod steel;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use attached::Transfer;
+pub use attached::{AttachedError, AttachedExchange, DiagnosticPipe, RetirementHandle, SteelHooks};
 
 use crate::frame::{FrameCodec, FrameError, FrameSize, HEADER_LEN};
 use crate::supervisor::{
@@ -192,13 +202,14 @@ enum Policy {
 /// The pipes precede the supervisor so Drop closes them before cleanup.
 pub struct FrameExchange {
     policy: Policy,
+    fresh: bool,
     stdout_eof: bool,
     broken_input: bool,
     codec: FrameCodec,
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
-    owner: ProcessSupervisor,
+    owner: RetirementHandle,
     cursor: Cursor,
     inbound: Option<ExchangeError>,
     diagnostics: Vec<u8>,
@@ -224,15 +235,24 @@ impl FrameExchange {
 
     fn spawn_with(command: Command, codec: FrameCodec, policy: Policy) -> Result<Self, SetupError> {
         let runner = ProcessSupervisor::spawn(command)?;
-        Ok(Self {
+        Ok(Self::from_runner(runner, codec, policy))
+    }
+
+    fn from_runner(
+        runner: crate::supervisor::SpawnedRunner,
+        codec: FrameCodec,
+        policy: Policy,
+    ) -> Self {
+        Self {
             policy,
+            fresh: true,
             stdout_eof: false,
             broken_input: false,
             codec,
             input: Some(runner.pipes.stdin),
             output: Some(runner.pipes.stdout),
             stderr: Some(runner.pipes.stderr),
-            owner: runner.supervisor,
+            owner: RetirementHandle::new(runner.supervisor),
             cursor: Cursor::default(),
             inbound: None,
             diagnostics: Vec::new(),
@@ -242,7 +262,7 @@ impl FrameExchange {
             terminal: None,
             #[cfg(test)]
             hook: fixture::Hook::default(),
-        })
+        }
     }
 
     /// True only after an actual zero-byte stdout read, including during recovery.
@@ -276,7 +296,7 @@ impl FrameExchange {
         if self.pending() {
             #[cfg(test)]
             self.event(Event::Retry);
-            let report = self.owner.retire();
+            let report = self.owner.lock().retire();
             if let Some(terminal) = self.terminal.as_mut() {
                 terminal.retirement = report;
             }
@@ -303,6 +323,7 @@ impl FrameExchange {
         if let Some(terminal) = &self.terminal {
             return Err(terminal.primary.clone());
         }
+        self.fresh = false;
         let controls = Controls { deadline, token };
         if self.policy == Policy::Steel {
             return self
@@ -342,17 +363,21 @@ impl FrameExchange {
         }
     }
 
+    fn part<'a>(header: &'a [u8; HEADER_LEN], payload: &'a [u8], offset: usize) -> &'a [u8] {
+        if offset < HEADER_LEN {
+            &header[offset..]
+        } else {
+            &payload[offset - HEADER_LEN..]
+        }
+    }
+
     fn write_part(
         &mut self,
         header: &[u8; HEADER_LEN],
         payload: &[u8],
         offset: usize,
     ) -> io::Result<usize> {
-        let bytes = if offset < HEADER_LEN {
-            &header[offset..]
-        } else {
-            &payload[offset - HEADER_LEN..]
-        };
+        let bytes = Self::part(header, payload, offset);
         let result = self.write(bytes, offset);
         #[cfg(test)]
         self.event(Event::Written(offset, fixture::outcome(&result)));
@@ -381,6 +406,7 @@ impl FrameExchange {
         deadline: Instant,
         token: &Interrupt,
     ) -> Result<Vec<u8>, ExchangeError> {
+        self.fresh = false;
         let controls = Controls { deadline, token };
         if self.policy == Policy::Steel {
             return self.steel_receive(controls).map_err(|error| {
@@ -458,6 +484,13 @@ impl FrameExchange {
         self.output = None;
     }
 
+    fn read_stdout(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.output
+            .as_mut()
+            .ok_or(io::ErrorKind::UnexpectedEof)?
+            .read(buffer)
+    }
+
     // Exactly one native attempt. The next frame remains in the pipe even
     // when its entire wire representation is already readable.
     fn read_frame(&mut self) -> Result<Progress, ExchangeError> {
@@ -468,16 +501,12 @@ impl FrameExchange {
         #[cfg(test)]
         let admission = self.event(Event::Read(remaining));
         let mut bytes = [0; CHUNK];
-        let read = |pipe: &mut ChildStdout| {
-            #[cfg(test)]
-            let remaining = admission.limit(remaining)?;
-            pipe.read(&mut bytes[..remaining])
-        };
-        let result = self
-            .output
-            .as_mut()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
-            .and_then(read);
+        #[cfg(test)]
+        let result = admission
+            .limit(remaining)
+            .and_then(|n| self.read_stdout(&mut bytes[..n]));
+        #[cfg(not(test))]
+        let result = self.read_stdout(&mut bytes[..remaining]);
         #[cfg(test)]
         self.event(Event::ReadResult(fixture::outcome(&result)));
         match result {
@@ -551,18 +580,24 @@ impl FrameExchange {
     fn status(&mut self) -> Option<ExchangeError> {
         #[cfg(test)]
         self.event(Event::Status);
-        let status = self.owner.status();
+        let status = self.owner.lock().status();
         #[cfg(test)]
         self.event(Event::Observed(&status));
         match status {
             Ok(ProcessStatus::Running) => None,
             Ok(ProcessStatus::Exited(observation)) => Some(ExchangeError::Exited(observation.exit)),
             Ok(ProcessStatus::Retired(report)) => {
-                // Only Status/ECHILD can complete a previously live owner.
-                let RetirementOutcome::Lost(failure) = report.outcome else {
-                    unreachable!()
-                };
-                Some(ExchangeError::Lost(failure))
+                use std::os::unix::process::ExitStatusExt;
+                match report.outcome {
+                    RetirementOutcome::Lost(failure) => Some(ExchangeError::Lost(failure)),
+                    RetirementOutcome::Reaped(status) => {
+                        Some(ExchangeError::Exited(status.code().map_or_else(
+                            || NativeExit::Signaled(status.signal().unwrap_or_default()),
+                            NativeExit::Exited,
+                        )))
+                    },
+                    RetirementOutcome::Pending(_) => None,
+                }
             },
             Err(error) => Some(ExchangeError::Status(WaitFailure {
                 stage: WaitStage::Status,
@@ -594,7 +629,7 @@ impl FrameExchange {
         self.input = None;
         #[cfg(test)]
         self.event(Event::Retire(&primary, closure.as_ref()));
-        let retirement = self.owner.retire();
+        let retirement = self.owner.lock().retire();
         self.terminal = Some(Terminal {
             primary: primary.clone(),
             closure,

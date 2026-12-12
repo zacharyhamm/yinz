@@ -528,7 +528,7 @@ impl Launch {
         let guard = process.1.as_ref().unwrap();
         self.guard = Some(guard.clone());
         self.process = Arc::downgrade(process);
-        let pid = i32::try_from(process.0.lock().unwrap().id()).unwrap();
+        let pid = i32::try_from(process.pid()).unwrap();
         assert!(pid > 1 && run.kind.child());
         bootstrap::compare(run, pid);
         assert_eq!(run.state.lock().pid, pid);
@@ -545,7 +545,7 @@ impl Launch {
         let id = receive(&self.ack, until);
         let expected = challenge(&run.pin, run.kind as u64, nonce, pid, run.parent, pid, 1);
         let valid = valid_challenge(&expected, &id) && run.pin.current();
-        let enrolled = guard.enroll(&process.0.lock().unwrap(), valid);
+        let enrolled = process.0.inspect(|child| guard.enroll(child, valid));
         assert!(enrolled);
         run.state.lock().challenge = json!([nonce, id]);
         run.mark("challenge");
@@ -580,7 +580,7 @@ impl Launch {
         assert!(
             probe.io.stdout_would_block > 0
                 && probe.body_appends == 0
-                && runtime.received.is_empty()
+                && runtime.transport.pending().is_empty()
         );
         self.run.mark("empty");
     }
@@ -930,7 +930,12 @@ fn prepare(run: &Run, binary: &Path) -> Setup {
     Setup {
         spawn_owner: spawn_helper,
         spawn_worker: |command, launch| {
-            WorkerRuntime::spawn(command, Box::new(Ok), true, Some(launch))
+            WorkerRuntime::spawn(
+                command,
+                Box::new(Ok),
+                transport::Fixture::Guarded,
+                Some(launch),
+            )
         },
         command,
         driver,

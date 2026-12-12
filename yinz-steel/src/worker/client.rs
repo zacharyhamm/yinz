@@ -1,11 +1,22 @@
+#[cfg(test)]
+use std::process::ChildStdout;
 use std::{
-    io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    io::Read,
     path::Path,
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    process::{ChildStderr, Command},
+    sync::Arc,
+    time::Instant,
 };
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod attached;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use attached as transport;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+mod unix;
+pub(crate) use transport::Process;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use unix as transport;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -23,103 +34,10 @@ type Host = Box<dyn FnMut(Value) -> Result<Value> + Send>;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use tests::native_wait::{Cause, Guard};
 
-pub(crate) struct Process(
-    Mutex<Child>,
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] Option<Arc<Guard>>,
-);
-
-impl Process {
-    pub(crate) fn terminate(&self) {
-        let mut child = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let cause = self
-            .1
-            .as_ref()
-            .map_or(Cause::Terminate, |guard| guard.cause());
-        let initial = self.try_wait(
-            &mut child,
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            cause,
-        );
-        if !matches!(initial, Ok(Some(_))) {
-            let selector = -(child.id() as libc::pid_t);
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            let signal = self
-                .1
-                .as_ref()
-                .is_none_or(|guard| guard.permit(&child) && !guard.suppress());
-            #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
-            let signal = true;
-            if signal {
-                // The unreaped leader keeps this process-group ID from being reused.
-                let _group = unsafe { libc::kill(selector, libc::SIGKILL) };
-                let _direct = child.kill();
-                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                if let Some(guard) = &self.1 {
-                    guard.signals(selector, _group, &_direct);
-                }
-            }
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            if !signal
-                && matches!(initial, Ok(None))
-                && let Some(guard) = &self.1
-            {
-                guard.failed_startup(&mut child);
-            }
-            let mut wait = || child.wait().map(Some);
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            if let Some(guard) = &self.1 {
-                let _ = guard.observe(cause, 0, wait);
-                return;
-            }
-            let _ = wait();
-        }
-    }
-
-    fn try_wait(
-        &self,
-        child: &mut Child,
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] cause: Cause,
-    ) -> io::Result<Option<std::process::ExitStatus>> {
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        if let Some(guard) = &self.1 {
-            return guard.observe(cause, libc::WNOHANG, || child.try_wait());
-        }
-        child.try_wait()
-    }
-
-    fn status(&self) -> Result<Option<std::process::ExitStatus>> {
-        let mut child = self
-            .0
-            .lock()
-            .map_err(|_| anyhow!("Steel worker process lock poisoned"))?;
-        self.try_wait(
-            &mut child,
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            Cause::Status,
-        )
-        .context("check Steel worker exit")
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        if let Some(guard) = &self.1
-            && guard.startup
-        {
-            guard.mark(Cause::Drop);
-        }
-        self.terminate();
-    }
-}
-
 pub struct WorkerRuntime {
     process: Arc<Process>,
-    input: ChildStdin,
-    output: ChildStdout,
-    errors: ChildStderr,
-    received: Vec<u8>,
+    transport: transport::Transport,
+
     diagnostics: Diagnostics,
     host: Host,
     sources: Option<crate::modules::SourceRoot>,
@@ -140,63 +58,29 @@ impl WorkerRuntime {
             command,
             Box::new(host),
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            false,
+            transport::Fixture::Normal,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             None,
         )
     }
 
     fn spawn(
-        mut command: Command,
+        command: Command,
         host: Host,
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] private: bool,
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        private: transport::Fixture,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] mut startup: Option<
             &mut tests::native_startup::Launch,
         >,
     ) -> Result<Self> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let child = match startup.as_deref_mut() {
-            Some(launch) => launch.spawn(&mut command),
-            None => command.process_group(0).spawn(),
-        };
+        let (process, transport) =
+            transport::Transport::spawn_fixture(command, private, startup.as_deref_mut())?;
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
-        let child = command.process_group(0).spawn();
-        let child = child.context("spawn Steel worker")?;
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let guard = private.then(|| Arc::new(Guard::new(child.id(), startup.is_some())));
-        let process = Arc::new(Process(
-            Mutex::new(child),
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            guard,
-        ));
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        if let Some(launch) = startup.as_deref_mut() {
-            launch.owned(&process)?;
-        }
-        let (input, output, errors) = {
-            let mut child = process
-                .0
-                .lock()
-                .map_err(|_| anyhow!("Steel worker process lock poisoned"))?;
-            (
-                child.stdin.take().context("Steel worker stdin")?,
-                child.stdout.take().context("Steel worker stdout")?,
-                child.stderr.take().context("Steel worker stderr")?,
-            )
-        };
-        nonblocking(&input)?;
-        nonblocking(&output)?;
-        nonblocking(&errors)?;
+        let (process, transport) = transport::Transport::spawn(command)?;
         let mut runtime = Self {
             process,
-            input,
-            output,
-            errors,
-            received: Vec::new(),
+            transport,
             diagnostics: Diagnostics::default(),
             host,
             sources: None,
@@ -235,7 +119,7 @@ impl WorkerRuntime {
 
     #[cfg(test)]
     pub(super) fn process_id(&self) -> u32 {
-        self.process.0.lock().unwrap().id()
+        self.process.pid()
     }
 
     pub fn eval(&mut self, source: &str) -> Result<EvalOutput> {
@@ -348,6 +232,8 @@ impl WorkerRuntime {
         operation: Operation,
         deadline: Instant,
     ) -> Result<Output> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.process.admit(&self.diagnostics)?;
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
         let frame = self
             .stage(&Request::Call(operation))
@@ -376,7 +262,12 @@ impl WorkerRuntime {
             probe.call_sent = Some(probe.io);
         }
         loop {
-            match self.receive(deadline)? {
+            let response = self.receive(deadline)?;
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let Some(w) = self.probe.as_mut().and_then(|p| p.watch.as_mut()) {
+                w.dispatch(&response);
+            }
+            match response {
                 Response::Finished(result) => return Ok(result),
                 Response::HostCall(command) => {
                     let started = Instant::now();
@@ -437,160 +328,82 @@ impl WorkerRuntime {
         STEEL_CODEC.encode_json(request)
     }
 
-    fn send_frame(&mut self, frame: &[u8], deadline: Instant) -> Result<()> {
-        let mut remaining = frame;
-        while !remaining.is_empty() {
-            #[cfg(test)]
-            if let Some(probe) = &mut self.probe {
-                probe.send_check(deadline);
-            }
-            self.check_alive(deadline)?;
-            let written = self.input.write(remaining);
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            if let Some(pressure) = &mut self.pressure {
-                pressure.write(self.input.as_raw_fd(), remaining.len(), &written);
-            }
-            #[cfg(test)]
-            if let Some(probe) = &mut self.probe {
-                probe.write(remaining, &written);
-            }
-            match written {
-                Ok(0) => bail!("Steel worker closed input"),
-                Ok(count) => remaining = &remaining[count..],
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.poll(deadline, true)?
-                },
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Err(error) => return Err(error).context("write Steel worker request"),
-            }
-            self.drain_errors(Drain::Live)?;
-        }
-        Ok(())
-    }
-
-    fn receive(&mut self, deadline: Instant) -> Result<Response> {
-        loop {
-            if let Some(&header) = self.received.first_chunk::<HEADER_LEN>() {
-                let size = match STEEL_CODEC.decode_header(header) {
-                    Ok(size) => size,
-                    Err(error) => {
-                        self.process.terminate();
-                        return Err(frame_error(error, Phase::ParentResponse));
-                    },
-                };
+    fn split(&mut self) -> (&mut transport::Transport, Session<'_>) {
+        (
+            &mut self.transport,
+            Session {
+                process: &self.process,
+                diagnostics: &mut self.diagnostics,
                 #[cfg(test)]
-                if let Some(probe) = &mut self.probe {
-                    probe.receive_size = Some(size);
-                }
-                let frame_len = size.frame_len();
-                if self.received.len() >= frame_len {
-                    #[cfg(test)]
-                    if let Some(probe) = &mut self.probe {
-                        probe.decodes += 1;
-                    }
-                    let response = serde_json::from_slice(&self.received[HEADER_LEN..frame_len])
-                        .context("decode Steel worker response");
-                    self.received.drain(..frame_len);
-                    return response;
-                }
-            }
-            let mut buffer = [0; 8192];
-            let read = self.output.read(&mut buffer);
-            #[cfg(test)]
-            if let Some(probe) = &mut self.probe {
-                probe.read(&read);
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Some(witness) = &mut probe.diagnostic {
-                    witness.stdout(&read, &self.errors, self.diagnostics.ordinary());
-                }
-            }
-            match read {
-                Ok(0) => {
-                    self.drain_errors(Drain::Eof)?;
-                    bail!("Steel worker exited: {}", self.diagnostic());
-                },
-                Ok(count) => {
-                    #[cfg(test)]
-                    if let Some(probe) = &mut self.probe {
-                        probe.body_appends += 1;
-                    }
-                    self.received.extend_from_slice(&buffer[..count]);
-                },
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.check_alive(deadline)?;
-                    self.poll(deadline, false)?;
-                    #[cfg(test)]
-                    if let Some(probe) = &mut self.probe {
-                        probe.after_receive_poll()?;
-                    }
-                },
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Err(error) => return Err(error).context("read Steel worker response"),
-            }
-            self.drain_errors(Drain::Live)?;
-            if Instant::now() >= deadline {
+                probe: &mut self.probe,
                 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                if let Some(guard) = &self.process.1 {
-                    guard.mark(Cause::Deadline);
-                }
-                self.process.terminate();
-                bail!("Steel worker exceeded 30 second deadline");
-            }
-        }
+                pressure: &mut self.pressure,
+            },
+        )
     }
-
-    fn check_alive(&mut self, deadline: Instant) -> Result<()> {
-        self.drain_errors(Drain::Live)?;
-        if Instant::now() >= deadline {
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            if let Some(guard) = &self.process.1 {
-                guard.mark(Cause::Deadline);
-            }
-            self.process.terminate();
-            bail!("Steel worker exceeded 30 second deadline");
-        }
-        if let Some(status) = self.process.status()? {
-            // A final write can land between the last empty read and try_wait.
-            self.drain_errors(Drain::Status)?;
-            if let Some(cause) = self.diagnostics.terminal() {
-                bail!(
-                    "{cause}\nstderr: {}\nSteel worker exited with {status}",
-                    self.diagnostic()
-                );
-            }
-            bail!("Steel worker exited with {status}: {}", self.diagnostic());
-        }
-        Ok(())
+    fn send_frame(&mut self, frame: &[u8], deadline: Instant) -> Result<()> {
+        let (x, mut io) = self.split();
+        x.send(&mut io, frame, deadline)
     }
+    fn receive(&mut self, deadline: Instant) -> Result<Response> {
+        let (x, mut io) = self.split();
+        let payload = x.receive(&mut io, deadline)?;
+        #[cfg(test)]
+        if let Some(probe) = &mut self.probe {
+            probe.decodes += 1;
+        }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let Some(w) = self.probe.as_mut().and_then(|p| p.watch.as_mut()) {
+            w.decode(&payload);
+        }
+        serde_json::from_slice(&payload).context("decode Steel worker response")
+    }
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn diagnostic(&self) -> String {
+        String::from_utf8_lossy(self.diagnostics.ordinary()).into_owned()
+    }
+}
 
+struct Session<'a, P = Process> {
+    process: &'a P,
+    diagnostics: &'a mut Diagnostics,
+    #[cfg(test)]
+    probe: &'a mut Option<tests::Probe>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pressure: &'a mut Option<tests::native_scope::Pressure>,
+}
+impl<P> Session<'_, P> {
     fn diagnostic(&self) -> String {
         String::from_utf8_lossy(self.diagnostics.ordinary()).into_owned()
     }
 
-    fn drain_errors(&mut self, site: Drain) -> Result<()> {
+    fn drain_errors(
+        &mut self,
+        errors: &mut ChildStderr,
+        #[cfg(test)] _output: &mut ChildStdout,
+        site: Drain,
+    ) -> Result<()> {
         let available = if site == Drain::Live {
             0
         } else {
-            queued(&self.errors)
+            queued(errors)
         };
         let result = self
             .diagnostics
             .drain(site, available, |buffer, _ordinary| {
                 #[cfg(test)]
-                if let Some(probe) = &mut self.probe {
+                if let Some(probe) = self.probe {
                     probe.io.stderr_reads += 1;
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some(w) = &mut probe.watch {
+                        return w.diagnostic(site, errors, buffer);
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if let Some(witness) = &mut probe.diagnostic {
-                        return witness.read(
-                            site,
-                            &mut self.output,
-                            &mut self.errors,
-                            buffer,
-                            _ordinary,
-                        );
+                        return witness.read(site, _output, errors, buffer, _ordinary);
                     }
                 }
-                self.errors.read(buffer)
+                errors.read(buffer)
             });
         // The extra post-wait read cannot supersede an observed exit.
         if site == Drain::Status {
@@ -606,56 +419,7 @@ impl WorkerRuntime {
         }
         result.context("read Steel worker diagnostics")
     }
-
-    fn poll(&mut self, deadline: Instant, writing: bool) -> Result<()> {
-        let mut descriptors = [
-            libc::pollfd {
-                fd: if writing { self.input.as_raw_fd() } else { -1 },
-                events: libc::POLLOUT,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.output.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.errors.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(10));
-        let timeout = wait.as_millis() as libc::c_int;
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let started = Instant::now();
-        let result = unsafe {
-            libc::poll(
-                descriptors.as_mut_ptr(),
-                descriptors.len() as libc::nfds_t,
-                timeout,
-            )
-        };
-        let error = (result < 0).then(io::Error::last_os_error);
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        if writing && let Some(pressure) = &mut self.pressure {
-            pressure.poll(&descriptors, timeout, result, started, deadline);
-        }
-        #[cfg(test)]
-        if let Some(probe) = &mut self.probe {
-            probe.poll(&descriptors, timeout, result);
-        }
-        if let Some(error) = error
-            && error.kind() != io::ErrorKind::Interrupted
-        {
-            return Err(error).context("poll Steel worker pipes");
-        }
-        Ok(())
-    }
 }
-
 impl Drop for WorkerRuntime {
     fn drop(&mut self) {
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -664,16 +428,6 @@ impl Drop for WorkerRuntime {
         }
         self.process.terminate();
     }
-}
-
-fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
-    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(io::Error::last_os_error()).context("set Steel worker pipe nonblocking");
-    }
-    Ok(())
 }
 
 #[cfg(test)]

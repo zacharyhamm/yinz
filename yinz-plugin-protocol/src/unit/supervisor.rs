@@ -708,6 +708,9 @@ mod cleanup {
                 child,
                 original_group: pid,
                 progress: Progress::Owned,
+                attached: false,
+                #[cfg(feature = "test-support")]
+                observer: None,
                 attempted_signal: false,
                 observation: None,
                 initial_group: SignalOutcome::Skipped,

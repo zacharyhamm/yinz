@@ -709,6 +709,7 @@ fn final_send_reaps_before_return() {
 #[test]
 fn quiet_receive_interrupts() {
     let mut c = Case::new(Config::cleanup_live());
+    let _writers = [c.w.hold(1), c.w.hold(2)];
     let deadline = future();
     let start = Instant::now();
     c.on(move |_, w, token, _, e| {
@@ -2226,4 +2227,22 @@ fn stderr_batches_eof_and_late_exit_diagnostics() {
     ] {
         late(mode);
     }
+}
+
+#[test]
+fn final_reply_after_fresh_would_block_survives_retirement() {
+    let mut c = Case::new(natural());
+    c.on(|_, w, _, t, event| {
+        if let ReadResult(Err(libc::EAGAIN)) = event {
+            assert_eq!(t.results, [Err(libc::EAGAIN)]);
+            w.running();
+            w.out(&wire(FIRST));
+            w.exit();
+        }
+        Pass
+    });
+    assert_eq!(c.receive().unwrap(), FIRST);
+    c.exited();
+    assert_eq!(c.trace().results.first(), Some(&Err(libc::EAGAIN)));
+    finish(&mut c);
 }

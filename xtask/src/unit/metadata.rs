@@ -308,6 +308,7 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     let cargo = crate::cargo().unwrap();
     let root = "yinz-plugin-protocol";
     let metadata = get_cargo_metadata(&sh).unwrap();
+    steel_protocol_edges(&metadata);
     let protocol = metadata["packages"]
         .as_array()
         .unwrap()
@@ -544,4 +545,184 @@ fn vendored_parser_is_not_a_yinz_dependency_layer() {
             "name": "vte", "kind": "dev", "target": null
         }));
     validate_dependency_boundaries(&metadata).unwrap();
+}
+
+const STEEL_OS: &str = r#"any(target_os="linux",target_os="macos")"#;
+
+fn steel_protocol_edges(metadata: &Value) {
+    let steel = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "yinz-steel")
+        .unwrap();
+    let edges: Vec<_> = steel["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["name"] == "yinz-plugin-protocol")
+        .collect();
+    assert_eq!(edges.len(), 3);
+    for (kind, target, features) in [
+        (Value::Null, Value::Null, json!([])),
+        (
+            Value::Null,
+            json!(r#"cfg(any(target_os = "linux", target_os = "macos"))"#),
+            json!(["process-supervisor"]),
+        ),
+        (json!("dev"), Value::Null, json!(["test-support"])),
+    ] {
+        let edge = edges
+            .iter()
+            .find(|d| d["kind"] == kind && d["target"] == target)
+            .unwrap();
+        assert_eq!(edge["features"], features);
+        assert_eq!(edge["optional"], false);
+        assert_eq!(edge["rename"], Value::Null);
+        assert_eq!(edge["path"], edges[0]["path"]);
+    }
+}
+
+// Check the attribute at the actual declaration. A successful Cargo tree
+// cannot prove that the selected Rust modules exist on that target.
+fn declaration(source: &str, item: &str, predicate: &str) {
+    let compact: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let item = item.replace(' ', "");
+    assert_eq!(compact.matches(&item).count(), 1, "{item}");
+    let before = compact.split_once(&item).unwrap().0;
+    let before = if predicate.is_empty() {
+        before
+    } else {
+        before
+            .strip_suffix(&format!("#[cfg({predicate})]"))
+            .unwrap_or_else(|| panic!("missing cfg({predicate}) on {item}"))
+    };
+    assert!(!before.ends_with(']'), "unexpected attribute on {item}");
+}
+
+fn steel_sources() {
+    let client =
+        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/client.rs")).unwrap();
+    let unix =
+        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/client/unix.rs"))
+            .unwrap();
+    let attached =
+        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/client/attached.rs"))
+            .unwrap();
+    let worker =
+        fs::read_to_string(crate::project_root().join("yinz-steel/src/worker/mod.rs")).unwrap();
+    let steel = fs::read_to_string(crate::project_root().join("yinz-steel/src/lib.rs")).unwrap();
+    let protocol =
+        fs::read_to_string(crate::project_root().join("yinz-plugin-protocol/src/lib.rs")).unwrap();
+    declaration(&steel, "pub mod worker;", "");
+    for item in [
+        "mod client;",
+        "pub(crate) use client::Process;",
+        "pub use client::WorkerRuntime;",
+        "pub use server::run_worker;",
+    ] {
+        declaration(&worker, item, "");
+    }
+    declaration(&client, "pub(crate) use transport::Process;", "");
+    declaration(&client, "pub struct WorkerRuntime {", "");
+    for item in ["mod attached;", "use attached as transport;"] {
+        declaration(&client, item, STEEL_OS);
+    }
+    declaration(&client, "mod unix;", &format!("any(test,not({STEEL_OS}))"));
+    declaration(
+        &client,
+        "use unix as transport;",
+        &format!("not({STEEL_OS})"),
+    );
+    for item in ["pub mod supervisor;", "pub mod exchange;"] {
+        declaration(
+            &protocol,
+            item,
+            &format!(r#"all(feature="process-supervisor",{STEEL_OS})"#),
+        );
+    }
+    assert!(attached.contains("FrameExchange::spawn_steel_compatible"));
+    for source in [&unix, &client] {
+        for prefix in ["exchange::", "supervisor::", "::exchange", "::supervisor"] {
+            assert!(!source.contains(prefix), "shared process import {prefix}");
+        }
+    }
+}
+
+#[test]
+fn steel_worker_target_boundary() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    steel_protocol_edges(&get_cargo_metadata(&sh).unwrap());
+    steel_sources();
+    for (triple, os, attached) in [
+        ("x86_64-unknown-linux-gnu", "linux", true),
+        ("aarch64-apple-darwin", "macos", true),
+        ("x86_64-unknown-freebsd", "freebsd", false),
+    ] {
+        let cfg = cmd!(sh, "rustc --print cfg --target {triple}")
+            .read()
+            .unwrap();
+        assert!(cfg.lines().any(|line| line == "unix"));
+        assert!(cfg
+            .lines()
+            .any(|line| line == format!("target_os=\"{os}\"")));
+        assert_eq!(STEEL_OS.contains(&format!("target_os=\"{os}\"")), attached);
+        let tree = |package: &str, edges: &str, flags: &[&str]| {
+            let format = "{p}\t{f}";
+            let output=cmd!(sh,"{cargo} tree --locked -p {package} --target {triple} --edges {edges} --depth 1 --prefix depth --format {format} --color never")
+                .args(flags).read().unwrap();
+            output
+                .lines()
+                .map(|line| line.trim_end_matches(" (*)").trim_end().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let protocol = "yinz-plugin-protocol";
+        for edges in ["normal", "normal,dev"] {
+            let rows = tree("yinz-steel", edges, &[]);
+            let direct: Vec<_> = rows
+                .iter()
+                .filter(|row| row.starts_with("1yinz-plugin-protocol "))
+                .collect();
+            assert_eq!(direct.len(), 1, "{triple} {edges}");
+            let mut features = Vec::new();
+            if attached {
+                features.push("process-supervisor");
+            }
+            if edges == "normal,dev" {
+                features.push("test-support");
+            }
+            assert_eq!(
+                direct[0].split_once('\t').map_or("", |(_, f)| f),
+                features.join(","),
+                "{triple} {edges}"
+            );
+        }
+        for enabled in [false, true] {
+            let flags = if enabled {
+                &["--features", "process-supervisor"][..]
+            } else {
+                &[]
+            };
+            let rows = tree(protocol, "normal", flags);
+            let root = rows
+                .iter()
+                .find(|row| row.starts_with("0yinz-plugin-protocol "))
+                .unwrap();
+            assert_eq!(
+                root.split_once('\t').map_or("", |(_, f)| f),
+                if enabled { "process-supervisor" } else { "" }
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.starts_with("1libc ")).count(),
+                usize::from(enabled && attached),
+                "{triple}"
+            );
+        }
+    }
 }

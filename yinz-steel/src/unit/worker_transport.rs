@@ -3,6 +3,9 @@ use crate::modules::SourceRoot;
 use crate::worker::protocol::tests::{capacity_overflow, legacy_frame};
 use serde_json::json;
 use std::{collections::TryReserveError, os::unix::ffi::OsStrExt};
+use std::{io, os::fd::AsRawFd, time::Duration};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{io::Write, os::unix::process::CommandExt, process::Child, sync::Mutex};
 use yinz_plugin_protocol::frame::FrameSize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +67,8 @@ struct CallClock {
 
 #[derive(Default)]
 pub(super) struct Probe {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) watch: Option<adapter::Watch>,
     stages: Vec<Staging>,
     fault: Option<Stage>,
     exchanges: usize,
@@ -85,6 +90,10 @@ pub(super) struct Probe {
 
 impl Probe {
     pub(super) fn stage(&mut self, request: &Request) -> Result<Vec<u8>, FrameError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(w) = &self.watch {
+            w.stage(request);
+        }
         assert!(self.stages.len() < 3, "unexpected additional staged frame");
         let (phase, reply_ok) = match request {
             Request::Call(_) => (Stage::Call, None),
@@ -155,6 +164,10 @@ impl Probe {
     }
 
     pub(super) fn call_deadline(&mut self, origin: Instant, deadline: Instant) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(w) = &mut self.watch {
+            w.deadline(origin, deadline);
+        }
         if let Some(clock) = &mut self.clock {
             clock.events.push(Timing::Deadline { origin, deadline });
         }
@@ -628,9 +641,9 @@ fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
     let pid = worker.process_id();
     let interrupt = worker.interruption_handle();
     let header = [0x06, 0, 0, 1];
-    assert!(worker.received.is_empty());
-    worker.received.extend_from_slice(&header);
-    let capacity = worker.received.capacity();
+    assert!(worker.transport.pending().is_empty());
+    worker.transport.seed(&header);
+    let capacity = worker.transport.pending().capacity();
     worker.probe = Some(Probe::default());
     let result = worker.receive(Instant::now() + DEADLINE);
     reaped(pid);
@@ -641,8 +654,8 @@ fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
     assert_eq!(probe.receive_size, None);
     assert_eq!(probe.decodes, 0);
     assert_eq!(probe.body_appends, 0);
-    assert_eq!(worker.received, header);
-    assert_eq!(worker.received.capacity(), capacity);
+    assert_eq!(*worker.transport.pending(), header);
+    assert_eq!(worker.transport.pending().capacity(), capacity);
     assert!(capacity <= 8192);
     drop(interrupt);
 }
@@ -651,9 +664,9 @@ fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
 fn worker_admits_exact_cap_header_and_polls_for_body() {
     let mut worker = worker();
     let pid = worker.process_id();
-    assert!(worker.received.is_empty());
-    worker.received.extend_from_slice(&EXACT_HEADER);
-    let capacity = worker.received.capacity();
+    assert!(worker.transport.pending().is_empty());
+    worker.transport.seed(&EXACT_HEADER);
+    let capacity = worker.transport.pending().capacity();
     worker.probe = Some(Probe {
         stop_after_receive_poll: true,
         ..Probe::default()
@@ -680,8 +693,8 @@ fn worker_admits_exact_cap_header_and_polls_for_body() {
     assert_eq!(
         enabled_descriptors,
         [
-            (worker.output.as_raw_fd(), libc::POLLIN),
-            (worker.errors.as_raw_fd(), libc::POLLIN),
+            (worker.transport.pipes().1.as_raw_fd(), libc::POLLIN),
+            (worker.transport.pipes().2.as_raw_fd(), libc::POLLIN),
         ],
         "pending body poll should only watch the worker's output pipes"
     );
@@ -689,10 +702,10 @@ fn worker_admits_exact_cap_header_and_polls_for_body() {
     assert_eq!(poll.result, 0, "worker pipes should still be pending");
     assert_eq!(probe.decodes, 0);
     assert_eq!(probe.body_appends, 0);
-    assert_eq!(worker.received, EXACT_HEADER);
-    assert_eq!(worker.received.capacity(), capacity);
+    assert_eq!(*worker.transport.pending(), EXACT_HEADER);
+    assert_eq!(worker.transport.pending().capacity(), capacity);
     assert!(capacity <= 8192);
-    worker.received.drain(..HEADER_LEN);
+    worker.transport.seed(&[]);
     assert_recovery(&mut worker, pid);
 }
 
@@ -700,10 +713,11 @@ fn worker_admits_exact_cap_header_and_polls_for_body() {
 fn worker_malformed_response_consumes_one_buffered_frame() {
     let mut worker = worker();
     let pid = worker.process_id();
-    assert!(worker.received.is_empty());
+    assert!(worker.transport.pending().is_empty());
     let following = legacy_frame(r#"{"Finished":{"Ok":{"Text":"following"}}}"#);
-    worker.received = legacy_frame("{");
-    worker.received.extend_from_slice(&following);
+    worker
+        .transport
+        .seed(&[legacy_frame("{"), following.clone()].concat());
     worker.probe = Some(Probe::default());
     let deadline = Instant::now() + DEADLINE;
     let error = worker
@@ -720,12 +734,12 @@ fn worker_malformed_response_consumes_one_buffered_frame() {
     assert_eq!(cause.classify(), serde_json::error::Category::Eof);
     assert_eq!((cause.line(), cause.column()), (1, 1));
     assert!(causes.next().is_none());
-    assert_eq!(worker.received, following);
+    assert_eq!(*worker.transport.pending(), following);
     assert!(matches!(
         worker.receive(deadline).unwrap(),
         Response::Finished(Ok(Output::Text(text))) if text == "following"
     ));
-    assert!(worker.received.is_empty());
+    assert!(worker.transport.pending().is_empty());
     let probe = worker.probe.take().unwrap();
     assert_eq!(probe.decodes, 2);
     assert_eq!(probe.body_appends, 0);
@@ -967,3 +981,45 @@ fn worker_native_entry_rejects_unqualified_runs_before_launch() {
     assert!(error.explain(&refused).contains("unset NEXTEST_RETRIES"));
     assert_eq!(boundaries, 0);
 }
+
+#[test]
+fn worker_unix_transport_surface() {
+    use crate::worker::WorkerRuntime as Runtime;
+    use unix::{Process as UnixProcess, Transport};
+    let _: fn(Command) -> Result<(Arc<UnixProcess>, Transport)> = Transport::spawn;
+    let _: fn(&mut Transport, &mut Session<'_, UnixProcess>, &[u8], Instant) -> Result<()> =
+        Transport::send;
+    let _: fn(&mut Transport, &mut Session<'_, UnixProcess>, Instant) -> Result<Vec<u8>> =
+        Transport::receive;
+    let _: fn(&UnixProcess) -> Result<Option<std::process::ExitStatus>> = UnixProcess::status;
+    let _: fn(&UnixProcess) = UnixProcess::terminate;
+    let _: fn(&UnixProcess) -> u32 = UnixProcess::pid;
+    type HostCallback = fn(Value) -> Result<Value>;
+    let _: fn(&Path, HostCallback) -> Result<Runtime> = Runtime::new;
+    let _: fn(&Runtime) -> InterruptHandle = Runtime::interruption_handle;
+    let _: fn(&mut Runtime) -> Result<String> = Runtime::take_output;
+    let _: fn(&mut Runtime) -> Result<String> = Runtime::take_logs;
+    let _: fn(&mut Runtime, &str) -> Result<EvalOutput> = Runtime::eval;
+    let _: fn(&mut Runtime, &str, Option<&Path>) -> Result<EvalOutput> = Runtime::eval_with_path;
+    let _: fn(&mut Runtime, &str) -> Result<Value> = Runtime::value;
+    let _: fn(&mut Runtime, &str, Vec<Value>) -> Result<Value> = Runtime::invoke;
+    let _: fn(&mut Runtime, SourceRoot) = Runtime::set_source_root;
+    let _: fn(&mut Runtime, crate::ServerMetadata) -> Result<()> = Runtime::set_server_metadata;
+    let _: fn(&mut Runtime, Value) -> Result<()> = Runtime::load;
+    let _: [fn(&mut Runtime, Value) -> Result<bool>; 4] = [
+        Runtime::update,
+        Runtime::pipe,
+        Runtime::web,
+        Runtime::palette,
+    ];
+    let _: fn(&mut Runtime, usize, usize) -> Result<String> = Runtime::render;
+    let _: fn(&mut Runtime) -> Result<()> = Runtime::unload;
+    let _: fn(Arc<crate::worker::Process>) -> InterruptTarget = InterruptTarget::Process;
+    let _: fn(&crate::worker::Process) = Process::terminate;
+    let _: fn(&InterruptHandle) = InterruptHandle::interrupt;
+    let _: fn(&InterruptHandle) = InterruptHandle::resume;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/adapter.rs"]
+pub(super) mod adapter;
