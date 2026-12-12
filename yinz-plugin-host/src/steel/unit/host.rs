@@ -3081,3 +3081,634 @@ fn bulk_delete_preserves_timeout_and_inventory_errors() {
     );
     assert!(saved.exists());
 }
+
+// Keep the instruction queue under test control so no scheduled tick or
+// permission wake can advance the guest between a call and its observation.
+type Instructions = channels::Receiver<(PluginInstruction, yinz_types::diagnostics::ErrorContext)>;
+
+fn controlled_env() -> (PluginEnv, Instructions) {
+    let mut env = env();
+    let (sender, receiver) = channels::unbounded();
+    env.senders.to_plugin = Some(SenderWithContext::new(sender));
+    (env, receiver)
+}
+
+fn grant_request(map: &PluginMap, running: &RunningPlugin, instructions: &Instructions) {
+    let env = running.env();
+    let (plugin, instance, client, permissions) = instructions
+        .try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PluginInstruction::RequestPermissions {
+                plugin_id,
+                instance_id,
+                client_id,
+                permissions,
+            } => Some((plugin_id, instance_id, client_id, permissions)),
+            _ => None,
+        })
+        .expect("pending permission request");
+    assert_eq!(
+        (plugin, instance, client),
+        (env.plugin_id, running.instance_id, env.client_id)
+    );
+    assert_eq!(permissions, [PermissionType::ReadFiles]);
+    let target = map.permission_instance(plugin, instance).unwrap();
+    assert_eq!(target.owner, client);
+    let workers = target.workers.unwrap();
+    assert_eq!(Some(workers.parent_generation), running.generation());
+    let mut grants = target.host.permissions().unwrap_or_default();
+    grants.extend(&permissions);
+    target.host.set_permissions(grants);
+    workers.permission_answer(
+        &env.senders,
+        plugin,
+        target.owner,
+        &permissions,
+        PermissionStatus::Granted,
+    );
+}
+
+fn register_parent(steel: SteelPlugin) -> (PluginMap, Arc<Mutex<RunningPlugin>>) {
+    let mut map = PluginMap::default();
+    let id = steel.env().plugin_id;
+    let owner = steel.env().owner_client_id;
+    let subscriptions = steel.env().subscriptions.clone();
+    let running = Arc::new(Mutex::new(RunningPlugin::new(steel, 5, 40)));
+    assert!(map
+        .insert(id, owner, running.clone(), subscriptions)
+        .is_none());
+    (map, running)
+}
+
+#[test]
+fn typed_permission_delivery_preserves_order_and_dirty() {
+    let (env, instructions) = controlled_env();
+    let steel = SteelPlugin::new(
+        r#"
+        (yinz-declare-pane)
+        (define trace "")
+        (define pending #f)
+        (define (wait dirty)
+          (set! pending (yinz-wait-for-permissions '("ReadFiles")))
+          (yinz-then pending (lambda (_)
+            (set! trace (string-append trace "private"))
+            (when dirty (yinz-request-render))))
+          (void))
+        (define (load _) (wait #f))
+        (define (update event)
+          (if (hash-contains? event "PermissionRequestResult")
+              (begin
+                (unless (yinz-pending? pending) (error "private answer came first"))
+                (set! trace "ordinary-") #t)
+              (begin (wait #t) #f)))
+        (define (render rows cols) trace)"#,
+        Path::new("test.scm"),
+        env,
+        Arc::default(),
+    )
+    .unwrap();
+    let (map, parent) = register_parent(steel);
+    let mut running = parent.lock().unwrap();
+    running.load(&Default::default()).unwrap();
+    assert!(running.plugin_tick().unwrap());
+    assert!(!running.plugin_tick().unwrap());
+    grant_request(&map, &running, &instructions);
+    assert!(running
+        .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
+        .unwrap());
+    assert!(!running.plugin_tick().unwrap());
+    assert_eq!(running.render(5, 40).unwrap(), b"ordinary-private");
+
+    assert!(!running
+        .update(&Event::CustomMessage("next".into(), String::new()))
+        .unwrap());
+    grant_request(&map, &running, &instructions);
+    assert!(running.plugin_tick().unwrap());
+    assert!(!running.plugin_tick().unwrap());
+    assert_eq!(running.render(5, 40).unwrap(), b"ordinary-privateprivate");
+    running.dispose();
+}
+
+#[test]
+fn headless_private_permission_makes_selected_parent_ready_on_update() {
+    use yinz_types::input::layout::{RunPlugin, RunPluginOrAlias};
+    use yinz_types::web::{ApplicationPhase, SiteHandle};
+    let (mut env, instructions) = controlled_env();
+    env.surface = crate::plugin_panes::Surface::Headless;
+    env.set_permissions([PermissionType::RunCommands].into());
+    let id = env.plugin_id;
+    let site = SiteHandle::default();
+    let web = crate::web_host::WebHost::new(Some(site.clone()));
+    web.configure(&yinz_bus::web::WebPluginParams {
+        plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: env.plugin_config.location.clone(),
+            ..Default::default()
+        }),
+        site: site.clone(),
+        application: Default::default(),
+    });
+    web.reserve(id);
+    let load = 392;
+    web.begin_load(id, load);
+    env.web = web.clone();
+    let mut steel = SteelPlugin::new(r#"
+        (define pending #f)
+        (define phase "waiting")
+        (define (publish body)
+          (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" body))))
+        (define (load _)
+          (publish phase)
+          (set! pending (yinz-wait-for-permissions '("ReadFiles")))
+          (yinz-then pending (lambda (_)
+            (unless (equal? phase "ordinary") (error "out of order or duplicate"))
+            (set! phase "granted")
+            (publish phase))))
+        (define (update event)
+          (unless (and (equal? (hash-ref event "PermissionRequestResult") "Granted")
+                       (yinz-pending? pending)) (error "expected ordinary grant first"))
+          (set! phase "ordinary") #f)"#, Path::new("test.scm"), env, Arc::default()).unwrap();
+    assert!(!steel.pane_declared(&BTreeMap::new()).unwrap());
+    let generation = steel.generation();
+    let (map, parent) = register_parent(steel);
+    let mut running = parent.lock().unwrap();
+    assert!(!running.has_area());
+    let check = |phase, body: &[u8]| {
+        let status = web.status().unwrap();
+        let selected = web.selected(id);
+        let current = site.current().unwrap();
+        assert_eq!(status.phase, phase);
+        assert_eq!(status.ready(), phase == ApplicationPhase::Ready);
+        assert_eq!(
+            (
+                status.target,
+                status.load,
+                status.generation,
+                status.attempts
+            ),
+            (Some(id), Some(load), Some(generation), 1)
+        );
+        assert_eq!(selected, Some(generation));
+        assert_eq!(
+            (current.plugin_id, current.generation),
+            (Some(id), generation)
+        );
+        assert_eq!(current.pages["/"].bytes.as_ref(), body);
+    };
+    running.load(&Default::default()).unwrap();
+    check(ApplicationPhase::Loading, b"waiting");
+    web.permissions_pending(id, load, &HashSet::from([generation]));
+    check(ApplicationPhase::PermissionBlocked, b"waiting");
+    grant_request(&map, &running, &instructions);
+    web.permissions_pending(id, load, &HashSet::new());
+    check(ApplicationPhase::Loading, b"waiting");
+    let redraw = running
+        .update(&Event::PermissionRequestResult(PermissionStatus::Granted))
+        .unwrap();
+    check(ApplicationPhase::Ready, b"granted");
+    assert!(redraw);
+    running.dispose();
+}
+
+fn loaded_pane(env: PluginEnv, source: &str) -> RunningPlugin {
+    let configuration = env.plugin_config.initial_userspace_configuration.clone();
+    let mut steel = SteelPlugin::new(source, Path::new("test.scm"), env, Arc::default()).unwrap();
+    assert!(steel.pane_declared(configuration.inner()).unwrap());
+    let mut running = RunningPlugin::new(steel, 5, 40);
+    assert!(running.has_area());
+    running.load(&configuration).unwrap();
+    assert!(running.plugin_tick().unwrap());
+    running
+}
+
+#[test]
+fn palette_delivery_returns_render_once() {
+    use yinz_bus::command_palette::Instruction;
+    use yinz_types::command_palette::{Command, Context, Message, Reply, Scope};
+    let mut env = env();
+    env.set_permissions([PermissionType::ReadApplicationState].into());
+    let (sender, screen) = channels::unbounded();
+    env.senders.to_screen = Some(SenderWithContext::new(sender));
+    let mut running = loaded_pane(
+        env,
+        r#"
+        (yinz-declare-pane)
+        (define marker "initial")
+        (define (load _)
+          (yinz-palette-register "fixture" "Fixture" (list
+            (hash "id" "draw" "label" "Draw" "run" (lambda (_ context)
+              (set! marker "palette") (yinz-request-render) (hash "type" "close")))))
+          (void))
+        (define (render rows cols) marker)"#,
+    );
+    let command = || {
+        screen
+            .try_iter()
+            .find_map(|(instruction, _)| match instruction {
+                ScreenInstruction::CommandPalette(Instruction::Command { command, .. }) => {
+                    Some(command)
+                },
+                _ => None,
+            })
+            .expect("palette command")
+    };
+    let Command::Register {
+        registration,
+        static_actions: true,
+        ..
+    } = command()
+    else {
+        panic!("missing registration")
+    };
+    let mut scope = Scope {
+        registration,
+        opening: 1,
+        view: 1,
+        revision: 1,
+    };
+    let context = Context {
+        client_id: running.env().client_id.get(),
+        pane_id: PaneId::Plugin(running.env().plugin_id),
+        tab_id: 1,
+        current_project: None,
+        timezone: None,
+        viewport: None,
+    };
+    assert_eq!(running.render(5, 40).unwrap(), b"initial");
+    assert!(!running.plugin_tick().unwrap());
+    assert!(!running
+        .plugin_palette(&Message::Discover {
+            scope: scope.clone(),
+            context: context.clone(),
+            query: String::new(),
+            source: None
+        })
+        .unwrap());
+    let Command::Reply {
+        scope: discovered,
+        result: Ok(Reply::Actions { actions }),
+    } = command()
+    else {
+        panic!("missing actions")
+    };
+    assert_eq!(discovered, scope);
+    assert_eq!(actions.len(), 1);
+    scope.revision += 1;
+    assert!(!running.plugin_tick().unwrap());
+    assert!(running
+        .plugin_palette(&Message::Execute {
+            scope: scope.clone(),
+            context,
+            handle: actions[0].handle.clone(),
+            values: None
+        })
+        .unwrap());
+    assert!(!running.plugin_tick().unwrap());
+    assert_eq!(
+        command(),
+        Command::Reply {
+            scope,
+            result: Ok(Reply::Close)
+        }
+    );
+    assert_eq!(running.render(5, 40).unwrap(), b"palette");
+    running.dispose();
+}
+
+#[test]
+fn web_delivery_returns_render_once() {
+    use yinz_types::web::{WebAuth, WebMethod, WebReply, WebRequest};
+    let mut env = env();
+    let id = env.plugin_id;
+    let web = env.web.clone();
+    web.set_target(Some(id));
+    env.set_permissions([PermissionType::RunCommands].into());
+    let mut running = loaded_pane(
+        env,
+        r#"
+        (yinz-declare-pane)
+        (define marker "initial")
+        (yinz-web-route "GET" "/api/quiet" (lambda (_) (yinz-web-text "quiet")))
+        (yinz-web-route "GET" "/api/draw" (lambda (_)
+          (set! marker "web") (yinz-request-render) (yinz-web-text "draw")))
+        (define (render rows cols) marker)"#,
+    );
+    let generation = running.generation().unwrap();
+    assert_eq!(web.selected(id), Some(generation));
+    assert_eq!(running.render(5, 40).unwrap(), b"initial");
+    for (request_id, route, redraw) in [(1, "quiet", false), (2, "draw", true)] {
+        let (slot, mut response) = yinz_bus::web::ReplySlot::new();
+        web.admit(id, generation, request_id, slot).unwrap();
+        let request = WebRequest {
+            id: request_id,
+            method: WebMethod::Get,
+            path: format!("/api/{route}"),
+            segments: vec!["api".into(), route.into()],
+            query: vec![],
+            headers: vec![],
+            body: None,
+            auth: WebAuth {
+                session: "public".into(),
+                label: "fixture".into(),
+            },
+            deadline_ms: 9_000_000_000_000,
+        };
+        let request = crate::web_requests::guest_request(
+            &request,
+            Some(running.env().client_id),
+            &running.env().server_session,
+        );
+        assert!(!running.plugin_tick().unwrap());
+        assert_eq!(running.plugin_web(request).unwrap(), redraw);
+        assert!(!running.plugin_tick().unwrap());
+        let WebReply::Response(reply) = response.try_recv().unwrap() else {
+            panic!("missing HTTP reply")
+        };
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, route);
+    }
+    assert_eq!(running.render(5, 40).unwrap(), b"web");
+    running.dispose();
+}
+
+fn attachment(id: u32, generation: u8) -> crate::ClientId {
+    crate::ClientId::for_attachment(
+        id,
+        yinz_types::render_negotiation::AttachmentGeneration([generation; 16]),
+    )
+}
+
+#[test]
+fn typed_retirement_respects_watch_and_attachment_reuse() {
+    for explicit in [true, false] {
+        let mut env = env();
+        let old = attachment(2, 1);
+        let new = attachment(2, 2);
+        let session = env.senders.session.clone();
+        session.register_attachment(env.client_id);
+        session.register_attachment(old);
+        let (sender, screen) = channels::unbounded();
+        env.senders.to_screen = Some(SenderWithContext::new(sender));
+        env.plugin_config
+            .initial_userspace_configuration
+            .insert("shared", "true");
+        let mut plugin = SteelPlugin::new(
+            r#"
+            (yinz-declare-pane)
+            (define n 0)
+            (define gate (yinz-deferred))
+            (define late #f)
+            (define (render rows cols)
+              (set! n (+ n 1))
+              (cond
+                ((= n 1) (yinz-command (hash "ShowCursor" '(1 1))) "old")
+                ((= n 2) (yinz-then gate (lambda (_)
+                  (display "obsolete") (set! late #t) (error "retired frame failed"))))
+                ((= n 3) (yinz-deferred))
+                (else (yinz-resolve! gate #t)
+                      (yinz-then "fresh" (lambda (text)
+                        (unless late (error "missing retired callback"))
+                        (yinz-command (hash "ShowCursor" '(3 1))) text)))))"#,
+            Path::new("test.scm"),
+            env,
+            Arc::default(),
+        )
+        .unwrap();
+        let cursors = || {
+            screen
+                .try_iter()
+                .filter_map(|(message, _)| match message {
+                    ScreenInstruction::ShowPluginCursor(_, client, position) => {
+                        Some((client, position))
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        plugin.load(&BTreeMap::new(), true).unwrap();
+        plugin.env_mut().client_id = old;
+        assert_eq!(plugin.render(5, 40).unwrap(), b"old");
+        session.retire_attachment(old);
+        session.set_watched_source(Some(old));
+        plugin.retire_render(old).unwrap();
+        assert!(plugin.render_owners.contains(&old));
+        assert_eq!(plugin.render(5, 40).unwrap(), b"old");
+        assert_eq!(cursors(), [(old, Some((1, 1))), (old, Some((1, 1)))]);
+        session.set_watched_source(None);
+        plugin.env_mut().client_id = plugin.env().owner_client_id;
+        assert!(plugin.render_owners.contains(&old));
+        if explicit {
+            plugin.retire_render(old).unwrap();
+        } else {
+            plugin.tick().unwrap();
+        }
+        assert!(!plugin.render_owners.contains(&old));
+        // Probe the identical key. A different generation alone would hide a missed eviction.
+        session.set_watched_source(Some(old));
+        plugin.env_mut().client_id = old;
+        assert!(plugin.render(5, 40).unwrap().is_empty());
+        assert!(cursors().is_empty());
+        session.set_watched_source(None);
+        session.register_attachment(new);
+        plugin.env_mut().client_id = new;
+        assert_eq!(plugin.render(5, 40).unwrap(), b"fresh");
+        assert_eq!(cursors(), [(new, Some((3, 1)))]);
+        assert!(plugin.tick().unwrap());
+        assert!(!plugin.tick().unwrap());
+        plugin.dispose_with_cleanup(true);
+    }
+}
+
+fn check_survivor_redraw(explicit: bool) {
+    use crate::plugin_bridge::render_plugin_for_clients;
+    for deferred in [true, false] {
+        let (mut env, instructions) = controlled_env();
+        let id = env.plugin_id;
+        let survivor = attachment(1, 1);
+        let departing = attachment(2, 2);
+        env.client_id = survivor;
+        env.owner_client_id = survivor;
+        let session = env.senders.session.clone();
+        session.register_attachment(survivor);
+        session.register_attachment(departing);
+        let (sender, screen) = channels::unbounded();
+        env.senders.to_screen = Some(SenderWithContext::new(sender));
+        let config = &mut env.plugin_config.initial_userspace_configuration;
+        config.insert("shared", "true");
+        config.insert("deferred", if deferred { "true" } else { "false" });
+        assert!(env.plugin_config.is_shared());
+        let mut running = loaded_pane(
+            env,
+            r#"
+            (yinz-declare-pane)
+            (define delayed #f)
+            (define gate (yinz-deferred))
+            (define started #f)
+            (define departed #f)
+            (define (load config) (set! delayed (equal? (hash-ref config "deferred") "true")))
+            (define (render rows cols)
+              (cond
+                ((= 1 (hash-ref (yinz-command "GetPluginIds") "client_id"))
+                 (cond ((not delayed) "quiet")
+                       (started (error "settled frame was not cached"))
+                       (else (set! started #t) (display "survivor")
+                         (yinz-then gate (lambda (_)
+                           (display "-late")
+                           (yinz-command (hash "Subscribe" '("CustomMessage")))
+                           "-done")))))
+                (departed (yinz-deferred))
+                (else (set! departed #t)
+                      (when delayed (yinz-resolve! gate #t))
+                      (yinz-command (hash "ShowCursor" '(1 1))) "departing")))"#,
+        );
+        let generation = running.generation().unwrap();
+        assert!(!running.plugin_tick().unwrap());
+        let assets = render_plugin_for_clients(id, &mut running, &[departing]).unwrap();
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].client_id, survivor);
+        assert_eq!(
+            assets[0].bytes,
+            if deferred { b"".as_slice() } else { b"quiet" }
+        );
+        assert_eq!(assets[1].client_id, departing);
+        assert_eq!(assets[1].bytes, b"departing");
+        let marker = instructions
+            .try_iter()
+            .find_map(|(instruction, _)| match instruction {
+                PluginInstruction::PluginSubscribedToEvents(plugin, actor, events, _, instance)
+                    if events.contains(&EventType::CustomMessage) =>
+                {
+                    Some((plugin, actor, instance))
+                },
+                _ => None,
+            });
+        assert_eq!(
+            marker,
+            deferred.then_some((id, survivor, running.instance_id))
+        );
+        let cursor = || {
+            screen
+                .try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    ScreenInstruction::ShowPluginCursor(_, actor, position) => {
+                        Some((actor, position))
+                    },
+                    _ => None,
+                })
+        };
+        assert_eq!(cursor(), Some((departing, Some((1, 1)))));
+        session.retire_attachment(departing);
+        assert_eq!(session.watched_source(), None);
+        assert!(!session.has_render_recipient(departing));
+        assert!(session.has_render_recipient(survivor));
+        running.env_mut().client_id = survivor;
+        if explicit {
+            running.retire_render(departing).unwrap();
+        }
+        // No draw or guest probe may consume the survivor's pending redraw.
+        assert_eq!(running.plugin_tick().unwrap(), deferred);
+        assert!(!running.plugin_tick().unwrap());
+        let assets = render_plugin_for_clients(id, &mut running, &[departing]).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].client_id, survivor);
+        assert_eq!(
+            assets[0].bytes,
+            if deferred {
+                b"survivor-late-done".as_slice()
+            } else {
+                b"quiet"
+            }
+        );
+        if deferred {
+            session.set_watched_source(Some(departing));
+            let assets = render_plugin_for_clients(id, &mut running, &[]).unwrap();
+            assert_eq!(assets.len(), 2);
+            assert_eq!(assets[1].client_id, departing);
+            assert!(assets[1].bytes.is_empty());
+            assert_eq!(cursor(), None);
+            session.set_watched_source(None);
+        }
+        assert_eq!(running.generation(), Some(generation));
+        running.dispose();
+    }
+}
+
+#[test]
+fn explicit_retirement_preserves_survivor_redraw() {
+    check_survivor_redraw(true);
+}
+
+#[test]
+fn swept_retirement_preserves_survivor_redraw() {
+    check_survivor_redraw(false);
+}
+
+#[test]
+fn repl_tick_reports_failure_and_preserves_output() {
+    use yinz_bus::ServerInstruction;
+    let mut env = env();
+    env.plugin_config = yinz_config::plugins::PluginConfig::from_run_plugin(
+        &yinz_types::input::layout::RunPlugin {
+            location: RunPluginLocation::Yinz(PluginTag::new("repl")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (sender, receiver) = channels::unbounded();
+    env.senders.to_server = Some(SenderWithContext::new(sender));
+    let mut plugin = SteelPlugin::new(
+        "",
+        &yinz_steel_builtins::asset_dir().join("repl.scm"),
+        env,
+        Arc::default(),
+    )
+    .unwrap();
+    let message = |pipe: &str, source: &str| {
+        PipeMessage::new(
+            PipeSource::Cli(pipe.into()),
+            "__yinz_repl_eval",
+            &Some(source.into()),
+            &None,
+            true,
+        )
+    };
+    for suffix in ["(void)", r#"(error "eval failed")"#] {
+        let source = format!(
+            r#"(display "immediate")
+            (%async-enqueue %async-client #f (lambda () (display " queued") (error "tick failed")))
+            {suffix}"#
+        );
+        assert!(!plugin.pipe(&message("owner", &source)).unwrap());
+        let ServerInstruction::CliPipeOutput(pipe, output) = receiver.try_recv().unwrap().0 else {
+            panic!("missing REPL output")
+        };
+        assert_eq!(pipe, "owner");
+        let reply: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(reply["output"], "immediate queued");
+        assert!(
+            reply["error"].as_str().unwrap().contains("tick failed"),
+            "{reply}"
+        );
+        assert!(plugin
+            .env()
+            .input_pipes_to_unblock
+            .lock()
+            .unwrap()
+            .remove("owner"));
+    }
+    assert!(plugin.pipe(&message("other", "1")).is_err());
+    assert!(!plugin.pipe(&message("owner", "(+ 40 2)")).unwrap());
+    let ServerInstruction::CliPipeOutput(pipe, output) = receiver.try_recv().unwrap().0 else {
+        panic!("missing recovery")
+    };
+    assert_eq!(pipe, "owner");
+    let reply: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(reply["values"], json!(["42"]));
+    assert!(reply.get("error").is_none());
+    assert!(plugin
+        .env()
+        .input_pipes_to_unblock
+        .lock()
+        .unwrap()
+        .contains("owner"));
+    plugin.dispose_with_cleanup(true);
+}

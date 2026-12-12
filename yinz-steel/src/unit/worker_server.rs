@@ -252,7 +252,9 @@ impl FrameIo for Fixture {
     fn executed(&self, result: &Result<Output>) {
         let observed = match result {
             Ok(Output::Eval(eval)) => Execution::Eval(eval.values.clone(), eval.output.clone()),
-            Ok(Output::Text(text)) => Execution::Text(text.len()),
+            Ok(
+                Output::Text(text) | Output::RenderBeforeLoad(text) | Output::RenderLoaded(text),
+            ) => Execution::Text(text.len()),
             Err(error) => Execution::Error(format!("{error:#}")),
             _ => return,
         };

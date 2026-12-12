@@ -366,27 +366,44 @@ fn worker_call_cap_rejection_is_unsent_and_preserves_pid() {
     let mut worker = worker();
     let pid = worker.process_id();
     let envelope = r#"{"Call":{"Load":""}}"#;
-    let frame = worker
-        .stage(&Request::Call(Operation::Load(escaped_value(
-            PAYLOAD_CAP,
-            envelope,
-        ))))
-        .unwrap();
-    assert_eq!(frame.len(), 100_663_300);
-    assert_eq!(frame[..HEADER_LEN], EXACT_HEADER);
-    assert!(frame[HEADER_LEN..].starts_with(br#"{"Call":{"Load":"\u0000"#));
-    drop(frame);
+    for initial_render in [false, true] {
+        let mut exact = |configuration| {
+            let request = Request::Call(
+                Load {
+                    configuration,
+                    initial_render,
+                }
+                .into(),
+            );
+            let frame = worker.stage(&request).unwrap();
+            assert_eq!(frame.len(), 100_663_300);
+            assert_eq!(frame[..HEADER_LEN], EXACT_HEADER);
+            frame
+        };
+        let frame = exact(escaped_value(PAYLOAD_CAP, envelope));
+        let prefix = if initial_render {
+            br#"{"Call":{"Ldr1":"\u0000"#
+        } else {
+            br#"{"Call":{"Load":"\u0000"#
+        };
+        assert!(frame[HEADER_LEN..].starts_with(prefix));
+        drop(frame);
+        drop(exact(super::super::tests::limit_configuration("ABCD")));
 
-    worker.probe = Some(Probe::default());
-    let error = worker
-        .load(escaped_value(PAYLOAD_CAP + 1, envelope))
-        .unwrap_err();
-    assert_eq!(
-        format!("{error:#}"),
-        "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
-    );
-    assert_unsent(&mut worker, StageFailure::Cap);
-    assert_recovery(&mut worker, pid);
+        for configuration in [
+            escaped_value(PAYLOAD_CAP + 1, envelope),
+            super::super::tests::limit_configuration("ABCDE"),
+        ] {
+            worker.probe = Some(Probe::default());
+            let error = worker.load(configuration, initial_render).unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
+            );
+            assert_unsent(&mut worker, StageFailure::Cap);
+            assert_recovery(&mut worker, pid);
+        }
+    }
 }
 
 #[test]
@@ -1010,15 +1027,23 @@ fn worker_unix_transport_surface() {
     let _: fn(&mut Runtime, &str, Vec<Value>) -> Result<Value> = Runtime::invoke;
     let _: fn(&mut Runtime, SourceRoot) = Runtime::set_source_root;
     let _: fn(&mut Runtime, crate::ServerMetadata) -> Result<()> = Runtime::set_server_metadata;
-    let _: fn(&mut Runtime, Value) -> Result<()> = Runtime::load;
-    let _: [fn(&mut Runtime, Value) -> Result<bool>; 4] = [
+    let _: fn(&mut Runtime, Value, bool) -> Result<LifecycleResult> = Runtime::load;
+    let _: [fn(&mut Runtime, Value) -> Result<LifecycleResult>; 4] = [
         Runtime::update,
         Runtime::pipe,
         Runtime::web,
         Runtime::palette,
     ];
-    let _: fn(&mut Runtime, usize, usize) -> Result<String> = Runtime::render;
-    let _: fn(&mut Runtime) -> Result<()> = Runtime::unload;
+    let _: fn(&mut Runtime, usize, usize) -> Result<LifecycleResult> = Runtime::render;
+    let _: [fn(&mut Runtime) -> Result<LifecycleResult>; 4] = [
+        Runtime::unload,
+        Runtime::unload_status,
+        Runtime::cancel,
+        Runtime::tick,
+    ];
+    let _: fn(&mut Runtime, Actor) -> Result<LifecycleResult> = Runtime::retire_client;
+    let _: fn(&mut Runtime, String, Result<PermissionStatus, String>) -> Result<LifecycleResult> =
+        Runtime::permission_result;
     let _: fn(Arc<crate::worker::Process>) -> InterruptTarget = InterruptTarget::Process;
     let _: fn(&crate::worker::Process) = Process::terminate;
     let _: fn(&InterruptHandle) = InterruptHandle::interrupt;

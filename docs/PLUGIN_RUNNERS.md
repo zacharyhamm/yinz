@@ -666,9 +666,10 @@ own delivery unblocks: a host reply or `Timer` event delivered by `update`, a
 `message` or `event`. The call reports any render request that results in its own
 `render_requested`. A runner must not hold such work back for a later `tick`.
 Work that nothing delivered unblocks stays pending until a later call settles it.
-*Today* every Steel lifecycle call except `render` and `unload` ends with
-`yinz-async-poll`, and so do the pipe dispatchers, `yinz-async-permission` and
-the worker paths.
+*Today* Steel polls during load, update, pipe, palette and web delivery.
+The private worker also polls on `Tick` and as part of `PermissionResult`,
+including an unknown request id. It does not poll on render, retirement,
+unload, status or cancellation.
 
 **Decision**: every `Call` names its operation, its acting client and the
 generation it is addressed to. A call addressed to a stale generation is dropped
@@ -695,16 +696,37 @@ waits for the matching `HostReply` before it continues. This replaces the
 | Field | Meaning |
 |---|---|
 | `value` | The operation's result value (tables below), or an error string. |
-| `render_requested` | The instance wants `render` called again. Replaces the `Changed` result and `yinz-request-render`. |
-| `loaded` | The plugin's `load` has completed, including deferred work it returned. Replaces the `%async-loaded` read. |
+| `render_requested` | The instance wants `render` called again. |
+| `loaded` | The plugin's `load` has completed, including deferred work it returned. |
 | `output` | Captured plugin output (what a guest prints). |
 | `diagnostics` | Captured diagnostic log lines. |
 | `busy` | Worker role only: a job is still settling (see [Named workers](#named-workers)). |
 
 The host logs `output` and `diagnostics` under the plugin's source identity, even
-when the call failed. Neither ever becomes frame content. One result replaces the
-up to five round trips of `SteelPlugin::with_runtime` today (enter, call, output,
-logs, `%async-loaded`) (#392, #395).
+when the call failed. Neither ever becomes frame content.
+
+*Today* the private Steel protocol returns a `LifecycleResult` for each successful
+lifecycle operation (#392). It carries `render_requested` and the SDK's actual
+`loaded` state. Only `UnloadStatus` adds `unloaded`. Only `Render` adds frame
+text, which may be empty. A typical host callback still takes four round trips
+for actor entry, the call, output and logs. Actor entry (#394) and the two port
+drains (#395) remain separate. The host combines redraw requests across a
+compound delivery and publishes the final load state to the registered web
+parent generation after both drains succeed. An ordinary permission update
+precedes its private answers. A tick delivers pending answers before polling.
+
+The same-build Steel transport limits each encoded JSON payload to 96 MiB,
+excluding the four-byte length header. Two private tag pairs keep existing
+inputs and frames within that limit. These encodings are internal to Steel
+and do not specify the v1 protocol.
+
+- `Load` and `Ldr1` encode `initial_render` false and true respectively. Both
+  wrap the unmodified configuration with 18 bytes of overhead. The separate
+  pane declaration query via `Invoke` has 46 bytes of overhead, so it can
+  accept a smaller configuration than a standalone load.
+- `Rld0` and `Rld1` encode `loaded` false and true respectively. Both wrap
+  the frame with 31 bytes of overhead beyond its escaped contents.
+  `render_requested` is implicitly false and unload status is absent.
 
 **Decision** (Q9): command, event and reply payloads are those of
 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md). This document does not repeat them.
@@ -739,18 +761,18 @@ mechanism.
 
 | Operation | Request fields | Result `value` | Capability | Replaces | Status |
 |---|---|---|---|---|---|
-| `load` | configuration (string map), `initial_render` | unit | none | `Operation::Load`; `yinz-request-render` after load | **Decision** |
+| `load` | configuration (string map), `initial_render` | unit | none | `Operation::Load` or `Operation::LoadWithRender` | **Decision** |
 | `update` | event (PLUGIN_PROTOCOL.md event shape) | unit; settles the deferred work the event unblocks, including replies and `Timer` events (`render_requested` reports change) | none | `Operation::Update` | **Decision** |
 | `pipe` | pipe message | unit; settles the deferred work the message unblocks (`render_requested` reports change) | `pipe` | `Operation::Pipe` | **Decision** |
 | `palette` | palette message | unit; settles the deferred work the message unblocks (`render_requested` reports change) | `palette` | `Operation::Palette` | **Decision** |
 | `web` | one authenticated web request | unit; settles the deferred work the request unblocks (`render_requested` reports change) | `web` | `Operation::Web` | **Decision** |
 | `render` | rows, columns | frame text, or unchanged | `render` | `Operation::Render(rows, columns)` | **Decision** |
-| `tick` | none | unit; delivers queued permission completions and settles pending deferred work (`render_requested` reports change). Sent only on the triggers in [Deferred rendering](#deferred-rendering). | none | `yinz-async-poll` | **Decision** |
-| `retire-client` | client | unit | none | `yinz-async-retire` | **Decision** |
-| `permission-result` | permission-request id, outcome | unit; resolves that request and settles the deferred work it unblocks (`render_requested` reports change) | none | `yinz-async-permission` | **Decision** |
+| `tick` | none | unit; delivers queued permission completions and settles pending deferred work (`render_requested` reports change). Sent only on the triggers in [Deferred rendering](#deferred-rendering). | none | `Operation::Tick` | **Decision** |
+| `retire-client` | client | unit | none | `Operation::RetireClient` | **Decision** |
+| `permission-result` | permission-request id, outcome | unit; resolves that request and settles the deferred work it unblocks (`render_requested` reports change) | none | `Operation::PermissionResult` | **Decision** |
 | `unload` | none | unit | none | `Operation::Unload` | **Decision** |
-| `unload-status` | none | `{finished: bool}` | none | `yinz-async-unloaded` | **Decision** |
-| `cancel` | none | unit; cancels remaining deferred work | none | `yinz-async-cancel` | **Decision** |
+| `unload-status` | none | `{finished: bool}` | none | `Operation::UnloadStatus` | **Decision** |
+| `cancel` | none | unit; cancels remaining deferred work | none | `Operation::Cancel` | **Decision** |
 
 **Decision**: `load` with `initial_render` set arms the first render for a
 plugin with a pane. The host then calls `tick` even when permission prompts hold
@@ -819,6 +841,12 @@ that settles it: the `update` that delivers its reply or `Timer` event, or a
 `pipe`, `palette`, `web`, `permission-result` or `tick`. The host then calls
 `render` again for that client and size.
 
+*Today* Steel's `Render` drains continuations and returns the accepted frame.
+If a deferred frame settles during that drain, the SDK leaves its dirty bit
+set for the next existing poll. Retiring another attachment leaves that bit
+alone. Palette and web delivery report redraw through the callback's
+`render_requested` independently of palette replies and HTTP responses.
+
 **Decision**: `retire-client` releases every frame held for that client. The
 host sends it when a client that rendered has no render recipient left.
 
@@ -840,7 +868,11 @@ under [Named workers](#named-workers).
 
 **Open**: a periodic host `tick`, or any other trigger beyond those listed above
 (including a trigger for worker-addressed ticks), and its interval. Default:
-none; v1 sends `tick` only on the listed triggers. Owner: #392.
+none. V1 sends `tick` only on the listed triggers. Owner: #392.
+
+*Today* the private Steel migration adds no periodic trigger. The session
+REPL also uses the typed `Tick` for its existing post-evaluation poll, even
+when evaluation fails. The v1 `eval` extension remains separate.
 
 **Open**: recipient validity of deferred frames (validity per recipient,
 printed-frame ownership, release of retired captures, retired worker render
@@ -879,8 +911,8 @@ correspond to `background_worker::Message` handling in
 |---|---|---|---|---|
 | `message` | name, payload; acting client of the posting call | Queued by the host; started only when the worker is not busy | `yinz-worker-message` (`Message::Job`) | **Decision** |
 | `event` | event; acting client | Only after the host's attachment-ownership and event permission checks. Claimed host replies and the worker's own `Timer` events reach it this way, as replies reach the parent through `update`. | `yinz-worker-event` (`Message::Event`) | **Decision** |
-| `tick` | none | Addressed to the worker's own generation; settles its deferred work | `yinz-async-poll` (`Message::Tick`) | **Decision** |
-| `permission-result` | permission-request id, outcome | The completion of a request this worker made, routed to it by the shared permission coordinator | `yinz-async-permission` (`Message::Permission`) | **Decision** |
+| `tick` | none | Addressed to the worker's own generation; settles its deferred work | `Operation::Tick` (`Message::Tick`) | **Decision** |
+| `permission-result` | permission-request id, outcome | The completion of a request this worker made, routed to it by the shared permission coordinator | `Operation::PermissionResult` (`Message::Permission`) | **Decision** |
 
 **Decision**: a worker's timers arrive as `event` (`Timer`) calls tagged with the
 worker's generation. A `tick` sent to the parent is never broadcast to workers.
@@ -1487,16 +1519,13 @@ owning issue.
 |---|---|---|---|---|
 | `yinz-async-enter` before each host-capable callback | `steel/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #394 | **Decision** |
 | `yinz-async-enter` for each reply during the unload grace | `steel/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #394 | **Decision** |
-| `yinz-async-retire` for owners without a recipient | `steel/mod.rs` (`with_runtime`) | Replaced by `retire-client` | #392 | **Decision** |
-| `yinz-async-retire` in `retire_render` | `steel/mod.rs` | Replaced by `retire-client` | #392 | **Decision** |
-| `yinz-async-poll` on tick | `steel/mod.rs` (`tick`) | Replaced by `tick` | #392 | **Decision** |
-| `yinz-async-poll` in the REPL | `steel/repl.rs` | Kept as a Steel-runner extension behind `eval` | #392 | **Decision** |
-| `yinz-async-unloaded` | `steel/mod.rs` | Replaced by `unload-status` | #392 | **Decision** |
-| `yinz-async-cancel` | `steel/mod.rs` | Replaced by `cancel` | #392 | **Decision** |
-| `yinz-async-permission` | `steel/mod.rs` | Replaced by `permission-result` | #392 | **Decision** |
-| `yinz-request-render` after load | `steel/mod.rs` (`load`) | Replaced by `load` `initial_render` and the `render_requested` result field | #395 | **Decision** |
-| `Output::Changed` render requests | `yinz-steel/src/worker/protocol.rs` | Replaced by `render_requested` | #395 | **Decision** |
-| `%async-loaded` read | `steel/mod.rs` (`with_runtime`) | Replaced by the `loaded` result field | #395 | **Decision** |
+| `yinz-async-retire` for lost recipients and explicit disconnects | Steel worker | `RetireClient` names the client and optional attachment generation | #392 | **Implemented** |
+| `yinz-async-poll` on tick | Steel worker | `Tick` | #392 | **Implemented** |
+| Post-evaluation poll | `steel/repl.rs` | Uses `Tick` today. The v1 runner keeps polling behind `eval`. | #392, #397 | **Implemented** for private Steel |
+| `yinz-async-unloaded` and `yinz-async-cancel` | Steel worker | `UnloadStatus` and `Cancel` | #392 | **Implemented** |
+| `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
+| `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
+| `Output::Changed` and host read of `%async-loaded` | Steel worker | `LifecycleResult` carries `render_requested` and `loaded` | #392 | **Implemented** |
 | `yinz-worker-names` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `workers` for other runners | #393, #420 | **Decision** |
 | `yinz-pane-declared?` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `pane` for other runners | #393, #402 | **Decision** |
 | `yinz-worker-bind` | `steel/workers.rs` | Replaced by `Initialize` role `worker {name}` | #393 | **Decision** |
@@ -1506,7 +1535,7 @@ owning issue.
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
 | `SourceRequest`/`SourceReply` and `ResolverRequest`/`ResolverReply` messages | `yinz-steel/src/worker/protocol.rs` | Made Steel-internal; not part of protocol v1 | #396 | **Decision** |
-| Five-round-trip callback (enter, call, output, logs, `%async-loaded`) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #392, #395 | **Decision** |
+| Four round trips (enter, call, output, logs) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #394, #395 | **Decision** |
 | `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |

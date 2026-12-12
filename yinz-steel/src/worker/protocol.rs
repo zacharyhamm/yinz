@@ -7,9 +7,56 @@ use std::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use yinz_plugin_protocol::frame::{FrameCodec, FrameError};
+use yinz_types::data::PermissionStatus;
 
 use super::MAX_FRAME;
 use crate::EvalOutput;
+
+/// ClientId's normal serialization omits the attachment generation.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Actor {
+    pub id: u32,
+    /// Canonical attachment UUID when the client has an attachment.
+    pub generation: Option<String>,
+}
+
+impl Actor {
+    pub fn into_sdk(self) -> Value {
+        match self.generation {
+            Some(generation) => serde_json::json!({"id": self.id, "generation": generation}),
+            None => Value::from(self.id),
+        }
+    }
+}
+
+/// State at the end of a successful lifecycle operation, without an extra poll.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleResult {
+    pub render_requested: bool,
+    pub loaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Present only for an unload status query.
+    pub unloaded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Present for every render, including empty frames.
+    pub frame: Option<String>,
+}
+
+pub(super) struct Load {
+    pub configuration: Value,
+    pub initial_render: bool,
+}
+
+// Both tags leave the full legacy configuration budget (18 bytes of overhead).
+impl From<Load> for Operation {
+    fn from(load: Load) -> Self {
+        if load.initial_render {
+            Self::LoadWithRender(load.configuration)
+        } else {
+            Self::Load(load.configuration)
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
@@ -30,6 +77,16 @@ pub(super) enum Operation {
     Value(String),
     Invoke(String, Vec<Value>),
     Load(Value),
+    #[serde(rename = "Ldr1")]
+    LoadWithRender(Value),
+    Tick,
+    RetireClient(Actor),
+    PermissionResult {
+        id: String,
+        result: Result<PermissionStatus, String>,
+    },
+    UnloadStatus,
+    Cancel,
     Update(Value),
     Pipe(Value),
     Palette(Value),
@@ -55,8 +112,56 @@ pub(super) enum Output {
     Unit,
     Eval(EvalOutput),
     Value(Value),
-    Changed(bool),
+    Lifecycle(LifecycleResult),
+    // Render never requests another draw or carries unload status. Encode the
+    // remaining bit in the tag to keep the 31-byte Finished/Ok/Text overhead.
+    #[serde(rename = "Rld0")]
+    RenderBeforeLoad(String),
+    #[serde(rename = "Rld1")]
+    RenderLoaded(String),
     Text(String),
+}
+
+impl Output {
+    pub fn into_lifecycle(self, expect_status: bool) -> anyhow::Result<LifecycleResult> {
+        if let Self::Lifecycle(result) = self
+            && result.frame.is_none()
+            && result.unloaded.is_some() == expect_status
+        {
+            return Ok(result);
+        }
+        anyhow::bail!("unexpected Steel lifecycle response")
+    }
+
+    pub fn render(result: LifecycleResult) -> anyhow::Result<Self> {
+        let LifecycleResult {
+            render_requested: false,
+            loaded,
+            unloaded: None,
+            frame: Some(text),
+        } = result
+        else {
+            anyhow::bail!("invalid Steel render result");
+        };
+        Ok(if loaded {
+            Self::RenderLoaded(text)
+        } else {
+            Self::RenderBeforeLoad(text)
+        })
+    }
+
+    pub fn into_render(self) -> anyhow::Result<LifecycleResult> {
+        let (loaded, text) = match self {
+            Self::RenderBeforeLoad(text) => (false, text),
+            Self::RenderLoaded(text) => (true, text),
+            _ => anyhow::bail!("unexpected Steel render response"),
+        };
+        Ok(LifecycleResult {
+            loaded,
+            frame: Some(text),
+            ..Default::default()
+        })
+    }
 }
 
 pub(super) const STEEL_CODEC: FrameCodec = FrameCodec::new(MAX_FRAME);

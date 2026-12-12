@@ -207,7 +207,61 @@ pub(in crate::worker) fn assert_legacy_wire() {
         ),
         (
             r#"{"Call":{"Load":{"enabled":true}}}"#,
-            Request::Call(Load(json!({"enabled": true}))),
+            Request::Call(
+                super::Load {
+                    configuration: json!({"enabled":true}),
+                    initial_render: false,
+                }
+                .into(),
+            ),
+        ),
+        (
+            r#"{"Call":{"Ldr1":{"enabled":true}}}"#,
+            Request::Call(
+                super::Load {
+                    configuration: json!({"enabled":true}),
+                    initial_render: true,
+                }
+                .into(),
+            ),
+        ),
+        (r#"{"Call":"Tick"}"#, Request::Call(Tick)),
+        (r#"{"Call":"UnloadStatus"}"#, Request::Call(UnloadStatus)),
+        (r#"{"Call":"Cancel"}"#, Request::Call(Cancel)),
+        (
+            r#"{"Call":{"RetireClient":{"id":4,"generation":null}}}"#,
+            Request::Call(RetireClient(Actor {
+                id: 4,
+                generation: None,
+            })),
+        ),
+        (
+            r#"{"Call":{"RetireClient":{"id":4,"generation":"11111111-1111-1111-1111-111111111111"}}}"#,
+            Request::Call(RetireClient(Actor {
+                id: 4,
+                generation: Some("11111111-1111-1111-1111-111111111111".into()),
+            })),
+        ),
+        (
+            r#"{"Call":{"PermissionResult":{"id":"p","result":{"Ok":"Granted"}}}}"#,
+            Request::Call(PermissionResult {
+                id: "p".into(),
+                result: Ok(PermissionStatus::Granted),
+            }),
+        ),
+        (
+            r#"{"Call":{"PermissionResult":{"id":"p","result":{"Ok":"Denied"}}}}"#,
+            Request::Call(PermissionResult {
+                id: "p".into(),
+                result: Ok(PermissionStatus::Denied),
+            }),
+        ),
+        (
+            r#"{"Call":{"PermissionResult":{"id":"p","result":{"Err":"dispatch"}}}}"#,
+            Request::Call(PermissionResult {
+                id: "p".into(),
+                result: Err("dispatch".into()),
+            }),
         ),
         (
             r#"{"Call":{"Update":{"Timer":2}}}"#,
@@ -318,8 +372,19 @@ pub(in crate::worker) fn assert_legacy_wire() {
             Response::Finished(Ok(Output::Value(json!({"a": 1})))),
         ),
         (
-            r#"{"Finished":{"Ok":{"Changed":true}}}"#,
-            Response::Finished(Ok(Output::Changed(true))),
+            r#"{"Finished":{"Ok":{"Lifecycle":{"render_requested":true,"loaded":false}}}}"#,
+            Response::Finished(Ok(Output::Lifecycle(LifecycleResult {
+                render_requested: true,
+                ..Default::default()
+            }))),
+        ),
+        (
+            r#"{"Finished":{"Ok":{"Lifecycle":{"render_requested":false,"loaded":true,"unloaded":true}}}}"#,
+            Response::Finished(Ok(Output::Lifecycle(LifecycleResult {
+                loaded: true,
+                unloaded: Some(true),
+                ..Default::default()
+            }))),
         ),
         (
             r#"{"Finished":{"Err":"operation failed"}}"#,
@@ -349,6 +414,84 @@ pub(in crate::worker) fn assert_legacy_wire() {
             "{payload}"
         );
     }
+
+    for initial_render in [false, true] {
+        let configuration = json!({"initial_render":!initial_render,"configuration":"unchanged"});
+        let size = serde_json::to_vec(&configuration).unwrap().len();
+        let load = super::Load {
+            configuration: configuration.clone(),
+            initial_render,
+        };
+        let frame = STEEL_CODEC
+            .encode_json(&Request::Call(load.into()))
+            .unwrap();
+        assert_eq!(frame.len(), 4 + 18 + size);
+        assert_eq!(frame[..4], ((size + 18) as u32).to_be_bytes());
+        let decoded: Request = Probe::input(frame).read().unwrap();
+        let (flag, value) = match decoded {
+            Request::Call(Load(c)) => (false, c),
+            Request::Call(LoadWithRender(c)) => (true, c),
+            _ => panic!("wrong load tag"),
+        };
+        assert_eq!(flag, initial_render);
+        assert_eq!(value, configuration);
+        let pane = Request::Call(Invoke("yinz-pane-declared?".into(), vec![configuration]));
+        let frame = STEEL_CODEC.encode_json(&pane).unwrap();
+        assert_eq!(frame.len(), 4 + 46 + size);
+        assert_eq!(frame[..4], ((size + 46) as u32).to_be_bytes());
+    }
+
+    let legacy = r#"{"Finished":{"Ok":{"Text":""}}}"#;
+    assert_eq!(legacy.len(), 31);
+    assert_eq!(
+        STEEL_CODEC
+            .encode_json(&Response::Finished(Ok(Output::Text(String::new()))))
+            .unwrap(),
+        legacy_frame(legacy)
+    );
+    for (loaded, empty) in [
+        (false, r#"{"Finished":{"Ok":{"Rld0":""}}}"#),
+        (true, r#"{"Finished":{"Ok":{"Rld1":""}}}"#),
+    ] {
+        assert_eq!(empty.len(), 31);
+        for text in ["", "\0\n\""] {
+            let result = || LifecycleResult {
+                loaded,
+                frame: Some(text.into()),
+                ..Default::default()
+            };
+            let response = Response::Finished(Ok(Output::render(result()).unwrap()));
+            let frame = STEEL_CODEC.encode_json(&response).unwrap();
+            if text.is_empty() {
+                assert_eq!(frame, legacy_frame(empty));
+            }
+            let Response::Finished(Ok(output)) = Probe::input(frame).read().unwrap() else {
+                panic!("missing render")
+            };
+            assert_eq!(output.into_render().unwrap(), result());
+            assert!(Output::Lifecycle(result()).into_render().is_err());
+        }
+    }
+    assert!(Output::render(LifecycleResult::default()).is_err());
+    assert!(Output::Lifecycle(LifecycleResult::default())
+        .into_lifecycle(true)
+        .is_err());
+    assert!(Output::Lifecycle(LifecycleResult {
+        unloaded: Some(false),
+        ..Default::default()
+    })
+    .into_lifecycle(false)
+    .is_err());
+    assert!(Output::RenderLoaded(String::new())
+        .into_lifecycle(false)
+        .is_err());
+    assert!(Output::Text(String::new()).into_render().is_err());
+    assert!(Output::render(LifecycleResult {
+        render_requested: true,
+        frame: Some(String::new()),
+        ..Default::default()
+    })
+    .is_err());
 
     let good = legacy_frame(r#"{"Call":"Logs"}"#);
     let probe = Probe::input([&[0; 4][..], &good].concat());

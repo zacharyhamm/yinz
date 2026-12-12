@@ -17,7 +17,7 @@ use serde_json::Value;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
-use yinz_steel::worker::WorkerRuntime as Runtime;
+use yinz_steel::worker::{Actor, LifecycleResult, WorkerRuntime as Runtime};
 use yinz_steel::InterruptHandle;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
 
@@ -53,12 +53,12 @@ pub(crate) fn runtime_count() -> usize {
 }
 
 // The SDK restores this private pair on each deferred callback. Guest APIs still see the number.
-fn actor_context(client: crate::ClientId) -> Value {
-    match client.generation() {
-        Some(generation) => serde_json::json!({
-            "id": client.get(), "generation": uuid::Uuid::from_bytes(generation.0),
-        }),
-        None => Value::from(client.get()),
+fn actor_context(client: crate::ClientId) -> Actor {
+    Actor {
+        id: client.get(),
+        generation: client
+            .generation()
+            .map(|generation| uuid::Uuid::from_bytes(generation.0).to_string()),
     }
 }
 
@@ -295,14 +295,6 @@ impl SteelPlugin {
             }
             *active = true;
         }
-        let publication =
-            (allow_host && self.env().web.is_target(self.env().plugin_id)).then(|| {
-                (
-                    self.env().web.clone(),
-                    self.env().plugin_id,
-                    self.generation,
-                )
-            });
         let session = self.env().senders.session.clone();
         let retired: Vec<_> = self
             .render_owners
@@ -328,10 +320,10 @@ impl SteelPlugin {
                 .get_mut(&self.generation)
                 .context("Steel runtime is no longer available")?;
             for owner in retired {
-                runtime.invoke("yinz-async-retire", vec![actor_context(owner)])?;
+                runtime.retire_client(actor_context(owner))?;
             }
             if allow_host {
-                runtime.invoke("yinz-async-enter", vec![actor_context(client)])?;
+                runtime.invoke("yinz-async-enter", vec![actor_context(client).into_sdk()])?;
             }
             let result = call(runtime);
             let output = runtime.take_output();
@@ -344,16 +336,36 @@ impl SteelPlugin {
             let result = result?;
             output.context("reading Steel plugin output")?;
             logs.context("reading Steel plugin diagnostics")?;
-            if let Some((web, id, generation)) = publication
-                && runtime
-                    .value("%async-loaded")
-                    .context("read web load completion")?
-                    == Value::Bool(true)
-            {
-                web.loaded(id, generation);
-            }
             Ok(result)
         })
+    }
+
+    fn with_lifecycle(
+        &mut self,
+        call: impl FnOnce(&mut Runtime) -> Result<LifecycleResult>,
+    ) -> Result<LifecycleResult> {
+        let env = self.env();
+        let publication = (env
+            .workers
+            .as_ref()
+            .is_some_and(|workers| workers.parent_generation == self.generation)
+            && env.web.is_target(env.plugin_id))
+        .then(|| (env.web.clone(), env.plugin_id, self.generation));
+        // Only publish the final callback's state after both port drains succeeded.
+        let result = self.with_runtime(true, call)?;
+        if result.loaded
+            && let Some((web, id, generation)) = publication
+        {
+            web.loaded(id, generation);
+        }
+        Ok(result)
+    }
+
+    fn call_for_redraw(
+        &mut self,
+        call: impl FnOnce(&mut Runtime) -> Result<LifecycleResult>,
+    ) -> Result<bool> {
+        Ok(self.with_lifecycle(call)?.render_requested)
     }
 
     /// Call the plugin's `load`. `initial_render` arms its first render, for a plugin that has a
@@ -368,15 +380,7 @@ impl SteelPlugin {
         let configuration =
             serde_json::to_value(configuration).context("encoding Steel configuration")?;
         let started = Instant::now();
-        let loaded = self.with_runtime(true, |runtime| {
-            runtime.load(configuration)?;
-            if initial_render {
-                // The load API has no boolean return slot, so re-arm its initial render for the
-                // host.
-                runtime.invoke("yinz-request-render", vec![])?;
-            }
-            Ok(())
-        });
+        let loaded = self.with_lifecycle(|runtime| runtime.load(configuration, initial_render));
         log::info!(
             "startup: {} plugin={} client={} generation={} phase=load elapsed={:?} ok={}",
             self.env().log_identity(),
@@ -417,12 +421,15 @@ impl SteelPlugin {
             vec![]
         };
         let event = crate::event::event_to_json(event)?;
-        self.with_runtime(true, |runtime| {
-            let mut changed = runtime.update(event)?;
+        self.call_for_redraw(|runtime| {
+            let mut result = runtime.update(event)?;
+            let mut changed = result.render_requested;
             for completion in completions {
-                changed |= deliver_permission(runtime, completion)?;
+                result = deliver_permission(runtime, completion)?;
+                changed |= result.render_requested;
             }
-            Ok(changed)
+            result.render_requested = changed;
+            Ok(result)
         })
     }
 
@@ -445,16 +452,14 @@ impl SteelPlugin {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Tick");
         let completions = self.permission_completions()?;
-        self.with_runtime(true, |runtime| {
+        self.call_for_redraw(|runtime| {
             let mut changed = false;
             for completion in completions {
-                changed |= deliver_permission(runtime, completion)?;
+                changed |= deliver_permission(runtime, completion)?.render_requested;
             }
-            changed |= runtime
-                .invoke("yinz-async-poll", vec![])?
-                .as_bool()
-                .unwrap_or(false);
-            Ok(changed)
+            let mut result = runtime.tick()?;
+            result.render_requested |= changed;
+            Ok(result)
         })
     }
 
@@ -465,7 +470,7 @@ impl SteelPlugin {
         if completion.request.generation != self.generation {
             return Ok(false);
         }
-        self.with_runtime(true, |runtime| deliver_permission(runtime, completion))
+        self.call_for_redraw(|runtime| deliver_permission(runtime, completion))
     }
 
     pub fn pipe(&mut self, message: &PipeMessage) -> Result<bool> {
@@ -475,20 +480,20 @@ impl SteelPlugin {
             return Ok(changed);
         }
         let message = serde_json::to_value(message).context("encoding Steel pipe message")?;
-        self.with_runtime(true, |runtime| runtime.pipe(message))
+        self.call_for_redraw(|runtime| runtime.pipe(message))
     }
 
     pub fn palette(&mut self, message: &yinz_types::command_palette::Message) -> Result<bool> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Palette");
         let message = serde_json::to_value(message).context("encoding Steel palette message")?;
-        self.with_runtime(true, |runtime| runtime.palette(message))
+        self.call_for_redraw(|runtime| runtime.palette(message))
     }
 
     pub fn web(&mut self, request: serde_json::Value) -> Result<bool> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Web");
-        self.with_runtime(true, |runtime| runtime.web(request))
+        self.call_for_redraw(|runtime| runtime.web(request))
     }
 
     pub(crate) fn retire_render(&mut self, client: crate::ClientId) -> Result<()> {
@@ -496,7 +501,7 @@ impl SteelPlugin {
             && self.render_owners.remove(&client)
         {
             self.with_runtime(false, |runtime| {
-                runtime.invoke("yinz-async-retire", vec![actor_context(client)])?;
+                runtime.retire_client(actor_context(client))?;
                 Ok(())
             })?;
         }
@@ -509,11 +514,12 @@ impl SteelPlugin {
         let client = self.env().client_id;
         self.render_owners.insert(client);
         let started = Instant::now();
-        let frame = self.with_runtime(true, |runtime| {
-            runtime
-                .render(rows, columns)
-                .map(|frame| frame.replace('\n', "\n\r").into_bytes())
-        })?;
+        let frame = self
+            .with_lifecycle(|runtime| runtime.render(rows, columns))?
+            .frame
+            .unwrap_or_default()
+            .replace('\n', "\n\r")
+            .into_bytes();
         if !self.is_disposed()
             && let Some(startup) = self.first_render_started.take()
         {
@@ -564,8 +570,8 @@ impl SteelPlugin {
             self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {
-                    if runtime.invoke("yinz-async-unloaded", vec![])?.as_bool() == Some(true) {
-                        runtime.invoke("yinz-async-cancel", vec![])?;
+                    if runtime.unload_status()?.unloaded == Some(true) {
+                        runtime.cancel()?;
                         return Ok(());
                     }
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -584,7 +590,8 @@ impl SteelPlugin {
                                 .issued_actors
                                 .insert(client);
                         }
-                        runtime.invoke("yinz-async-enter", vec![actor_context(client)])?;
+                        runtime
+                            .invoke("yinz-async-enter", vec![actor_context(client).into_sdk()])?;
                         runtime.update(crate::event::event_to_json(&event)?)?;
                     }
                 }
@@ -779,19 +786,10 @@ fn dispatch_command(
 fn deliver_permission(
     runtime: &mut Runtime,
     completion: crate::permissions::Completion,
-) -> Result<bool> {
+) -> Result<LifecycleResult> {
     #[cfg(test)]
     let _permission = crate::reply_verifier::request("Permission", (&completion.request).into());
-    Ok(runtime
-        .invoke(
-            "yinz-async-permission",
-            vec![
-                Value::String(completion.request.id),
-                serde_json::to_value(completion.result)?,
-            ],
-        )?
-        .as_bool()
-        .unwrap_or(false))
+    runtime.permission_result(completion.request.id, completion.result)
 }
 
 #[cfg(test)]

@@ -21,11 +21,12 @@ use unix as transport;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use yinz_plugin_protocol::frame::{FrameError, HEADER_LEN};
+use yinz_types::data::PermissionStatus;
 
 use super::{
     diagnostics::{queued, Diagnostics, Drain},
-    protocol::{frame_error, Operation, Output, Phase, Request, Response, STEEL_CODEC},
-    ARG, DEADLINE,
+    protocol::{frame_error, Load, Operation, Output, Phase, Request, Response, STEEL_CODEC},
+    Actor, LifecycleResult, ARG, DEADLINE,
 };
 use crate::{EvalOutput, InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
@@ -163,27 +164,52 @@ impl WorkerRuntime {
         }
     }
 
-    pub fn load(&mut self, configuration: Value) -> Result<()> {
-        self.unit(Operation::Load(configuration))
+    pub fn load(&mut self, configuration: Value, initial_render: bool) -> Result<LifecycleResult> {
+        self.lifecycle(
+            Load {
+                configuration,
+                initial_render,
+            }
+            .into(),
+        )
     }
-    pub fn update(&mut self, event: Value) -> Result<bool> {
-        self.changed(Operation::Update(event))
+    pub fn update(&mut self, event: Value) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Update(event))
     }
-    pub fn pipe(&mut self, message: Value) -> Result<bool> {
-        self.changed(Operation::Pipe(message))
+    pub fn pipe(&mut self, message: Value) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Pipe(message))
     }
-    pub fn palette(&mut self, message: Value) -> Result<bool> {
-        self.changed(Operation::Palette(message))
+    pub fn palette(&mut self, message: Value) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Palette(message))
     }
     /// Delivers one web request; the guest answers with an `HttpRespond` host command.
-    pub fn web(&mut self, request: Value) -> Result<bool> {
-        self.changed(Operation::Web(request))
+    pub fn web(&mut self, request: Value) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Web(request))
     }
-    pub fn render(&mut self, rows: usize, columns: usize) -> Result<String> {
-        self.text(Operation::Render(rows, columns))
+    pub fn render(&mut self, rows: usize, columns: usize) -> Result<LifecycleResult> {
+        self.call(Operation::Render(rows, columns))?.into_render()
     }
-    pub fn unload(&mut self) -> Result<()> {
-        self.unit(Operation::Unload)
+    pub fn tick(&mut self) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Tick)
+    }
+    pub fn retire_client(&mut self, actor: Actor) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::RetireClient(actor))
+    }
+    pub fn permission_result(
+        &mut self,
+        id: String,
+        result: Result<PermissionStatus, String>,
+    ) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::PermissionResult { id, result })
+    }
+    pub fn unload(&mut self) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Unload)
+    }
+    pub fn unload_status(&mut self) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::UnloadStatus)
+    }
+    pub fn cancel(&mut self) -> Result<LifecycleResult> {
+        self.lifecycle(Operation::Cancel)
     }
     pub fn take_output(&mut self) -> Result<String> {
         self.text(Operation::Output)
@@ -198,11 +224,9 @@ impl WorkerRuntime {
             _ => bail!("unexpected Steel lifecycle response"),
         }
     }
-    fn changed(&mut self, operation: Operation) -> Result<bool> {
-        match self.call(operation)? {
-            Output::Changed(changed) => Ok(changed),
-            _ => bail!("unexpected Steel event response"),
-        }
+    fn lifecycle(&mut self, operation: Operation) -> Result<LifecycleResult> {
+        let status = matches!(operation, Operation::UnloadStatus);
+        self.call(operation)?.into_lifecycle(status)
     }
     fn text(&mut self, operation: Operation) -> Result<String> {
         match self.call(operation)? {

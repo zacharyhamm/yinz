@@ -516,9 +516,13 @@ fn own(
         },
         Interrupt | Deadline => {
             let frame = STEEL_CODEC
-                .encode_json(&Request::Call(Operation::Load(json!(
-                    "x".repeat(8 * 1024 * 1024)
-                ))))
+                .encode_json(&Request::Call(
+                    Load {
+                        configuration: json!("x".repeat(8 * 1024 * 1024)),
+                        initial_render: false,
+                    }
+                    .into(),
+                ))
                 .unwrap();
             let mut sent = 0;
             loop {

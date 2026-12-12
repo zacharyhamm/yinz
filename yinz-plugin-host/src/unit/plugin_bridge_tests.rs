@@ -11104,3 +11104,170 @@ fn owned_cli_repl_records_eval_output_and_unblock() {
         }
     }
 }
+
+fn check_prior_configuration(pane: bool) {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(392);
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let declaration = if pane { "(yinz-declare-pane)" } else { "" };
+    let source = format!(
+        r#"
+        {declaration}
+        (define checked #f)
+        (define original yinz-pane-declared?)
+        (define (verify config)
+          (unless (and (equal? (hash-keys->list config) (list "x"))
+                       (equal? (hash-ref config "x") (make-string 16777207 (integer->char 27))))
+            (error "configuration changed")))
+        (set! yinz-pane-declared? (lambda (config)
+          (verify config)
+          (set! checked #t)
+          (original config)))
+        (define (load config)
+          (unless (and checked %yinz-pane-sealed) (error "missing declaration check"))
+          (verify config)
+          (yinz-command (hash "Subscribe" '("CustomMessage")))
+          (void))
+        (define (render rows cols) "intact")"#
+    );
+    let mut context = test.context(392, 1, &source);
+    // The original pane Invoke spends 46 bytes on its envelope at exactly 96 MiB.
+    let configuration =
+        PluginUserConfiguration::new(BTreeMap::from([("x".into(), "\u{1b}".repeat(16_777_207))]));
+    let scanned = yinz_steel::manifest::pane_declaration(&source)
+        .unwrap()
+        .applies(configuration.inner());
+    assert_eq!(scanned, pane);
+    assert_eq!(test.bridge.panes.lock().unwrap().scanned(id), Some(scanned));
+    context.plugin_config.initial_userspace_configuration = configuration;
+    test.load(context).unwrap();
+    let instance = test.instance_id(id, client);
+    let instructions: Vec<_> = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .map(|(i, _)| i)
+        .collect();
+    assert!(instructions.iter().any(|i| matches!(i, PluginInstruction::PluginSubscribedToEvents(plugin, owner, events, _, token)
+        if (*plugin,*owner,*token)==(id,client,instance) && events.contains(&EventType::CustomMessage))));
+    let generation = instructions
+        .iter()
+        .find_map(|i| match i {
+            PluginInstruction::PluginTick(plugin, owner, generation)
+                if (*plugin, *owner) == (id, client) =>
+            {
+                Some(*generation)
+            },
+            _ => None,
+        })
+        .expect("scheduled initial tick");
+    let (tx, rx) = std::sync::mpsc::channel();
+    test.bridge
+        .plugin_executor
+        .execute_for_plugin(id, move |_, map, _| {
+            let running = map
+                .lock()
+                .unwrap()
+                .get_running_plugin(id, Some(client))
+                .unwrap();
+            let mut running = running.lock().unwrap();
+            assert_eq!(running.instance_id, instance);
+            assert_eq!(running.generation(), Some(generation));
+            assert!(!running.is_unavailable());
+            assert_eq!(running.has_area(), pane);
+            assert_eq!(
+                running.env().surface,
+                if pane {
+                    Surface::Pane
+                } else {
+                    Surface::Headless
+                }
+            );
+            assert_eq!(running.plugin_tick().unwrap(), pane);
+            assert!(!running.plugin_tick().unwrap());
+            if pane {
+                assert_eq!(running.render(5, 20).unwrap(), b"intact");
+            }
+            tx.send(()).unwrap();
+        });
+    rx.recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    test.bridge.unload_plugin(id).unwrap();
+}
+
+#[test]
+fn pane_load_preserves_prior_configuration() {
+    check_prior_configuration(true);
+}
+
+#[test]
+fn headless_load_preserves_prior_configuration() {
+    check_prior_configuration(false);
+}
+
+#[test]
+fn typed_deferred_load_publishes_only_after_successful_delivery() {
+    use yinz_types::web::{ApplicationPhase, SiteHandle};
+    for success in [true, false] {
+        let mut test = TestBridge::new();
+        let client = ClientId::new(1);
+        test.connect(&[client]);
+        let source = test._dirs[0].path().join("plugins/builtins/web.scm");
+        std::fs::write(&source, r#"
+            (define gate (yinz-deferred))
+            (define (load config)
+              (yinz-command (hash "HttpPublish" (hash "path" "/" "content_type" "text/plain; charset=utf-8" "body" "partial")))
+              gate)
+            (define (pipe message)
+              (if (equal? (hash-ref message "name") "resolve")
+                  (yinz-resolve! gate #t)
+                  (yinz-reject! gate "load rejected"))
+              #f)"#).unwrap();
+        let site = SiteHandle::default();
+        test.bridge.web = crate::web_host::WebHost::new(Some(site.clone()));
+        let mut requests = crate::web_requests::WebRequests::new(
+            Some(yinz_bus::web::WebPluginParams {
+                plugin: yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+                    "yinz:web", &None, None, None,
+                )
+                .unwrap(),
+                site: site.clone(),
+                application: Default::default(),
+            }),
+            &test.bridge.web,
+        );
+        requests.activate(&mut test.bridge, client);
+        let id = test.bridge.web.target().unwrap();
+        test.finish_reload(id);
+        let generation = test.bridge.web.selected(id).unwrap();
+        let current = site.current().unwrap();
+        assert_eq!(
+            (current.plugin_id, current.generation),
+            (Some(id), generation)
+        );
+        assert_eq!(current.pages["/"].bytes.as_ref(), b"partial");
+        let before = test.bridge.web.status().unwrap();
+        assert_eq!(before.phase, ApplicationPhase::Loading);
+        assert_eq!(before.generation, Some(generation));
+        test.pipe(id, if success { "resolve" } else { "reject" });
+        test.wait_for_executor(id);
+        let after = test.bridge.web.status().unwrap();
+        assert_eq!(after.ready(), success);
+        assert_eq!(
+            (after.target, after.load, after.attempts),
+            (Some(id), before.load, 1)
+        );
+        if success {
+            assert_eq!(after.generation, Some(generation));
+            assert_eq!(test.bridge.web.selected(id), Some(generation));
+        } else {
+            assert!(test
+                .receiver::<PluginInstruction>()
+                .try_iter()
+                .any(|(i, _)| matches!(i,
+                PluginInstruction::PluginFailed { plugin_id, generation:Some(g), error, .. }
+                if plugin_id == id && g == generation && error.contains("load rejected"))));
+        }
+        test.bridge.unload_plugin(id).unwrap();
+    }
+}

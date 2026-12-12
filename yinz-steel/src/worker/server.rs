@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
 use std::{
     io::{self, Read, Write},
     sync::{Arc, Mutex},
@@ -6,7 +7,8 @@ use std::{
 use yinz_plugin_protocol::frame::FrameError;
 
 use super::diagnostics::{Callback, Record};
-use super::protocol::{frame_error, FrameIo, Operation, Output, Phase, Request, Response};
+use super::protocol::{frame_error, FrameIo, Load, Operation, Output, Phase, Request, Response};
+use super::LifecycleResult;
 use crate::Runtime;
 
 struct Stdio;
@@ -184,7 +186,8 @@ fn execute(
     operation: Operation,
     transport: &Transport<impl FrameIo>,
 ) -> Result<Output> {
-    Ok(match operation {
+    let mut result = LifecycleResult::default();
+    match operation {
         Operation::Eval {
             source,
             path,
@@ -205,30 +208,82 @@ fn execute(
                 } else {
                     source
                 };
-            Output::Eval(runtime.eval_with_path(&source, diagnostic_path.as_deref())?)
+            return Ok(Output::Eval(
+                runtime.eval_with_path(&source, diagnostic_path.as_deref())?,
+            ));
         },
         Operation::Metadata(metadata) => {
             runtime.set_server_metadata(metadata)?;
-            Output::Unit
+            return Ok(Output::Unit);
         },
-        Operation::Value(name) => Output::Value(runtime.value(&name)?),
-        Operation::Invoke(name, arguments) => Output::Value(runtime.invoke(&name, arguments)?),
+        Operation::Value(name) => return runtime.value(&name).map(Output::Value),
+        Operation::Invoke(name, arguments) => {
+            return runtime.invoke(&name, arguments).map(Output::Value)
+        },
+        Operation::Output => return runtime.take_output().map(Output::Text),
+        Operation::Logs => return runtime.take_logs().map(Output::Text),
         Operation::Load(configuration) => {
-            runtime.load(configuration)?;
-            Output::Unit
+            result.render_requested = load(
+                runtime,
+                Load {
+                    configuration,
+                    initial_render: false,
+                },
+            )?;
         },
-        Operation::Update(event) => Output::Changed(runtime.update(event)?),
-        Operation::Pipe(message) => Output::Changed(runtime.pipe(message)?),
-        Operation::Palette(message) => Output::Changed(runtime.palette(message)?),
-        Operation::Web(request) => Output::Changed(runtime.web(request)?),
-        Operation::Render(rows, columns) => Output::Text(runtime.render(rows, columns)?),
-        Operation::Unload => {
-            runtime.unload()?;
-            Output::Unit
+        Operation::LoadWithRender(configuration) => {
+            result.render_requested = load(
+                runtime,
+                Load {
+                    configuration,
+                    initial_render: true,
+                },
+            )?;
         },
-        Operation::Output => Output::Text(runtime.take_output()?),
-        Operation::Logs => Output::Text(runtime.take_logs()?),
-    })
+        Operation::Update(event) => result.render_requested = runtime.update(event)?,
+        Operation::Pipe(message) => result.render_requested = runtime.pipe(message)?,
+        Operation::Palette(message) => result.render_requested = runtime.palette(message)?,
+        Operation::Web(request) => result.render_requested = runtime.web(request)?,
+        Operation::Render(rows, columns) => result.frame = Some(runtime.render(rows, columns)?),
+        Operation::Tick => {
+            result.render_requested =
+                runtime.invoke("yinz-async-poll", vec![])? == Value::Bool(true)
+        },
+        Operation::RetireClient(actor) => {
+            runtime.invoke("yinz-async-retire", vec![actor.into_sdk()])?;
+        },
+        Operation::PermissionResult { id, result: answer } => {
+            let answer =
+                serde_json::to_value(answer).context("encoding Steel permission result")?;
+            result.render_requested = runtime
+                .invoke("yinz-async-permission", vec![id.into(), answer])?
+                == Value::Bool(true);
+        },
+        Operation::Unload => runtime.unload()?,
+        Operation::UnloadStatus => {
+            result.unloaded =
+                Some(runtime.invoke("yinz-async-unloaded", vec![])? == Value::Bool(true))
+        },
+        Operation::Cancel => {
+            runtime.invoke("yinz-async-cancel", vec![])?;
+        },
+    }
+    // Polling here would consume redraws from deferred render settlement.
+    result.loaded = runtime.value("%async-loaded")? == Value::Bool(true);
+    if result.frame.is_some() {
+        Output::render(result)
+    } else {
+        Ok(Output::Lifecycle(result))
+    }
+}
+
+fn load(runtime: &mut Runtime, load: Load) -> Result<bool> {
+    runtime.load(load.configuration)?;
+    if load.initial_render {
+        // Runtime::load discarded the poll result. Leave this request for the host's initial tick.
+        runtime.invoke("yinz-request-render", vec![])?;
+    }
+    Ok(load.initial_render)
 }
 
 #[doc(hidden)]

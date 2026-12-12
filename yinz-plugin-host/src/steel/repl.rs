@@ -28,8 +28,9 @@ impl SteelPlugin {
             serde_json::json!({"values": [], "output": ""})
         } else {
             let source = message.payload.as_deref().unwrap_or_default();
-            self.with_runtime(true, |runtime| {
-                let mut reply = match runtime.eval(source) {
+            let mut reply = Value::Null;
+            self.with_lifecycle(|runtime| {
+                reply = match runtime.eval(source) {
                     Ok(result) => serde_json::to_value(result).context("encoding REPL result")?,
                     Err(error) => serde_json::json!({
                         "values": [],
@@ -37,9 +38,10 @@ impl SteelPlugin {
                         "error": format!("{error:#}"),
                     }),
                 };
-                if let Err(error) = runtime.invoke("yinz-async-poll", vec![]) {
+                let tick = runtime.tick().unwrap_or_else(|error| {
                     reply["error"] = Value::String(format!("{error:#}"));
-                }
+                    LifecycleResult::default()
+                });
                 let output = runtime.take_output().unwrap_or_default();
                 if !output.is_empty() {
                     reply["output"] = Value::String(format!(
@@ -47,8 +49,9 @@ impl SteelPlugin {
                         reply["output"].as_str().unwrap_or_default(),
                     ));
                 }
-                Ok(reply)
-            })?
+                Ok(tick)
+            })?;
+            reply
         };
         let output = serde_json::to_string(&reply).context("encoding REPL pipe response")?;
         dispatch(
