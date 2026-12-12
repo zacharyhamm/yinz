@@ -67,22 +67,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(c.exchange_id, id);
         assert_eq!(c.generation, 7);
         match mode.as_str() {
-            "size" => {
-                output.write_all(&100663297u32.to_be_bytes())?;
-                output.flush()?;
-                return Ok(());
-            },
             "exit" => return Ok(()),
-            "stall" | "stderr" => {
+            "size" | "stall" | "stderr" => {
                 if mode == "stderr" {
                     eprint!("short finite diagnostic");
                 }
-                // A partial header rendezvous lets the host inject time at the next read.
-                output.write_all(&[0])?;
+                if mode == "size" {
+                    output.write_all(&100663297u32.to_be_bytes())?;
+                } else {
+                    // A partial header lets the host inject time at the next read.
+                    output.write_all(&[0])?;
+                }
                 output.flush()?;
-                let mut fd = io::stdin();
-                drop(input);
-                let _ = fd.read(&mut [0; 1]);
+                // Stay alive until the host retires us or closes stdin. Otherwise
+                // its status check can observe exit before it reads the header.
+                let _ = input.read_exact(&mut [0; 1]);
                 return Ok(());
             },
             "excess" => eprint!("short finite diagnostic"),
