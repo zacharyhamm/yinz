@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::plugin_panes::ShowPane;
+use crate::reply_verifier as rv;
 use yinz_bus::screen::AddPluginRequest;
+use yinz_types::data::CommandType as Cmd;
 
 /// A pane load as `PluginInstruction::Load` asks for one: a declared plugin floats, an
 /// undeclared one runs headless.
@@ -176,10 +178,47 @@ fn project_resolver_spawn_failure_replies_for_every_requested_project() {
     ));
 }
 
-/// Senders nothing listens to. The receivers are returned so the channels stay connected for as
-/// long as the bridge does.
+/// Stamp the budget before the bridge can release any of its fields.
+struct StartCollection(Arc<std::sync::OnceLock<Instant>>);
+impl Drop for StartCollection {
+    fn drop(&mut self) {
+        self.0.get_or_init(Instant::now);
+    }
+}
+struct BridgeOwner {
+    start: Arc<std::sync::OnceLock<Instant>>,
+    owner: Option<rv::Owner>,
+    release: Option<channels::Sender<()>>,
+    after_slot: Option<std::thread::ThreadId>,
+}
+impl Drop for BridgeOwner {
+    fn drop(&mut self) {
+        if let Some(mut owner) = self.owner.take() {
+            owner.start(*self.start.get_or_init(Instant::now));
+            if let Some(slot) = self.after_slot
+                && !owner.until(owner.by(2), |r| {
+                    r.marked(slot, "shutdown") && r.joined(slot) == Some(true)
+                })
+            {
+                owner.error("disposer release fallback")
+            }
+            if self
+                .release
+                .take()
+                .is_none_or(|tx| tx.try_send(()).is_err())
+            {
+                owner.error("map release failed")
+            }
+            owner.finish()
+        }
+    }
+}
+// Keep bridge movable. In particular neither guard runs at a consuming
+// wait_for_cleanup until the caller releases any outstanding work.
 struct TestBridge {
+    _start: StartCollection,
     bridge: PluginBridge,
+    collection: BridgeOwner,
     _receivers: Vec<Box<dyn std::any::Any>>,
     _dirs: Vec<tempfile::TempDir>,
 }
@@ -337,6 +376,12 @@ impl TestBridge {
             .unwrap();
     }
 
+    fn owner(&mut self) -> &mut rv::Owner {
+        self.collection.owner.as_mut().unwrap()
+    }
+    fn witness(&self) -> rv::Witness {
+        self.collection.owner.as_ref().unwrap().witness.clone()
+    }
     fn new() -> Self {
         let (to_pty, receive_pty) = channels::unbounded();
         let (to_screen, receive_screen) = channels::unbounded();
@@ -362,6 +407,8 @@ impl TestBridge {
         let data_dir = tempdir().unwrap();
         yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data_dir.path()).unwrap();
         let data_access = Arc::new(DataAccess::sqlite(data_dir.path()));
+        let owner = rv::Owner::new();
+        let scope = owner.scope();
         let bridge = PluginBridge::new(
             senders,
             data_dir.path().to_path_buf(),
@@ -380,8 +427,41 @@ impl TestBridge {
             crate::ServerSession::Fixed(Default::default()),
         )
         .unwrap();
-        TestBridge {
+        drop(scope);
+        let start = Arc::new(std::sync::OnceLock::new());
+        let (release, wait) = channels::bounded(1);
+        let (ready, started) = channels::bounded(1);
+        let map = bridge.plugin_map.clone();
+        let life = owner.life.clone();
+        let disposer = std::thread::Builder::new()
+            .name("map disposer".into())
+            .spawn(move || {
+                let _ = ready.try_send(());
+                let _ = wait.recv();
+                if Arc::strong_count(&map) == 1 {
+                    life.mark("sole map")
+                }
+                drop(map);
+                life.mark("map dropped");
+            });
+        match disposer {
+            Ok(h) => owner.life.handle("disposer", h),
+            Err(e) => {
+                owner.error(format!("map disposer spawn: {e}"));
+                drop(bridge);
+                owner.finish();
+                panic!("no disposer")
+            },
+        }
+        let test = TestBridge {
+            _start: StartCollection(start.clone()),
             bridge,
+            collection: BridgeOwner {
+                start,
+                owner: Some(owner),
+                release: Some(release),
+                after_slot: None,
+            },
             _receivers: vec![
                 Box::new(receive_pty),
                 Box::new(receive_screen),
@@ -391,7 +471,9 @@ impl TestBridge {
                 Box::new(receive_background_jobs),
             ],
             _dirs: vec![data_dir],
-        }
+        };
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        test
     }
 }
 
@@ -3091,9 +3173,11 @@ impl TestBridge {
                 *observed.lock() = Some(result);
             },
         );
-        done.wait_until("fixture load", Duration::from_secs(30), |result| {
-            result.as_ref().map(|_| ())
-        });
+        done.wait_until(
+            "fixture load",
+            rv::remaining(Duration::from_secs(30)),
+            |result| result.as_ref().map(|_| ()),
+        );
 
         done.lock().take().unwrap()
     }
@@ -3168,31 +3252,39 @@ impl TestBridge {
 
 #[test]
 fn temporary_data_lasts_through_before_close_and_cache_survives_shutdown() {
-    let mut test = TestBridge::new();
-    let root = test.bridge.temporary_root.path().to_path_buf();
-    let events = FileEvents::new(root.parent().unwrap());
-    let one = test.context(1, 1, SCRATCH_PLUGIN);
-    let one_path = one.plugin_own_data_dir.clone();
-    let cache = one.plugin_own_cache_dir.clone();
-    std::fs::write(one_path.join("value"), "saved by BeforeClose").unwrap();
-    test.load(one).unwrap();
-    test.grant_files(1, 1);
-    let two = test.context(2, 1, "(void)");
-    let two_path = two.plugin_own_data_dir.clone();
-    test.load(two).unwrap();
-    test.bridge.unload_plugin(PluginId::new(1)).unwrap();
-    events.wait("first plugin scratch cleanup", || !one_path.exists());
-    assert!(two_path.exists());
-    assert_eq!(
-        std::fs::read_to_string(cache.join("saved")).unwrap(),
-        "saved by BeforeClose"
-    );
-    test.bridge.cleanup(Instant::now() + Duration::from_secs(1));
-    events.wait("final plugin scratch cleanup", || !two_path.exists());
-    test.bridge
-        .wait_for_cleanup(Instant::now() + Duration::from_secs(1));
-    assert!(!root.exists());
-    assert!(cache.join("saved").exists());
+    let witness;
+    {
+        let mut test = TestBridge::new();
+        witness = test.witness();
+        let root = test.bridge.temporary_root.path().to_path_buf();
+        let events = FileEvents::new(root.parent().unwrap());
+        let one = test.context(1, 1, SCRATCH_PLUGIN);
+        let one_path = one.plugin_own_data_dir.clone();
+        let cache = one.plugin_own_cache_dir.clone();
+        std::fs::write(one_path.join("value"), "saved by BeforeClose").unwrap();
+        test.load(one).unwrap();
+        test.grant_files(1, 1);
+        let two = test.context(2, 1, "(void)");
+        let two_path = two.plugin_own_data_dir.clone();
+        test.load(two).unwrap();
+        test.bridge.unload_plugin(PluginId::new(1)).unwrap();
+        events.wait("first plugin scratch cleanup", || !one_path.exists());
+        assert!(two_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(cache.join("saved")).unwrap(),
+            "saved by BeforeClose"
+        );
+        test.bridge.cleanup(Instant::now() + Duration::from_secs(1));
+        events.wait("final plugin scratch cleanup", || !two_path.exists());
+        test.bridge
+            .wait_for_cleanup(Instant::now() + Duration::from_secs(1));
+        assert!(!root.exists());
+        assert!(cache.join("saved").exists());
+    }
+    let r = witness.snapshot();
+    r.clean();
+    r.id("disposer");
+    assert!(r.has("map dropped"));
 }
 
 #[test]
@@ -4246,41 +4338,56 @@ fn departing_client_releases_its_data_while_another_client_stays() {
 
 #[test]
 fn outstanding_work_keeps_data_alive_after_host_drop() {
-    let mut test = TestBridge::new();
-    let root = test.bridge.temporary_root.path().to_path_buf();
-    let events = FileEvents::new(root.parent().unwrap());
-    let context = test.context(1, 1, "(void)");
-    let path = context.plugin_own_data_dir.clone();
-    let in_flight = context.clone();
-    test.load(context).unwrap();
-    let started = yinz_test_support::Watched::new(false);
-    let release = yinz_test_support::Watched::new(false);
-    let observed = started.clone();
-    let finish = release.clone();
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
-        PluginId::new(1),
-        "outstanding work",
-        false,
-        move |_, _, _| {
-            let _in_flight = in_flight;
-            *observed.lock() = true;
-            finish.wait_until(
-                "release of outstanding work",
-                Duration::from_secs(30),
-                |done| done.then_some(()),
-            );
-        },
-    );
-    started.wait_until("work to start", Duration::from_secs(30), |started| {
-        started.then_some(())
-    });
-    let deadline = Instant::now();
-    test.bridge.cleanup(deadline);
-    test.bridge.wait_for_cleanup(deadline);
-    assert!(path.exists());
-    assert!(root.exists());
-    *release.lock() = true;
-    events.wait("last work owner and host root cleanup", || !root.exists());
+    let witness;
+    {
+        let mut test = TestBridge::new();
+        witness = test.witness();
+        let root = test.bridge.temporary_root.path().to_path_buf();
+        let events = FileEvents::new(root.parent().unwrap());
+        let context = test.context(1, 1, "(void)");
+        let path = context.plugin_own_data_dir.clone();
+        let in_flight = context.clone();
+        test.load(context).unwrap();
+        let started = yinz_test_support::Watched::new(false);
+        let release = yinz_test_support::Watched::new(false);
+        let observed = started.clone();
+        let finish = release.clone();
+        struct Release(yinz_test_support::Watched<bool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                *self.0.lock() = true
+            }
+        }
+        let _guard = Release(release.clone());
+        test.bridge.plugin_executor.execute_for_plugin_tagged(
+            PluginId::new(1),
+            "outstanding work",
+            false,
+            move |_, _, _| {
+                let _in_flight = in_flight;
+                *observed.lock() = true;
+                finish.wait_until(
+                    "release of outstanding work",
+                    Duration::from_secs(30),
+                    |done| done.then_some(()),
+                );
+            },
+        );
+        started.wait_until("work to start", Duration::from_secs(30), |started| {
+            started.then_some(())
+        });
+        let deadline = Instant::now();
+        test.bridge.cleanup(deadline);
+        test.bridge.wait_for_cleanup(deadline);
+        assert!(path.exists());
+        assert!(root.exists());
+        *release.lock() = true;
+        events.wait("last work owner and host root cleanup", || !root.exists());
+    }
+    let r = witness.snapshot();
+    r.clean();
+    r.id("disposer");
+    assert!(r.has("map dropped"));
 }
 
 #[test]
@@ -5295,6 +5402,8 @@ fn poisoned_plugin_teardown_releases_resources_without_calling_guest_cleanup() {
 fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
     for cached in [false, true] {
         let mut test = TestBridge::new();
+        let w = test.witness();
+        w.watch(&[Cmd::SetSelectable]);
         let id = PluginId::new(1);
         let client = ClientId::new(1);
         let context = test.context(
@@ -5308,6 +5417,7 @@ fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
 "#,
         );
         test.load(context).unwrap();
+        let original = test.instance_id(id, client);
         {
             let map = test.bridge.plugin_map.lock().unwrap();
             let plugin = map.get_running_plugin(id, Some(client)).unwrap();
@@ -5371,6 +5481,18 @@ fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
                 ScreenInstruction::SetSelectable(_, false)
             )));
         assert!(reply.claim().is_none());
+        let r = test.owner().wait(|r| !r.checked.is_empty());
+        let o = r.one(Cmd::SetSelectable, "Unload");
+        assert_eq!(
+            (
+                o.site().plugin,
+                o.site().actor,
+                o.site().instance,
+                o.site().generation
+            ),
+            (id, client, original, Some(generation))
+        );
+        assert_eq!(o.thread, r.id("slot:0"));
 
         let context = test.context(
             1,
@@ -5392,6 +5514,12 @@ fn queued_steel_reply_survives_map_removal_and_cannot_reach_replacement() {
         assert!(!instructions
             .try_iter()
             .any(|(instruction, _)| matches!(instruction, PluginInstruction::PluginFailed { .. })));
+        drop(plugin);
+        drop(test);
+        let end = w.snapshot();
+        end.clean();
+        assert_eq!(end.checked.len(), 1);
+        assert_eq!(end.one(Cmd::SetSelectable, "Unload"), o);
     }
 }
 
@@ -9026,6 +9154,8 @@ fn web_transport_request(
 fn web_transport_real_host_reply_detached_actor_and_capacity_recovery() {
     use yinz_types::web::WebReply;
     let (test, plugin, generation) = web_transport_fixture(WEB_TRANSPORT_HANDLER);
+    let w = test.witness();
+    w.watch(&[Cmd::HttpRespond]);
     let (_, mut first) = web_transport_request(&test, plugin, generation, 1, "/api/echo");
     test.wait_for_executor(plugin);
     let WebReply::Response(first) = first.try_recv().unwrap() else {
@@ -9043,6 +9173,15 @@ fn web_transport_real_host_reply_detached_actor_and_capacity_recovery() {
     let body: serde_json::Value = serde_json::from_str(&detached.body).unwrap();
     assert!(body["request"]["client"].is_null());
     assert_eq!(body["request"]["attached"], false);
+    let pair = w.snapshot();
+    assert_eq!(pair.checked.len(), 2);
+    for c in &pair.checked {
+        assert!(c.origin.at("Web"));
+        assert_eq!(
+            (c.origin.site().generation, c.origin.site().actor),
+            (Some(generation), ClientId::new(1))
+        );
+    }
     let mut pending = Vec::new();
     for id in 10..74 {
         pending.push(web_transport_request(
@@ -9074,16 +9213,71 @@ fn web_transport_real_host_reply_detached_actor_and_capacity_recovery() {
             WebReply::Response(_)
         ));
     }
-    let instance = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(plugin, None)
-        .unwrap();
-    let instance = instance.lock().unwrap();
-    assert!(instance.env().web_pending.lock().unwrap().is_empty());
-    assert_eq!(instance.env().client_id, ClientId::new(1));
+    {
+        let instance = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin, None)
+            .unwrap();
+        let instance = instance.lock().unwrap();
+        assert!(instance.env().web_pending.lock().unwrap().is_empty());
+        assert_eq!(instance.env().client_id, ClientId::new(1));
+    }
+    drop(test);
+    let r = w.snapshot();
+    r.clean();
+    for c in &r.checked {
+        r.verify(c);
+    }
+    let (test, plugin, g) = web_transport_fixture(WEB_TRANSPORT_HANDLER);
+    let w = test.witness();
+    w.watch(&[Cmd::HttpRespond]);
+    let actor = probe_client();
+    test.connect(&[actor, ClientId::new(1)]);
+    {
+        let p = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin, None)
+            .unwrap();
+        p.lock()
+            .unwrap()
+            .env_mut()
+            .plugin_config
+            .initial_userspace_configuration
+            .insert("shared", "true");
+    }
+    let (_, mut echo) = web_transport_request(&test, plugin, g, 1, "/api/echo");
+    test.wait_for_executor(plugin);
+    let WebReply::Response(reply) = echo.try_recv().unwrap() else {
+        panic!("shared echo")
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply.body).unwrap()["request"]["client"],
+        2
+    );
+    assert_eq!(
+        test.bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin, None)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .env()
+            .client_id,
+        ClientId::new(1)
+    );
+    drop(test);
+    let r = w.snapshot();
+    r.clean();
+    let o = r.one(Cmd::HttpRespond, "Web");
+    assert_eq!((o.site().generation, o.site().actor), (Some(g), actor));
 }
 #[test]
 fn web_transport_reload_fences_queued_delivery_and_closes_cloned_slots() {
@@ -10704,4 +10898,216 @@ pub(crate) fn with_open_picker(
     release.send(()).unwrap();
     test.settle(finder);
     check(request);
+}
+
+fn probe_client() -> ClientId {
+    ClientId::for_attachment(
+        2,
+        yinz_types::render_negotiation::AttachmentGeneration([13; 16]),
+    )
+}
+#[test]
+fn reply_verification_bridge_both_faults() {
+    for f in rv::BOTH {
+        let mut test = TestBridge::new();
+        let w = test.witness();
+        let client = probe_client();
+        test.connect(&[client]);
+        let id = PluginId::new(7);
+        let context = test.attachment_context(
+            7,
+            client,
+            r#"
+(yinz-declare-pane)
+(define (load config)
+ (define ids (yinz-command "GetPluginIds"))
+ (when (and (= (hash-ref ids "plugin_id") 7) (= (hash-ref ids "client_id") 2))
+  (yinz-command (hash "SetSelectable" #f))))"#,
+        );
+        w.inject(f, Cmd::GetPluginIds, |o| o.at("Load"));
+        test.load(context).unwrap();
+        test.wait_for_executor(id);
+        let instance = test.instance_id(id, client);
+        let effects = test.receiver::<ScreenInstruction>().try_iter().filter(|(i, _)| {
+            matches!(i, ScreenInstruction::SetSelectable(PaneId::Plugin(p), false) if *p == id)
+        }).count();
+        assert_eq!(effects, 1);
+        let panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(test))).unwrap_err();
+        let r = w.snapshot();
+        r.completed();
+        let o = r.fault(f, panic);
+        assert_eq!(
+            (o.site().plugin, o.site().instance, o.site().actor, o.thread),
+            (id, instance, client, r.id("slot:0"))
+        );
+        r.id("disposer");
+    }
+}
+
+#[test]
+fn implicit_bridge_drop_collects_held_named_worker_after_mismatch() {
+    let mut test = TestBridge::new();
+    let w = test.witness();
+    let client = probe_client();
+    test.connect(&[client]);
+    let id = PluginId::new(8);
+    let context = test.attachment_context(
+        8,
+        client,
+        r#"
+(yinz-register-workers (hash "probe" (lambda (name payload)
+ (define ids (yinz-command "GetPluginIds"))
+ (when (and (= (hash-ref ids "plugin_id") 8) (= (hash-ref ids "client_id") 2))
+   (yinz-post-plugin "verified" "bridge")))))
+(define (load config) (yinz-post-worker "probe" "start" ""))"#,
+    );
+    w.inject(rv::Fault::Model, Cmd::GetPluginIds, |o| {
+        o.at("Job") && o.role == "worker:probe"
+    });
+    test.load(context).unwrap();
+    test.wait_for_executor(id);
+    let prior = test.owner().wait(|r| r.first.is_some() && r.has("idle"));
+    let worker = prior.id("worker:probe");
+    let slot = prior.id("slot:0");
+    let disposer = prior.id("disposer");
+    let o = prior.one(Cmd::GetPluginIds, "Job");
+    assert_eq!(o.thread, worker);
+    let (parent, instance, workers) = {
+        let p = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(id, Some(client))
+            .unwrap();
+        let p = p.lock().unwrap();
+        (
+            p.generation().unwrap(),
+            p.instance_id,
+            p.env().workers.as_ref().unwrap().generations().unwrap(),
+        )
+    };
+    assert_eq!(
+        (
+            o.site().plugin,
+            o.site().actor,
+            o.site().instance,
+            o.site().parent
+        ),
+        (id, client, instance, Some(parent))
+    );
+    assert_eq!(workers, [o.site().generation.unwrap()]);
+    let markers = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .filter(|(i, _)| {
+            matches!(i, PluginInstruction::PluginReply(p,c,g,Event::CustomMessage(n,b),_)
+            if (*p,*c,*g) == (id,client,parent) && n == "verified" && b == "bridge")
+        })
+        .count();
+    assert_eq!(markers, 1);
+    test.collection.after_slot = Some(slot);
+    w.hold_worker("probe", test.owner().hold(worker, None));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _fixture = test;
+    }))
+    .unwrap_err();
+    let r = w.snapshot();
+    r.held(worker);
+    assert_eq!(r.first, prior.first);
+    assert_eq!(r.fault(rv::Fault::Model, panic), o);
+    assert_eq!(r.finished, Some(std::thread::current().id()));
+    assert!(r.disconnected);
+    assert_ne!(slot, disposer);
+    assert_ne!(disposer, std::thread::current().id());
+    assert!(r.marked(disposer, "sole map") && r.marked(disposer, "map dropped"));
+    assert!(r.marked(worker, "cancelled") && r.marked(worker, "worker returned"));
+    assert!(r
+        .events
+        .iter()
+        .any(|e| matches!(e,rv::Event::Started(t,by) if *t==worker && *by==disposer)));
+    assert!(r
+        .events
+        .iter()
+        .any(|e| matches!(e,rv::Event::Send(t,"worker exit",true) if *t==worker)));
+    for t in [slot, disposer, worker] {
+        assert_eq!(r.joined(t), Some(true))
+    }
+    assert_eq!(r.errors.len(), 1);
+}
+
+#[test]
+fn owned_cli_repl_records_eval_output_and_unblock() {
+    let mut test = TestBridge::new();
+    let client = probe_client();
+    test.connect(&[client]);
+    let plugin = PluginId::new(41);
+    let mut context = test.attachment_context(41, client, "(void)");
+    context.plugin_config = PluginConfig::from_run_plugin(&RunPlugin {
+        location: RunPluginLocation::Yinz(PluginTag::new("repl")),
+        ..Default::default()
+    })
+    .unwrap();
+    test.load(context).unwrap();
+    let instance = test.instance_id(plugin, client);
+    let w = test.witness();
+    w.watch(&[
+        Cmd::GetPluginIds,
+        Cmd::CliPipeOutput,
+        Cmd::UnblockCliPipeInput,
+    ]);
+    let stream = "owned-probe";
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    let expression = r#"(let ((ids (yinz-command "GetPluginIds"))) (if (and (= (hash-ref ids "plugin_id") 41) (= (hash-ref ids "client_id") 2)) 73591 0))"#;
+    test.bridge
+        .pipe_messages(
+            vec![(
+                Some(plugin),
+                Some(client),
+                PipeMessage::new(
+                    PipeSource::Cli(stream.into()),
+                    "__yinz_repl_eval",
+                    &Some(expression.into()),
+                    &None,
+                    true,
+                ),
+            )],
+            shutdown,
+            None,
+        )
+        .unwrap();
+    test.wait_for_executor(plugin);
+    let outputs: Vec<_> = test
+        .receiver::<ServerInstruction>()
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ServerInstruction::CliPipeOutput(s, text) if s == stream => {
+                Some(serde_json::from_str::<serde_json::Value>(&text).unwrap())
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["values"][0], "73591");
+    let prior = test.owner().wait(|r| r.checked.len() >= 3);
+    drop(test);
+    let end = w.snapshot();
+    end.clean();
+    for r in [&prior, &end] {
+        assert_eq!(r.checked.len(), 3);
+        for (check, kind) in r.checked.iter().zip([
+            Cmd::GetPluginIds,
+            Cmd::CliPipeOutput,
+            Cmd::UnblockCliPipeInput,
+        ]) {
+            let o = r.verify(check);
+            assert_eq!(o.command, kind);
+            assert_eq!(o.callbacks, ["Pipe", "Repl(owned-probe)"]);
+            assert_eq!(
+                (o.site().plugin, o.site().instance, o.site().actor, o.thread),
+                (plugin, instance, client, r.id("slot:0"))
+            );
+        }
+    }
 }

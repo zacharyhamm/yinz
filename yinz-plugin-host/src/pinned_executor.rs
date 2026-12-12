@@ -12,6 +12,8 @@ use yinz_types::internal_ids::PluginId;
 /// A dynamic thread pool that pins jobs to specific threads based on plugin_id
 /// Starts with 1 thread and expands when threads are busy, shrinks when plugins unload
 pub struct PinnedExecutor {
+    #[cfg(test)]
+    producer: Option<crate::reply_verifier::Producer>,
     // All pool bookkeeping under one lock. See `ExecutorState`.
     state: Arc<Mutex<ExecutorState>>,
 
@@ -68,6 +70,8 @@ impl ExecutorState {
 }
 
 struct ExecutionThread {
+    #[cfg(test)]
+    id: Option<thread::ThreadId>,
     sender: Sender<Job>,
     jobs_in_flight: Arc<AtomicUsize>, // Busy state tracking
 }
@@ -271,7 +275,11 @@ impl PinnedExecutor {
     ) -> Self {
         let max_threads = max_threads.max(1); // At least 1
 
+        #[cfg(test)]
+        let producer = crate::reply_verifier::capture();
         let thread_0 = Self::spawn_thread(
+            #[cfg(test)]
+            producer.clone(),
             0,
             senders.clone(),
             plugin_map.clone(),
@@ -279,6 +287,8 @@ impl PinnedExecutor {
         );
 
         PinnedExecutor {
+            #[cfg(test)]
+            producer,
             state: Arc::new(Mutex::new(ExecutorState {
                 threads: vec![Some(thread_0)],
                 assignments: HashMap::new(),
@@ -296,6 +306,8 @@ impl PinnedExecutor {
     /// only supplies the clones so callers holding the state lock stay terse.
     fn build_thread(&self, thread_idx: usize) -> ExecutionThread {
         Self::spawn_thread(
+            #[cfg(test)]
+            self.producer.clone(),
             thread_idx,
             self.senders.clone(),
             self.plugin_map.clone(),
@@ -304,6 +316,7 @@ impl PinnedExecutor {
     }
 
     fn spawn_thread(
+        #[cfg(test)] producer: Option<crate::reply_verifier::Producer>,
         thread_idx: usize,
         senders: ThreadSenders,
         plugin_map: Arc<Mutex<PluginMap>>,
@@ -313,10 +326,20 @@ impl PinnedExecutor {
         let jobs_in_flight = Arc::new(AtomicUsize::new(0));
         let jobs_in_flight_clone = jobs_in_flight.clone();
 
+        #[cfg(test)]
+        let observed = producer.clone();
         let thread_handle = thread::Builder::new()
             .name(format!("plugin-exec-{}", thread_idx))
             .spawn({
                 move || {
+                    #[cfg(test)]
+                    let _scope = crate::reply_verifier::enter(observed, format!("slot:{thread_idx}"));
+                    #[cfg(test)]
+                    let _departure = crate::reply_verifier::Departure;
+                    #[cfg(test)]
+                    let inbox = crate::reply_verifier::Inbox(Some(receiver));
+                    #[cfg(test)]
+                    let receiver = inbox.0.as_ref().unwrap();
                     let senders = senders;
                     let plugin_map = plugin_map;
                     let connected_clients = connected_clients;
@@ -344,7 +367,11 @@ impl PinnedExecutor {
                                     &mut pending_input_jobs,
                                     (tag, enqueued_at, work),
                                 ),
-                                Ok(Job::Shutdown) => shutting_down = true,
+                                Ok(Job::Shutdown) => {
+                                    #[cfg(test)]
+                                    crate::reply_verifier::mark("shutdown");
+                                    shutting_down = true;
+                                },
                                 Ok(Job::Pause(gate, reply)) => pause = Some((gate, reply)),
                                 Err(_) => break,
                             }
@@ -362,7 +389,11 @@ impl PinnedExecutor {
                                     &mut pending_input_jobs,
                                     (tag, enqueued_at, work),
                                 ),
-                                Job::Shutdown => shutting_down = true,
+                                Job::Shutdown => {
+                                    #[cfg(test)]
+                                    crate::reply_verifier::mark("shutdown");
+                                    shutting_down = true;
+                                },
                                 Job::Pause(gate, reply) => pause = Some((gate, reply)),
                             }
                         }
@@ -426,11 +457,25 @@ impl PinnedExecutor {
                     }
                 }
             });
-        if let Err(e) = thread_handle {
+        if let Err(e) = &thread_handle {
             log::error!("Failed to spawn plugin execution thread: {}", e);
         }
 
+        #[cfg(test)]
+        let id = producer.and_then(|p| match thread_handle {
+            Ok(h) => {
+                let id = h.thread().id();
+                p.life.handle(format!("slot:{thread_idx}"), h);
+                Some(id)
+            },
+            Err(e) => {
+                p.life.error(format!("spawn slot:{thread_idx}: {e}"));
+                None
+            },
+        });
         ExecutionThread {
+            #[cfg(test)]
+            id,
             sender,
             jobs_in_flight,
         }
@@ -662,7 +707,11 @@ impl PinnedExecutor {
             .collect();
         for idx in idle {
             if let Some(thread) = state.threads[idx].take() {
-                let _ = thread.sender.send(Job::Shutdown);
+                let _sent = thread.sender.send(Job::Shutdown);
+                #[cfg(test)]
+                if let (Some(p), Some(id)) = (&self.producer, thread.id) {
+                    p.life.sent(id, "shutdown", _sent.is_ok())
+                }
             }
         }
     }
@@ -690,11 +739,15 @@ impl Drop for PinnedExecutor {
 
         // Send shutdown to all threads
         for thread in state.threads.iter_mut().flatten() {
-            let _ = thread.sender.send(Job::Shutdown);
+            let _sent = thread.sender.send(Job::Shutdown);
+            #[cfg(test)]
+            if let (Some(p), Some(id)) = (&self.producer, thread.id) {
+                p.life.sent(id, "shutdown", _sent.is_ok())
+            }
         }
     }
 }
 
 #[cfg(test)]
 #[path = "unit/pinned_executor.rs"]
-mod tests;
+pub(crate) mod tests;

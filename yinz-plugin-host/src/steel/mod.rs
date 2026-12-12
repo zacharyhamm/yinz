@@ -139,6 +139,8 @@ impl SteelPlugin {
         env.generation = Some(generation);
         env.workers
             .get_or_insert_with(|| Arc::new(crate::background_worker::Workers::new(generation)));
+        #[cfg(test)]
+        crate::reply_verifier::register(&env);
         let host: HostEnv = Arc::default();
         let commands = host.clone();
         let binary = crate::plugin_authoring::worker::server_executable()?;
@@ -361,6 +363,8 @@ impl SteelPlugin {
         configuration: &BTreeMap<String, String>,
         initial_render: bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback("Load");
         let configuration =
             serde_json::to_value(configuration).context("encoding Steel configuration")?;
         let started = Instant::now();
@@ -397,6 +401,11 @@ impl SteelPlugin {
     }
 
     pub fn update(&mut self, event: &Event) -> Result<bool> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback(format!(
+            "Update({:?})",
+            yinz_types::data::EventType::from(event)
+        ));
         let completions = if matches!(event, Event::PermissionRequestResult(_)) {
             if let Some(workers) = &self.env().workers
                 && workers.parent_generation == self.generation
@@ -433,6 +442,8 @@ impl SteelPlugin {
     }
 
     pub fn tick(&mut self) -> Result<bool> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback("Tick");
         let completions = self.permission_completions()?;
         self.with_runtime(true, |runtime| {
             let mut changed = false;
@@ -458,6 +469,8 @@ impl SteelPlugin {
     }
 
     pub fn pipe(&mut self, message: &PipeMessage) -> Result<bool> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback("Pipe");
         if let Some(changed) = self.repl_pipe(message)? {
             return Ok(changed);
         }
@@ -466,11 +479,15 @@ impl SteelPlugin {
     }
 
     pub fn palette(&mut self, message: &yinz_types::command_palette::Message) -> Result<bool> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback("Palette");
         let message = serde_json::to_value(message).context("encoding Steel palette message")?;
         self.with_runtime(true, |runtime| runtime.palette(message))
     }
 
     pub fn web(&mut self, request: serde_json::Value) -> Result<bool> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback("Web");
         self.with_runtime(true, |runtime| runtime.web(request))
     }
 
@@ -487,6 +504,8 @@ impl SteelPlugin {
     }
 
     pub fn render(&mut self, rows: usize, columns: usize) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        let _callback = crate::reply_verifier::callback("Render");
         let client = self.env().client_id;
         self.render_owners.insert(client);
         let started = Instant::now();
@@ -539,6 +558,8 @@ impl SteelPlugin {
                     interrupt.interrupt();
                 }
             });
+            #[cfg(test)]
+            let _callback = crate::reply_verifier::callback("Unload");
             let cleanup_env = self.host.clone();
             self.with_runtime(true, |runtime| {
                 runtime.unload()?;
@@ -581,6 +602,8 @@ impl SteelPlugin {
                 workers.stop();
             } else {
                 workers.forget_permission_requests(self.generation);
+                #[cfg(test)]
+                crate::reply_verifier::worker_dispose(self.client_cancel.load(Ordering::Acquire));
             }
         }
         self.watcher.abort();
@@ -691,19 +714,28 @@ fn dispatch_command(
     let command_type = CommandType::from(&command);
     if let PluginCommand::RequestPluginPermissions(permissions) = command {
         let workers = env.workers.clone().context("missing Steel coordinator")?;
-        workers.request_permissions(
-            env,
-            crate::permissions::Request::new(
-                env.generation.context("missing Steel generation")?,
-                env.client_id,
-                permissions,
-                permission_id.unwrap_or_default(),
-            ),
-        )?;
-        return yinz_plugin_protocol::encode_host_reply(
-            &command_type,
-            yinz_plugin_protocol::TypedReply::Unit(()),
+        let request = crate::permissions::Request::new(
+            env.generation.context("missing Steel generation")?,
+            env.client_id,
+            permissions,
+            permission_id.unwrap_or_default(),
         );
+        #[cfg(test)]
+        let key = (&request).into();
+        workers.request_permissions(env, request)?;
+        #[cfg(test)]
+        let _accepted = crate::reply_verifier::request("Accepted", key);
+        #[cfg(test)]
+        let _command = crate::reply_verifier::command(env, command_type);
+        let reply = yinz_plugin_protocol::TypedReply::Unit(());
+        #[cfg(test)]
+        crate::reply_verifier::preflight(&command_type, &reply);
+        let result = yinz_plugin_protocol::encode_host_reply(&command_type, reply);
+        #[cfg(test)]
+        if let Ok(v) = &result {
+            crate::reply_verifier::wire(&command_type, v)
+        }
+        return result;
     }
     if let (PermissionStatus::Denied, Some(permission)) = check_command_permission(env, &command) {
         if permission_answer_pending(env) {
@@ -712,6 +744,8 @@ fn dispatch_command(
         bail!("'{command_type}' requires '{permission}'; request it with RequestPluginPermissions");
     }
     let started = Instant::now();
+    #[cfg(test)]
+    let _steel = crate::reply_verifier::command(env, command_type);
     let result = run_plugin_command(env, command);
     let elapsed = started.elapsed();
     if elapsed >= Duration::from_secs(1) {
@@ -728,10 +762,17 @@ fn dispatch_command(
         }
     })? {
         DecodedResponse::Json(value) => Ok(value),
-        DecodedResponse::Bytes(bytes) => yinz_plugin_protocol::encode_host_reply(
-            &command_type,
-            yinz_plugin_protocol::TypedReply::FsRead(bytes),
-        ),
+        DecodedResponse::Bytes(bytes) => {
+            let result = yinz_plugin_protocol::encode_host_reply(
+                &command_type,
+                yinz_plugin_protocol::TypedReply::FsRead(bytes),
+            );
+            #[cfg(test)]
+            if let Ok(v) = &result {
+                crate::reply_verifier::wire(&command_type, v)
+            }
+            result
+        },
     }
 }
 
@@ -739,6 +780,8 @@ fn deliver_permission(
     runtime: &mut Runtime,
     completion: crate::permissions::Completion,
 ) -> Result<bool> {
+    #[cfg(test)]
+    let _permission = crate::reply_verifier::request("Permission", (&completion.request).into());
     Ok(runtime
         .invoke(
             "yinz-async-permission",

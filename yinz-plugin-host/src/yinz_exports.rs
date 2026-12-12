@@ -196,6 +196,8 @@ pub const PLUGINS_FS_ROOT: &str = "/plugins";
 /// then this dispatcher checks permissions before invoking its handler.
 pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result<DecodedResponse> {
     let kind = CommandType::from(&command);
+    #[cfg(test)]
+    let _command = crate::reply_verifier::command(env, kind);
     let finish = |result: Result<TypedReply>| result.and_then(|reply| granted(&kind, reply));
     let permission = check_command_permission(env, &command);
     if permission.0 == PermissionStatus::Granted

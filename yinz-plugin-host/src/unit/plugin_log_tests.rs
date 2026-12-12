@@ -1,9 +1,11 @@
 use super::plugins::plugin_log_lines;
 use crate::background_worker::Workers;
+use crate::reply_verifier as rv;
 use crate::steel::SteelPlugin;
 use crate::test_env::test_env;
 use std::sync::OnceLock;
 use yinz_test_support::Watched;
+use yinz_types::data::CommandType as Cmd;
 use yinz_types::input::git_plugin::GitPlugin;
 use yinz_types::input::layout::{RunPlugin, RunPluginLocation};
 use yinz_types::input::plugins::PluginAliases;
@@ -170,6 +172,8 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
 (yinz-log "{label} console")
 (define (worker-failure event) (error "{label} worker exception"))
 (yinz-register-workers (hash "task" (lambda (name payload)
+  (define ids (yinz-command "GetPluginIds"))
+  (unless (and (= (hash-ref ids "client_id") 1) (= (hash-ref ids "plugin_id") 1)) (error "bad task identity"))
   (yinz-register-worker-events worker-failure)
   (yinz-log "{label} worker"))))
 "#
@@ -198,10 +202,17 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
         worker_env.plugin_config = env.plugin_config.clone();
         worker_env.plugin_cwd = env.plugin_cwd.clone();
         worker_env.resolved_source_path = env.resolved_source_path.clone();
+        let owner = rv::Owner::new();
+        let w = owner.witness.clone();
+        w.watch(&[Cmd::GetPluginIds]);
+        let instance = worker_env.instance_id;
         let workers = Workers::new(0);
+        let scope = owner.scope();
         workers
             .spawn("task".into(), &source, &path, worker_env, None)
             .unwrap();
+        drop(scope);
+        let generation = workers.generations().unwrap()[0];
         workers
             .post("task", env.client_id, "job".into(), "".into())
             .unwrap();
@@ -241,7 +252,19 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
             },
             |lines| format!("{lines:#?}"),
         );
-        workers.stop();
+        stop_task(owner, workers);
+        let r = w.snapshot();
+        r.clean();
+        let o = r.one(Cmd::GetPluginIds, "Job");
+        assert_eq!(
+            (
+                o.thread,
+                o.site().generation,
+                o.site().actor,
+                o.site().instance
+            ),
+            (r.id("worker:task"), Some(generation), client, instance)
+        );
     }
     let log_dir = cwd.join(format!("yinz-{}/yinz-log", nix::unistd::Uid::current()));
     std::fs::create_dir_all(&log_dir).unwrap();
@@ -378,5 +401,85 @@ fn file_alias_fallback_logs_match_through_cli_and_host() {
         assert_eq!(reply["output"], api);
         assert_eq!(reply["historical"], true);
         assert!(reply["runtime"].as_str().unwrap().contains("unknown"));
+    }
+}
+
+fn stop_task(mut owner: rv::Owner, workers: Workers) {
+    owner.start(std::time::Instant::now());
+    owner
+        .life
+        .handle("stop", std::thread::spawn(move || workers.stop()));
+    owner.finish()
+}
+#[test]
+fn reply_verification_standalone_both_faults() {
+    use yinz_runtime::channels::{unbounded, SenderWithContext};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task.scm");
+    let source = r#"
+(yinz-register-workers (hash "task" (lambda (name payload)
+ (define ids (yinz-command "GetPluginIds"))
+ (when (and (= (hash-ref ids "plugin_id") 1) (= (hash-ref ids "client_id") 1))
+  (yinz-post-plugin "standalone" "checked")))))"#;
+    std::fs::write(&path, source).unwrap();
+    for f in rv::BOTH {
+        let mut env = test_env();
+        env.plugin_config.path = path.clone();
+        env.resolved_source_path = Some(path.clone());
+        let client = env.client_id;
+        let instance = env.instance_id;
+        let (tx, rx) = unbounded();
+        env.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let workers = std::sync::Arc::new(Workers::new(0));
+        env.workers = Some(workers.clone());
+        let owner = rv::Owner::new();
+        let w = owner.witness.clone();
+        w.inject(f, Cmd::GetPluginIds, |o| {
+            o.at("Job") && o.role == "worker:task"
+        });
+        {
+            let _scope = owner.scope();
+            workers
+                .spawn("task".into(), source, &path, env, None)
+                .unwrap();
+        }
+        let generation = workers.generations().unwrap()[0];
+        workers
+            .post("task", client, "start".into(), "".into())
+            .unwrap();
+        let marker = |msg: &crate::PluginInstruction| {
+            matches!(
+                msg,
+                crate::PluginInstruction::PluginEvent(p,c,0,yinz_types::data::Event::CustomMessage(n,b))
+                    if *p == crate::PluginId::new(1) && *c == client && n == "standalone" && b == "checked"
+            )
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker(&rx.recv_deadline(end).unwrap().0) {}
+        owner
+            .life
+            .handle("stop", std::thread::spawn(move || workers.stop()));
+        let panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.finish())).unwrap_err();
+        let r = w.snapshot();
+        r.completed();
+        let o = r.fault(f, panic);
+        assert_eq!(
+            (
+                o.thread,
+                o.site().generation,
+                o.site().parent,
+                o.site().instance,
+                o.site().actor
+            ),
+            (
+                r.id("worker:task"),
+                Some(generation),
+                Some(0),
+                instance,
+                client
+            )
+        );
+        assert!(!rx.try_iter().any(|(msg, _)| marker(&msg)));
     }
 }

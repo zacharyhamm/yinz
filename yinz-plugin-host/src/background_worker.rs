@@ -66,6 +66,8 @@ pub(crate) enum Message {
 }
 
 struct Worker {
+    #[cfg(test)]
+    life: Option<crate::reply_verifier::Life>,
     generation: u64,
     sender: Sender<Message>,
     queued_bytes: Arc<AtomicUsize>,
@@ -136,10 +138,17 @@ impl Workers {
         let path = path.to_owned();
         let worker_name = name.clone();
         let identity = env.log_identity();
+        #[cfg(test)]
+        let producer = crate::reply_verifier::capture();
+        #[cfg(test)]
+        let life = producer.as_ref().map(|p| p.life.clone());
         // Guest execution and synchronous host ops stay outside Tokio, just like the UI runtime.
         let thread = thread::Builder::new()
             .name(format!("plugin-worker-{generation}"))
             .spawn(move || {
+                #[cfg(test)]
+                let _scope =
+                    crate::reply_verifier::enter(producer, format!("worker:{worker_name}"));
                 let run = || -> Result<()> {
                     crate::steel::workers::run(
                         &worker_name,
@@ -158,15 +167,27 @@ impl Workers {
                     for line in format!("{error:#}").lines() {
                         log::error!("{identity} {line}");
                     }
+                } else {
+                    #[cfg(test)]
+                    crate::reply_verifier::returning("worker returned");
                 }
-            })
-            .context("starting Plugin worker thread")?;
+            });
+        #[cfg(test)]
+        if let Some(l) = &life {
+            match &thread {
+                Ok(h) => l.worker(format!("worker:{name}"), h.thread()),
+                Err(e) => l.error(format!("worker spawn: {e}")),
+            }
+        }
+        let thread = thread.context("starting Plugin worker thread")?;
         self.workers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 name,
                 Worker {
+                    #[cfg(test)]
+                    life,
                     generation,
                     sender,
                     queued_bytes: Arc::default(),
@@ -234,10 +255,26 @@ impl Workers {
         let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
         for worker in workers.values() {
             worker.cancel.store(true, Ordering::Release);
-            let _ = worker.sender.send(Message::Exit);
+            let _sent = worker.sender.send(Message::Exit);
+            #[cfg(test)]
+            if let Some(l) = &worker.life {
+                l.sent(worker.thread.thread().id(), "worker exit", _sent.is_ok())
+            }
         }
         // Release the registry lock before joining: a running callback can post to a sibling.
         for worker in workers.into_values() {
+            #[cfg(test)]
+            if let Some(l) = worker.life {
+                let id = worker.thread.thread().id();
+                l.joining(id);
+                let result = worker.thread.join();
+                let failed = result.is_err();
+                l.joined(id, result);
+                if failed {
+                    Err::<(), _>(anyhow!("Plugin worker thread panicked")).non_fatal();
+                }
+                continue;
+            }
             worker
                 .thread
                 .join()

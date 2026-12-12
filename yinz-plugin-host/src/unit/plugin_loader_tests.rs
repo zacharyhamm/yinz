@@ -413,75 +413,93 @@ fn reconfigure_snapshot_and_publication_exclude_instance_registration() {
 
 #[test]
 fn reconfigure_during_initialization_reaches_each_client() {
-    let mut test = TestBridge::new();
-    let id = PluginId::new(1);
-    let first = ClientId::new(1);
-    let second = ClientId::new(2);
-    test.connect(&[first, second]);
-    let context = test.context(
-        1,
-        1,
-        &format!("{SOURCE}\n(yinz-register-workers (hash \"worker\" (lambda (name payload) #f)))"),
-    );
-    let held = HeldLoad::start(&test, context);
-    for (client, mode) in [(first, InputMode::Locked), (second, InputMode::Pane)] {
-        test.bridge
-            .reconfigure(
-                client,
-                Some(configured_keybinds(mode)),
-                Some(mode),
-                Some(TerminalAction::RunCommand(
-                    yinz_types::input::command::RunCommand {
-                        command: PathBuf::from("/usr/bin/true"),
-                        ..Default::default()
-                    },
-                )),
-                Some(PathBuf::from(format!("layouts-{client}"))),
-                Some(PathBuf::from(format!("plugins-{client}"))),
-            )
-            .unwrap();
-    }
-    // A later context must not overwrite the first loader's pending per-client updates.
-    let later_context = test.context(2, 1, SOURCE);
-    held.finish().0.unwrap();
-    for (client, mode) in [(first, InputMode::Locked), (second, InputMode::Pane)] {
+    let w;
+    {
+        let mut test = TestBridge::new();
+        w = test.witness();
+        let id = PluginId::new(1);
+        let first = ClientId::new(1);
+        let second = ClientId::new(2);
+        test.connect(&[first, second]);
+        let context = test.context(
+            1,
+            1,
+            &format!(
+                "{SOURCE}\n(yinz-register-workers (hash \"worker\" (lambda (name payload) #f)))"
+            ),
+        );
+        let held = HeldLoad::start(&test, context);
+        for (client, mode) in [(first, InputMode::Locked), (second, InputMode::Pane)] {
+            test.bridge
+                .reconfigure(
+                    client,
+                    Some(configured_keybinds(mode)),
+                    Some(mode),
+                    Some(TerminalAction::RunCommand(
+                        yinz_types::input::command::RunCommand {
+                            command: PathBuf::from("/usr/bin/true"),
+                            ..Default::default()
+                        },
+                    )),
+                    Some(PathBuf::from(format!("layouts-{client}"))),
+                    Some(PathBuf::from(format!("plugins-{client}"))),
+                )
+                .unwrap();
+        }
+        // A later context must not overwrite the first loader's pending per-client updates.
+        let later_context = test.context(2, 1, SOURCE);
+        held.finish().0.unwrap();
+        for (client, mode) in [(first, InputMode::Locked), (second, InputMode::Pane)] {
+            let plugin = test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(id, Some(client))
+                .unwrap();
+            let plugin = plugin.lock().unwrap();
+            let env = plugin.env();
+            assert_eq!(env.default_mode, mode);
+            assert_eq!(env.keybinds, configured_keybinds(mode));
+            assert!(
+                matches!(&env.default_shell, Some(TerminalAction::RunCommand(command)) if command.command == std::path::Path::new("/usr/bin/true"))
+            );
+            assert_eq!(
+                env.layout_dir,
+                Some(PathBuf::from(format!("layouts-{client}")))
+            );
+            assert_eq!(
+                env.user_plugin_dir,
+                Some(PathBuf::from(format!("plugins-{client}")))
+            );
+        }
+        // New contexts use bridge defaults even when this client has an older retained snapshot.
+        test.load(later_context).unwrap();
         let plugin = test
             .bridge
             .plugin_map
             .lock()
             .unwrap()
-            .get_running_plugin(id, Some(client))
+            .get_running_plugin(PluginId::new(2), Some(first))
             .unwrap();
         let plugin = plugin.lock().unwrap();
-        let env = plugin.env();
-        assert_eq!(env.default_mode, mode);
-        assert_eq!(env.keybinds, configured_keybinds(mode));
-        assert!(
-            matches!(&env.default_shell, Some(TerminalAction::RunCommand(command)) if command.command == std::path::Path::new("/usr/bin/true"))
-        );
+        assert_eq!(plugin.env().default_mode, InputMode::Locked);
         assert_eq!(
-            env.layout_dir,
-            Some(PathBuf::from(format!("layouts-{client}")))
-        );
-        assert_eq!(
-            env.user_plugin_dir,
-            Some(PathBuf::from(format!("plugins-{client}")))
+            plugin.env().layout_dir,
+            Some(PathBuf::from(format!("layouts-{second}")))
         );
     }
-    // New contexts use bridge defaults even when this client has an older retained snapshot.
-    test.load(later_context).unwrap();
-    let plugin = test
-        .bridge
-        .plugin_map
-        .lock()
-        .unwrap()
-        .get_running_plugin(PluginId::new(2), Some(first))
-        .unwrap();
-    let plugin = plugin.lock().unwrap();
-    assert_eq!(plugin.env().default_mode, InputMode::Locked);
+    let r = w.snapshot();
+    r.clean();
+    r.id("disposer");
+    r.id("slot:0");
+    assert!(r.has("map dropped"));
     assert_eq!(
-        plugin.env().layout_dir,
-        Some(PathBuf::from(format!("layouts-{second}")))
+        r.events
+            .iter()
+            .filter(|e| matches!(e,rv::Event::Spawn(_,role,_) if role=="worker:worker"))
+            .count(),
+        2
     );
 }
 

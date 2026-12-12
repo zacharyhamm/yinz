@@ -318,6 +318,8 @@ fn steel_byte_replies_are_bytevectors_without_losing_byte_values() {
         .map(|i| (i.wrapping_mul(13) ^ (i >> 7)) as u8)
         .collect();
     std::fs::write(harness.directory.path().join("blob.bin"), &blob).unwrap();
+    let w = harness.witness();
+    w.watch(&[Cmd::FsRead]);
     harness.load();
     let frame = harness.rendered("typed=");
     assert_eq!(
@@ -329,6 +331,12 @@ fn steel_byte_replies_are_bytevectors_without_losing_byte_values() {
         )
     );
     harness.finish();
+    let r = w.snapshot();
+    r.clean();
+    assert_eq!(r.checked.len(), 2);
+    for c in &r.checked {
+        assert!(r.verify(c).at("Permission"));
+    }
 }
 
 #[test]
@@ -383,18 +391,12 @@ fn steel_file_read_and_write_preserve_the_full_eight_mib_limit() {
     harness.finish();
 }
 
-fn binary_job_harness(
-    source: &str,
-) -> (
-    Harness,
-    Watched<Vec<BackgroundJob>>,
-    std::thread::JoinHandle<()>,
-) {
+fn binary_job_harness(source: &str) -> (Harness, Watched<Vec<BackgroundJob>>) {
     let directory = tempdir().unwrap();
     let path = directory.path().join("binary-jobs.scm");
     std::fs::write(&path, source).unwrap();
-    let (sender, jobs_receiver, receiver, teardown) =
-        create_plugin_thread_with_background_jobs_receiver(Some(directory.path().to_owned()), None);
+    let (sender, jobs_receiver, receiver, mut teardown) =
+        owned_jobs(Some(directory.path().to_owned()), None);
     let log = Watched::new(vec![]);
     let logger = permissions_and_log_until_disconnect(
         &log,
@@ -405,7 +407,8 @@ fn binary_job_harness(
         PermissionStatus::Granted,
     );
     let jobs = Watched::new(vec![]);
-    let job_logger = log_until_disconnect(&jobs, jobs_receiver);
+    teardown.jobs(&jobs, log_until_disconnect(&jobs, jobs_receiver));
+    teardown.observe("screen", logger);
     sender
         .send(PluginInstruction::AddClient(ClientId::new(1)))
         .unwrap();
@@ -414,21 +417,18 @@ fn binary_job_harness(
             sender,
             log,
             server_log: Watched::new(vec![]),
-            server_logger: None,
             directory,
             path,
             teardown: Some(teardown),
-            logger: Some(logger),
         },
         jobs,
-        job_logger,
     )
 }
 
 #[test]
 #[serial(plugin_tests)]
 fn steel_command_helper_receives_eight_mib_in_each_output_stream() {
-    let (harness, jobs, logger) = binary_job_harness(
+    let (harness, jobs) = binary_job_harness(
         r#"
 (yinz-declare-pane)
 (define state "starting")
@@ -494,13 +494,12 @@ fn steel_command_helper_receives_eight_mib_in_each_output_stream() {
     let frame = harness.rendered("large command ");
     assert!(frame.contains("large command verified"), "{frame}");
     harness.finish();
-    logger.join().unwrap();
 }
 
 #[test]
 #[serial(plugin_tests)]
 fn steel_web_helper_receives_the_full_sixty_four_mib_buffered_body() {
-    let (harness, jobs, logger) = binary_job_harness(
+    let (harness, jobs) = binary_job_harness(
         r#"
 (yinz-declare-pane)
 (define state "starting")
@@ -573,7 +572,6 @@ fn steel_web_helper_receives_the_full_sixty_four_mib_buffered_body() {
     let frame = harness.rendered("full web body ");
     assert!(frame.contains("full web body verified"), "{frame}");
     harness.finish();
-    logger.join().unwrap();
 }
 
 #[test]

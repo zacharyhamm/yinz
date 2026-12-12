@@ -50,9 +50,7 @@ pub(super) struct Harness {
     pub(super) server_log: Watched<Vec<ServerInstruction>>,
     pub(super) directory: tempfile::TempDir,
     pub(super) path: PathBuf,
-    pub(super) teardown: Option<Box<dyn FnOnce()>>,
-    pub(super) logger: Option<std::thread::JoinHandle<()>>,
-    pub(super) server_logger: Option<std::thread::JoinHandle<()>>,
+    pub(super) teardown: Option<teardown::Teardown>,
 }
 
 impl Harness {
@@ -93,7 +91,7 @@ impl Harness {
         let directory = tempdir().unwrap();
         let path = directory.path().join(format!("acceptance.{extension}"));
         std::fs::write(&path, source).unwrap();
-        let (sender, server_receiver, receiver, teardown) = create_plugin_thread_with_services(
+        let (sender, server_receiver, receiver, teardown) = owned_services(
             Some(directory.path().to_owned()),
             None,
             None,
@@ -101,6 +99,7 @@ impl Harness {
             event_sender.clone(),
             data_access,
             Some(Self::data_dir(directory.path())),
+            None,
         );
         let server_log = Watched::new(vec![]);
         let server_logger = log_until_disconnect(&server_log, server_receiver);
@@ -120,16 +119,16 @@ impl Harness {
             None => log_until_disconnect(&log, receiver),
         };
         sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
+        teardown.observe("screen", logger);
+        teardown.observe("server", server_logger);
         // Callers may write imported dependencies before starting the load.
         Self {
             sender,
             log,
             server_log,
-            server_logger: Some(server_logger),
             directory,
             path,
             teardown: Some(teardown),
-            logger: Some(logger),
         }
     }
 
@@ -175,7 +174,7 @@ impl Harness {
     }
 
     pub(super) fn rendered(&self, text: &str) -> String {
-        wait_for_render_containing(&self.log, text)
+        render_within(&self.log, text, rv::remaining(default_timeout()))
     }
 
     pub(super) fn finish(mut self) -> Vec<ScreenInstruction> {
@@ -184,36 +183,30 @@ impl Harness {
         self.log.lock().clone()
     }
 
+    pub(super) fn owned(&self) -> &teardown::Teardown {
+        self.teardown.as_ref().unwrap()
+    }
+    pub(super) fn witness(&self) -> rv::Witness {
+        self.owned().witness()
+    }
     fn stop(&mut self) {
-        if let Some(teardown) = self.teardown.take() {
-            teardown();
-        }
-        if let Some(logger) = self.server_logger.take() {
-            logger.join().unwrap();
-        }
-        if let Some(logger) = self.logger.take() {
-            logger.join().unwrap();
+        if let Some(t) = self.teardown.take() {
+            t.finish()
         }
     }
 }
-
 impl Drop for Harness {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            // Preserve Watched's timeout and frame diagnostics if the runtime is stuck.
-            // nextest isolates each test in a process; request shutdown without joining
-            // a worker that may be the reason the wait failed. Successful tests still join.
-            let _ = self.sender.send(PluginInstruction::Exit);
-        } else {
-            self.stop();
-        }
+        self.stop()
     }
 }
 
 impl Harness {
     pub(super) fn permission_requests(&self, count: usize) -> Vec<Vec<PermissionType>> {
-        self.log
-            .wait_until("the next permission prompt", default_timeout(), |log| {
+        self.log.wait_until(
+            "the next permission prompt",
+            rv::remaining(default_timeout()),
+            |log| {
                 let requests: Vec<_> = log
                     .iter()
                     .filter_map(|instruction| match instruction {
@@ -224,7 +217,8 @@ impl Harness {
                     })
                     .collect();
                 (requests.len() >= count).then_some(requests)
-            })
+            },
+        )
     }
 
     pub(super) fn answer_permissions(

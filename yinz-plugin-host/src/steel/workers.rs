@@ -77,6 +77,11 @@ pub(crate) fn run(
                     if let Event::HostFolderChanged(path) = &event {
                         plugin.env_mut().set_host_folder(path.clone());
                     }
+                    #[cfg(test)]
+                    let _event = crate::reply_verifier::callback(format!(
+                        "Event({:?})",
+                        yinz_types::data::EventType::from(&event)
+                    ));
                     let event = crate::event::event_to_json(&event)?;
                     plugin.with_runtime(true, |runtime| {
                         runtime.invoke("yinz-worker-event", vec![event])?;
@@ -100,6 +105,10 @@ pub(crate) fn run(
             if !ready {
                 break;
             }
+            #[cfg(test)]
+            if active_reservation.is_some() && jobs.is_empty() {
+                crate::reply_verifier::mark("idle");
+            }
             active_reservation.take();
             let Some((client, name, payload, reservation)) = jobs.pop_front() else {
                 if let Some((gate, reply)) = pause.take() {
@@ -112,6 +121,8 @@ pub(crate) fn run(
                 break;
             };
             active_reservation = Some(reservation);
+            #[cfg(test)]
+            let _job = crate::reply_verifier::callback("Job");
             plugin.env_mut().client_id = client;
             plugin.with_runtime(true, |runtime| {
                 runtime.invoke(

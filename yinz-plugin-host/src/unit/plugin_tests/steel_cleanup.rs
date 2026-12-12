@@ -96,9 +96,8 @@ fn steel_shared_infinite_load_can_unload_after_its_owner_disconnects() {
 }
 
 fn disconnect_shared_runaway(another_client: bool) {
-    let (finished, completion) = std::sync::mpsc::channel();
-    let test = std::thread::spawn(move || {
-        let harness = Harness::new(
+    watchdog(!another_client, Cmd::SetSelectable, move |probe| {
+        let mut harness = Harness::new(
             "scm",
             r#"
 (yinz-declare-pane)
@@ -112,16 +111,18 @@ fn disconnect_shared_runaway(another_client: bool) {
                 .send(PluginInstruction::AddClient(ClientId::new(2)))
                 .unwrap();
         }
+        probe.arm(&harness);
         harness.load_shared();
         harness.log.wait_until(
             "the shared loader entered guest code while holding the plugin map",
-            default_timeout(),
+            probe.remaining(),
             |log| {
                 log.iter()
                     .any(|i| matches!(i, ScreenInstruction::SetSelectable(_, false)))
                     .then_some(())
             },
         );
+        probe.received(&mut harness);
         // Shared instances ignore client cancellation. Removal must return so the
         // next instruction can cancel the load and release its map lock.
         harness
@@ -134,7 +135,7 @@ fn disconnect_shared_runaway(another_client: bool) {
             .unwrap();
         harness.log.wait_until(
             "the queued unload reached subscription cleanup",
-            default_timeout(),
+            probe.remaining(),
             |log| {
                 log.iter()
                     .any(|i| matches!(i, ScreenInstruction::UnsubscribePaneOutput(id, None) if *id == PLUGIN))
@@ -142,12 +143,7 @@ fn disconnect_shared_runaway(another_client: bool) {
             },
         );
         harness.finish(); // Queues Exit and joins the plugin thread and its executors.
-        finished.send(()).unwrap();
     });
-    completion
-        .recv_timeout(default_timeout() * 3)
-        .expect("disconnect, queued Unload and Exit must complete during a shared infinite load");
-    test.join().unwrap();
 }
 
 #[test]
@@ -299,11 +295,12 @@ fn steel_timer_before_shutdown_interrupts_initial_load() {
 }
 
 fn cancel_load_after_timer(cancellation: PluginInstruction) {
-    let (finished, completion) = std::sync::mpsc::channel();
-    let test = std::thread::spawn(move || {
+    let fault = matches!(cancellation, PluginInstruction::Exit);
+    watchdog(fault, Cmd::SetTimeout, move |probe| {
+        let cancellation = cancellation.clone();
         let (to_proxy, outgoing): ChannelWithContext<PluginInstruction> = channels::unbounded();
         let to_proxy = SenderWithContext::new(to_proxy);
-        let harness = Harness::with_event_sender(
+        let mut harness = Harness::with_event_sender(
             "scm",
             r#"
 (yinz-declare-pane)
@@ -315,12 +312,16 @@ fn cancel_load_after_timer(cancellation: PluginInstruction) {
         );
         let completions = Watched::new(Vec::new());
         let proxy = std::thread::spawn({
+            let life = harness.owned().owner.life.clone();
             let completions = completions.clone();
             let sender = harness.sender.clone();
             move || loop {
                 let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
                 match instruction {
-                    PluginInstruction::Exit => break,
+                    PluginInstruction::Exit => {
+                        life.mark("proxy exit");
+                        break;
+                    },
                     timer @ PluginInstruction::PluginReply(_, _, _, Event::Timer(_), _) => {
                         completions.lock().push(timer);
                     },
@@ -330,18 +331,25 @@ fn cancel_load_after_timer(cancellation: PluginInstruction) {
                 }
             }
         });
+        harness.owned().proxy(&to_proxy, proxy);
+        probe.arm(&harness);
         harness.load();
         let timer = completions.wait_until(
             "the looping load produced a real host timer completion",
-            default_timeout(),
+            probe.remaining(),
             |events| events.first().cloned(),
         );
+        probe.received(&mut harness);
         // These share a FIFO: cancellation must be reachable after the real completion.
         harness.sender.send(timer).unwrap();
         let shutdown = matches!(cancellation, PluginInstruction::Exit);
         let disconnect = matches!(cancellation, PluginInstruction::RemoveClient(_));
         std::fs::write(&harness.path, "").unwrap();
-        harness.sender.send(cancellation).unwrap();
+        if shutdown {
+            harness.owned().exit()
+        } else {
+            harness.sender.send(cancellation).unwrap();
+        }
         if !shutdown {
             if disconnect {
                 harness
@@ -356,20 +364,17 @@ fn cancel_load_after_timer(cancellation: PluginInstruction) {
             )
             .unwrap();
             load(&harness.sender, run_plugin(&survivor));
-            harness.rendered("survived timer cancellation");
+            render_within(
+                &harness.log,
+                "survived timer cancellation",
+                probe.remaining(),
+            );
         }
         let log = harness.finish();
         assert!(!rendered_assets(&log)
             .iter()
             .any(|(_, frame)| frame.contains("runaway load completed")));
-        to_proxy.send(PluginInstruction::Exit).unwrap();
-        proxy.join().unwrap();
-        finished.send(()).unwrap();
     });
-    completion
-        .recv_timeout(default_timeout() * 3)
-        .expect("timer cancellation and teardown must complete");
-    test.join().unwrap();
 }
 
 #[test]
@@ -439,10 +444,12 @@ fn steel_shutdown_delivers_before_close_to_an_idle_plugin_once() {
 "#,
         PermissionStatus::Granted,
     );
+    let w = harness.witness();
+    w.watch(&[Cmd::SetSelectable, Cmd::Subscribe]);
     harness.load();
     harness.rendered("idle plugin ready for shutdown");
     // Exercise session shutdown, not an explicit Unload that happens to close a plugin.
-    harness.sender.send(PluginInstruction::Exit).unwrap();
+    harness.owned().exit();
     harness.log.wait_until_described(
         "the idle plugin receives BeforeClose during shutdown",
         default_timeout(),
@@ -468,6 +475,14 @@ fn steel_shutdown_delivers_before_close_to_an_idle_plugin_once() {
         ),
         "normal shutdown must not report a guest crash"
     );
+    let r = w.snapshot();
+    r.clean();
+    let load = r.one(Cmd::Subscribe, "Load");
+    let close = r.one(Cmd::SetSelectable, "Update(BeforeClose)");
+    assert_eq!(load.site(), close.site());
+    assert_eq!(load.thread, close.thread);
+    assert_eq!(close.site().actor, CLIENT);
+    assert!(r.has("plugin exit") && r.has("plugin cleanup"));
 }
 
 #[test]
@@ -1152,4 +1167,111 @@ fn steel_unload_interrupts_an_infinite_load_without_host_calls() {
 "#,
         false,
     );
+}
+
+use std::time::{Duration, Instant};
+struct Probe {
+    kind: Cmd,
+    fault: bool,
+    until: Instant,
+    state: Arc<std::sync::OnceLock<(rv::Witness, Watched<Vec<ScreenInstruction>>)>>,
+}
+impl Probe {
+    fn remaining(&self) -> Duration {
+        self.until
+            .saturating_duration_since(Instant::now())
+            .min(default_timeout())
+    }
+    fn arm(&self, h: &Harness) {
+        let w = h.witness();
+        if self.fault {
+            w.inject(rv::Fault::Model, self.kind, |o| o.at("Load"))
+        } else {
+            w.watch(std::slice::from_ref(&self.kind))
+        }
+        assert!(self.state.set((w, h.log.clone())).is_ok());
+    }
+    fn received(&self, h: &mut Harness) {
+        let owner = &mut h.teardown.as_mut().unwrap().owner;
+        assert!(
+            owner.until(self.until, |r| (!self.fault || r.first.is_some())
+                && r.checked.iter().any(|c| c.origin.at("Load")))
+        );
+    }
+}
+fn watchdog(two_runs: bool, kind: Cmd, run: impl Fn(&Probe) + Send + Sync + 'static) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let run = Arc::new(run);
+    let deadline = Instant::now() + Duration::from_secs(56);
+    for fault in [false, true].into_iter().take(if two_runs { 2 } else { 1 }) {
+        let run = run.clone();
+        let state = Arc::new(std::sync::OnceLock::new());
+        let probe = Probe {
+            kind,
+            fault,
+            state: state.clone(),
+            until: (Instant::now() + Duration::from_secs(10))
+                .min(deadline - Duration::from_secs(16)),
+        };
+        let signal_deadline = probe.until + Duration::from_secs(12);
+        let mut owner = rv::Owner::new();
+        owner.deadline = deadline;
+        let outer = owner.witness.clone();
+        let (tx, rx) = channels::bounded(1);
+        let test = std::thread::spawn(move || {
+            run(&probe);
+            let _ = tx.try_send(());
+        });
+        let id = test.thread().id();
+        owner.life.handle("inner", test);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            match rx.recv_deadline(signal_deadline) {
+                Ok(()) => owner.mark("success"),
+                Err(channels::RecvTimeoutError::Disconnected) => {
+                    owner.mark("early disconnect");
+                    owner.error("missing success")
+                },
+                Err(channels::RecvTimeoutError::Timeout) => owner.error("watchdog timeout"),
+            }
+            owner.finish()
+        }));
+        let report = outer.snapshot();
+        if !fault {
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic)
+            }
+            report.clean();
+            assert!(report.has("success"));
+            assert_eq!(report.joined(id), Some(true));
+            continue;
+        }
+        let panic = result.unwrap_err();
+        if !panic.is::<rv::Failure>() {
+            std::panic::resume_unwind(panic)
+        }
+        assert!(report.has("early disconnect") && !report.has("success"));
+        assert_eq!(report.joined(id), Some(false));
+        assert_eq!(report.errors.len(), 2);
+        let (w, log) = state.get().unwrap();
+        let r = w.snapshot();
+        assert_eq!(r.finished, Some(id));
+        assert!(r.disconnected && r.errors.is_empty());
+        assert_eq!(report.native_failure, r.address);
+        let o = r.fault(rv::Fault::Model, panic);
+        assert_eq!(o.command, kind);
+        assert_eq!(o.site().actor, CLIENT);
+        assert_eq!(o.site().plugin, PLUGIN);
+        assert!(o.at("Load"));
+        for role in ["plugin", "slot:0", "screen", "server"] {
+            assert_eq!(r.joined(r.id(role)), Some(true))
+        }
+        assert!(r.has("plugin exit") && r.has("plugin cleanup"));
+        if kind == Cmd::SetTimeout {
+            assert!(r.has("proxy exit"));
+            assert_eq!(r.joined(r.id("proxy")), Some(true));
+            assert!(!rendered_assets(&log.lock())
+                .iter()
+                .any(|(_, frame)| frame.contains("runaway load completed")));
+        }
+    }
 }

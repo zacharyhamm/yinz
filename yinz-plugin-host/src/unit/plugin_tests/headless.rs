@@ -42,23 +42,22 @@ struct Session {
     sender: SenderWithContext<PluginInstruction>,
     log: Watched<Vec<ScreenInstruction>>,
     directory: tempfile::TempDir,
-    teardown: Option<Box<dyn FnOnce()>>,
-    loggers: Vec<std::thread::JoinHandle<()>>,
+    teardown: Option<teardown::Teardown>,
 }
 
 impl Session {
     fn new() -> Self {
         let directory = tempdir().unwrap();
-        let (sender, server_receiver, screen_receiver, teardown) =
-            create_plugin_thread_with_services(
-                Some(directory.path().to_owned()),
-                None,
-                None,
-                Default::default(),
-                None,
-                None,
-                Some(directory.path().to_owned()),
-            );
+        let (sender, server_receiver, screen_receiver, teardown) = owned_services(
+            Some(directory.path().to_owned()),
+            None,
+            None,
+            Default::default(),
+            None,
+            None,
+            Some(directory.path().to_owned()),
+            None,
+        );
         let server_log = Watched::new(vec![]);
         let log = Watched::new(vec![]);
         let screen = {
@@ -78,13 +77,14 @@ impl Session {
                 })
                 .unwrap()
         };
+        teardown.observe("screen", screen);
+        teardown.observe("server", log_until_disconnect(&server_log, server_receiver));
         sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
         Self {
             sender,
             log,
             directory,
             teardown: Some(teardown),
-            loggers: vec![screen, log_until_disconnect(&server_log, server_receiver)],
         }
     }
 
@@ -137,9 +137,10 @@ impl Session {
     }
 
     fn wait_for(&self, what: &str, found: impl Fn(&ScreenInstruction) -> bool) {
-        self.log.wait_until(what, default_timeout(), |log| {
-            log.iter().any(&found).then_some(())
-        });
+        self.log
+            .wait_until(what, rv::remaining(default_timeout()), |log| {
+                log.iter().any(&found).then_some(())
+            });
     }
 
     fn logged(&self) -> Vec<String> {
@@ -149,15 +150,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let _ = self.sender.send(PluginInstruction::Exit);
-            return;
-        }
         if let Some(teardown) = self.teardown.take() {
-            teardown();
-        }
-        for logger in self.loggers.drain(..) {
-            logger.join().unwrap();
+            teardown.finish()
         }
     }
 }
@@ -266,6 +260,8 @@ fn rendered_by(log: &[ScreenInstruction], plugin: PluginId) -> bool {
 #[serial(plugin_tests)]
 fn a_launch_gives_a_pane_only_to_a_plugin_that_declares_one() {
     let session = Session::new();
+    let w = session.teardown.as_ref().unwrap().witness();
+    w.watch(&[Cmd::SetSelectable, Cmd::Subscribe]);
     let declared = PluginId::new(0);
     let headless = PluginId::new(1);
     let declared_answer = answer(session.launch(session.write("declared.scm", DECLARED)));
@@ -312,6 +308,16 @@ fn a_launch_gives_a_pane_only_to_a_plugin_that_declares_one() {
     assert!(added(&log, headless).is_empty(), "{:?}", session.logged());
     assert!(log.iter().any(|i| paneless(i, headless)));
     assert!(!rendered_by(&log, headless), "{:?}", session.logged());
+    drop(session);
+    let r = w.snapshot();
+    r.clean();
+    r.id("screen");
+    r.id("server");
+    r.id("plugin");
+    for (kind, id) in [(Cmd::SetSelectable, declared), (Cmd::Subscribe, headless)] {
+        let o = r.one(kind, "Load");
+        assert_eq!((o.site().plugin, o.site().actor), (id, CLIENT));
+    }
 }
 
 #[test]

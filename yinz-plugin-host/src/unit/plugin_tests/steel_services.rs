@@ -129,12 +129,16 @@ fn steel_rpc_reload_ignores_old_replies_before_settling_the_new_call() {
     );
     let replies = Watched::new(Vec::<PluginInstruction>::new());
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let replies = replies.clone();
         let sender = harness.sender.clone();
         move || loop {
             let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
             match instruction {
-                PluginInstruction::Exit => break,
+                PluginInstruction::Exit => {
+                    life.mark("proxy exit");
+                    break;
+                },
                 PluginInstruction::MessageFromPlugin { ref message, .. }
                     if message.message_name == "yinz_rpc_reply" =>
                 {
@@ -146,6 +150,7 @@ fn steel_rpc_reload_ignores_old_replies_before_settling_the_new_call() {
             }
         }
     });
+    harness.owned().proxy(&to_proxy, proxy);
     harness.load();
     let old = replies.wait_until("old RPC reply", Duration::from_secs(20), |events| {
         events.first().cloned()
@@ -163,8 +168,6 @@ fn steel_rpc_reload_ignores_old_replies_before_settling_the_new_call() {
     harness.sender.send(current).unwrap();
     harness.rendered("new result=new fences=1");
     harness.finish();
-    to_proxy.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
 }
 
 #[test]
@@ -231,11 +234,15 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
     );
     let replies = Watched::new(Vec::<PluginInstruction>::new());
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let replies = replies.clone();
         let sender = harness.sender.clone();
         move || loop {
             match outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap().0 {
-                PluginInstruction::Exit => break,
+                PluginInstruction::Exit => {
+                    life.mark("proxy exit");
+                    break;
+                },
                 PluginInstruction::MessageFromPlugin {
                     source_plugin_id,
                     mut message,
@@ -257,6 +264,7 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
             }
         }
     });
+    harness.owned().proxy(&tx, proxy);
     harness.load();
     let old = replies.wait_until("first completion request", Duration::from_secs(20), |r| {
         r.first().cloned()
@@ -278,8 +286,6 @@ fn steel_completion_real_dispatch_permissions_and_reload_isolation() {
     harness.sender.send(current).unwrap();
     harness.rendered("new completion=new fences=1");
     harness.finish();
-    tx.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
 }
 
 #[test]
@@ -379,7 +385,7 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
     let path = directory.path().join("keybindings.scm");
     std::fs::write(&path, KEYBINDINGS_PLUGIN).unwrap();
     let (sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(directory.path().to_owned()), None);
+        owned_server(Some(directory.path().to_owned()), None);
     let log = Watched::new(vec![]);
     let logger = permissions_and_log_until_disconnect(
         &log,
@@ -393,6 +399,8 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
     let server_logger =
         log_actions_in_thread_struct!(rebinds, ServerInstruction::KillSession, server_receiver, 1);
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
+    teardown.observe("screen", logger);
+    teardown.observe("server", server_logger);
     load(&sender, run_plugin(&path));
     wait_for_render_containing(&log, "registered count=0");
     let registered = rebinds.wait_until(
@@ -448,9 +456,7 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
         .unwrap();
     let frame = wait_for_render_containing(&log, "count=3");
     assert!(frame.contains("registered count=3"), "{frame}");
-    teardown();
-    logger.join().unwrap();
-    server_logger.join().unwrap();
+    teardown.finish();
 }
 
 #[test]

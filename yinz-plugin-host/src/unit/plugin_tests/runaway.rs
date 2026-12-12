@@ -85,9 +85,9 @@ struct RunawayHarness {
     plugin_thread_sender: SenderWithContext<PluginInstruction>,
     log: Watched<Vec<ScreenInstruction>>,
     client_id: ClientId,
-    teardown: Option<Box<dyn FnOnce()>>,
+    teardown: Option<teardown::Teardown>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    screen_thread: Option<std::thread::JoinHandle<()>>,
+
     _temp_folder: tempfile::TempDir,
 }
 
@@ -96,8 +96,8 @@ impl RunawayHarness {
         let temp_folder = tempdir().unwrap();
         let plugin_host_folder = PathBuf::from(temp_folder.path());
         let cache_path = plugin_host_folder.join("permissions_test.kdl");
-        let (plugin_thread_sender, screen_receiver, teardown) =
-            create_plugin_thread(Some(plugin_host_folder), None);
+        let (plugin_thread_sender, screen_receiver, mut teardown) =
+            owned_default(Some(plugin_host_folder), None);
         let client_id = ClientId::new(1);
         let size = Size { cols: 80, rows: 10 };
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -109,6 +109,9 @@ impl RunawayHarness {
             done.clone(),
         );
 
+        teardown.witness().watch(&[Cmd::SetSelectable]);
+        teardown.observe("screen", screen_thread);
+        teardown.done = Some(done.clone());
         let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
         let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
             should_float: Some(false),
@@ -134,7 +137,7 @@ impl RunawayHarness {
             client_id,
             teardown: Some(teardown),
             done,
-            screen_thread: Some(screen_thread),
+
             _temp_folder: temp_folder,
         }
     }
@@ -144,7 +147,7 @@ impl RunawayHarness {
     fn wait_for_first_frame(&self) {
         self.log.wait_until(
             "the runaway plugin's first frame",
-            yinz_test_support::default_timeout(),
+            rv::remaining(yinz_test_support::default_timeout()),
             |instructions| {
                 instructions
                     .iter()
@@ -169,10 +172,10 @@ impl RunawayHarness {
             )]));
     }
 
-    fn wait_for_loop_entry(&self) {
+    fn wait_for_loop_entry(&mut self) {
         self.log.wait_until(
             "the guest entered its runaway callback",
-            yinz_test_support::default_timeout(),
+            rv::remaining(yinz_test_support::default_timeout()),
             |log| {
                 log.iter()
                     .any(|instruction| {
@@ -184,16 +187,39 @@ impl RunawayHarness {
                     .then_some(())
             },
         );
+        self.teardown
+            .as_mut()
+            .unwrap()
+            .owner
+            .wait(|r| r.checked.iter().any(|c| c.origin.at("Update(Key)")));
     }
 
     /// Tear the plugin thread down — the join a runaway plugin used to hang — and return how
     /// long that took, plus everything the screen saw.
     fn finish(mut self) -> (std::time::Duration, Vec<ScreenInstruction>) {
         let started = std::time::Instant::now();
-        (self.teardown.take().unwrap())();
-        let elapsed = started.elapsed();
-        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.screen_thread.take().unwrap().join().unwrap();
+        let t = self.teardown.take().unwrap();
+        let w = t.witness();
+        t.finish();
+        let r = w.snapshot();
+        r.clean();
+        r.id("screen");
+        assert!(r.has("screen done"));
+        let o = r.one(Cmd::SetSelectable, "Update(Key)");
+        assert_eq!(
+            (o.site().plugin, o.site().actor),
+            (PLUGIN_0, self.client_id)
+        );
+        let elapsed = r
+            .events
+            .iter()
+            .find_map(|e| match e {
+                rv::Event::Joined(id, true, at) if *id == r.id("plugin") => {
+                    Some(at.duration_since(started))
+                },
+                _ => None,
+            })
+            .unwrap();
         let seen = self.log.lock().clone();
         (elapsed, seen)
     }
@@ -204,8 +230,8 @@ impl Drop for RunawayHarness {
         // `finish` took the thread; a test that panicked before it did not, and must not leave
         // the fake screen thread spinning.
         self.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(thread) = self.screen_thread.take() {
-            let _ = thread.join();
+        if let Some(t) = self.teardown.take() {
+            t.finish()
         }
     }
 }
@@ -213,7 +239,7 @@ impl Drop for RunawayHarness {
 /// Retiring a runtime must let the executing callback return (or cancel it), then finish
 /// shutdown within its budget. Its late failure must not paint an unloaded pane.
 fn a_runaway_plugin_is_stopped_by_its_unload(run_plugin: RunPluginOrAlias) {
-    let harness = RunawayHarness::load(run_plugin);
+    let mut harness = RunawayHarness::load(run_plugin);
     harness.wait_for_first_frame();
     harness.start_the_loop();
     harness.wait_for_loop_entry();
@@ -244,7 +270,7 @@ fn a_runaway_plugin_is_stopped_by_its_unload(run_plugin: RunPluginOrAlias) {
 /// after them: a runaway plugin is cancelled once it has overrun its grace, not left to hold
 /// the whole wait and then be cancelled by the unloads, so the thread is gone inside the budget.
 fn session_shutdown_stops_a_runaway_plugin_inside_its_budget(run_plugin: RunPluginOrAlias) {
-    let harness = RunawayHarness::load(run_plugin);
+    let mut harness = RunawayHarness::load(run_plugin);
     harness.wait_for_first_frame();
     harness.start_the_loop();
     harness.wait_for_loop_entry();

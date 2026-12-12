@@ -19,6 +19,8 @@ fn steel_file_loads_dispatches_events_and_reloads() {
         "#,
         PermissionStatus::Granted,
     );
+    let w = harness.witness();
+    w.watch(&[Cmd::Subscribe]);
     harness.load();
     harness.rendered("configured");
     harness.event(Event::CustomMessage(
@@ -34,6 +36,13 @@ fn steel_file_loads_dispatches_events_and_reloads() {
     harness.reload();
     harness.rendered("Steel replacement ready");
     harness.finish();
+    let r = w.snapshot();
+    r.clean();
+    let o = r.one(Cmd::Subscribe, "Load");
+    assert_eq!(
+        (o.site().plugin, o.site().actor, o.thread),
+        (crate::PluginId::new(0), ClientId::new(1), r.id("slot:0"))
+    );
 }
 
 #[test]

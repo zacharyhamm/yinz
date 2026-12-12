@@ -29,8 +29,8 @@ fn steel_worker_permission_grant_retains_the_parents_run_commands_grant() {
 "#,
     )
     .unwrap();
-    let (sender, jobs_receiver, receiver, teardown) =
-        create_plugin_thread_with_background_jobs_receiver(Some(directory.path().to_owned()), None);
+    let (sender, jobs_receiver, receiver, mut teardown) =
+        owned_jobs(Some(directory.path().to_owned()), None);
     let log = Watched::new(vec![]);
     let logger = permissions_and_log_until_disconnect(
         &log,
@@ -41,17 +41,16 @@ fn steel_worker_permission_grant_retains_the_parents_run_commands_grant() {
         PermissionStatus::Granted,
     );
     let jobs = Watched::new(vec![]);
-    let job_logger = log_until_disconnect(&jobs, jobs_receiver);
+    teardown.jobs(&jobs, log_until_disconnect(&jobs, jobs_receiver));
+    teardown.observe("screen", logger);
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     let harness = Harness {
         sender,
         log,
         server_log: Watched::new(vec![]),
-        server_logger: None,
         directory,
         path,
         teardown: Some(teardown),
-        logger: Some(logger),
     };
     harness.load();
     harness.rendered("parent and worker commands dispatched");
@@ -86,7 +85,6 @@ fn steel_worker_permission_grant_retains_the_parents_run_commands_grant() {
             ],
         ]
     );
-    job_logger.join().unwrap();
 }
 
 #[test]
@@ -103,7 +101,7 @@ fn check_permission_fifo(reuse: bool) {
     for second_status in [PermissionStatus::Granted, PermissionStatus::Denied] {
         let (to_proxy, outgoing): ChannelWithContext<PluginInstruction> = channels::unbounded();
         let to_proxy = SenderWithContext::new(to_proxy);
-        let harness = Harness::with_event_sender(
+        let mut harness = Harness::with_event_sender(
             "scm",
             r#"
 (yinz-declare-pane)
@@ -132,16 +130,33 @@ fn check_permission_fifo(reuse: bool) {
             None,
             Some(to_proxy.clone()),
         );
+        let w = harness.witness();
+        w.watch(&[Cmd::GetPluginIds, Cmd::RequestPluginPermissions]);
+        let forwarded = Watched::new(vec![]);
         let messages = Watched::new(Vec::<(String, String, ClientId)>::new());
         let load_forwarded = Watched::new(false);
         let proxy = std::thread::spawn({
+            let life = harness.owned().owner.life.clone();
+            let requests = forwarded.clone();
             let messages = messages.clone();
             let load_forwarded = load_forwarded.clone();
             let sender = harness.sender.clone();
             move || loop {
                 let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
                 if matches!(instruction, PluginInstruction::Exit) {
+                    life.mark("proxy exit");
                     break;
+                }
+                if let PluginInstruction::RequestPermissions {
+                    client_id,
+                    instance_id,
+                    permissions,
+                    ..
+                } = &instruction
+                {
+                    requests
+                        .lock()
+                        .push((*client_id, *instance_id, permissions.clone()));
                 }
                 if let PluginInstruction::PluginReply(
                     _,
@@ -165,6 +180,7 @@ fn check_permission_fifo(reuse: bool) {
                 }
             }
         });
+        harness.owned().proxy(&to_proxy, proxy);
         harness.load_shared();
         harness.rendered("ready");
         // A ready render can precede startup replay; enqueue replay before client 2's input.
@@ -203,6 +219,72 @@ fn check_permission_fifo(reuse: bool) {
                     .then_some(())
             },
         );
+        let queued = harness
+            .teardown
+            .as_mut()
+            .unwrap()
+            .owner
+            .wait(|r| r.checked.iter().filter(|c| c.origin.at("Accepted")).count() == 3);
+        let keys: Vec<_> = queued
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                rv::Event::Enqueue(k, s) => Some((k.clone(), s.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), 3);
+        for ((key, label), permission) in
+            keys.iter()
+                .zip(["RunCommands", "ChangeApplicationState", "ReadFiles"])
+        {
+            assert!(label.contains(permission));
+            assert_eq!(key.actor, other);
+            assert!(!key.id.is_empty());
+        }
+        let check = |r: &rv::Report, index: usize, label: &str, role: &str| {
+            let matches: Vec<_> = r
+                .checked
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.origin.at(label) && c.origin.request.as_ref() == Some(&keys[index].0)
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "{r:?}");
+            let (pos, c) = matches[0];
+            let o = r.verify(c);
+            assert_eq!(
+                o.command,
+                if label == "Permission" {
+                    Cmd::GetPluginIds
+                } else {
+                    Cmd::RequestPluginPermissions
+                }
+            );
+            assert_eq!(o.site().actor, other);
+            assert_eq!(o.site().plugin, PLUGIN);
+            assert_eq!(o.thread, r.id(role));
+            assert_eq!(o.site().parent, Some(keys[0].0.generation));
+            assert_eq!(
+                o.site().generation,
+                Some(keys[if role == "slot:0" { 0 } else { index }].0.generation)
+            );
+            if role == "slot:0" && (label == "Permission" || index > 0) {
+                assert!(
+                    matches!(
+                        o.callbacks.first().map(String::as_str),
+                        Some("Tick" | "Update(PermissionRequestResult)")
+                    ),
+                    "{o:?}"
+                );
+            }
+            if label == "Accepted" && index == 2 {
+                assert_eq!(o.callbacks, ["Job", "Accepted"])
+            }
+            pos
+        };
+        check(&queued, 2, "Accepted", "worker:second");
         let replacement = ClientId::for_attachment(
             2,
             yinz_types::render_negotiation::AttachmentGeneration([2; 16]),
@@ -239,6 +321,8 @@ fn check_permission_fifo(reuse: bool) {
         );
         harness.answer_permissions(vec![PermissionType::RunCommands], PermissionStatus::Granted);
         assert_eq!(settled(1), vec![("parent:granted:2".into(), other)]);
+        let partial = w.snapshot();
+        assert!(check(&partial, 1, "Head", "slot:0") < check(&partial, 0, "Permission", "slot:0"));
         let requests = harness.permission_requests(2);
         assert_eq!(requests.len(), 2);
         assert_eq!(
@@ -295,8 +379,23 @@ fn check_permission_fifo(reuse: bool) {
             });
         }
         harness.finish();
-        to_proxy.send(PluginInstruction::Exit).unwrap();
-        proxy.join().unwrap();
+        let r = w.snapshot();
+        r.clean();
+        check(&r, 2, "Accepted", "worker:second");
+        check(&r, 0, "Permission", "slot:0");
+        check(&r, 1, "Head", "slot:0");
+        check(&r, 2, "Head", "slot:0");
+        check(&r, 2, "Permission", "worker:second");
+        let requests = forwarded.lock();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].2, expected);
+        for (client, instance, _) in requests.iter() {
+            assert_eq!(*client, other);
+            assert!(r
+                .checked
+                .iter()
+                .all(|c| c.origin.site().instance == *instance));
+        }
     }
 }
 
@@ -320,11 +419,13 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
     let harness = Harness::with_event_sender("scm", source, None, Some(to_proxy.clone()));
     let messages = Watched::new(vec![]);
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let messages = messages.clone();
         let sender = harness.sender.clone();
         move || loop {
             let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
             if matches!(instruction, PluginInstruction::Exit) {
+                life.mark("proxy exit");
                 break;
             }
             if matches!(
@@ -336,6 +437,7 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
             let _ = sender.send(instruction);
         }
     });
+    harness.owned().proxy(&to_proxy, proxy);
     let message = |name: &str, payload: &str| {
         messages.wait_until("the worker's message", default_timeout(), |messages| {
         messages.iter().find(|instruction| matches!(instruction,
@@ -391,8 +493,6 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
         vec!["replacement:denied"]
     );
     harness.finish();
-    to_proxy.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
 }
 
 #[test]
@@ -698,11 +798,13 @@ fn steel_workers_preserve_shared_clients_and_discard_replies_after_reload() {
     );
     let captured = Watched::new(vec![]);
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let captured = captured.clone();
         let sender = harness.sender.clone();
         move || loop {
             let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
             if matches!(instruction, PluginInstruction::Exit) {
+                life.mark("proxy exit");
                 break;
             }
             if matches!(instruction, PluginInstruction::PluginReply(..)) {
@@ -711,6 +813,9 @@ fn steel_workers_preserve_shared_clients_and_discard_replies_after_reload() {
             let _ = sender.send(instruction);
         }
     });
+    harness.owned().proxy(&to_proxy, proxy);
+    let w = harness.witness();
+    w.watch(&[Cmd::GetPluginIds]);
     harness.load_shared();
     harness.rendered("worker ready");
     let other = ClientId::new(2);
@@ -762,14 +867,25 @@ fn steel_workers_preserve_shared_clients_and_discard_replies_after_reload() {
         .send(PluginInstruction::ReloadPluginWithId(PLUGIN))
         .unwrap();
     harness.rendered("replacement replies=0 keys=0");
-    for message in stale {
+    for message in stale.iter().cloned() {
         harness.sender.send(message).unwrap();
     }
     harness.event(Event::Key(KeyWithModifier::new(BareKey::Char('a'))));
     harness.rendered("replacement replies=0 keys=1");
     harness.finish();
-    to_proxy.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
+
+    let r = w.snapshot();
+    r.clean();
+    let job = r.one(Cmd::GetPluginIds, "Job");
+    let timer = r.one(Cmd::GetPluginIds, "Event(Timer)");
+    let parent = r.one(Cmd::GetPluginIds, "Update(CustomMessage)");
+    assert_eq!(job.site(), timer.site());
+    assert_eq!(job.thread, timer.thread);
+    assert_eq!(job.role, "worker:echo");
+    assert_eq!(parent.site().generation, job.site().parent);
+    assert_eq!(job.site().actor, other);
+    assert_eq!(parent.site().actor, other);
+    assert!(stale.iter().any(|msg|matches!(msg,PluginInstruction::PluginReply(_,c,g,Event::Timer(_),_) if *c==other && Some(*g)==timer.site().generation)));
 }
 
 #[test]
@@ -829,11 +945,13 @@ fn steel_worker_host_folder_replies_release_fifo_and_stay_local_across_reload() 
     std::fs::write(stale.path().join("marker"), "stale").unwrap();
     let captured = Watched::new(vec![]);
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let captured = captured.clone();
         let sender = harness.sender.clone();
         move || loop {
             let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
             if matches!(instruction, PluginInstruction::Exit) {
+                life.mark("proxy exit");
                 break;
             }
             if matches!(
@@ -852,6 +970,7 @@ fn steel_worker_host_folder_replies_release_fifo_and_stay_local_across_reload() 
             let _ = sender.send(instruction);
         }
     });
+    harness.owned().proxy(&to_proxy, proxy);
     let exercise = |label| {
         harness.rendered(&format!("{label} ready parent=parent replies=0"));
         harness.event(Event::CustomMessage(
@@ -899,8 +1018,6 @@ fn steel_worker_host_folder_replies_release_fifo_and_stay_local_across_reload() 
     harness.event(Event::CustomMessage("probe".into(), String::new()));
     harness.rendered("checked:moved sibling:parent parent=parent replies=0");
     harness.finish();
-    to_proxy.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
 }
 
 #[test]
@@ -1083,44 +1200,47 @@ fn client_timezone_shared_callbacks_deferred_continuations_and_workers_use_actor
 (define (render rows cols) state)
 "#).unwrap();
     let (sender, server_receiver, receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(directory.path().to_owned()), None);
+        owned_server(Some(directory.path().to_owned()), None);
     let log = Watched::new(vec![]);
     let server_log = Watched::new(vec![]);
     let server_logger = log_until_disconnect(&server_log, server_receiver);
     let logger = std::thread::spawn({
         let log = log.clone();
-        move || {
-            while let Ok((event, _)) = receiver.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT) {
-                if let ScreenInstruction::GetClientTimezone {
-                    client_id,
-                    response_channel,
-                } = &event
-                {
-                    let report = if *client_id == CLIENT {
-                        "America/Chicago"
-                    } else {
-                        "Asia/Kolkata"
-                    };
-                    response_channel
-                        .send(yinz_runtime::client_time::ClientTimeZone::from_client(
-                            Some(report),
-                        ))
-                        .unwrap();
-                }
-                log.lock().push(event);
+        move || loop {
+            let (event, _) = match receiver.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT) {
+                Ok(pair) => pair,
+                Err(channels::RecvTimeoutError::Disconnected) => break,
+                Err(e) => panic!("timezone logger timed out: {e}"),
+            };
+            if let ScreenInstruction::GetClientTimezone {
+                client_id,
+                response_channel,
+            } = &event
+            {
+                let report = if *client_id == CLIENT {
+                    "America/Chicago"
+                } else {
+                    "Asia/Kolkata"
+                };
+                response_channel
+                    .send(yinz_runtime::client_time::ClientTimeZone::from_client(
+                        Some(report),
+                    ))
+                    .unwrap();
             }
+            log.lock().push(event);
         }
     });
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
+    teardown.observe("screen", logger);
+    teardown.observe("server", server_logger);
     let harness = Harness {
         sender,
         log,
         server_log,
-        server_logger: Some(server_logger),
         directory,
         path,
         teardown: Some(teardown),
-        logger: Some(logger),
     };
     harness.load_shared();
     harness.rendered("timezone ready");

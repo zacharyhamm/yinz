@@ -1619,6 +1619,8 @@ impl PluginBridge {
                         std::mem::replace(&mut plugin.env_mut().client_id, delivery.client);
                     let result = plugin.plugin_palette(&delivery.message);
                     plugin.env_mut().client_id = previous;
+                    #[cfg(test)]
+                    crate::reply_verifier::restored(previous, plugin.env());
                     let clients = if plugin.env().plugin_config.is_shared() {
                         connected_clients.lock().unwrap().clone()
                     } else {

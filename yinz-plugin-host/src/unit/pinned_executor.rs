@@ -53,7 +53,7 @@ fn create_test_dependencies() -> JobDependencies {
     (senders, plugin_map, connected_clients)
 }
 
-fn create_test_executor(max_threads: usize) -> Arc<PinnedExecutor> {
+pub(crate) fn create_test_executor(max_threads: usize) -> Arc<PinnedExecutor> {
     let (senders, plugin_map, clients) = create_test_dependencies();
     Arc::new(PinnedExecutor::new(
         max_threads,
@@ -179,6 +179,7 @@ fn dropping_a_poisoned_executor_still_sends_shutdown() {
     let state = executor.state.clone();
     let (sender, receiver) = channel();
     state.lock().unwrap().threads.push(Some(ExecutionThread {
+        id: None,
         sender,
         jobs_in_flight: Arc::new(AtomicUsize::new(0)),
     }));

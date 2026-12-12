@@ -95,6 +95,8 @@ impl Permissions {
         }
         request.permissions = normalized.into_boxed_slice().into_vec();
         request.id = request.id.into_boxed_str().into_string();
+        #[cfg(test)]
+        crate::reply_verifier::enqueued(&request);
         self.queue.push_back(request);
         Ok(())
     }
@@ -192,10 +194,14 @@ impl background_worker::Workers {
             let Some(request) = request else { break };
             // Never hold the coordinator lock across the shared command dispatcher.
             let previous = std::mem::replace(&mut env.client_id, request.client);
+            #[cfg(test)]
+            let head = crate::reply_verifier::request("Head", (&request).into());
             let result = run_plugin_command(
                 env,
                 PluginCommand::RequestPluginPermissions(request.permissions.clone()),
             );
+            #[cfg(test)]
+            drop(head);
             env.client_id = previous;
             if let Err(error) = result {
                 let completion = self

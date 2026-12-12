@@ -46,6 +46,8 @@ pub(crate) fn layout_parsing_error(error: LayoutParsingError) -> anyhow::Error {
 }
 
 pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedResponse> {
+    #[cfg(test)]
+    crate::reply_verifier::preflight(kind, &reply);
     // Direct callers consume the original buffer. Only Steel needs the marker.
     if let TypedReply::FsRead(bytes) = reply {
         anyhow::ensure!(
@@ -54,7 +56,12 @@ pub(crate) fn granted(kind: &CommandType, reply: TypedReply) -> Result<DecodedRe
         );
         return Ok(DecodedResponse::Bytes(bytes));
     }
-    encode_host_reply(kind, reply).map(DecodedResponse::Json)
+    let result = encode_host_reply(kind, reply);
+    #[cfg(test)]
+    if let Ok(value) = &result {
+        crate::reply_verifier::wire(kind, value);
+    }
+    result.map(DecodedResponse::Json)
 }
 
 /// Direct host callers receive command-specific denials. The Steel dispatcher reports

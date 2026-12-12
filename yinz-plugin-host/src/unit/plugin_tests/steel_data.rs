@@ -236,12 +236,16 @@ fn steel_reload_disposes_host_watches_and_rejects_their_queued_deliveries() {
     );
     let replies = Watched::new(Vec::<PluginInstruction>::new());
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let replies = replies.clone();
         let sender = harness.sender.clone();
         move || loop {
             let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
             match instruction {
-                PluginInstruction::Exit => break,
+                PluginInstruction::Exit => {
+                    life.mark("proxy exit");
+                    break;
+                },
                 changed @ PluginInstruction::PluginReply(
                     _,
                     _,
@@ -262,6 +266,7 @@ fn steel_reload_disposes_host_watches_and_rejects_their_queued_deliveries() {
             }
         }
     });
+    harness.owned().proxy(&to_proxy, proxy);
     harness.load();
     let old = replies.wait_until("old host watch reply", Duration::from_secs(20), |events| {
         events.first().cloned()
@@ -289,6 +294,4 @@ fn steel_reload_disposes_host_watches_and_rejects_their_queued_deliveries() {
     harness.sender.send(current).unwrap();
     harness.rendered("new changes=1 fences=1");
     harness.finish();
-    to_proxy.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
 }

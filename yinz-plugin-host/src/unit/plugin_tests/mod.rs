@@ -255,7 +255,7 @@ fn permissions_and_log_until_disconnect(
 /// The counterpart of [`deny_permissions_and_log_until_disconnect`] for a channel that needs no
 /// answering - the server's, when a denial test has to show that nothing was routed there. Like
 /// it, join the thread after `teardown()`.
-fn log_until_disconnect<T: Send + 'static>(
+pub(crate) fn log_until_disconnect<T: Send + 'static>(
     log: &Watched<Vec<T>>,
     receiver: Receiver<(T, ErrorContext)>,
 ) -> std::thread::JoinHandle<()> {
@@ -379,9 +379,16 @@ fn wait_for_permissions(log: &Watched<Vec<ScreenInstruction>>) {
 /// during that `update` is already in the log by then, because it went down the same channel
 /// first.
 fn wait_for_render_containing(log: &Watched<Vec<ScreenInstruction>>, needle: &str) -> String {
+    render_within(log, needle, default_timeout())
+}
+fn render_within(
+    log: &Watched<Vec<ScreenInstruction>>,
+    needle: &str,
+    timeout: std::time::Duration,
+) -> String {
     log.wait_until_described(
         &format!("a render containing {needle:?}"),
-        default_timeout(),
+        timeout,
         |instructions| {
             rendered_assets(instructions)
                 .into_iter()
@@ -646,6 +653,35 @@ fn create_plugin_thread_with_services(
     )
 }
 
+mod reply_verification;
+mod teardown;
+use crate::reply_verifier as rv;
+use yinz_types::data::CommandType as Cmd;
+type Built<T> = (
+    SenderWithContext<PluginInstruction>,
+    Receiver<(T, ErrorContext)>,
+    Receiver<(ScreenInstruction, ErrorContext)>,
+    teardown::Ends,
+);
+type Owned<T> = (
+    SenderWithContext<PluginInstruction>,
+    Receiver<(T, ErrorContext)>,
+    Receiver<(ScreenInstruction, ErrorContext)>,
+    teardown::Teardown,
+);
+fn owned_default(
+    cwd: Option<PathBuf>,
+    vars: Option<BTreeMap<String, String>>,
+) -> (
+    SenderWithContext<PluginInstruction>,
+    Receiver<(ScreenInstruction, ErrorContext)>,
+    teardown::Teardown,
+) {
+    let (s, _, screen, mut t) =
+        owned_services(cwd, vars, None, Default::default(), None, None, None, None);
+    t.no_server = true;
+    (s, screen, t)
+}
 fn create_plugin_thread_with_services_and_update(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
@@ -656,10 +692,59 @@ fn create_plugin_thread_with_services_and_update(
     repository_data_dir: Option<PathBuf>,
     update_operation: Option<String>,
 ) -> PluginThreadHarnessWith<ServerInstruction> {
+    let (sender, other, screen, ends) = build_services(
+        None,
+        yinz_cwd,
+        session_env_vars,
+        user_plugin_dir,
+        hooks,
+        event_sender,
+        data_access,
+        repository_data_dir,
+        update_operation,
+    );
+    (sender, other, screen, Box::new(move || ends.legacy()))
+}
+fn owned_services(
+    yinz_cwd: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+    user_plugin_dir: Option<PathBuf>,
+    hooks: yinz_types::input::hooks::Hooks,
+    event_sender: Option<SenderWithContext<PluginInstruction>>,
+    data_access: Option<DataAccess>,
+    repository_data_dir: Option<PathBuf>,
+    update_operation: Option<String>,
+) -> Owned<ServerInstruction> {
+    let owner = rv::Owner::new();
+    let (sender, other, screen, ends) = build_services(
+        owner.producer(),
+        yinz_cwd,
+        session_env_vars,
+        user_plugin_dir,
+        hooks,
+        event_sender,
+        data_access,
+        repository_data_dir,
+        update_operation,
+    );
+    (sender, other, screen, teardown::Teardown::new(owner, ends))
+}
+fn build_services(
+    producer: Option<rv::Producer>,
+    yinz_cwd: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+    user_plugin_dir: Option<PathBuf>,
+    hooks: yinz_types::input::hooks::Hooks,
+    event_sender: Option<SenderWithContext<PluginInstruction>>,
+    data_access: Option<DataAccess>,
+    repository_data_dir: Option<PathBuf>,
+    update_operation: Option<String>,
+) -> Built<ServerInstruction> {
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     let initiating_client_id = ClientId::new(1);
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
+    let raw = to_server.clone();
     let to_server = SenderWithContext::new(to_server);
 
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = channels::unbounded();
@@ -720,6 +805,7 @@ fn create_plugin_thread_with_services_and_update(
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
         .spawn(move || {
+            let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             plugin_thread_main(
                 plugin_bus,
@@ -750,32 +836,42 @@ fn create_plugin_thread_with_services_and_update(
             .expect("TEST")
         })
         .unwrap();
-    let teardown = {
-        let to_plugin = to_plugin.clone();
-        move || {
-            let _ = to_pty.send(PtyInstruction::Exit);
-            let _ = to_pty_writer.send(PtyWriteInstruction::Exit);
-            let _ = to_screen.send(ScreenInstruction::Exit);
-            let _ = to_server.send(ServerInstruction::KillSession);
-            let _ = to_plugin.send(PluginInstruction::Exit);
-            join_plugin_thread(plugin_thread);
-        }
+    let ends = teardown::Ends {
+        plugin: to_plugin.clone(),
+        screen: to_screen,
+        server: teardown::Server::Observed(raw),
+        pty: to_pty,
+        writer: to_pty_writer,
+        thread: plugin_thread,
+        jobs: None,
     };
-    (
-        to_plugin,
-        server_receiver,
-        screen_receiver,
-        Box::new(teardown),
-    )
+    (to_plugin, server_receiver, screen_receiver, ends)
 }
 
 fn create_plugin_thread_with_server_receiver(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
 ) -> PluginThreadHarnessWith<ServerInstruction> {
+    let (sender, other, screen, ends) = build_server(None, yinz_cwd, session_env_vars);
+    (sender, other, screen, Box::new(move || ends.legacy()))
+}
+fn owned_server(
+    yinz_cwd: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+) -> Owned<ServerInstruction> {
+    let owner = rv::Owner::new();
+    let (sender, other, screen, ends) = build_server(owner.producer(), yinz_cwd, session_env_vars);
+    (sender, other, screen, teardown::Teardown::new(owner, ends))
+}
+fn build_server(
+    producer: Option<rv::Producer>,
+    yinz_cwd: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+) -> Built<ServerInstruction> {
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
+    let raw = to_server.clone();
     let to_server = SenderWithContext::new(to_server);
 
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = channels::unbounded();
@@ -816,9 +912,14 @@ fn create_plugin_thread_with_server_receiver(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let initiating_client_id = ClientId::new(1);
+    let executor_threads = producer.as_ref().map_or(0, |_| {
+        crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get)
+    });
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
         .spawn(move || {
+            let _scope = rv::enter(producer, "plugin");
+            crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
@@ -848,23 +949,16 @@ fn create_plugin_thread_with_server_receiver(
             .expect("TEST");
         })
         .unwrap();
-    let teardown = {
-        let to_plugin = to_plugin.clone();
-        move || {
-            let _ = to_pty.send(PtyInstruction::Exit);
-            let _ = to_pty_writer.send(PtyWriteInstruction::Exit);
-            let _ = to_screen.send(ScreenInstruction::Exit);
-            let _ = to_server.send(ServerInstruction::KillSession);
-            let _ = to_plugin.send(PluginInstruction::Exit);
-            join_plugin_thread(plugin_thread);
-        }
+    let ends = teardown::Ends {
+        plugin: to_plugin.clone(),
+        screen: to_screen,
+        server: teardown::Server::Observed(raw),
+        pty: to_pty,
+        writer: to_pty_writer,
+        thread: plugin_thread,
+        jobs: None,
     };
-    (
-        to_plugin,
-        server_receiver,
-        screen_receiver,
-        Box::new(teardown),
-    )
+    (to_plugin, server_receiver, screen_receiver, ends)
 }
 
 fn create_plugin_thread_with_pty_receiver(
@@ -981,6 +1075,22 @@ fn create_plugin_thread_with_background_jobs_receiver(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
 ) -> PluginThreadHarnessWith<BackgroundJob> {
+    let (sender, other, screen, ends) = build_jobs(None, yinz_cwd, session_env_vars);
+    (sender, other, screen, Box::new(move || ends.legacy()))
+}
+fn owned_jobs(
+    yinz_cwd: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+) -> Owned<BackgroundJob> {
+    let owner = rv::Owner::new();
+    let (sender, other, screen, ends) = build_jobs(owner.producer(), yinz_cwd, session_env_vars);
+    (sender, other, screen, teardown::Teardown::new(owner, ends))
+}
+fn build_jobs(
+    producer: Option<rv::Producer>,
+    yinz_cwd: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+) -> Built<BackgroundJob> {
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     // Nothing reads this channel, so a sink drains it.
@@ -1025,9 +1135,14 @@ fn create_plugin_thread_with_background_jobs_receiver(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let initiating_client_id = ClientId::new(1);
+    let executor_threads = producer.as_ref().map_or(0, |_| {
+        crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get)
+    });
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
         .spawn(move || {
+            let _scope = rv::enter(producer, "plugin");
+            crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
@@ -1057,24 +1172,16 @@ fn create_plugin_thread_with_background_jobs_receiver(
             .expect("TEST")
         })
         .unwrap();
-    let teardown = {
-        let to_plugin = to_plugin.clone();
-        move || {
-            let _ = to_pty.send(PtyInstruction::Exit);
-            let _ = to_pty_writer.send(PtyWriteInstruction::Exit);
-            let _ = to_screen.send(ScreenInstruction::Exit);
-            let _ = to_server.send(ServerInstruction::KillSession);
-            let _ = to_plugin.send(PluginInstruction::Exit);
-            let _ = to_background_jobs.send(BackgroundJob::Exit);
-            join_plugin_thread(plugin_thread);
-        }
+    let ends = teardown::Ends {
+        plugin: to_plugin.clone(),
+        screen: to_screen,
+        server: teardown::Server::Sink(to_server),
+        pty: to_pty,
+        writer: to_pty_writer,
+        thread: plugin_thread,
+        jobs: Some(to_background_jobs),
     };
-    (
-        to_plugin,
-        background_jobs_receiver,
-        screen_receiver,
-        Box::new(teardown),
-    )
+    (to_plugin, background_jobs_receiver, screen_receiver, ends)
 }
 
 /// The checked-in Scheme fixture stays outside the production builtin source tree.

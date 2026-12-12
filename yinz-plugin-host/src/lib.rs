@@ -22,6 +22,9 @@ mod plugin_bridge;
 mod plugin_loader;
 mod plugin_map;
 mod plugin_panes;
+#[cfg(test)]
+#[path = "unit/reply_verifier.rs"]
+mod reply_verifier;
 pub(crate) mod response;
 mod watch_filesystem;
 mod web_agent_tasks;
@@ -1945,6 +1948,8 @@ pub fn plugin_thread_main(
                 plugin_bridge.update_plugins(updates, shutdown_send.clone())?;
             },
             PluginInstruction::Exit => {
+                #[cfg(test)]
+                reply_verifier::mark("plugin exit");
                 if update_pause.is_some() {
                     // The destination has already restored persisted state.
                     // Retiring source instances must not run deferred callbacks
@@ -1998,6 +2003,8 @@ pub fn plugin_thread_main(
 
     plugin_bridge.cleanup(deadline);
     plugin_bridge.wait_for_cleanup(deadline);
+    #[cfg(test)]
+    reply_verifier::returning("plugin cleanup");
 
     Ok(())
 }

@@ -21,6 +21,8 @@ impl SteelPlugin {
         } else {
             self.repl_pipe = Some(pipe.clone());
         }
+        #[cfg(test)]
+        let _repl = crate::reply_verifier::callback(format!("Repl({pipe})"));
         let close = message.name == "__yinz_repl_close";
         let reply = if close {
             serde_json::json!({"values": [], "output": ""})

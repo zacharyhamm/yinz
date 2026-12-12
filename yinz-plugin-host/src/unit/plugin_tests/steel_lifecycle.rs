@@ -294,6 +294,7 @@ fn steel_reload_rejects_an_old_host_timer_completion_but_accepts_the_current_one
     let harness = Harness::with_event_sender("scm", source, None, Some(to_proxy.clone()));
     let completions = Watched::new(Vec::<PluginInstruction>::new());
     let proxy = std::thread::spawn({
+        let life = harness.owned().owner.life.clone();
         let completions = completions.clone();
         let sender = harness.sender.clone();
         move || loop {
@@ -301,7 +302,10 @@ fn steel_reload_rejects_an_old_host_timer_completion_but_accepts_the_current_one
                 .recv_timeout(FAKE_SCREEN_RECV_TIMEOUT)
                 .expect("the timer proxy must be stopped after teardown");
             match instruction {
-                PluginInstruction::Exit => break,
+                PluginInstruction::Exit => {
+                    life.mark("proxy exit");
+                    break;
+                },
                 timer @ PluginInstruction::PluginReply(_, _, _, Event::Timer(_), _) => {
                     completions.lock().push(timer);
                 },
@@ -320,6 +324,7 @@ fn steel_reload_rejects_an_old_host_timer_completion_but_accepts_the_current_one
             }
         }
     });
+    harness.owned().proxy(&to_proxy, proxy);
     harness.load();
     let old = completions.wait_until(
         "the old SDK sleep produced a real host completion",
@@ -365,8 +370,6 @@ fn steel_reload_rejects_an_old_host_timer_completion_but_accepts_the_current_one
     harness.finish();
     // Stop explicitly: event-loop wakers may retain the plugin-only proxy sender
     // after isolate disposal, so channel disconnect is not the proxy's lifetime.
-    to_proxy.send(PluginInstruction::Exit).unwrap();
-    proxy.join().unwrap();
 }
 
 #[test]
@@ -796,8 +799,8 @@ fn steel_command_helper_completes_and_reload_rejects_the_old_host_reply() {
     " fences=" (number->string fences) " chunks=" (number->string chunks)))
 "#;
     std::fs::write(&path, source).unwrap();
-    let (sender, jobs_receiver, receiver, teardown) =
-        create_plugin_thread_with_background_jobs_receiver(Some(directory.path().to_owned()), None);
+    let (sender, jobs_receiver, receiver, mut teardown) =
+        owned_jobs(Some(directory.path().to_owned()), None);
     let log = Watched::new(vec![]);
     let logger = permissions_and_log_until_disconnect(
         &log,
@@ -808,17 +811,16 @@ fn steel_command_helper_completes_and_reload_rejects_the_old_host_reply() {
         PermissionStatus::Granted,
     );
     let jobs = Watched::new(vec![]);
-    let job_logger = log_until_disconnect(&jobs, jobs_receiver);
+    teardown.jobs(&jobs, log_until_disconnect(&jobs, jobs_receiver));
+    teardown.observe("screen", logger);
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     let harness = Harness {
         sender,
         log,
         server_log: Watched::new(vec![]),
-        server_logger: None,
         directory,
         path,
         teardown: Some(teardown),
-        logger: Some(logger),
     };
     let completion = |index| {
         jobs.wait_until(
@@ -899,7 +901,6 @@ fn steel_command_helper_completes_and_reload_rejects_the_old_host_reply() {
     harness.sender.send(current).unwrap();
     harness.rendered("replacement completed replies=1 fences=1 chunks=1");
     harness.finish();
-    job_logger.join().unwrap();
 }
 
 #[test]
@@ -1116,4 +1117,95 @@ fn client_reattaches(immediate: bool) {
     assert!(!rendered_assets(&log)
         .iter()
         .any(|(_, frame)| frame.contains("completed=2")));
+}
+
+#[test]
+fn steel_shared_palette_reply_preserves_callback_actor() {
+    use yinz_bus::command_palette::{Delivery, Instruction};
+    use yinz_types::command_palette::{Command, Context, Message, Scope};
+    let h = Harness::new(
+        "scm",
+        r#"
+
+(define (load cfg)
+ (yinz-then (yinz-wait-for-permissions '("ReadApplicationState")) (lambda (_)
+ (yinz-palette-register "identity" "Identity" (lambda (query context)
+  (define ids (yinz-command "GetPluginIds"))
+  (unless (and (= (hash-ref ids "client_id") 2) (= (hash-ref ids "plugin_id") 0)) (error "bad provider identity"))
+  '())))))
+"#,
+        PermissionStatus::Granted,
+    );
+    let w = h.witness();
+    w.watch(&[Cmd::CommandPalette, Cmd::GetPluginIds]);
+    h.load_shared();
+    let (owner, registration) = h
+        .log
+        .wait_until("provider registered", default_timeout(), |log| {
+            log.iter().find_map(|i| match i {
+                ScreenInstruction::CommandPalette(Instruction::Command {
+                    owner,
+                    command: Command::Register { registration, .. },
+                    ..
+                }) => Some((owner.clone(), registration.clone())),
+                _ => None,
+            })
+        });
+    assert_eq!(owner.client_id, None);
+    let actor = ClientId::for_attachment(
+        2,
+        yinz_types::render_negotiation::AttachmentGeneration([8; 16]),
+    );
+    h.sender.send(PluginInstruction::AddClient(actor)).unwrap();
+    let scope = Scope {
+        registration,
+        opening: 1,
+        view: 2,
+        revision: 3,
+    };
+    let context = Context {
+        client_id: 2,
+        pane_id: yinz_types::pane_id::PaneId::Plugin(PLUGIN),
+        tab_id: 1,
+        current_project: None,
+        timezone: None,
+        viewport: None,
+    };
+    h.sender
+        .send(PluginInstruction::PluginPalette(Delivery {
+            owner: owner.clone(),
+            client: actor,
+            active: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            message: Message::Discover {
+                scope: scope.clone(),
+                context,
+                query: String::new(),
+                source: None,
+            },
+        }))
+        .unwrap();
+    h.log.wait_until(
+        "provider response",
+        rv::remaining(default_timeout()),
+        |log| {
+            log.iter().any(|i| matches!(
+            i,
+            ScreenInstruction::CommandPalette(Instruction::Command {
+                owner: sender, client, command: Command::Reply {scope: reply, result: Ok(_)}, ..
+            }) if sender == &owner && *client == actor && *reply == scope
+        )).then_some(())
+        },
+    );
+    h.finish();
+    let r = w.snapshot();
+    r.clean();
+    let ids = r.one(Cmd::GetPluginIds, "Palette");
+    let reply = r.one(Cmd::CommandPalette, "Palette");
+    assert_eq!(ids.site(), reply.site());
+    assert_eq!(ids.site().actor, actor);
+    assert_eq!(ids.site().generation, Some(owner.generation));
+    assert!(r.events.iter().any(|e| matches!(
+        e, rv::Event::Restored(previous, site)
+            if *previous == CLIENT && site.actor == *previous && site.instance == ids.site().instance
+    )));
 }

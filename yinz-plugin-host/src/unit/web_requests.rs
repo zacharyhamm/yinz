@@ -37,17 +37,42 @@ fn guest_hash_last_query_value_and_header_secrecy() {
 
 #[test]
 fn unavailable_target_is_throttled_then_actually_unloaded_before_restart() {
+    restart(None)
+}
+use crate::reply_verifier as rv;
+use yinz_types::data::CommandType as Cmd;
+#[test]
+fn reply_verification_web_both_faults() {
+    for fault in rv::BOTH {
+        restart(Some(fault))
+    }
+}
+fn restart(fault: Option<rv::Fault>) {
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
     let data = tempfile::tempdir().unwrap();
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), data.path()).unwrap();
     let source = data.path().join("fixture.scm");
-    std::fs::write(&source, "(define (load config) #f)").unwrap();
+    std::fs::write(
+        &source,
+        r#"
+(define (load config)
+ (define ids (yinz-command "GetPluginIds"))
+ (when (= (hash-ref ids "client_id") 1)
+   (yinz-post-plugin "restart" (number->string (hash-ref ids "plugin_id")))) #f)"#,
+    )
+    .unwrap();
+    let (tx, events) = yinz_runtime::channels::unbounded();
+    let owner = rv::Owner::new();
+    let w = owner.witness.clone();
+    w.watch(&[Cmd::GetPluginIds]);
+    let scope = owner.scope();
     let site = yinz_types::web::SiteHandle::default();
     let host = WebHost::new(Some(site.clone()));
     let mut bridge = PluginBridge::new(
         yinz_bus::thread_bus::ThreadSenders {
             context: Some(crate::test_env::test_context()),
+            to_plugin: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
             ..Default::default()
         }
         .or_sink(),
@@ -67,6 +92,7 @@ fn unavailable_target_is_throttled_then_actually_unloaded_before_restart() {
         crate::ServerSession::Fixed("restart-test".into()),
     )
     .unwrap();
+    drop(scope);
     bridge.web = host.clone();
     bridge.add_client(ClientId::new(1)).unwrap();
     let mut requests = WebRequests::new(
@@ -111,7 +137,14 @@ fn unavailable_target_is_throttled_then_actually_unloaded_before_restart() {
         .unwrap()
         .get_running_plugin(old, None)
         .unwrap();
+    let old_instance = instance.lock().unwrap().instance_id;
     instance.lock().unwrap().mark_failed();
+    drop(instance);
+    if let Some(f) = fault {
+        w.inject(f, Cmd::GetPluginIds, move |o| {
+            o.at("Load") && o.site().plugin != old
+        })
+    }
     requests.activate(&mut bridge, ClientId::new(1));
     assert_eq!(host.target(), Some(old));
     host.failed(
@@ -135,5 +168,66 @@ fn unavailable_target_is_throttled_then_actually_unloaded_before_restart() {
         .unwrap()
         .get_running_plugin(old, None)
         .is_none());
+    let new_instance = bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(new, None)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .instance_id;
+    let generation = host.selected(new).unwrap();
+    let markers: Vec<_> = events
+        .try_iter()
+        .filter_map(|(msg, _)| match msg {
+            crate::PluginInstruction::PluginReply(
+                id,
+                c,
+                g,
+                yinz_types::data::Event::CustomMessage(n, b),
+                _,
+            ) if n == "restart" => Some((id, c, g, b)),
+            _ => None,
+        })
+        .collect();
+    let client = ClientId::new(1);
+    assert_eq!(
+        markers,
+        [
+            (old, client, previous_generation, old.get().to_string()),
+            (new, client, generation, new.get().to_string())
+        ]
+    );
     bridge.cleanup(Instant::now() + Duration::from_secs(5));
+    drop(bridge);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.finish()));
+    let r = w.snapshot();
+    r.completed();
+    assert_eq!(r.checked.len(), 2);
+    for (check, (plugin, instance, g)) in r.checked.iter().zip([
+        (old, old_instance, previous_generation),
+        (new, new_instance, generation),
+    ]) {
+        let o = r.verify(check);
+        assert!(o.at("Load"));
+        assert_eq!(
+            (
+                o.site().plugin,
+                o.site().instance,
+                o.site().generation,
+                o.site().actor
+            ),
+            (plugin, instance, Some(g), client)
+        );
+    }
+    if let Some(f) = fault {
+        assert_eq!(
+            r.fault(f, result.unwrap_err()).site().instance,
+            new_instance
+        )
+    } else {
+        result.unwrap();
+        r.clean()
+    }
 }

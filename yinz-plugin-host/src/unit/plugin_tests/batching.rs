@@ -80,8 +80,8 @@ struct Harness {
     to_plugin: SenderWithContext<PluginInstruction>,
     screen: Watched<Vec<ScreenInstruction>>,
     server: Watched<Vec<ServerInstruction>>,
-    threads: Vec<std::thread::JoinHandle<()>>,
-    teardown: Option<Box<dyn FnOnce()>>,
+
+    teardown: Option<teardown::Teardown>,
     client_id: ClientId,
     dir: tempfile::TempDir,
 }
@@ -91,7 +91,7 @@ impl Harness {
         let dir = tempdir().unwrap();
         let cache_path = dir.path().join("permissions_test.kdl");
         let (to_plugin, server_receiver, screen_receiver, teardown) =
-            create_plugin_thread_with_server_receiver(Some(PathBuf::from(dir.path())), None);
+            owned_server(Some(PathBuf::from(dir.path())), None);
         let client_id = ClientId::new(1);
         let screen = Watched::new(vec![]);
         let server = Watched::new(vec![]);
@@ -101,9 +101,8 @@ impl Harness {
                 let screen = screen.clone();
                 let to_plugin = to_plugin.clone();
                 move || loop {
-                    let Ok((instruction, _)) = screen_receiver.recv_timeout(WAIT * 3) else {
-                        break;
-                    };
+                    let (instruction, _) =
+                        screen_receiver.recv_timeout(WAIT * 3).expect("screen Exit");
                     match instruction {
                         ScreenInstruction::Exit => break,
                         ScreenInstruction::RequestPluginPermissions(_plugin_id, permission) => {
@@ -124,9 +123,9 @@ impl Harness {
             .spawn({
                 let server = server.clone();
                 move || loop {
-                    let Ok((instruction, _)) = server_receiver.recv_timeout(WAIT * 3) else {
-                        break;
-                    };
+                    let (instruction, _) = server_receiver
+                        .recv_timeout(WAIT * 3)
+                        .expect("server KillSession");
                     match instruction {
                         ServerInstruction::KillSession => break,
                         other => server.lock().push(other),
@@ -134,12 +133,14 @@ impl Harness {
                 }
             })
             .unwrap();
+        teardown.observe("screen", screen_thread);
+        teardown.observe("server", server_thread);
         let _ = to_plugin.send(PluginInstruction::AddClient(client_id));
         Harness {
             to_plugin,
             screen,
             server,
-            threads: vec![screen_thread, server_thread],
+
             teardown: Some(teardown),
             client_id,
             dir,
@@ -226,7 +227,7 @@ impl Harness {
     fn wait_for(&self, needle: &str) -> String {
         self.screen.wait_until_described(
             &format!("a render containing {needle:?}"),
-            WAIT,
+            rv::remaining(WAIT),
             |log| {
                 rendered_assets(log)
                     .into_iter()
@@ -258,10 +259,7 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         if let Some(teardown) = self.teardown.take() {
-            teardown();
-        }
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            teardown.finish();
         }
     }
 }
@@ -383,6 +381,8 @@ pub fn a_shared_plugin_sees_each_event_under_its_acting_client() {
 #[serial(plugin_tests)]
 pub fn a_shared_plugin_renders_every_client_at_one_size() {
     let harness = Harness::new();
+    let w = harness.teardown.as_ref().unwrap().witness();
+    w.watch(&[Cmd::GetPluginIds]);
     harness.load_logger(&[("shared", "true")], &[]);
     harness.add_client(crate::ClientId::new(2));
 
@@ -409,6 +409,17 @@ pub fn a_shared_plugin_renders_every_client_at_one_size() {
         vec!["size 20x80"; 2],
         "rendered at the instance's one size, not at a size of their own"
     );
+    drop(harness);
+    let r = w.snapshot();
+    r.clean();
+    assert!(r
+        .checked
+        .iter()
+        .any(|c| r.verify(c).at("Render") && c.origin.site().actor == ClientId::new(2)));
+    assert!(r
+        .checked
+        .iter()
+        .any(|c| r.verify(c).at("Update(Mouse)") && c.origin.site().actor == ClientId::new(1)));
 }
 
 /// A plugin may answer a batch without rendering and still unblock a CLI pipe from it; the
@@ -417,6 +428,8 @@ pub fn a_shared_plugin_renders_every_client_at_one_size() {
 #[serial(plugin_tests)]
 pub fn a_batch_that_renders_nothing_still_unblocks_cli_pipes() {
     let harness = Harness::new();
+    let w = harness.teardown.as_ref().unwrap().witness();
+    w.watch(&[Cmd::BlockCliPipeInput, Cmd::UnblockCliPipeInput]);
     harness.load_logger(&[], &["ReadCliPipes"]);
 
     harness.cli_pipe("hold");
@@ -442,6 +455,13 @@ pub fn a_batch_that_renders_nothing_still_unblocks_cli_pipes() {
             .iter()
             .any(|assets| assets.iter().any(|(_, frame)| frame.contains("key u"))),
         "the key did not render"
+    );
+    drop(harness);
+    let r = w.snapshot();
+    r.clean();
+    assert_eq!(
+        r.one(Cmd::BlockCliPipeInput, "Pipe").site(),
+        r.one(Cmd::UnblockCliPipeInput, "Update(Key)").site()
     );
 }
 
@@ -882,7 +902,7 @@ pub fn collapsed_reloads_of_an_unloaded_plugin_are_answered_by_the_add_plugin() 
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
 
     let run_plugin = || {
         RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -958,7 +978,7 @@ pub fn collapsed_reloads_of_an_unloaded_plugin_are_answered_by_the_add_plugin() 
             .expect("both CLIs are answered by the AddPlugin");
         assert_eq!(result.affected_pane_id, Some(PaneId::Plugin(plugin_id)));
     }
-    teardown();
+    teardown.finish();
 }
 
 /// A reload that names nothing, or cannot start what it names, tells every waiter why -
@@ -986,7 +1006,7 @@ pub fn failed_reloads_answer_every_waiter_with_their_error() {
     };
     let temp_folder = tempdir().unwrap();
     let (plugin_thread_sender, _screen_receiver, teardown) =
-        create_plugin_thread(Some(PathBuf::from(temp_folder.path())), None);
+        owned_default(Some(PathBuf::from(temp_folder.path())), None);
 
     // No client is attached, so a plugin that is not running has nobody to start for.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1010,7 +1030,7 @@ pub fn failed_reloads_answer_every_waiter_with_their_error() {
             "{error}"
         );
     }
-    teardown();
+    teardown.finish();
 }
 
 #[test]
@@ -1099,4 +1119,58 @@ fn asynchronous_pipe_hold_releases_after_guest_render_output_without_screen_ackn
         })
         .collect();
     assert_eq!(outcome, ["callback", "async render", "success"]);
+}
+
+pub(super) fn submission_failure(unwind: bool) {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    let mut h = Harness::new();
+    let w = h.teardown.as_ref().unwrap().witness();
+    w.inject(rv::Fault::Model, Cmd::GetPluginIds, |o| o.at("Render"));
+    h.load_logger(&[], &[]);
+    let owner = &mut h.teardown.as_mut().unwrap().owner;
+    let audit = rv::Audit::default();
+    owner.audit = Some(audit.clone());
+    let prior = owner.wait(|r| r.first.is_some() && !r.checked.is_empty());
+    let fired = &prior.first.as_ref().unwrap().origin;
+    assert!(fired.at("Render") && prior.checked.iter().any(|c| prior.verify(c) == fired));
+    let payload = Box::new("unrelated");
+    let addr = (&*payload as *const &str) as usize;
+    let panic = catch_unwind(AssertUnwindSafe(move || {
+        let _harness = h;
+        if unwind {
+            resume_unwind(payload)
+        }
+    }))
+    .unwrap_err();
+    rv::reap(audit);
+    let r = w.snapshot();
+    assert_eq!(r.first, prior.first);
+    assert_eq!(r.errors.len(), 1, "{r:?}");
+    assert!(
+        r.errors[0].starts_with("submission screen") && r.errors[0].contains("submission probe")
+    );
+    assert!(r.disconnected && r.has("plugin exit") && r.has("plugin cleanup"));
+    let screen = r.id("screen");
+    let server = r.id("server");
+    assert_eq!(r.joined(screen), None);
+    for id in [server, r.id("plugin"), r.id("slot:0")] {
+        assert_eq!(r.joined(id), Some(true))
+    }
+    let submitted: Vec<_> = r
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            rv::Event::Submitted(t) if *t == screen || *t == server => Some(*t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(submitted, [screen, server]);
+    assert_eq!(r.finished, Some(std::thread::current().id()));
+    if unwind {
+        let p = panic.downcast::<&str>().unwrap();
+        assert_eq!((&*p as *const &str) as usize, addr);
+        assert_eq!(*p, "unrelated")
+    } else {
+        r.fault(rv::Fault::Model, panic);
+    }
 }
