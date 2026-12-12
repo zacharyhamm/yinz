@@ -4,7 +4,6 @@ use super::*;
 use crate::ClientId;
 use crate::CLI_EVENTS_ONLY_TARGET;
 use std::path::PathBuf;
-use yinz_test_support::{default_timeout, Watched};
 use {
     yinz_types::data::InputMode, yinz_types::data::ModeInfo, yinz_types::data::PaneId,
     yinz_types::data::PaneManifest,
@@ -34,15 +33,10 @@ fn cwd_changed(pane: u32) -> Event {
 #[test]
 #[serial(plugin_tests)]
 pub fn a_cli_subscriber_gets_the_events_it_asked_for_once_each() {
-    let (plugin_thread_sender, server_receiver, _screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(None, None);
-    let received = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received,
-        ServerInstruction::EventUpdateToClient,
-        server_receiver,
-        3
-    );
+    let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
+        owned_server(None, None);
+    teardown.screen_log(screen_receiver);
+    let received = teardown.server_log(server_receiver);
 
     let client_id: ClientId = ClientId::new(7);
     let _ = plugin_thread_sender.send(PluginInstruction::SubscribeCliClientToEvents {
@@ -83,12 +77,15 @@ pub fn a_cli_subscriber_gets_the_events_it_asked_for_once_each() {
         cwd_changed(4),
     )]));
 
-    let events = received.wait_until("three forwarded events", default_timeout(), |log| {
-        let events = forwarded(log);
-        (events.len() >= 3).then_some(events)
-    });
-    teardown();
-    server_thread.join().unwrap();
+    observed!(
+        teardown,
+        received.wait("three forwarded events", |log| {
+            let events = forwarded(log);
+            (events.len() >= 3).then_some(())
+        })
+    );
+    teardown.finish();
+    let events = forwarded(&received.lock());
 
     let types: Vec<&str> = events.iter().map(|(_, t, _)| t.as_str()).collect();
     assert_eq!(types, vec!["PaneUpdate", "CwdChanged", "CwdChanged"]);
@@ -107,15 +104,10 @@ pub fn a_cli_subscriber_gets_the_events_it_asked_for_once_each() {
 #[test]
 #[serial(plugin_tests)]
 pub fn state_reports_collapse_per_run_without_reordering_other_events() {
-    let (plugin_thread_sender, server_receiver, _screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(None, None);
-    let received = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received,
-        ServerInstruction::EventUpdateToClient,
-        server_receiver,
-        4
-    );
+    let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
+        owned_server(None, None);
+    teardown.screen_log(screen_receiver);
+    let received = teardown.server_log(server_receiver);
     let mode = |mode: InputMode| {
         Event::ModeUpdate(ModeInfo {
             mode,
@@ -149,12 +141,15 @@ pub fn state_reports_collapse_per_run_without_reordering_other_events() {
         (None, None, cwd_changed(4)),
     ]));
 
-    let events = received.wait_until("four forwarded events", default_timeout(), |log| {
-        let events = forwarded(log);
-        (events.len() >= 4).then_some(events)
-    });
-    teardown();
-    server_thread.join().unwrap();
+    observed!(
+        teardown,
+        received.wait("four forwarded events", |log| {
+            let events = forwarded(log);
+            (events.len() >= 4).then_some(())
+        })
+    );
+    teardown.finish();
+    let events = forwarded(&received.lock());
 
     let types: Vec<&str> = events.iter().map(|(_, t, _)| t.as_str()).collect();
     assert_eq!(
@@ -184,15 +179,10 @@ pub fn state_reports_collapse_per_run_without_reordering_other_events() {
 #[test]
 #[serial(plugin_tests)]
 pub fn a_departed_cli_subscriber_stops_receiving_events() {
-    let (plugin_thread_sender, server_receiver, _screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(None, None);
-    let received = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received,
-        ServerInstruction::EventUpdateToClient,
-        server_receiver,
-        1
-    );
+    let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
+        owned_server(None, None);
+    teardown.screen_log(screen_receiver);
+    let received = teardown.server_log(server_receiver);
 
     for client_id in [7, 8] {
         let _ = plugin_thread_sender.send(PluginInstruction::SubscribeCliClientToEvents {
@@ -207,12 +197,15 @@ pub fn a_departed_cli_subscriber_stops_receiving_events() {
         cwd_changed(3),
     )]));
 
-    let events = received.wait_until("one forwarded event", default_timeout(), |log| {
-        let events = forwarded(log);
-        (!events.is_empty()).then_some(events)
-    });
-    teardown();
-    server_thread.join().unwrap();
+    observed!(
+        teardown,
+        received.wait("one forwarded event", |log| {
+            let events = forwarded(log);
+            (!events.is_empty()).then_some(())
+        })
+    );
+    teardown.finish();
+    let events = forwarded(&received.lock());
 
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(
@@ -226,11 +219,10 @@ pub fn a_departed_cli_subscriber_stops_receiving_events() {
 #[test]
 #[serial(plugin_tests)]
 pub fn an_unknown_event_type_is_refused_with_the_streamable_ones() {
-    let (plugin_thread_sender, server_receiver, _screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(None, None);
-    let received = Watched::new(vec![]);
-    let server_thread =
-        log_actions_in_thread!(received, ServerInstruction::LogError, server_receiver, 1);
+    let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
+        owned_server(None, None);
+    teardown.screen_log(screen_receiver);
+    let received = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::SubscribeCliClientToEvents {
         client_id: crate::ClientId::new(7),
@@ -242,14 +234,18 @@ pub fn an_unknown_event_type_is_refused_with_the_streamable_ones() {
         cwd_changed(3),
     )]));
 
-    let refusal = received.wait_until("a refusal", default_timeout(), |log| {
-        log.iter().find_map(|instruction| match instruction {
-            ServerInstruction::LogError(lines, client_id, _) => Some((lines.clone(), *client_id)),
-            _ => None,
+    let refusal = observed!(
+        teardown,
+        received.wait("a refusal", |log| {
+            log.iter().find_map(|instruction| match instruction {
+                ServerInstruction::LogError(lines, client_id, _) => {
+                    Some((lines.clone(), *client_id))
+                },
+                _ => None,
+            })
         })
-    });
-    teardown();
-    server_thread.join().unwrap();
+    );
+    teardown.finish();
 
     assert_eq!(refusal.1, crate::ClientId::new(7));
     assert!(refusal.0[0].contains("'Key'"), "{:?}", refusal.0);

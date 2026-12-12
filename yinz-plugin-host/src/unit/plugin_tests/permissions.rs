@@ -1,5 +1,4 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
 #[test]
@@ -10,7 +9,7 @@ pub fn send_configuration_to_plugins() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let mut configuration = BTreeMap::new();
@@ -34,16 +33,11 @@ pub fn send_configuration_to_plugins() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::GoToTabName,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -65,14 +59,21 @@ pub fn send_configuration_to_plugins() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('z')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "GoToTabName", 1, |e| matches!(
+            e,
+            ScreenInstruction::GoToTabName(..)
+        ))
+    );
+    teardown.finish();
     let received_configuration = received_screen_instructions
         .lock()
         .iter()
@@ -93,7 +94,7 @@ pub fn request_plugin_permissions() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -108,13 +109,7 @@ pub fn request_plugin_permissions() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::RequestPluginPermissions,
-        screen_receiver,
-        1
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -135,14 +130,19 @@ pub fn request_plugin_permissions() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(
+        teardown,
+        received_screen_instructions.seen("RequestPluginPermissions", 1, |e| matches!(
+            e,
+            ScreenInstruction::RequestPluginPermissions(..)
+        ))
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('1')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -165,7 +165,7 @@ pub fn granted_permission_request_result() {
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
 
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -181,14 +181,11 @@ pub fn granted_permission_request_result() {
         rows: 20,
     };
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
+    let received_screen_instructions = teardown.answers(
         screen_receiver,
         cache_path.clone(),
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
+        &plugin_thread_sender,
+        |_| PermissionStatus::Granted,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -216,18 +213,16 @@ pub fn granted_permission_request_result() {
         Event::Key(KeyWithModifier::new(BareKey::Char('1')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
     // The answer can be deferred while initialization finishes; sending it is not completion.
-    received_screen_instructions.wait_until(
-        "permission answer applied",
-        FAKE_SCREEN_RECV_TIMEOUT,
-        |events| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("permission answer applied", |events| {
             events
                 .iter()
                 .any(|event| matches!(event, ScreenInstruction::CancelPluginPermission(_)))
                 .then_some(())
-        },
+        })
     );
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     let permission_cache = PermissionCache::from_path(cache_path);
     let mut permissions =
@@ -249,7 +244,7 @@ pub fn denied_permission_request_result() {
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
 
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -265,14 +260,11 @@ pub fn denied_permission_request_result() {
         rows: 20,
     };
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
+    let received_screen_instructions = teardown.answers(
         screen_receiver,
         cache_path.clone(),
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Denied,
+        &plugin_thread_sender,
+        |_| PermissionStatus::Denied,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -300,18 +292,16 @@ pub fn denied_permission_request_result() {
         Event::Key(KeyWithModifier::new(BareKey::Char('1')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
     // The answer can be deferred while initialization finishes; sending it is not completion.
-    received_screen_instructions.wait_until(
-        "permission answer applied",
-        FAKE_SCREEN_RECV_TIMEOUT,
-        |events| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("permission answer applied", |events| {
             events
                 .iter()
                 .any(|event| matches!(event, ScreenInstruction::CancelPluginPermission(_)))
                 .then_some(())
-        },
+        })
     );
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     let permission_cache = PermissionCache::from_path(cache_path);
     let permissions =
@@ -329,17 +319,13 @@ pub fn open_command_pane_without_run_commands_returns_none_and_plugin_survives()
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
 
-    let received_screen_instructions = Watched::new(vec![]);
     let client_id = ClientId::new(1);
-    let screen_thread = deny_permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Denied
+        });
 
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
         _allow_exec_host_cmd: false,
@@ -370,7 +356,7 @@ pub fn open_command_pane_without_run_commands_returns_none_and_plugin_survives()
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions_to_be_denied(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Ctrl+Shift+L: `open_command_pane`, which needs RunCommands.
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -382,10 +368,12 @@ pub fn open_command_pane_without_run_commands_returns_none_and_plugin_survives()
                 .with_shift_modifier(),
         ),
     )]));
-    wait_for_plugin_to_handle(
-        &received_screen_instructions,
-        yinz_types::internal_ids::PluginId::new(0),
-        &["open_command_pane: None", "open_command_pane: Some"],
+    observed!(
+        teardown,
+        received_screen_instructions.handled(
+            yinz_types::internal_ids::PluginId::new(0),
+            &["open_command_pane: None", "open_command_pane: Some"],
+        )
     );
     // A second key proves the guest is still there to handle it.
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -397,10 +385,9 @@ pub fn open_command_pane_without_run_commands_returns_none_and_plugin_survives()
                 .with_shift_modifier(),
         ),
     )]));
-    wait_for_render_containing(&received_screen_instructions, "empty name");
+    observed!(teardown, received_screen_instructions.render("empty name"));
 
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     let log = received_screen_instructions.lock();
     let frames: Vec<String> = rendered_assets(&log)

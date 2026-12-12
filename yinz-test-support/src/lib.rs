@@ -154,38 +154,36 @@ impl<T> Watched<T> {
         predicate: impl Fn(&T) -> Option<R>,
         describe: impl Fn(&T) -> String,
     ) -> R {
-        let (mutex, condvar) = &*self.inner;
-        let started_at = Instant::now();
-        let mut state = mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.wait_deadline(Instant::now() + timeout, predicate, describe)
+            .unwrap_or_else(|state| {
+                panic!("timed out after {timeout:?} waiting for {what}.\nstate at timeout: {state}")
+            })
+    }
 
+    /// Wait up to one absolute deadline shared by successive observations.
+    /// Capture the final state under the lock, but let the caller collect its
+    /// other evidence before reporting a timeout. Predicate panics propagate.
+    pub fn wait_deadline<R, E>(
+        &self,
+        deadline: Instant,
+        predicate: impl Fn(&T) -> Option<R>,
+        describe: impl FnOnce(&T) -> E,
+    ) -> Result<R, E> {
+        let (mutex, condvar) = &*self.inner;
+        let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            // Always recheck under the lock, including after a timed-out wake.
             if let Some(found) = predicate(&state) {
-                return found;
+                return Ok(found);
             }
-            let remaining = timeout.saturating_sub(started_at.elapsed());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                panic!(
-                    "timed out after {timeout:?} waiting for {what}.\nstate at timeout: {}",
-                    describe(&state)
-                );
+                return Err(describe(&state));
             }
-            let (next, outcome) = condvar
+            state = condvar
                 .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next;
-            // Re-check before trusting the timeout flag: the value may have landed in the same
-            // instant the wait expired.
-            if outcome.timed_out() {
-                if let Some(found) = predicate(&state) {
-                    return found;
-                }
-                panic!(
-                    "timed out after {timeout:?} waiting for {what}.\nstate at timeout: {}",
-                    describe(&state)
-                );
-            }
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }

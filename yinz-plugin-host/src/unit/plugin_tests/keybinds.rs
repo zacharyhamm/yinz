@@ -1,15 +1,13 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
 /// Wait for the fixture to finish loading and report its event history.
 fn wait_for_plugin_to_load(
-    log: &Watched<Vec<ScreenInstruction>>,
+    log: &Log<ScreenInstruction>,
     plugin_id: yinz_types::internal_ids::PluginId,
-) {
-    log.wait_until_described(
+) -> Result<(), String> {
+    log.described(
         &format!("plugin {plugin_id} to load and render"),
-        yinz_test_support::default_timeout(),
         |instructions| {
             instructions
                 .iter()
@@ -58,7 +56,7 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let tab_index = 1;
     let client_id = ClientId::new(1);
@@ -87,36 +85,10 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
         ..Default::default()
     });
 
-    let received_screen_instructions = Watched::new(vec![]);
-    // Spawn a screen thread that grants permissions and collects all instructions until Exit
-    let screen_thread = std::thread::Builder::new()
-        .name("fake_screen_thread".to_string())
-        .spawn({
-            let log = received_screen_instructions.clone();
-            let cache_path = cache_path.clone();
-            let plugin_thread_sender = plugin_thread_sender.clone();
-            move || loop {
-                let (event, _err_ctx) = screen_receiver
-                    .recv()
-                    .expect("failed to receive event on channel");
-                match event {
-                    ScreenInstruction::RequestPluginPermissions(_plugin_id, plugin_permission) => {
-                        let _ = plugin_thread_sender.send(PluginInstruction::PermissionAnswer {
-                            request_id: plugin_permission.request_id,
-                            status: PermissionStatus::Granted,
-                            cache_path: Some(cache_path.clone()),
-                        });
-                    },
-                    ScreenInstruction::Exit => {
-                        break;
-                    },
-                    _ => {
-                        log.lock().push(event);
-                    },
-                }
-            }
-        })
-        .unwrap();
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     // Load plugin A
@@ -138,9 +110,12 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_plugin_to_load(
-        &received_screen_instructions,
-        yinz_types::internal_ids::PluginId::new(0),
+    observed!(
+        teardown,
+        wait_for_plugin_to_load(
+            &received_screen_instructions,
+            yinz_types::internal_ids::PluginId::new(0),
+        )
     );
 
     // Load plugin B
@@ -162,9 +137,12 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_plugin_to_load(
-        &received_screen_instructions,
-        yinz_types::internal_ids::PluginId::new(1),
+    observed!(
+        teardown,
+        wait_for_plugin_to_load(
+            &received_screen_instructions,
+            yinz_types::internal_ids::PluginId::new(1),
+        )
     );
 
     // Set keybinds on all plugins via Reconfigure so that Plugin A (legacy)
@@ -206,10 +184,10 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
     // Wait for both ModeUpdate renders rather than sleeping and then hoping both arrived. The
     // assertions below are what the wait is for, so a timeout here reports the same failure the
     // asserts would - just with the evidence attached.
-    let (plugin_a_has_keybinds, plugin_b_has_empty_keybinds) = received_screen_instructions
-        .wait_until_described(
+    let (plugin_a_has_keybinds, plugin_b_has_empty_keybinds) = observed!(
+        teardown,
+        received_screen_instructions.described(
             "both plugins to receive their ModeUpdate",
-            yinz_test_support::default_timeout(),
             |instructions| {
                 let (a, b) = mode_update_payloads(instructions);
                 (a && b).then_some((a, b))
@@ -223,10 +201,10 @@ pub fn mode_update_payload_is_lightweight_for_opted_in_plugins() {
                     plugin_render_ids(instructions),
                 )
             },
-        );
+        )
+    );
 
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     assert!(
         plugin_a_has_keybinds,
@@ -271,7 +249,7 @@ pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let tab_index = 1;
     let client_id = ClientId::new(1);
@@ -291,36 +269,10 @@ pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
         ..Default::default()
     });
 
-    let received_screen_instructions = Watched::new(vec![]);
-    // Spawn a screen thread that grants permissions and collects all instructions until Exit
-    let screen_thread = std::thread::Builder::new()
-        .name("fake_screen_thread".to_string())
-        .spawn({
-            let log = received_screen_instructions.clone();
-            let cache_path = cache_path.clone();
-            let plugin_thread_sender = plugin_thread_sender.clone();
-            move || loop {
-                let (event, _err_ctx) = screen_receiver
-                    .recv()
-                    .expect("failed to receive event on channel");
-                match event {
-                    ScreenInstruction::RequestPluginPermissions(_plugin_id, plugin_permission) => {
-                        let _ = plugin_thread_sender.send(PluginInstruction::PermissionAnswer {
-                            request_id: plugin_permission.request_id,
-                            status: PermissionStatus::Granted,
-                            cache_path: Some(cache_path.clone()),
-                        });
-                    },
-                    ScreenInstruction::Exit => {
-                        break;
-                    },
-                    _ => {
-                        log.lock().push(event);
-                    },
-                }
-            }
-        })
-        .unwrap();
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -341,9 +293,12 @@ pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_plugin_to_load(
-        &received_screen_instructions,
-        yinz_types::internal_ids::PluginId::new(0),
+    observed!(
+        teardown,
+        wait_for_plugin_to_load(
+            &received_screen_instructions,
+            yinz_types::internal_ids::PluginId::new(0),
+        )
     );
 
     // Build new keybinds for reconfiguration
@@ -374,22 +329,24 @@ pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
     // env could still be the old (empty) one; the payload is therefore built from the reconfigure
     // request itself. Wait for a render that shows the new binding rather than for any
     // InitialKeybinds at all - the plugin was also sent one when it loaded.
-    received_screen_instructions.wait_until_described(
-        "the plugin to render the InitialKeybinds sent on reconfiguration",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            renders_containing(instructions, "InitialKeybinds")
-                .iter()
-                .any(|render| fixture_events(render.as_bytes()).contains(&expected_event))
-                .then_some(())
-        },
-        |instructions| {
-            format!(
+    observed!(
+        teardown,
+        received_screen_instructions.described(
+            "the plugin to render the InitialKeybinds sent on reconfiguration",
+            |instructions| {
+                renders_containing(instructions, "InitialKeybinds")
+                    .iter()
+                    .any(|render| fixture_events(render.as_bytes()).contains(&expected_event))
+                    .then_some(())
+            },
+            |instructions| {
+                format!(
                 "expected to find: {:?}\nin one of the renders containing InitialKeybinds: {:#?}",
                 expected_event,
                 renders_containing(instructions, "InitialKeybinds"),
             )
-        },
+            },
+        )
     );
 
     // Exercise the real plugin subscription path with a full-size raw hook.
@@ -414,20 +371,21 @@ pub fn reconfiguration_resends_keybinds_to_opted_in_plugins() {
             event,
         )]))
         .unwrap();
-    received_screen_instructions.wait_until_described(
-        "a subscribed Scheme plugin to receive the complete 256 KiB hook",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            renders_containing(instructions, "AgentEvent")
-                .iter()
-                .any(|render| fixture_events(render.as_bytes()).contains(&expected))
-                .then_some(())
-        },
-        |instructions| format!("{} screen instructions", instructions.len()),
+    observed!(
+        teardown,
+        received_screen_instructions.described(
+            "a subscribed Scheme plugin to receive the complete 256 KiB hook",
+            |instructions| {
+                renders_containing(instructions, "AgentEvent")
+                    .iter()
+                    .any(|render| fixture_events(render.as_bytes()).contains(&expected))
+                    .then_some(())
+            },
+            |instructions| format!("{} screen instructions", instructions.len()),
+        )
     );
 
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 }
 
 /// The rendered output of every `PluginBytes` asset in `instructions` that contains `needle`.

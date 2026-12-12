@@ -54,162 +54,6 @@ use yinz_test_support::Watched;
 /// bound the wait, not to police it.
 const FAKE_SCREEN_RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Receives the next event for a fake screen thread, panicking rather than blocking forever.
-///
-/// The fake screen threads below loop until they have counted N exit events and are then `join`ed
-/// by the test. If the plugin never loads, that event never arrives and the whole test binary
-/// hangs with no output. Bounding the wait turns such a failure into an ordinary, diagnosable test
-/// failure.
-fn recv_from_fake_screen<T>(
-    receiver: &Receiver<(T, ErrorContext)>,
-    exit_events_seen: impl std::fmt::Display,
-    exit_events_expected: impl std::fmt::Display,
-) -> (T, ErrorContext) {
-    receiver
-        .recv_timeout(FAKE_SCREEN_RECV_TIMEOUT)
-        .unwrap_or_else(|err| {
-            panic!(
-                "fake screen thread waited {:?} for the next event and gave up ({err}). It had \
-                 seen {exit_events_seen} of {exit_events_expected} expected exit events. This \
-                 usually means the plugin never loaded — fixture in use: {}",
-                FAKE_SCREEN_RECV_TIMEOUT, *PLUGIN_FIXTURE
-            )
-        })
-}
-
-macro_rules! log_actions_in_thread {
-    ( $arc_mutex_log:expr_2021, $exit_event:path, $receiver:expr_2021, $exit_after_count:expr_2021 ) => {
-        std::thread::Builder::new()
-            .name("logger thread".to_string())
-            .spawn({
-                let log = $arc_mutex_log.clone();
-                let mut exit_event_count = 0;
-                move || loop {
-                    let (event, _err_ctx) =
-                        recv_from_fake_screen(&$receiver, exit_event_count, $exit_after_count);
-                    match event {
-                        $exit_event(..) => {
-                            exit_event_count += 1;
-                            log.lock().push(event);
-                            if exit_event_count == $exit_after_count {
-                                break;
-                            }
-                        },
-                        _ => {
-                            log.lock().push(event);
-                        },
-                    }
-                }
-            })
-            .unwrap()
-    };
-}
-
-macro_rules! log_actions_in_thread_struct {
-    ( $arc_mutex_log:expr_2021, $exit_event:path, $receiver:expr_2021, $exit_after_count:expr_2021 ) => {
-        std::thread::Builder::new()
-            .name("logger thread".to_string())
-            .spawn({
-                let log = $arc_mutex_log.clone();
-                let mut exit_event_count = 0;
-                move || loop {
-                    let (event, _err_ctx) =
-                        recv_from_fake_screen(&$receiver, exit_event_count, $exit_after_count);
-                    match event {
-                        $exit_event { .. } => {
-                            exit_event_count += 1;
-                            log.lock().push(event);
-                            if exit_event_count == $exit_after_count {
-                                break;
-                            }
-                        },
-                        _ => {
-                            log.lock().push(event);
-                        },
-                    }
-                }
-            })
-            .unwrap()
-    };
-}
-
-macro_rules! grant_permissions_and_log_actions_in_thread {
-    ( $arc_mutex_log:expr_2021, $exit_event:path, $receiver:expr_2021, $exit_after_count:expr_2021, $permission_type:expr_2021, $cache_path:expr_2021, $plugin_thread_sender:expr_2021, $client_id:expr_2021 ) => {
-        std::thread::Builder::new()
-            .name("fake_screen_thread".to_string())
-            .spawn({
-                let log = $arc_mutex_log.clone();
-                let mut exit_event_count = 0;
-                let cache_path = $cache_path.clone();
-                let plugin_thread_sender = $plugin_thread_sender.clone();
-                move || loop {
-                    let (event, _err_ctx) =
-                        recv_from_fake_screen(&$receiver, exit_event_count, $exit_after_count);
-                    match event {
-                        $exit_event(..) => {
-                            exit_event_count += 1;
-                            log.lock().push(event);
-                            if exit_event_count == $exit_after_count {
-                                break;
-                            }
-                        },
-                        ScreenInstruction::RequestPluginPermissions(_, plugin_permission) => {
-                            if plugin_permission.permissions.contains($permission_type) {
-                                let _ = plugin_thread_sender.send(
-                                    PluginInstruction::PermissionAnswer {
-                                        request_id: plugin_permission.request_id,
-                                        status: PermissionStatus::Granted,
-                                        cache_path: Some(cache_path.clone()),
-                                    },
-                                );
-                            } else {
-                                let _ = plugin_thread_sender.send(
-                                    PluginInstruction::PermissionAnswer {
-                                        request_id: plugin_permission.request_id,
-                                        status: PermissionStatus::Denied,
-                                        cache_path: Some(cache_path.clone()),
-                                    },
-                                );
-                            }
-                        },
-                        _ => {
-                            log.lock().push(event);
-                        },
-                    }
-                }
-            })
-            .unwrap()
-    };
-}
-
-/// Answers the plugin's permission request with `Denied`, then keeps logging every screen
-/// instruction until the channel disconnects.
-///
-/// A denial test asserts that something did *not* happen, so its observer has no positive event
-/// to count and stop on. It has to keep reading until nothing can send any more: the plugin
-/// thread, its executor workers and any thread a host command spawned (`run_action` runs the
-/// action on one) each hold a sender, and all of them are gone once `teardown()` has joined the
-/// plugin thread. The macro this replaced broke out of its loop right after answering, which made
-/// every "no forbidden instruction" assertion inevitable rather than evidence.
-///
-/// Join the returned thread *after* `teardown()`, not before: it returns only on disconnect.
-fn deny_permissions_and_log_until_disconnect(
-    log: &Watched<Vec<ScreenInstruction>>,
-    screen_receiver: Receiver<(ScreenInstruction, ErrorContext)>,
-    cache_path: PathBuf,
-    plugin_thread_sender: SenderWithContext<PluginInstruction>,
-    client_id: ClientId,
-) -> std::thread::JoinHandle<()> {
-    permissions_and_log_until_disconnect(
-        log,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender,
-        client_id,
-        PermissionStatus::Denied,
-    )
-}
-
 /// Answers permissions before logging the request; joins only after teardown.
 fn permissions_and_log_until_disconnect(
     log: &Watched<Vec<ScreenInstruction>>,
@@ -252,10 +96,6 @@ fn permissions_and_log_until_disconnect(
 }
 
 /// Logs every instruction on `receiver` until its channel disconnects.
-///
-/// The counterpart of [`deny_permissions_and_log_until_disconnect`] for a channel that needs no
-/// answering - the server's, when a denial test has to show that nothing was routed there. Like
-/// it, join the thread after `teardown()`.
 pub(crate) fn log_until_disconnect<T: Send + 'static>(
     log: &Watched<Vec<T>>,
     receiver: Receiver<(T, ErrorContext)>,
@@ -346,31 +186,6 @@ fn describe_renders(instructions: &[ScreenInstruction]) -> String {
     )
 }
 
-/// Blocks until the fixture's permission request has been answered with `Denied`.
-///
-/// The observer logs the request only after sending its answer, and the answer and any key the
-/// test sends next travel the plugin thread's one FIFO inbox - so a key sent after this returns
-/// is handled after the denial. (The fixture does not subscribe to `PermissionRequestResult`, so
-/// nothing it renders can say the denial arrived; the render the host forces after one shows an
-/// empty event list.)
-fn wait_for_permissions_to_be_denied(log: &Watched<Vec<ScreenInstruction>>) {
-    wait_for_permissions(log);
-}
-
-fn wait_for_permissions(log: &Watched<Vec<ScreenInstruction>>) {
-    log.wait_until_described(
-        "the plugin's permission request to be answered",
-        default_timeout(),
-        |instructions| {
-            instructions
-                .iter()
-                .any(|i| matches!(i, ScreenInstruction::RequestPluginPermissions(..)))
-                .then_some(())
-        },
-        |log| describe_renders(log),
-    )
-}
-
 /// Blocks until some rendered frame contains `needle`, and returns that frame.
 ///
 /// Waiting on what a frame *says* is the only way to know the plugin got somewhere: renders are
@@ -415,151 +230,42 @@ fn wait_for_plugin_to_handle(
     log.wait_until_described(
         &format!("plugin {plugin_id} to render one of {outcomes:?} or to report a crash"),
         default_timeout(),
-        |instructions| {
-            let rendered = rendered_assets(instructions)
-                .iter()
-                .any(|(_, frame)| outcomes.iter().any(|outcome| frame.contains(outcome)));
-            let crashed = instructions.iter().any(|instruction| {
-                matches!(
-                    instruction,
-                    ScreenInstruction::UpdatePluginLoadingStage(id, indication)
-                        if *id == plugin_id && indication.is_error()
-                )
-            });
-            (rendered || crashed).then_some(())
-        },
+        |instructions| handled(instructions, plugin_id, outcomes),
         |log| describe_renders(log),
     )
 }
 
-macro_rules! grant_permissions_and_log_actions_in_thread_naked_variant {
-    ( $arc_mutex_log:expr_2021, $exit_event:path, $receiver:expr_2021, $exit_after_count:expr_2021, $permission_type:expr_2021, $cache_path:expr_2021, $plugin_thread_sender:expr_2021, $client_id:expr_2021 ) => {
-        std::thread::Builder::new()
-            .name("fake_screen_thread".to_string())
-            .spawn({
-                let log = $arc_mutex_log.clone();
-                let mut exit_event_count = 0;
-                let cache_path = $cache_path.clone();
-                let plugin_thread_sender = $plugin_thread_sender.clone();
-                move || loop {
-                    let (event, _err_ctx) =
-                        recv_from_fake_screen(&$receiver, exit_event_count, $exit_after_count);
-                    match event {
-                        $exit_event => {
-                            exit_event_count += 1;
-                            log.lock().push(event);
-                            if exit_event_count == $exit_after_count {
-                                break;
-                            }
-                        },
-                        ScreenInstruction::RequestPluginPermissions(_, plugin_permission) => {
-                            if plugin_permission.permissions.contains($permission_type) {
-                                let _ = plugin_thread_sender.send(
-                                    PluginInstruction::PermissionAnswer {
-                                        request_id: plugin_permission.request_id,
-                                        status: PermissionStatus::Granted,
-                                        cache_path: Some(cache_path.clone()),
-                                    },
-                                );
-                            } else {
-                                let _ = plugin_thread_sender.send(
-                                    PluginInstruction::PermissionAnswer {
-                                        request_id: plugin_permission.request_id,
-                                        status: PermissionStatus::Denied,
-                                        cache_path: Some(cache_path.clone()),
-                                    },
-                                );
-                            }
-                        },
-                        _ => {
-                            log.lock().push(event);
-                        },
-                    }
-                }
-            })
-            .unwrap()
-    };
+fn handled(
+    instructions: &[ScreenInstruction],
+    plugin_id: crate::PluginId,
+    outcomes: &[&str],
+) -> Option<()> {
+    let rendered = rendered_assets(instructions)
+        .iter()
+        .any(|(_, frame)| outcomes.iter().any(|outcome| frame.contains(outcome)));
+    let crashed = instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            ScreenInstruction::UpdatePluginLoadingStage(id, indication)
+                if *id == plugin_id && indication.is_error()
+        )
+    });
+    (rendered || crashed).then_some(())
 }
 
-macro_rules! grant_permissions_and_log_actions_in_thread_struct_variant {
-    ( $arc_mutex_log:expr_2021, $exit_event:path, $receiver:expr_2021, $exit_after_count:expr_2021, $permission_type:expr_2021, $cache_path:expr_2021, $plugin_thread_sender:expr_2021, $client_id:expr_2021 ) => {
-        std::thread::Builder::new()
-            .name("fake_screen_thread".to_string())
-            .spawn({
-                let log = $arc_mutex_log.clone();
-                let mut exit_event_count = 0;
-                let cache_path = $cache_path.clone();
-                let plugin_thread_sender = $plugin_thread_sender.clone();
-                move || loop {
-                    let (event, _err_ctx) =
-                        recv_from_fake_screen(&$receiver, exit_event_count, $exit_after_count);
-                    match event {
-                        $exit_event { .. } => {
-                            exit_event_count += 1;
-                            log.lock().push(event);
-                            if exit_event_count == $exit_after_count {
-                                break;
-                            }
-                        },
-                        ScreenInstruction::RequestPluginPermissions(_, plugin_permission) => {
-                            if plugin_permission.permissions.contains($permission_type) {
-                                let _ = plugin_thread_sender.send(
-                                    PluginInstruction::PermissionAnswer {
-                                        request_id: plugin_permission.request_id,
-                                        status: PermissionStatus::Granted,
-                                        cache_path: Some(cache_path.clone()),
-                                    },
-                                );
-                            } else {
-                                let _ = plugin_thread_sender.send(
-                                    PluginInstruction::PermissionAnswer {
-                                        request_id: plugin_permission.request_id,
-                                        status: PermissionStatus::Denied,
-                                        cache_path: Some(cache_path.clone()),
-                                    },
-                                );
-                            }
-                        },
-                        _ => {
-                            log.lock().push(event);
-                        },
-                    }
-                }
-            })
-            .unwrap()
-    };
-}
-
-/// What the plugin-thread harnesses hand back: the sender into the plugin thread, the receivers
-/// for whichever threads the test listens to, and a teardown closure.
-type PluginThreadHarness = (
-    SenderWithContext<PluginInstruction>,
-    Receiver<(ScreenInstruction, ErrorContext)>,
-    Box<dyn FnOnce()>,
-);
-
-type PluginThreadHarnessWith<T> = (
-    SenderWithContext<PluginInstruction>,
-    Receiver<(T, ErrorContext)>,
-    Receiver<(ScreenInstruction, ErrorContext)>,
-    Box<dyn FnOnce()>,
-);
-
-fn join_plugin_thread(thread: std::thread::JoinHandle<()>) {
-    if let Err(panic) = thread.join() {
-        // Some harnesses tear down from Drop; preserve an existing test failure without
-        // aborting the process with a second panic during unwinding.
-        if !std::thread::panicking() {
-            std::panic::resume_unwind(panic);
-        }
-    }
-}
+#[macro_use]
+mod legacy_observers;
+use legacy_observers::Log;
 
 #[test]
 fn a_plugin_thread_panic_fails_its_test() {
-    let thread = std::thread::spawn(|| panic!("plugin thread failed after its last render"));
+    let (_, screen, teardown) = owned_default(None, None);
+    teardown.screen_log(screen);
+    teardown
+        .witness()
+        .panic_plugin(Box::new("plugin thread failed after its last render"));
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        join_plugin_thread(thread);
+        teardown.finish();
     }))
     .expect_err("the harness must propagate a plugin thread panic");
     assert_eq!(
@@ -569,21 +275,14 @@ fn a_plugin_thread_panic_fails_its_test() {
     );
 }
 
-fn create_plugin_thread(
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-) -> PluginThreadHarness {
-    create_plugin_thread_with_user_plugin_dir(yinz_cwd, session_env_vars, None)
-}
-
 /// The same thread, with the folder Yinz searches for the user's own plugins under the test's
 /// control - which is what lets a test prove a plugin named rather than pathed is found there.
-fn create_plugin_thread_with_user_plugin_dir(
+fn owned_with_user_plugin_dir(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
     user_plugin_dir: Option<PathBuf>,
-) -> PluginThreadHarness {
-    create_plugin_thread_with_hooks(
+) -> ScreenHarness {
+    owned_with_hooks(
         yinz_cwd,
         session_env_vars,
         user_plugin_dir,
@@ -593,13 +292,13 @@ fn create_plugin_thread_with_user_plugin_dir(
 
 /// A thread whose `hooks { }` is `hooks` from the start - the only way to bind a hook before the
 /// thread fires `session_start`, which happens before it reads its first instruction.
-fn create_plugin_thread_with_hooks(
+fn owned_with_hooks(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
     user_plugin_dir: Option<PathBuf>,
     hooks: yinz_types::input::hooks::Hooks,
-) -> PluginThreadHarness {
-    create_plugin_thread_with_hooks_and_event_sender(
+) -> ScreenHarness {
+    let (sender, _, screen, mut teardown) = owned_services(
         yinz_cwd,
         session_env_vars,
         user_plugin_dir,
@@ -607,104 +306,32 @@ fn create_plugin_thread_with_hooks(
         None,
         None,
         None,
-    )
-}
-
-/// Override only the host's outgoing plugin channel, so a test can hold a real
-/// asynchronous completion while control instructions still reach the plugin thread.
-fn create_plugin_thread_with_hooks_and_event_sender(
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-    user_plugin_dir: Option<PathBuf>,
-    hooks: yinz_types::input::hooks::Hooks,
-    event_sender: Option<SenderWithContext<PluginInstruction>>,
-    data_access: Option<DataAccess>,
-    repository_data_dir: Option<PathBuf>,
-) -> PluginThreadHarness {
-    let (sender, _, screen, teardown) = create_plugin_thread_with_services(
-        yinz_cwd,
-        session_env_vars,
-        user_plugin_dir,
-        hooks,
-        event_sender,
-        data_access,
-        repository_data_dir,
+        None,
     );
+    teardown.discard_server();
     (sender, screen, teardown)
-}
-
-fn create_plugin_thread_with_services(
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-    user_plugin_dir: Option<PathBuf>,
-    hooks: yinz_types::input::hooks::Hooks,
-    event_sender: Option<SenderWithContext<PluginInstruction>>,
-    data_access: Option<DataAccess>,
-    repository_data_dir: Option<PathBuf>,
-) -> PluginThreadHarnessWith<ServerInstruction> {
-    create_plugin_thread_with_services_and_update(
-        yinz_cwd,
-        session_env_vars,
-        user_plugin_dir,
-        hooks,
-        event_sender,
-        data_access,
-        repository_data_dir,
-        None,
-    )
 }
 
 mod reply_verification;
 mod teardown;
 use crate::reply_verifier as rv;
 use yinz_types::data::CommandType as Cmd;
-type Built<T> = (
-    SenderWithContext<PluginInstruction>,
-    Receiver<(T, ErrorContext)>,
-    Receiver<(ScreenInstruction, ErrorContext)>,
-    teardown::Ends,
-);
 type Owned<T> = (
     SenderWithContext<PluginInstruction>,
     Receiver<(T, ErrorContext)>,
     Receiver<(ScreenInstruction, ErrorContext)>,
     teardown::Teardown,
 );
-fn owned_default(
-    cwd: Option<PathBuf>,
-    vars: Option<BTreeMap<String, String>>,
-) -> (
+type ScreenHarness = (
     SenderWithContext<PluginInstruction>,
     Receiver<(ScreenInstruction, ErrorContext)>,
     teardown::Teardown,
-) {
+);
+fn owned_default(cwd: Option<PathBuf>, vars: Option<BTreeMap<String, String>>) -> ScreenHarness {
     let (s, _, screen, mut t) =
         owned_services(cwd, vars, None, Default::default(), None, None, None, None);
     t.discard_server();
     (s, screen, t)
-}
-fn create_plugin_thread_with_services_and_update(
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-    user_plugin_dir: Option<PathBuf>,
-    hooks: yinz_types::input::hooks::Hooks,
-    event_sender: Option<SenderWithContext<PluginInstruction>>,
-    data_access: Option<DataAccess>,
-    repository_data_dir: Option<PathBuf>,
-    update_operation: Option<String>,
-) -> PluginThreadHarnessWith<ServerInstruction> {
-    let (sender, other, screen, ends) = build_services(
-        None,
-        yinz_cwd,
-        session_env_vars,
-        user_plugin_dir,
-        hooks,
-        event_sender,
-        data_access,
-        repository_data_dir,
-        update_operation,
-    );
-    (sender, other, screen, Box::new(move || ends.legacy()))
 }
 fn owned_services(
     yinz_cwd: Option<PathBuf>,
@@ -717,30 +344,7 @@ fn owned_services(
     update_operation: Option<String>,
 ) -> Owned<ServerInstruction> {
     let owner = rv::Owner::new();
-    let (sender, other, screen, ends) = build_services(
-        owner.producer(),
-        yinz_cwd,
-        session_env_vars,
-        user_plugin_dir,
-        hooks,
-        event_sender,
-        data_access,
-        repository_data_dir,
-        update_operation,
-    );
-    (sender, other, screen, teardown::Teardown::new(owner, ends))
-}
-fn build_services(
-    producer: Option<rv::Producer>,
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-    user_plugin_dir: Option<PathBuf>,
-    hooks: yinz_types::input::hooks::Hooks,
-    event_sender: Option<SenderWithContext<PluginInstruction>>,
-    data_access: Option<DataAccess>,
-    repository_data_dir: Option<PathBuf>,
-    update_operation: Option<String>,
-) -> Built<ServerInstruction> {
+    let producer = owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     let initiating_client_id = ClientId::new(1);
@@ -846,29 +450,20 @@ fn build_services(
         thread: plugin_thread,
         jobs: None,
     };
-    (to_plugin, server_receiver, screen_receiver, ends)
+    (
+        to_plugin,
+        server_receiver,
+        screen_receiver,
+        teardown::Teardown::new(owner, ends),
+    )
 }
 
-fn create_plugin_thread_with_server_receiver(
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-) -> PluginThreadHarnessWith<ServerInstruction> {
-    let (sender, other, screen, ends) = build_server(None, yinz_cwd, session_env_vars);
-    (sender, other, screen, Box::new(move || ends.legacy()))
-}
 fn owned_server(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
 ) -> Owned<ServerInstruction> {
     let owner = rv::Owner::new();
-    let (sender, other, screen, ends) = build_server(owner.producer(), yinz_cwd, session_env_vars);
-    (sender, other, screen, teardown::Teardown::new(owner, ends))
-}
-fn build_server(
-    producer: Option<rv::Producer>,
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-) -> Built<ServerInstruction> {
+    let producer = owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
@@ -913,9 +508,7 @@ fn build_server(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let initiating_client_id = ClientId::new(1);
-    let executor_threads = producer.as_ref().map_or(0, |_| {
-        crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get)
-    });
+    let executor_threads = crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get);
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
         .spawn(move || {
@@ -959,28 +552,28 @@ fn build_server(
         thread: plugin_thread,
         jobs: None,
     };
-    (to_plugin, server_receiver, screen_receiver, ends)
-}
-
-fn create_plugin_thread_with_pty_receiver(
-    yinz_cwd: Option<PathBuf>,
-    layout_dir: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-) -> PluginThreadHarnessWith<PtyInstruction> {
-    create_plugin_thread_with_pty_receiver_and_layout(
-        yinz_cwd,
-        layout_dir,
-        session_env_vars,
-        Box::default(),
+    (
+        to_plugin,
+        server_receiver,
+        screen_receiver,
+        teardown::Teardown::new(owner, ends),
     )
 }
 
-fn create_plugin_thread_with_pty_receiver_and_layout(
+fn owned_pty(
+    yinz_cwd: Option<PathBuf>,
+    layout_dir: Option<PathBuf>,
+    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
+) -> Owned<PtyInstruction> {
+    owned_pty_and_layout(yinz_cwd, layout_dir, session_env_vars, Box::default())
+}
+
+fn owned_pty_and_layout(
     yinz_cwd: Option<PathBuf>,
     layout_dir: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
     layout: Box<yinz_types::input::layout::Layout>,
-) -> PluginThreadHarnessWith<PtyInstruction> {
+) -> Owned<PtyInstruction> {
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     // Nothing reads this channel, so a sink drains it.
@@ -1026,9 +619,14 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let initiating_client_id = ClientId::new(1);
+    let owner = rv::Owner::new();
+    let producer = owner.producer();
+    let executor_threads = crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get);
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
         .spawn(move || {
+            let _scope = rv::enter(producer, "plugin");
+            crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
@@ -1058,40 +656,26 @@ fn create_plugin_thread_with_pty_receiver_and_layout(
             .expect("TEST")
         })
         .unwrap();
-    let teardown = {
-        let to_plugin = to_plugin.clone();
-        move || {
-            let _ = to_pty.send(PtyInstruction::Exit);
-            let _ = to_pty_writer.send(PtyWriteInstruction::Exit);
-            let _ = to_screen.send(ScreenInstruction::Exit);
-            let _ = to_server.send(ServerInstruction::KillSession);
-            let _ = to_plugin.send(PluginInstruction::Exit);
-            join_plugin_thread(plugin_thread);
-        }
+    let ends = teardown::Ends {
+        plugin: to_plugin.clone(),
+        screen: to_screen,
+        server: teardown::Server::Sink,
+        pty: to_pty,
+        writer: to_pty_writer,
+        jobs: None,
+        thread: plugin_thread,
     };
-    (to_plugin, pty_receiver, screen_receiver, Box::new(teardown))
+    let mut teardown = teardown::Teardown::new(owner, ends);
+    teardown.real_pty = true;
+    (to_plugin, pty_receiver, screen_receiver, teardown)
 }
 
-fn create_plugin_thread_with_background_jobs_receiver(
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-) -> PluginThreadHarnessWith<BackgroundJob> {
-    let (sender, other, screen, ends) = build_jobs(None, yinz_cwd, session_env_vars);
-    (sender, other, screen, Box::new(move || ends.legacy()))
-}
 fn owned_jobs(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
 ) -> Owned<BackgroundJob> {
     let owner = rv::Owner::new();
-    let (sender, other, screen, ends) = build_jobs(owner.producer(), yinz_cwd, session_env_vars);
-    (sender, other, screen, teardown::Teardown::new(owner, ends))
-}
-fn build_jobs(
-    producer: Option<rv::Producer>,
-    yinz_cwd: Option<PathBuf>,
-    session_env_vars: Option<std::collections::BTreeMap<String, String>>,
-) -> Built<BackgroundJob> {
+    let producer = owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     // Nothing reads this channel, so a sink drains it.
@@ -1136,9 +720,7 @@ fn build_jobs(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let initiating_client_id = ClientId::new(1);
-    let executor_threads = producer.as_ref().map_or(0, |_| {
-        crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get)
-    });
+    let executor_threads = crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get);
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
         .spawn(move || {
@@ -1176,13 +758,18 @@ fn build_jobs(
     let ends = teardown::Ends {
         plugin: to_plugin.clone(),
         screen: to_screen,
-        server: teardown::Server::Sink(to_server),
+        server: teardown::Server::Sink,
         pty: to_pty,
         writer: to_pty_writer,
         thread: plugin_thread,
         jobs: Some(to_background_jobs),
     };
-    (to_plugin, background_jobs_receiver, screen_receiver, ends)
+    (
+        to_plugin,
+        background_jobs_receiver,
+        screen_receiver,
+        teardown::Teardown::new(owner, ends),
+    )
 }
 
 /// The checked-in Scheme fixture stays outside the production builtin source tree.

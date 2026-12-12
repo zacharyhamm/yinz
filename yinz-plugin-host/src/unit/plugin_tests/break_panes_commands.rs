@@ -1,5 +1,4 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
 #[test]
@@ -10,7 +9,7 @@ pub fn close_tab_with_index_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -25,16 +24,11 @@ pub fn close_tab_with_index_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::CloseTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -56,14 +50,21 @@ pub fn close_tab_with_index_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('t')).with_alt_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "CloseTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::CloseTab { .. }
+        ))
+    );
+    teardown.finish();
     let screen_instruction = received_screen_instructions
         .lock()
         .iter()
@@ -90,7 +91,7 @@ pub fn break_panes_to_new_tab_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -105,16 +106,11 @@ pub fn break_panes_to_new_tab_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::BreakPanesToNewTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -136,14 +132,21 @@ pub fn break_panes_to_new_tab_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('u')).with_alt_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "BreakPanesToNewTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::BreakPanesToNewTab { .. }
+        ))
+    );
+    teardown.finish();
     let screen_instruction = received_screen_instructions
         .lock()
         .iter()
@@ -166,7 +169,7 @@ pub fn break_panes_to_tab_with_index_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -181,16 +184,11 @@ pub fn break_panes_to_tab_with_index_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::BreakPanesToTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -212,14 +210,21 @@ pub fn break_panes_to_tab_with_index_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('v')).with_alt_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "BreakPanesToTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::BreakPanesToTab { .. }
+        ))
+    );
+    teardown.finish();
     let screen_instruction = received_screen_instructions
         .lock()
         .iter()
@@ -246,7 +251,7 @@ pub fn break_panes_to_tab_with_id_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -261,16 +266,11 @@ pub fn break_panes_to_tab_with_id_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::BreakPanesToTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -292,7 +292,8 @@ pub fn break_panes_to_tab_with_id_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
@@ -302,8 +303,14 @@ pub fn break_panes_to_tab_with_id_plugin_command() {
                 .with_alt_modifier(),
         ), // this triggers the event in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "BreakPanesToTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::BreakPanesToTab { .. }
+        ))
+    );
+    teardown.finish();
     let screen_instruction = received_screen_instructions
         .lock()
         .iter()

@@ -14,7 +14,6 @@ use super::*;
 use crate::HookFiring;
 use crate::PluginId;
 use yinz_bus::pty::ClientTabIndexOrPaneId;
-use yinz_test_support::Watched;
 use yinz_types::data::HookPayload;
 use yinz_types::input::command::TerminalAction;
 use yinz_types::input::hooks::HookPoint;
@@ -53,29 +52,13 @@ pub fn script_plugin_loads_and_renders() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
     let size = Size {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = std::thread::spawn({
-        let log = received_screen_instructions.clone();
-        move || {
-            while let Ok((event, _)) =
-                screen_receiver.recv_timeout(yinz_test_support::default_timeout())
-            {
-                log.lock().push(event);
-                if rendered_output(&log.lock())
-                    .iter()
-                    .any(|frame| frame.contains("presses 1"))
-                {
-                    break;
-                }
-            }
-        }
-    });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -96,15 +79,14 @@ pub fn script_plugin_loads_and_renders() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    received_screen_instructions.wait_until(
-        "the plugin is ready",
-        yinz_test_support::default_timeout(),
-        |instructions| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("the plugin is ready", |instructions| {
             rendered_output(instructions)
                 .iter()
                 .any(|frame| frame.contains("presses 0"))
                 .then_some(())
-        },
+        })
     );
     // The fixture subscribes to Key, so this reaches `update` and asks for a re-render.
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -112,18 +94,16 @@ pub fn script_plugin_loads_and_renders() {
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
     )]));
-    received_screen_instructions.wait_until(
-        "the key reached update",
-        yinz_test_support::default_timeout(),
-        |instructions| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("the key reached update", |instructions| {
             rendered_output(instructions)
                 .iter()
                 .any(|frame| frame.contains("presses 1"))
                 .then_some(())
-        },
+        })
     );
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
@@ -164,16 +144,14 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
     )
     .unwrap();
 
-    let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread_with_user_plugin_dir(
-            Some(plugin_host_folder),
-            None,
-            Some(PathBuf::from(user_plugin_dir.path())),
-        );
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_with_user_plugin_dir(
+        Some(plugin_host_folder),
+        None,
+        Some(PathBuf::from(user_plugin_dir.path())),
+    );
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     // A bare file name, with nothing to say where it lives.
@@ -195,9 +173,11 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "found by name");
-    teardown();
-    screen_thread.join().unwrap();
+    observed!(
+        teardown,
+        received_screen_instructions.render("found by name")
+    );
+    teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
@@ -232,16 +212,14 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
     };
     std::fs::write(&plugin_file, source("first version")).unwrap();
 
-    let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread_with_user_plugin_dir(
-            Some(plugin_host_folder),
-            None,
-            Some(PathBuf::from(user_plugin_dir.path())),
-        );
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_with_user_plugin_dir(
+        Some(plugin_host_folder),
+        None,
+        Some(PathBuf::from(user_plugin_dir.path())),
+    );
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     // A bare file name, exactly as a layout or a keybinding would say it.
@@ -266,15 +244,20 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
 
     // The reload has to arrive after the load has finished, or `plugin_is_currently_being_loaded`
     // defers it - a different path, and not the one under test.
-    received_screen_instructions.wait_until(
-        "the plugin to render its first version",
-        std::time::Duration::from_secs(10),
-        |instructions| {
-            rendered_output(instructions)
-                .iter()
-                .any(|rendered| rendered.contains("first version"))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_screen_instructions.wait_deadline(
+            teardown
+                .deadline
+                .min(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+            |instructions| {
+                rendered_output(instructions)
+                    .iter()
+                    .any(|rendered| rendered.contains("first version"))
+                    .then_some(())
+            },
+            |log| format!("missing first version: {}", describe_renders(log))
+        )
     );
 
     std::fs::write(&plugin_file, source("second version")).unwrap();
@@ -288,9 +271,11 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
         None,
     ));
 
-    wait_for_render_containing(&received_screen_instructions, "second version");
-    teardown();
-    screen_thread.join().unwrap();
+    observed!(
+        teardown,
+        received_screen_instructions.render("second version")
+    );
+    teardown.finish();
 
     let logged = received_screen_instructions.lock();
     let rendered = rendered_output(&logged);
@@ -316,9 +301,8 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
 fn a_missing_plugin_starts_in_the_requested_reload_tab() {
     let temp_folder = tempdir().unwrap();
     let (sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(temp_folder.path().to_owned()), None);
-    let received = Watched::new(vec![]);
-    let screen_thread = log_until_disconnect(&received, screen_receiver);
+        owned_default(Some(temp_folder.path().to_owned()), None);
+    let received = teardown.screen_log(screen_receiver);
     sender.send(PluginInstruction::AddClient(CLIENT_1)).unwrap();
     sender
         .send(PluginInstruction::AddClient(ClientId::new(2)))
@@ -334,20 +318,18 @@ fn a_missing_plugin_starts_in_the_requested_reload_tab() {
             None,
         ))
         .unwrap();
-    let tab = received.wait_until(
-        "missing plugin's destination",
-        yinz_test_support::default_timeout(),
-        |instructions| {
+    let tab = observed!(
+        teardown,
+        received.wait("missing plugin's destination", |instructions| {
             instructions
                 .iter()
                 .find_map(|instruction| match instruction {
                     ScreenInstruction::AddPlugin(request) => request.tab_id,
                     _ => None,
                 })
-        },
+        })
     );
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
     assert_eq!(tab, destination);
 }
 
@@ -357,15 +339,14 @@ pub fn script_plugin_receives_its_configuration() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
     let mut configuration = BTreeMap::new();
     // The fixture defaults this to "hello"; the prelude merges the user's value over the top.
     configuration.insert("greeting".to_owned(), "configured".to_owned());
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -386,15 +367,14 @@ pub fn script_plugin_receives_its_configuration() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "presses 0");
+    observed!(teardown, received_screen_instructions.render("presses 0"));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
     )]));
-    wait_for_render_containing(&received_screen_instructions, "presses 1");
-    teardown();
-    screen_thread.join().unwrap();
+    observed!(teardown, received_screen_instructions.render("presses 1"));
+    teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
@@ -412,26 +392,10 @@ pub fn script_plugin_is_not_sent_events_it_did_not_subscribe_to() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = std::thread::spawn({
-        let log = received_screen_instructions.clone();
-        move || {
-            while let Ok((event, _)) =
-                screen_receiver.recv_timeout(yinz_test_support::default_timeout())
-            {
-                log.lock().push(event);
-                if rendered_output(&log.lock())
-                    .iter()
-                    .any(|frame| frame.contains("presses 1"))
-                {
-                    break;
-                }
-            }
-        }
-    });
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -452,15 +416,14 @@ pub fn script_plugin_is_not_sent_events_it_did_not_subscribe_to() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    received_screen_instructions.wait_until(
-        "the plugin is ready",
-        yinz_test_support::default_timeout(),
-        |instructions| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("the plugin is ready", |instructions| {
             rendered_output(instructions)
                 .iter()
                 .any(|frame| frame.contains("presses 0"))
                 .then_some(())
-        },
+        })
     );
     // The fixture subscribes to Key and TabUpdate but not Timer, so this must not increment the
     // press counter or produce a render of its own.
@@ -474,18 +437,16 @@ pub fn script_plugin_is_not_sent_events_it_did_not_subscribe_to() {
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
     )]));
-    received_screen_instructions.wait_until(
-        "the key reached update",
-        yinz_test_support::default_timeout(),
-        |instructions| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("the key reached update", |instructions| {
             rendered_output(instructions)
                 .iter()
                 .any(|frame| frame.contains("presses 1"))
                 .then_some(())
-        },
+        })
     );
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
@@ -509,17 +470,14 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_pty_receiver(Some(plugin_host_folder.clone()), None, None);
+        owned_pty(Some(plugin_host_folder.clone()), None, None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
-    let received_pty_instructions = Watched::new(vec![]);
-    let observed = received_pty_instructions.clone();
-    let pty_thread = std::thread::spawn(move || {
-        while let Ok((mut instruction, _)) = pty_receiver.recv() {
-            if let PtyInstruction::SpawnTerminal(_, _, _, _, _, Some(completion), _) =
-                &mut instruction
-            {
+    let received_pty_instructions = teardown.pty_with(
+        pty_receiver,
+        |instruction| {
+            if let PtyInstruction::SpawnTerminal(_, _, _, _, _, Some(completion), _) = instruction {
                 let gate = completion.launch.as_ref().unwrap();
                 let terminal = yinz_types::internal_ids::TerminalId::new(42);
                 gate.allocated(terminal);
@@ -535,26 +493,14 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
                 completion.set_affected_pane_id(PaneId::Terminal(terminal));
                 completion.complete_pane_placement(TabId::new(1));
             }
-            if let PtyInstruction::SpawnTerminal(_, _, _, _, _, completion, _) = &mut instruction {
-                drop(completion.take());
-            }
-            let started = matches!(instruction, PtyInstruction::StartAgentReservation { .. });
-            observed.lock().push(instruction);
-            if started {
-                break;
-            }
-        }
-    });
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+        },
+        |_| {},
+    );
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::RunCommands,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::RunCommands,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -579,17 +525,26 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "spawn fixture ready");
+    observed!(
+        teardown,
+        received_screen_instructions.render("spawn fixture ready")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char(key))),
     )]));
-    pty_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_pty_instructions.seen("agent reservation", 1, |e| matches!(
+            e,
+            PtyInstruction::StartAgentReservation { .. }
+        ))
+    );
+    teardown.finish();
 
-    let (_reservation, placement): (RunCommand, ClientTabIndexOrPaneId) = received_pty_instructions
-        .lock()
+    let instructions = received_pty_instructions.lock();
+    let (_reservation, placement): (RunCommand, ClientTabIndexOrPaneId) = instructions
         .iter()
         .find_map(|instruction| match instruction {
             PtyInstruction::SpawnTerminal(
@@ -605,11 +560,10 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         .unwrap_or_else(|| {
             panic!(
                 "expected `yinz.agent.spawn` to reach the pty thread, got: {:?}",
-                received_pty_instructions.lock()
+                instructions
             )
         });
-    let run = received_pty_instructions
-        .lock()
+    let run = instructions
         .iter()
         .find_map(|instruction| match instruction {
             PtyInstruction::StartAgentReservation { command, .. } => Some(command.clone()),
@@ -702,28 +656,17 @@ pub fn script_plugin_host_command_reaches_the_pty_thread() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_pty_receiver(Some(plugin_host_folder), None, None);
+    let (plugin_thread_sender, pty_receiver, screen_receiver, mut teardown) =
+        owned_pty(Some(plugin_host_folder), None, None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyInstruction::SpawnTerminal,
-        pty_receiver,
-        1
-    );
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_pty_instructions = teardown.pty_log(pty_receiver);
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::OpenTerminalsOrPlugins,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::OpenTerminalsOrPlugins,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -748,18 +691,27 @@ pub fn script_plugin_host_command_reaches_the_pty_thread() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(
-        &received_screen_instructions,
-        "scheme fixture with permissions",
+    observed!(
+        teardown,
+        received_screen_instructions.render("scheme fixture with permissions")
     );
     // 't' is what the fixture maps to `yinz.open_terminal`.
+    teardown.watch_launch(Cmd::OpenTerminal);
+    let checkpoint = received_pty_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('t'))),
     )]));
-    pty_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_pty_instructions.seen_since(checkpoint, "SpawnTerminal", 1, |e| matches!(
+            e,
+            PtyInstruction::SpawnTerminal(..)
+        ))
+    );
+    observed!(teardown, teardown.key_reply(Cmd::OpenTerminal, client_id));
+    teardown.finish();
 
     let spawned = received_pty_instructions
         .lock()
@@ -781,7 +733,7 @@ pub fn plugin_configuration_reaches_load_without_being_re_normalized() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
@@ -795,8 +747,7 @@ pub fn plugin_configuration_reaches_load_without_being_re_normalized() {
         ..Default::default()
     });
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -817,15 +768,17 @@ pub fn plugin_configuration_reaches_load_without_being_re_normalized() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "payload carried");
+    observed!(
+        teardown,
+        received_screen_instructions.render("payload carried")
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
     )]));
-    wait_for_render_containing(&received_screen_instructions, "presses 1");
-    teardown();
-    screen_thread.join().unwrap();
+    observed!(teardown, received_screen_instructions.render("presses 1"));
+    teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock());
     assert!(
@@ -846,28 +799,17 @@ pub fn a_newly_reachable_command_works_end_to_end() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_playground.kdl");
-    let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_pty_receiver(Some(plugin_host_folder), None, None);
+    let (plugin_thread_sender, pty_receiver, screen_receiver, mut teardown) =
+        owned_pty(Some(plugin_host_folder), None, None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 20 };
 
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyInstruction::SpawnTerminal,
-        pty_receiver,
-        1
-    );
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_pty_instructions = teardown.pty_log(pty_receiver);
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::RunCommands,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::RunCommands,
     );
 
     let playground = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -894,15 +836,30 @@ pub fn a_newly_reachable_command_works_end_to_end() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "command fixture ready");
+    observed!(
+        teardown,
+        received_screen_instructions.render("command fixture ready")
+    );
     // 'c' is what the playground maps to `yinz.open_command_pane`.
+    teardown.watch_launch(Cmd::OpenCommandPane);
+    let checkpoint = received_pty_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('c'))),
     )]));
-    pty_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_pty_instructions.seen_since(checkpoint, "SpawnTerminal", 1, |e| matches!(
+            e,
+            PtyInstruction::SpawnTerminal(..)
+        ))
+    );
+    observed!(
+        teardown,
+        teardown.key_reply(Cmd::OpenCommandPane, client_id)
+    );
+    teardown.finish();
 
     let ran_the_command = received_pty_instructions.lock().iter().any(|instruction| {
         matches!(
@@ -952,14 +909,13 @@ pub fn the_agent_exit_hook_renders_the_screen_it_replaced() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
     let size = Size {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -986,9 +942,8 @@ pub fn the_agent_exit_hook_renders_the_screen_it_replaced() {
         .map(u8::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    wait_for_render_containing(&received_screen_instructions, &ready_text);
-    teardown();
-    screen_thread.join().unwrap();
+    observed!(teardown, received_screen_instructions.render(&ready_text));
+    teardown.finish();
 
     let rendered = rendered_output(&received_screen_instructions.lock()).join("\n");
     let contains = |text: &str| {
@@ -1038,16 +993,10 @@ pub fn the_agent_exit_hook_opens_a_pane_in_place_of_the_one_that_exited() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::AddPlugin,
-        screen_receiver,
-        1
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::RunHook {
@@ -1056,8 +1005,14 @@ pub fn the_agent_exit_hook_opens_a_pane_in_place_of_the_one_that_exited() {
         payload: HookFiring::ReplacePane(agent_exit_payload()),
         client_id,
     });
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("AddPlugin", 1, |e| matches!(
+            e,
+            ScreenInstruction::AddPlugin(..)
+        ))
+    );
+    teardown.finish();
 
     let opened = hook_panes_opened(&received_screen_instructions.lock());
     // The id in the title is the hook pane's own, not the terminal suppressed behind it, so it
@@ -1158,14 +1113,13 @@ fn agent_exit_reentry(wait_for_load: bool, disconnect_origin: bool, shared: bool
         hook = hook.with_configuration(BTreeMap::from([("shared".into(), "true".into())]));
     }
     let hook = RunPluginOrAlias::RunPlugin(hook);
-    let (sender, receiver, teardown) = create_plugin_thread_with_hooks(
+    let (sender, receiver, teardown) = owned_with_hooks(
         Some(root.path().into()),
         None,
         None,
         yinz_types::input::hooks::Hooks::from_data(BTreeMap::from([(HookPoint::AgentExit, hook)])),
     );
-    let instructions = Watched::new(vec![]);
-    let logger = log_until_disconnect(&instructions, receiver);
+    let instructions = teardown.screen_log(receiver);
     let client_id = ClientId::new(1);
     sender
         .send(PluginInstruction::AddClient(client_id))
@@ -1177,7 +1131,7 @@ fn agent_exit_reentry(wait_for_load: bool, disconnect_origin: bool, shared: bool
             .unwrap();
     }
     let wait_for_clients = |clients: &[ClientId], text: &str| {
-        instructions.wait_until(text, default_timeout(), |log| {
+        instructions.wait(text, |log| {
             let assets = rendered_assets(log);
             clients
                 .iter()
@@ -1187,7 +1141,7 @@ fn agent_exit_reentry(wait_for_load: bool, disconnect_origin: bool, shared: bool
                         .any(|(client, frame)| client == expected && frame.contains(text))
                 })
                 .then_some(())
-        });
+        })
     };
     let fire = |code: &str| {
         let mut payload = agent_exit_payload();
@@ -1205,28 +1159,34 @@ fn agent_exit_reentry(wait_for_load: bool, disconnect_origin: bool, shared: bool
     if !wait_for_load {
         fire("0");
     }
-    let plugin_id = instructions.wait_until("the hook pane", default_timeout(), |instructions| {
-        hook_panes_opened(instructions).first().map(|(id, _)| *id)
-    });
+    let plugin_id = observed!(
+        teardown,
+        instructions.wait("the hook pane", |instructions| {
+            hook_panes_opened(instructions).first().map(|(id, _)| *id)
+        })
+    );
     // The real screen sizes the new pane; the host-only harness must do that too.
     sender
         .send(PluginInstruction::Resize(plugin_id, 80, 24))
         .unwrap();
     if wait_for_load {
-        wait_for_render_containing(&instructions, "loaded");
+        observed!(teardown, instructions.render("loaded"));
         if disconnect_origin {
             sender
                 .send(PluginInstruction::AddClient(other_client))
                 .unwrap();
             if !shared {
                 // Shared plugins reuse the loaded instance without rendering on attachment.
-                wait_for_clients(&[other_client], "loaded");
+                observed!(teardown, wait_for_clients(&[other_client], "loaded"));
             }
             sender
                 .send(PluginInstruction::RemoveClient(client_id))
                 .unwrap();
         } else {
-            wait_for_clients(&[client_id, other_client], "loaded");
+            observed!(
+                teardown,
+                wait_for_clients(&[client_id, other_client], "loaded")
+            );
         }
         fire("0");
     }
@@ -1235,13 +1195,21 @@ fn agent_exit_reentry(wait_for_load: bool, disconnect_origin: bool, shared: bool
     } else {
         vec![client_id, other_client]
     };
-    wait_for_clients(&recipients, "agent_exit:1:0:payload-ok");
+    observed!(
+        teardown,
+        wait_for_clients(&recipients, "agent_exit:1:0:payload-ok")
+    );
     fire("17");
-    wait_for_clients(&recipients, "agent_exit:2:17:payload-ok");
+    observed!(
+        teardown,
+        wait_for_clients(&recipients, "agent_exit:2:17:payload-ok")
+    );
     fire("17");
-    wait_for_clients(&recipients, "agent_exit:3:17:payload-ok");
-    teardown();
-    logger.join().unwrap();
+    observed!(
+        teardown,
+        wait_for_clients(&recipients, "agent_exit:3:17:payload-ok")
+    );
+    teardown.finish();
     let instructions = instructions.lock();
     let opened = hook_panes_opened(&instructions);
     assert_eq!(opened.len(), 1, "{instructions:?}");
@@ -1274,16 +1242,10 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::AddPlugin,
-        screen_receiver,
-        2
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let fire = || {
         let _ = plugin_thread_sender.send(PluginInstruction::RunHook {
@@ -1298,10 +1260,11 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
     fire();
     // Waited for rather than slept past: the id of the first hook pane is what has to be
     // unloaded, and it is not known until the screen has been told about it.
-    let first = received_screen_instructions.wait_until(
-        "the first hook pane",
-        yinz_test_support::default_timeout(),
-        |instructions| hook_panes_opened(instructions).first().map(|(id, _)| *id),
+    let first = observed!(
+        teardown,
+        received_screen_instructions.wait("the first hook pane", |instructions| {
+            hook_panes_opened(instructions).first().map(|(id, _)| *id)
+        })
     );
     // A lookup of the same plugin while the first hook is still up, between the two firings.
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
@@ -1323,8 +1286,14 @@ pub fn the_agent_exit_hook_opens_again_after_the_first_one_is_closed() {
     });
     let _ = plugin_thread_sender.send(PluginInstruction::Unload(first));
     fire();
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("AddPlugin", 2, |e| matches!(
+            e,
+            ScreenInstruction::AddPlugin(..)
+        ))
+    );
+    teardown.finish();
 
     let opened = hook_panes_opened(&received_screen_instructions.lock());
     assert_eq!(
@@ -1351,17 +1320,11 @@ pub fn the_agent_exit_hook_restarts_the_pane_on_enter() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::RerunCommandPane,
-        screen_receiver,
-        1
-    );
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1382,14 +1345,28 @@ pub fn the_agent_exit_hook_restarts_the_pane_on_enter() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(
+        teardown,
+        received_screen_instructions.wait("exit hook ready for Enter", |log| (!rendered_output(
+            log
+        )
+        .is_empty())
+        .then_some(()))
+    );
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Enter)),
     )]));
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "RerunCommandPane", 1, |e| matches!(
+            e,
+            ScreenInstruction::RerunCommandPane(..)
+        ))
+    );
+    teardown.finish();
 
     let rerun = received_screen_instructions
         .lock()
@@ -1415,24 +1392,12 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, pty_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_pty_receiver(Some(plugin_host_folder), None, None);
+        owned_pty(Some(plugin_host_folder), None, None);
     let client_id = ClientId::new(1);
     let size = Size { cols: 80, rows: 10 };
 
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyInstruction::ClosePane,
-        pty_receiver,
-        1
-    );
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::ClosePane,
-        screen_receiver,
-        1
-    );
+    let received_pty_instructions = teardown.pty_log(pty_receiver);
+    let received_screen_instructions = teardown.screen_log(screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1453,18 +1418,32 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    received_screen_instructions.wait_until(
-        "exit hook ready for Escape",
-        yinz_test_support::default_timeout(),
-        |instructions| (!rendered_output(instructions).is_empty()).then_some(()),
+    observed!(
+        teardown,
+        received_screen_instructions.wait("exit hook ready for Escape", |instructions| {
+            (!rendered_output(instructions).is_empty()).then_some(())
+        })
     );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Esc)),
     )]));
-    pty_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_pty_instructions.seen("ClosePane", 1, |e| matches!(
+            e,
+            PtyInstruction::ClosePane(..)
+        ))
+    );
+    observed!(
+        teardown,
+        received_screen_instructions.seen("ClosePane", 1, |i| matches!(
+            i,
+            ScreenInstruction::ClosePane(PaneId::Terminal(TERMINAL_7), ..)
+        ))
+    );
+    teardown.finish();
 
     let closed = received_pty_instructions.lock().iter().any(|instruction| {
         matches!(
@@ -1595,19 +1574,14 @@ pub fn a_headless_hook_is_loaded_on_first_fire_and_receives_the_event() {
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::RenameTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     bind_hook(
@@ -1622,8 +1596,14 @@ pub fn a_headless_hook_is_loaded_on_first_fire_and_receives_the_event() {
         payload: pane_exit_payload(7),
         client_id,
     });
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("RenameTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::RenameTab { .. }
+        ))
+    );
+    teardown.finish();
 
     let instructions = received_screen_instructions.lock();
     assert_eq!(
@@ -1652,19 +1632,14 @@ pub fn a_second_firing_reuses_the_headless_hook_instance() {
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::RenameTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        2,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     bind_hook(
@@ -1681,10 +1656,11 @@ pub fn a_second_firing_reuses_the_headless_hook_instance() {
     });
     // Once the first firing has been answered the plugin is up and granted; the second one
     // must reach the same instance rather than load another.
-    received_screen_instructions.wait_until(
-        "the first firing to be named",
-        yinz_test_support::default_timeout(),
-        |instructions| (!tab_names_set(instructions).is_empty()).then_some(()),
+    observed!(
+        teardown,
+        received_screen_instructions.wait("the first firing to be named", |instructions| {
+            (!tab_names_set(instructions).is_empty()).then_some(())
+        })
     );
     let _ = plugin_thread_sender.send(PluginInstruction::RunHook {
         point: HookPoint::PaneExit,
@@ -1692,8 +1668,14 @@ pub fn a_second_firing_reuses_the_headless_hook_instance() {
         payload: pane_exit_payload(8),
         client_id,
     });
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("RenameTab", 2, |e| matches!(
+            e,
+            ScreenInstruction::RenameTab { .. }
+        ))
+    );
+    teardown.finish();
 
     let instructions = received_screen_instructions.lock();
     assert_eq!(
@@ -1716,7 +1698,8 @@ pub fn a_replace_pane_hook_without_a_pane_opens_nothing() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
+    let screen_log = teardown.screen_log(screen_receiver);
     let client_id = ClientId::new(1);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -1728,12 +1711,9 @@ pub fn a_replace_pane_hook_without_a_pane_opens_nothing() {
     });
     // The thread drains its instructions in order and `teardown` joins it, so everything it
     // was ever going to send the screen has been sent.
-    teardown();
+    teardown.finish();
 
-    let instructions: Vec<ScreenInstruction> = screen_receiver
-        .try_iter()
-        .map(|(instruction, _)| instruction)
-        .collect();
+    let instructions = screen_log.lock();
     assert!(
         !instructions
             .iter()
@@ -1756,23 +1736,24 @@ pub fn session_start_fires_for_the_initiating_client() {
         headless_hook_plugin(user_plugin_dir.path()),
     )]));
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread_with_hooks(Some(plugin_host_folder), None, None, hooks);
+        owned_with_hooks(Some(plugin_host_folder), None, None, hooks);
     let client_id = ClientId::new(1);
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::RenameTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("RenameTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::RenameTab { .. }
+        ))
+    );
+    teardown.finish();
 
     // The hook reports the payload's session name, which the plugin thread's handle supplies,
     // and after the `@` the plugin's own `yinz-server-session`, which reaches the Steel runtime
@@ -1798,48 +1779,28 @@ pub fn a_client_attaching_while_a_hook_waits_on_its_permission_does_not_lose_the
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = std::thread::Builder::new()
-        .name("fake_screen_thread".to_string())
-        .spawn({
-            let log = received_screen_instructions.clone();
-            let plugin_thread_sender = plugin_thread_sender.clone();
-            let cache_path = cache_path.clone();
-            let mut permission_requests = 0;
-            move || loop {
-                let (instruction, _err_ctx) =
-                    recv_from_fake_screen(&screen_receiver, "the hook's rename", "1");
-                match instruction {
-                    ScreenInstruction::RequestPluginPermissions(_plugin_id, plugin_permission) => {
-                        permission_requests += 1;
-                        if permission_requests == 1 {
-                            // A second client attaches while the hook is on its prompt: the
-                            // hook is in the plugin map, so `add_client` provisions an
-                            // instance for the newcomer - and, before the fix, reset the cache
-                            // holding the firing below.
-                            let _ = plugin_thread_sender
-                                .send(PluginInstruction::AddClient(crate::ClientId::new(2)));
-                        }
-                        let _ = plugin_thread_sender.send(PluginInstruction::PermissionAnswer {
-                            request_id: plugin_permission.request_id,
-                            status: PermissionStatus::Granted,
-                            cache_path: Some(cache_path.clone()),
-                        });
-                    },
-                    ScreenInstruction::RenameTab {
-                        tab: TabTarget::Id(_),
-                        ..
-                    } => {
-                        log.lock().push(instruction);
-                        break;
-                    },
-                    other => log.lock().push(other),
-                }
+    let control = plugin_thread_sender.clone();
+    let mut attached = false;
+    let received_screen_instructions = teardown.screen_with(screen_receiver, move |instruction| {
+        if let ScreenInstruction::RequestPluginPermissions(_, permission) = instruction {
+            // Attach the second client while the hook is still on its first prompt.
+            if !attached {
+                control
+                    .send_required(PluginInstruction::AddClient(ClientId::new(2)))
+                    .unwrap();
+                attached = true;
             }
-        })
-        .unwrap();
+            control
+                .send_required(PluginInstruction::PermissionAnswer {
+                    request_id: permission.request_id,
+                    status: PermissionStatus::Granted,
+                    cache_path: Some(cache_path.clone()),
+                })
+                .unwrap();
+        }
+    });
 
     bind_hook(
         &plugin_thread_sender,
@@ -1853,8 +1814,17 @@ pub fn a_client_attaching_while_a_hook_waits_on_its_permission_does_not_lose_the
         payload: pane_exit_payload(7),
         client_id: crate::ClientId::new(1),
     });
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("hook rename", 1, |e| matches!(
+            e,
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Id(_),
+                ..
+            }
+        ))
+    );
+    teardown.finish();
 
     let instructions = received_screen_instructions.lock();
     assert!(
@@ -1881,44 +1851,14 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let user_plugin_dir = tempdir().unwrap();
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
 
-    // Grants by the requesting plugin's id: the macro answers plugin 0, which is the other
-    // plugin here.
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = std::thread::Builder::new()
-        .name("fake_screen_thread".to_string())
-        .spawn({
-            let log = received_screen_instructions.clone();
-            let plugin_thread_sender = plugin_thread_sender.clone();
-            let cache_path = cache_path.clone();
-            let mut renames = 0;
-            move || loop {
-                let (instruction, _err_ctx) = recv_from_fake_screen(&screen_receiver, renames, 2);
-                match instruction {
-                    ScreenInstruction::RequestPluginPermissions(_plugin_id, plugin_permission) => {
-                        let _ = plugin_thread_sender.send(PluginInstruction::PermissionAnswer {
-                            request_id: plugin_permission.request_id,
-                            status: PermissionStatus::Granted,
-                            cache_path: Some(cache_path.clone()),
-                        });
-                    },
-                    ScreenInstruction::RenameTab {
-                        tab: TabTarget::Id(_),
-                        ..
-                    } => {
-                        renames += 1;
-                        log.lock().push(instruction);
-                        if renames == 2 {
-                            break;
-                        }
-                    },
-                    other => log.lock().push(other),
-                }
-            }
-        })
-        .unwrap();
+    // Answer each prompt by request ID, including the second plugin.
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1942,15 +1882,17 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    received_screen_instructions.wait_until(
-        "the other plugin to be in the plugin map",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            instructions
-                .iter()
-                .any(|instruction| matches!(instruction, ScreenInstruction::AddPlugin(..)))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_screen_instructions.wait(
+            "the other plugin to be in the plugin map",
+            |instructions| {
+                instructions
+                    .iter()
+                    .any(|instruction| matches!(instruction, ScreenInstruction::AddPlugin(..)))
+                    .then_some(())
+            },
+        )
     );
 
     bind_hook(
@@ -1967,8 +1909,17 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
             client_id,
         });
     }
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("hook rename", 2, |e| matches!(
+            e,
+            ScreenInstruction::RenameTab {
+                tab: TabTarget::Id(_),
+                ..
+            }
+        ))
+    );
+    teardown.finish();
 
     let instructions = received_screen_instructions.lock();
     assert_eq!(
@@ -2006,7 +1957,7 @@ fn migration_initializes_notification_policy_without_repeating_session_start() {
         );
     }
     let operation = "migration-bootstrap".to_owned();
-    let (sender, _server, screen, teardown) = create_plugin_thread_with_services_and_update(
+    let (sender, server, screen, mut teardown) = owned_services(
         Some(directory.path().to_owned()),
         None,
         None,
@@ -2016,6 +1967,9 @@ fn migration_initializes_notification_policy_without_repeating_session_start() {
         None,
         Some(operation.clone()),
     );
+    teardown.migration = Some(channels::bounded(0));
+    teardown.server_log(server);
+    let screen_log = teardown.screen_log(screen);
     sender
         .send(PluginInstruction::AddClient(ClientId::new(1)))
         .unwrap();
@@ -2026,12 +1980,19 @@ fn migration_initializes_notification_policy_without_repeating_session_start() {
     sender
         .send(PluginInstruction::ResumeAfterUpdate { operation, reply })
         .unwrap();
-    receive.recv_timeout(default_timeout()).unwrap().unwrap();
-    teardown();
-    let instructions: Vec<_> = screen
-        .try_iter()
-        .map(|(instruction, _)| instruction)
-        .collect();
+    observed!(
+        teardown,
+        receive
+            .recv_timeout(
+                teardown
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now())
+            )
+            .map_err(|e| format!("migration response: {e}"))
+    )
+    .unwrap();
+    teardown.finish();
+    let instructions = screen_log.lock();
     let policies: Vec<_> = instructions
         .iter()
         .filter_map(|instruction| match instruction {

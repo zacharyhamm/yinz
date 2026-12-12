@@ -392,45 +392,40 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
     std::fs::write(&path, KEYBINDINGS_PLUGIN).unwrap();
     let (sender, server_receiver, screen_receiver, teardown) =
         owned_server(Some(directory.path().to_owned()), None);
-    let log = Watched::new(vec![]);
-    let logger = permissions_and_log_until_disconnect(
-        &log,
+    let log = teardown.answers(
         screen_receiver,
         directory.path().join("permissions.kdl"),
-        sender.clone(),
-        CLIENT,
-        PermissionStatus::Granted,
+        &sender,
+        |_| PermissionStatus::Granted,
     );
-    teardown.observe("screen", logger);
-    let rebinds = Watched::new(vec![]);
-    let server_logger =
-        log_actions_in_thread_struct!(rebinds, ServerInstruction::KillSession, server_receiver, 1);
-    teardown.observe("server", server_logger);
+    let rebinds = teardown.server_log(server_receiver);
     sender.send(PluginInstruction::AddClient(CLIENT)).unwrap();
     load(&sender, run_plugin(&path));
-    wait_for_render_containing(&log, "registered count=0");
-    let registered = rebinds.wait_until(
-        "the Scheme plugin's default keybindings reached the server",
-        default_timeout(),
-        |instructions| {
-            instructions
-                .iter()
-                .find_map(|instruction| match instruction {
-                    ServerInstruction::RebindKeys {
-                        keys_to_rebind,
-                        keys_to_unbind,
-                        write_config_to_disk,
-                        plugin_id,
-                        ..
-                    } => Some((
-                        keys_to_rebind.clone(),
-                        keys_to_unbind.clone(),
-                        *write_config_to_disk,
-                        *plugin_id,
-                    )),
-                    _ => None,
-                })
-        },
+    observed!(teardown, log.render("registered count=0"));
+    let registered = observed!(
+        teardown,
+        rebinds.wait(
+            "the Scheme plugin's default keybindings reached the server",
+            |instructions| {
+                instructions
+                    .iter()
+                    .find_map(|instruction| match instruction {
+                        ServerInstruction::RebindKeys {
+                            keys_to_rebind,
+                            keys_to_unbind,
+                            write_config_to_disk,
+                            plugin_id,
+                            ..
+                        } => Some((
+                            keys_to_rebind.clone(),
+                            keys_to_unbind.clone(),
+                            *write_config_to_disk,
+                            *plugin_id,
+                        )),
+                        _ => None,
+                    })
+            },
+        )
     );
     let (keys_to_rebind, keys_to_unbind, write_config_to_disk, plugin_id) = registered;
     assert!(keys_to_unbind.is_empty() && !write_config_to_disk);
@@ -448,11 +443,11 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
     sender
         .send(keybind_pipe("__yinz_default_keybinding:1"))
         .unwrap();
-    wait_for_render_containing(&log, "registered count=1");
+    observed!(teardown, log.render("registered count=1"));
     sender
         .send(keybind_pipe("__yinz_default_keybinding:1"))
         .unwrap();
-    wait_for_render_containing(&log, "registered count=2");
+    observed!(teardown, log.render("registered count=2"));
     // A stale index is consumed without reaching the plugin's own pipe entry point.
     sender
         .send(keybind_pipe("__yinz_default_keybinding:9"))
@@ -460,7 +455,7 @@ fn steel_default_keybindings_register_after_the_reconfigure_grant_and_dispatch_t
     sender
         .send(keybind_pipe("__yinz_default_keybinding:1"))
         .unwrap();
-    let frame = wait_for_render_containing(&log, "count=3");
+    let frame = observed!(teardown, log.render("count=3"));
     assert!(frame.contains("registered count=3"), "{frame}");
     teardown.finish();
 }

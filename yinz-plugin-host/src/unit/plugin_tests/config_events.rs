@@ -1,5 +1,4 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::ContextMenuRequestId;
 use yinz_types::internal_ids::TabId;
 
@@ -10,19 +9,15 @@ pub fn generate_random_name_permission_denied() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
 
-    let received_screen_instructions = Watched::new(vec![]);
     let client_id = ClientId::new(1);
 
     // The permission is denied, so the fixture must never get a name to print.
-    let screen_thread = deny_permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Denied
+        });
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
@@ -59,7 +54,7 @@ pub fn generate_random_name_permission_denied() {
     })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
-    wait_for_permissions_to_be_denied(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Send Ctrl+Shift+A to trigger generate_random_name()
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -74,16 +69,17 @@ pub fn generate_random_name_permission_denied() {
 
     // Either outcome the fixture can print. Listing the success too keeps a wrongly granted
     // command from timing out here instead of failing the assertion below.
-    wait_for_plugin_to_handle(
-        &received_screen_instructions,
-        yinz_types::internal_ids::PluginId::new(0),
-        &["Generated name", "empty name"],
+    observed!(
+        teardown,
+        received_screen_instructions.handled(
+            yinz_types::internal_ids::PluginId::new(0),
+            &["Generated name", "empty name"],
+        )
     );
 
     // Everything the plugin thread will ever send has been sent once teardown has joined it, and
     // the observer returns when the last sender is gone.
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     // The denied command answers with an empty name; the guest does not trap on it.
     let frames: Vec<String> = rendered_assets(&received_screen_instructions.lock())
@@ -128,19 +124,15 @@ pub fn save_layout_permission_denied() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
 
-    let received_screen_instructions = Watched::new(vec![]);
     let client_id = ClientId::new(1);
 
     // The permission is denied, so the save must fail rather than succeed.
-    let screen_thread = deny_permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Denied
+        });
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
@@ -177,7 +169,7 @@ pub fn save_layout_permission_denied() {
     })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
-    wait_for_permissions_to_be_denied(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Send Ctrl+Alt+A to trigger save_layout()
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -192,16 +184,17 @@ pub fn save_layout_permission_denied() {
 
     // Either outcome the fixture can print, so that a wrongly granted save fails the assertion
     // below rather than timing out here.
-    wait_for_plugin_to_handle(
-        &received_screen_instructions,
-        yinz_types::internal_ids::PluginId::new(0),
-        &["Save layout success", "Save layout error"],
+    observed!(
+        teardown,
+        received_screen_instructions.handled(
+            yinz_types::internal_ids::PluginId::new(0),
+            &["Save layout success", "Save layout error"],
+        )
     );
 
     // Everything the plugin thread will ever send has been sent once teardown has joined it, and
     // the observer returns when the last sender is gone.
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
 
     let plugin_bytes_with_save = received_screen_instructions.lock().iter().find_map(|i| {
         if let ScreenInstruction::PluginBytes(plugin_render_assets) = i {
@@ -234,7 +227,7 @@ pub fn plugin_receives_config_change_event() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) = create_plugin_thread(None, None);
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
 
     let mut initial_config = BTreeMap::new();
     initial_config.insert("theme".to_owned(), "dark".to_owned());
@@ -256,15 +249,10 @@ pub fn plugin_receives_config_change_event() {
         rows: 20,
     };
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -286,7 +274,7 @@ pub fn plugin_receives_config_change_event() {
         overlay_placement: None,
     })));
 
-    wait_for_permissions(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     let mut new_config = BTreeMap::new();
     new_config.insert("theme".to_owned(), "light".to_owned()); // Changed
@@ -305,10 +293,11 @@ pub fn plugin_receives_config_change_event() {
 
     let _ = plugin_thread_sender.send(PluginInstruction::DetectPluginConfigChanges(plugin_aliases));
 
-    let frame =
-        wait_for_render_containing(&received_screen_instructions, "PluginConfigurationChanged");
-    teardown();
-    screen_thread.join().unwrap();
+    let frame = observed!(
+        teardown,
+        received_screen_instructions.render("PluginConfigurationChanged")
+    );
+    teardown.finish();
     assert!(
         fixture_events(frame.as_bytes()).contains(&Event::PluginConfigurationChanged(new_config))
     );
@@ -321,7 +310,7 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) = create_plugin_thread(None, None);
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
 
     // Initial plugin configuration
     let mut initial_config = BTreeMap::new();
@@ -343,16 +332,11 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
         rows: 20,
     };
 
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::PluginBytes,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        2, // Only expect initial load and one update, no config change event
-        &PermissionType::ReadApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ReadApplicationState,
     );
 
     // Load plugin
@@ -376,7 +360,7 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
         overlay_placement: None,
     })));
 
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Send SAME configuration (unchanged)
     let mut plugin_aliases = PluginAliases::default();
@@ -399,8 +383,11 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
         Event::InputReceived,
     )]));
 
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.render("InputReceived")
+    );
+    teardown.finish();
 
     // Verify plugin did NOT receive PluginConfigurationChanged event
     let plugin_renders = received_screen_instructions
@@ -441,7 +428,7 @@ pub fn get_session_environment_variables_plugin_command() {
     );
     test_env_vars.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
 
-    let (plugin_thread_sender, screen_receiver, teardown) = create_plugin_thread(
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(
         Some(plugin_host_folder.clone()),
         Some(test_env_vars.clone()),
     );
@@ -450,15 +437,10 @@ pub fn get_session_environment_variables_plugin_command() {
     // Logs until disconnect rather than for a fixed number of renders: the fixture watches its
     // host folder, where the permission cache is written, so filesystem-event renders race with
     // the key's and the frame this test is after need not be among the first few.
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
@@ -494,7 +476,7 @@ pub fn get_session_environment_variables_plugin_command() {
         overlay_placement: None,
     })));
 
-    wait_for_permissions(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -506,9 +488,11 @@ pub fn get_session_environment_variables_plugin_command() {
         ),
     )]));
 
-    wait_for_render_containing(&received_screen_instructions, "Got environment variables");
-    teardown();
-    screen_thread.join().unwrap();
+    observed!(
+        teardown,
+        received_screen_instructions.render("Got environment variables")
+    );
+    teardown.finish();
 
     let frame = rendered_assets(&received_screen_instructions.lock())
         .into_iter()
@@ -540,7 +524,8 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
+    let log = teardown.screen_log(screen_receiver);
     let client_id = ClientId::new(1);
 
     let reloaded = ContextMenu::from_items(vec![ContextMenuItem::new(
@@ -571,11 +556,11 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
         client_id,
     });
 
-    let answer = screen_receiver
-        .recv_timeout(yinz_test_support::default_timeout())
-        .map(|(instruction, _)| instruction)
-        .expect("the plugin thread answers every request");
-    teardown();
+    let answer = observed!(
+        teardown,
+        log.wait("context menu", |events| events.first().cloned())
+    );
+    teardown.finish();
 
     match answer {
         ScreenInstruction::SetContextMenu {
@@ -614,8 +599,14 @@ pub fn a_second_clients_context_menu_request_loads_its_own_hook_instance() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
 
+    let log = teardown.answers(
+        screen_receiver,
+        temp_folder.path().join("permissions.kdl"),
+        &plugin_thread_sender,
+        |_| PermissionStatus::Granted,
+    );
     let hook_plugin = RunPluginOrAlias::RunPlugin(
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
             .unwrap(),
@@ -644,15 +635,7 @@ pub fn a_second_clients_context_menu_request_loads_its_own_hook_instance() {
         client_id: crate::ClientId::new(1),
     });
 
-    let log = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &log,
-        screen_receiver,
-        temp_folder.path().join("permissions.kdl"),
-        plugin_thread_sender.clone(),
-        ClientId::new(1),
-        PermissionStatus::Granted,
-    );
+    let deadline = teardown.deadline;
     let query = || {
         let (reply, receive) = std::sync::mpsc::channel();
         plugin_thread_sender
@@ -669,9 +652,11 @@ pub fn a_second_clients_context_menu_request_loads_its_own_hook_instance() {
                 reply,
             })
             .unwrap();
-        receive.recv_timeout(default_timeout()).unwrap().unwrap()
+        receive
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|e| format!("plugin list: {e}"))
     };
-    let initial = query();
+    let initial = observed!(teardown, query()).unwrap();
     assert_eq!(initial.plugins.len(), 1);
     let id = initial.plugins[0].id;
     plugin_thread_sender
@@ -687,19 +672,19 @@ pub fn a_second_clients_context_menu_request_loads_its_own_hook_instance() {
             client_id: ClientId::new(2),
         })
         .unwrap();
-    let deadline = std::time::Instant::now() + default_timeout();
     loop {
-        let status = query();
+        let status = observed!(teardown, query()).unwrap();
         assert_eq!(status.plugins.len(), 1, "hooks share one session identity");
         assert_eq!(status.plugins[0].id, id);
         if status.plugins[0].clients == [ClientId::new(1), ClientId::new(2)] {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "{status:?}");
+        if std::time::Instant::now() >= deadline {
+            teardown.fail(format!("missing context menu clients: {status:?}"))
+        }
         std::thread::yield_now();
     }
-    teardown();
-    screen_thread.join().unwrap();
+    teardown.finish();
     assert_eq!(
         log.lock()
             .iter()
@@ -723,7 +708,8 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
+    let log = teardown.screen_log(screen_receiver);
 
     let hook_plugin = RunPluginOrAlias::RunPlugin(
         yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", *PLUGIN_FIXTURE))
@@ -754,19 +740,22 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
         client_id: crate::ClientId::new(1),
     });
 
-    let mut plugin_ids_loaded = std::collections::HashSet::new();
-    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
-    while plugin_ids_loaded.is_empty() && std::time::Instant::now() < deadline {
-        let Ok((instruction, _)) =
-            screen_receiver.recv_timeout(std::time::Duration::from_millis(200))
-        else {
-            continue;
-        };
-        if let ScreenInstruction::AddPlugin(request) = instruction {
-            plugin_ids_loaded.insert(request.plugin_id);
-        }
-    }
-    teardown();
+    observed!(
+        teardown,
+        log.seen("AddPlugin", 1, |i| matches!(
+            i,
+            ScreenInstruction::AddPlugin(..)
+        ))
+    );
+    teardown.finish();
+    let plugin_ids_loaded: std::collections::HashSet<_> = log
+        .lock()
+        .iter()
+        .filter_map(|i| match i {
+            ScreenInstruction::AddPlugin(request) => Some(request.plugin_id),
+            _ => None,
+        })
+        .collect();
 
     assert_eq!(
         plugin_ids_loaded.len(),

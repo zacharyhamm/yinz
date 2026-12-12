@@ -1,5 +1,4 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
 #[test]
@@ -8,7 +7,7 @@ pub fn set_pane_regex_highlights_via_plugin() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) = create_plugin_thread(None, None);
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -23,16 +22,11 @@ pub fn set_pane_regex_highlights_via_plugin() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::SetPluginRegexHighlights,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -54,17 +48,26 @@ pub fn set_pane_regex_highlights_via_plugin() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Send Super+g key event to trigger set_pane_regex_highlights in the fixture plugin
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('g')).with_super_modifier()),
     )]));
 
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(
+            checkpoint,
+            "SetPluginRegexHighlights",
+            1,
+            |e| matches!(e, ScreenInstruction::SetPluginRegexHighlights { .. })
+        )
+    );
+    teardown.finish();
 
     let highlight_instruction = received_screen_instructions.lock().iter().find_map(|i| {
         if let ScreenInstruction::SetPluginRegexHighlights {
@@ -97,7 +100,7 @@ pub fn clear_pane_highlights_via_plugin() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) = create_plugin_thread(None, None);
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -112,16 +115,11 @@ pub fn clear_pane_highlights_via_plugin() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::ClearPluginHighlights,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -143,17 +141,26 @@ pub fn clear_pane_highlights_via_plugin() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Send Super+h key event to trigger clear_pane_highlights in the fixture plugin
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('h')).with_super_modifier()),
     )]));
 
-    screen_thread.join().unwrap();
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(
+            checkpoint,
+            "ClearPluginHighlights",
+            1,
+            |e| matches!(e, ScreenInstruction::ClearPluginHighlights { .. })
+        )
+    );
+    teardown.finish();
 
     let clear_instruction = received_screen_instructions.lock().iter().find_map(|i| {
         if let ScreenInstruction::ClearPluginHighlights { pane_id, plugin_id } = i {
@@ -177,7 +184,7 @@ pub fn highlight_clicked_event_delivered_to_plugin() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) = create_plugin_thread(None, None);
+    let (plugin_thread_sender, screen_receiver, teardown) = owned_default(None, None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -192,15 +199,10 @@ pub fn highlight_clicked_event_delivered_to_plugin() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -221,7 +223,7 @@ pub fn highlight_clicked_event_delivered_to_plugin() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     // Send a HighlightClicked event directly to the plugin
     let _ = plugin_thread_sender.send(PluginInstruction::HighlightClicked {
@@ -233,9 +235,11 @@ pub fn highlight_clicked_event_delivered_to_plugin() {
         context: BTreeMap::new(),
     });
 
-    let frame = wait_for_render_containing(&received_screen_instructions, "HighlightClicked");
-    teardown();
-    screen_thread.join().unwrap();
+    let frame = observed!(
+        teardown,
+        received_screen_instructions.render("HighlightClicked")
+    );
+    teardown.finish();
 
     assert!(
         fixture_events(frame.as_bytes()).contains(&Event::HighlightClicked {

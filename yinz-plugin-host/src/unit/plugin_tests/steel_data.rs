@@ -234,13 +234,21 @@ fn steel_reload_disposes_host_watches_and_rejects_their_queued_deliveries() {
         Some(PermissionStatus::Granted),
         Some(to_proxy.clone()),
     );
+    let witness = harness.witness();
+    witness.watch(&[Cmd::DataWatch]);
+    let end = harness.owned().owner.deadline;
+    let deadline = harness
+        .owned()
+        .deadline
+        .min(std::time::Instant::now() + Duration::from_secs(20));
     let replies = Watched::new(Vec::<PluginInstruction>::new());
     let proxy = std::thread::spawn({
         let life = harness.owned().owner.life.clone();
         let replies = replies.clone();
         let sender = harness.sender.clone();
         move || loop {
-            let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
+            assert!(std::time::Instant::now() < end, "proxy drain timeout");
+            let (instruction, _) = outgoing.recv_deadline(end).unwrap();
             match instruction {
                 PluginInstruction::Exit => {
                     life.mark("proxy exit");
@@ -268,34 +276,48 @@ fn steel_reload_disposes_host_watches_and_rejects_their_queued_deliveries() {
     });
     harness.owned().proxy(&to_proxy, proxy);
     harness.load();
-    let old = replies.wait_until(
-        "old host watch reply",
-        rv::remaining(Duration::from_secs(20)),
-        |events| events.first().cloned(),
-    );
-    harness.rendered("old changes=0 fences=0");
+    let delivery = |index: usize| {
+        replies.wait_deadline(
+            deadline,
+            |events| events.get(index).cloned(),
+            |events| format!("missing host watch {index}: {events:?}"),
+        )
+    };
+    let old = observed!(harness, delivery(0));
+    observed!(harness, harness.frame("old changes=0 fences=0"));
     std::fs::write(&harness.path, source.replace("\"old\"", "\"new\"")).unwrap();
     harness.reload();
-    let current = replies.wait_until(
-        "new host watch reply",
-        rv::remaining(Duration::from_secs(20)),
-        |events| events.get(1).cloned(),
-    );
-    harness.rendered("new changes=0 fences=0");
-    match (&old, &current) {
+    let current = observed!(harness, delivery(1));
+    observed!(harness, harness.frame("new changes=0 fences=0"));
+    let generations = match (&old, &current) {
         (
             PluginInstruction::PluginReply(_, _, old, _, _),
             PluginInstruction::PluginReply(_, _, new, _, _),
-        ) => assert_ne!(old, new),
+        ) => {
+            assert_ne!(old, new);
+            [*old, *new]
+        },
         _ => panic!("data replies require generations: {old:?}, {current:?}"),
-    }
+    };
     // Each synchronous apply emits one change before its following render tick.
     // A surviving old watch would have emitted a third change from the second apply.
     assert_eq!(replies.lock().len(), 2);
     harness.sender.send(old).unwrap();
     harness.event(release_event());
-    harness.rendered("new changes=0 fences=1");
+    observed!(harness, harness.frame("new changes=0 fences=1"));
     harness.sender.send(current).unwrap();
-    harness.rendered("new changes=1 fences=1");
+    observed!(harness, harness.frame("new changes=1 fences=1"));
     harness.finish();
+    assert_eq!(replies.lock().len(), 2);
+    let report = witness.snapshot();
+    report.clean();
+    assert_eq!(report.checked.len(), 2);
+    for (check, generation) in report.checked.iter().zip(generations) {
+        let origin = report.verify(check);
+        assert!(origin.at("Permission"));
+        assert_eq!(origin.site().generation, Some(generation));
+        assert_eq!(origin.site().parent, Some(generation));
+        assert_eq!(origin.site().actor, ClientId::new(1));
+        assert_eq!(origin.site().plugin, crate::PluginId::new(0));
+    }
 }

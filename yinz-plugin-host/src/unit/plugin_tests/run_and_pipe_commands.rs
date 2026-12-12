@@ -1,5 +1,4 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
 #[test]
@@ -9,8 +8,8 @@ pub fn run_command_plugin_command() {
                                           // destructor removes the directory
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, background_jobs_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_background_jobs_receiver(Some(plugin_host_folder), None);
+    let (plugin_thread_sender, background_jobs_receiver, screen_receiver, mut teardown) =
+        owned_jobs(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -25,23 +24,12 @@ pub fn run_command_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_background_jobs_instructions = Watched::new(vec![]);
-    let background_jobs_thread = log_actions_in_thread!(
-        received_background_jobs_instructions,
-        BackgroundJob::RunCommand,
-        background_jobs_receiver,
-        1
-    );
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_background_jobs_instructions = teardown.jobs_log(background_jobs_receiver);
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -63,14 +51,25 @@ pub fn run_command_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    teardown.witness().watch(&[Cmd::RunCommand]);
+    let checkpoint = received_background_jobs_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('2')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    background_jobs_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_background_jobs_instructions.seen_since(
+            checkpoint,
+            "RunCommand",
+            1,
+            |e| matches!(e, BackgroundJob::RunCommand(..))
+        )
+    );
+    observed!(teardown, teardown.key_reply(Cmd::RunCommand, client_id));
+    teardown.finish();
     let new_background_job = received_background_jobs_instructions
         .lock()
         .iter()
@@ -92,8 +91,8 @@ pub fn run_command_with_env_vars_and_cwd_plugin_command() {
                                           // destructor removes the directory
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, background_jobs_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_background_jobs_receiver(Some(plugin_host_folder), None);
+    let (plugin_thread_sender, background_jobs_receiver, screen_receiver, mut teardown) =
+        owned_jobs(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -108,23 +107,12 @@ pub fn run_command_with_env_vars_and_cwd_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_background_jobs_instructions = Watched::new(vec![]);
-    let background_jobs_thread = log_actions_in_thread!(
-        received_background_jobs_instructions,
-        BackgroundJob::RunCommand,
-        background_jobs_receiver,
-        1
-    );
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_background_jobs_instructions = teardown.jobs_log(background_jobs_receiver);
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -146,14 +134,25 @@ pub fn run_command_with_env_vars_and_cwd_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    teardown.witness().watch(&[Cmd::RunCommand]);
+    let checkpoint = received_background_jobs_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('3')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    background_jobs_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_background_jobs_instructions.seen_since(
+            checkpoint,
+            "RunCommand",
+            1,
+            |e| matches!(e, BackgroundJob::RunCommand(..))
+        )
+    );
+    observed!(teardown, teardown.key_reply(Cmd::RunCommand, client_id));
+    teardown.finish();
     let new_tab_event = received_background_jobs_instructions
         .lock()
         .iter()
@@ -175,8 +174,8 @@ pub fn web_request_plugin_command() {
                                           // destructor removes the directory
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, background_jobs_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_background_jobs_receiver(Some(plugin_host_folder), None);
+    let (plugin_thread_sender, background_jobs_receiver, screen_receiver, mut teardown) =
+        owned_jobs(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -191,23 +190,12 @@ pub fn web_request_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_background_jobs_instructions = Watched::new(vec![]);
-    let background_jobs_thread = log_actions_in_thread!(
-        received_background_jobs_instructions,
-        BackgroundJob::WebRequest,
-        background_jobs_receiver,
-        1
-    );
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_background_jobs_instructions = teardown.jobs_log(background_jobs_receiver);
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::WebAccess,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::WebAccess,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -229,14 +217,25 @@ pub fn web_request_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    teardown.witness().watch(&[Cmd::WebRequest]);
+    let checkpoint = received_background_jobs_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('4')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    background_jobs_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_background_jobs_instructions.seen_since(
+            checkpoint,
+            "WebRequest",
+            1,
+            |e| matches!(e, BackgroundJob::WebRequest(..))
+        )
+    );
+    observed!(teardown, teardown.key_reply(Cmd::WebRequest, client_id));
+    teardown.finish();
     let new_tab_event = received_background_jobs_instructions
         .lock()
         .iter()
@@ -260,7 +259,7 @@ pub fn unblock_input_plugin_command() {
     let cache_folder = tempdir().unwrap();
     let cache_path = cache_folder.path().join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -275,15 +274,10 @@ pub fn unblock_input_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -304,9 +298,8 @@ pub fn unblock_input_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions(&received_screen_instructions);
-    let server_log = Watched::new(vec![]);
-    let server_thread = log_until_disconnect(&server_log, server_receiver);
+    observed!(teardown, received_screen_instructions.permissions());
+    let server_log = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
         focus_plugin: false,
@@ -325,12 +318,10 @@ pub fn unblock_input_plugin_command() {
         cli_client_id: client_id,
         source_pane_id: None,
     });
-    server_log.wait_until("pipe success without screen acknowledgement", default_timeout(), |log| {
+    observed!(teardown, server_log.wait("pipe success without screen acknowledgement", |log| {
         log.iter().any(|i| matches!(i, ServerInstruction::UnblockCliPipeInput(pipe) if pipe == "input_pipe_id")).then_some(())
-    });
-    teardown();
-    screen_thread.join().unwrap();
-    server_thread.join().unwrap();
+    }));
+    teardown.finish();
     assert!(!server_log
         .lock()
         .iter()
@@ -347,7 +338,7 @@ pub fn block_input_plugin_command() {
     std::fs::create_dir(&plugin_host_folder).unwrap();
     let cache_path = temp_folder.path().join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -362,15 +353,10 @@ pub fn block_input_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -391,9 +377,8 @@ pub fn block_input_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions(&received_screen_instructions);
-    let server_log = Watched::new(vec![]);
-    let server_thread = log_until_disconnect(&server_log, server_receiver);
+    observed!(teardown, received_screen_instructions.permissions());
+    let server_log = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
         focus_plugin: false,
@@ -412,15 +397,14 @@ pub fn block_input_plugin_command() {
         cli_client_id: client_id,
         source_pane_id: None,
     });
-    received_screen_instructions.wait_until(
-        "pipe callback's requested render",
-        default_timeout(),
-        |log| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("pipe callback's requested render", |log| {
             rendered_assets(log)
                 .iter()
                 .any(|(_, frame)| frame.contains("input_pipe_id blocked"))
                 .then_some(())
-        },
+        })
     );
     assert!(!server_log.lock().iter().any(
         |i| matches!(i, ServerInstruction::UnblockCliPipeInput(pipe) if pipe == "input_pipe_id")
@@ -428,12 +412,10 @@ pub fn block_input_plugin_command() {
     plugin_thread_sender
         .send(PluginInstruction::Unload(crate::PluginId::new(0)))
         .unwrap();
-    server_log.wait_until("retirement fails an explicit hold", default_timeout(), |log| {
+    observed!(teardown, server_log.wait("retirement fails an explicit hold", |log| {
         log.iter().any(|i| matches!(i, ServerInstruction::CliPipeError(pipe, _) if pipe == "input_pipe_id")).then_some(())
-    });
-    teardown();
-    screen_thread.join().unwrap();
-    server_thread.join().unwrap();
+    }));
+    teardown.finish();
     assert!(server_log
         .lock()
         .iter()
@@ -448,7 +430,7 @@ pub fn pipe_output_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -463,24 +445,13 @@ pub fn pipe_output_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instruction,
-        ServerInstruction::CliPipeOutput,
-        server_receiver,
-        1
-    );
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -501,7 +472,10 @@ pub fn pipe_output_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "Rows: 20, Cols: 121");
+    observed!(
+        teardown,
+        received_screen_instructions.render("Rows: 20, Cols: 121")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
         focus_plugin: false,
@@ -520,17 +494,15 @@ pub fn pipe_output_plugin_command() {
         cli_client_id: client_id,
         source_pane_id: None,
     });
-    received_server_instruction.wait_until(
-        "pipe output reaches the server",
-        default_timeout(),
-        |log| {
+    observed!(
+        teardown,
+        received_server_instruction.wait("pipe output reaches the server", |log| {
             log.iter()
                 .any(|event| matches!(event, ServerInstruction::CliPipeOutput(..)))
                 .then_some(())
-        },
+        })
     );
-    teardown();
-    server_thread.join().unwrap(); // this might take a while if the cache is cold
+    teardown.finish();
     let plugin_bytes_events = received_server_instruction
         .lock()
         .iter()
@@ -554,7 +526,7 @@ pub fn pipe_message_to_plugin_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -569,15 +541,10 @@ pub fn pipe_message_to_plugin_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -598,7 +565,7 @@ pub fn pipe_message_to_plugin_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
         focus_plugin: false,
         is_eof: false,
@@ -616,9 +583,11 @@ pub fn pipe_message_to_plugin_plugin_command() {
         cli_client_id: client_id,
         source_pane_id: None,
     });
-    wait_for_render_containing(&received_screen_instructions, "Payload from self:");
-    teardown();
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
+    observed!(
+        teardown,
+        received_screen_instructions.render("Payload from self:")
+    );
+    teardown.finish();
     let plugin_bytes_event = received_screen_instructions.lock().iter().find_map(|i| {
         if let ScreenInstruction::PluginBytes(plugin_render_assets) = i {
             for plugin_render_asset in plugin_render_assets {
@@ -644,7 +613,7 @@ pub fn switch_session_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -659,22 +628,11 @@ pub fn switch_session_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instruction,
-        ServerInstruction::SwitchSession,
-        server_receiver,
-        1
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -695,25 +653,28 @@ pub fn switch_session_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "Rows: 20, Cols: 121");
+    observed!(
+        teardown,
+        received_screen_instructions.render("Rows: 20, Cols: 121")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('5')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    received_server_instruction.wait_until(
-        "the session switch to reach the server before teardown",
-        default_timeout(),
-        |log| {
-            log.iter()
-                .any(|event| matches!(event, ServerInstruction::SwitchSession(..)))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_server_instruction.wait(
+            "the session switch to reach the server before teardown",
+            |log| {
+                log.iter()
+                    .any(|event| matches!(event, ServerInstruction::SwitchSession(..)))
+                    .then_some(())
+            },
+        )
     );
-    teardown();
-    screen_thread.join().unwrap();
-    server_thread.join().unwrap(); // this might take a while if the cache is cold
+    teardown.finish();
     let switch_session_event = received_server_instruction
         .lock()
         .iter()
@@ -740,7 +701,7 @@ pub fn switch_session_with_layout_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -755,24 +716,13 @@ pub fn switch_session_with_layout_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instruction,
-        ServerInstruction::SwitchSession,
-        server_receiver,
-        1
-    );
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -793,24 +743,28 @@ pub fn switch_session_with_layout_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "Rows: 20, Cols: 121");
+    observed!(
+        teardown,
+        received_screen_instructions.render("Rows: 20, Cols: 121")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('7')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    received_server_instruction.wait_until(
-        "the session switch to reach the server before teardown",
-        default_timeout(),
-        |log| {
-            log.iter()
-                .any(|event| matches!(event, ServerInstruction::SwitchSession(..)))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_server_instruction.wait(
+            "the session switch to reach the server before teardown",
+            |log| {
+                log.iter()
+                    .any(|event| matches!(event, ServerInstruction::SwitchSession(..)))
+                    .then_some(())
+            },
+        )
     );
-    teardown();
-    server_thread.join().unwrap(); // this might take a while if the cache is cold
+    teardown.finish();
     let switch_session_event = received_server_instruction
         .lock()
         .iter()
@@ -837,7 +791,7 @@ pub fn switch_session_with_layout_and_cwd_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -852,24 +806,13 @@ pub fn switch_session_with_layout_and_cwd_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instruction,
-        ServerInstruction::SwitchSession,
-        server_receiver,
-        1
-    );
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -890,24 +833,28 @@ pub fn switch_session_with_layout_and_cwd_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "Rows: 20, Cols: 121");
+    observed!(
+        teardown,
+        received_screen_instructions.render("Rows: 20, Cols: 121")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('9')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    received_server_instruction.wait_until(
-        "the session switch to reach the server before teardown",
-        default_timeout(),
-        |log| {
-            log.iter()
-                .any(|event| matches!(event, ServerInstruction::SwitchSession(..)))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_server_instruction.wait(
+            "the session switch to reach the server before teardown",
+            |log| {
+                log.iter()
+                    .any(|event| matches!(event, ServerInstruction::SwitchSession(..)))
+                    .then_some(())
+            },
+        )
     );
-    teardown();
-    server_thread.join().unwrap(); // this might take a while if the cache is cold
+    teardown.finish();
     let switch_session_event = received_server_instruction
         .lock()
         .iter()
@@ -931,7 +878,7 @@ pub fn disconnect_other_clients_plugins_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -946,24 +893,13 @@ pub fn disconnect_other_clients_plugins_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let _screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instruction,
-        ServerInstruction::DisconnectAllClientsExcept,
-        server_receiver,
-        1
-    );
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -984,24 +920,28 @@ pub fn disconnect_other_clients_plugins_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_render_containing(&received_screen_instructions, "Rows: 20, Cols: 121");
+    observed!(
+        teardown,
+        received_screen_instructions.render("Rows: 20, Cols: 121")
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('6')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    received_server_instruction.wait_until(
-        "the disconnect request to reach the server before teardown",
-        default_timeout(),
-        |log| {
-            log.iter()
-                .any(|event| matches!(event, ServerInstruction::DisconnectAllClientsExcept(..)))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_server_instruction.wait(
+            "the disconnect request to reach the server before teardown",
+            |log| {
+                log.iter()
+                    .any(|event| matches!(event, ServerInstruction::DisconnectAllClientsExcept(..)))
+                    .then_some(())
+            },
+        )
     );
-    teardown();
-    server_thread.join().unwrap(); // this might take a while if the cache is cold
+    teardown.finish();
     let switch_session_event = received_server_instruction
         .lock()
         .iter()
@@ -1025,7 +965,7 @@ pub fn reconfigure_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -1040,22 +980,11 @@ pub fn reconfigure_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread_struct!(
-        received_server_instruction,
-        ServerInstruction::Reconfigure,
-        server_receiver,
-        1
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1076,25 +1005,25 @@ pub fn reconfigure_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('0')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    received_server_instruction.wait_until(
-        "the configuration change to reach the server before teardown",
-        default_timeout(),
-        |log| {
-            log.iter()
-                .any(|event| matches!(event, ServerInstruction::Reconfigure { .. }))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_server_instruction.wait(
+            "the configuration change to reach the server before teardown",
+            |log| {
+                log.iter()
+                    .any(|event| matches!(event, ServerInstruction::Reconfigure { .. }))
+                    .then_some(())
+            },
+        )
     );
-    teardown();
-    screen_thread.join().unwrap();
-    server_thread.join().unwrap(); // this might take a while if the cache is cold
+    teardown.finish();
     let reconfigure_event = received_server_instruction
         .lock()
         .iter()
@@ -1118,7 +1047,7 @@ pub fn run_plugin_in_specific_cwd() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder.clone()), None);
+        owned_server(Some(plugin_host_folder.clone()), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let plugin_initial_cwd = plugin_host_folder.join("custom_plugin_cwd");
@@ -1137,22 +1066,11 @@ pub fn run_plugin_in_specific_cwd() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = permissions_and_log_until_disconnect(
-        &received_screen_instructions,
-        screen_receiver,
-        cache_path,
-        plugin_thread_sender.clone(),
-        client_id,
-        PermissionStatus::Granted,
-    );
-    let received_server_instruction = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instruction,
-        ServerInstruction::ClientExit,
-        server_receiver,
-        1
-    );
+    let received_screen_instructions =
+        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
+            PermissionStatus::Granted
+        });
+    let received_server_instruction = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1173,31 +1091,34 @@ pub fn run_plugin_in_specific_cwd() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    wait_for_permissions(&received_screen_instructions);
+    observed!(teardown, received_screen_instructions.permissions());
 
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('8')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    wait_for_render_containing(&received_screen_instructions, r#""bare_key":{"Char":"8"}"#);
+    observed!(
+        teardown,
+        received_screen_instructions.render(r#""bare_key":{"Char":"8"}"#)
+    );
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('8'))), // this sends this quit command so tha the test exits cleanly
     )]));
-    received_server_instruction.wait_until(
-        "the plugin's quit command to reach the server before teardown",
-        default_timeout(),
-        |log| {
-            log.iter()
-                .any(|event| matches!(event, ServerInstruction::ClientExit(..)))
-                .then_some(())
-        },
+    observed!(
+        teardown,
+        received_server_instruction.wait(
+            "the plugin's quit command to reach the server before teardown",
+            |log| {
+                log.iter()
+                    .any(|event| matches!(event, ServerInstruction::ClientExit(..)))
+                    .then_some(())
+            },
+        )
     );
-    teardown();
-    screen_thread.join().unwrap();
-    server_thread.join().unwrap();
+    teardown.finish();
     assert!(
         std::fs::read_dir(plugin_initial_cwd)
             .unwrap()
@@ -1220,7 +1141,7 @@ pub fn cli_pipe_is_released_when_plugin_panics_while_handling_it() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
-        create_plugin_thread_with_server_receiver(Some(plugin_host_folder), None);
+        owned_server(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -1235,24 +1156,13 @@ pub fn cli_pipe_is_released_when_plugin_panics_while_handling_it() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_naked_variant!(
-        received_screen_instructions,
-        ScreenInstruction::Exit,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ReadCliPipes,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ReadCliPipes,
     );
-    let received_server_instructions = Watched::new(vec![]);
-    let server_thread = log_actions_in_thread!(
-        received_server_instructions,
-        ServerInstruction::CliPipeError,
-        server_receiver,
-        1
-    );
+    let received_server_instructions = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -1274,14 +1184,13 @@ pub fn cli_pipe_is_released_when_plugin_panics_while_handling_it() {
         overlay_placement: None,
     })));
     // the plugin's first render is proof that it is loaded and ready for the pipe
-    received_screen_instructions.wait_until(
-        "the plugin to load and render",
-        yinz_test_support::default_timeout(),
-        |log| {
+    observed!(
+        teardown,
+        received_screen_instructions.wait("the plugin to load and render", |log| {
             log.iter()
                 .any(|i| matches!(i, ScreenInstruction::PluginBytes(..)))
                 .then_some(())
-        },
+        })
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
@@ -1301,10 +1210,9 @@ pub fn cli_pipe_is_released_when_plugin_panics_while_handling_it() {
         cli_client_id: client_id,
         source_pane_id: None,
     });
-    received_server_instructions.wait_until_described(
+    observed!(teardown, received_server_instructions.described(
         "the pipe to be released when the plugin crashes while handling it (otherwise the \
          `yinz pipe` client stays blocked until the plugin is unloaded)",
-        yinz_test_support::default_timeout(),
         |log| {
             log.iter()
                 .any(|i| {
@@ -1313,10 +1221,8 @@ pub fn cli_pipe_is_released_when_plugin_panics_while_handling_it() {
                 .then_some(())
         },
         |log| format!("{:#?}", log),
-    );
-    teardown();
-    screen_thread.join().unwrap();
-    server_thread.join().unwrap();
+    ));
+    teardown.finish();
 }
 
 /// A keybind is routed without a pane id, so its `in_place` arrives as a flag rather than as a
@@ -1329,18 +1235,13 @@ pub fn a_keybind_pipe_opened_in_place_asks_the_screen_to_replace_the_focused_pan
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let client_id = ClientId::new(1);
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::AddPlugin,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ReadCliPipes,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ReadCliPipes,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -1360,8 +1261,14 @@ pub fn a_keybind_pipe_opened_in_place_asks_the_screen_to_replace_the_focused_pan
         plugin_and_client_id: None,
         notification_end: None,
     });
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen("AddPlugin", 1, |e| matches!(
+            e,
+            ScreenInstruction::AddPlugin(..)
+        ))
+    );
+    teardown.finish();
     let placement = received_screen_instructions
         .lock()
         .iter()

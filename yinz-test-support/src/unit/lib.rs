@@ -101,3 +101,38 @@ fn writes_from_a_guard_are_visible_to_waiters() {
     assert_eq!(len, 2, "a waiter should never observe a half-written guard");
     handle.join().unwrap();
 }
+
+#[test]
+fn deadline_covers_success_and_expiry_with_the_final_state() {
+    let log = Watched::new(vec![1]);
+    let end = Instant::now() + SHORT;
+    assert_eq!(
+        log.wait_deadline(end, |v| v.first().copied(), Vec::len),
+        Ok(1)
+    );
+    assert_eq!(
+        log.wait_deadline(end, |v| v.get(1).copied(), Vec::len),
+        Err(1)
+    );
+    assert!(Instant::now() >= end);
+    log.lock().push(2);
+    assert_eq!(
+        log.wait_deadline(end, |v| v.get(1).copied(), Vec::len),
+        Ok(2)
+    );
+}
+
+#[test]
+fn deadline_does_not_treat_a_panic_as_expiry() {
+    let value = Watched::new(17);
+    let panic = std::panic::catch_unwind(|| {
+        value.wait_deadline(
+            Instant::now(),
+            |_| -> Option<()> { panic!("predicate") },
+            |_| (),
+        )
+    })
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"predicate"));
+    assert_eq!(value.wait_until("recovered", SHORT, |v| Some(*v)), 17);
+}

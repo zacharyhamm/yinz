@@ -1,5 +1,4 @@
 use super::*;
-use yinz_test_support::Watched;
 use yinz_types::internal_ids::TabId;
 
 #[test]
@@ -10,7 +9,7 @@ pub fn toggle_active_tab_sync_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -25,16 +24,11 @@ pub fn toggle_active_tab_sync_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::ToggleActiveSyncTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -56,14 +50,23 @@ pub fn toggle_active_tab_sync_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('5'))), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(
+            checkpoint,
+            "ToggleActiveSyncTab",
+            1,
+            |e| matches!(e, ScreenInstruction::ToggleActiveSyncTab { .. })
+        )
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -90,7 +93,7 @@ pub fn close_focused_tab_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -105,16 +108,11 @@ pub fn close_focused_tab_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::CloseTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -136,14 +134,21 @@ pub fn close_focused_tab_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('6'))), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "CloseTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::CloseTab { .. }
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -170,7 +175,7 @@ pub fn undo_rename_tab_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -185,16 +190,11 @@ pub fn undo_rename_tab_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::UndoRenameTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -216,14 +216,21 @@ pub fn undo_rename_tab_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('7'))), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "UndoRenameTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::UndoRenameTab { .. }
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -250,7 +257,7 @@ pub fn previous_swap_layout_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -265,16 +272,11 @@ pub fn previous_swap_layout_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::SwapLayout,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -296,14 +298,21 @@ pub fn previous_swap_layout_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('a')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "SwapLayout", 1, |e| matches!(
+            e,
+            ScreenInstruction::SwapLayout { .. }
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -331,7 +340,7 @@ pub fn next_swap_layout_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -346,16 +355,11 @@ pub fn next_swap_layout_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::SwapLayout,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -377,14 +381,21 @@ pub fn next_swap_layout_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('b')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "SwapLayout", 1, |e| matches!(
+            e,
+            ScreenInstruction::SwapLayout { .. }
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -412,7 +423,7 @@ pub fn go_to_tab_name_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -427,16 +438,11 @@ pub fn go_to_tab_name_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::GoToTabName,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -458,14 +464,21 @@ pub fn go_to_tab_name_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "GoToTabName", 1, |e| matches!(
+            e,
+            ScreenInstruction::GoToTabName(..)
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -488,7 +501,7 @@ pub fn focus_or_create_tab_plugin_command() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -503,16 +516,11 @@ pub fn focus_or_create_tab_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread!(
-        received_screen_instructions,
-        ScreenInstruction::GoToTabName,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -534,14 +542,21 @@ pub fn focus_or_create_tab_plugin_command() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('d')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "GoToTabName", 1, |e| matches!(
+            e,
+            ScreenInstruction::GoToTabName(..)
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()
@@ -564,7 +579,7 @@ pub fn go_to_tab() {
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
     let (plugin_thread_sender, screen_receiver, teardown) =
-        create_plugin_thread(Some(plugin_host_folder), None);
+        owned_default(Some(plugin_host_folder), None);
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
     let run_plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
@@ -579,16 +594,11 @@ pub fn go_to_tab() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions = Watched::new(vec![]);
-    let screen_thread = grant_permissions_and_log_actions_in_thread_struct_variant!(
-        received_screen_instructions,
-        ScreenInstruction::GoToTab,
+    let received_screen_instructions = teardown.grant(
         screen_receiver,
-        1,
-        &PermissionType::ChangeApplicationState,
         cache_path,
-        plugin_thread_sender,
-        client_id
+        &plugin_thread_sender,
+        PermissionType::ChangeApplicationState,
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -610,14 +620,21 @@ pub fn go_to_tab() {
         completion_tx: None,
         overlay_placement: None,
     })));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    observed!(teardown, received_screen_instructions.permissions());
+    let checkpoint = received_screen_instructions.lock().len();
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
         Some(client_id),
         Event::Key(KeyWithModifier::new(BareKey::Char('e')).with_ctrl_modifier()), // this triggers the enent in the fixture plugin
     )]));
-    screen_thread.join().unwrap(); // this might take a while if the cache is cold
-    teardown();
+    observed!(
+        teardown,
+        received_screen_instructions.seen_since(checkpoint, "GoToTab", 1, |e| matches!(
+            e,
+            ScreenInstruction::GoToTab { .. }
+        ))
+    );
+    teardown.finish();
     let new_tab_event = received_screen_instructions
         .lock()
         .iter()

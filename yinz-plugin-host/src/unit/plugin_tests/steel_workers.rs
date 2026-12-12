@@ -137,12 +137,14 @@ fn check_permission_fifo(reuse: bool) {
         let load_forwarded = Watched::new(false);
         let proxy = std::thread::spawn({
             let life = harness.owned().owner.life.clone();
+            let end = harness.owned().owner.deadline;
             let requests = forwarded.clone();
             let messages = messages.clone();
             let load_forwarded = load_forwarded.clone();
             let sender = harness.sender.clone();
             move || loop {
-                let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
+                assert!(std::time::Instant::now() < end, "proxy drain timeout");
+                let (instruction, _) = outgoing.recv_deadline(end).unwrap();
                 if matches!(instruction, PluginInstruction::Exit) {
                     life.mark("proxy exit");
                     break;
@@ -182,11 +184,14 @@ fn check_permission_fifo(reuse: bool) {
         });
         harness.owned().proxy(&to_proxy, proxy);
         harness.load_shared();
-        harness.rendered("ready");
+        observed!(harness, harness.frame("ready"));
         // A ready render can precede startup replay; enqueue replay before client 2's input.
-        load_forwarded.wait_until("startup replay forwarded", default_timeout(), |forwarded| {
-            forwarded.then_some(())
-        });
+        observed!(
+            harness,
+            harness.wait(&load_forwarded, "startup replay forwarded", |forwarded| {
+                forwarded.then_some(())
+            })
+        );
         let other = if reuse {
             ClientId::for_attachment(
                 2,
@@ -207,24 +212,28 @@ fn check_permission_fifo(reuse: bool) {
                 Event::Key(KeyWithModifier::new(BareKey::Char('a'))),
             )]))
             .unwrap();
-        messages.wait_until(
-            "all three requests are queued",
-            default_timeout(),
-            |messages| {
+        observed!(
+            harness,
+            harness.wait(&messages, "all three requests are queued", |messages| {
                 (messages
                     .iter()
                     .filter(|(name, _, _)| name == "queued")
                     .count()
                     == 3)
                     .then_some(())
-            },
+            })
         );
-        let queued = harness
-            .teardown
-            .as_mut()
-            .unwrap()
-            .owner
-            .wait(|r| r.checked.iter().filter(|c| c.origin.at("Accepted")).count() == 3);
+        let end = harness
+            .owned()
+            .deadline
+            .min(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        let owner = &mut harness.teardown.as_mut().unwrap().owner;
+        if !owner.until(end, |r| {
+            r.checked.iter().filter(|c| c.origin.at("Accepted")).count() == 3
+        }) {
+            harness.fail(format!("missing Accepted replies: {:?}", w.snapshot()));
+        }
+        let queued = w.snapshot();
         let keys: Vec<_> = queued
             .events
             .iter()
@@ -301,9 +310,9 @@ fn check_permission_fifo(reuse: bool) {
                 .unwrap();
         }
         let settled = |count| {
-            messages.wait_until(
+            harness.wait(
+                &messages,
                 &format!("answered permission requester {count} completes"),
-                default_timeout(),
                 |messages| {
                     let settled: Vec<_> = messages
                         .iter()
@@ -314,16 +323,19 @@ fn check_permission_fifo(reuse: bool) {
                 },
             )
         };
-        assert_eq!(settled(0), vec![]);
+        assert_eq!(observed!(harness, settled(0)), vec![]);
         assert_eq!(
-            harness.permission_requests(1),
+            observed!(harness, harness.prompts(1)),
             vec![vec![PermissionType::RunCommands]]
         );
         harness.answer_permissions(vec![PermissionType::RunCommands], PermissionStatus::Granted);
-        assert_eq!(settled(1), vec![("parent:granted:2".into(), other)]);
+        assert_eq!(
+            observed!(harness, settled(1)),
+            vec![("parent:granted:2".into(), other)]
+        );
         let partial = w.snapshot();
         assert!(check(&partial, 1, "Head", "slot:0") < check(&partial, 0, "Permission", "slot:0"));
-        let requests = harness.permission_requests(2);
+        let requests = observed!(harness, harness.prompts(2));
         assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[1],
@@ -339,13 +351,13 @@ fn check_permission_fifo(reuse: bool) {
             "denied"
         };
         assert_eq!(
-            settled(2),
+            observed!(harness, settled(2)),
             vec![
                 ("parent:granted:2".into(), other),
                 (format!("first:{status}:2"), other)
             ]
         );
-        let requests = harness.permission_requests(3);
+        let requests = observed!(harness, harness.prompts(3));
         assert_eq!(requests.len(), 3);
         let mut expected = vec![PermissionType::RunCommands];
         if second_status == PermissionStatus::Granted {
@@ -355,7 +367,7 @@ fn check_permission_fifo(reuse: bool) {
         assert_eq!(requests[2], expected);
         harness.answer_permissions(requests[2].clone(), PermissionStatus::Granted);
         assert_eq!(
-            settled(3),
+            observed!(harness, settled(3)),
             vec![
                 ("parent:granted:2".into(), other),
                 (format!("first:{status}:2"), other),
@@ -371,12 +383,15 @@ fn check_permission_fifo(reuse: bool) {
                     Event::CustomMessage("probe".into(), String::new()),
                 )]))
                 .unwrap();
-            messages.wait_until("replacement worker job", default_timeout(), |messages| {
-                messages
-                    .iter()
-                    .any(|(name, _, actor)| name == "observed" && *actor == replacement)
-                    .then_some(())
-            });
+            observed!(
+                harness,
+                harness.wait(&messages, "replacement worker job", |messages| {
+                    messages
+                        .iter()
+                        .any(|(name, _, actor)| name == "observed" && *actor == replacement)
+                        .then_some(())
+                })
+            );
         }
         harness.finish();
         let r = w.snapshot();
@@ -420,10 +435,12 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
     let messages = Watched::new(vec![]);
     let proxy = std::thread::spawn({
         let life = harness.owned().owner.life.clone();
+        let end = harness.owned().owner.deadline;
         let messages = messages.clone();
         let sender = harness.sender.clone();
         move || loop {
-            let (instruction, _) = outgoing.recv_timeout(FAKE_SCREEN_RECV_TIMEOUT).unwrap();
+            assert!(std::time::Instant::now() < end, "proxy drain timeout");
+            let (instruction, _) = outgoing.recv_deadline(end).unwrap();
             if matches!(instruction, PluginInstruction::Exit) {
                 life.mark("proxy exit");
                 break;
@@ -439,15 +456,17 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
     });
     harness.owned().proxy(&to_proxy, proxy);
     let message = |name: &str, payload: &str| {
-        messages.wait_until("the worker's message", default_timeout(), |messages| {
+        harness.wait(&messages, "the worker's message", |messages| {
         messages.iter().find(|instruction| matches!(instruction,
             PluginInstruction::PluginReply(_, _, _, Event::CustomMessage(n, p), _) if n == name && p == payload)).cloned()
     })
     };
+    let witness = harness.witness();
+    witness.watch(&[Cmd::RequestPluginPermissions]);
     harness.load();
-    harness.permission_requests(1);
+    observed!(harness, harness.prompts(1));
     let PluginInstruction::PluginReply(plugin, client, old_generation, _, _) =
-        message("queued", "original")
+        observed!(harness, message("queued", "original"))
     else {
         unreachable!()
     };
@@ -457,10 +476,10 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
     )
     .unwrap();
     harness.reload();
-    let requests = harness.permission_requests(2);
+    let requests = observed!(harness, harness.prompts(2));
     assert_eq!(requests.len(), 2);
     let PluginInstruction::PluginReply(_, _, new_generation, _, _) =
-        message("queued", "replacement")
+        observed!(harness, message("queued", "replacement"))
     else {
         unreachable!()
     };
@@ -478,7 +497,7 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
         .unwrap();
     harness.event(Event::PermissionRequestResult(PermissionStatus::Granted));
     harness.answer_permissions(requests[1].clone(), PermissionStatus::Denied);
-    message("settled", "replacement:denied");
+    observed!(harness, message("settled", "replacement:denied"));
     assert_eq!(
         messages
             .lock()
@@ -493,6 +512,23 @@ fn steel_reload_drops_a_pending_workers_permission_completion() {
         vec!["replacement:denied"]
     );
     harness.finish();
+    let report = witness.snapshot();
+    report.clean();
+    let accepted: Vec<_> = report
+        .checked
+        .iter()
+        .filter(|c| c.origin.at("Accepted"))
+        .collect();
+    assert_eq!(accepted.len(), 2);
+    for (check, parent) in accepted.into_iter().zip([old_generation, new_generation]) {
+        let origin = report.verify(check);
+        assert_eq!(origin.callbacks, ["Job", "Accepted"]);
+        assert_eq!(origin.role, "worker:ask");
+        assert_eq!(origin.site().parent, Some(parent));
+        assert_ne!(origin.site().generation, Some(parent));
+        assert_eq!(origin.site().plugin, plugin);
+        assert_eq!(origin.site().actor, client);
+    }
 }
 
 #[test]
@@ -618,29 +654,29 @@ fn steel_worker_list_clients_replies_are_generation_scoped_and_release_its_fifo(
 (define (render rows columns) (string-append label " " state " parent=" (number->string parent-replies)))
 "#;
     let harness = Harness::new("scm", source, PermissionStatus::Granted);
+    let witness = harness.witness();
+    witness.watch(&[Cmd::ListClients]);
     let request = |index| {
-        harness
-            .log
-            .wait_until("worker ListClients request", default_timeout(), |log| {
-                log.iter()
-                    .filter_map(|instruction| match instruction {
-                        ScreenInstruction::ListClientsToPlugin(plugin, client, generation) => {
-                            Some((*plugin, *client, *generation))
-                        },
-                        _ => None,
-                    })
-                    .nth(index)
-            })
+        harness.wait(&harness.log, "worker ListClients request", |log| {
+            log.iter()
+                .filter_map(|instruction| match instruction {
+                    ScreenInstruction::ListClientsToPlugin(plugin, client, generation) => {
+                        Some((*plugin, *client, *generation))
+                    },
+                    _ => None,
+                })
+                .nth(index)
+        })
     };
     harness.load();
-    let old = request(0);
+    let old = observed!(harness, request(0));
     std::fs::write(
         &harness.path,
         source.replace("\"original\"", "\"replacement\""),
     )
     .unwrap();
     harness.reload();
-    let current = request(1);
+    let current = observed!(harness, request(1));
     assert!(old.2.is_some());
     assert!(current.2.is_some());
     assert_ne!(old.2, current.2);
@@ -656,7 +692,23 @@ fn steel_worker_list_clients_replies_are_generation_scoped_and_release_its_fifo(
             ))
             .unwrap();
     }
-    harness.rendered("replacement starting:done:after parent=0");
+    observed!(
+        harness,
+        harness.frame("replacement starting:done:after parent=0")
+    );
+    harness.finish();
+    let report = witness.snapshot();
+    report.clean();
+    assert_eq!(report.checked.len(), 2);
+    for (check, (plugin, client, generation)) in report.checked.iter().zip([old, current]) {
+        let origin = report.verify(check);
+        assert_eq!(origin.role, "worker:clients");
+        assert!(origin.at("Job"));
+        assert_eq!(origin.site().generation, generation);
+        assert_ne!(origin.site().parent, generation);
+        assert_eq!(origin.site().plugin, plugin);
+        assert_eq!(origin.site().actor, client);
+    }
 }
 
 fn list_clients_metadata() -> yinz_bus::session_layout_metadata::SessionLayoutMetadata {
@@ -1144,18 +1196,23 @@ fn steel_worker_binary_events_preserve_bytes_and_release_the_job_fifo() {
 "#,
         PermissionStatus::Granted,
     );
+    let witness = harness.witness();
+    witness.watch(&[Cmd::ListClients]);
     harness.load();
-    let (plugin, client, generation) = harness.log.wait_until(
-        "worker subscribed before exposing its reply route",
-        default_timeout(),
-        |log| {
-            log.iter().find_map(|instruction| match instruction {
-                ScreenInstruction::ListClientsToPlugin(plugin, client, Some(generation)) => {
-                    Some((*plugin, *client, *generation))
-                },
-                _ => None,
-            })
-        },
+    let (plugin, client, generation) = observed!(
+        harness,
+        harness.wait(
+            &harness.log,
+            "worker subscribed before exposing its reply route",
+            |log| {
+                log.iter().find_map(|instruction| match instruction {
+                    ScreenInstruction::ListClientsToPlugin(plugin, client, Some(generation)) => {
+                        Some((*plugin, *client, *generation))
+                    },
+                    _ => None,
+                })
+            },
+        )
     );
     harness
         .sender
@@ -1171,8 +1228,16 @@ fn steel_worker_binary_events_preserve_bytes_and_release_the_job_fifo() {
             ),
         ))
         .unwrap();
-    harness.rendered("starting decoded fifo");
+    observed!(harness, harness.frame("starting decoded fifo"));
     harness.finish();
+    let report = witness.snapshot();
+    report.clean();
+    let origin = report.one(Cmd::ListClients, "Job");
+    assert_eq!(origin.role, "worker:binary");
+    assert_eq!(origin.site().generation, Some(generation));
+    assert_ne!(origin.site().parent, Some(generation));
+    assert_eq!(origin.site().plugin, plugin);
+    assert_eq!(origin.site().actor, client);
 }
 
 #[test]

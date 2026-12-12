@@ -172,6 +172,39 @@ impl Harness {
             .unwrap();
     }
 
+    pub(super) fn fail(mut self, error: String) -> ! {
+        self.teardown.take().unwrap().fail(error)
+    }
+
+    pub(super) fn wait<T: std::fmt::Debug, R>(
+        &self,
+        log: &Watched<T>,
+        what: &str,
+        predicate: impl Fn(&T) -> Option<R>,
+    ) -> Result<R, String> {
+        log.wait_deadline(self.owned().deadline, predicate, |events| {
+            format!("action timeout waiting for {what}: {events:?}")
+        })
+    }
+
+    pub(super) fn frame(&self, text: &str) -> Result<String, String> {
+        self.log.wait_deadline(
+            self.owned().deadline,
+            |events| {
+                rendered_assets(events)
+                    .into_iter()
+                    .map(|(_, frame)| frame)
+                    .find(|frame| frame.contains(text))
+            },
+            |events| {
+                format!(
+                    "action timeout waiting for {text:?}: {}",
+                    describe_renders(events)
+                )
+            },
+        )
+    }
+
     pub(super) fn rendered(&self, text: &str) -> String {
         render_within(&self.log, text, default_timeout())
     }
@@ -204,17 +237,27 @@ impl Harness {
     pub(super) fn permission_requests(&self, count: usize) -> Vec<Vec<PermissionType>> {
         self.log
             .wait_until("the next permission prompt", default_timeout(), |log| {
-                let requests: Vec<_> = log
-                    .iter()
-                    .filter_map(|instruction| match instruction {
-                        ScreenInstruction::RequestPluginPermissions(_, request) => {
-                            Some(request.permissions.clone())
-                        },
-                        _ => None,
-                    })
-                    .collect();
-                (requests.len() >= count).then_some(requests)
+                Self::requests(log, count)
             })
+    }
+
+    pub(super) fn prompts(&self, count: usize) -> Result<Vec<Vec<PermissionType>>, String> {
+        self.wait(&self.log, &format!("{count} permission prompts"), |log| {
+            Self::requests(log, count)
+        })
+    }
+
+    fn requests(log: &[ScreenInstruction], count: usize) -> Option<Vec<Vec<PermissionType>>> {
+        let requests: Vec<_> = log
+            .iter()
+            .filter_map(|instruction| match instruction {
+                ScreenInstruction::RequestPluginPermissions(_, request) => {
+                    Some(request.permissions.clone())
+                },
+                _ => None,
+            })
+            .collect();
+        (requests.len() >= count).then_some(requests)
     }
 
     pub(super) fn answer_permissions(

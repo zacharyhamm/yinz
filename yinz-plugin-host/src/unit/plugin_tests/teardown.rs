@@ -1,5 +1,4 @@
-//! Owned plugin-thread endpoints. Legacy tests retain their FnOnce and
-//! caller-owned receivers, including their original jobs shutdown convention.
+//! Plugin-thread endpoints owned until collected shutdown.
 use super::*;
 use crossbeam::channel::{SendTimeoutError, Sender};
 use rv::{Event as Fact, Owner};
@@ -15,7 +14,7 @@ use std::{
 // with a real server reader need a bounded KillSession send during collection.
 pub(super) enum Server {
     Observed(Sender<(ServerInstruction, ErrorContext)>),
-    Sink(SenderWithContext<ServerInstruction>),
+    Sink,
 }
 
 pub(super) struct Ends {
@@ -27,27 +26,17 @@ pub(super) struct Ends {
     pub jobs: Option<SenderWithContext<BackgroundJob>>,
     pub thread: JoinHandle<()>,
 }
-impl Ends {
-    pub fn legacy(self) {
-        let _ = self.pty.send(PtyInstruction::Exit);
-        let _ = self.writer.send(PtyWriteInstruction::Exit);
-        let _ = self.screen.send(ScreenInstruction::Exit);
-        let server = match self.server {
-            Server::Observed(raw) => SenderWithContext::new(raw),
-            Server::Sink(sink) => sink,
-        };
-        let _ = server.send(ServerInstruction::KillSession);
-        let _ = self.plugin.send(PluginInstruction::Exit);
-        if let Some(jobs) = self.jobs {
-            let _ = jobs.send(BackgroundJob::Exit);
-        }
-        join_plugin_thread(self.thread);
-    }
-}
 struct Outputs {
+    pty: SenderWithContext<PtyInstruction>,
     plugin: SenderWithContext<PluginInstruction>,
     screen: SenderWithContext<ScreenInstruction>,
     server: Option<Sender<(ServerInstruction, ErrorContext)>>,
+}
+
+pub(super) enum Launch {
+    None,
+    Pending,
+    Executor(std::thread::ThreadId),
 }
 
 #[must_use]
@@ -55,7 +44,10 @@ pub(super) struct Teardown {
     pub owner: Owner,
     outputs: Option<Outputs>,
     id: std::thread::ThreadId,
-    pty: SenderWithContext<PtyInstruction>,
+    pub real_pty: bool,
+    pub migration: Option<(Sender<()>, Receiver<()>)>,
+    pub deadline: Instant,
+    pub launch: Launch,
     writer: SenderWithContext<PtyWriteInstruction>,
     early: AtomicBool,
     jobs: Option<SenderWithContext<BackgroundJob>>,
@@ -71,16 +63,21 @@ impl Teardown {
         let id = ends.thread.thread().id();
         owner.life.handle("plugin", ends.thread);
         Self {
+            deadline: Instant::now() + default_timeout(),
+            real_pty: false,
+            migration: None,
+            launch: Launch::None,
             owner,
             outputs: Some(Outputs {
                 plugin: ends.plugin,
+                pty: ends.pty,
                 screen: ends.screen,
                 server: match ends.server {
                     Server::Observed(raw) => Some(raw),
-                    Server::Sink(_) => None,
+                    Server::Sink => None,
                 },
             }),
-            pty: ends.pty,
+
             writer: ends.writer,
             id,
             jobs_required: ends.jobs.is_some(),
@@ -106,6 +103,9 @@ impl Teardown {
     pub fn proxy(&self, sender: &SenderWithContext<PluginInstruction>, h: JoinHandle<()>) {
         *self.proxy.lock().unwrap() = Some(sender.clone());
         self.observe("proxy", h)
+    }
+    pub fn pty_sender(&self) -> SenderWithContext<PtyInstruction> {
+        self.outputs.as_ref().unwrap().pty.clone()
     }
     pub fn server(&self) -> Sender<(ServerInstruction, ErrorContext)> {
         self.outputs
@@ -147,12 +147,12 @@ impl Drop for Teardown {
             self.owner.error("missing shutdown endpoints");
             return;
         };
-        // Unused PTY channels are drained by test sinks.
-        self.owner.fact(Fact::Send(
-            self.id,
-            "dummy pty",
-            self.pty.send_required(PtyInstruction::Exit).is_ok(),
-        ));
+        let sent = outputs.pty.send_required(PtyInstruction::Exit).is_ok();
+        let role = if self.real_pty { "pty" } else { "dummy pty" };
+        self.owner.fact(Fact::Send(self.id, role, sent));
+        if self.real_pty && !sent {
+            self.owner.error("pty disconnected");
+        }
         self.owner.fact(Fact::Send(
             self.id,
             "dummy writer",
@@ -205,7 +205,31 @@ impl Drop for Teardown {
                 self.owner.error(format!("missing {step}"))
             }
         }
+        // A nullable launch still has a waiting executor. Keep the owner's
+        // producer until the originating native thread has actually returned.
+        match self.launch {
+            Launch::Executor(slot) => {
+                if !self.owner.until(self.owner.by(6), |r| {
+                    r.joined(slot) == Some(true)
+                        && ["shutdown", "receiver dropped", "departed"]
+                            .iter()
+                            .all(|m| r.marked(slot, m))
+                        && r.events
+                            .iter()
+                            .any(|e| matches!(e, Fact::Send(t, "shutdown", true) if *t == slot))
+                }) {
+                    self.owner
+                        .error(format!("incomplete launch executor {slot:?} before drain"));
+                }
+            },
+            Launch::Pending => self.owner.error("missing launch executor"),
+            Launch::None => {},
+        }
         self.owner.drain();
+        // ResumeAfterUpdate keeps a clone of the entire bus for its 60 s
+        // readiness timer. After cleanup and drain it can only send to plugin.
+        // Disconnect the stop channel so both readers drain their queues.
+        self.migration.take();
         exit_jobs(&self.owner, id, self.jobs.take());
         let joined = |r: &rv::Report, role: &str| {
             r.events
@@ -238,14 +262,15 @@ impl Drop for Teardown {
                 self.owner.error("missing jobs observer");
                 return;
             };
-            if self
+            if !self
                 .owner
                 .snapshot()
                 .events
                 .iter()
                 .any(|e| matches!(e,Fact::Spawn(_,s,_) if s=="jobs"))
-                && self.owner.until(self.owner.by(10), |r| joined(r, "jobs"))
             {
+                self.owner.error("missing jobs observer");
+            } else if self.owner.until(self.owner.by(10), |r| joined(r, "jobs")) {
                 let log = log.lock();
                 if !matches!(log.last(), Some(BackgroundJob::Exit))
                     || log
@@ -259,7 +284,7 @@ impl Drop for Teardown {
                     self.owner.mark("terminal jobs Exit")
                 }
             } else {
-                self.owner.error("missing jobs observer")
+                self.owner.error("jobs observer join timeout")
             }
         }
         // Owner drops next and reports only after collecting all remaining joins.
