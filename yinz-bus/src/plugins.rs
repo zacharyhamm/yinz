@@ -118,26 +118,7 @@ pub enum PluginInstruction {
         tab_id: TabId,
         size: Size,
     },
-    Load(
-        Option<bool>,   // should float
-        bool,           // should be opened in place
-        bool,           // close_replaced_pane
-        Option<String>, // pane title
-        RunPluginOrAlias,
-        Option<TabId>,  // tab index
-        Option<PaneId>, // pane id to replace if this is to be opened "in-place"
-        ClientId,
-        Size,
-        Option<PathBuf>,  // cwd
-        Option<PluginId>, // the focused plugin id if relevant
-        bool,             // skip cache
-        Option<bool>,     // should focus plugin
-        Option<FloatingPaneCoordinates>,
-        Option<NotificationEnd>, // completion signal
-        // the overlay placement the launcher stated outright, rather than the one derived from
-        // the plugin's own `overlay`/`modal` configuration
-        Option<OverlayPlacement>,
-    ),
+    Load(Box<LoadPluginRequest>),
     LoadBackgroundPlugin(RunPluginOrAlias, ClientId),
     /// Load a plugin into a pane slot the screen already holds for it, such as a multipane
     /// child. The plugin opens in place of `slot`, which is closed when it takes the pane.
@@ -472,6 +453,33 @@ pub enum PluginInstruction {
         context: BTreeMap<String, String>,
     },
     Exit,
+}
+
+/// The payload of [`PluginInstruction::Load`].
+#[derive(Clone, Debug)]
+pub struct LoadPluginRequest {
+    pub should_float: Option<bool>,
+    /// Whether the plugin is opened in place of another pane.
+    pub should_be_open_in_place: bool,
+    pub close_replaced_pane: bool,
+    pub pane_title: Option<String>,
+    pub run_plugin_or_alias: RunPluginOrAlias,
+    pub tab_id: Option<TabId>,
+    /// The pane to replace if the plugin is opened in place.
+    pub pane_id_to_replace: Option<PaneId>,
+    pub client_id: ClientId,
+    pub size: Size,
+    pub cwd: Option<PathBuf>,
+    /// The focused plugin's id, if relevant.
+    pub focused_plugin_id: Option<PluginId>,
+    pub skip_cache: bool,
+    pub should_focus_plugin: Option<bool>,
+    pub floating_pane_coordinates: Option<FloatingPaneCoordinates>,
+    /// The completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+    /// The overlay placement the launcher stated outright, rather than the one derived from the
+    /// plugin's own `overlay`/`modal` configuration.
+    pub overlay_placement: Option<OverlayPlacement>,
 }
 
 impl PluginInstruction {

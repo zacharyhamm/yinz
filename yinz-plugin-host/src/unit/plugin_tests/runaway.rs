@@ -110,24 +110,24 @@ impl RunawayHarness {
         );
 
         let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-        let _ = plugin_thread_sender.send(PluginInstruction::Load(
-            Some(false),
-            false,
-            false,
-            Some("runaway".to_owned()),
-            run_plugin,
-            Some(TabId::new(1)),
-            None,
+        let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+            should_float: Some(false),
+            should_be_open_in_place: false,
+            close_replaced_pane: false,
+            pane_title: Some("runaway".to_owned()),
+            run_plugin_or_alias: run_plugin,
+            tab_id: Some(TabId::new(1)),
+            pane_id_to_replace: None,
             client_id,
             size,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            None,
-        ));
+            cwd: None,
+            focused_plugin_id: None,
+            skip_cache: false,
+            should_focus_plugin: None,
+            floating_pane_coordinates: None,
+            completion_tx: None,
+            overlay_placement: None,
+        })));
         Self {
             plugin_thread_sender,
             log,

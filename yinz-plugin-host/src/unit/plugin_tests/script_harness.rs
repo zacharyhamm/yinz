@@ -23,24 +23,24 @@ pub(super) fn run_plugin(path: &std::path::Path) -> RunPluginOrAlias {
 
 pub(super) fn load(sender: &SenderWithContext<PluginInstruction>, plugin: RunPluginOrAlias) {
     sender
-        .send(PluginInstruction::Load(
-            Some(false),
-            false,
-            false,
-            Some("deno acceptance".into()),
-            plugin,
-            Some(TabId::new(1)),
-            None,
-            CLIENT,
-            SIZE,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            None,
-        ))
+        .send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+            should_float: Some(false),
+            should_be_open_in_place: false,
+            close_replaced_pane: false,
+            pane_title: Some("deno acceptance".into()),
+            run_plugin_or_alias: plugin,
+            tab_id: Some(TabId::new(1)),
+            pane_id_to_replace: None,
+            client_id: CLIENT,
+            size: SIZE,
+            cwd: None,
+            focused_plugin_id: None,
+            skip_cache: false,
+            should_focus_plugin: None,
+            floating_pane_coordinates: None,
+            completion_tx: None,
+            overlay_placement: None,
+        })))
         .unwrap();
 }
 

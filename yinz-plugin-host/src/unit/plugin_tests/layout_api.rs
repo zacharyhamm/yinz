@@ -37,24 +37,24 @@ pub fn generate_random_name_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -130,24 +130,24 @@ pub fn dump_layout_success_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -225,24 +225,24 @@ pub fn data_store_plugin_commands() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -317,24 +317,24 @@ pub fn dump_layout_not_found_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -410,24 +410,24 @@ pub fn get_layout_dir_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -503,24 +503,24 @@ pub fn get_focused_pane_info_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -590,24 +590,24 @@ pub fn dump_session_layout_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -682,24 +682,24 @@ pub fn dump_session_layout_for_tab_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -774,24 +774,24 @@ pub fn parse_layout_success_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -867,24 +867,24 @@ pub fn parse_layout_error_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -960,24 +960,24 @@ pub fn save_layout_success_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1053,24 +1053,24 @@ pub fn save_layout_already_exists_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1159,24 +1159,24 @@ pub fn save_layout_with_overwrite_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1252,24 +1252,24 @@ pub fn save_layout_invalid_kdl_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1345,24 +1345,24 @@ pub fn rename_layout_success_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1451,24 +1451,24 @@ pub fn rename_layout_not_found_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1549,24 +1549,24 @@ pub fn delete_layout_success_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1672,24 +1672,24 @@ pub fn delete_layout_not_found_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1765,24 +1765,24 @@ pub fn save_layout_path_traversal_blocked_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1866,24 +1866,24 @@ pub fn edit_layout_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -1971,24 +1971,24 @@ pub fn override_layout_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -2063,27 +2063,27 @@ pub fn layout_writes_need_the_permissions_a_layout_file_can_use() {
     });
     let client_id = ClientId::new(1);
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false, // close_replaced_pane
-        Some("layout_files_fixture".to_owned()),
-        run_plugin,
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("layout_files_fixture".to_owned()),
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
-        Size {
+        size: Size {
             cols: 200,
             rows: 20,
         },
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     let frame = wait_for_render_containing(&received_screen_instructions, "layout dir: ");
     let layout_dir = PathBuf::from(rendered_after(&frame, "layout dir: "));

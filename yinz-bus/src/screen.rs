@@ -118,17 +118,7 @@ pub enum ScreenInstruction {
     Render,
     RenderToClients,
     RenderWriterReady,
-    NewPane(
-        PaneId,
-        Option<InitialTitle>,
-        HoldForCommand,
-        Option<Run>, // invoked with
-        NewPanePlacement,
-        bool, // start suppressed
-        ClientTabIndexOrPaneId,
-        Option<NotificationEnd>, // completion signal
-        bool,                    // set_blocking
-    ),
+    NewPane(Box<NewPaneRequest>),
     OpenInPlaceEditor(PaneId, ClientTabIndexOrPaneId),
     /// Scroll a pane. `ScrollUpAt` and `ScrollDownAt` address a point instead.
     Scroll {
@@ -277,15 +267,7 @@ pub enum ScreenInstruction {
     MoveFocusRight(ClientId, Option<NotificationEnd>),
     MoveFocusRightOrNextTab(ClientId, Option<NotificationEnd>),
     Exit,
-    DumpScreen(
-        Option<String>,
-        ClientId,
-        bool,
-        Option<PaneId>,
-        Option<NotificationEnd>,
-        Option<ClientId>, // cli_client_id - used to send output to the CLI client's STDOUT
-        bool,             // ansi - preserve ANSI styling in the dump output
-    ),
+    DumpScreen(Box<DumpScreenRequest>),
     DumpLayout(Option<PathBuf>, ClientId, Option<NotificationEnd>), // PathBuf is the default configured
     // shell
     SaveSession(ClientId, Option<NotificationEnd>),
@@ -419,42 +401,14 @@ pub enum ScreenInstruction {
         focused: TabPosition,
         client_id: ClientId,
     },
-    NewTab(
-        Option<PathBuf>,
-        Option<TerminalAction>,
-        Option<TiledPaneLayout>,
-        Vec<FloatingPaneLayout>,
-        Option<String>,
-        // `None` falls back to `Screen::default_layout`'s swap layouts.
-        (
-            Option<Vec<SwapTiledLayout>>,
-            Option<Vec<SwapFloatingLayout>>,
-        ),
-        Option<Vec<CommandOrPlugin>>, // initial_panes
-        bool,                         // block_on_first_terminal
-        bool,                         // should_change_focus_to_new_tab
-        ClientId,
-        Option<NotificationEnd>, // completion signal
-    ),
+    NewTab(Box<NewTabRequest>),
     /// Ask Screen for the content geometry of a reserved launch.
     ConfirmTerminalPlacement(TerminalId, u64),
     /// Apply layout to tab with given stable ID.
     ///
     /// The tab ID parameter (TabId) is a stable identifier (not position) from the
     /// NewTab → ApplyLayout async flow that passes IDs between threads.
-    ApplyLayout(
-        TiledPaneLayout,
-        Vec<FloatingPaneLayout>,
-        Vec<(TerminalId, HoldForCommand)>, // new pane pids
-        Vec<(TerminalId, HoldForCommand)>, // new floating pane pids
-        Vec<(TerminalId, RunCommand, Option<AgentInfo>)>, // all adopted terminals, including those without agents
-        crate::plugins::LayoutPlugins,
-        TabId, // tab_id - stable identifier from NewTab instruction
-        bool,  // should change focus to new tab
-        ClientId,
-        Option<NotificationEnd>,               // regular completion signal
-        Option<(TerminalId, NotificationEnd)>, // blocking_terminal (terminal_id, completion_tx)
-    ),
+    ApplyLayout(Box<ApplyLayoutRequest>),
     LayoutSpawnFailed(TabId, Option<crate::route::AgentTabPlacement>),
     SwitchTabNext(ClientId, Option<NotificationEnd>),
     SwitchTabPrev(ClientId, Option<NotificationEnd>),
@@ -594,88 +548,19 @@ pub enum ScreenInstruction {
         pane_id: TerminalId,
         notifications: Vec<PendingNotification>,
     },
-    OverrideLayout(
-        Option<PathBuf>,        // cwd (applies to all tabs)
-        Option<TerminalAction>, // default_shell (applies to all tabs)
-        Vec<TabLayoutInfo>,     // layouts for each tab to override
-        bool,                   // retain_existing_terminal_panes
-        bool,                   // retain_existing_plugin_panes
-        bool,                   // apply_only_to_focused_tab
-        ClientId,
-        Option<NotificationEnd>,
-    ),
-    OverrideLayoutComplete(
-        Vec<TabOverrideResult>, // results for each tab
-        Vec<TabId>,             // tabs whose terminals could not be spawned
-        OverrideTabCleanup,
-        bool, // retain_existing_terminal_panes
-        bool, // retain_existing_plugin_panes
-        ClientId,
-        Option<NotificationEnd>,
-    ),
+    OverrideLayout(Box<OverrideLayoutRequest>),
+    OverrideLayoutComplete(Box<OverrideLayoutCompleteRequest>),
     QueryTabNames(ClientId, Option<NotificationEnd>),
-    NewTiledPluginPane(
-        RunPluginOrAlias,
-        Option<String>,
-        bool,
-        Option<PathBuf>,
-        ClientId,
-        Option<NotificationEnd>,
-        Option<TabId>, // tab_id
-        bool,
-    ), // Option<String> is
-    // optional pane title, bool is skip cache, Option<PathBuf> is an optional cwd
-    NewFloatingPluginPane(
-        RunPluginOrAlias,
-        Option<String>,
-        bool,
-        Option<PathBuf>,
-        // floating or overlay, carried whole so a modal's kind survives the trip
-        NewPanePlacement,
-        ClientId,
-        Option<NotificationEnd>,
-        Option<TabId>, // tab_id
-        bool,
-    ), // Option<String> is an
-    // optional pane title, bool
-    // is skip cache, Option<PathBuf> is an optional cwd
-    NewInPlacePluginPane(
-        RunPluginOrAlias,
-        Option<String>,
-        PaneId,
-        bool,
-        bool,
-        ClientId,
-        Option<NotificationEnd>,
-        Option<TabId>, // tab_id
-        bool,
-    ), // Option<String> is an
-    // optional pane title, first bool is skip cache, second bool is close_replaced_pane
+    NewTiledPluginPane(Box<NewTiledPluginPaneRequest>),
+    NewFloatingPluginPane(Box<NewFloatingPluginPaneRequest>),
+    NewInPlacePluginPane(Box<NewInPlacePluginPaneRequest>),
     StartOrReloadPluginPane(
         RunPluginOrAlias,
         Option<String>,
         ClientId,
         Option<NotificationEnd>,
     ),
-    AddPlugin(
-        Option<bool>, // should_float
-        bool,         // should be opened in place
-        ReplacedPane, // what becomes of the pane it is opened in place of
-        RunPluginOrAlias,
-        Option<String>, // pane title
-        Option<TabId>,  // tab index
-        PluginId,       // plugin id
-        Option<PaneId>,
-        Option<PathBuf>, // cwd
-        bool,            // start suppressed
-        Option<FloatingPaneCoordinates>,
-        Option<bool>, // should focus plugin
-        Option<ClientId>,
-        Option<NotificationEnd>, // completion signal
-        // the overlay placement the launcher stated outright, rather than the one derived from
-        // the plugin's own `overlay`/`modal` configuration
-        Option<OverlayPlacement>,
-    ),
+    AddPlugin(Box<AddPluginRequest>),
     /// The plugin runs without a pane: it declares none. Any pane record for it is removed
     /// without unloading it.
     PluginPaneless {
@@ -721,33 +606,8 @@ pub enum ScreenInstruction {
     StartPluginLoadingAnimation(PluginId),
     StopPluginLoadingAnimation(PluginId), // u32 - plugin id
     RequestStateUpdateForPlugins,
-    LaunchOrFocusPlugin(
-        RunPluginOrAlias,
-        bool,
-        bool,
-        bool,
-        bool,
-        Option<PaneId>,
-        bool,
-        ClientId,
-        Option<NotificationEnd>,
-        Option<TabId>, // tab_id
-    ), // bools are: should_float, move_to_focused_tab, should_open_in_place, close_replaced_pane, Option<PaneId> is the pane id to replace, bool following it is skip_cache
-    LaunchPlugin(
-        RunPluginOrAlias,
-        bool,
-        bool,
-        bool,
-        Option<PaneId>,
-        bool,
-        Option<PathBuf>,
-        ClientId,
-        Option<NotificationEnd>,
-        Option<TabId>, // tab_id
-        bool,
-        // stated by the launcher rather than derived from the plugin's own configuration
-        Option<OverlayPlacement>,
-    ), // bools are: should_float, should_open_in_place, close_replaced_pane, Option<PaneId> is the pane id to replace, Option<PathBuf> is an optional cwd, bool after is skip_cache
+    LaunchOrFocusPlugin(Box<LaunchOrFocusPluginRequest>),
+    LaunchPlugin(Box<LaunchPluginRequest>),
     SuppressPane(PaneId, ClientId),
     UnsuppressPane(PaneId, bool), // bool -> should float if hidden
     UnsuppressOrExpandPane(PaneId, bool), // bool -> should float if hidden
@@ -853,15 +713,7 @@ pub enum ScreenInstruction {
         BTreeMap<SessionName, SessionInfo>, // String is the session name
         BTreeMap<SessionName, Duration>,    // resurrectable sessions - <name, created>
     ),
-    ReplacePane(
-        PaneId,
-        HoldForCommand,
-        Option<InitialTitle>,
-        Option<Run>,
-        ReplacedPane,
-        ClientTabIndexOrPaneId,
-        Option<NotificationEnd>, // completion signal
-    ),
+    ReplacePane(Box<ReplacePaneRequest>),
     /// A plugin asked to open another plugin in place of `pane_id`, which lends it its slot.
     /// The screen refuses a target that holds no slot before anything is loaded, and hands
     /// the rest to the plugin thread, which refuses an instance that already exists.
@@ -1193,6 +1045,230 @@ pub enum ScreenInstruction {
     FocusHostSession(ClientId, Option<NotificationEnd>),
     FocusGuestSession(ClientId, Option<NotificationEnd>),
     ToggleHostFullscreen(ClientId, Option<NotificationEnd>),
+}
+
+/// The payload of [`ScreenInstruction::ApplyLayout`].
+#[derive(Debug, Clone)]
+pub struct ApplyLayoutRequest {
+    pub layout: TiledPaneLayout,
+    pub floating_panes_layout: Vec<FloatingPaneLayout>,
+    /// The terminals spawned for the new tiled panes.
+    pub new_pane_pids: Vec<(TerminalId, HoldForCommand)>,
+    /// The terminals spawned for the new floating panes.
+    pub new_floating_pane_pids: Vec<(TerminalId, HoldForCommand)>,
+    /// All adopted terminals, including those without agents.
+    pub adopted_terminals: Vec<(TerminalId, RunCommand, Option<AgentInfo>)>,
+    pub new_plugin_ids: crate::plugins::LayoutPlugins,
+    /// The stable identifier from the `NewTab` instruction.
+    pub tab_id: TabId,
+    pub should_change_focus_to_new_tab: bool,
+    pub client_id: ClientId,
+    /// The regular completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+    /// The terminal the layout blocks on, with its completion.
+    pub blocking_terminal: Option<(TerminalId, NotificationEnd)>,
+}
+
+/// The payload of [`ScreenInstruction::AddPlugin`].
+#[derive(Debug, Clone)]
+pub struct AddPluginRequest {
+    pub should_float: Option<bool>,
+    /// Whether the plugin is opened in place of another pane.
+    pub should_be_in_place: bool,
+    /// What becomes of the pane it is opened in place of.
+    pub replaced: ReplacedPane,
+    pub run_plugin_or_alias: RunPluginOrAlias,
+    pub pane_title: Option<String>,
+    pub tab_id: Option<TabId>,
+    pub plugin_id: PluginId,
+    pub pane_id_to_replace: Option<PaneId>,
+    pub cwd: Option<PathBuf>,
+    pub start_suppressed: bool,
+    pub floating_pane_coordinates: Option<FloatingPaneCoordinates>,
+    pub should_focus_plugin: Option<bool>,
+    pub client_id: Option<ClientId>,
+    /// The completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+    /// The overlay placement the launcher stated outright, rather than the one derived from the
+    /// plugin's own `overlay`/`modal` configuration.
+    pub stated_overlay_placement: Option<OverlayPlacement>,
+}
+
+/// The payload of [`ScreenInstruction::NewTab`].
+#[derive(Debug, Clone)]
+pub struct NewTabRequest {
+    pub cwd: Option<PathBuf>,
+    pub default_shell: Option<TerminalAction>,
+    pub layout: Option<TiledPaneLayout>,
+    pub floating_panes_layout: Vec<FloatingPaneLayout>,
+    pub tab_name: Option<String>,
+    /// The tab's tiled and floating swap layouts. `None` falls back to
+    /// `Screen::default_layout`'s swap layouts.
+    pub swap_layouts: (
+        Option<Vec<SwapTiledLayout>>,
+        Option<Vec<SwapFloatingLayout>>,
+    ),
+    pub initial_panes: Option<Vec<CommandOrPlugin>>,
+    pub block_on_first_terminal: bool,
+    pub should_change_focus_to_new_tab: bool,
+    pub client_id: ClientId,
+    /// The completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+}
+
+/// The payload of [`ScreenInstruction::NewPane`].
+#[derive(Debug, Clone)]
+pub struct NewPaneRequest {
+    pub pane_id: PaneId,
+    pub initial_pane_title: Option<InitialTitle>,
+    pub hold_for_command: HoldForCommand,
+    /// What the pane was invoked with.
+    pub invoked_with: Option<Run>,
+    pub new_pane_placement: NewPanePlacement,
+    pub start_suppressed: bool,
+    pub client_or_tab_index: ClientTabIndexOrPaneId,
+    /// The completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+    pub set_blocking: bool,
+}
+
+/// The payload of [`ScreenInstruction::LaunchPlugin`].
+#[derive(Debug, Clone)]
+pub struct LaunchPluginRequest {
+    pub run_plugin: RunPluginOrAlias,
+    pub should_float: bool,
+    pub should_open_in_place: bool,
+    pub close_replaced_pane: bool,
+    /// The pane to replace when the plugin opens in place.
+    pub pane_id_to_replace: Option<PaneId>,
+    pub skip_cache: bool,
+    pub cwd: Option<PathBuf>,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+    pub explicit_tab_id: Option<TabId>,
+    pub no_focus: bool,
+    /// Stated by the launcher rather than derived from the plugin's own configuration.
+    pub overlay_placement: Option<OverlayPlacement>,
+}
+
+/// The payload of [`ScreenInstruction::LaunchOrFocusPlugin`].
+#[derive(Debug, Clone)]
+pub struct LaunchOrFocusPluginRequest {
+    pub run_plugin: RunPluginOrAlias,
+    pub should_float: bool,
+    pub move_to_focused_tab: bool,
+    pub should_open_in_place: bool,
+    pub close_replaced_pane: bool,
+    /// The pane to replace when the plugin opens in place.
+    pub pane_id_to_replace: Option<PaneId>,
+    pub skip_cache: bool,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+    pub explicit_tab_id: Option<TabId>,
+}
+
+/// The payload of [`ScreenInstruction::NewTiledPluginPane`].
+#[derive(Debug, Clone)]
+pub struct NewTiledPluginPaneRequest {
+    pub run_plugin: RunPluginOrAlias,
+    /// An optional pane title.
+    pub pane_title: Option<String>,
+    pub skip_cache: bool,
+    /// An optional cwd.
+    pub cwd: Option<PathBuf>,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+    pub explicit_tab_id: Option<TabId>,
+    pub no_focus: bool,
+}
+
+/// The payload of [`ScreenInstruction::NewFloatingPluginPane`].
+#[derive(Debug, Clone)]
+pub struct NewFloatingPluginPaneRequest {
+    pub run_plugin: RunPluginOrAlias,
+    /// An optional pane title.
+    pub pane_title: Option<String>,
+    pub skip_cache: bool,
+    /// An optional cwd.
+    pub cwd: Option<PathBuf>,
+    /// Floating or overlay, carried whole so a modal's kind survives the trip.
+    pub placement: NewPanePlacement,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+    pub explicit_tab_id: Option<TabId>,
+    pub no_focus: bool,
+}
+
+/// The payload of [`ScreenInstruction::NewInPlacePluginPane`].
+#[derive(Debug, Clone)]
+pub struct NewInPlacePluginPaneRequest {
+    pub run_plugin: RunPluginOrAlias,
+    /// An optional pane title.
+    pub pane_title: Option<String>,
+    pub pane_id_to_replace: PaneId,
+    pub skip_cache: bool,
+    pub close_replaced_pane: bool,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+    pub explicit_tab_id: Option<TabId>,
+    pub no_focus: bool,
+}
+
+/// The payload of [`ScreenInstruction::ReplacePane`].
+#[derive(Debug, Clone)]
+pub struct ReplacePaneRequest {
+    pub new_pane_id: PaneId,
+    pub hold_for_command: HoldForCommand,
+    pub pane_title: Option<InitialTitle>,
+    pub invoked_with: Option<Run>,
+    pub replaced: ReplacedPane,
+    pub client_id_tab_index_or_pane_id: ClientTabIndexOrPaneId,
+    /// The completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+}
+
+/// The payload of [`ScreenInstruction::OverrideLayout`].
+#[derive(Debug, Clone)]
+pub struct OverrideLayoutRequest {
+    /// The cwd, which applies to all tabs.
+    pub cwd: Option<PathBuf>,
+    /// The default shell, which applies to all tabs.
+    pub default_shell: Option<TerminalAction>,
+    /// The layouts for each tab to override.
+    pub tab_layouts: Vec<TabLayoutInfo>,
+    pub retain_existing_terminal_panes: bool,
+    pub retain_existing_plugin_panes: bool,
+    pub apply_only_to_focused_tab: bool,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+}
+
+/// The payload of [`ScreenInstruction::OverrideLayoutComplete`].
+#[derive(Debug, Clone)]
+pub struct OverrideLayoutCompleteRequest {
+    /// The results for each tab.
+    pub tab_results: Vec<TabOverrideResult>,
+    /// The tabs whose terminals could not be spawned.
+    pub failed_tabs: Vec<TabId>,
+    pub tab_cleanup: OverrideTabCleanup,
+    pub retain_existing_terminal_panes: bool,
+    pub retain_existing_plugin_panes: bool,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+}
+
+/// The payload of [`ScreenInstruction::DumpScreen`].
+#[derive(Debug, Clone)]
+pub struct DumpScreenRequest {
+    pub file: Option<String>,
+    pub client_id: ClientId,
+    pub full: bool,
+    pub pane_id: Option<PaneId>,
+    pub completion_tx: Option<NotificationEnd>,
+    /// The CLI client whose STDOUT receives the output.
+    pub cli_client_id: Option<ClientId>,
+    /// Whether the dump preserves ANSI styling.
+    pub ansi: bool,
 }
 
 pub type InitialTitle = String;

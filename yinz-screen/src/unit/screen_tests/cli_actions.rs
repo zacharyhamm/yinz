@@ -2587,18 +2587,20 @@ fn launch_or_focus_plugin_rejects_non_selectable_panes_without_exiting() {
         let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
         mock_screen
             .to_screen
-            .send(ScreenInstruction::LaunchOrFocusPlugin(
-                run_plugin.clone(),
-                false,
-                true,
-                false,
-                false,
-                None,
-                false,
-                mock_screen.main_client_id,
-                Some(crate::route::NotificationEnd::new(completion_tx)),
-                None,
-            ))
+            .send(ScreenInstruction::LaunchOrFocusPlugin(Box::new(
+                LaunchOrFocusPluginRequest {
+                    run_plugin: run_plugin.clone(),
+                    should_float: false,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    pane_id_to_replace: None,
+                    skip_cache: false,
+                    client_id: mock_screen.main_client_id,
+                    completion_tx: Some(crate::route::NotificationEnd::new(completion_tx)),
+                    explicit_tab_id: None,
+                },
+            )))
             .unwrap();
         let (info_tx, info_rx) = crossbeam::channel::bounded(1);
         mock_screen

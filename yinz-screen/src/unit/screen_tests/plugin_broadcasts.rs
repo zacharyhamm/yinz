@@ -72,21 +72,21 @@ fn queued_plugin_output_follows_the_retained_source_through_disconnects() {
             _ => {},
         }
         send(ScreenInstruction::AddWatcherClient(watcher, size));
-        send(ScreenInstruction::NewPane(
-            PaneId::Plugin(PLUGIN_2),
-            None,
-            None,
-            None,
-            NewPanePlacement::InPlace {
+        send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+            pane_id: PaneId::Plugin(PLUGIN_2),
+            initial_pane_title: None,
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement: NewPanePlacement::InPlace {
                 pane_id_to_replace: Some(PaneId::Terminal(TerminalId::new(0))),
                 close_replaced_pane: true,
                 borderless: Some(false),
             },
-            false,
-            ClientTabIndexOrPaneId::TabIndex(TabId::new(0)),
-            None,
-            false,
-        ));
+            start_suppressed: false,
+            client_or_tab_index: ClientTabIndexOrPaneId::TabIndex(TabId::new(0)),
+            completion_tx: None,
+            set_blocking: false,
+        })));
         // Creation requeues pending events. The reply guarantees they are in the queue
         // before the rename, so its visible title marks a frame after their replay.
         let (tx, rx) = crossbeam::channel::bounded(1);

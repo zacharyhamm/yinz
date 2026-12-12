@@ -1,7 +1,7 @@
 //! Resolving plugin launch destinations and scheduling creation on the PTY thread.
 
 use crate::panes::PaneId;
-use crate::pty::PtyInstruction;
+use crate::pty::{FillPluginCwdRequest, PtyInstruction};
 use crate::route::NotificationEnd;
 use crate::screen::Screen;
 use crate::ClientId;
@@ -51,23 +51,25 @@ pub(super) fn new_tiled_plugin_pane(
         .core
         .bus
         .senders
-        .send_to_pty(PtyInstruction::FillPluginCwd(
-            should_float,
-            should_be_opened_in_place,
-            false, // close_replaced_pane
-            pane_title,
-            run_plugin,
-            tab_index,
-            None,
-            client_id,
-            size,
-            skip_cache,
-            cwd,
-            should_focus_plugin,
-            None,
-            completion_tx,
-            None,
-        ))
+        .send_to_pty(PtyInstruction::FillPluginCwd(Box::new(
+            FillPluginCwdRequest {
+                should_float,
+                should_be_open_in_place: should_be_opened_in_place,
+                close_replaced_pane: false,
+                pane_title,
+                run: run_plugin,
+                tab_id: tab_index,
+                pane_id_to_replace: None,
+                client_id,
+                size,
+                skip_cache,
+                cwd,
+                should_focus_plugin,
+                floating_pane_coordinates: None,
+                completion_tx,
+                overlay_placement: None,
+            },
+        )))
         .context("failed to schedule tiled plugin pane")?;
     Ok(())
 }
@@ -101,23 +103,25 @@ pub(super) fn new_in_place_plugin_pane(
         .core
         .bus
         .senders
-        .send_to_pty(PtyInstruction::FillPluginCwd(
-            should_float,
-            should_be_in_place,
-            close_replaced_pane,
-            pane_title,
-            run_plugin,
-            tab_index,
-            Some(pane_id_to_replace),
-            client_id,
-            size,
-            skip_cache,
-            None,
-            should_focus_plugin,
-            None,
-            completion_tx,
-            None,
-        ))
+        .send_to_pty(PtyInstruction::FillPluginCwd(Box::new(
+            FillPluginCwdRequest {
+                should_float,
+                should_be_open_in_place: should_be_in_place,
+                close_replaced_pane,
+                pane_title,
+                run: run_plugin,
+                tab_id: tab_index,
+                pane_id_to_replace: Some(pane_id_to_replace),
+                client_id,
+                size,
+                skip_cache,
+                cwd: None,
+                should_focus_plugin,
+                floating_pane_coordinates: None,
+                completion_tx,
+                overlay_placement: None,
+            },
+        )))
         .context("failed to schedule in-place plugin pane")?;
     Ok(())
 }

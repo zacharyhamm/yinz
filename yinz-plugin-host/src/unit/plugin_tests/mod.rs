@@ -34,8 +34,11 @@ use {
 
 use crate::PluginInstruction;
 use yinz_bus::background_jobs::BackgroundJob;
+use yinz_bus::plugins::LoadPluginRequest;
 use yinz_bus::pty::PtyInstruction;
+use yinz_bus::pty::PtyNewTabRequest;
 use yinz_bus::pty_writer::PtyWriteInstruction;
+use yinz_bus::screen::{AddPluginRequest, NewFloatingPluginPaneRequest};
 use yinz_config::permission::PermissionCache;
 use yinz_runtime::channels::{self, ChannelWithContext, Receiver};
 use yinz_types::input::plugins::PluginAliases;

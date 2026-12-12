@@ -36,34 +36,36 @@ fn two_client_screen() -> (
         .send(ScreenInstruction::AddClient(SECOND, size, None, None))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(TiledPaneLayout::default()),
-            vec![],
-            None,
-            (Some(vec![]), Some(vec![])),
-            None,
-            false,
-            true,
-            SECOND,
-            None,
-        ))
+        .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id: SECOND,
+            completion_tx: None,
+        })))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(TerminalId::new(1), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            SECOND_TAB,
-            true,
-            SECOND,
-            None,
-            None,
-        ))
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(TerminalId::new(1), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: SECOND_TAB,
+                should_change_focus_to_new_tab: true,
+                client_id: SECOND,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )))
         .unwrap();
     assert_eq!(
         focused_pane(&mock, FIRST),
@@ -108,72 +110,72 @@ fn pane_info(mock: &MockScreen, pane_id: PaneId) -> Option<PaneInfo> {
 
 fn pane_launches(client: ClientId, tab: Option<TabId>, no_focus: bool) -> Vec<ScreenInstruction> {
     vec![
-        ScreenInstruction::NewTiledPluginPane(
-            plugin(),
-            Some("launch-title".into()),
-            true,
-            Some("/launch-cwd".into()),
-            client,
-            None,
-            tab,
+        ScreenInstruction::NewTiledPluginPane(Box::new(NewTiledPluginPaneRequest {
+            run_plugin: plugin(),
+            pane_title: Some("launch-title".into()),
+            skip_cache: true,
+            cwd: Some("/launch-cwd".into()),
+            client_id: client,
+            completion_tx: None,
+            explicit_tab_id: tab,
             no_focus,
-        ),
-        ScreenInstruction::NewFloatingPluginPane(
-            plugin(),
-            Some("launch-title".into()),
-            true,
-            Some("/launch-cwd".into()),
-            NewPanePlacement::Floating(Some(FloatingPaneCoordinates {
+        })),
+        ScreenInstruction::NewFloatingPluginPane(Box::new(NewFloatingPluginPaneRequest {
+            run_plugin: plugin(),
+            pane_title: Some("launch-title".into()),
+            skip_cache: true,
+            cwd: Some("/launch-cwd".into()),
+            placement: NewPanePlacement::Floating(Some(FloatingPaneCoordinates {
                 width: Some(PercentOrFixed::Fixed(40)),
                 ..Default::default()
             })),
-            client,
-            None,
-            tab,
+            client_id: client,
+            completion_tx: None,
+            explicit_tab_id: tab,
             no_focus,
-        ),
+        })),
     ]
 }
 
 fn in_place_launches(client: ClientId, tab: Option<TabId>, pane: PaneId) -> Vec<ScreenInstruction> {
     vec![
-        ScreenInstruction::NewInPlacePluginPane(
-            plugin(),
-            Some("replacement".into()),
-            pane,
-            true,
-            true,
-            client,
-            None,
-            tab,
-            true,
-        ),
-        ScreenInstruction::LaunchPlugin(
-            plugin(),
-            false,
-            true,
-            true,
-            Some(pane),
-            true,
-            Some("/launch-cwd".into()),
-            client,
-            None,
-            tab,
-            true,
-            None,
-        ),
-        ScreenInstruction::LaunchOrFocusPlugin(
-            plugin(),
-            false,
-            false,
-            true,
-            true,
-            Some(pane),
-            true,
-            client,
-            None,
-            tab,
-        ),
+        ScreenInstruction::NewInPlacePluginPane(Box::new(NewInPlacePluginPaneRequest {
+            run_plugin: plugin(),
+            pane_title: Some("replacement".into()),
+            pane_id_to_replace: pane,
+            skip_cache: true,
+            close_replaced_pane: true,
+            client_id: client,
+            completion_tx: None,
+            explicit_tab_id: tab,
+            no_focus: true,
+        })),
+        ScreenInstruction::LaunchPlugin(Box::new(LaunchPluginRequest {
+            run_plugin: plugin(),
+            should_float: false,
+            should_open_in_place: true,
+            close_replaced_pane: true,
+            pane_id_to_replace: Some(pane),
+            skip_cache: true,
+            cwd: Some("/launch-cwd".into()),
+            client_id: client,
+            completion_tx: None,
+            explicit_tab_id: tab,
+            no_focus: true,
+            overlay_placement: None,
+        })),
+        ScreenInstruction::LaunchOrFocusPlugin(Box::new(LaunchOrFocusPluginRequest {
+            run_plugin: plugin(),
+            should_float: false,
+            move_to_focused_tab: false,
+            should_open_in_place: true,
+            close_replaced_pane: true,
+            pane_id_to_replace: Some(pane),
+            skip_cache: true,
+            client_id: client,
+            completion_tx: None,
+            explicit_tab_id: tab,
+        })),
     ]
 }
 
@@ -210,12 +212,12 @@ fn assert_rejected(
 ) {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let completion = match &mut instruction {
-        ScreenInstruction::NewTiledPluginPane(_, _, _, _, _, completion, _, _)
-        | ScreenInstruction::NewFloatingPluginPane(_, _, _, _, _, _, completion, _, _)
-        | ScreenInstruction::NewInPlacePluginPane(_, _, _, _, _, _, completion, _, _)
-        | ScreenInstruction::LaunchPlugin(_, _, _, _, _, _, _, _, completion, _, _, _)
-        | ScreenInstruction::LaunchOrFocusPlugin(_, _, _, _, _, _, _, _, completion, _)
-        | ScreenInstruction::StartOrReloadPluginPane(_, _, _, completion) => completion,
+        ScreenInstruction::NewTiledPluginPane(request) => &mut request.completion_tx,
+        ScreenInstruction::NewFloatingPluginPane(request) => &mut request.completion_tx,
+        ScreenInstruction::NewInPlacePluginPane(request) => &mut request.completion_tx,
+        ScreenInstruction::LaunchPlugin(request) => &mut request.completion_tx,
+        ScreenInstruction::LaunchOrFocusPlugin(request) => &mut request.completion_tx,
+        ScreenInstruction::StartOrReloadPluginPane(_, _, _, completion) => completion,
         _ => panic!("unexpected launch instruction"),
     };
     *completion = Some(NotificationEnd::new(tx));
@@ -241,26 +243,26 @@ fn tiled_and_floating_plugin_launches_follow_the_requesting_client_and_explicit_
             (UNKNOWN, None, FIRST_TAB),
         ] {
             for instruction in pane_launches(client, explicit, no_focus) {
-                let Some(PtyInstruction::FillPluginCwd(
-                    floating,
-                    in_place,
-                    close,
-                    title,
-                    _,
-                    tab,
-                    replacement,
-                    acting_client,
-                    _,
-                    skip_cache,
-                    cwd,
-                    focus,
-                    coordinates,
-                    _,
-                    overlay,
-                )) = dispatch(&mock, &ptys, instruction)
+                let Some(PtyInstruction::FillPluginCwd(request)) =
+                    dispatch(&mock, &ptys, instruction)
                 else {
                     panic!("launch did not reach PTY");
                 };
+                let FillPluginCwdRequest {
+                    should_float: floating,
+                    should_be_open_in_place: in_place,
+                    close_replaced_pane: close,
+                    pane_title: title,
+                    tab_id: tab,
+                    pane_id_to_replace: replacement,
+                    client_id: acting_client,
+                    skip_cache,
+                    cwd,
+                    should_focus_plugin: focus,
+                    floating_pane_coordinates: coordinates,
+                    overlay_placement: overlay,
+                    ..
+                } = *request;
                 assert_eq!(tab, expected);
                 assert_eq!(acting_client, client);
                 assert!(!in_place && !close && skip_cache);
@@ -283,26 +285,27 @@ fn in_place_plugin_launch_metadata_and_placement_follow_the_replacement() {
             let (mut mock, ptys, thread) = two_client_screen();
             let target = PaneId::Terminal(TerminalId::new(1));
             let instruction = in_place_launches(FIRST, explicit, target).remove(path);
-            let Some(PtyInstruction::FillPluginCwd(
-                floating,
-                in_place,
-                close,
-                title,
-                run,
-                tab,
-                replacement,
-                client,
-                _,
-                skip_cache,
-                cwd,
-                focus,
-                coordinates,
-                completion,
-                overlay,
-            )) = dispatch(&mock, &ptys, instruction)
+            let Some(PtyInstruction::FillPluginCwd(request)) = dispatch(&mock, &ptys, instruction)
             else {
                 panic!("replacement did not reach PTY");
             };
+            let FillPluginCwdRequest {
+                should_float: floating,
+                should_be_open_in_place: in_place,
+                close_replaced_pane: close,
+                pane_title: title,
+                run,
+                tab_id: tab,
+                pane_id_to_replace: replacement,
+                client_id: client,
+                skip_cache,
+                cwd,
+                should_focus_plugin: focus,
+                floating_pane_coordinates: coordinates,
+                completion_tx: completion,
+                overlay_placement: overlay,
+                ..
+            } = *request;
             assert_eq!(tab, SECOND_TAB);
             assert_eq!(replacement, Some(target));
             assert_eq!(client, FIRST);
@@ -310,23 +313,23 @@ fn in_place_plugin_launch_metadata_and_placement_follow_the_replacement() {
             assert_eq!(focus, (path != 2).then_some(false));
             let id = PluginId::new(42);
             mock.to_screen
-                .send(ScreenInstruction::AddPlugin(
-                    floating,
-                    in_place,
-                    ReplacedPane::closed_if(close),
-                    run,
-                    title,
-                    Some(tab),
-                    id,
-                    replacement,
+                .send(ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+                    should_float: floating,
+                    should_be_in_place: in_place,
+                    replaced: ReplacedPane::closed_if(close),
+                    run_plugin_or_alias: run,
+                    pane_title: title,
+                    tab_id: Some(tab),
+                    plugin_id: id,
+                    pane_id_to_replace: replacement,
                     cwd,
-                    false,
-                    coordinates,
-                    focus,
-                    Some(client),
-                    completion,
-                    overlay,
-                ))
+                    start_suppressed: false,
+                    floating_pane_coordinates: coordinates,
+                    should_focus_plugin: focus,
+                    client_id: Some(client),
+                    completion_tx: completion,
+                    stated_overlay_placement: overlay,
+                })))
                 .unwrap();
             assert_eq!(
                 focused_pane(&mock, SECOND),
@@ -372,7 +375,7 @@ fn detached_plugin_launches_require_an_explicit_destination_or_replacement() {
         ))
     {
         assert!(
-            matches!(dispatch(&mock, &ptys, instruction), Some(PtyInstruction::FillPluginCwd(_, _, _, _, _, tab, ..)) if tab == SECOND_TAB)
+            matches!(dispatch(&mock, &ptys, instruction), Some(PtyInstruction::FillPluginCwd(request)) if request.tab_id == SECOND_TAB)
         );
     }
     for instruction in pane_launches(SECOND, None, false) {

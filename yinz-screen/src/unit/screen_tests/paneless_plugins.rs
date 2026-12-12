@@ -621,7 +621,7 @@ fn assert_reload_waits_when_no_tab_survives(client: Option<ClientId>) {
         .contains_key(&(PLUGIN, CLIENT)));
     assert!(matches!(
         harness.pending.waiting_for_client.as_slice(),
-        [ScreenInstruction::AddPlugin(_, _, _, _, _, None, id, ..)] if *id == PLUGIN
+        [ScreenInstruction::AddPlugin(request)] if request.tab_id.is_none() && request.plugin_id == PLUGIN
     ));
     assert!(matches!(
         rx.try_recv(),
@@ -629,26 +629,27 @@ fn assert_reload_waits_when_no_tab_survives(client: Option<ClientId>) {
     ));
 
     new_tab(&mut harness.screen, 2, LAYOUT_TAB);
-    let ScreenInstruction::AddPlugin(
-        should_float,
-        in_place,
-        replaced,
-        run,
-        title,
-        tab,
-        plugin,
-        pane_to_replace,
-        cwd,
-        suppressed,
-        coordinates,
-        focus,
-        client,
-        completion,
-        overlay,
-    ) = harness.pending.waiting_for_client.pop().unwrap()
+    let ScreenInstruction::AddPlugin(request) = harness.pending.waiting_for_client.pop().unwrap()
     else {
         panic!("expected the deferred AddPlugin");
     };
+    let AddPluginRequest {
+        should_float,
+        should_be_in_place: in_place,
+        replaced,
+        run_plugin_or_alias: run,
+        pane_title: title,
+        tab_id: tab,
+        plugin_id: plugin,
+        pane_id_to_replace: pane_to_replace,
+        cwd,
+        start_suppressed: suppressed,
+        floating_pane_coordinates: coordinates,
+        should_focus_plugin: focus,
+        client_id: client,
+        completion_tx: completion,
+        stated_overlay_placement: overlay,
+    } = *request;
     assert!(harness
         .screen
         .add_plugin(
@@ -716,29 +717,29 @@ fn assert_deferred_reload_preserves_initialization_and_errors(
             tab: TabTarget::Id(TabId::new(0)),
             completion: None,
         },
-        ScreenInstruction::AddPlugin(
-            Some(true),
-            false,
-            ReplacedPane::Suppress,
-            headless_run(),
-            Some("Deferred reload".into()),
-            Some(TabId::new(0)),
-            PLUGIN,
-            None,
-            None,
-            false,
-            Some(
+        ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+            should_float: Some(true),
+            should_be_in_place: false,
+            replaced: ReplacedPane::Suppress,
+            run_plugin_or_alias: headless_run(),
+            pane_title: Some("Deferred reload".into()),
+            tab_id: Some(TabId::new(0)),
+            plugin_id: PLUGIN,
+            pane_id_to_replace: None,
+            cwd: None,
+            start_suppressed: false,
+            floating_pane_coordinates: Some(
                 FloatingPaneCoordinates::default()
                     .with_x_fixed(3)
                     .with_y_fixed(4)
                     .with_width_fixed(60)
                     .with_height_fixed(15),
             ),
-            Some(false),
-            launch_client,
-            Some(completion),
-            Some(OverlayPlacement::dismissible(None)),
-        ),
+            should_focus_plugin: Some(false),
+            client_id: launch_client,
+            completion_tx: Some(completion),
+            stated_overlay_placement: Some(OverlayPlacement::dismissible(None)),
+        })),
         ScreenInstruction::SetSelectable(pane_id, false),
         ScreenInstruction::StartPluginLoadingIndication(
             PLUGIN,
@@ -846,7 +847,7 @@ fn a_deferred_reload_is_cancelled_when_the_plugin_becomes_headless_again() {
     assert!(!harness.screen.core.paneless_plugins.contains_key(&PLUGIN));
     assert!(matches!(
         harness.pending.waiting_for_client.as_slice(),
-        [ScreenInstruction::AddPlugin(_, _, _, _, _, None, id, ..)] if *id == PLUGIN
+        [ScreenInstruction::AddPlugin(request)] if request.tab_id.is_none() && request.plugin_id == PLUGIN
     ));
     assert!(matches!(
         rx.try_recv(),
@@ -889,23 +890,23 @@ fn an_add_plugin_parked_for_a_client_is_dropped_when_the_plugin_goes_paneless() 
     harness
         .pending
         .waiting_for_client
-        .push(ScreenInstruction::AddPlugin(
-            Some(true),
-            false,
-            ReplacedPane::Suppress,
-            headless_run(),
-            None,
-            None,
-            PLUGIN,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            Some(completion),
-            None,
-        ));
+        .push(ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+            should_float: Some(true),
+            should_be_in_place: false,
+            replaced: ReplacedPane::Suppress,
+            run_plugin_or_alias: headless_run(),
+            pane_title: None,
+            tab_id: None,
+            plugin_id: PLUGIN,
+            pane_id_to_replace: None,
+            cwd: None,
+            start_suppressed: false,
+            floating_pane_coordinates: None,
+            should_focus_plugin: None,
+            client_id: None,
+            completion_tx: Some(completion),
+            stated_overlay_placement: None,
+        })));
 
     harness.paneless(PLUGIN);
 
@@ -1177,18 +1178,20 @@ fn headless_recovery_preserves_only_a_registered_instance_on_launch() {
             .send(ScreenInstruction::PluginRecovered(PLUGIN))
             .unwrap();
         mock.to_screen
-            .send(ScreenInstruction::LaunchOrFocusPlugin(
-                headless_run(),
-                true,
-                false,
-                false,
-                false,
-                None,
-                false,
-                CLIENT,
-                Some(completion),
-                None,
-            ))
+            .send(ScreenInstruction::LaunchOrFocusPlugin(Box::new(
+                LaunchOrFocusPluginRequest {
+                    run_plugin: headless_run(),
+                    should_float: true,
+                    move_to_focused_tab: false,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    pane_id_to_replace: None,
+                    skip_cache: false,
+                    client_id: CLIENT,
+                    completion_tx: Some(completion),
+                    explicit_tab_id: None,
+                },
+            )))
             .unwrap();
         // The reply follows recovery and launch, so all their instructions are observable.
         let (info_tx, info_rx) = crossbeam::channel::bounded(1);

@@ -74,27 +74,22 @@ fn kinds(effects: &[PaneEffect]) -> Vec<String> {
     effects
         .iter()
         .map(|effect| match effect {
-            PaneEffect::Screen(ScreenInstruction::AddPlugin(
-                should_float,
-                in_place,
-                _,
-                _,
-                _,
-                _,
-                id,
-                _,
-                _,
-                start_suppressed,
-                _,
-                should_focus,
-                _,
-                completion,
-                _,
-            )) => format!(
-                "AddPlugin({id}, float={should_float:?}, in_place={in_place}, \
+            PaneEffect::Screen(ScreenInstruction::AddPlugin(request)) => {
+                let AddPluginRequest {
+                    should_float,
+                    should_be_in_place: in_place,
+                    plugin_id: id,
+                    start_suppressed,
+                    should_focus_plugin: should_focus,
+                    completion_tx: completion,
+                    ..
+                } = &**request;
+                format!(
+                    "AddPlugin({id}, float={should_float:?}, in_place={in_place}, \
                  suppressed={start_suppressed}, focus={should_focus:?}, completion={})",
-                completion.is_some()
-            ),
+                    completion.is_some()
+                )
+            },
             PaneEffect::Screen(ScreenInstruction::PluginPaneless {
                 plugin_id,
                 completion,
@@ -747,22 +742,18 @@ fn plugin_panes_a_reload_after_an_early_failure_opens_the_pane_where_it_was_aske
     assert!(answered(&mut rx).error_message.is_some());
     let (prepared, effects) = ledger.redeclare(P1, 1, true);
     assert_eq!(prepared, Prepared::Proceed(Surface::Pane));
-    let Some(PaneEffect::Screen(ScreenInstruction::AddPlugin(
-        should_float,
-        in_place,
-        _,
-        _,
-        title,
-        tab,
-        ..,
-        should_focus,
-        _,
-        completion,
-        _,
-    ))) = effects.first()
-    else {
+    let Some(PaneEffect::Screen(ScreenInstruction::AddPlugin(request))) = effects.first() else {
         panic!("expected AddPlugin, got {:?}", kinds(&effects));
     };
+    let AddPluginRequest {
+        should_float,
+        should_be_in_place: in_place,
+        pane_title: title,
+        tab_id: tab,
+        should_focus_plugin: should_focus,
+        completion_tx: completion,
+        ..
+    } = &**request;
     assert_eq!(*should_float, Some(false));
     assert!(!*in_place);
     assert_eq!(title.as_deref(), Some("title 1"));
@@ -827,26 +818,26 @@ fn plugin_panes_hook_payload_matches_the_replace_pane_hook() {
     );
     ledger.request(P1, 1, PaneRequest::Show(Box::new(show)));
     let (_, effects) = ledger.declare(P1, 1, true);
-    let Some(PaneEffect::Screen(ScreenInstruction::AddPlugin(
+    let Some(PaneEffect::Screen(ScreenInstruction::AddPlugin(request))) = effects.first() else {
+        panic!("expected AddPlugin, got {:?}", kinds(&effects));
+    };
+    let AddPluginRequest {
         should_float,
-        in_place,
+        should_be_in_place: in_place,
         replaced,
-        _,
-        title,
-        tab,
-        id,
+        pane_title: title,
+        tab_id: tab,
+        plugin_id: id,
         pane_id_to_replace,
         cwd,
         start_suppressed,
-        coordinates,
-        should_focus,
+        floating_pane_coordinates: coordinates,
+        should_focus_plugin: should_focus,
         client_id,
-        completion,
-        overlay,
-    ))) = effects.first()
-    else {
-        panic!("expected AddPlugin, got {:?}", kinds(&effects));
-    };
+        completion_tx: completion,
+        stated_overlay_placement: overlay,
+        ..
+    } = &**request;
     assert_eq!(*should_float, Some(false));
     assert!(*in_place);
     assert_eq!(*replaced, ReplacedPane::Suppress);
@@ -988,8 +979,8 @@ impl ScreenModel {
     fn apply(&mut self, effects: &[PaneEffect]) {
         for effect in effects {
             match effect {
-                PaneEffect::Screen(ScreenInstruction::AddPlugin(_, _, _, _, _, _, id, ..)) => {
-                    self.pane_records.insert(*id);
+                PaneEffect::Screen(ScreenInstruction::AddPlugin(request)) => {
+                    self.pane_records.insert(request.plugin_id);
                 },
                 PaneEffect::Screen(ScreenInstruction::PluginPaneless { plugin_id, .. }) => {
                     self.pane_records.remove(plugin_id);
@@ -1289,10 +1280,11 @@ fn plugin_panes_add_plugin_comes_only_from_a_declared_pane(tc: hegel::TestCase) 
             continue;
         };
         for effect in &effects {
-            if let PaneEffect::Screen(ScreenInstruction::AddPlugin(_, _, _, _, _, _, id, ..)) =
-                effect
-            {
-                assert_eq!(*id, plugin_id, "{op:?} added another plugin's pane");
+            if let PaneEffect::Screen(ScreenInstruction::AddPlugin(request)) = effect {
+                assert_eq!(
+                    request.plugin_id, plugin_id,
+                    "{op:?} added another plugin's pane"
+                );
                 assert!(
                     matches!(op, Op::Declare { .. } | Op::Redeclare { .. }),
                     "{op:?} added a pane"

@@ -2,7 +2,7 @@ use crate::global_async_runtime::get_tokio_runtime as async_runtime;
 use crate::os_input_output::{ChildRunState, ChildSignal, TerminalProcesses};
 use crate::plugins::{PluginId, PluginInstruction};
 use crate::route::NotificationEnd;
-use crate::screen::ScreenInstruction;
+use crate::screen::{NewPaneRequest, ReplacePaneRequest, ScreenInstruction};
 use crate::terminal_bytes::TerminalBytes;
 use crate::thread_bus::{Bus, ThreadSenders};
 use crate::ClientId;
@@ -182,26 +182,28 @@ impl PendingPaneSpawn {
                 new_pane_placement,
                 start_suppressed,
                 set_blocking,
-            } => ScreenInstruction::NewPane(
-                PaneId::Terminal(terminal_id),
-                self.pane_title,
+            } => ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                pane_id: PaneId::Terminal(terminal_id),
+                initial_pane_title: self.pane_title,
                 hold_for_command,
-                self.invoked_with,
+                invoked_with: self.invoked_with,
                 new_pane_placement,
                 start_suppressed,
-                self.client_or_tab_index,
-                self.completion_tx,
+                client_or_tab_index: self.client_or_tab_index,
+                completion_tx: self.completion_tx,
                 set_blocking,
-            ),
-            PanePlacement::InPlace { replaced } => ScreenInstruction::ReplacePane(
-                PaneId::Terminal(terminal_id),
-                hold_for_command,
-                self.pane_title,
-                self.invoked_with,
-                replaced,
-                self.client_or_tab_index,
-                self.completion_tx,
-            ),
+            })),
+            PanePlacement::InPlace { replaced } => {
+                ScreenInstruction::ReplacePane(Box::new(ReplacePaneRequest {
+                    new_pane_id: PaneId::Terminal(terminal_id),
+                    hold_for_command,
+                    pane_title: self.pane_title,
+                    invoked_with: self.invoked_with,
+                    replaced,
+                    client_id_tab_index_or_pane_id: self.client_or_tab_index,
+                    completion_tx: self.completion_tx,
+                }))
+            },
         }
     }
 }

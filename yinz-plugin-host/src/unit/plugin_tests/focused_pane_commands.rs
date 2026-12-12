@@ -38,24 +38,24 @@ pub fn resize_focused_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -118,24 +118,24 @@ pub fn resize_focused_pane_with_direction_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -198,24 +198,24 @@ pub fn focus_next_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -274,24 +274,24 @@ pub fn focus_previous_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -350,24 +350,24 @@ pub fn focus_last_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -430,24 +430,24 @@ pub fn move_focus_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -506,24 +506,24 @@ pub fn move_focus_or_tab_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -582,24 +582,24 @@ pub fn edit_scrollback_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -662,24 +662,24 @@ pub fn write_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -738,24 +738,24 @@ pub fn write_chars_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -814,24 +814,24 @@ pub fn toggle_tab_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -890,24 +890,24 @@ pub fn move_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -971,24 +971,24 @@ pub fn move_pane_with_direction_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1053,24 +1053,24 @@ pub fn clear_screen_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1134,24 +1134,24 @@ pub fn scroll_up_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1215,24 +1215,24 @@ pub fn scroll_down_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1296,24 +1296,24 @@ pub fn scroll_to_top_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1377,24 +1377,24 @@ pub fn scroll_to_bottom_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1458,24 +1458,24 @@ pub fn page_scroll_up_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1539,24 +1539,24 @@ pub fn page_scroll_down_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1620,24 +1620,24 @@ pub fn toggle_focus_fullscreen_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1701,24 +1701,24 @@ pub fn toggle_pane_frames_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1777,24 +1777,24 @@ pub fn toggle_pane_embed_or_eject_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1863,24 +1863,24 @@ pub fn new_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false,
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1934,24 +1934,24 @@ pub fn toggle_floating_panes_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false,
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -2013,24 +2013,24 @@ pub fn toggle_floating_panes_with_tab_id_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false,
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -2093,24 +2093,24 @@ pub fn undo_rename_pane_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -2173,24 +2173,24 @@ pub fn close_focus_plugin_command() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,

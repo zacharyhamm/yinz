@@ -24,7 +24,7 @@ use yinz_bus::loading_indication::LoadingIndication;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_bus::pty::ReplacedPane;
 use yinz_bus::route::NotificationEnd;
-use yinz_bus::screen::ScreenInstruction;
+use yinz_bus::screen::{AddPluginRequest, ScreenInstruction};
 use yinz_bus::thread_bus::ThreadSenders;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::OverlayPlacement;
@@ -177,23 +177,23 @@ impl ShowPane {
 
     fn into_add_plugin(self, plugin_id: PluginId) -> ScreenInstruction {
         let start_suppressed = false;
-        ScreenInstruction::AddPlugin(
-            self.should_float,
-            self.in_place,
-            self.replaced,
-            self.run,
-            self.title,
-            self.tab,
+        ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+            should_float: self.should_float,
+            should_be_in_place: self.in_place,
+            replaced: self.replaced,
+            run_plugin_or_alias: self.run,
+            pane_title: self.title,
+            tab_id: self.tab,
             plugin_id,
-            self.pane_id_to_replace,
-            self.cwd,
+            pane_id_to_replace: self.pane_id_to_replace,
+            cwd: self.cwd,
             start_suppressed,
-            self.coordinates,
-            self.should_focus,
-            self.client_id,
-            self.completion,
-            self.overlay,
-        )
+            floating_pane_coordinates: self.coordinates,
+            should_focus_plugin: self.should_focus,
+            client_id: self.client_id,
+            completion_tx: self.completion,
+            stated_overlay_placement: self.overlay,
+        }))
     }
 }
 
@@ -210,23 +210,23 @@ fn parked_add_plugin(
     let pane_title = None;
     let pane_id_to_replace = None;
     let start_suppressed = true;
-    ScreenInstruction::AddPlugin(
+    ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
         should_float,
-        should_be_open_in_place,
-        ReplacedPane::Suppress,
+        should_be_in_place: should_be_open_in_place,
+        replaced: ReplacedPane::Suppress,
         run_plugin_or_alias,
         pane_title,
-        None,
+        tab_id: None,
         plugin_id,
         pane_id_to_replace,
         cwd,
         start_suppressed,
-        None,
-        None,
-        Some(client_id),
-        None,
-        None,
-    )
+        floating_pane_coordinates: None,
+        should_focus_plugin: None,
+        client_id: Some(client_id),
+        completion_tx: None,
+        stated_overlay_placement: None,
+    }))
 }
 
 /// How a plugin was first asked for, kept after its request is answered: a reload that changes

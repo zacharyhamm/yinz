@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::plugin_panes::ShowPane;
+use yinz_bus::screen::AddPluginRequest;
 
 /// A pane load as `PluginInstruction::Load` asks for one: a declared plugin floats, an
 /// undeclared one runs headless.
@@ -5437,23 +5438,17 @@ fn pipe_launch_focus_preserves_ui_ownership() {
         let mut paneless = vec![];
         for (instruction, _) in test.receiver::<ScreenInstruction>().try_iter() {
             match instruction {
-                ScreenInstruction::AddPlugin(
-                    floating,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    plugin,
-                    _,
-                    _,
-                    suppressed,
-                    _,
-                    focused,
-                    client,
-                    _,
-                    _,
-                ) => added.push((floating, plugin, suppressed, focused, client)),
+                ScreenInstruction::AddPlugin(request) => {
+                    let AddPluginRequest {
+                        should_float: floating,
+                        plugin_id: plugin,
+                        start_suppressed: suppressed,
+                        should_focus_plugin: focused,
+                        client_id: client,
+                        ..
+                    } = *request;
+                    added.push((floating, plugin, suppressed, focused, client))
+                },
                 ScreenInstruction::PluginPaneless { plugin_id, .. } => paneless.push(plugin_id),
                 _ => {},
             }
@@ -8393,7 +8388,9 @@ fn the_picker_driver_shows_strider_as_a_plugin_overlay() {
         .map(|(instruction, _)| instruction)
         .collect();
     assert!(
-        sent.iter().any(|i| matches!(i, ScreenInstruction::AddPlugin(.., id, _, _, _, _, _, _, _, _) if *id == finder)),
+        sent.iter().any(
+            |i| matches!(i, ScreenInstruction::AddPlugin(request) if request.plugin_id == finder)
+        ),
         "{sent:?}"
     );
     let panes = test.bridge.panes.lock().unwrap();
@@ -8609,7 +8606,7 @@ fn pane_preparation_publishes_before_a_newer_reload_or_retirement() {
             "another transition could overtake the parked publication"
         );
         assert!(
-            matches!(added, ScreenInstruction::AddPlugin(_, _, _, _, _, _, id, ..) if id == plugin)
+            matches!(added, ScreenInstruction::AddPlugin(request) if request.plugin_id == plugin)
         );
         if retire {
             assert!(matches!(removed, ScreenInstruction::PluginUnloaded(id) if id == plugin));

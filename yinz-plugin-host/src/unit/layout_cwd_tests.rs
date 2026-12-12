@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use yinz_bus::plugins::LoadPluginRequest;
 use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
+use yinz_bus::screen::NewTabRequest;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
@@ -69,21 +71,15 @@ fn load_new_plugin_resolves_source_and_default_cwd_for_both_placements() {
                         assert!(background);
                         (run, client, None)
                     },
-                    PluginInstruction::Load(
-                        float,
-                        _,
-                        _,
-                        _,
-                        run,
-                        _,
-                        _,
-                        client,
-                        _,
-                        cwd,
-                        _,
-                        skip,
-                        ..,
-                    ) => {
+                    PluginInstruction::Load(request) => {
+                        let LoadPluginRequest {
+                            should_float: float,
+                            run_plugin_or_alias: run,
+                            client_id: client,
+                            cwd,
+                            skip_cache: skip,
+                            ..
+                        } = *request;
                         assert!(!background);
                         assert_eq!(float, Some(true));
                         assert!(skip);
@@ -431,9 +427,15 @@ fn layout_tab_commands_preserve_kdl_cwds_without_a_tab_override() {
                 let (instruction, _) = screen_receiver
                     .recv_timeout(Duration::from_secs(30))
                     .unwrap();
-                let ScreenInstruction::NewTab(cwd, _, tiled, floating, ..) = instruction else {
+                let ScreenInstruction::NewTab(request) = instruction else {
                     panic!("expected a new tab, got {instruction:?}");
                 };
+                let NewTabRequest {
+                    cwd,
+                    layout: tiled,
+                    floating_panes_layout: floating,
+                    ..
+                } = *request;
                 // Dropping the remaining instruction fields completes the routed action.
                 (cwd, tiled.unwrap(), floating)
             });

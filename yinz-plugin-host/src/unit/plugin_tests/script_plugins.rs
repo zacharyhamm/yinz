@@ -78,24 +78,24 @@ pub fn script_plugin_loads_and_renders() {
     });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        script_run_plugin(BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin(BTreeMap::new()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     received_screen_instructions.wait_until(
         "the plugin is ready",
         yinz_test_support::default_timeout(),
@@ -177,24 +177,24 @@ pub fn a_script_plugin_is_found_in_the_user_plugin_dir_by_name() {
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     // A bare file name, with nothing to say where it lives.
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        script_run_plugin_at("probe.scm", BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin_at("probe.scm", BTreeMap::new()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_render_containing(&received_screen_instructions, "found by name");
     teardown();
     screen_thread.join().unwrap();
@@ -245,24 +245,24 @@ pub fn a_reload_by_absolute_path_reloads_a_plugin_started_by_name() {
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     // A bare file name, exactly as a layout or a keybinding would say it.
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        script_run_plugin_at("probe.scm", BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin_at("probe.scm", BTreeMap::new()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     // The reload has to arrive after the load has finished, or `plugin_is_currently_being_loaded`
     // defers it - a different path, and not the one under test.
@@ -341,7 +341,7 @@ fn a_missing_plugin_starts_in_the_requested_reload_tab() {
             instructions
                 .iter()
                 .find_map(|instruction| match instruction {
-                    ScreenInstruction::AddPlugin(_, _, _, _, _, tab, ..) => *tab,
+                    ScreenInstruction::AddPlugin(request) => request.tab_id,
                     _ => None,
                 })
         },
@@ -368,24 +368,24 @@ pub fn script_plugin_receives_its_configuration() {
     let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        script_run_plugin(configuration),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin(configuration),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_render_containing(&received_screen_instructions, "presses 0");
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -434,24 +434,24 @@ pub fn script_plugin_is_not_sent_events_it_did_not_subscribe_to() {
     });
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        script_run_plugin(BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin(BTreeMap::new()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     received_screen_instructions.wait_until(
         "the plugin is ready",
         yinz_test_support::default_timeout(),
@@ -558,24 +558,27 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_spawn_plugin".to_owned()),
-        script_run_plugin_at(&SCRIPT_PLUGIN_FIXTURE_SPAWN_AGENT, BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_spawn_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin_at(
+            &SCRIPT_PLUGIN_FIXTURE_SPAWN_AGENT,
+            BTreeMap::new(),
+        ),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_render_containing(&received_screen_instructions, "spawn fixture ready");
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -724,24 +727,27 @@ pub fn script_plugin_host_command_reaches_the_pty_thread() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        script_run_plugin_at(&SCRIPT_PLUGIN_FIXTURE_WITH_PERMISSIONS, BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin_at(
+            &SCRIPT_PLUGIN_FIXTURE_WITH_PERMISSIONS,
+            BTreeMap::new(),
+        ),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_render_containing(
         &received_screen_instructions,
         "scheme fixture with permissions",
@@ -793,24 +799,24 @@ pub fn plugin_configuration_reaches_load_without_being_re_normalized() {
     let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_test_plugin".to_owned()),
-        run_plugin,
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_test_plugin".to_owned()),
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_render_containing(&received_screen_instructions, "payload carried");
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -870,24 +876,24 @@ pub fn a_newly_reachable_command_works_end_to_end() {
         .to_string();
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("script_playground".to_owned()),
-        script_run_plugin_at(&playground, BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("script_playground".to_owned()),
+        run_plugin_or_alias: script_run_plugin_at(&playground, BTreeMap::new()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_render_containing(&received_screen_instructions, "command fixture ready");
     // 'c' is what the playground maps to `yinz.open_command_pane`.
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
@@ -956,24 +962,24 @@ pub fn the_agent_exit_hook_renders_the_screen_it_replaced() {
     let screen_thread = log_until_disconnect(&received_screen_instructions, screen_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("agent_exit_hook".to_owned()),
-        agent_exit_hook(agent_exit_payload()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("agent_exit_hook".to_owned()),
+        run_plugin_or_alias: agent_exit_hook(agent_exit_payload()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     let ready_text = "Esc: close pane"
         .as_bytes()
         .iter()
@@ -1015,17 +1021,9 @@ fn hook_panes_opened(instructions: &[ScreenInstruction]) -> Vec<(PluginId, PaneI
     instructions
         .iter()
         .filter_map(|instruction| match instruction {
-            ScreenInstruction::AddPlugin(
-                _,
-                true, // should_be_open_in_place
-                _,
-                _,
-                _,
-                _,
-                plugin_id,
-                Some(pane_id_to_replace),
-                ..,
-            ) => Some((*plugin_id, *pane_id_to_replace)),
+            ScreenInstruction::AddPlugin(request) if request.should_be_in_place => request
+                .pane_id_to_replace
+                .map(|pane_id_to_replace| (request.plugin_id, pane_id_to_replace)),
             _ => None,
         })
         .collect()
@@ -1068,9 +1066,10 @@ pub fn the_agent_exit_hook_opens_a_pane_in_place_of_the_one_that_exited() {
     let (title, plugin_id) = instructions
         .iter()
         .find_map(|instruction| match instruction {
-            ScreenInstruction::AddPlugin(_, _, _, _, Some(title), _, plugin_id, ..) => {
-                Some((title, *plugin_id))
-            },
+            ScreenInstruction::AddPlugin(request) => request
+                .pane_title
+                .as_ref()
+                .map(|title| (title, request.plugin_id)),
             _ => None,
         })
         .expect("the hook opens a pane with a title");
@@ -1365,24 +1364,24 @@ pub fn the_agent_exit_hook_restarts_the_pane_on_enter() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("agent_exit_hook".to_owned()),
-        agent_exit_hook(agent_exit_payload()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("agent_exit_hook".to_owned()),
+        run_plugin_or_alias: agent_exit_hook(agent_exit_payload()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -1436,24 +1435,24 @@ pub fn the_agent_exit_hook_closes_the_pane_on_escape() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("agent_exit_hook".to_owned()),
-        agent_exit_hook(agent_exit_payload()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("agent_exit_hook".to_owned()),
+        run_plugin_or_alias: agent_exit_hook(agent_exit_payload()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     received_screen_instructions.wait_until(
         "exit hook ready for Escape",
         yinz_test_support::default_timeout(),
@@ -1539,8 +1538,8 @@ fn suppressed_plugins_loaded(instructions: &[ScreenInstruction]) -> Vec<PluginId
     instructions
         .iter()
         .filter_map(|instruction| match instruction {
-            ScreenInstruction::AddPlugin(_, _, _, _, _, _, plugin_id, _, _, true, ..) => {
-                Some(*plugin_id)
+            ScreenInstruction::AddPlugin(request) if request.start_suppressed => {
+                Some(request.plugin_id)
             },
             _ => None,
         })
@@ -1922,27 +1921,27 @@ pub fn a_firing_during_the_headless_hooks_load_reaches_the_loading_instance() {
         .unwrap();
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false,
-        Some("some_other_plugin".to_owned()),
-        script_run_plugin(BTreeMap::new()),
-        Some(TabId::new(1)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("some_other_plugin".to_owned()),
+        run_plugin_or_alias: script_run_plugin(BTreeMap::new()),
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
         client_id,
-        Size {
+        size: Size {
             cols: 121,
             rows: 20,
         },
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     received_screen_instructions.wait_until(
         "the other plugin to be in the plugin map",
         yinz_test_support::default_timeout(),

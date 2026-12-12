@@ -57,11 +57,15 @@ fn new_tab_distinguishes_default_empty_and_explicit_floating_layouts() {
             ))
             .unwrap();
         let (instruction, _) = pty_receiver.recv_timeout(default_timeout()).unwrap();
-        let PtyInstruction::NewTab(_, _, _, resolved, _, plugin_ids, _, _, _, requester, _) =
-            instruction
-        else {
+        let PtyInstruction::NewTab(request) = instruction else {
             panic!("expected a resolved new tab, got {instruction:?}");
         };
+        let PtyNewTabRequest {
+            floating_panes_layout: resolved,
+            plugin_ids,
+            client_id: requester,
+            ..
+        } = *request;
         assert_eq!(requester, ClientId::new(99));
         assert!(plugin_ids
             .values()
@@ -115,24 +119,24 @@ pub fn load_new_plugin_from_hd() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_permissions(&received_screen_instructions);
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -194,24 +198,24 @@ pub fn shared_plugin_has_one_instance_serving_all_clients() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(first_client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        Some(false),
-        false,
-        false, // close_replaced_pane
-        Some("test_plugin".to_owned()),
-        run_plugin,
-        Some(TabId::new(1)), // tab index
-        None,
-        first_client_id,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: Some(false),
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: Some("test_plugin".to_owned()),
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(1)),
+        pane_id_to_replace: None,
+        client_id: first_client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_permissions(&received_screen_instructions);
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(second_client_id));
     // directed at the second client, which has no instance of its own
@@ -296,24 +300,24 @@ pub fn load_new_plugin_with_plugin_alias() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_permissions(&received_screen_instructions);
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -373,24 +377,24 @@ pub fn plugin_workers() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_permissions(&received_screen_instructions);
     // we send a SystemClipboardFailure to trigger the custom handler in the fixture plugin that
     // will send a message to the worker and in turn back to the plugin to be rendered, so we know
@@ -453,24 +457,24 @@ pub fn plugin_workers_persist_state() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     wait_for_permissions(&received_screen_instructions);
     // we send a SystemClipboardFailure to trigger the custom handler in the fixture plugin that
     // will send a message to the worker and in turn back to the plugin to be rendered, so we know
@@ -545,24 +549,24 @@ pub fn can_subscribe_to_hd_events() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
     // The watcher starts during load, before this post-load state request.
     wait_for_permissions(&received_screen_instructions);
     received_screen_instructions.wait_until("post-load state request", default_timeout(), |log| {

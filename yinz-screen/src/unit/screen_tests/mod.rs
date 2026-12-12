@@ -13,7 +13,13 @@ use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
     TerminalProcesses, TerminalSupervision,
 };
-use yinz_bus::screen::{PaneMovement, PaneTarget, ScrollMotion, SwapDirection, TabTarget};
+use yinz_bus::pty::FillPluginCwdRequest;
+use yinz_bus::screen::{
+    AddPluginRequest, ApplyLayoutRequest, LaunchOrFocusPluginRequest, LaunchPluginRequest,
+    NewFloatingPluginPaneRequest, NewInPlacePluginPaneRequest, NewPaneRequest, NewTabRequest,
+    NewTiledPluginPaneRequest, OverrideLayoutCompleteRequest, OverrideLayoutRequest, PaneMovement,
+    PaneTarget, ReplacePaneRequest, ScrollMotion, SwapDirection, TabTarget,
+};
 use yinz_test_support::Watched;
 use yinz_types::internal_ids::NotificationId;
 use yinz_types::internal_ids::ProcessId;
@@ -719,32 +725,36 @@ impl MockScreen {
         let should_change_focus_to_new_tab = true;
         std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async
                                                                    // render
-        let _ = self.to_screen.send(ScreenInstruction::NewTab(
-            None,
-            default_shell,
-            Some(pane_layout.clone()),
-            initial_floating_panes_layout.clone(),
-            tab_name,
-            (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
-            None,                         // initial_panes
-            false,
-            should_change_focus_to_new_tab,
-            self.main_client_id,
-            None,
-        ));
-        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(
-            pane_layout,
-            initial_floating_panes_layout,
-            pane_ids,
-            floating_pane_ids,
-            vec![],
-            plugin_ids,
-            tab_index,
-            true,
-            self.main_client_id,
-            None,
-            None,
-        ));
+        let _ = self
+            .to_screen
+            .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell,
+                layout: Some(pane_layout.clone()),
+                floating_panes_layout: initial_floating_panes_layout.clone(),
+                tab_name,
+                swap_layouts: (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab,
+                client_id: self.main_client_id,
+                completion_tx: None,
+            })));
+        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: pane_layout,
+                floating_panes_layout: initial_floating_panes_layout,
+                new_pane_pids: pane_ids,
+                new_floating_pane_pids: floating_pane_ids,
+                adopted_terminals: vec![],
+                new_plugin_ids: plugin_ids,
+                tab_id: tab_index,
+                should_change_focus_to_new_tab: true,
+                client_id: self.main_client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
         self.last_opened_tab_index = Some(tab_index);
         std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
         screen_thread
@@ -834,32 +844,36 @@ impl MockScreen {
         let tab_name = None;
         let tab_index = TabId::new(self.last_opened_tab_index.map(|l| l.get() + 1).unwrap_or(0));
         let should_change_focus_to_new_tab = true;
-        let _ = self.to_screen.send(ScreenInstruction::NewTab(
-            None,
-            default_shell,
-            Some(pane_layout.clone()),
-            initial_floating_panes_layout.clone(),
-            tab_name,
-            (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
-            None,                         // initial_panes
-            false,
-            should_change_focus_to_new_tab,
-            self.main_client_id,
-            None,
-        ));
-        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(
-            pane_layout,
-            initial_floating_panes_layout,
-            pane_ids,
-            floating_pane_ids,
-            vec![],
-            plugin_ids,
-            tab_index,
-            true,
-            self.main_client_id,
-            None,
-            None,
-        ));
+        let _ = self
+            .to_screen
+            .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell,
+                layout: Some(pane_layout.clone()),
+                floating_panes_layout: initial_floating_panes_layout.clone(),
+                tab_name,
+                swap_layouts: (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab,
+                client_id: self.main_client_id,
+                completion_tx: None,
+            })));
+        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: pane_layout,
+                floating_panes_layout: initial_floating_panes_layout,
+                new_pane_pids: pane_ids,
+                new_floating_pane_pids: floating_pane_ids,
+                adopted_terminals: vec![],
+                new_plugin_ids: plugin_ids,
+                tab_id: tab_index,
+                should_change_focus_to_new_tab: true,
+                client_id: self.main_client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
         self.last_opened_tab_index = Some(tab_index);
         screen_thread
     }
@@ -874,32 +888,36 @@ impl MockScreen {
             pane_ids.push((TerminalId::new(i as u32), None));
         }
         let should_change_focus_to_new_tab = true;
-        let _ = self.to_screen.send(ScreenInstruction::NewTab(
-            None,
-            default_shell,
-            Some(tab_layout.clone()),
-            vec![], // floating_panes_layout
-            tab_name,
-            (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
-            None,                         // initial_panes
-            false,
-            should_change_focus_to_new_tab,
-            self.main_client_id,
-            None,
-        ));
-        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(
-            tab_layout,
-            vec![], // floating_panes_layout
-            pane_ids,
-            vec![], // floating panes ids
-            vec![], // adopted agents
-            plugin_ids,
-            TabId::new(0),
-            true,
-            self.main_client_id,
-            None,
-            None,
-        ));
+        let _ = self
+            .to_screen
+            .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell,
+                layout: Some(tab_layout.clone()),
+                floating_panes_layout: vec![],
+                tab_name,
+                swap_layouts: (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab,
+                client_id: self.main_client_id,
+                completion_tx: None,
+            })));
+        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: tab_layout,
+                floating_panes_layout: vec![],
+                new_pane_pids: pane_ids,
+                new_floating_pane_pids: vec![], // floating panes ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: plugin_ids,
+                tab_id: TabId::new(0),
+                should_change_focus_to_new_tab: true,
+                client_id: self.main_client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
         self.last_opened_tab_index = Some(tab_index);
     }
     pub fn new_tab_with_plugins(
@@ -939,32 +957,36 @@ impl MockScreen {
         let tab_name = None;
         let tab_index = TabId::new(self.last_opened_tab_index.map(|l| l.get() + 1).unwrap_or(0));
         let should_change_focus_to_new_tab = true;
-        let _ = self.to_screen.send(ScreenInstruction::NewTab(
-            None,
-            default_shell,
-            Some(tab_layout.clone()),
-            vec![], // floating_panes_layout
-            tab_name,
-            (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
-            None,                         // initial_panes
-            false,
-            should_change_focus_to_new_tab,
-            self.main_client_id,
-            None,
-        ));
-        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(
-            tab_layout,
-            vec![], // floating_panes_layout
-            pane_ids,
-            vec![], // floating panes ids
-            vec![], // adopted agents
-            plugin_ids,
-            tab_index,
-            true,
-            self.main_client_id,
-            None,
-            None,
-        ));
+        let _ = self
+            .to_screen
+            .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell,
+                layout: Some(tab_layout.clone()),
+                floating_panes_layout: vec![],
+                tab_name,
+                swap_layouts: (Some(vec![]), Some(vec![])), // swap layouts (None would fall back to Screen::default_layout)
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab,
+                client_id: self.main_client_id,
+                completion_tx: None,
+            })));
+        let _ = self.to_screen.send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: tab_layout,
+                floating_panes_layout: vec![],
+                new_pane_pids: pane_ids,
+                new_floating_pane_pids: vec![], // floating panes ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: plugin_ids,
+                tab_id: tab_index,
+                should_change_focus_to_new_tab: true,
+                client_id: self.main_client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
         self.last_opened_tab_index = Some(tab_index);
     }
     /// Shuts the fake session down and re-raises any panic from the threads it joins.
@@ -1961,7 +1983,13 @@ fn adopted_pane_new_pane(
     screen_receiver
         .try_iter()
         .find_map(|(instruction, _)| match instruction {
-            ScreenInstruction::NewPane(_, _, _, invoked_with, placement, _, target, _, _) => {
+            ScreenInstruction::NewPane(request) => {
+                let NewPaneRequest {
+                    invoked_with,
+                    new_pane_placement: placement,
+                    client_or_tab_index: target,
+                    ..
+                } = *request;
                 Some((invoked_with, placement, target))
             },
             _ => None,

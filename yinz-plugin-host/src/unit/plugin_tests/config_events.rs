@@ -39,24 +39,24 @@ pub fn generate_random_name_permission_denied() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
     wait_for_permissions_to_be_denied(&received_screen_instructions);
@@ -157,24 +157,24 @@ pub fn save_layout_permission_denied() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     // The key has to reach the plugin after the denial, or the test is about something else.
     wait_for_permissions_to_be_denied(&received_screen_instructions);
@@ -267,24 +267,24 @@ pub fn plugin_receives_config_change_event() {
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin.clone(),
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin.clone(),
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -357,24 +357,24 @@ pub fn plugin_does_not_receive_event_when_config_unchanged() {
 
     // Load plugin
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin.clone(),
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin.clone(),
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     std::thread::sleep(std::time::Duration::from_millis(500));
 
@@ -475,24 +475,24 @@ pub fn get_session_environment_variables_plugin_command() {
     };
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
-    let _ = plugin_thread_sender.send(PluginInstruction::Load(
-        plugin_should_float,
-        false,
-        false, // close_replaced_pane
-        plugin_title,
-        run_plugin,
-        Some(TabId::new(tab_index)),
-        None,
+    let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+        should_float: plugin_should_float,
+        should_be_open_in_place: false,
+        close_replaced_pane: false,
+        pane_title: plugin_title,
+        run_plugin_or_alias: run_plugin,
+        tab_id: Some(TabId::new(tab_index)),
+        pane_id_to_replace: None,
         client_id,
         size,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ));
+        cwd: None,
+        focused_plugin_id: None,
+        skip_cache: false,
+        should_focus_plugin: None,
+        floating_pane_coordinates: None,
+        completion_tx: None,
+        overlay_placement: None,
+    })));
 
     wait_for_permissions(&received_screen_instructions);
 
@@ -762,8 +762,8 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
         else {
             continue;
         };
-        if let ScreenInstruction::AddPlugin(_, _, _, _, _, _, plugin_id, ..) = instruction {
-            plugin_ids_loaded.insert(plugin_id);
+        if let ScreenInstruction::AddPlugin(request) = instruction {
+            plugin_ids_loaded.insert(request.plugin_id);
         }
     }
     teardown();

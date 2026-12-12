@@ -16,7 +16,12 @@ use yinz_bus::{
     os_input_output::ClientTransport,
     plugins::PluginInstruction,
     pty::PtyInstruction,
-    screen::{PaneMovement, PaneTarget, ScreenInstruction, ScrollMotion, SwapDirection, TabTarget},
+    screen::{
+        DumpScreenRequest, LaunchOrFocusPluginRequest, LaunchPluginRequest,
+        NewFloatingPluginPaneRequest, NewInPlacePluginPaneRequest, NewTabRequest,
+        NewTiledPluginPaneRequest, OverrideLayoutRequest, PaneMovement, PaneTarget,
+        ScreenInstruction, ScrollMotion, SwapDirection, TabTarget,
+    },
     PaneId, ServerInstruction,
 };
 use yinz_errors::prelude::*;
@@ -460,15 +465,15 @@ pub fn route_action(
             ansi,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::DumpScreen(
-                    file_path,
+                .send_to_screen(ScreenInstruction::DumpScreen(Box::new(DumpScreenRequest {
+                    file: file_path,
                     client_id,
-                    include_scrollback,
+                    full: include_scrollback,
                     pane_id,
-                    Some(NotificationEnd::new(completion_tx)),
+                    completion_tx: Some(NotificationEnd::new(completion_tx)),
                     cli_client_id,
                     ansi,
-                ))
+                })))
                 .with_context(err_context)?;
         },
         Action::DumpLayout => {
@@ -997,19 +1002,19 @@ pub fn route_action(
             };
 
             senders
-                .send_to_screen(ScreenInstruction::NewTab(
+                .send_to_screen(ScreenInstruction::NewTab(Box::new(NewTabRequest {
                     cwd,
-                    shell,
-                    tab_layout,
+                    default_shell: shell,
+                    layout: tab_layout,
                     floating_panes_layout,
                     tab_name,
-                    (swap_tiled_layouts, swap_floating_layouts),
+                    swap_layouts: (swap_tiled_layouts, swap_floating_layouts),
                     initial_panes,
                     block_on_first_terminal,
                     should_change_focus_to_new_tab,
                     client_id,
-                    Some(completion_tx),
-                ))
+                    completion_tx: Some(completion_tx),
+                })))
                 .with_context(err_context)?;
         },
         action @ (Action::NewTabGroup
@@ -1441,16 +1446,18 @@ pub fn route_action(
             let shell = default_shell.clone();
 
             senders
-                .send_to_screen(ScreenInstruction::OverrideLayout(
-                    cwd,
-                    shell,
-                    tabs,
-                    retain_existing_terminal_panes,
-                    retain_existing_plugin_panes,
-                    apply_only_to_active_tab,
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
+                .send_to_screen(ScreenInstruction::OverrideLayout(Box::new(
+                    OverrideLayoutRequest {
+                        cwd,
+                        default_shell: shell,
+                        tab_layouts: tabs,
+                        retain_existing_terminal_panes,
+                        retain_existing_plugin_panes,
+                        apply_only_to_focused_tab: apply_only_to_active_tab,
+                        client_id,
+                        completion_tx: Some(NotificationEnd::new(completion_tx)),
+                    },
+                )))
                 .with_context(err_context)?;
         },
         Action::QueryTabNames => {
@@ -1470,16 +1477,18 @@ pub fn route_action(
             tab_id,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::NewTiledPluginPane(
-                    run_plugin,
-                    name,
-                    skip_cache,
-                    cwd,
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                    tab_id,
-                    no_focus,
-                ))
+                .send_to_screen(ScreenInstruction::NewTiledPluginPane(Box::new(
+                    NewTiledPluginPaneRequest {
+                        run_plugin,
+                        pane_title: name,
+                        skip_cache,
+                        cwd,
+                        client_id,
+                        completion_tx: Some(NotificationEnd::new(completion_tx)),
+                        explicit_tab_id: tab_id,
+                        no_focus,
+                    },
+                )))
                 .with_context(err_context)?;
         },
         Action::NewFloatingPluginPane {
@@ -1492,17 +1501,19 @@ pub fn route_action(
             tab_id,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::NewFloatingPluginPane(
-                    run_plugin,
-                    name,
-                    skip_cache,
-                    cwd,
-                    placement,
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                    tab_id,
-                    no_focus,
-                ))
+                .send_to_screen(ScreenInstruction::NewFloatingPluginPane(Box::new(
+                    NewFloatingPluginPaneRequest {
+                        run_plugin,
+                        pane_title: name,
+                        skip_cache,
+                        cwd,
+                        placement,
+                        client_id,
+                        completion_tx: Some(NotificationEnd::new(completion_tx)),
+                        explicit_tab_id: tab_id,
+                        no_focus,
+                    },
+                )))
                 .with_context(err_context)?;
         },
         Action::NewInPlacePluginPane {
@@ -1515,17 +1526,19 @@ pub fn route_action(
         } => {
             if let Some(pane_id) = pane_id {
                 senders
-                    .send_to_screen(ScreenInstruction::NewInPlacePluginPane(
-                        run_plugin,
-                        name,
-                        pane_id,
-                        skip_cache,
-                        close_replaced_pane,
-                        client_id,
-                        Some(NotificationEnd::new(completion_tx)),
-                        tab_id,
-                        no_focus,
-                    ))
+                    .send_to_screen(ScreenInstruction::NewInPlacePluginPane(Box::new(
+                        NewInPlacePluginPaneRequest {
+                            run_plugin,
+                            pane_title: name,
+                            pane_id_to_replace: pane_id,
+                            skip_cache,
+                            close_replaced_pane,
+                            client_id,
+                            completion_tx: Some(NotificationEnd::new(completion_tx)),
+                            explicit_tab_id: tab_id,
+                            no_focus,
+                        },
+                    )))
                     .with_context(err_context)?;
             } else {
                 log::error!("Must have pane_id in order to open in place pane");
@@ -1552,18 +1565,20 @@ pub fn route_action(
             tab_id,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::LaunchOrFocusPlugin(
-                    run_plugin,
-                    should_float,
-                    move_to_focused_tab,
-                    should_open_in_place,
-                    close_replaced_pane,
-                    pane_id,
-                    skip_cache,
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                    tab_id,
-                ))
+                .send_to_screen(ScreenInstruction::LaunchOrFocusPlugin(Box::new(
+                    LaunchOrFocusPluginRequest {
+                        run_plugin,
+                        should_float,
+                        move_to_focused_tab,
+                        should_open_in_place,
+                        close_replaced_pane,
+                        pane_id_to_replace: pane_id,
+                        skip_cache,
+                        client_id,
+                        completion_tx: Some(NotificationEnd::new(completion_tx)),
+                        explicit_tab_id: tab_id,
+                    },
+                )))
                 .with_context(err_context)?;
         },
         Action::LaunchPlugin {
@@ -1577,20 +1592,22 @@ pub fn route_action(
             tab_id,
         } => {
             senders
-                .send_to_screen(ScreenInstruction::LaunchPlugin(
-                    run_plugin,
-                    should_float,
-                    should_open_in_place,
-                    close_replaced_pane,
-                    pane_id,
-                    skip_cache,
-                    cwd,
-                    client_id,
-                    Some(NotificationEnd::new(completion_tx)),
-                    tab_id,
-                    no_focus,
-                    None,
-                ))
+                .send_to_screen(ScreenInstruction::LaunchPlugin(Box::new(
+                    LaunchPluginRequest {
+                        run_plugin,
+                        should_float,
+                        should_open_in_place,
+                        close_replaced_pane,
+                        pane_id_to_replace: pane_id,
+                        skip_cache,
+                        cwd,
+                        client_id,
+                        completion_tx: Some(NotificationEnd::new(completion_tx)),
+                        explicit_tab_id: tab_id,
+                        no_focus,
+                        overlay_placement: None,
+                    },
+                )))
                 .with_context(err_context)?;
         },
         Action::CloseTerminalPane {

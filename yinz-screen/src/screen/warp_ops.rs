@@ -18,6 +18,7 @@ use crate::ClientId;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
+use yinz_bus::screen::NewPaneRequest;
 use yinz_bus::warp::ReleasedPaneForWarp;
 use yinz_session::warped_tab::layout_for_warped_tab;
 use yinz_types::input::command::RunCommand;
@@ -1729,17 +1730,17 @@ impl Screen {
         self.core
             .bus
             .senders
-            .send_to_screen(ScreenInstruction::NewPane(
+            .send_to_screen(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
                 pane_id,
-                payload.title.clone(),
+                initial_pane_title: payload.title.clone(),
                 hold_for_command,
                 invoked_with,
-                placement,
-                false,
-                tab_target,
-                None,
-                false,
-            ))
+                new_pane_placement: placement,
+                start_suppressed: false,
+                client_or_tab_index: tab_target,
+                completion_tx: None,
+                set_blocking: false,
+            })))
             .with_context(err_context)?;
         if let Some(caption) = payload.caption {
             self.core

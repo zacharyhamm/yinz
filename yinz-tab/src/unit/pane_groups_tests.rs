@@ -77,26 +77,17 @@ fn launching_the_plugin_sends_fill_plugin_cwd_to_pty() {
     };
     let launched_for = |expected: &str| -> ClientId {
         match pty_receiver.try_recv() {
-            Ok((
-                PtyInstruction::FillPluginCwd(
+            Ok((PtyInstruction::FillPluginCwd(request), _)) => {
+                let FillPluginCwdRequest {
                     should_float,
-                    in_place,
-                    _,
-                    _,
-                    run_plugin,
+                    should_be_open_in_place: in_place,
+                    run: run_plugin,
                     tab_id,
-                    _,
                     client_id,
-                    _,
-                    _,
-                    _,
-                    should_focus,
-                    coordinates,
-                    _,
-                    _,
-                ),
-                _,
-            )) => {
+                    should_focus_plugin: should_focus,
+                    floating_pane_coordinates: coordinates,
+                    ..
+                } = *request;
                 assert_eq!(
                     Some(tab_id),
                     LAUNCH_TAB,

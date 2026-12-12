@@ -125,17 +125,17 @@ fn report(state: AgentState, session_id: Option<&str>) -> AgentInfo {
 }
 
 fn new_pane(pane_id: u32, invoked_with: Option<Run>) -> ScreenInstruction {
-    ScreenInstruction::NewPane(
-        PaneId::Terminal(crate::TerminalId::new(pane_id)),
-        Some("codex".to_string()),
-        None,
+    ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+        pane_id: PaneId::Terminal(crate::TerminalId::new(pane_id)),
+        initial_pane_title: Some("codex".to_string()),
+        hold_for_command: None,
         invoked_with,
-        NewPanePlacement::default(),
-        false,
-        ClientTabIndexOrPaneId::ClientId(crate::ClientId::new(10)),
-        None,
-        false,
-    )
+        new_pane_placement: NewPanePlacement::default(),
+        start_suppressed: false,
+        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(crate::ClientId::new(10)),
+        completion_tx: None,
+        set_blocking: false,
+    }))
 }
 
 fn set_agent(pane_id: u32, agent: Option<AgentInfo>) -> ScreenInstruction {
@@ -441,37 +441,37 @@ fn agent_reports_wait_for_adopted_panes_and_tabs() {
     let layout = TiledPaneLayout::default();
     let tab = hooks_fired_by_until(
         vec![
-            ScreenInstruction::NewTab(
-                None,
-                None,
-                Some(layout.clone()),
-                vec![],
-                None,
-                (Some(vec![]), Some(vec![])),
-                None,
-                false,
-                true,
-                crate::ClientId::new(10),
-                None,
-            ),
+            ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell: None,
+                layout: Some(layout.clone()),
+                floating_panes_layout: vec![],
+                tab_name: None,
+                swap_layouts: (Some(vec![]), Some(vec![])),
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(10),
+                completion_tx: None,
+            })),
             set_agent(42, Some(fresh)),
-            ScreenInstruction::ApplyLayout(
+            ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
                 layout,
-                vec![],
-                vec![(crate::TerminalId::new(42), None)],
-                vec![],
-                vec![(
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(crate::TerminalId::new(42), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![(
                     crate::TerminalId::new(42),
                     RunCommand::default(),
                     Some(serialized),
                 )],
-                HashMap::new(),
-                TabId::new(1),
-                true,
-                crate::ClientId::new(10),
-                None,
-                None,
-            ),
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(10),
+                completion_tx: None,
+                blocking_terminal: None,
+            })),
         ],
         HookPoint::AgentWaiting,
     );
@@ -1505,17 +1505,17 @@ fn agent_double_escape_screen_resets_and_menu_dismissal() {
             },
             "focus" => {
                 mock.to_screen
-                    .send(ScreenInstruction::NewPane(
-                        PaneId::Terminal(crate::TerminalId::new(2)),
-                        None,
-                        None,
-                        None,
-                        NewPanePlacement::default(),
-                        false,
-                        ClientTabIndexOrPaneId::ClientId(client),
-                        None,
-                        false,
-                    ))
+                    .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                        pane_id: PaneId::Terminal(crate::TerminalId::new(2)),
+                        initial_pane_title: None,
+                        hold_for_command: None,
+                        invoked_with: None,
+                        new_pane_placement: NewPanePlacement::default(),
+                        start_suppressed: false,
+                        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+                        completion_tx: None,
+                        set_blocking: false,
+                    })))
                     .unwrap();
                 mock.to_screen
                     .send(ScreenInstruction::FocusPaneWithId(

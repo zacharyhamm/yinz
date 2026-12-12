@@ -365,23 +365,23 @@ fn self_sizing_modals_never_paint_the_default_outline() {
                 let mut plugin = yinz_runtime::plugin_location::run_plugin_from_url(url).unwrap();
                 plugin.configuration.insert("modal", "true");
                 to_screen
-                    .send(ScreenInstruction::AddPlugin(
-                        Some(true),
-                        false,
-                        yinz_bus::pty::ReplacedPane::Suppress,
-                        RunPluginOrAlias::RunPlugin(plugin),
-                        Some("MODAL".to_owned()),
-                        None,
-                        pid,
-                        None,
-                        None,
-                        false,
-                        None,
-                        Some(true),
-                        Some(CLIENT_1),
-                        None,
-                        None,
-                    ))
+                    .send(ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+                        should_float: Some(true),
+                        should_be_in_place: false,
+                        replaced: yinz_bus::pty::ReplacedPane::Suppress,
+                        run_plugin_or_alias: RunPluginOrAlias::RunPlugin(plugin),
+                        pane_title: Some("MODAL".to_owned()),
+                        tab_id: None,
+                        plugin_id: pid,
+                        pane_id_to_replace: None,
+                        cwd: None,
+                        start_suppressed: false,
+                        floating_pane_coordinates: None,
+                        should_focus_plugin: Some(true),
+                        client_id: Some(CLIENT_1),
+                        completion_tx: None,
+                        stated_overlay_placement: None,
+                    })))
                     .unwrap();
                 if !early {
                     let (info, frames) = render_step();

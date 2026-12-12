@@ -159,6 +159,7 @@ pub(crate) use crate::tab::CopyOptions;
 #[cfg(test)]
 pub(crate) use thread_main::apply_pane_agent_report;
 pub use thread_main::screen_thread_main;
+use yinz_bus::screen::LaunchPluginRequest;
 pub use yinz_bus::screen::ScreenInstruction;
 #[cfg(test)]
 pub(crate) use yinz_bus::screen::TabOverrideResult;
@@ -3386,22 +3387,24 @@ impl Screen {
         self.core
             .bus
             .senders
-            .send_to_screen(ScreenInstruction::LaunchPlugin(
-                plugin,
-                true,
-                false,
-                false,
-                None,
-                false,
-                None,
-                client_id,
-                completion,
-                None,
-                false,
-                // the one pane the user has to answer: stated here rather than spelled as a
-                // `modal` key in the plugin's configuration for the server to read back out
-                Some(OverlayPlacement::modal(None)),
-            ))
+            .send_to_screen(ScreenInstruction::LaunchPlugin(Box::new(
+                LaunchPluginRequest {
+                    run_plugin: plugin,
+                    should_float: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    pane_id_to_replace: None,
+                    skip_cache: false,
+                    cwd: None,
+                    client_id,
+                    completion_tx: completion,
+                    explicit_tab_id: None,
+                    no_focus: false,
+                    // the one pane the user has to answer: stated here rather than spelled as a
+                    // `modal` key in the plugin's configuration for the server to read back out
+                    overlay_placement: Some(OverlayPlacement::modal(None)),
+                },
+            )))
             .with_context(err_context)
     }
 
@@ -3469,7 +3472,7 @@ impl Screen {
             if placed.is_none()
                 && (self.has_pending_tabs()
                     || events.waiting_for_tab.iter().any(|event| {
-                        matches!(event, ScreenInstruction::NewPane(id, ..) if *id == pane_id)
+                        matches!(event, ScreenInstruction::NewPane(request) if request.pane_id == pane_id)
                     }))
                 && !self.core.destroyed_panes.contains(&pane_id)
             {

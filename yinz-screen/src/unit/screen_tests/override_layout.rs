@@ -426,48 +426,52 @@ fn queued_switch_during_override(another_tab_pending: bool, failed_tabs: Vec<Tab
     // Two established tabs let an all-failed override preserve a navigation target.
     mock_screen
         .to_screen
-        .send(ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(TiledPaneLayout::default()),
-            vec![],
-            None,
-            (Some(vec![]), Some(vec![])),
-            None,
-            false,
-            false,
+        .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: false,
             client_id,
-            None,
-        ))
+            completion_tx: None,
+        })))
         .unwrap();
     mock_screen
         .to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(TerminalId::new(1), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(1),
-            false,
-            client_id,
-            None,
-            None,
-        ))
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(TerminalId::new(1), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: false,
+                client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )))
         .unwrap();
     mock_screen
         .to_screen
-        .send(ScreenInstruction::OverrideLayout(
-            None,
-            None,
-            vec![layout_at(0, 1), layout_at(1, 1), layout_at(2, 1)],
-            true,
-            true,
-            false,
-            client_id,
-            None,
-        ))
+        .send(ScreenInstruction::OverrideLayout(Box::new(
+            OverrideLayoutRequest {
+                cwd: None,
+                default_shell: None,
+                tab_layouts: vec![layout_at(0, 1), layout_at(1, 1), layout_at(2, 1)],
+                retain_existing_terminal_panes: true,
+                retain_existing_plugin_panes: true,
+                apply_only_to_focused_tab: false,
+                client_id,
+                completion_tx: None,
+            },
+        )))
         .unwrap();
     // Stand in for the plugin/PTY threads, using the layouts the screen dispatched.
     let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
@@ -485,19 +489,19 @@ fn queued_switch_during_override(another_tab_pending: bool, failed_tabs: Vec<Tab
     if another_tab_pending {
         mock_screen
             .to_screen
-            .send(ScreenInstruction::NewTab(
-                None,
-                None,
-                Some(TiledPaneLayout::default()),
-                vec![],
-                None,
-                (Some(vec![]), Some(vec![])),
-                None,
-                false,
-                false,
+            .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell: None,
+                layout: Some(TiledPaneLayout::default()),
+                floating_panes_layout: vec![],
+                tab_name: None,
+                swap_layouts: (Some(vec![]), Some(vec![])),
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab: false,
                 client_id,
-                None,
-            ))
+                completion_tx: None,
+            })))
             .unwrap();
     }
     // Switch, completion and queries share a FIFO; no render timing is involved.
@@ -545,33 +549,37 @@ fn queued_switch_during_override(another_tab_pending: bool, failed_tabs: Vec<Tab
         .collect();
     mock_screen
         .to_screen
-        .send(ScreenInstruction::OverrideLayoutComplete(
-            results,
-            failed_tabs.clone(),
-            cleanup,
-            true,
-            true,
-            client_id,
-            None,
-        ))
+        .send(ScreenInstruction::OverrideLayoutComplete(Box::new(
+            OverrideLayoutCompleteRequest {
+                tab_results: results,
+                failed_tabs: failed_tabs.clone(),
+                tab_cleanup: cleanup,
+                retain_existing_terminal_panes: true,
+                retain_existing_plugin_panes: true,
+                client_id,
+                completion_tx: None,
+            },
+        )))
         .unwrap();
     let after_override = focused_tab();
     if another_tab_pending {
         mock_screen
             .to_screen
-            .send(ScreenInstruction::ApplyLayout(
-                TiledPaneLayout::default(),
-                vec![],
-                vec![(TerminalId::new(3), None)],
-                vec![],
-                vec![],
-                HashMap::new(),
-                TabId::new(3),
-                false,
-                client_id,
-                None,
-                None,
-            ))
+            .send(ScreenInstruction::ApplyLayout(Box::new(
+                ApplyLayoutRequest {
+                    layout: TiledPaneLayout::default(),
+                    floating_panes_layout: vec![],
+                    new_pane_pids: vec![(TerminalId::new(3), None)],
+                    new_floating_pane_pids: vec![],
+                    adopted_terminals: vec![],
+                    new_plugin_ids: HashMap::new(),
+                    tab_id: TabId::new(3),
+                    should_change_focus_to_new_tab: false,
+                    client_id,
+                    completion_tx: None,
+                    blocking_terminal: None,
+                },
+            )))
             .unwrap();
     }
     let after_all_layouts = focused_tab();
@@ -805,17 +813,17 @@ fn layout_spawn_failure_preserves_moved_panes_and_releases_navigation() {
         let pane_id = PaneId::Terminal(TerminalId::new(50));
         if populated {
             mock.to_screen
-                .send(ScreenInstruction::NewPane(
+                .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
                     pane_id,
-                    None,
-                    None,
-                    None,
-                    NewPanePlacement::default(),
-                    false,
-                    ClientTabIndexOrPaneId::TabIndex(TabId::new(0)),
-                    None,
-                    false,
-                ))
+                    initial_pane_title: None,
+                    hold_for_command: None,
+                    invoked_with: None,
+                    new_pane_placement: NewPanePlacement::default(),
+                    start_suppressed: false,
+                    client_or_tab_index: ClientTabIndexOrPaneId::TabIndex(TabId::new(0)),
+                    completion_tx: None,
+                    set_blocking: false,
+                })))
                 .unwrap();
         }
         mock.to_screen

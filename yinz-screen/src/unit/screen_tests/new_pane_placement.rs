@@ -79,20 +79,22 @@ fn a_pane_opened_near_a_plugin_with_no_pane_is_placed_rather_than_closed() {
     );
 
     // No tab holds `Plugin(999)`: this is a plugin whose own `AddPlugin` never landed.
-    let _ = mock_screen.to_screen.send(ScreenInstruction::NewPane(
-        PaneId::Terminal(crate::TerminalId::new(9)),
-        Some("spawned_by_a_headless_plugin".to_owned()),
-        None,
-        None,
-        NewPanePlacement::default(),
-        false, // start_suppressed
-        ClientTabIndexOrPaneId::PaneIdOrClient(
-            PaneId::Plugin(crate::PluginId::new(999)),
-            client_id,
-        ),
-        None,
-        false, // set_blocking
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+            pane_id: PaneId::Terminal(crate::TerminalId::new(9)),
+            initial_pane_title: Some("spawned_by_a_headless_plugin".to_owned()),
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement: NewPanePlacement::default(),
+            start_suppressed: false,
+            client_or_tab_index: ClientTabIndexOrPaneId::PaneIdOrClient(
+                PaneId::Plugin(crate::PluginId::new(999)),
+                client_id,
+            ),
+            completion_tx: None,
+            set_blocking: false,
+        })));
 
     // The pane's own title in a frame is the placement: a forgotten pane never renders.
     //

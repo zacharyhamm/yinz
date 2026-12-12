@@ -1316,19 +1316,19 @@ fn a_tab_number_queued_while_a_tab_loads_keeps_its_position() {
     // These instructions share a FIFO: the switch arrives before the new tab's layout.
     mock_screen
         .to_screen
-        .send(ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(TiledPaneLayout::default()),
-            vec![],
-            None,
-            (Some(vec![]), Some(vec![])),
-            None,
-            false,
-            false,
+        .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: false,
             client_id,
-            None,
-        ))
+            completion_tx: None,
+        })))
         .unwrap();
     mock_screen
         .to_screen
@@ -1340,19 +1340,21 @@ fn a_tab_number_queued_while_a_tab_loads_keeps_its_position() {
         .unwrap();
     mock_screen
         .to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(TerminalId::new(1), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(1),
-            false,
-            client_id,
-            None,
-            None,
-        ))
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(TerminalId::new(1), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: false,
+                client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )))
         .unwrap();
     let (response_tx, response_rx) = crossbeam::channel::bounded(1);
     mock_screen

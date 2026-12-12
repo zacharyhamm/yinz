@@ -375,22 +375,22 @@ fn a_new_in_place_pane_whose_target_holds_no_slot_is_refused_without_stopping_th
     let (done, answer) = completion();
     mock_screen
         .to_screen
-        .send(ScreenInstruction::NewPane(
-            PaneId::Terminal(TerminalId::new(5)),
-            None,
-            None,
-            None,
-            NewPanePlacement::InPlace {
+        .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+            pane_id: PaneId::Terminal(TerminalId::new(5)),
+            initial_pane_title: None,
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement: NewPanePlacement::InPlace {
                 pane_id_to_replace: Some(PaneId::Terminal(TerminalId::new(99))),
                 close_replaced_pane: false,
                 borderless: None,
             },
-            false,
+            start_suppressed: false,
             // As `new-pane --in-place --tab-id`: the client path already logs and carries on.
-            ClientTabIndexOrPaneId::TabIndex(TAB),
-            done,
-            false,
-        ))
+            client_or_tab_index: ClientTabIndexOrPaneId::TabIndex(TAB),
+            completion_tx: done,
+            set_blocking: false,
+        })))
         .unwrap();
     let answer = answer
         .blocking_recv()

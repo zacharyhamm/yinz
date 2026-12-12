@@ -1,6 +1,7 @@
 //! Exercise screen serialization, server publication, the OS writer and the ordinary ANSI client.
 use super::*;
 use interprocess::local_socket::traits::Listener;
+use yinz_bus::screen::{ApplyLayoutRequest, NewTabRequest};
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext};
 use yinz_types::{
     data::{Event, NotificationDecision, NotificationDelivery},
@@ -63,32 +64,34 @@ impl PublicationScreen {
             thread,
         };
         screen.send(ScreenInstruction::RecomputeTabSize(client, SIZE));
-        screen.send(ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(Default::default()),
-            vec![],
-            None,
-            (None, None),
-            None,
-            false,
-            true,
-            client,
-            None,
-        ));
-        screen.send(ScreenInstruction::ApplyLayout(
-            Default::default(),
-            vec![],
-            vec![(TERMINAL, None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(0),
-            true,
-            client,
-            None,
-            None,
-        ));
+        screen.send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(Default::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (None, None),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id: client,
+            completion_tx: None,
+        })));
+        screen.send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: Default::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(TERMINAL, None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(0),
+                should_change_focus_to_new_tab: true,
+                client_id: client,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
         screen
     }
 

@@ -1311,18 +1311,15 @@ fn closing_last_group_confirms_before_removing_its_guarding_plugin() {
         let launch = rx
             .try_iter()
             .find_map(|(instruction, _)| match instruction {
-                ScreenInstruction::LaunchPlugin(
-                    plugin,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    client,
-                    completion,
-                    ..,
-                ) => Some((plugin, client, completion)),
+                ScreenInstruction::LaunchPlugin(request) => {
+                    let LaunchPluginRequest {
+                        run_plugin: plugin,
+                        client_id: client,
+                        completion_tx: completion,
+                        ..
+                    } = *request;
+                    Some((plugin, client, completion))
+                },
                 _ => None,
             });
         if destination == "loaded" {

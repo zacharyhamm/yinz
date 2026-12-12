@@ -23,29 +23,29 @@ fn request(mock: &MockScreen) {
 
 fn attach(mock: &MockScreen, tab: TabId) {
     mock.to_screen
-        .send(ScreenInstruction::AddPlugin(
-            None,
-            false,
-            yinz_bus::pty::ReplacedPane::Suppress,
-            yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        .send(ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+            should_float: None,
+            should_be_in_place: false,
+            replaced: yinz_bus::pty::ReplacedPane::Suppress,
+            run_plugin_or_alias: yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
                 "file:/background-permission-fixture",
                 &None,
                 None,
                 None,
             )
             .unwrap(),
-            None,
-            Some(tab),
-            PLUGIN,
-            None,
-            None,
-            true,
-            None,
-            Some(false),
-            Some(CLIENT),
-            None,
-            None,
-        ))
+            pane_title: None,
+            tab_id: Some(tab),
+            plugin_id: PLUGIN,
+            pane_id_to_replace: None,
+            cwd: None,
+            start_suppressed: true,
+            floating_pane_coordinates: None,
+            should_focus_plugin: Some(false),
+            client_id: Some(CLIENT),
+            completion_tx: None,
+            stated_overlay_placement: None,
+        })))
         .unwrap();
 }
 
@@ -105,34 +105,36 @@ fn focused_pane(mock: &MockScreen, client_id: ClientId) -> (TabId, PaneId) {
 fn background_permission_clients_and_inactive_tab() {
     let (mut mock, renders, threads) = start();
     mock.to_screen
-        .send(ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(TiledPaneLayout::default()),
-            vec![],
-            None,
-            (Some(vec![]), Some(vec![])),
-            None,
-            false,
-            true,
-            CLIENT,
-            None,
-        ))
+        .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id: CLIENT,
+            completion_tx: None,
+        })))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(TerminalId::new(1), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(1),
-            true,
-            CLIENT,
-            None,
-            None,
-        ))
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(TerminalId::new(1), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: CLIENT,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )))
         .unwrap();
     attach(&mock, TabId::new(1));
     mock.to_screen
@@ -198,19 +200,19 @@ fn background_permission_survives_initial_layout() {
             ..Default::default()
         };
         mock.to_screen
-            .send(ScreenInstruction::NewTab(
-                None,
-                None,
-                Some(layout.clone()),
-                vec![],
-                None,
-                (Some(vec![]), Some(vec![])),
-                None,
-                false,
-                true,
-                CLIENT,
-                None,
-            ))
+            .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+                cwd: None,
+                default_shell: None,
+                layout: Some(layout.clone()),
+                floating_panes_layout: vec![],
+                tab_name: None,
+                swap_layouts: (Some(vec![]), Some(vec![])),
+                initial_panes: None,
+                block_on_first_terminal: false,
+                should_change_focus_to_new_tab: true,
+                client_id: CLIENT,
+                completion_tx: None,
+            })))
             .unwrap();
         attach(&mock, TabId::new(1));
         request(&mock);
@@ -222,19 +224,21 @@ fn background_permission_survives_initial_layout() {
             "permission presentation keeps the pane suppressed"
         );
         mock.to_screen
-            .send(ScreenInstruction::ApplyLayout(
-                layout,
-                vec![],
-                vec![(TerminalId::new(1), None)],
-                vec![],
-                vec![],
-                HashMap::new(),
-                TabId::new(1),
-                true,
-                CLIENT,
-                None,
-                None,
-            ))
+            .send(ScreenInstruction::ApplyLayout(Box::new(
+                ApplyLayoutRequest {
+                    layout,
+                    floating_panes_layout: vec![],
+                    new_pane_pids: vec![(TerminalId::new(1), None)],
+                    new_floating_pane_pids: vec![],
+                    adopted_terminals: vec![],
+                    new_plugin_ids: HashMap::new(),
+                    tab_id: TabId::new(1),
+                    should_change_focus_to_new_tab: true,
+                    client_id: CLIENT,
+                    completion_tx: None,
+                    blocking_terminal: None,
+                },
+            )))
             .unwrap();
         assert_prompt(&renders);
         assert_ne!(focused_pane(&mock, CLIENT).1, PaneId::Plugin(PLUGIN));

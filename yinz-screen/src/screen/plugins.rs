@@ -10,12 +10,13 @@ use super::{
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
 use crate::plugins::PluginInstruction;
-use crate::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
+use crate::pty::{ClientTabIndexOrPaneId, FillPluginCwdRequest, PtyInstruction, ReplacedPane};
 use crate::route::NotificationEnd;
 use crate::tab::Tab;
 use crate::ClientId;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use yinz_bus::screen::AddPluginRequest;
 use yinz_types::data::{NewPanePlacement, OverlayPlacement};
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::input::layout::{Run, RunPluginOrAlias};
@@ -90,23 +91,25 @@ impl Screen {
         self.core
             .bus
             .senders
-            .send_to_pty(PtyInstruction::FillPluginCwd(
-                Some(should_float),
-                should_open_in_place,
-                close_replaced_pane,
-                None,
-                run_plugin,
-                tab_index,
-                pane_id_to_replace,
-                client_id,
-                Size::default(),
-                skip_cache,
-                cwd,
-                if no_focus { Some(false) } else { None },
-                None,
-                completion_tx,
-                overlay_placement,
-            ))
+            .send_to_pty(PtyInstruction::FillPluginCwd(Box::new(
+                FillPluginCwdRequest {
+                    should_float: Some(should_float),
+                    should_be_open_in_place: should_open_in_place,
+                    close_replaced_pane,
+                    pane_title: None,
+                    run: run_plugin,
+                    tab_id: tab_index,
+                    pane_id_to_replace,
+                    client_id,
+                    size: Size::default(),
+                    skip_cache,
+                    cwd,
+                    should_focus_plugin: if no_focus { Some(false) } else { None },
+                    floating_pane_coordinates: None,
+                    completion_tx,
+                    overlay_placement,
+                },
+            )))
     }
 
     /// Asks the pty thread to resolve a cwd for a plugin and load it, replacing `pane_id_to_replace`
@@ -402,13 +405,13 @@ impl Screen {
         if !restored_pane_tab && self.core.active_tab_ids.is_empty() && tab_index.is_none() {
             pending
                 .waiting_for_client
-                .push(ScreenInstruction::AddPlugin(
+                .push(ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
                     should_float,
                     should_be_in_place,
                     replaced,
                     run_plugin_or_alias,
                     pane_title,
-                    tab_index,
+                    tab_id: tab_index,
                     plugin_id,
                     pane_id_to_replace,
                     cwd,
@@ -418,7 +421,7 @@ impl Screen {
                     client_id,
                     completion_tx,
                     stated_overlay_placement,
-                ));
+                })));
             return Ok(false);
         }
         if restored_pane_tab {
@@ -600,23 +603,25 @@ impl Screen {
         self.core
             .bus
             .senders
-            .send_to_pty(PtyInstruction::FillPluginCwd(
-                should_float,
-                should_be_opened_in_place,
-                false, // close_replaced_pane
-                pane_title,
-                run_plugin,
-                tab_index,
-                None,
-                client_id,
-                size,
-                skip_cache,
-                cwd,
-                should_focus_plugin,
-                placement.floating_pane_coordinates(),
-                completion_tx,
-                overlay_placement,
-            ))?;
+            .send_to_pty(PtyInstruction::FillPluginCwd(Box::new(
+                FillPluginCwdRequest {
+                    should_float,
+                    should_be_open_in_place: should_be_opened_in_place,
+                    close_replaced_pane: false,
+                    pane_title,
+                    run: run_plugin,
+                    tab_id: tab_index,
+                    pane_id_to_replace: None,
+                    client_id,
+                    size,
+                    skip_cache,
+                    cwd,
+                    should_focus_plugin,
+                    floating_pane_coordinates: placement.floating_pane_coordinates(),
+                    completion_tx,
+                    overlay_placement,
+                },
+            )))?;
         Ok(())
     }
 }
@@ -1228,10 +1233,8 @@ fn take_parked_add_plugins(
 ) -> Vec<NotificationEnd> {
     let mut parked = vec![];
     pending.waiting_for_client.retain_mut(|event| match event {
-        ScreenInstruction::AddPlugin(.., id, _, _, _, _, _, _, completion, _)
-            if *id == plugin_id =>
-        {
-            parked.extend(completion.take());
+        ScreenInstruction::AddPlugin(request) if request.plugin_id == plugin_id => {
+            parked.extend(request.completion_tx.take());
             false
         },
         _ => true,

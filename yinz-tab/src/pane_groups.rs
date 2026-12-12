@@ -9,7 +9,12 @@ use yinz_types::pane_size::Size;
 
 use yinz_runtime::errors::prelude::*;
 
-use crate::{panes::PaneId, pty::PtyInstruction, thread_bus::ThreadSenders, ClientId};
+use crate::{
+    panes::PaneId,
+    pty::{FillPluginCwdRequest, PtyInstruction},
+    thread_bus::ThreadSenders,
+    ClientId,
+};
 
 pub struct PaneGroups {
     panes_in_group: HashMap<ClientId, Vec<PaneId>>,
@@ -207,23 +212,25 @@ impl PaneGroups {
                     borderless: Some(false),
                 };
                 self.senders
-                    .send_to_pty(PtyInstruction::FillPluginCwd(
-                        should_float,
-                        should_be_opened_in_place,
-                        false, // close_replaced_pane
-                        pane_title,
-                        run_plugin,
-                        tab_id,
-                        None,
-                        *client_id,
-                        size,
-                        skip_cache,
-                        cwd,
-                        should_focus_plugin,
-                        Some(floating_pane_coordinates),
-                        None,
-                        None,
-                    ))
+                    .send_to_pty(PtyInstruction::FillPluginCwd(Box::new(
+                        FillPluginCwdRequest {
+                            should_float,
+                            should_be_open_in_place: should_be_opened_in_place,
+                            close_replaced_pane: false,
+                            pane_title,
+                            run: run_plugin,
+                            tab_id,
+                            pane_id_to_replace: None,
+                            client_id: *client_id,
+                            size,
+                            skip_cache,
+                            cwd,
+                            should_focus_plugin,
+                            floating_pane_coordinates: Some(floating_pane_coordinates),
+                            completion_tx: None,
+                            overlay_placement: None,
+                        },
+                    )))
                     .context("failed to open the pane-group control")
                     .non_fatal();
             },

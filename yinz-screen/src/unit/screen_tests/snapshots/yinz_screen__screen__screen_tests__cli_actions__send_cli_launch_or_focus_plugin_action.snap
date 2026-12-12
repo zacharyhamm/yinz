@@ -4,54 +4,56 @@ expression: "format!(\"{:#?}\", pty_fill_plugin_cwd_instruction)"
 ---
 Some(
     FillPluginCwd(
-        Some(
-            true,
-        ),
-        false,
-        false,
-        None,
-        RunPlugin(
-            RunPlugin {
-                _allow_exec_host_cmd: false,
-                location: File(
-                    "/path/to/fake/plugin",
-                ),
-                configuration: PluginUserConfiguration(
-                    {},
-                ),
-                initial_cwd: None,
-                relative_path: None,
-                declared_path: Some(
-                    "/path/to/fake/plugin",
-                ),
+        FillPluginCwdRequest {
+            should_float: Some(
+                true,
+            ),
+            should_be_open_in_place: false,
+            close_replaced_pane: false,
+            pane_title: None,
+            run: RunPlugin(
+                RunPlugin {
+                    _allow_exec_host_cmd: false,
+                    location: File(
+                        "/path/to/fake/plugin",
+                    ),
+                    configuration: PluginUserConfiguration(
+                        {},
+                    ),
+                    initial_cwd: None,
+                    relative_path: None,
+                    declared_path: Some(
+                        "/path/to/fake/plugin",
+                    ),
+                },
+            ),
+            tab_id: TabId(
+                0,
+            ),
+            pane_id_to_replace: None,
+            client_id: ClientId(
+                1,
+            ),
+            size: Size {
+                rows: 0,
+                cols: 0,
             },
-        ),
-        TabId(
-            0,
-        ),
-        None,
-        ClientId(
-            1,
-        ),
-        Size {
-            rows: 0,
-            cols: 0,
+            skip_cache: false,
+            cwd: None,
+            should_focus_plugin: None,
+            floating_pane_coordinates: None,
+            completion_tx: Some(
+                NotificationEnd {
+                    channel: None,
+                    exit_status: None,
+                    unblock_condition: None,
+                    affected_pane_id: None,
+                    affected_tab_id: None,
+                    error_message: None,
+                    stdout_message: None,
+                },
+            ),
+            overlay_placement: None,
         },
-        false,
-        None,
-        None,
-        None,
-        Some(
-            NotificationEnd {
-                channel: None,
-                exit_status: None,
-                unblock_condition: None,
-                affected_pane_id: None,
-                affected_tab_id: None,
-                error_message: None,
-                stdout_message: None,
-            },
-        ),
-        None,
     ),
 )

@@ -76,17 +76,18 @@ fn adopt_with_observer(
             .unwrap();
         for (instruction, _) in instructions.try_iter() {
             match instruction {
-                ScreenInstruction::NewPane(
-                    id,
-                    title,
-                    hold,
-                    run,
-                    placement,
-                    suppressed,
-                    target,
-                    completion,
-                    first,
-                ) => {
+                ScreenInstruction::NewPane(request) => {
+                    let NewPaneRequest {
+                        pane_id: id,
+                        initial_pane_title: title,
+                        hold_for_command: hold,
+                        invoked_with: run,
+                        new_pane_placement: placement,
+                        start_suppressed: suppressed,
+                        client_or_tab_index: target,
+                        completion_tx: completion,
+                        set_blocking: first,
+                    } = *request;
                     destination
                         .place_new_pane(
                             id,

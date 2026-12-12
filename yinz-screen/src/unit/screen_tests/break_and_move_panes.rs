@@ -239,19 +239,23 @@ pub fn screen_can_break_pane_to_a_new_tab() {
     // we send ApplyLayout, because in prod this is eventually received after the message traverses
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        vec![], // floating_panes_layout
-        Default::default(),
-        vec![], // floating panes ids
-        vec![], // adopted agents
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: Default::default(),
+                new_floating_pane_pids: vec![], // floating panes ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     std::thread::sleep(std::time::Duration::from_millis(100));
     // move back to make sure the other pane is in the previous tab
     let _ = mock_screen
@@ -342,19 +346,21 @@ fn screen_can_break_last_selectable_pane_to_a_new_tab() {
             .is_some());
         mock_screen
             .to_screen
-            .send(ScreenInstruction::ApplyLayout(
-                layout,
-                vec![],
-                vec![], // The existing pane supplies the layout's terminal.
-                vec![],
-                vec![],
-                HashMap::new(),
-                TabId::new(1),
-                true,
-                client_id,
-                None,
-                None,
-            ))
+            .send(ScreenInstruction::ApplyLayout(Box::new(
+                ApplyLayoutRequest {
+                    layout,
+                    floating_panes_layout: vec![],
+                    new_pane_pids: vec![], // The existing pane supplies the layout's terminal.
+                    new_floating_pane_pids: vec![],
+                    adopted_terminals: vec![],
+                    new_plugin_ids: HashMap::new(),
+                    tab_id: TabId::new(1),
+                    should_change_focus_to_new_tab: true,
+                    client_id,
+                    completion_tx: None,
+                    blocking_terminal: None,
+                },
+            )))
             .unwrap();
         // Queries follow ApplyLayout and settlement on the same FIFO.
         let (tx, rx) = crossbeam::channel::bounded(1);
@@ -594,19 +600,23 @@ pub fn screen_can_break_floating_pane_to_a_new_tab() {
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
     floating_panes_layout.get_mut(0).unwrap().already_running = true;
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        floating_panes_layout,
-        vec![], // tiled pane ids
-        vec![], // floating pane ids
-        vec![], // adopted agents
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout,
+                new_pane_pids: vec![],          // tiled pane ids
+                new_floating_pane_pids: vec![], // floating pane ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     std::thread::sleep(std::time::Duration::from_millis(200));
     // move back to make sure the other pane is in the previous tab
     let _ = mock_screen
@@ -694,19 +704,23 @@ pub fn screen_can_break_multiple_stacked_panes_to_a_new_tab() {
     // we send ApplyLayout, because in prod this is eventually received after the message traverses
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        vec![],
-        Default::default(),
-        vec![],
-        vec![],
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: Default::default(),
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     std::thread::sleep(std::time::Duration::from_millis(100));
     // move back to make sure the other pane is in the previous tab
     let _ = mock_screen
@@ -796,19 +810,23 @@ pub fn screen_can_break_plugin_pane_to_a_new_tab() {
     // we send ApplyLayout, because in prod this is eventually received after the message traverses
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        vec![], // floating_panes_layout
-        Default::default(),
-        vec![], // floating panes ids
-        vec![], // adopted agents
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: Default::default(),
+                new_floating_pane_pids: vec![], // floating panes ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab {
         tab: TabTarget::Number(yinz_types::internal_ids::TabNumber::new(2)),
         client: Some(crate::ClientId::new(1)),
@@ -905,19 +923,23 @@ pub fn screen_can_break_floating_plugin_pane_to_a_new_tab() {
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
     floating_panes_layout.get_mut(0).unwrap().already_running = true;
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        floating_panes_layout,
-        vec![], // tiled pane ids
-        vec![], // floating pane ids
-        vec![], // adopted agents
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout,
+                new_pane_pids: vec![],          // tiled pane ids
+                new_floating_pane_pids: vec![], // floating pane ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     let moved = wait_for_settled_render(
         &received_server_instructions,
         size,
@@ -1005,19 +1027,23 @@ pub fn screen_can_move_pane_to_a_new_tab_right() {
     ));
 
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        Default::default(),
-        vec![], // tiled pane ids
-        vec![], // floating pane ids
-        vec![], // adopted agents
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: Default::default(),
+                new_pane_pids: vec![],          // tiled pane ids
+                new_floating_pane_pids: vec![], // floating pane ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     std::thread::sleep(std::time::Duration::from_millis(100));
     let _ = mock_screen
         .to_screen
@@ -1078,19 +1104,23 @@ pub fn screen_can_move_pane_to_a_new_tab_left() {
         crate::ClientId::new(1),
         None,
     ));
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        Default::default(),
-        vec![], // tiled pane ids
-        vec![], // floating pane ids
-        vec![], // adopted agents
-        Default::default(),
-        TabId::new(1),
-        true,
-        crate::ClientId::new(1),
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: Default::default(),
+                new_pane_pids: vec![],          // tiled pane ids
+                new_floating_pane_pids: vec![], // floating pane ids
+                adopted_terminals: vec![],      // adopted agents
+                new_plugin_ids: Default::default(),
+                tab_id: TabId::new(1),
+                should_change_focus_to_new_tab: true,
+                client_id: crate::ClientId::new(1),
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     std::thread::sleep(std::time::Duration::from_millis(100));
     let _ = mock_screen
         .to_screen

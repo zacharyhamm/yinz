@@ -4,35 +4,37 @@ expression: "format!(\"{:#?}\", new_tab_event)"
 ---
 Some(
     NewTab(
-        Some(
-            "/path/to/my/cwd",
-        ),
-        None,
-        None,
-        [],
-        Some(
-            "new_tab_name",
-        ),
-        (
-            None,
-            None,
-        ),
-        None,
-        false,
-        true,
-        ClientId(
-            1,
-        ),
-        Some(
-            NotificationEnd {
-                channel: None,
-                exit_status: None,
-                unblock_condition: None,
-                affected_pane_id: None,
-                affected_tab_id: None,
-                error_message: None,
-                stdout_message: None,
-            },
-        ),
+        NewTabRequest {
+            cwd: Some(
+                "/path/to/my/cwd",
+            ),
+            default_shell: None,
+            layout: None,
+            floating_panes_layout: [],
+            tab_name: Some(
+                "new_tab_name",
+            ),
+            swap_layouts: (
+                None,
+                None,
+            ),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id: ClientId(
+                1,
+            ),
+            completion_tx: Some(
+                NotificationEnd {
+                    channel: None,
+                    exit_status: None,
+                    unblock_condition: None,
+                    affected_pane_id: None,
+                    affected_tab_id: None,
+                    error_message: None,
+                    stdout_message: None,
+                },
+            ),
+        },
     ),
 )

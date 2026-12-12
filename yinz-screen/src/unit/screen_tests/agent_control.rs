@@ -9794,11 +9794,11 @@ fn agent_show_restores_an_overlay_hidden_through_the_screen_instruction() {
         rx.recv_timeout(yinz_test_support::default_timeout())
             .unwrap()
     };
-    send(ScreenInstruction::NewPane(
-        PANE,
-        None,
-        None,
-        Some(Run::Command(RunCommand {
+    send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+        pane_id: PANE,
+        initial_pane_title: None,
+        hold_for_command: None,
+        invoked_with: Some(Run::Command(RunCommand {
             command: PathBuf::from("env"),
             args: vec![
                 format!("{}=1", yinz_types::agent::AGENT_PANE_ENV),
@@ -9806,7 +9806,7 @@ fn agent_show_restores_an_overlay_hidden_through_the_screen_instruction() {
             ],
             ..Default::default()
         })),
-        NewPanePlacement::Overlay(OverlayPlacement::dismissible(Some(
+        new_pane_placement: NewPanePlacement::Overlay(OverlayPlacement::dismissible(Some(
             FloatingPaneCoordinates {
                 x: Some(PercentOrFixed::Fixed(2)),
                 y: Some(PercentOrFixed::Fixed(3)),
@@ -9815,11 +9815,11 @@ fn agent_show_restores_an_overlay_hidden_through_the_screen_instruction() {
                 ..Default::default()
             },
         ))),
-        false,
-        ClientTabIndexOrPaneId::ClientId(CLIENT),
-        None,
-        false,
-    ));
+        start_suppressed: false,
+        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(CLIENT),
+        completion_tx: None,
+        set_blocking: false,
+    })));
     send(ScreenInstruction::FocusPaneWithId(
         PaneId::Terminal(TerminalId::new(0)),
         false,
@@ -17419,19 +17419,19 @@ fn apply_web_move_layout(
     assert!(process_instruction(
         screen,
         state,
-        ScreenInstruction::ApplyLayout(
+        ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
             layout,
-            floating.unwrap_or_default(),
-            terminals,
-            vec![],
-            vec![],
-            HashMap::new(),
-            tab,
-            focus,
-            client,
-            None,
-            None,
-        )
+            floating_panes_layout: floating.unwrap_or_default(),
+            new_pane_pids: terminals,
+            new_floating_pane_pids: vec![],
+            adopted_terminals: vec![],
+            new_plugin_ids: HashMap::new(),
+            tab_id: tab,
+            should_change_focus_to_new_tab: focus,
+            client_id: client,
+            completion_tx: None,
+            blocking_terminal: None,
+        }))
     )
     .unwrap()
     .is_continue());
@@ -17975,19 +17975,19 @@ fn web_agents_close_waits_for_the_viewers_destination_or_detach() {
         assert!(process_instruction(
             &mut screen,
             &mut state,
-            ScreenInstruction::ApplyLayout(
-                TiledPaneLayout::default(),
-                vec![],
-                vec![(terminal, None)],
-                vec![],
-                vec![],
-                HashMap::new(),
-                destination,
-                false,
-                CLIENT,
-                None,
-                None,
-            )
+            ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(terminal, None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: destination,
+                should_change_focus_to_new_tab: false,
+                client_id: CLIENT,
+                completion_tx: None,
+                blocking_terminal: None,
+            }))
         )
         .unwrap()
         .is_continue());

@@ -366,6 +366,24 @@ fn add_plugin_constructions_through_any_path_are_counted() {
         // Any qualified name without arguments is the variant passed as a function.
         ("fn f() { let make = Alias::AddPlugin; }", 1),
         ("fn f() { send(MyAddPlugin(1)); AddPluginLater(2); }", 0),
+        // The variant carries one boxed request: building it is a construction, binding the
+        // box in a pattern is not, and neither is building the request on its own.
+        (
+            "fn f() { send(ScreenInstruction::AddPlugin(Box::new(AddPluginRequest { plugin_id }))); }",
+            1,
+        ),
+        (
+            "fn f() { match i { ScreenInstruction::AddPlugin(request) => park(*request), _ => {} } }",
+            0,
+        ),
+        (
+            "fn f() { if let ScreenInstruction::AddPlugin(request) = i { drop(request); } }",
+            0,
+        ),
+        (
+            "fn f() -> AddPluginRequest { AddPluginRequest { plugin_id } }",
+            0,
+        ),
         (
             "// I::AddPlugin(1)\nfn f() { let s = \"Self::AddPlugin(1)\"; }",
             0,

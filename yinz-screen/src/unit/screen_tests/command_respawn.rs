@@ -23,17 +23,17 @@ fn step_command(cmd: &str, step: &str) -> RunCommand {
 }
 
 fn new_pane(pane_id: u32) -> ScreenInstruction {
-    ScreenInstruction::NewPane(
-        PaneId::Terminal(crate::TerminalId::new(pane_id)),
-        Some("step1".to_string()),
-        None,
-        None,
-        NewPanePlacement::default(),
-        false,
-        ClientTabIndexOrPaneId::ClientId(crate::ClientId::new(10)),
-        None,
-        false,
-    )
+    ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+        pane_id: PaneId::Terminal(crate::TerminalId::new(pane_id)),
+        initial_pane_title: Some("step1".to_string()),
+        hold_for_command: None,
+        invoked_with: None,
+        new_pane_placement: NewPanePlacement::default(),
+        start_suppressed: false,
+        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(crate::ClientId::new(10)),
+        completion_tx: None,
+        set_blocking: false,
+    }))
 }
 
 fn hold(pane_id: u32, run_command: RunCommand) -> ScreenInstruction {
@@ -161,32 +161,38 @@ fn a_stashed_replacement_survives_a_cross_tab_pane_move() {
     // A second tab, applied against its own stable id (unlike `MockScreen::new_tab`,
     // which always applies to tab 0) so it is not left `is_pending` forever.
     let second_tab_index = 1;
-    let _ = mock_screen.to_screen.send(ScreenInstruction::NewTab(
-        None,
-        None,
-        Some(TiledPaneLayout::default()),
-        vec![],
-        None,
-        (Some(vec![]), Some(vec![])),
-        None,
-        false,
-        true,
-        client_id,
-        None,
-    ));
-    let _ = mock_screen.to_screen.send(ScreenInstruction::ApplyLayout(
-        TiledPaneLayout::default(),
-        vec![],
-        vec![(crate::TerminalId::new(0), None)],
-        vec![],
-        vec![],
-        HashMap::new(),
-        TabId::new(second_tab_index),
-        true,
-        client_id,
-        None,
-        None,
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id,
+            completion_tx: None,
+        })));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(crate::TerminalId::new(0), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(second_tab_index),
+                should_change_focus_to_new_tab: true,
+                client_id,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     // explicitly re-focus pane 2 (in tab 0) rather than relying on whichever pane
     // creation last happened to leave focused
     let _ = mock_screen

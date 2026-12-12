@@ -550,17 +550,17 @@ fn notification_return_renders_quiet_same_tab_origin() {
     let origin = PaneId::Terminal(origin_terminal);
     let send = |instruction| mock.to_screen.send(instruction).unwrap();
 
-    send(ScreenInstruction::NewPane(
-        origin,
-        None,
-        None,
-        None,
-        NewPanePlacement::default(),
-        false,
-        ClientTabIndexOrPaneId::ClientId(client),
-        None,
-        false,
-    ));
+    send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+        pane_id: origin,
+        initial_pane_title: None,
+        hold_for_command: None,
+        invoked_with: None,
+        new_pane_placement: NewPanePlacement::default(),
+        start_suppressed: false,
+        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+        completion_tx: None,
+        set_blocking: false,
+    })));
     send(ScreenInstruction::PtyBytes(
         origin_terminal,
         b"origin prompt".to_vec(),
@@ -648,17 +648,17 @@ fn assert_forwarded_desktop_return(response: &[u8], expected_report: Option<&[u8
     let origin = PaneId::Terminal(TerminalId::new(1));
     let pty_writer = mock.pty_writer_receiver.take().unwrap();
     mock.to_screen
-        .send(ScreenInstruction::NewPane(
-            origin,
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(client),
-            None,
-            false,
-        ))
+        .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+            pane_id: origin,
+            initial_pane_title: None,
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement: NewPanePlacement::default(),
+            start_suppressed: false,
+            client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+            completion_tx: None,
+            set_blocking: false,
+        })))
         .unwrap();
     assert_mock_focus(&mock, tab, origin);
     mock.to_screen
@@ -730,17 +730,17 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
     let target = PaneId::Terminal(TerminalId::new(0));
     let origin = PaneId::Terminal(TerminalId::new(1));
     let send = |instruction| mock.to_screen.send(instruction).unwrap();
-    send(ScreenInstruction::NewPane(
-        origin,
-        None,
-        None,
-        None,
-        NewPanePlacement::default(),
-        false,
-        ClientTabIndexOrPaneId::ClientId(client),
-        None,
-        false,
-    ));
+    send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+        pane_id: origin,
+        initial_pane_title: None,
+        hold_for_command: None,
+        invoked_with: None,
+        new_pane_placement: NewPanePlacement::default(),
+        start_suppressed: false,
+        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+        completion_tx: None,
+        set_blocking: false,
+    })));
     assert_mock_focus(&mock, active_tab, origin);
     send(ScreenInstruction::AddClient(
         other,
@@ -757,19 +757,19 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
     send(ScreenInstruction::ActivateLastNotification(client, None));
     assert_mock_focus(&mock, active_tab, target);
 
-    send(ScreenInstruction::NewTab(
-        None,
-        None,
-        Some(TiledPaneLayout::default()),
-        vec![],
-        None,
-        (Some(vec![]), Some(vec![])),
-        None,
-        false,
-        false,
-        client,
-        None,
-    ));
+    send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+        cwd: None,
+        default_shell: None,
+        layout: Some(TiledPaneLayout::default()),
+        floating_panes_layout: vec![],
+        tab_name: None,
+        swap_layouts: (Some(vec![]), Some(vec![])),
+        initial_panes: None,
+        block_on_first_terminal: false,
+        should_change_focus_to_new_tab: false,
+        client_id: client,
+        completion_tx: None,
+    })));
     send(ScreenInstruction::ReturnFromNotification(client, None));
     send(ScreenInstruction::RenderToClients);
     assert_mock_focus(&mock, active_tab, target);
@@ -799,19 +799,21 @@ fn assert_return_after_pending_layout(cancel_layout: bool) {
             completion: None,
         });
     } else {
-        send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(TerminalId::new(2), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            pending_tab,
-            false,
-            client,
-            None,
-            None,
-        ));
+        send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(TerminalId::new(2), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: pending_tab,
+                should_change_focus_to_new_tab: false,
+                client_id: client,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )));
     }
     assert_mock_focus(&mock, active_tab, target);
     send(ScreenInstruction::ReturnFromNotification(client, None));

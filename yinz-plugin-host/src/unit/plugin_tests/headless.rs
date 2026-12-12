@@ -104,24 +104,24 @@ impl Session {
     ) -> tokio::sync::oneshot::Receiver<ActionCompletionResult> {
         let (completion, answer) = tokio::sync::oneshot::channel();
         self.sender
-            .send(PluginInstruction::Load(
-                Some(true),
-                false,
-                false,
-                None,
-                run,
-                Some(TabId::new(1)),
-                None,
-                CLIENT,
-                SIZE,
-                None,
-                None,
-                false,
-                None,
-                None,
-                Some(NotificationEnd::new(completion)),
-                None,
-            ))
+            .send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+                should_float: Some(true),
+                should_be_open_in_place: false,
+                close_replaced_pane: false,
+                pane_title: None,
+                run_plugin_or_alias: run,
+                tab_id: Some(TabId::new(1)),
+                pane_id_to_replace: None,
+                client_id: CLIENT,
+                size: SIZE,
+                cwd: None,
+                focused_plugin_id: None,
+                skip_cache: false,
+                should_focus_plugin: None,
+                floating_pane_coordinates: None,
+                completion_tx: Some(NotificationEnd::new(completion)),
+                overlay_placement: None,
+            })))
             .unwrap();
         answer
     }
@@ -176,36 +176,41 @@ fn fake_screen(
                 cache_path: Some(cache.to_owned()),
             });
         },
-        ScreenInstruction::NewFloatingPluginPane(
-            run,
-            title,
-            skip_cache,
-            cwd,
-            _,
-            client,
-            completion,
-            ..,
-        ) => {
-            let _ = sender.send(PluginInstruction::Load(
-                Some(true),
-                false,
-                false,
-                title.clone(),
-                run.clone(),
-                None,
-                None,
-                *client,
-                SIZE,
-                cwd.clone(),
-                None,
-                *skip_cache,
-                Some(false),
-                None,
-                completion.take(),
-                None,
-            ));
+        ScreenInstruction::NewFloatingPluginPane(request) => {
+            let NewFloatingPluginPaneRequest {
+                run_plugin: run,
+                pane_title: title,
+                skip_cache,
+                cwd,
+                client_id: client,
+                completion_tx: completion,
+                ..
+            } = &mut **request;
+            let _ = sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+                should_float: Some(true),
+                should_be_open_in_place: false,
+                close_replaced_pane: false,
+                pane_title: title.clone(),
+                run_plugin_or_alias: run.clone(),
+                tab_id: None,
+                pane_id_to_replace: None,
+                client_id: *client,
+                size: SIZE,
+                cwd: cwd.clone(),
+                focused_plugin_id: None,
+                skip_cache: *skip_cache,
+                should_focus_plugin: Some(false),
+                floating_pane_coordinates: None,
+                completion_tx: completion.take(),
+                overlay_placement: None,
+            })));
         },
-        ScreenInstruction::AddPlugin(.., plugin_id, _, _, _, _, _, _, completion, _) => {
+        ScreenInstruction::AddPlugin(request) => {
+            let AddPluginRequest {
+                plugin_id,
+                completion_tx: completion,
+                ..
+            } = &mut **request;
             if let Some(mut completion) = completion.take() {
                 completion.set_affected_pane_id(PaneId::Plugin(*plugin_id));
             }
@@ -229,7 +234,9 @@ fn answer(
 
 fn added(log: &[ScreenInstruction], plugin: PluginId) -> Vec<&ScreenInstruction> {
     log.iter()
-        .filter(|i| matches!(i, ScreenInstruction::AddPlugin(.., id, _, _, _, _, _, _, _, _) if *id == plugin))
+        .filter(
+            |i| matches!(i, ScreenInstruction::AddPlugin(request) if request.plugin_id == plugin),
+        )
         .collect()
 }
 
@@ -327,7 +334,7 @@ fn a_background_start_parks_only_a_plugin_that_declares_a_pane() {
         |i| matches!(i, ScreenInstruction::RequestPluginPermissions(id, _) if *id == headless),
     );
     session.wait_for("the declared plugin's parked record", |i| {
-        matches!(i, ScreenInstruction::AddPlugin(.., id, _, _, true, _, _, _, _, _) if *id == declared)
+        matches!(i, ScreenInstruction::AddPlugin(request) if request.plugin_id == declared && request.start_suppressed)
     });
     render_barrier(&session, headless, "the headless background plugin");
     let log = session.log.lock().clone();
@@ -357,7 +364,8 @@ fn a_slot_held_for_an_undeclared_plugin_is_removed_and_the_plugin_unloaded() {
     let log = session.log.lock().clone();
     assert!(
         matches!(added(&log, declared).as_slice(),
-            [ScreenInstruction::AddPlugin(_, true, _, _, _, _, _, Some(replaced), ..)] if *replaced == slot),
+            [ScreenInstruction::AddPlugin(request)]
+                if request.should_be_in_place && request.pane_id_to_replace == Some(slot)),
         "{:?}",
         session.logged()
     );
@@ -530,21 +538,12 @@ fn a_reload_moves_a_plugin_between_its_pane_and_headless() {
     assert!(
         matches!(
             added(&log, plugin)[1],
-            ScreenInstruction::AddPlugin(
-                Some(true),
-                false,
-                _,
-                _,
-                _,
-                _,
-                _,
-                None,
-                _,
-                false,
-                _,
-                Some(false),
-                ..
-            )
+            ScreenInstruction::AddPlugin(request)
+                if request.should_float == Some(true)
+                    && !request.should_be_in_place
+                    && request.pane_id_to_replace.is_none()
+                    && !request.start_suppressed
+                    && request.should_focus_plugin == Some(false)
         ),
         "{:?}",
         session.logged()
@@ -1357,7 +1356,7 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
                     assert!(
                         matches!(
                             added.as_slice(),
-                            [ScreenInstruction::AddPlugin(.., false, _, _, _, _, _)]
+                            [ScreenInstruction::AddPlugin(request)] if !request.start_suppressed
                         ),
                         "{case}: {:?}",
                         session.logged()
@@ -1366,19 +1365,9 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
                         assert!(
                             matches!(
                                 added[0],
-                                ScreenInstruction::AddPlugin(
-                                    _,
-                                    true,
-                                    ..,
-                                    Some(HOOKED),
-                                    _,
-                                    _,
-                                    _,
-                                    _,
-                                    _,
-                                    _,
-                                    _
-                                )
+                                ScreenInstruction::AddPlugin(request)
+                                    if request.should_be_in_place
+                                        && request.pane_id_to_replace == Some(HOOKED)
                             ),
                             "{case}: opened in place of the pane: {:?}",
                             session.logged()
@@ -1388,7 +1377,7 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
                 (true, Asked::Parked) => assert!(
                     matches!(
                         added.as_slice(),
-                        [ScreenInstruction::AddPlugin(.., true, _, _, _, _, _)]
+                        [ScreenInstruction::AddPlugin(request)] if request.start_suppressed
                     ),
                     "{case}: {:?}",
                     session.logged()

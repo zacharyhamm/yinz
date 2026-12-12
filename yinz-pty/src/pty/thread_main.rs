@@ -11,7 +11,9 @@ use crate::os_input_output::ReleasedPane;
 use crate::plugins::PluginInstruction;
 use crate::screen::{ScreenInstruction, TabTarget};
 use crate::ServerInstruction;
-use yinz_bus::pty::{PendingSpawn, PtyInstruction};
+use yinz_bus::pty::{
+    FillPluginCwdRequest, PendingSpawn, PtyInstruction, PtyNewTabRequest, PtyOverrideLayoutRequest,
+};
 use yinz_bus::warp::ReleasedPaneForWarp;
 use yinz_runtime::errors::prelude::*;
 use yinz_session::session_serialization;
@@ -179,19 +181,20 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                         format!("failed to move client {} to tab {}", client_id, tab_index)
                     })?;
             },
-            PtyInstruction::NewTab(
-                cwd,
-                terminal_action,
-                tab_layout,
-                floating_panes_layout,
-                tab_index,
-                plugin_ids,
-                initial_panes,
-                block_on_first_terminal,
-                should_change_focus_to_new_tab,
-                client_id,
-                completion_tx,
-            ) => {
+            PtyInstruction::NewTab(request) => {
+                let PtyNewTabRequest {
+                    cwd,
+                    terminal_action,
+                    tab_layout,
+                    floating_panes_layout,
+                    tab_id: tab_index,
+                    plugin_ids,
+                    initial_panes,
+                    block_on_first_terminal,
+                    should_change_focus_to_new_tab,
+                    client_id,
+                    completion_tx,
+                } = *request;
                 let err_context = || "failed to open new tab";
                 log::info!(
                     "PtyInstruction::NewTab: spawning terminals for tab {}",
@@ -214,16 +217,17 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 .with_context(err_context)
                 .non_fatal();
             },
-            PtyInstruction::OverrideLayout(
-                cwd,
-                default_shell,
-                tab_cleanup,
-                tab_layouts_with_plugin_ids,
-                retain_existing_terminal_panes,
-                retain_existing_plugin_panes,
-                client_id,
-                completion_tx,
-            ) => {
+            PtyInstruction::OverrideLayout(request) => {
+                let PtyOverrideLayoutRequest {
+                    cwd,
+                    default_shell,
+                    tab_cleanup,
+                    tab_layouts_with_plugin_ids,
+                    retain_existing_terminal_panes,
+                    retain_existing_plugin_panes,
+                    client_id,
+                    completion_tx,
+                } = *request;
                 let pending = PendingLayoutOverride {
                     cwd,
                     default_shell,
@@ -728,23 +732,24 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
             PtyInstruction::ResolveOverlayTabCwd { id, client_id, cwd } => {
                 pty.resolve_overlay_tab_cwd(id, client_id, cwd)?;
             },
-            PtyInstruction::FillPluginCwd(
-                should_float,
-                should_be_open_in_place,
-                close_replaced_pane,
-                pane_title,
-                run,
-                tab_index,
-                pane_id_to_replace,
-                client_id,
-                size,
-                skip_cache,
-                cwd,
-                should_focus_plugin,
-                floating_pane_coordinates,
-                completion_tx,
-                overlay_placement,
-            ) => {
+            PtyInstruction::FillPluginCwd(request) => {
+                let FillPluginCwdRequest {
+                    should_float,
+                    should_be_open_in_place,
+                    close_replaced_pane,
+                    pane_title,
+                    run,
+                    tab_id: tab_index,
+                    pane_id_to_replace,
+                    client_id,
+                    size,
+                    skip_cache,
+                    cwd,
+                    should_focus_plugin,
+                    floating_pane_coordinates,
+                    completion_tx,
+                    overlay_placement,
+                } = *request;
                 pty.fill_plugin_cwd(
                     should_float,
                     should_be_open_in_place,

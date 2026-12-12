@@ -4,7 +4,7 @@ use super::permissions::has_permission;
 use crate::plugin_bridge::handle_plugin_crash;
 use crate::plugin_map::PluginEnv;
 use crate::plugin_panes::Surface;
-use crate::{PaneId, PluginInstruction};
+use crate::{LoadPluginRequest, PaneId, PluginInstruction};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -683,24 +683,26 @@ pub(super) fn load_new_plugin(
         let size = Default::default();
         let cwd = Some(resolved_cwd);
         let skip_cache = skip_plugin_cache;
-        let _ = env.senders.send_to_plugin(PluginInstruction::Load(
-            should_float,
-            should_be_open_in_place,
-            false, // close_replaced_pane
-            pane_title,
-            run_plugin_or_alias,
-            tab_index,
-            pane_id_to_replace,
-            client_id,
-            size,
-            cwd,
-            None,
-            skip_cache,
-            None,
-            None,
-            None,
-            None,
-        ));
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::Load(Box::new(LoadPluginRequest {
+                should_float,
+                should_be_open_in_place,
+                close_replaced_pane: false,
+                pane_title,
+                run_plugin_or_alias,
+                tab_id: tab_index,
+                pane_id_to_replace,
+                client_id,
+                size,
+                cwd,
+                focused_plugin_id: None,
+                skip_cache,
+                should_focus_plugin: None,
+                floating_pane_coordinates: None,
+                completion_tx: None,
+                overlay_placement: None,
+            })));
     }
 }
 

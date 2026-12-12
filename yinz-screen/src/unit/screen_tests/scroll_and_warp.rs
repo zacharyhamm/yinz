@@ -828,21 +828,16 @@ fn an_adopted_focused_tab_pane_without_attached_clients_is_placed_without_focus(
         .collect();
     assert!(matches!(
         instructions.as_slice(),
-        [ScreenInstruction::NewPane(
-            PaneId::Terminal(TERMINAL_50),
-            _,
-            _,
-            _,
-            _,
-            _,
-            ClientTabIndexOrPaneId::TabIndex(TAB_0),
-            _,
-            _
-        ),
+        [ScreenInstruction::NewPane(new_pane),
         ScreenInstruction::PtyBytes(TERMINAL_50, contents),
         ScreenInstruction::WarpReplayFinished(TERMINAL_50),
         ScreenInstruction::RequestPaneRedraw(TERMINAL_50)]
-        if contents == b"transferred screen\x1b[?2004lbuffered output"
+        if new_pane.pane_id == PaneId::Terminal(TERMINAL_50)
+            && matches!(
+                new_pane.client_or_tab_index,
+                ClientTabIndexOrPaneId::TabIndex(TAB_0)
+            )
+            && contents == b"transferred screen\x1b[?2004lbuffered output"
     ));
 }
 
@@ -884,8 +879,10 @@ fn an_adopted_pane_that_already_exited_is_held_or_closed_as_its_command_says() {
         let held_on_arrival = instructions
             .iter()
             .find_map(|instruction| match instruction {
-                ScreenInstruction::NewPane(PaneId::Terminal(TERMINAL_50), _, hold, ..) => {
-                    Some(hold.is_some())
+                ScreenInstruction::NewPane(request)
+                    if request.pane_id == PaneId::Terminal(TERMINAL_50) =>
+                {
+                    Some(request.hold_for_command.is_some())
                 },
                 _ => None,
             });
@@ -1355,7 +1352,7 @@ fn an_adopted_pane_is_checked_before_its_replayed_exit_can_close_it() {
         .position(|i| {
             matches!(
                 i,
-                ScreenInstruction::NewPane(PaneId::Terminal(TERMINAL_50), ..)
+                ScreenInstruction::NewPane(request) if request.pane_id == PaneId::Terminal(TERMINAL_50)
             )
         })
         .expect("NewPane");
@@ -4186,7 +4183,12 @@ fn warp_adopted_agent_exit_takes_precedence_over_transferred_state() {
                     ScreenInstruction::ClosePane(id, _, _, status) => {
                         tab.close_pane(id, false, status);
                     },
-                    ScreenInstruction::NewPane(id, _, hold, ..) => {
+                    ScreenInstruction::NewPane(request) => {
+                        let NewPaneRequest {
+                            pane_id: id,
+                            hold_for_command: hold,
+                            ..
+                        } = *request;
                         if let Some(cmd) = hold {
                             tab.hold_pane(id, None, true, cmd);
                         }

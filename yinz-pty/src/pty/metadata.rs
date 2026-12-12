@@ -1,7 +1,7 @@
 //! Pane process, working-directory and remote-host metadata.
 
 use super::Pty;
-use crate::plugins::PluginInstruction;
+use crate::plugins::{LoadPluginRequest, PluginInstruction};
 use crate::route::NotificationEnd;
 use crate::screen::ScreenInstruction;
 use crate::session_layout_metadata::SessionLayoutMetadata;
@@ -306,24 +306,26 @@ impl Pty {
             },
             _ => {},
         }
-        self.bus.senders.send_to_plugin(PluginInstruction::Load(
-            should_float,
-            should_open_in_place,
-            close_replaced_pane,
-            pane_title,
-            run,
-            Some(tab_index),
-            pane_id_to_replace,
-            client_id,
-            size,
-            cwd,
-            focused_plugin_id,
-            skip_cache,
-            should_focus_plugin,
-            floating_pane_coordinates,
-            completion_tx,
-            overlay_placement,
-        ))?;
+        self.bus
+            .senders
+            .send_to_plugin(PluginInstruction::Load(Box::new(LoadPluginRequest {
+                should_float,
+                should_be_open_in_place: should_open_in_place,
+                close_replaced_pane,
+                pane_title,
+                run_plugin_or_alias: run,
+                tab_id: Some(tab_index),
+                pane_id_to_replace,
+                client_id,
+                size,
+                cwd,
+                focused_plugin_id,
+                skip_cache,
+                should_focus_plugin,
+                floating_pane_coordinates,
+                completion_tx,
+                overlay_placement,
+            })))?;
         Ok(())
     }
 

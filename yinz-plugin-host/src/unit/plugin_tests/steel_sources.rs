@@ -212,7 +212,7 @@ fn steel_git_plugin_first_load_failure_recovers_by_id_with_original_configuratio
     let panes = log
         .iter()
         .filter_map(|instruction| match instruction {
-            ScreenInstruction::AddPlugin(_, _, _, _, _, tab, id, ..) => Some((*id, *tab)),
+            ScreenInstruction::AddPlugin(request) => Some((request.plugin_id, request.tab_id)),
             _ => None,
         })
         .collect::<Vec<_>>();

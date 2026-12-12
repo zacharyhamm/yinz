@@ -307,33 +307,8 @@ pub enum PtyInstruction {
     /// client's last `UpdateActivePane`, on the same channel.
     RemoveClient(ClientId),
     GoToTab(TabNumber, ClientId),
-    NewTab(
-        Option<PathBuf>,
-        Option<TerminalAction>,
-        Option<TiledPaneLayout>,
-        Vec<FloatingPaneLayout>,
-        TabId,                         // tab_index
-        crate::plugins::LayoutPlugins, // plugin_ids
-        Option<Vec<CommandOrPlugin>>,  // initial_panes
-        bool,                          // block_on_first_terminal
-        bool,                          // should change focus to new tab
-        ClientId,
-        Option<NotificationEnd>, // completion signal
-    ), // the String is the tab name
-    OverrideLayout(
-        Option<PathBuf>,        // CWD
-        Option<TerminalAction>, // Default Shell
-        crate::screen::OverrideTabCleanup,
-        Vec<(
-            TabId,
-            TabLayoutInfo,
-            HashMap<RunPluginOrAlias, Vec<PluginId>>,
-        )>, // (resolved ID, layout, plugin_ids) per tab
-        bool, // retain_existing_terminal_panes
-        bool, // retain_existing_plugin_panes
-        ClientId,
-        Option<NotificationEnd>,
-    ),
+    NewTab(Box<PtyNewTabRequest>),
+    OverrideLayout(Box<PtyOverrideLayoutRequest>),
     ClosePane(PaneId, Option<NotificationEnd>),
     /// Close a held pane that has moved to another session, as `ClosePane` does, except that
     /// its scrollback dump (if it is an editor) is not deleted: the session that took the pane
@@ -475,25 +450,7 @@ pub enum PtyInstruction {
         client_id: ClientId,
         cwd: Option<PathBuf>,
     },
-    FillPluginCwd(
-        Option<bool>,   // should float
-        bool,           // should be opened in place
-        bool,           // close_replaced_pane
-        Option<String>, // pane title
-        RunPluginOrAlias,
-        TabId,          // tab index
-        Option<PaneId>, // pane id to replace if this is to be opened "in-place"
-        ClientId,
-        Size,
-        bool,            // skip cache
-        Option<PathBuf>, // if Some, will not fill cwd but just forward the message
-        Option<bool>,    // should focus plugin
-        Option<FloatingPaneCoordinates>,
-        Option<NotificationEnd>,
-        // the overlay placement the launcher stated outright, rather than the one derived from
-        // the plugin's own `overlay`/`modal` configuration
-        Option<OverlayPlacement>,
-    ),
+    FillPluginCwd(Box<FillPluginCwdRequest>),
     ReloadPlugin {
         should_float: Option<bool>,
         pane_title: Option<String>,
@@ -542,6 +499,66 @@ pub enum PtyInstruction {
     Exit,
 }
 
+/// The payload of [`PtyInstruction::NewTab`].
+#[derive(Debug)]
+pub struct PtyNewTabRequest {
+    pub cwd: Option<PathBuf>,
+    pub terminal_action: Option<TerminalAction>,
+    pub tab_layout: Option<TiledPaneLayout>,
+    pub floating_panes_layout: Vec<FloatingPaneLayout>,
+    pub tab_id: TabId,
+    pub plugin_ids: crate::plugins::LayoutPlugins,
+    pub initial_panes: Option<Vec<CommandOrPlugin>>,
+    pub block_on_first_terminal: bool,
+    pub should_change_focus_to_new_tab: bool,
+    pub client_id: ClientId,
+    /// The completion signal.
+    pub completion_tx: Option<NotificationEnd>,
+}
+
+/// The payload of [`PtyInstruction::OverrideLayout`].
+#[derive(Debug)]
+pub struct PtyOverrideLayoutRequest {
+    pub cwd: Option<PathBuf>,
+    pub default_shell: Option<TerminalAction>,
+    pub tab_cleanup: crate::screen::OverrideTabCleanup,
+    /// The resolved tab id, layout and plugin ids for each tab.
+    pub tab_layouts_with_plugin_ids: Vec<(
+        TabId,
+        TabLayoutInfo,
+        HashMap<RunPluginOrAlias, Vec<PluginId>>,
+    )>,
+    pub retain_existing_terminal_panes: bool,
+    pub retain_existing_plugin_panes: bool,
+    pub client_id: ClientId,
+    pub completion_tx: Option<NotificationEnd>,
+}
+
+/// The payload of [`PtyInstruction::FillPluginCwd`].
+#[derive(Debug)]
+pub struct FillPluginCwdRequest {
+    pub should_float: Option<bool>,
+    /// Whether the plugin is opened in place of another pane.
+    pub should_be_open_in_place: bool,
+    pub close_replaced_pane: bool,
+    pub pane_title: Option<String>,
+    pub run: RunPluginOrAlias,
+    pub tab_id: TabId,
+    /// The pane to replace if the plugin is opened in place.
+    pub pane_id_to_replace: Option<PaneId>,
+    pub client_id: ClientId,
+    pub size: Size,
+    pub skip_cache: bool,
+    /// If `Some`, the cwd is not filled and the message is just forwarded.
+    pub cwd: Option<PathBuf>,
+    pub should_focus_plugin: Option<bool>,
+    pub floating_pane_coordinates: Option<FloatingPaneCoordinates>,
+    pub completion_tx: Option<NotificationEnd>,
+    /// The overlay placement the launcher stated outright, rather than the one derived from the
+    /// plugin's own `overlay`/`modal` configuration.
+    pub overlay_placement: Option<OverlayPlacement>,
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl PtyInstruction {
     /// Report this instruction's completion now, as a test's mock pty thread does when it
@@ -551,10 +568,11 @@ impl PtyInstruction {
     pub fn release_completion(&mut self) {
         match self {
             Self::StartAgentReservation { completion, .. } => *completion = completion.clone(),
+            Self::NewTab(request) => request.completion_tx = request.completion_tx.clone(),
+            Self::OverrideLayout(request) => request.completion_tx = request.completion_tx.clone(),
+            Self::FillPluginCwd(request) => request.completion_tx = request.completion_tx.clone(),
             Self::SpawnTerminal(_, _, _, _, _, completion, _)
             | Self::OpenInPlaceEditor(_, _, _, completion)
-            | Self::NewTab(_, _, _, _, _, _, _, _, _, _, completion)
-            | Self::OverrideLayout(_, _, _, _, _, _, _, completion)
             | Self::ClosePane(_, completion)
             | Self::ReRunCommandInPane(_, _, completion)
             | Self::DropToShellInPane {
@@ -567,7 +585,6 @@ impl PtyInstruction {
                 completion_tx: completion,
                 ..
             }
-            | Self::FillPluginCwd(_, _, _, _, _, _, _, _, _, _, _, _, _, completion, _)
             | Self::ReloadPlugin {
                 completion_tx: completion,
                 ..
@@ -609,39 +626,25 @@ impl PtyInstruction {
                     completion.clone(),
                 ))
             },
-            Self::FillPluginCwd(
-                should_float,
-                in_place,
-                close_replaced_pane,
-                title,
-                run,
-                tab_id,
-                pane_to_replace,
-                client_id,
-                size,
-                skip_cache,
-                cwd,
-                should_focus,
-                coordinates,
-                completion,
-                overlay,
-            ) => Some(Self::FillPluginCwd(
-                *should_float,
-                *in_place,
-                *close_replaced_pane,
-                title.clone(),
-                run.clone(),
-                *tab_id,
-                *pane_to_replace,
-                *client_id,
-                *size,
-                *skip_cache,
-                cwd.clone(),
-                *should_focus,
-                coordinates.clone(),
-                completion.clone(),
-                overlay.clone(),
-            )),
+            Self::FillPluginCwd(request) => {
+                Some(Self::FillPluginCwd(Box::new(FillPluginCwdRequest {
+                    should_float: request.should_float,
+                    should_be_open_in_place: request.should_be_open_in_place,
+                    close_replaced_pane: request.close_replaced_pane,
+                    pane_title: request.pane_title.clone(),
+                    run: request.run.clone(),
+                    tab_id: request.tab_id,
+                    pane_id_to_replace: request.pane_id_to_replace,
+                    client_id: request.client_id,
+                    size: request.size,
+                    skip_cache: request.skip_cache,
+                    cwd: request.cwd.clone(),
+                    should_focus_plugin: request.should_focus_plugin,
+                    floating_pane_coordinates: request.floating_pane_coordinates.clone(),
+                    completion_tx: request.completion_tx.clone(),
+                    overlay_placement: request.overlay_placement.clone(),
+                })))
+            },
             _ => None,
         }
     }

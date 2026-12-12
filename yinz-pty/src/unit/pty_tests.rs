@@ -13,6 +13,7 @@ use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,
     TerminalProcesses, TerminalSourceRef, TerminalSupervision,
 };
+use yinz_bus::screen::ApplyLayoutRequest;
 use yinz_types::data::GetPaneCwdResponse;
 use yinz_types::data::GetPaneGitProbeResponse;
 use yinz_types::data::GetPanePidResponse;
@@ -1245,15 +1246,17 @@ fn layout_override_completion_reports_failed_tabs_alongside_successes() {
         let (tabs, failed_tabs, tabs_to_close) = screen_rx
             .try_iter()
             .find_map(|(instruction, _)| match instruction {
-                ScreenInstruction::OverrideLayoutComplete(
-                    tabs,
-                    failed_tabs,
-                    tabs_to_close,
-                    false,
-                    false,
-                    CLIENT_1,
-                    _,
-                ) => Some((tabs, failed_tabs, tabs_to_close)),
+                ScreenInstruction::OverrideLayoutComplete(request)
+                    if !request.retain_existing_terminal_panes
+                        && !request.retain_existing_plugin_panes
+                        && request.client_id == CLIENT_1 =>
+                {
+                    Some((
+                        request.tab_results,
+                        request.failed_tabs,
+                        request.tab_cleanup,
+                    ))
+                },
                 _ => None,
             })
             .expect("completion is sent even when every tab fails");
@@ -3791,8 +3794,10 @@ fn an_in_place_command_pane_tells_its_plugin_it_opened() {
     assert!(
         matches!(
             &screen[..],
-            [ScreenInstruction::ReplacePane(PaneId::Terminal(id), None, _, _, ReplacedPane::Close, _, _)]
-                if *id == TerminalId::new(0)
+            [ScreenInstruction::ReplacePane(request)]
+                if request.new_pane_id == PaneId::Terminal(TerminalId::new(0))
+                    && request.hold_for_command.is_none()
+                    && matches!(request.replaced, ReplacedPane::Close)
         ),
         "the pane takes over the one it was asked to, got: {screen:?}"
     );
@@ -3855,10 +3860,11 @@ fn an_in_place_command_pane_that_cannot_start_tells_its_plugin_it_exited() {
         matches!(
             &screen[..],
             [
-                ScreenInstruction::ReplacePane(PaneId::Terminal(placeholder), None, ..),
+                ScreenInstruction::ReplacePane(placeholder),
                 ScreenInstruction::PtyBytes(reason_for, reason),
                 ScreenInstruction::HoldPane(PaneId::Terminal(held), Some(2), _),
-            ] if *placeholder == TerminalId::new(41)
+            ] if placeholder.new_pane_id == PaneId::Terminal(TerminalId::new(41))
+                && placeholder.hold_for_command.is_none()
                 && *reason_for == TerminalId::new(41)
                 && *held == TerminalId::new(41)
                 && String::from_utf8_lossy(reason).contains("htop")
@@ -3988,7 +3994,13 @@ fn a_layout_marks_all_adopted_terminals_even_without_agent_records() {
         let (tiled, floating, adopted) = instructions
             .into_iter()
             .find_map(|instruction| match instruction {
-                ScreenInstruction::ApplyLayout(_, _, tiled, floating, adopted, ..) => {
+                ScreenInstruction::ApplyLayout(request) => {
+                    let ApplyLayoutRequest {
+                        new_pane_pids: tiled,
+                        new_floating_pane_pids: floating,
+                        adopted_terminals: adopted,
+                        ..
+                    } = *request;
                     Some((tiled, floating, adopted))
                 },
                 _ => None,
@@ -4069,7 +4081,14 @@ fn a_layout_override_places_the_same_panes_as_a_new_tab() {
     let new_tab = drain_screen(&screen_rx)
         .into_iter()
         .find_map(|instruction| match instruction {
-            ScreenInstruction::ApplyLayout(_, _, tiled, floating, ..) => Some((tiled, floating)),
+            ScreenInstruction::ApplyLayout(request) => {
+                let ApplyLayoutRequest {
+                    new_pane_pids: tiled,
+                    new_floating_pane_pids: floating,
+                    ..
+                } = *request;
+                Some((tiled, floating))
+            },
             _ => None,
         })
         .expect("a new tab is applied");
@@ -4555,8 +4574,8 @@ fn direct_agent_startup_places_before_execution_and_waits_for_the_process() {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         assert!(screen.try_iter().any(|(instruction, _)| {
-            if let ScreenInstruction::NewPane(_, _, _, _, _, _, _, Some(mut completion), _) =
-                instruction
+            if let ScreenInstruction::NewPane(request) = instruction
+                && let Some(mut completion) = request.completion_tx
             {
                 if !cancel {
                     completion.complete_pane_placement(TabId::new(7));
@@ -4609,8 +4628,8 @@ fn agent_process_start_failure_is_not_success_even_when_a_placeholder_is_placed(
     )
     .unwrap();
     for (instruction, _) in screen.try_iter() {
-        if let ScreenInstruction::NewPane(_, _, _, _, _, _, _, Some(mut completion), _) =
-            instruction
+        if let ScreenInstruction::NewPane(request) = instruction
+            && let Some(mut completion) = request.completion_tx
         {
             completion.wait_for_placement();
             completion.complete_pane_placement(TabId::new(7));
@@ -4926,10 +4945,10 @@ fn new_agent_alias_preserves_explicit_source_or_captures_the_focused_pair() {
             None,
         )
         .unwrap();
-        let (PluginInstruction::Load(_, _, _, _, mut run, ..), _) = plugin_rx.try_recv().unwrap()
-        else {
+        let (PluginInstruction::Load(request), _) = plugin_rx.try_recv().unwrap() else {
             panic!("expected a plugin load");
         };
+        let mut run = request.run_plugin_or_alias;
         // The plugin loader resolves the alias again using the configuration sent by PTY.
         run.populate_run_plugin_if_needed(&aliases);
         assert_eq!(run.get_configuration().unwrap().inner(), expected);
@@ -5083,8 +5102,8 @@ fn local_spawn_failure_closes_or_holds_the_placed_pane_and_completes_agent_contr
         pty.handle_terminal_spawned(pending, spawned).unwrap();
         let mut instructions: Vec<_> = screen.try_iter().map(|(event, _)| event).collect();
         for instruction in &mut instructions {
-            if let ScreenInstruction::NewPane(_, _, _, _, _, _, _, completion, _) = instruction
-                && let Some(mut completion) = completion.take()
+            if let ScreenInstruction::NewPane(request) = instruction
+                && let Some(mut completion) = request.completion_tx.take()
             {
                 completion.complete_pane_placement(TabId::new(7));
             }

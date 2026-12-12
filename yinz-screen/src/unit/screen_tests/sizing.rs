@@ -2194,34 +2194,36 @@ fn recompute_tab_size_instruction_survives_resize_failure_and_schedules_recovery
     let server_thread =
         log_actions_in_thread!(events, ServerInstruction::KillSession, server_receiver);
     mock.to_screen
-        .send(ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(TiledPaneLayout::default()),
-            vec![],
-            None,
-            (Some(vec![]), Some(vec![])),
-            None,
-            false,
-            true,
-            client,
-            None,
-        ))
+        .send(ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id: client,
+            completion_tx: None,
+        })))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(terminal, None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(0),
-            true,
-            client,
-            None,
-            None,
-        ))
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(terminal, None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: TabId::new(0),
+                should_change_focus_to_new_tab: true,
+                client_id: client,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )))
         .unwrap();
     mock.to_screen
         .send(ScreenInstruction::PtyBytes(terminal, b"READY".to_vec()))

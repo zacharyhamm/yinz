@@ -567,17 +567,19 @@ pub fn pty_bytes_and_hold_pane_buffered_before_new_pane() {
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // Now send NewPane — this should replay the buffered PtyBytes and HoldPane
-    let _ = mock_screen.to_screen.send(ScreenInstruction::NewPane(
-        PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-        Some("echo hello".to_string()),
-        None, // hold_for_command
-        None, // invoked_with
-        NewPanePlacement::default(),
-        false, // start_suppressed
-        ClientTabIndexOrPaneId::ClientId(client_id),
-        None,  // completion_tx
-        false, // set_blocking
-    ));
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+            pane_id: PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
+            initial_pane_title: Some("echo hello".to_string()),
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement: NewPanePlacement::default(),
+            start_suppressed: false,
+            client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client_id),
+            completion_tx: None,
+            set_blocking: false,
+        })));
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // Use DumpScreen to verify the pane received the bytes
@@ -634,15 +636,19 @@ fn pty_bytes_buffered_before_replace_pane_are_replayed() {
             ))
             .unwrap();
         mock.to_screen
-            .send(ScreenInstruction::ReplacePane(
-                PaneId::Terminal(replacement),
-                None,
-                None,
-                None,
-                yinz_bus::pty::ReplacedPane::closed_if(close_replaced_pane),
-                ClientTabIndexOrPaneId::PaneId(PaneId::Terminal(TerminalId::new(0))),
-                None,
-            ))
+            .send(ScreenInstruction::ReplacePane(Box::new(
+                ReplacePaneRequest {
+                    new_pane_id: PaneId::Terminal(replacement),
+                    hold_for_command: None,
+                    pane_title: None,
+                    invoked_with: None,
+                    replaced: yinz_bus::pty::ReplacedPane::closed_if(close_replaced_pane),
+                    client_id_tab_index_or_pane_id: ClientTabIndexOrPaneId::PaneId(
+                        PaneId::Terminal(TerminalId::new(0)),
+                    ),
+                    completion_tx: None,
+                },
+            )))
             .unwrap();
         mock.to_screen
             .send(ScreenInstruction::PtyBytes(

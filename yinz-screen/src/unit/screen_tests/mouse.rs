@@ -635,23 +635,16 @@ fn pane_group_control_opens_in_the_grouping_clients_tab() {
         let launches: Vec<_> = pty_rx
             .try_iter()
             .filter_map(|(instruction, _)| match instruction {
-                PtyInstruction::FillPluginCwd(
-                    _,
-                    _,
-                    _,
-                    _,
-                    run_plugin,
-                    tab_id,
-                    _,
-                    acting_client,
-                    _,
-                    _,
-                    _,
-                    _,
-                    coordinates,
-                    _,
-                    _,
-                ) => Some((run_plugin, tab_id, acting_client, coordinates)),
+                PtyInstruction::FillPluginCwd(request) => {
+                    let FillPluginCwdRequest {
+                        run: run_plugin,
+                        tab_id,
+                        client_id: acting_client,
+                        floating_pane_coordinates: coordinates,
+                        ..
+                    } = *request;
+                    Some((run_plugin, tab_id, acting_client, coordinates))
+                },
                 _ => None,
             })
             .collect();

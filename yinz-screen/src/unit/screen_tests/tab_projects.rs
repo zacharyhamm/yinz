@@ -107,17 +107,17 @@ fn program_and_checkout_updates_wait_for_pane_creation_in_order() {
     for instruction in [
         ScreenInstruction::SetPaneTitlePrefix(pane_id, Some("yinz:topic".to_owned())),
         ScreenInstruction::UpdatePaneForegroundCommand(id, vec![], Some("/bin/zsh".to_owned())),
-        ScreenInstruction::NewPane(
+        ScreenInstruction::NewPane(Box::new(NewPaneRequest {
             pane_id,
-            None,
-            None,
-            None,
-            NewPanePlacement::default(),
-            false,
-            ClientTabIndexOrPaneId::ClientId(mock.main_client_id),
-            None,
-            false,
-        ),
+            initial_pane_title: None,
+            hold_for_command: None,
+            invoked_with: None,
+            new_pane_placement: NewPanePlacement::default(),
+            start_suppressed: false,
+            client_or_tab_index: ClientTabIndexOrPaneId::ClientId(mock.main_client_id),
+            completion_tx: None,
+            set_blocking: false,
+        })),
         ScreenInstruction::UpdatePaneForegroundCommand(
             id,
             vec!["/usr/bin/vim".to_owned()],

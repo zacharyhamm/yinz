@@ -2133,19 +2133,16 @@ fn editor_new_tab_keeps_absent_pane_key() {
     let command = json!({"OpenEditorPaneInNewTab":[{"path":"/host/input"},{}]});
     before_launch(&mut env, &command, PermissionType::OpenFiles);
     let result = screen_call(&mut env, command, |request| {
-        let ScreenInstruction::NewTab(
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            Some(panes),
-            _,
-            true,
-            client,
-            Some(mut done),
-        ) = request
+        let ScreenInstruction::NewTab(request) = request else {
+            panic!("{request:?}")
+        };
+        let yinz_bus::screen::NewTabRequest {
+            initial_panes: Some(panes),
+            should_change_focus_to_new_tab: true,
+            client_id: client,
+            completion_tx: Some(mut done),
+            ..
+        } = *request
         else {
             panic!("{request:?}")
         };
@@ -2178,8 +2175,14 @@ fn granted_floating_plugin_decline_returns_bare_null() {
     std::fs::write(&path, "(yinz-declare-pane)").unwrap();
     command["OpenPluginPaneFloating"]["plugin_url"] = json!(format!("file:{}", path.display()));
     let result = screen_call(&mut env, command, |request| {
-        let ScreenInstruction::NewFloatingPluginPane(_, _, _, _, _, client, Some(done), _, _) =
-            request
+        let ScreenInstruction::NewFloatingPluginPane(request) = request else {
+            panic!("{request:?}")
+        };
+        let yinz_bus::screen::NewFloatingPluginPaneRequest {
+            client_id: client,
+            completion_tx: Some(done),
+            ..
+        } = *request
         else {
             panic!("{request:?}")
         };

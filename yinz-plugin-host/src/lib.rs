@@ -51,7 +51,7 @@ use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::session_layout_metadata::SessionLayoutMetadata;
 use yinz_bus::{
-    pty::{PtyInstruction, ReplacedPane},
+    pty::{PtyInstruction, PtyNewTabRequest, PtyOverrideLayoutRequest, ReplacedPane},
     thread_bus::Bus,
     ServerInstruction,
 };
@@ -295,51 +295,54 @@ pub fn plugin_thread_main(
                     .context("failed to place pane tab plugin")
                     .non_fatal();
             },
-            PluginInstruction::Load(
-                should_float,
-                should_be_open_in_place,
-                close_replaced_pane,
-                pane_title,
-                run_plugin_or_alias,
-                tab_index,
-                pane_id_to_replace,
-                client_id,
-                size,
-                cwd,
-                focused_plugin_id,
-                skip_cache,
-                should_focus_plugin,
-                floating_pane_coordinates,
-                completion_tx,
-                overlay_placement,
-            ) => load_and_show(
-                ShowPane {
+            PluginInstruction::Load(request) => {
+                let LoadPluginRequest {
                     should_float,
-                    in_place: should_be_open_in_place,
-                    replaced: ReplacedPane::closed_if(close_replaced_pane),
-                    run: run_plugin_or_alias,
-                    title: pane_title,
-                    tab: tab_index,
+                    should_be_open_in_place,
+                    close_replaced_pane,
+                    pane_title,
+                    run_plugin_or_alias,
+                    tab_id: tab_index,
                     pane_id_to_replace,
-                    cwd,
-                    coordinates: floating_pane_coordinates,
-                    should_focus: should_focus_plugin,
-                    client_id: Some(client_id),
-                    completion: completion_tx,
-                    overlay: overlay_placement,
-                    reserved_slot: None,
-                },
-                PaneLoad {
+                    client_id,
                     size,
+                    cwd,
                     focused_plugin_id,
                     skip_cache,
-                },
-                client_id,
-                &mut plugin_bridge,
-                &bus,
-                &plugin_aliases,
-                &yinz_cwd,
-            ),
+                    should_focus_plugin,
+                    floating_pane_coordinates,
+                    completion_tx,
+                    overlay_placement,
+                } = *request;
+                load_and_show(
+                    ShowPane {
+                        should_float,
+                        in_place: should_be_open_in_place,
+                        replaced: ReplacedPane::closed_if(close_replaced_pane),
+                        run: run_plugin_or_alias,
+                        title: pane_title,
+                        tab: tab_index,
+                        pane_id_to_replace,
+                        cwd,
+                        coordinates: floating_pane_coordinates,
+                        should_focus: should_focus_plugin,
+                        client_id: Some(client_id),
+                        completion: completion_tx,
+                        overlay: overlay_placement,
+                        reserved_slot: None,
+                    },
+                    PaneLoad {
+                        size,
+                        focused_plugin_id,
+                        skip_cache,
+                    },
+                    client_id,
+                    &mut plugin_bridge,
+                    &bus,
+                    &plugin_aliases,
+                    &yinz_cwd,
+                )
+            },
             PluginInstruction::LoadIntoSlot {
                 run,
                 slot,
@@ -886,19 +889,22 @@ pub fn plugin_thread_main(
                     }
                 }
                 log::info!("startup: plugin NewTab tab={tab_id:?} client={client_id} dispatching PTY at {:?}", startup_started.elapsed());
-                drop(bus.senders.send_to_pty(PtyInstruction::NewTab(
-                    cwd,
-                    terminal_action,
-                    tab_layout,
-                    floating_panes_layout,
-                    tab_id,
-                    plugin_ids,
-                    initial_panes,
-                    block_on_first_terminal,
-                    should_change_focus_to_new_tab,
-                    requester,
-                    completion_tx,
-                )));
+                drop(
+                    bus.senders
+                        .send_to_pty(PtyInstruction::NewTab(Box::new(PtyNewTabRequest {
+                            cwd,
+                            terminal_action,
+                            tab_layout,
+                            floating_panes_layout,
+                            tab_id,
+                            plugin_ids,
+                            initial_panes,
+                            block_on_first_terminal,
+                            should_change_focus_to_new_tab,
+                            client_id: requester,
+                            completion_tx,
+                        }))),
+                );
             },
             PluginInstruction::OverrideLayout(
                 cwd,
@@ -987,16 +993,21 @@ pub fn plugin_thread_main(
                 }
 
                 // 3. Send to pty thread with all tab layouts and their plugin IDs
-                drop(bus.senders.send_to_pty(PtyInstruction::OverrideLayout(
-                    cwd,
-                    default_shell,
-                    tab_cleanup,
-                    tab_layouts_with_plugin_ids,
-                    retain_existing_terminal_panes,
-                    retain_existing_plugin_panes,
-                    requester,
-                    completion_tx,
-                )));
+                drop(
+                    bus.senders
+                        .send_to_pty(PtyInstruction::OverrideLayout(Box::new(
+                            PtyOverrideLayoutRequest {
+                                cwd,
+                                default_shell,
+                                tab_cleanup,
+                                tab_layouts_with_plugin_ids,
+                                retain_existing_terminal_panes,
+                                retain_existing_plugin_panes,
+                                client_id: requester,
+                                completion_tx,
+                            },
+                        ))),
+                );
             },
             PluginInstruction::ApplyCachedEvents {
                 load_id,

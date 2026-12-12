@@ -162,24 +162,26 @@ impl Harness {
                 run_plugin.configuration.insert(*key, *value);
             }
         }
-        let _ = self.to_plugin.send(PluginInstruction::Load(
-            Some(false),
-            false,
-            false,
-            Some("batching_test_plugin".to_owned()),
-            run_plugin,
-            Some(TabId::new(1)),
-            None,
-            self.client_id,
-            Size { cols: 80, rows: 20 },
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            None,
-        ));
+        let _ = self
+            .to_plugin
+            .send(PluginInstruction::Load(Box::new(LoadPluginRequest {
+                should_float: Some(false),
+                should_be_open_in_place: false,
+                close_replaced_pane: false,
+                pane_title: Some("batching_test_plugin".to_owned()),
+                run_plugin_or_alias: run_plugin,
+                tab_id: Some(TabId::new(1)),
+                pane_id_to_replace: None,
+                client_id: self.client_id,
+                size: Size { cols: 80, rows: 20 },
+                cwd: None,
+                focused_plugin_id: None,
+                skip_cache: false,
+                should_focus_plugin: None,
+                floating_pane_coordinates: None,
+                completion_tx: None,
+                overlay_placement: None,
+            })));
         self.wait_for("ready");
         if !permissions.is_empty() {
             self.wait_for("granted");
@@ -939,11 +941,14 @@ pub fn collapsed_reloads_of_an_unloaded_plugin_are_answered_by_the_add_plugin() 
     );
 
     // What the screen does once the pane exists.
-    let ScreenInstruction::AddPlugin(_, _, _, _, _, _, plugin_id, _, _, _, _, _, _, completion, _) =
-        add_plugins.pop().unwrap()
-    else {
+    let ScreenInstruction::AddPlugin(request) = add_plugins.pop().unwrap() else {
         unreachable!()
     };
+    let AddPluginRequest {
+        plugin_id,
+        completion_tx: completion,
+        ..
+    } = *request;
     let mut completion = completion.expect("the survivor carries its completion");
     completion.set_affected_pane_id(PaneId::Plugin(plugin_id));
     drop(completion);

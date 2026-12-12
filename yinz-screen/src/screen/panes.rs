@@ -14,6 +14,7 @@ use crate::tab::Tab;
 use crate::{ClientId, ServerInstruction};
 use std::time::Instant;
 use yinz_bus::pty::VteBytes;
+use yinz_bus::screen::NewPaneRequest;
 use yinz_bus::screen::{HoldForCommand, InitialTitle};
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::data::{Event, NewPanePlacement};
@@ -377,17 +378,19 @@ impl Screen {
                 return Ok(());
             };
             if self.core.tabs[&destination].is_pending() {
-                pending.waiting_for_tab.push(ScreenInstruction::NewPane(
-                    pid,
-                    initial_pane_title,
-                    hold_for_command,
-                    invoked_with,
-                    new_pane_placement,
-                    start_suppressed,
-                    original_target,
-                    completion_tx,
-                    set_blocking,
-                ));
+                pending
+                    .waiting_for_tab
+                    .push(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                        pane_id: pid,
+                        initial_pane_title,
+                        hold_for_command,
+                        invoked_with,
+                        new_pane_placement,
+                        start_suppressed,
+                        client_or_tab_index: original_target,
+                        completion_tx,
+                        set_blocking,
+                    })));
                 return Ok(());
             }
             client_or_tab_index = ClientTabIndexOrPaneId::TabIndexNoFocus(destination);
@@ -474,17 +477,19 @@ impl Screen {
             )
             && completion_tx.as_ref().is_none_or(|c| c.agent_tab.is_none())
         {
-            pending.waiting_for_tab.push(ScreenInstruction::NewPane(
-                pid,
-                initial_pane_title,
-                hold_for_command,
-                invoked_with,
-                new_pane_placement,
-                start_suppressed,
-                client_or_tab_index,
-                completion_tx,
-                set_blocking,
-            ));
+            pending
+                .waiting_for_tab
+                .push(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                    pane_id: pid,
+                    initial_pane_title,
+                    hold_for_command,
+                    invoked_with,
+                    new_pane_placement,
+                    start_suppressed,
+                    client_or_tab_index,
+                    completion_tx,
+                    set_blocking,
+                })));
             return Ok(());
         }
 
@@ -563,17 +568,19 @@ impl Screen {
                 .get(&destination.tab_id)
                 .is_some_and(|tab| tab.is_pending())
             {
-                pending.waiting_for_tab.push(ScreenInstruction::NewPane(
-                    pid,
-                    initial_pane_title,
-                    hold_for_command,
-                    invoked_with,
-                    new_pane_placement,
-                    start_suppressed,
-                    client_or_tab_index,
-                    completion_tx,
-                    set_blocking,
-                ));
+                pending
+                    .waiting_for_tab
+                    .push(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                        pane_id: pid,
+                        initial_pane_title,
+                        hold_for_command,
+                        invoked_with,
+                        new_pane_placement,
+                        start_suppressed,
+                        client_or_tab_index,
+                        completion_tx,
+                        set_blocking,
+                    })));
                 return Ok(());
             }
         }

@@ -160,19 +160,18 @@ fn launch_details(
     instruction: &ScreenInstruction,
 ) -> (String, BTreeMap<String, String>, Option<OverlayPlacement>) {
     match instruction {
-        ScreenInstruction::LaunchPlugin(
+        ScreenInstruction::LaunchPlugin(request) => match &request.run_plugin {
             RunPluginOrAlias::RunPlugin(RunPlugin {
                 location: RunPluginLocation::Yinz(plugin_tag),
                 configuration,
                 ..
-            }),
-            ..,
-            placement,
-        ) => (
-            plugin_tag.to_string(),
-            configuration.inner().clone(),
-            placement.clone(),
-        ),
+            }) => (
+                plugin_tag.to_string(),
+                configuration.inner().clone(),
+                request.overlay_placement.clone(),
+            ),
+            _ => panic!("expected a plugin launch, got {instruction:?}"),
+        },
         other => panic!("expected a plugin launch, got {other:?}"),
     }
 }
@@ -1593,29 +1592,31 @@ fn cli_and_ctrl_c_closes_destroy_replacement_chains_and_preserve_input() {
         let middle = PaneId::Plugin(PluginId::new(42));
         let visible = PaneId::Terminal(TerminalId::new(3));
         mock.to_screen
-            .send(ScreenInstruction::NewPane(
-                source,
-                None,
-                None,
-                None,
-                NewPanePlacement::default(),
-                false,
-                ClientTabIndexOrPaneId::ClientId(client),
-                None,
-                false,
-            ))
+            .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                pane_id: source,
+                initial_pane_title: None,
+                hold_for_command: None,
+                invoked_with: None,
+                new_pane_placement: NewPanePlacement::default(),
+                start_suppressed: false,
+                client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+                completion_tx: None,
+                set_blocking: false,
+            })))
             .unwrap();
         for (replacement, replaced) in [(middle, source), (visible, middle)] {
             mock.to_screen
-                .send(ScreenInstruction::ReplacePane(
-                    replacement,
-                    None,
-                    None,
-                    None,
-                    yinz_bus::pty::ReplacedPane::Suppress,
-                    ClientTabIndexOrPaneId::PaneId(replaced),
-                    None,
-                ))
+                .send(ScreenInstruction::ReplacePane(Box::new(
+                    ReplacePaneRequest {
+                        new_pane_id: replacement,
+                        hold_for_command: None,
+                        pane_title: None,
+                        invoked_with: None,
+                        replaced: yinz_bus::pty::ReplacedPane::Suppress,
+                        client_id_tab_index_or_pane_id: ClientTabIndexOrPaneId::PaneId(replaced),
+                        completion_tx: None,
+                    },
+                )))
                 .unwrap();
         }
         let mut input_completion = None;
@@ -1899,41 +1900,42 @@ fn explicit_close_before_creation_waits_for_removal_and_completion() {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ));
             let creation = if plugin {
-                ScreenInstruction::AddPlugin(
-                    Some(true),
-                    false,
-                    yinz_bus::pty::ReplacedPane::Suppress,
-                    yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
-                        "file:/path/to/fake/plugin",
-                        &None,
-                        None,
-                        None,
-                    )
-                    .unwrap(),
-                    None,
-                    None,
-                    crate::PluginId::new(42),
-                    None,
-                    None,
-                    false,
-                    None,
-                    Some(true),
-                    Some(client),
-                    None,
-                    None,
-                )
+                ScreenInstruction::AddPlugin(Box::new(AddPluginRequest {
+                    should_float: Some(true),
+                    should_be_in_place: false,
+                    replaced: yinz_bus::pty::ReplacedPane::Suppress,
+                    run_plugin_or_alias:
+                        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+                            "file:/path/to/fake/plugin",
+                            &None,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    pane_title: None,
+                    tab_id: None,
+                    plugin_id: crate::PluginId::new(42),
+                    pane_id_to_replace: None,
+                    cwd: None,
+                    start_suppressed: false,
+                    floating_pane_coordinates: None,
+                    should_focus_plugin: Some(true),
+                    client_id: Some(client),
+                    completion_tx: None,
+                    stated_overlay_placement: None,
+                }))
             } else {
-                ScreenInstruction::NewPane(
-                    id,
-                    None,
-                    None,
-                    None,
-                    NewPanePlacement::default(),
-                    false,
-                    ClientTabIndexOrPaneId::ClientId(client),
-                    None,
-                    false,
-                )
+                ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+                    pane_id: id,
+                    initial_pane_title: None,
+                    hold_for_command: None,
+                    invoked_with: None,
+                    new_pane_placement: NewPanePlacement::default(),
+                    start_suppressed: false,
+                    client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client),
+                    completion_tx: None,
+                    set_blocking: false,
+                }))
             };
             mock.to_screen.send(creation).unwrap();
             let completed = crate::route::wait_for_action_completion(rx, "close", false);
@@ -2091,19 +2093,21 @@ fn replacement_exit_buffered_before_layout_is_held_after_settlement() {
         ))
         .unwrap();
     mock.to_screen
-        .send(ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(crate::TerminalId::new(2), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            replacement,
-            false,
-            client,
-            None,
-            None,
-        ))
+        .send(ScreenInstruction::ApplyLayout(Box::new(
+            ApplyLayoutRequest {
+                layout: TiledPaneLayout::default(),
+                floating_panes_layout: vec![],
+                new_pane_pids: vec![(crate::TerminalId::new(2), None)],
+                new_floating_pane_pids: vec![],
+                adopted_terminals: vec![],
+                new_plugin_ids: HashMap::new(),
+                tab_id: replacement,
+                should_change_focus_to_new_tab: false,
+                client_id: client,
+                completion_tx: None,
+                blocking_terminal: None,
+            },
+        )))
         .unwrap();
     wait_for_settled_render(
         &received_server_instructions,
@@ -2125,9 +2129,7 @@ fn focused_last_tab_confirmation_goes_to_the_requesting_client() {
     screen.set_quit_notice(AGENT_PLUGIN_ID, None, true);
     screen.close_tab(CLIENT_2).unwrap();
     assert!(
-        matches!(launched_plugin(&receiver), Some(ScreenInstruction::LaunchPlugin(
-        _, _, _, _, _, _, _, client, ..
-    )) if client == CLIENT_2)
+        matches!(launched_plugin(&receiver), Some(ScreenInstruction::LaunchPlugin(request)) if request.client_id == CLIENT_2)
     );
 }
 
@@ -2185,32 +2187,32 @@ fn navigating_by_stable_id_recovers_suppressed_terminal_through_screen_thread() 
     let writer = mock.pty_writer_receiver.take().unwrap();
     for instruction in [
         ScreenInstruction::PtyBytes(TerminalId::new(0), b"parked transcript".to_vec()),
-        ScreenInstruction::NewTab(
-            None,
-            None,
-            Some(TiledPaneLayout::default()),
-            vec![],
-            None,
-            (Some(vec![]), Some(vec![])),
-            None,
-            false,
-            true,
-            client,
-            None,
-        ),
-        ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![(TerminalId::new(9), None)],
-            vec![],
-            vec![],
-            HashMap::new(),
-            TabId::new(1),
-            true,
-            client,
-            None,
-            None,
-        ),
+        ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (Some(vec![]), Some(vec![])),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: true,
+            client_id: client,
+            completion_tx: None,
+        })),
+        ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
+            layout: TiledPaneLayout::default(),
+            floating_panes_layout: vec![],
+            new_pane_pids: vec![(TerminalId::new(9), None)],
+            new_floating_pane_pids: vec![],
+            adopted_terminals: vec![],
+            new_plugin_ids: HashMap::new(),
+            tab_id: TabId::new(1),
+            should_change_focus_to_new_tab: true,
+            client_id: client,
+            completion_tx: None,
+            blocking_terminal: None,
+        })),
         ScreenInstruction::SuppressPane(PaneId::Terminal(TerminalId::new(0)), client),
         ScreenInstruction::PtyBytes(TerminalId::new(9), b"other tab".to_vec()),
     ] {

@@ -1,7 +1,9 @@
 use crate::delivery::Delivery;
 use crate::migration::{PtyRequest, ScreenRequest};
 use crate::pty::PtyInstruction;
-use crate::screen::{OverrideTabCleanup, ScreenInstruction};
+use crate::screen::{
+    ApplyLayoutRequest, OverrideLayoutCompleteRequest, OverrideTabCleanup, ScreenInstruction,
+};
 use crate::thread_bus::ThreadSenders;
 use crate::ClientId;
 use std::time::Instant;
@@ -32,28 +34,28 @@ fn required_screen_instructions() -> Vec<ScreenInstruction> {
             result: Ok(vec![]),
         }),
         ScreenInstruction::ConfirmTerminalPlacement(TerminalId::new(1), 0),
-        ScreenInstruction::ApplyLayout(
-            TiledPaneLayout::default(),
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            Default::default(),
-            TabId::new(0),
-            false,
-            client,
-            None,
-            None,
-        ),
-        ScreenInstruction::OverrideLayoutComplete(
-            vec![],
-            vec![],
-            OverrideTabCleanup::default(),
-            false,
-            false,
-            client,
-            None,
-        ),
+        ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
+            layout: TiledPaneLayout::default(),
+            floating_panes_layout: vec![],
+            new_pane_pids: vec![],
+            new_floating_pane_pids: vec![],
+            adopted_terminals: vec![],
+            new_plugin_ids: Default::default(),
+            tab_id: TabId::new(0),
+            should_change_focus_to_new_tab: false,
+            client_id: client,
+            completion_tx: None,
+            blocking_terminal: None,
+        })),
+        ScreenInstruction::OverrideLayoutComplete(Box::new(OverrideLayoutCompleteRequest {
+            tab_results: vec![],
+            failed_tabs: vec![],
+            tab_cleanup: OverrideTabCleanup::default(),
+            retain_existing_terminal_panes: false,
+            retain_existing_plugin_panes: false,
+            client_id: client,
+            completion_tx: None,
+        })),
         ScreenInstruction::SaveSession(client, None),
         ScreenInstruction::AgentReport(report(), Instant::now()),
     ]

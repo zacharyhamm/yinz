@@ -4,7 +4,9 @@ use super::{pane_start_failure, send_pane_error_to_screen, Pty, SpawnJob};
 use crate::os_input_output::AsyncReader;
 use crate::plugins::{PluginId, PluginInstruction};
 use crate::route::NotificationEnd;
-use crate::screen::{ScreenInstruction, TabOverrideResult};
+use crate::screen::{
+    ApplyLayoutRequest, OverrideLayoutCompleteRequest, ScreenInstruction, TabOverrideResult,
+};
 use crate::{ClientId, ServerInstruction};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -352,19 +354,21 @@ impl Pty {
         if let Err(error) = self
             .bus
             .senders
-            .send_to_screen(ScreenInstruction::ApplyLayout(
-                layout,
-                floating_panes_layout,
-                new_tab_pane_ids.clone(),
-                new_tab_floating_pane_ids.clone(),
-                adopted_terminals,
-                plugin_ids,
-                tab_index,
-                should_change_focus_to_new_tab,
-                client_id,
-                direct_completion_tx,
-                blocking_terminal,
-            ))
+            .send_to_screen(ScreenInstruction::ApplyLayout(Box::new(
+                ApplyLayoutRequest {
+                    layout,
+                    floating_panes_layout,
+                    new_pane_pids: new_tab_pane_ids.clone(),
+                    new_floating_pane_pids: new_tab_floating_pane_ids.clone(),
+                    adopted_terminals,
+                    new_plugin_ids: plugin_ids,
+                    tab_id: tab_index,
+                    should_change_focus_to_new_tab,
+                    client_id,
+                    completion_tx: direct_completion_tx,
+                    blocking_terminal,
+                },
+            )))
         {
             self.abandon_layout(&panes);
             self.discard_layout_plugins(plugin_ids_to_close);
@@ -655,15 +659,17 @@ impl Pty {
         if let Err(error) =
             self.bus
                 .senders
-                .send_to_screen(ScreenInstruction::OverrideLayoutComplete(
-                    all_tab_results,
-                    failed_tabs,
-                    pending.tab_cleanup,
-                    pending.retain_existing_terminal_panes,
-                    pending.retain_existing_plugin_panes,
-                    pending.client_id,
-                    pending.completion_tx,
-                ))
+                .send_to_screen(ScreenInstruction::OverrideLayoutComplete(Box::new(
+                    OverrideLayoutCompleteRequest {
+                        tab_results: all_tab_results,
+                        failed_tabs,
+                        tab_cleanup: pending.tab_cleanup,
+                        retain_existing_terminal_panes: pending.retain_existing_terminal_panes,
+                        retain_existing_plugin_panes: pending.retain_existing_plugin_panes,
+                        client_id: pending.client_id,
+                        completion_tx: pending.completion_tx,
+                    },
+                )))
         {
             self.close_unplaced_layout_panes(spawned_ids, &deferred_spawns);
             self.discard_layout_plugins(plugin_ids_to_close);

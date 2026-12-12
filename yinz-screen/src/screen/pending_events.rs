@@ -6,6 +6,7 @@ use crate::background_jobs::BackgroundJob;
 use crate::panes::PaneId;
 use crate::ClientId;
 use std::collections::{HashMap, HashSet};
+use yinz_bus::screen::NewPaneRequest;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 
@@ -17,17 +18,18 @@ pub(super) fn replay_pending_pane_event(
     pending: &mut PendingEvents,
 ) -> Result<()> {
     match event {
-        ScreenInstruction::NewPane(
-            pid,
-            title,
-            hold,
-            invoked_with,
-            placement,
-            suppressed,
-            target,
-            completion,
-            blocking,
-        ) => {
+        ScreenInstruction::NewPane(request) => {
+            let NewPaneRequest {
+                pane_id: pid,
+                initial_pane_title: title,
+                hold_for_command: hold,
+                invoked_with,
+                new_pane_placement: placement,
+                start_suppressed: suppressed,
+                client_or_tab_index: target,
+                completion_tx: completion,
+                set_blocking: blocking,
+            } = *request;
             screen
                 .place_new_pane(
                     pid,

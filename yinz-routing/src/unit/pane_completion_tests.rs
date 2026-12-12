@@ -182,11 +182,12 @@ fn pane_creation_waits_for_placement_past_the_action_timeout() {
                 _ => panic!("unexpected pty instruction"),
             },
             recv(screen_rx) -> instruction => match instruction.unwrap().0 {
-                ScreenInstruction::NewTiledPluginPane(_, _, _, _, _, Some(completion), _, _)
-                | ScreenInstruction::NewFloatingPluginPane(_, _, _, _, _, _, Some(completion), _, _)
-                | ScreenInstruction::NewInPlacePluginPane(_, _, _, _, _, _, Some(completion), _, _) => completion,
+                ScreenInstruction::NewTiledPluginPane(request) => request.completion_tx,
+                ScreenInstruction::NewFloatingPluginPane(request) => request.completion_tx,
+                ScreenInstruction::NewInPlacePluginPane(request) => request.completion_tx,
                 _ => panic!("unexpected screen instruction"),
-            },
+            }
+            .expect("the plugin pane request carries a completion"),
             default(Duration::from_secs(10)) => panic!("{name} was not dispatched"),
         };
         routes.push((name, completion, result_rx, route));
