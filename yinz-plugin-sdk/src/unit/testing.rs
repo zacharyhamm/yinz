@@ -93,3 +93,93 @@ fn sdk_scripts_are_strict() {
         }
     }
 }
+
+// Send fixed wire orders instead of relying on randomized HashSet iteration.
+struct Emit(Json);
+impl Plugin for Emit {
+    fn update(&mut self, _: Event, h: &mut Host<'_>) -> bool {
+        if let Ok(reply) = h.raw_json(self.0.clone()) {
+            assert_eq!(reply, Json::Null);
+        }
+        false
+    }
+}
+
+fn assert_mismatch(mut t: Harness<impl Plugin>) {
+    let error = t.update(actor(1), Event::InputReceived).unwrap_err();
+    assert!(matches!(error, Error::Wire(s) if s.contains("scripted command mismatch")));
+    assert!(t.verify().is_err());
+    assert_eq!(t.commands().len(), 1);
+    assert_eq!(t.terminals().len(), 1);
+}
+
+#[test]
+fn sdk_typed_subscriptions_require_the_scripted_operation() {
+    use crate::types::data::EventType::{InputReceived, TabUpdate};
+
+    struct Subscriber;
+    impl Plugin for Subscriber {
+        fn update(&mut self, _: Event, h: &mut Host<'_>) -> bool {
+            let command = PluginCommand::Subscribe([InputReceived, TabUpdate].into());
+            matches!(h.command(command), Ok(TypedReply::Unit(())))
+        }
+    }
+
+    let mut t = Harness::start(Subscriber, parent()).unwrap();
+    let events = [TabUpdate, InputReceived].into();
+    t.expect(PluginCommand::Subscribe(events), TypedReply::Unit(()))
+        .unwrap();
+    assert!(
+        t.update(actor(1), Event::InputReceived)
+            .unwrap()
+            .render_requested
+    );
+    t.verify().unwrap();
+
+    let mut t = Harness::start(Subscriber, parent()).unwrap();
+    let events = [TabUpdate, InputReceived].into();
+    t.expect(PluginCommand::Unsubscribe(events), TypedReply::Unit(()))
+        .unwrap();
+    assert_mismatch(t);
+}
+
+#[test]
+fn sdk_typed_subscriptions_match_event_sets() {
+    use crate::types::data::EventType::{InputReceived, TabUpdate};
+
+    let events = [TabUpdate, InputReceived];
+    for (tag, expected) in [
+        ("Subscribe", PluginCommand::Subscribe(events.into())),
+        ("Unsubscribe", PluginCommand::Unsubscribe(events.into())),
+    ] {
+        let first = json!({(tag): ["TabUpdate", "InputReceived"]});
+        let reversed = json!({(tag): ["InputReceived", "TabUpdate"]});
+        for wire in [&first, &reversed] {
+            let mut t = Harness::start(Emit(wire.clone()), parent()).unwrap();
+            t.expect(expected.clone(), TypedReply::Unit(())).unwrap();
+            let f = t.update(actor(1), Event::InputReceived).unwrap();
+            assert_eq!(f, Finished::success(4, Value::Unit));
+            assert_eq!(&t.commands()[0].call.command, wire);
+            assert_eq!(t.commands()[0].decoded.as_ref(), Some(&expected));
+            t.verify().unwrap();
+        }
+
+        let different = json!({(tag): ["PaneUpdate", "InputReceived"]});
+        let mut t = Harness::start(Emit(different), parent()).unwrap();
+        t.expect(expected, TypedReply::Unit(())).unwrap();
+        assert_mismatch(t);
+
+        let mut t = Harness::start(Emit(reversed), parent()).unwrap();
+        t.expect_raw(first, Ok(Json::Null));
+        assert_mismatch(t);
+    }
+}
+
+#[test]
+fn sdk_typed_write_preserves_byte_order() {
+    let reversed = protocol::encode_command(PluginCommand::Write(vec![2, 1])).unwrap();
+    let mut t = Harness::start(Emit(reversed), parent()).unwrap();
+    t.expect(PluginCommand::Write(vec![1, 2]), TypedReply::Unit(()))
+        .unwrap();
+    assert_mismatch(t);
+}

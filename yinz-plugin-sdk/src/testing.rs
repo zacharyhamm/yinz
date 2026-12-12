@@ -68,6 +68,20 @@ pub struct Recorded {
     pub decoded: Option<PluginCommand>,
 }
 
+enum ExpectedCommand {
+    Exact(Json),
+    Subscription(Box<PluginCommand>),
+}
+
+impl ExpectedCommand {
+    fn matches(&self, actual: &Recorded) -> bool {
+        match self {
+            Self::Exact(json) => actual.call.command == *json,
+            Self::Subscription(command) => actual.decoded.as_ref() == Some(command.as_ref()),
+        }
+    }
+}
+
 pub struct Harness<P> {
     pub(crate) driver: Driver<P, Memory>,
 }
@@ -92,18 +106,25 @@ impl<P: Plugin> Harness<P> {
         &self.driver.wire.io.terminals
     }
 
-    /// Queue one exact command and a matching typed success.
+    /// Queue a command and a matching typed success. Subscribe and Unsubscribe
+    /// compare event sets by membership. Other commands match their exact JSON.
     pub fn expect(&mut self, command: PluginCommand, reply: TypedReply) -> Result<(), Error> {
         let kind = CommandType::from(&command);
-        self.expect_raw(
-            protocol::encode_command(command).map_err(Error::local)?,
-            Ok(protocol::encode_typed_reply(&kind, reply).map_err(Error::local)?),
-        );
+        let expected = match command {
+            PluginCommand::Subscribe(_) | PluginCommand::Unsubscribe(_) => {
+                ExpectedCommand::Subscription(Box::new(command))
+            },
+            _ => ExpectedCommand::Exact(protocol::encode_command(command).map_err(Error::local)?),
+        };
+        let reply = protocol::encode_typed_reply(&kind, reply).map_err(Error::local)?;
+        self.driver.wire.io.script.push_back((expected, Ok(reply)));
         Ok(())
     }
-    /// Queue a bare success or host diagnostic.
+    /// Match exact command JSON, including array order, and return a bare
+    /// success or host diagnostic.
     pub fn expect_raw(&mut self, command: Json, reply: Result<Json, String>) {
-        self.driver.wire.io.script.push_back((command, reply));
+        let expected = ExpectedCommand::Exact(command);
+        self.driver.wire.io.script.push_back((expected, reply));
     }
     pub fn verify(&self) -> Result<(), Error> {
         let io = &self.driver.wire.io;
@@ -161,7 +182,7 @@ pub(crate) struct Memory {
     input: VecDeque<u8>,
     output: Vec<u8>,
     init: Initialize,
-    script: VecDeque<(Json, Result<Json, String>)>,
+    script: VecDeque<(ExpectedCommand, Result<Json, String>)>,
     commands: Vec<Recorded>,
     terminals: Vec<Finished>,
     failed: bool,
@@ -232,11 +253,7 @@ impl Write for Memory {
                     .script
                     .pop_front()
                     .ok_or_else(|| io::Error::other("unscripted command"))?;
-                if !self
-                    .commands
-                    .last()
-                    .is_some_and(|r| r.call.command == expected)
-                {
+                if !self.commands.last().is_some_and(|r| expected.matches(r)) {
                     return Err(io::Error::other("scripted command mismatch"));
                 }
                 let next_id = exchange_id
