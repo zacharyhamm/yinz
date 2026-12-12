@@ -254,13 +254,14 @@ impl<'a> Callback<'a> {
         source: &str,
         source_path: &Path,
         sources: SourceParams,
+        identity: yinz_steel::worker::Initialization,
         path: &Path,
         tag: &str,
     ) -> Result<()> {
         let context = || format!("evaluating Steel plugin {}", path.display());
         let mut outcome = self
             .worker
-            .eval_with_source_root(source, Some(source_path), sources)
+            .initialize(identity, source, source_path, sources)
             .with_context(context)?;
         self.output.push_str(&outcome.output);
         outcome.collect_logs(&mut self.logs);
@@ -423,7 +424,10 @@ impl SteelPlugin {
         }
         // The session generation registry is local to the host process.
         let sources = SourceParams {
-            entry: yinz_runtime::builtin_generation::source_path(&source_path)?,
+            entry: std::path::absolute(yinz_runtime::builtin_generation::source_path(
+                &source_path,
+            )?)
+            .context("absolute plugin entry")?,
             repository_root: env
                 .plugin_config
                 .repository_root
@@ -446,55 +450,92 @@ impl SteelPlugin {
         let marker = probe.clone();
         let tag = log_tag(&env.log_identity(), &env.plugin_config.path);
         let stderr = stderr_tag(&tag, generation, worker);
+        let resolve = || -> Result<std::path::PathBuf> {
+            if let Some(pin) = &env.worker_image {
+                return Ok(pin.path().to_owned());
+            }
+            crate::plugin_authoring::worker::server_executable()
+        };
         #[cfg(test)]
-        let binary = match &env.steel_fixture {
+        let binary = match env.steel_fixture.as_ref().or(env.strict_peer.as_ref()) {
             Some(path) => path.clone(),
-            None => crate::plugin_authoring::worker::server_executable()?,
+            None => resolve()?,
         };
         #[cfg(not(test))]
-        let binary = crate::plugin_authoring::worker::server_executable()?;
+        let binary = resolve()?;
         let worker_started = Instant::now();
-        let runtime = Runtime::new_with_stderr(
-            &binary,
-            move |actor, permission_id, command| {
-                #[cfg(test)]
-                if let Some(name) = command.as_str().filter(|s| s.starts_with("describe-")) {
-                    marker.record(Report::Command(name.into()));
-                }
-                let mut host = commands
-                    .lock()
-                    .map_err(|_| anyhow!("Steel host lock poisoned"))?;
-                let env = host
-                    .as_mut()
-                    .context("host commands are unavailable during module initialization")?;
-                dispatch(env, actor, permission_id, command)
-            },
-            move |bytes| {
-                let text = String::from_utf8_lossy(bytes);
-                if text.contains('\r') {
-                    publish(&stderr, &text.replace("\r\n", "\n").replace('\r', "\\r"));
-                } else {
-                    publish(&stderr, &text);
-                }
-                Ok(())
-            },
-        );
+        let host_callback = move |actor, permission_id, command: Value| {
+            #[cfg(test)]
+            if let Some(name) = command.as_str().filter(|s| s.starts_with("describe-")) {
+                marker.record(Report::Command(name.into()));
+            }
+            let mut host = commands
+                .lock()
+                .map_err(|_| anyhow!("Steel host lock poisoned"))?;
+            let env = host
+                .as_mut()
+                .context("host commands are unavailable during module initialization")?;
+            dispatch(env, actor, permission_id, command)
+        };
+        let report = move |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            if text.contains('\r') {
+                publish(&stderr, &text.replace("\r\n", "\n").replace('\r', "\\r"));
+            } else {
+                publish(&stderr, &text);
+            }
+            Ok(())
+        };
+        let launch = if let Some(pin) = &env.worker_image
+            && pin.verified_image()?
+        {
+            yinz_steel::worker::Launch::VerifiedImage(pin.path())
+        } else {
+            yinz_steel::worker::Launch::Strict(&binary)
+        };
+        let cancellation = [env.cancel.clone(), client_cancel.clone()];
+        #[cfg(test)]
+        let runtime = if env.owned_steel {
+            Runtime::owned_test(&binary, host_callback, report)
+        } else if env.steel_fixture.is_some() {
+            Runtime::historical_with_stderr(&binary, host_callback, report)
+        } else {
+            Runtime::launch(launch, cancellation, host_callback, report)
+        };
+        #[cfg(not(test))]
+        let runtime = Runtime::launch(launch, cancellation, host_callback, report);
         log::info!(
             "startup: {} plugin={} client={} generation={generation} phase=worker_ready elapsed={:?} ok={}",
             env.log_identity(), env.plugin_id, env.client_id, worker_started.elapsed(), runtime.is_ok()
         );
-        let mut runtime = runtime?;
+        let runtime = runtime?;
+        env.runner = runtime.ready().cloned();
+        if worker.is_some() {
+            env.require_capability("workers")?;
+        }
         #[cfg(test)]
         source_observation::report(&source_path, generation, source_observation::Phase::Ready);
         let identity = crate::host_bridge::server_identity(&env.server_session)?;
-        let metadata = runtime.set_server_metadata(yinz_steel::ServerMetadata {
-            binary: identity.server_binary,
-            session: Some(identity.server_session),
-            incarnation: Some(identity.server_incarnation.to_owned()),
-        })?;
-        publish(&tag, &metadata.output);
-        publish(&tag, &metadata.logs);
-        metadata.result?;
+        let initialization = yinz_steel::worker::Initialization {
+            plugin: yinz_plugin_protocol::v1::Plugin {
+                id: env.plugin_id.get(),
+                generation,
+                location: env.plugin_config.location.clone(),
+            },
+            role: worker.map_or(yinz_plugin_protocol::v1::Role::Parent, |name| {
+                yinz_plugin_protocol::v1::Role::Worker(yinz_plugin_protocol::v1::Worker {
+                    name: name.into(),
+                })
+            }),
+            server: yinz_steel::ServerMetadata {
+                binary: identity.server_binary,
+                session: Some(identity.server_session),
+                incarnation: Some(identity.server_incarnation.to_owned()),
+            },
+        };
+        if env.cancel.load(Ordering::Acquire) || client_cancel.load(Ordering::Acquire) {
+            bail!(CANCELLED_BY_HOST)
+        }
         let interrupt = runtime.interruption_handle();
         let watcher = {
             #[cfg(test)]
@@ -545,11 +586,12 @@ impl SteelPlugin {
             render_owners: Default::default(),
             first_render_started: Some(started),
         };
-        if plugin
-            .env()
-            .workers
-            .as_ref()
-            .is_some_and(|workers| workers.parent_generation == generation)
+        if plugin.env().require_capability("web").is_ok()
+            && plugin
+                .env()
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.parent_generation == generation)
         {
             plugin.env().web.register(
                 plugin.env().plugin_id,
@@ -565,6 +607,7 @@ impl SteelPlugin {
                 source,
                 &source_path,
                 sources,
+                initialization,
                 path,
                 &log_tag(&log_identity, path),
             )?;
@@ -824,6 +867,7 @@ impl SteelPlugin {
         if let Some(changed) = self.repl_pipe(message)? {
             return Ok(changed);
         }
+        self.env().require_capability("pipe")?;
         let message = serde_json::to_value(message).context("encoding Steel pipe message")?;
         self.call_for_redraw(|runtime| runtime.pipe(message))
     }
@@ -831,6 +875,7 @@ impl SteelPlugin {
     pub fn palette(&mut self, message: &yinz_types::command_palette::Message) -> Result<bool> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Palette");
+        self.env().require_capability("palette")?;
         let message = serde_json::to_value(message).context("encoding Steel palette message")?;
         self.call_for_redraw(|runtime| runtime.palette(message))
     }
@@ -838,6 +883,7 @@ impl SteelPlugin {
     pub fn web(&mut self, request: serde_json::Value) -> Result<bool> {
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Web");
+        self.env().require_capability("web")?;
         self.call_for_redraw(|runtime| runtime.web(request))
     }
 
@@ -853,7 +899,13 @@ impl SteelPlugin {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn render(&mut self, rows: usize, columns: usize) -> Result<Vec<u8>> {
+        Ok(self.render_optional(rows, columns)?.unwrap_or_default())
+    }
+
+    pub fn render_optional(&mut self, rows: usize, columns: usize) -> Result<Option<Vec<u8>>> {
+        self.env().require_capability("render")?;
         #[cfg(test)]
         let _callback = crate::reply_verifier::callback("Render");
         let client = self.env().client_id;
@@ -862,9 +914,7 @@ impl SteelPlugin {
         let frame = self
             .with_lifecycle(|runtime| runtime.render(rows, columns))?
             .frame
-            .unwrap_or_default()
-            .replace('\n', "\n\r")
-            .into_bytes();
+            .map(|text| text.replace('\n', "\n\r").into_bytes());
         if !self.is_disposed()
             && let Some(startup) = self.first_render_started.take()
         {

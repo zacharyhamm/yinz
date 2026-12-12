@@ -1909,3 +1909,13 @@ fn repl_oversized_reply_keeps_session() {
     wait("recovered=102");
     send(":quit\n");
 }
+
+#[test]
+fn v1_repl_short_eval_with_session_host_access() {
+    let session = Session::new();
+    let expression = r#"(if (number? (hash-ref (yinz-command "GetPluginIds") "plugin_id")) (+ 20 22) (error "missing plugin ID"))"#;
+    assert_eq!(
+        success(session.run(&["repl", "-e", expression], None)),
+        json!(42)
+    );
+}

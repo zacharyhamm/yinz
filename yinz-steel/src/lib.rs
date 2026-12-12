@@ -176,12 +176,7 @@ impl Write for Output {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ServerMetadata {
-    pub binary: String,
-    pub session: Option<String>,
-    pub incarnation: Option<String>,
-}
+pub use yinz_plugin_protocol::v1::ServerMetadata;
 
 pub struct Runtime {
     engine: Engine,

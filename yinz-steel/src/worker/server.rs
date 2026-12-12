@@ -15,11 +15,16 @@ use super::protocol::{
 use super::{Entry, LifecycleResult};
 use crate::{modules::SourceRoot, Runtime};
 
-struct Stdio;
+mod wire;
+pub(super) use wire::Wire;
+struct Stdio(Option<Mutex<Wire>>);
 
 impl FrameIo for Stdio {
+    fn wire(&self) -> Option<&Mutex<Wire>> {
+        self.0.as_ref()
+    }
     fn input(&self) -> impl Read + '_ {
-        io::stdin().lock()
+        wire::input()
     }
 
     fn output(&self) -> impl Write + '_ {
@@ -29,7 +34,25 @@ impl FrameIo for Stdio {
 
 pub fn run_worker() -> Result<()> {
     confine_process().context("limit Steel worker resources")?;
-    run(Stdio)
+    run(Stdio(Some(Mutex::new(Wire::start(
+        super::compat::Limits::DEFAULT,
+    )?))))
+}
+
+#[cfg(feature = "test-support")]
+pub fn run_history() -> Result<()> {
+    confine_process().context("limit Steel worker resources")?;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == [super::ARG] {
+        return run(Stdio(None));
+    }
+    anyhow::ensure!(
+        args == ["reduced-1", "8192", "2048", "2048", "256"],
+        "unknown Steel test profile"
+    );
+    run(Stdio(Some(Mutex::new(Wire::start(
+        super::compat::Limits::REDUCED,
+    )?))))
 }
 
 struct CallbackFailure {
@@ -131,6 +154,12 @@ impl<T: FrameIo> Transport<T> {
         request
             .check_callback(&codec)
             .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
+        if let Some(wire) = self.io.wire() {
+            return wire
+                .lock()
+                .map_err(|_| anyhow!("runner state poisoned"))?
+                .callback(request);
+        }
         self.io
             .write_frame(Phase::CallbackRequest, &request)
             .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
@@ -140,6 +169,11 @@ impl<T: FrameIo> Transport<T> {
     }
 
     fn check_failure(&self) -> Result<()> {
+        if let Some(wire) = self.io.wire() {
+            wire.lock()
+                .map_err(|_| anyhow!("runner state poisoned"))?
+                .check()?;
+        }
         let failure = self
             .failure
             .lock()
@@ -227,18 +261,30 @@ fn run(io: impl FrameIo) -> Result<()> {
     let mut sources = None;
     #[cfg(test)]
     transport.io.setup(&mut runtime);
-    transport
-        .io
-        .write_frame(
-            Phase::Ready,
-            &Response::Finished(Finished::empty(Arm::Ok(Output::Ready))),
-        )
-        .map_err(|error| frame_error(error, Phase::Ready))?;
+    if let Some(wire) = transport.io.wire() {
+        wire.lock()
+            .map_err(|_| anyhow!("runner state poisoned"))?
+            .ready()?;
+    } else {
+        transport
+            .io
+            .write_frame(
+                Phase::Ready,
+                &Response::Finished(Finished::empty(Arm::Ok(Output::Ready))),
+            )
+            .map_err(|error| frame_error(error, Phase::Ready))?;
+    }
     let mut completed = false;
     let mut prior = 0;
     let mut raw = 0;
     loop {
-        let (entry, request) = transport.io.read_outer()?;
+        let (entry, request) = if let Some(wire) = transport.io.wire() {
+            wire.lock()
+                .map_err(|_| anyhow!("runner state poisoned"))?
+                .read(&mut runtime)?
+        } else {
+            transport.io.read_outer()?
+        };
         let mut operation = match request {
             Request::Call(op) => {
                 runtime.output.reset_charge()?;
@@ -401,7 +447,15 @@ fn operation_error(error: anyhow::Error) -> FinishedError {
 }
 
 fn admit_worker_value(io: &impl FrameIo, value: Output) -> Result<bool> {
-    match io.stage_frame(Phase::Finished, &LegacyReply::Finished(Arm::Ok(value))) {
+    let projection = LegacyReply::Finished(Arm::Ok(value));
+    if let Some(wire) = io.wire() {
+        let limits = wire
+            .lock()
+            .map_err(|_| anyhow!("runner state poisoned"))?
+            .limits;
+        return Ok(yinz_plugin_protocol::v1::measure(&projection)? <= limits.ports.frame);
+    }
+    match io.stage_frame(Phase::Finished, &projection) {
         Ok(_) => Ok(true),
         Err(FrameError::PayloadTooLarge { .. }) => Ok(false),
         Err(error) => Err(frame_error(error, Phase::Finished)),
@@ -495,7 +549,15 @@ pub(super) fn respond(
     logs: Logs,
     phase: Phase,
 ) -> Result<usize> {
-    let layout = protocol::layout(&result, prior, &output, &logs)?;
+    let layout = if let Some(wire) = io.wire() {
+        let limits = wire
+            .lock()
+            .map_err(|_| anyhow!("runner state poisoned"))?
+            .limits;
+        protocol::layout_with(&result, prior, &output, &logs, limits)?
+    } else {
+        protocol::layout(&result, prior, &output, &logs)?
+    };
     let next = if matches!(result, Arm::Ok(Output::Eval(_))) {
         0
     } else {
@@ -513,6 +575,19 @@ fn send_result(
     layout: protocol::Layout,
     mut phase: Phase,
 ) -> Result<()> {
+    if let Some(wire) = io.wire() {
+        if matches!(layout.encoding, Encoding::Limit) {
+            result = match result {
+                Arm::Ok(Output::Eval(_)) => Arm::EvalLimit,
+                Arm::Ent(_) => Arm::Ent(FINISHED_LIMIT_MESSAGE.into()),
+                _ => Arm::Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into())),
+            };
+        }
+        return wire
+            .lock()
+            .map_err(|_| anyhow!("runner state poisoned"))?
+            .finish(result, output, logs);
+    }
     let mut prefix = None;
     match layout.encoding {
         Encoding::Limit => {

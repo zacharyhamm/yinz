@@ -1,0 +1,23 @@
+[
+{"Ready":{"exchange_id":1,"version":1,"runner":{"name":"script","version":"2"},"capabilities":["render","pipe","palette","web","workers","eval","future"]}},
+{"HostCall":{"exchange_id":4,"permission_id":null,"command":"GetPluginIds"}},
+{"HostCall":{"exchange_id":5,"actor":null,"permission_id":"p","command":"GetPluginIds"}},
+{"HostCall":{"exchange_id":6,"actor":{"id":2,"generation":"00000000-0000-0000-0000-000000000000"},"permission_id":"p","command":"GetPluginIds"}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Frame":""}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unchanged"},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Status":{"finished":true}}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Eval":{"values":["42"]}}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Pane":true}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":{"Names":["one"]}},"render_requested":false,"loaded":false,"output":"","diagnostics":""}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":"Entry"}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":"EvalLimit"}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"error"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","error_detail":{"Setup":["cause"]}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"a","edit":{"written":1,"keep":1,"suffix":"Unchanged"}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"a","edit":{"written":1,"keep":1,"suffix":{"Replace":"last"}}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"failed"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"bind","eval":{"output":"first","diagnostics":"log"}}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Ok":"Unit"},"render_requested":false,"loaded":false,"output":"last","diagnostics":"","busy":true,"worker_init":{"phase":"bind","eval":{"output":"first","diagnostics":"log"}}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"worker initialization error exceeds public frame limit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"bind","eval":{"output":"first","diagnostics":"log"}},"error_detail":{"InitErrorLimit":"bind"}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"failed"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"eval","eval":{"output":"first","diagnostics":"log"}}}},
+{"Finished":{"exchange_id":18446744073709551615,"value":{"Err":"worker initialization error exceeds public frame limit"},"render_requested":false,"loaded":false,"output":"","diagnostics":"","busy":false,"worker_init":{"phase":"eval","eval":{"output":"first","diagnostics":"log"}},"error_detail":{"InitErrorLimit":"eval"}}}
+]

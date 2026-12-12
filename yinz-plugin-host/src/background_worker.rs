@@ -78,6 +78,7 @@ struct Worker {
 pub(crate) struct Workers {
     pub parent_generation: u64,
     workers: Mutex<HashMap<String, Worker>>,
+    closed: AtomicBool,
     pub(super) permissions: Mutex<super::permissions::Permissions>,
 }
 
@@ -118,6 +119,7 @@ impl Workers {
         Self {
             parent_generation,
             workers: Mutex::default(),
+            closed: AtomicBool::new(false),
             permissions: Mutex::default(),
         }
     }
@@ -145,6 +147,15 @@ impl Workers {
         #[cfg(test)]
         let life = producer.as_ref().map(|p| p.life.clone());
         // Guest execution and synchronous host ops stay outside Tokio, just like the UI runtime.
+        let mut workers = self.workers.lock().to_anyhow()?;
+        anyhow::ensure!(
+            !self.closed.load(Ordering::Acquire),
+            "worker registry closed"
+        );
+        workers.try_reserve(1).context("reserve worker handle")?;
+        let std::collections::hash_map::Entry::Vacant(slot) = workers.entry(name.clone()) else {
+            bail!("worker {name:?} already running")
+        };
         let thread = thread::Builder::new()
             .name(format!("plugin-worker-{generation}"))
             .spawn(move || {
@@ -184,21 +195,15 @@ impl Workers {
             }
         }
         let thread = thread.context("starting Plugin worker thread")?;
-        self.workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                name,
-                Worker {
-                    #[cfg(test)]
-                    life,
-                    generation,
-                    sender,
-                    queued_bytes: Arc::default(),
-                    cancel,
-                    thread,
-                },
-            );
+        slot.insert(Worker {
+            #[cfg(test)]
+            life,
+            generation,
+            sender,
+            queued_bytes: Arc::default(),
+            cancel,
+            thread,
+        });
         Ok(())
     }
 
@@ -256,7 +261,11 @@ impl Workers {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stop();
-        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
+        let workers = {
+            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::Release);
+            std::mem::take(&mut *workers)
+        };
         for worker in workers.values() {
             worker.cancel.store(true, Ordering::Release);
             let _sent = worker.sender.send(Message::Exit);

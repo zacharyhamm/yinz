@@ -22,6 +22,7 @@ pub struct PendingPipes {
 struct PendingPipe {
     stream: String,
     queued: HashSet<(PluginId, u64)>,
+    targeted: HashSet<PluginId>,
     callbacks: HashSet<Owner>,
     holds: HashSet<Owner>,
     failure: Option<String>,
@@ -40,6 +41,16 @@ impl PendingPipes {
         self.next_request
     }
 
+    pub fn target(&mut self, request: PipeRequestId, plugin: PluginId) {
+        if let Some(p) = self.requests.get_mut(&request) {
+            p.targeted.insert(plugin);
+        }
+    }
+    pub fn targeted(&self, request: PipeRequestId, plugin: PluginId) -> bool {
+        self.requests
+            .get(&request)
+            .is_some_and(|p| p.targeted.contains(&plugin))
+    }
     pub fn processing(
         &mut self,
         request: PipeRequestId,
@@ -215,6 +226,25 @@ pub fn apply_pipe_message_to_plugin(
         running_plugin.pipe_requests.insert(stream.clone(), request);
     }
     let unavailable = running_plugin.is_unavailable();
+    let env = running_plugin.env();
+    let reserved = matches!(&env.plugin_config.location,yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.to_string()=="repl")
+        && matches!(
+            pipe_message.name.as_str(),
+            "__yinz_repl_eval" | "__yinz_repl_close"
+        );
+    if !unavailable
+        && !reserved
+        && let Err(error) = env.require_capability("pipe")
+    {
+        log::error!("{error:#}");
+        report_pipe_changes(
+            running_plugin,
+            HashMap::new(),
+            request.map(|r| (r, Err(format!("{error:#}")))),
+            senders,
+        );
+        return Ok(());
+    }
     let result = (|| {
         anyhow::ensure!(
             !unavailable,

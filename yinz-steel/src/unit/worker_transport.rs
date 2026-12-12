@@ -254,6 +254,10 @@ fn worker() -> WorkerRuntime {
     WorkerRuntime::new(&super::super::tests::binary(), |_, _, command| Ok(command)).unwrap()
 }
 
+fn history() -> WorkerRuntime {
+    WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap()
+}
+
 fn reaped(pid: u32) {
     for _ in 0..4 {
         // WNOWAIT leaves every wait status for the owned Child.
@@ -278,7 +282,14 @@ fn reaped(pid: u32) {
 }
 
 fn assert_recovery(worker: &mut WorkerRuntime, pid: u32) {
-    assert_eq!(worker.eval("(+ 40 2)").unwrap().result.unwrap(), ["42"]);
+    let answer = if worker.wire.is_some() {
+        worker
+            .acting(Entry::Enter(acting_client()))
+            .eval("(+ 40 2)")
+    } else {
+        worker.eval("(+ 40 2)")
+    };
+    assert_eq!(answer.unwrap().result.unwrap(), ["42"]);
     assert_eq!(worker.process_id(), pid);
 }
 
@@ -329,6 +340,7 @@ fn oversized_host_reply(_: Option<Actor>, _: Option<String>, _: Value) -> Result
 #[test]
 fn worker_public_call_keeps_deadline_set_before_staging() {
     let mut worker = worker();
+    let _root = initialize_parent(&mut worker);
     let pid = worker.process_id();
     let origin = Instant::now() - Duration::from_secs(1);
     let deadline = origin + Duration::from_secs(30);
@@ -360,7 +372,7 @@ fn worker_public_call_keeps_deadline_set_before_staging() {
 
 #[test]
 fn worker_call_cap_rejection_is_unsent_and_preserves_pid() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     let envelope = r#"{"Call":{"Load":""}}"#;
     for initial_render in [false, true] {
@@ -405,7 +417,7 @@ fn worker_call_cap_rejection_is_unsent_and_preserves_pid() {
 
 #[test]
 fn worker_call_reserve_failure_is_unsent_and_preserves_pid() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     worker.probe = Some(Probe {
         fault: Some(Stage::Call),
@@ -419,7 +431,7 @@ fn worker_call_reserve_failure_is_unsent_and_preserves_pid() {
 
 #[test]
 fn worker_call_reserve_failure_on_repl_poll_is_unsent() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     {
         let mut group = worker.group();
@@ -450,7 +462,7 @@ fn worker_call_reserve_failure_on_repl_poll_is_unsent() {
 
 #[test]
 fn worker_call_serialize_error_is_unsent_and_preserves_pid() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     worker.probe = Some(Probe::default());
     let path = Path::new(std::ffi::OsStr::from_bytes(b"\xff.scm"));
@@ -468,8 +480,7 @@ fn worker_call_serialize_error_is_unsent_and_preserves_pid() {
 
 #[test]
 fn worker_host_reply_cap_rejection_sends_only_small_fallback() {
-    let mut worker =
-        WorkerRuntime::new(&super::super::tests::binary(), oversized_host_reply).unwrap();
+    let mut worker = WorkerRuntime::historical(oversized_host_reply).unwrap();
     let pid = worker.process_id();
     worker.probe = Some(Probe {
         capture_wire: true,
@@ -543,13 +554,12 @@ fn assert_reply_failure(worker: &mut WorkerRuntime, source: &str, phase: Stage) 
 
 #[test]
 fn worker_host_reply_reserve_failure_retires_owned_child() {
-    assert_reply_failure(&mut worker(), CATCH_HOST_ERROR, Stage::HostReply);
+    assert_reply_failure(&mut history(), CATCH_HOST_ERROR, Stage::HostReply);
 }
 
 #[test]
 fn worker_host_reply_fallback_reserve_failure_retires_owned_child() {
-    let mut worker =
-        WorkerRuntime::new(&super::super::tests::binary(), oversized_host_reply).unwrap();
+    let mut worker = WorkerRuntime::historical(oversized_host_reply).unwrap();
     assert_reply_failure(&mut worker, CATCH_HOST_ERROR, Stage::HostFallback);
 }
 
@@ -583,11 +593,10 @@ fn eval_with_observed_wire(
 
 #[test]
 fn worker_reads_modules_after_confinement_without_callbacks() {
-    use super::super::tests::{binary, file_params};
-    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| {
-        panic!("unexpected host call: {command}")
-    })
-    .unwrap();
+    use super::super::tests::file_params;
+    let mut worker =
+        WorkerRuntime::historical(|_, _, command| panic!("unexpected host call: {command}"))
+            .unwrap();
     let pid = worker.process_id();
     // Ready follows confine_process. No inherited descriptor can name these files.
     let directory = tempfile::tempdir().unwrap();
@@ -691,7 +700,7 @@ fn assert_header_only(worker: &WorkerRuntime, header: [u8; HEADER_LEN], capacity
 
 #[test]
 fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     let interrupt = worker.interruption_handle();
     let header = [0x06, 0, 0, 1];
@@ -714,7 +723,7 @@ fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
 
 #[test]
 fn worker_admits_exact_cap_header_and_polls_for_body() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     assert!(worker.transport.pending().is_empty());
     worker.transport.seed(&EXACT_HEADER);
@@ -761,7 +770,7 @@ fn worker_admits_exact_cap_header_and_polls_for_body() {
 
 #[test]
 fn worker_malformed_response_consumes_one_buffered_frame() {
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     assert!(worker.transport.pending().is_empty());
     let following = legacy_frame(
@@ -830,14 +839,19 @@ fn worker_startup_rejects_invalid_custody_evidence() {
 fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
     let pid = runtime.process_id();
     let text = "界".repeat(3 * 1024 * 1024);
-    assert_eq!(
-        runtime
-            .invoke("echo", vec![json!(text)])
-            .unwrap()
-            .result
-            .unwrap(),
-        text
-    );
+    // The shipping image exposes the admitted Pane payload before bool conversion.
+    // The historical controlled peer retains the original Invoke assertion.
+    let echo = if runtime.wire.is_some() {
+        runtime.description::<Value>(
+            Operation::Describe {
+                configuration: json!({"text":text}),
+            },
+            "reading echo",
+        )
+    } else {
+        runtime.invoke("echo", vec![json!(text)])
+    };
+    assert_eq!(echo.unwrap().result.unwrap(), text);
     scope.mark("echo", 35);
     runtime.host = Box::new({
         let scope = scope.clone();
@@ -847,14 +861,13 @@ fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
             Ok(json!(text))
         }
     });
-    assert_eq!(
-        runtime
-            .eval("(utf8-length (yinz-command \"large reply\"))")
-            .unwrap()
-            .result
-            .unwrap(),
-        ["9437184"]
-    );
+    let source = r#"(utf8-length (yinz-command "large reply"))"#;
+    let reply = if runtime.wire.is_some() {
+        runtime.acting(Entry::Enter(acting_client())).eval(source)
+    } else {
+        runtime.eval(source)
+    };
+    assert_eq!(reply.unwrap().result.unwrap(), ["9437184"]);
     scope.mark("bytes9437184", 35);
     assert_recovery(runtime, pid);
     assert!(runtime.process.status().unwrap().is_none());
@@ -1127,7 +1140,7 @@ fn typed_worker_ops_request_boundaries() {
         WorkerRuntime::worker_message;
     let _: fn(&mut WorkerRuntime, Value) -> Result<Outcome<LifecycleResult>> =
         WorkerRuntime::worker_event;
-    let mut worker = worker();
+    let mut worker = history();
     let pid = worker.process_id();
     worker
         .eval(
@@ -1275,7 +1288,7 @@ fn scoped_hostcall_preserves_encoded_admission() {
 #[test]
 fn describe_configuration_fit_and_unsent_over() {
     for typed in [false, true] {
-        let mut w = worker();
+        let mut w = history();
         let pid = w.process_id();
         w.eval(
             r#"(define calls 0)
@@ -1322,7 +1335,7 @@ fn describe_configuration_fit_and_unsent_over() {
 #[test]
 fn describe_stage_deadlines() {
     use Observation::*;
-    let mut w = worker();
+    let mut w = history();
     let start = Instant::now();
     let clock = Arc::new(Mutex::new((start, Vec::new())));
     let trace = clock.clone();
@@ -1403,7 +1416,7 @@ fn describe_stage_deadlines() {
 fn describe_expiry_reaps_each_stage() {
     for pane in [true, false] {
         for expire in [false, true] {
-            let mut w = worker();
+            let mut w = history();
             let pid = w.process_id();
             if !pane {
                 assert!(!w.group().describe(json!({})).unwrap().result.unwrap());
@@ -1459,7 +1472,7 @@ fn describe_expiry_reaps_each_stage() {
 
     // The pane is complete. After the guest has entered discovery and the
     // marker reply has been sent, let a stalled read consume the entire budget.
-    let mut w = worker();
+    let mut w = history();
     let pid = w.process_id();
     w.eval(
         r#"(define (spin) (spin))
@@ -1527,7 +1540,7 @@ fn check_transfer(worker: &mut WorkerRuntime, tag: u8, literal: &str, nested: bo
 }
 
 fn boundary_call(load: Option<bool>) {
-    let mut w = WorkerRuntime::new(&super::super::tests::binary(), |actor, _, command| {
+    let mut w = WorkerRuntime::historical(|actor, _, command| {
         assert_eq!(actor, Some(acting_client()));
         assert_eq!(command, "probe");
         Ok(Value::Null)
@@ -1607,7 +1620,7 @@ fn actor_call_pipe_boundary() {
 
 #[test]
 fn actor_call_unsent() {
-    let mut w = worker();
+    let mut w = history();
     let pid = w.process_id();
     let mut g = w.group();
     let enter = Entry::Enter(acting_client());
@@ -1688,7 +1701,7 @@ fn actor_call_unsent() {
 
 #[test]
 fn actor_call_real_worker() {
-    let mut w = worker();
+    let mut w = history();
     let mut g = w.group();
     for (tag, op) in [
         (2, r#"{"Call":"Tick"}"#),
@@ -1758,4 +1771,776 @@ fn actor_call_real_worker() {
         .unwrap();
     assert!(!body.entry_failed && body.result.is_err());
     assert_eq!((charges.display, charges.escaped), (0, 0));
+}
+
+thread_local! {
+    pub(super) static START_TRACE: std::cell::Cell<Option<Trace>> = const { std::cell::Cell::new(None) };
+}
+
+fn initialize_parent(worker: &mut WorkerRuntime) -> tempfile::TempDir {
+    initialize_with(worker, "(void)")
+}
+
+fn initialize_with(worker: &mut WorkerRuntime, source: &str) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("entry.scm");
+    let location = v1::RunPluginLocation::File(path.clone());
+    let identity = Initialization {
+        plugin: v1::Plugin {
+            id: 1,
+            location: location.clone(),
+            generation: 1,
+        },
+        role: v1::Role::Parent,
+        server: v1::ServerMetadata {
+            binary: "yinz".into(),
+            session: None,
+            incarnation: None,
+        },
+    };
+    let params = SourceParams {
+        entry: path.clone(),
+        repository_root: None,
+        location,
+    };
+    worker
+        .initialize(identity, source, &path, params)
+        .unwrap()
+        .result
+        .unwrap();
+    root
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_session(
+    native: bool,
+    role: v1::Role,
+    source: &str,
+) -> (
+    tempfile::TempDir,
+    WorkerRuntime,
+    Outcome<Vec<String>, EvalError>,
+) {
+    let mut w = if native {
+        WorkerRuntime::owned_test(
+            &super::super::tests::binary(),
+            |_, _, cmd| Ok(cmd),
+            |_| Ok(()),
+        )
+        .unwrap()
+    } else {
+        worker()
+    };
+    assert_eq!(w.native, native);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("main.scm");
+    std::fs::write(&path, source).unwrap();
+    let params = super::super::tests::file_params(path.clone());
+    let identity = Initialization {
+        plugin: v1::Plugin {
+            id: 3,
+            generation: 7,
+            location: params.location.clone(),
+        },
+        role,
+        server: v1::ServerMetadata {
+            binary: "yinz".into(),
+            session: None,
+            incarnation: None,
+        },
+    };
+    let outcome = w.initialize(identity, source, &path, params).unwrap();
+    (root, w, outcome)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ordinary_wire(native: bool) {
+    let source = r#"
+    (yinz-declare-pane)
+    (define count 0)
+    (define (load c) (void))
+    (define (update event) (set! count (+ count 1)) (display count) (yinz-log "log") #f)
+    (yinz-register-workers (hash "task" (lambda (name payload) (display payload) (yinz-log "log"))))
+    "#;
+    for worker_role in [false, true] {
+        let role = if worker_role {
+            v1::Role::Worker(v1::Worker {
+                name: "task".into(),
+            })
+        } else {
+            v1::Role::Parent
+        };
+        let startup = Arc::new(Mutex::new([vec![], vec![]]));
+        let sink = startup.clone();
+        START_TRACE.set(Some(Arc::new(move |write, bytes| {
+            sink.lock().unwrap()[usize::from(write)].extend_from_slice(bytes)
+        })));
+        let (_root, mut w, init) = v1_session(native, role, source);
+        init.result.unwrap();
+        let pid = w.process_id();
+        let actor = acting_client();
+        let operation = if worker_role {
+            assert_eq!(w.checkpoint, native);
+            assert!(!w.bind_worker("task".into()).unwrap().result.unwrap().busy);
+            json!({"Message":{"name":"job","payload":"1"}})
+        } else {
+            assert!(w.describe(json!({})).unwrap().result.unwrap());
+            assert_eq!(w.describe_names().unwrap().result.unwrap(), ["task"]);
+            w.acting(Entry::Enter(actor.clone()))
+                .load(json!({}), true)
+                .unwrap()
+                .result
+                .unwrap();
+            w.acting(Entry::Enter(actor.clone()))
+                .tick()
+                .unwrap()
+                .result
+                .unwrap();
+            json!({"Update":{"event":"InputReceived"}})
+        };
+        let [read, write] = std::mem::take(&mut *startup.lock().unwrap());
+        let mut input = write.as_slice();
+        let mut output = read.as_slice();
+        let hello = STEEL_CODEC.read_json::<Value>(&mut input).unwrap();
+        let ready = STEEL_CODEC.read_json::<Value>(&mut output).unwrap();
+        assert_eq!(hello["Hello"]["exchange_id"], 1);
+        assert_eq!(hello["Hello"]["versions"], json!([1]));
+        assert_eq!(
+            hello["Hello"]["limits"],
+            json!({"max_frame":100663296,"stderr_bound":65536,"call_deadline":30000})
+        );
+        assert_eq!(
+            hello["Hello"]["host"]["extensions"],
+            if native {
+                json!(["yinz-steel-native/1"])
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(ready["Ready"]["exchange_id"], 1);
+        assert_eq!(ready["Ready"]["version"], 1);
+        assert_eq!(ready["Ready"]["runner"]["name"], "steel");
+        let mut caps = vec!["render", "pipe", "palette", "web", "workers", "eval"];
+        if native {
+            caps.push("yinz-steel-native/1")
+        }
+        assert_eq!(ready["Ready"]["capabilities"], json!(caps));
+        let init = STEEL_CODEC.read_json::<Value>(&mut input).unwrap();
+        assert_eq!(init["Initialize"]["exchange_id"], 2);
+        assert_eq!(init["Initialize"]["plugin"]["generation"], 7);
+        assert_eq!(init["Initialize"]["runner"]["source"], source);
+        assert_eq!(
+            init["Initialize"]["role"],
+            if worker_role {
+                json!({"worker":{"name":"task"}})
+            } else {
+                json!("parent")
+            }
+        );
+        if native && worker_role {
+            for (bytes, next) in [(&mut output, 0u64), (&mut input, 3)] {
+                assert_eq!(&bytes[..4], b"YZC1");
+                assert_eq!(&bytes[4..12], &2u64.to_be_bytes());
+                assert_eq!(&bytes[12..20], &next.to_be_bytes());
+                *bytes = &bytes[20..];
+                let part = STEEL_CODEC.read_json::<Value>(bytes).unwrap();
+                assert_eq!(
+                    part,
+                    if next == 0 {
+                        json!({"Evaluated":{"output":"","diagnostics":""}})
+                    } else {
+                        json!({"ContinueInit":null})
+                    }
+                );
+            }
+        }
+        let initialized = STEEL_CODEC.read_json::<Value>(&mut output).unwrap();
+        assert_eq!(
+            initialized["Finished"]["exchange_id"],
+            if native && worker_role { 3 } else { 2 }
+        );
+        assert_eq!(initialized["Finished"]["value"], json!({"Ok":"Unit"}));
+        if !worker_role {
+            for (id, kind) in [
+                (3, "Describe"),
+                (4, "DescribeNames"),
+                (5, "Load"),
+                (6, "Tick"),
+            ] {
+                let call = STEEL_CODEC.read_json::<Value>(&mut input).unwrap();
+                let op = &call["Call"]["operation"];
+                assert!(op == kind || op.get(kind).is_some());
+                assert_eq!(call["Call"]["exchange_id"], id);
+                assert_eq!(
+                    STEEL_CODEC.read_json::<Value>(&mut output).unwrap()["Finished"]["exchange_id"],
+                    id
+                );
+            }
+        }
+        assert!(input.is_empty() && output.is_empty());
+        let grant = w.wire.as_ref().unwrap().next_id().unwrap();
+        let io = Arc::new(Mutex::new([vec![], vec![]]));
+        let sink = io.clone();
+        w.trace_wire(move |write, bytes| {
+            sink.lock().unwrap()[usize::from(write)].extend_from_slice(bytes)
+        });
+        let call = w.acting(Entry::Enter(actor.clone()));
+        let reply = if worker_role {
+            call.worker_message("job".into(), "1".into())
+        } else {
+            call.update(json!("InputReceived"))
+        }
+        .unwrap();
+        reply.result.unwrap();
+        assert_eq!(reply.output, "1");
+        assert_eq!(reply.logs, "log\n");
+        let [read, write] = &*io.lock().unwrap();
+        let decode = |bytes: &Vec<u8>| {
+            assert_eq!(&bytes[..4], &((bytes.len() - 4) as u32).to_be_bytes());
+            serde_json::from_slice::<Value>(&bytes[4..]).unwrap()
+        };
+        assert_eq!(
+            decode(write),
+            json!({"Call":{"exchange_id":grant,"actor":actor,"generation":7,"operation":operation}})
+        );
+        let mut expected = json!({"Finished":{"exchange_id":grant,"value":{"Ok":"Unit"},"output":"1","diagnostics":"log\n","loaded":!worker_role,"render_requested":false}});
+        if worker_role {
+            expected["Finished"]["busy"] = json!(false)
+        }
+        assert_eq!(decode(read), expected);
+        assert_eq!(w.process_id(), pid);
+        assert!(w.transport.0.pending().is_empty());
+        assert_eq!(w.transport.0.cursor(), (0, 0, None));
+    }
+}
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_strict_steel_wire() {
+    ordinary_wire(false)
+}
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_native_ordinary_wire() {
+    ordinary_wire(true)
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_strict_named_phases_and_bind_failure() {
+    for failure in [false, true] {
+        let source = format!(
+            r#"
+        (display "eval")(yinz-log "module")
+        (yinz-register-workers (hash "task" (lambda (a b) (void))))
+        (define bind yinz-worker-bind)
+        (set! yinz-worker-bind (lambda (name) (display "bind")(yinz-log "binding")(bind name) {}))
+        "#,
+            if failure {
+                r#"(error "bind failed")"#
+            } else {
+                "json-null"
+            }
+        );
+        let (_root, mut w, eval) = v1_session(
+            false,
+            v1::Role::Worker(v1::Worker {
+                name: "task".into(),
+            }),
+            &source,
+        );
+        eval.result.unwrap();
+        assert_eq!(
+            (eval.output.as_str(), eval.logs.as_str()),
+            ("eval", "module\n")
+        );
+        let binding = w.bind_worker("task".into()).unwrap();
+        assert_eq!(
+            (binding.output.as_str(), binding.logs.as_str()),
+            ("bind", "binding\n")
+        );
+        if failure {
+            assert!(binding
+                .result
+                .unwrap_err()
+                .to_string()
+                .contains("bind failed"))
+        } else {
+            assert!(!binding.result.unwrap().busy)
+        }
+        assert_eq!(w.wire.as_ref().unwrap().current(), 2);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reduced(native: bool, host: Host) -> WorkerRuntime {
+    let path = std::path::PathBuf::from(std::env::var_os("YINZ_STEEL_HISTORY").unwrap());
+    let owner = WorkerRuntime::test_owner(&path, "steel_history").unwrap();
+    let mut command = Command::new(path);
+    command.args(["reduced-1", "8192", "2048", "2048", "256"]);
+    let mut runtime = WorkerRuntime::spawn_mode(
+        command,
+        host,
+        Reporter::default(),
+        true,
+        native,
+        None,
+        super::super::compat::Limits::REDUCED,
+        transport::Fixture::Normal,
+        None,
+    )
+    .unwrap();
+    runtime.owner = Some(owner);
+    runtime
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_matched_named_capture_fallback() {
+    for native in [false, true] {
+        for failure in [false, true] {
+            let mut w = reduced(native, Box::new(|_, _, _| panic!("forbidden")));
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().canonicalize().unwrap().join("task.scm");
+            let params = super::super::tests::file_params(path.clone());
+            let identity = Initialization {
+                plugin: v1::Plugin {
+                    id: 7,
+                    generation: 29,
+                    location: params.location.clone(),
+                },
+                role: v1::Role::Worker(v1::Worker {
+                    name: "task".into(),
+                }),
+                server: v1::ServerMetadata {
+                    binary: "yinz".into(),
+                    session: None,
+                    incarnation: None,
+                },
+            };
+            let source = format!(
+                r#"
+                (define s (make-string 1024 (integer->char 0)))
+                (display s) (yinz-log "logA")
+                (yinz-register-workers (hash "task" (lambda (a b) (void))))
+                (define original yinz-worker-bind)
+                (set! yinz-worker-bind (lambda (name) (original name) (display s) (yinz-log "logB") {}))
+            "#,
+                if failure {
+                    r#"(error "bind failed")"#
+                } else {
+                    "json-null"
+                }
+            );
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let sink = trace.clone();
+            w.trace_wire(move |write, bytes| {
+                if !write {
+                    sink.lock().unwrap().extend_from_slice(bytes)
+                }
+            });
+            let result = w.initialize(identity, &source, &path, params).unwrap();
+            result.result.unwrap();
+            assert_eq!(result.output, "\0".repeat(1024));
+            assert_eq!(result.logs, "logA\n");
+            assert_eq!(w.checkpoint, native);
+            let bind = w.bind_worker("task".into()).unwrap();
+            assert_eq!(bind.output, "\0".repeat(1024));
+            assert_eq!(bind.logs, "logB\n");
+            assert_eq!(bind.result.is_err(), failure);
+            if let Err(err) = bind.result {
+                assert!(err.to_string().contains("bind failed"))
+            }
+            let bytes = trace.lock().unwrap();
+            if native {
+                assert!(bytes.starts_with(b"YZC1"))
+            } else {
+                let mut slice = bytes.as_slice();
+                let terminal: Value = STEEL_CODEC.read_json(&mut slice).unwrap();
+                assert!(slice.is_empty());
+                assert_eq!(
+                    terminal["Finished"]["output"]["base64_utf8"]
+                        .as_str()
+                        .unwrap()
+                        .len(),
+                    1368
+                );
+                assert_eq!(
+                    terminal["Finished"]["worker_init"]["eval"]["output"],
+                    terminal["Finished"]["output"]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn record_wire(worker: &mut WorkerRuntime) -> Arc<Mutex<[Vec<u8>; 2]>> {
+    let trace = Arc::new(Mutex::new([vec![], vec![]]));
+    let sink = trace.clone();
+    worker
+        .trace_wire(move |write, b| sink.lock().unwrap()[usize::from(write)].extend_from_slice(b));
+    trace
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_native_edge_wire_and_return_to_public() {
+    let mut w = reduced(true, Box::new(|_, _, _| panic!()));
+    let _dir = initialize_parent(&mut w);
+    let trace = record_wire(&mut w);
+    let entry = Entry::Enter(acting_client());
+    let cfg = json!({"k":"x".repeat(8192-18-8)});
+    w.acting(entry.clone())
+        .load(cfg.clone(), false)
+        .unwrap()
+        .result
+        .unwrap();
+    w.acting(entry).tick().unwrap().result.unwrap();
+    let bytes = trace.lock().unwrap();
+    let write = &bytes[1];
+    assert_eq!(&write[..4], b"YZC1");
+    assert_eq!(&write[4..12], &3u64.to_be_bytes());
+    assert_eq!(&write[12..20], &[0; 8]);
+    assert_eq!(&write[20..24], b"YZA1");
+    assert_eq!(&write[45..49], &8192u32.to_be_bytes());
+    let mut rest = &write[45..];
+    assert_eq!(
+        STEEL_CODEC.read_json::<Value>(&mut rest).unwrap(),
+        json!({"Call":{"Load":cfg}})
+    );
+    assert_eq!(
+        STEEL_CODEC.read_json::<Value>(&mut rest).unwrap(),
+        json!({"Call":{"exchange_id":4,"generation":1,"actor":acting_client(),"operation":"Tick"}})
+    );
+    assert!(rest.is_empty());
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_confined_unsent_and_reuse() {
+    for native in [false, true] {
+        let (_root, mut w, init) = v1_session(native, v1::Role::Parent, "(define saved 42)");
+        init.result.unwrap();
+        let pid = w.process_id();
+        let trace = record_wire(&mut w);
+        let mut group = w.group();
+        let actor = Entry::Enter(acting_client());
+        assert!(group
+            .acting(actor.clone())
+            .load(json!({"bad":42}), false)
+            .is_err());
+        assert!(group
+            .acting(actor.clone())
+            .worker_event(json!("InputReceived"))
+            .is_err());
+        assert!(trace.lock().unwrap().iter().all(Vec::is_empty));
+        assert!(!group.failed());
+        assert_eq!(
+            group.acting(actor).eval("saved").unwrap().result.unwrap(),
+            ["42"]
+        );
+        assert_eq!(group.process_id(), pid);
+        assert_eq!(group.wire.as_ref().unwrap().current(), 3);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_confined_actor_load_pipe_and_poll() {
+    for native in [false, true] {
+        let (_root, mut w, init) = v1_session(
+            native,
+            v1::Role::Parent,
+            r#"(define (load cfg) (display "load")) (define (pipe msg) (display "pipe") #f)"#,
+        );
+        init.result.unwrap();
+        let trace = record_wire(&mut w);
+        let mut group = w.group();
+        let entry = Entry::Enter(acting_client());
+        let load = group.acting(entry.clone()).load(json!({}), false).unwrap();
+        load.result.unwrap();
+        assert_eq!(load.output, "load");
+        let pipe = group.acting(entry).pipe(json!({"name":"hi"})).unwrap();
+        pipe.result.unwrap();
+        assert_eq!(pipe.output, "pipe");
+        group
+            .acting(Entry::Restore(acting_client()))
+            .repl_poll()
+            .unwrap()
+            .result
+            .unwrap();
+        let buf = trace.lock().unwrap();
+        let mut rest = buf[1].as_slice();
+        for (grant, operation, form) in [
+            (
+                3,
+                json!({"Load":{"configuration":{},"initial_render":false}}),
+                Value::Null,
+            ),
+            (
+                4,
+                json!({"Pipe":{"message":{"name":"hi"}}}),
+                json!("continue"),
+            ),
+            (5, json!("Tick"), json!("reset_display")),
+        ] {
+            let msg = STEEL_CODEC.read_json::<Value>(&mut rest).unwrap();
+            assert_eq!(msg["Call"]["actor"], json!(acting_client()));
+            assert_eq!(msg["Call"]["exchange_id"], grant);
+            assert_eq!(msg["Call"]["operation"], operation);
+            assert_eq!(msg["Call"]["group"], form);
+            assert_eq!(
+                msg["Call"]["entry"],
+                if grant == 5 {
+                    json!("restore")
+                } else {
+                    Value::Null
+                }
+            );
+        }
+        assert!(rest.is_empty());
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_reduced_profile_agreement_and_refusal() {
+    for native in [true, false] {
+        let mut w = reduced(native, Box::new(|_, _, _| panic!()));
+        let _dir = initialize_parent(&mut w);
+        let pid = w.process_id();
+        let trace = record_wire(&mut w);
+        let n = 8192 - 18 - 8 + usize::from(native);
+        assert!(w
+            .acting(Entry::Enter(acting_client()))
+            .load(json!({"k":"x".repeat(n)}), false)
+            .is_err());
+        assert!(trace.lock().unwrap()[1].is_empty());
+        assert_recovery(&mut w, pid);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_split_initialize_and_root_failures() {
+    for valid in [true, false] {
+        let mut w = reduced(true, Box::new(|_, _, _| panic!()));
+        let trace = record_wire(&mut w);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = if valid {
+            root.join("entry.scm")
+        } else {
+            root.join("missing/entry.scm")
+        };
+        let params = super::super::tests::file_params(path.clone());
+        let identity = Initialization {
+            plugin: v1::Plugin {
+                id: 4,
+                generation: 9,
+                location: v1::RunPluginLocation::File(root.join("a".repeat(8100))),
+            },
+            role: v1::Role::Parent,
+            server: v1::ServerMetadata {
+                binary: "yinz".into(),
+                session: None,
+                incarnation: None,
+            },
+        };
+        let result = w
+            .initialize(identity, "(display 42)", &path, params)
+            .unwrap();
+        if valid {
+            result.result.unwrap();
+            assert_eq!(result.output, "42")
+        } else {
+            assert!(matches!(result.result, Err(EvalError::Setup(_))))
+        }
+        let bytes = trace.lock().unwrap();
+        let mut rest = bytes[1].as_slice();
+        for tag in ["SInit", "SMeta", "SRoot"] {
+            assert_eq!(&rest[..4], b"YZC1");
+            rest = &rest[20..];
+            let part = STEEL_CODEC.read_json::<Value>(&mut rest).unwrap();
+            assert!(part.get(tag).is_some());
+            if tag == "SInit" {
+                assert_eq!(part[tag]["location_ref"], 9)
+            }
+        }
+        assert!(rest.is_empty());
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_mixed_nested_reply_limits() {
+    for (native, over) in [(false, false), (true, false), (true, true)] {
+        let mut w = reduced(
+            native,
+            Box::new(move |_, _, _| Ok(json!("x".repeat(8192 - 23 + usize::from(over))))),
+        );
+        let _dir = initialize_parent(&mut w);
+        let pid = w.process_id();
+        let trace = record_wire(&mut w);
+        let out = w
+            .acting(Entry::Enter(acting_client()))
+            .eval(&format!("(string-length {CATCH_HOST_ERROR})"))
+            .unwrap()
+            .result
+            .unwrap();
+        let private = native && !over;
+        assert_eq!(
+            out,
+            [if private { 8169 } else { FALLBACK.len() }.to_string()]
+        );
+        let data = trace.lock().unwrap();
+        let mut rest = data[1].as_slice();
+        let _: v1::HostMessage = STEEL_CODEC.read_json(&mut rest).unwrap();
+        assert_eq!(rest.starts_with(b"YZC1"), private);
+        if private {
+            assert_eq!(rest.len(), 20 + 4 + 8192)
+        } else {
+            assert_eq!(
+                STEEL_CODEC.read_json::<Value>(&mut rest).unwrap()["HostReply"]["reply"]["Err"],
+                FALLBACK
+            )
+        }
+        drop(data);
+        assert_recovery(&mut w, pid);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_mixed_terminal_pair_limits() {
+    let mut w = reduced(true, Box::new(|_, _, _| panic!()));
+    let _dir = initialize_parent(&mut w);
+    let actor = Entry::Enter(acting_client());
+    w.acting(actor.clone())
+        .eval(r#"(define (render r c) (yinz-log "paired") (make-string 8161 #\x))"#)
+        .unwrap()
+        .result
+        .unwrap();
+    let trace = record_wire(&mut w);
+    let render = w.acting(actor.clone()).render(4, 10).unwrap();
+    assert_eq!(render.result.unwrap().frame.unwrap(), "x".repeat(8161));
+    assert_eq!(render.logs, "paired\n");
+    w.acting(actor).tick().unwrap().result.unwrap();
+    let buf = trace.lock().unwrap();
+    let mut rest = buf[0].as_slice();
+    for tag in ["Prefix", "SFinish1"] {
+        assert_eq!(&rest[..4], b"YZC1");
+        rest = &rest[20..];
+        assert!(STEEL_CODEC
+            .read_json::<Value>(&mut rest)
+            .unwrap()
+            .get(tag)
+            .is_some());
+    }
+    assert!(STEEL_CODEC
+        .read_json::<Value>(&mut rest)
+        .unwrap()
+        .get("Finished")
+        .is_some());
+    assert!(rest.is_empty());
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_retained_partial_and_delayed_turns() {
+    for bytes in [&b"\0"[..], b"\0\0\0", b"\0\0\0\x02{}", b"YZC1"] {
+        let mut w = worker();
+        let _dir = initialize_parent(&mut w);
+        let pid = w.process_id();
+        w.transport.seed(bytes);
+        let trace = record_wire(&mut w);
+        assert!(w.describe_names().is_err());
+        assert!(w.failed);
+        assert!(w.describe_names().is_err());
+        assert!(trace.lock().unwrap()[1].is_empty());
+        reaped(pid);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_mode_selection_and_refusal() {
+    let binary = super::super::tests::binary();
+    let strict = worker();
+    assert!(!strict
+        .ready()
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|c| c == v1::NATIVE));
+    let native = WorkerRuntime::owned_test(&binary, |_, _, _| panic!(), |_| Ok(())).unwrap();
+    assert!(native
+        .ready()
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|c| c == v1::NATIVE));
+    assert!(
+        WorkerRuntime::owned_test(Path::new("/usr/bin/true"), |_, _, _| panic!(), |_| Ok(()))
+            .is_err()
+    );
+    for offer in [true, false] {
+        assert!(v1::Session::negotiate(&v1::Hello::new(offer), v1::Ready::steel(!offer)).is_err());
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_ownership_interruption_and_transport_faults() {
+    for native in [false, true] {
+        let (_root, mut w, init) = v1_session(native, v1::Role::Parent, "(void)");
+        init.result.unwrap();
+        let pid = w.process_id();
+        let trace = record_wire(&mut w);
+        let handle = w.interruption_handle();
+        handle.interrupt();
+        assert!(w.describe_names().is_err());
+        assert!(w.failed);
+        assert!(trace.lock().unwrap()[1].is_empty());
+        reaped(pid);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_startup_and_exchange_deadlines() {
+    let cancel: Cancellation = Default::default();
+    cancel[0].store(true, std::sync::atomic::Ordering::Release);
+    let error = WorkerRuntime::launch(
+        Launch::Strict(&super::super::tests::binary()),
+        cancel,
+        |_, _, _| panic!(),
+        |_| Ok(()),
+    )
+    .err()
+    .unwrap();
+    let diagnostic = format!("{error:#}");
+    assert!(
+        diagnostic.contains("offers protocol [1]") && diagnostic.contains("interrupted"),
+        "{diagnostic}"
+    );
+    let mut w = worker();
+    let _dir = initialize_parent(&mut w);
+    let pid = w.process_id();
+    let origin = Instant::now();
+    let time = Arc::new(Mutex::new(origin));
+    w.observe(move |event| {
+        let mut t = time.lock().unwrap();
+        match event {
+            Observation::Budget(start, end) => {
+                assert_eq!((start, end), (origin, origin + Duration::from_secs(30)))
+            },
+            Observation::Encoded => *t += Duration::from_secs(31),
+            _ => {},
+        }
+        *t
+    });
+    assert!(w.describe_names().is_err());
+    assert!(w.failed);
+    reaped(pid);
 }

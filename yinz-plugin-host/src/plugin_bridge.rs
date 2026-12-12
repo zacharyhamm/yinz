@@ -81,6 +81,7 @@ struct PipeDelivery {
     render_clients: Vec<ClientId>,
     message: PipeMessage,
     request: Option<PipeRequestId>,
+    owner: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 impl EventOrPipeMessage {
@@ -111,6 +112,8 @@ mod permission_requests;
 pub(crate) mod picker;
 
 pub struct PluginBridge {
+    pub(crate) worker_image:
+        Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) web: crate::web_host::WebHost,
     pub(crate) pane_hooks: HashMap<(yinz_types::input::hooks::HookPoint, PaneId), PluginId>,
     picks: HashMap<PluginId, picker::PendingPick>,
@@ -171,6 +174,7 @@ pub struct PluginBridge {
     pending_pipes: PendingPipes,
     // Bound before delivery, so disconnect can retire a REPL whose loader has not run yet.
     repl_pipe_owners: HashMap<PluginId, String>,
+    repl_active: HashMap<PluginId, Arc<std::sync::atomic::AtomicBool>>,
     layout_dir: Option<PathBuf>,
     user_plugin_dir: Option<PathBuf>,
     pub(crate) site_plugin_dir: Option<PathBuf>,
@@ -317,6 +321,7 @@ impl PluginBridge {
             &connected_clients,
         ));
         Ok(PluginBridge {
+            worker_image: None,
             web: Default::default(),
             permission_requests: BTreeMap::new(),
             next_permission_request: 0,
@@ -359,6 +364,7 @@ impl PluginBridge {
             default_shell,
             pending_pipes: Default::default(),
             repl_pipe_owners: Default::default(),
+            repl_active: Default::default(),
             layout_dir,
             user_plugin_dir,
             site_plugin_dir: None,
@@ -1122,6 +1128,7 @@ impl PluginBridge {
                     .cloned()
                     .or_else(|| self.run_plugin_of_plugin_id(plugin));
                 if run.is_some_and(|run| matches!(run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "repl")) {
+                    self.repl_active.entry(plugin).or_insert_with(||Arc::new(std::sync::atomic::AtomicBool::new(true)));
                     self.repl_pipe_owners.entry(plugin).or_insert_with(|| pipe.clone());
                 }
             }
@@ -1134,6 +1141,9 @@ impl PluginBridge {
             } else {
                 None
             };
+            if let (Some(id), Some(r)) = (plugin, request) {
+                self.pending_pipes.target(r, id);
+            }
             self.admit_pipe(plugin, client, message, request, &mut deliveries);
         }
         self.schedule_pipes(deliveries, shutdown_sender, notification_end);
@@ -1195,6 +1205,18 @@ impl PluginBridge {
                     vec![owner]
                 },
                 message: message.clone(),
+                owner: self
+                    .repl_pipe_owners
+                    .get(&id)
+                    .filter(|_| {
+                        request.is_some_and(|r| self.pending_pipes.targeted(r, id))
+                            || matches!(
+                                message.name.as_str(),
+                                "__yinz_repl_eval" | "__yinz_repl_close"
+                            )
+                    })
+                    .cloned()
+                    .zip(self.repl_active.get(&id).cloned()),
                 request,
             });
         }
@@ -1245,6 +1267,7 @@ impl PluginBridge {
                 render_clients,
                 message,
                 request,
+                owner,
             } = delivery;
             let guard = shutdown.clone();
             let notification = notification_end.take();
@@ -1258,6 +1281,20 @@ impl PluginBridge {
                     let mut instance = instance.lock().unwrap();
                     let mut assets = vec![];
                     let unavailable = instance.is_unavailable();
+                    if !unavailable
+                        && let Some((bound, valid)) = &owner
+                        && let PipeSource::Cli(stream) = &message.source
+                        && (stream != bound || !valid.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        report_pipe_changes(
+                            &mut instance,
+                            HashMap::new(),
+                            request
+                                .map(|r| (r, Err("REPL belongs to a different CLI pipe".into()))),
+                            &senders,
+                        );
+                        return;
+                    }
                     let result = apply_pipe_message_to_plugin(
                         plugin,
                         client,
@@ -1490,7 +1527,10 @@ impl PluginBridge {
                     return;
                 };
                 let mut plugin = instance.lock().unwrap();
-                if plugin.is_unavailable() || plugin.env().web.selected(id) != Some(generation) {
+                if plugin.is_unavailable()
+                    || plugin.env().require_capability("web").is_err()
+                    || plugin.env().web.selected(id) != Some(generation)
+                {
                     reply.send(crate::web_host::unavailable());
                     return;
                 }
@@ -1586,6 +1626,7 @@ impl PluginBridge {
                     }
                     let mut plugin = instance.lock().unwrap();
                     if plugin.is_unavailable()
+                        || plugin.env().require_capability("palette").is_err()
                         || plugin.generation() != Some(delivery.owner.generation)
                         || delivery.active.as_ref().is_some_and(|active| {
                             !active.load(std::sync::atomic::Ordering::Acquire)
@@ -3091,9 +3132,12 @@ pub fn render_plugin_for_clients(
             continue;
         }
         running_plugin.env_mut().client_id = client_id;
-        let rendered_bytes = running_plugin
-            .render(rows, columns)
-            .with_context(err_context)?;
+        let Some(rendered_bytes) = running_plugin
+            .render_optional(rows, columns)
+            .with_context(err_context)?
+        else {
+            continue;
+        };
         plugin_render_assets.push(PluginRenderAsset::new(plugin_id, client_id, rendered_bytes));
     }
     Ok(plugin_render_assets)

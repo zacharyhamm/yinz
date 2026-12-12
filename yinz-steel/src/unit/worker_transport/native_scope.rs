@@ -751,11 +751,11 @@ fn run(input: &Inputs, case: Case, name: &str, stop_at_channels: Option<&mut usi
             let mut runtime = worker();
             scope.mark("ready", 10);
             let pid = runtime.process_id();
-            runtime
-                .eval("(define (echo value) value)")
-                .unwrap()
-                .result
-                .unwrap();
+            let _root = initialize_with(
+                &mut runtime,
+                r#"(define (echo value) value)
+                (set! yinz-pane-declared? (lambda (cfg) (echo (hash-ref cfg "text"))))"#,
+            );
             round_trip(&mut runtime, &scope);
             drop(runtime);
             reaped(pid);

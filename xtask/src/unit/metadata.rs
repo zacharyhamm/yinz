@@ -726,3 +726,45 @@ fn steel_worker_target_boundary() {
         }
     }
 }
+
+#[test]
+fn v1_runner_is_test_only() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    for (package, name, kind) in [
+        ("yinz-plugin-protocol", "v1_runner", "bin"),
+        ("yinz-steel", "steel_history", "example"),
+    ] {
+        let pkg = metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == package)
+            .unwrap();
+        let target = pkg["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(target["kind"], json!([kind]));
+        assert_eq!(target["required-features"], json!(["test-support"]));
+        assert_eq!(target["test"], false);
+        assert!(target["src_path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/src/unit/{name}.rs")));
+    }
+    let cargo = crate::cargo().unwrap();
+    let format = "{p}:{f}";
+    let tree = cmd!(
+        sh,
+        "{cargo} tree --locked --offline -p yinz --edges normal --format {format}"
+    )
+    .read()
+    .unwrap();
+    assert!(!tree.lines().any(|l| (l.contains("yinz-steel v")
+        || l.contains("yinz-plugin-protocol v"))
+        && l.contains("test-support")));
+}

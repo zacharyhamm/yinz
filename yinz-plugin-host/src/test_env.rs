@@ -29,6 +29,8 @@ pub(crate) fn test_context() -> Arc<yinz_runtime::RuntimeContext> {
 
 pub(crate) fn test_env() -> PluginEnv {
     PluginEnv {
+        worker_image: None,
+        runner: None,
         paths: test_paths(),
         issued_actors: Default::default(),
         web: Default::default(),
@@ -85,6 +87,10 @@ pub(crate) fn test_env() -> PluginEnv {
         input_pipes_to_block: Arc::new(Mutex::new(HashSet::new())),
         layout_dir: None,
         user_plugin_dir: None,
+        owned_steel: false,
+        #[cfg(test)]
+        strict_peer: None,
+        #[cfg(test)]
         steel_fixture: None,
         resolved_source_path: None,
         default_mode: Default::default(),

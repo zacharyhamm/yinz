@@ -27,6 +27,8 @@ impl SteelPlugin {
         let close = message.name == "__yinz_repl_close";
         let reply = if close {
             serde_json::json!({"values": [], "output": ""})
+        } else if let Err(error) = self.env().require_capability("eval") {
+            serde_json::json!({"error":format!("{error:#}")})
         } else {
             let source = message.payload.as_deref().unwrap_or_default();
             let poll = |worker: &mut Group<'_>, entry| worker.acting(entry).repl_poll();

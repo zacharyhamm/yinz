@@ -1637,6 +1637,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
                 Size { rows: 5, cols: 20 },
             )
             .unwrap();
+            context.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
             context.plugin_own_cache_dir = data_dir.join("cache");
             context.yinz_data_dir = data_dir.clone();
             context.user_plugin_dir = Some(tree.clone());
@@ -2118,7 +2119,7 @@ mod description {
         }
     }
 
-    fn source(declaration: &str, pane: &str, names: &str, exit: Exit) -> String {
+    pub(super) fn source(declaration: &str, pane: &str, names: &str, exit: Exit) -> String {
         let hold = |stage| {
             if stage == exit {
                 r#"(marker "describe-hold")"#
@@ -2153,7 +2154,11 @@ mod description {
         )
     }
 
-    fn prepare(test: &mut TestBridge, source: &str, scan: Option<bool>) -> LoadingContext {
+    pub(super) fn prepare(
+        test: &mut TestBridge,
+        source: &str,
+        scan: Option<bool>,
+    ) -> LoadingContext {
         let id = PluginId::new(607);
         test.bridge.cancel_token(id);
         test.bridge.plugin_executor.register_plugin(id);
@@ -2182,6 +2187,7 @@ mod description {
             .plugin_config
             .initial_userspace_configuration
             .insert("mode", "test");
+        context.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
         context.plugin_own_cache_dir = path.with_file_name("cache");
         if let Some(declared) = scan {
             let readable = yinz_steel::manifest::readable_pane_declaration(source)
@@ -2748,4 +2754,305 @@ fn describe_names_over_limit_keeps_captures() {
         .unwrap(),
         description::LIMIT,
     );
+}
+
+fn shipping_scan(exit: DescriptionExit, declaration: &str, scan: Option<bool>) {
+    use crate::steel::source_observation::{observe, Phase};
+    for owned in [false, true] {
+        let mut test = TestBridge::new();
+        test.connect(&[ClientId::new(1)]);
+        let source = description::source(declaration, NORMAL, EMPTY, exit);
+        let mut ctx = description::prepare(&mut test, &source, scan);
+        ctx.steel_fixture = None;
+        ctx.owned_steel = owned;
+        let id = ctx.plugin_id;
+        let observed = Arc::new(Mutex::new(vec![]));
+        let sink = observed.clone();
+        let _watch = observe(&ctx.plugin_config.path, move |g, phase| {
+            if let Phase::Evaluated(runtime) = phase {
+                let sink = sink.clone();
+                runtime.observe(move |event| {
+                    use yinz_steel::worker::Observation::*;
+                    match event {
+                        Stage("Call", op) => sink.lock().unwrap().push((g, op)),
+                        Budget(start, end) => assert_eq!(end - start, Duration::from_secs(30)),
+                        _ => {},
+                    }
+                    std::time::Instant::now()
+                });
+            }
+        });
+        let result = test.load(ctx);
+        let expected = match exit {
+            DescriptionExit::Mismatch => {
+                description_error(result.unwrap_err(),"(yinz-declare-pane) must appear literally at the top level of the entry file (found no pane, evaluated a pane)");
+                assert_eq!(executor_runtime_count(&test, id), 0);
+                vec!["Describe"]
+            },
+            DescriptionExit::NoScan => {
+                result.unwrap();
+                vec!["DescribeNames", "Load"]
+            },
+            DescriptionExit::Success => {
+                result.unwrap();
+                vec!["Describe", "DescribeNames", "Load"]
+            },
+            _ => unreachable!(),
+        };
+        let calls = observed.lock().unwrap().clone();
+        assert_eq!(
+            calls.iter().map(|(_, op)| *op).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(calls.iter().all(|(g, _)| *g == calls[0].0));
+        test.bridge.unload_plugin(id).unwrap();
+    }
+}
+
+#[test]
+fn v1_confined_describe_matched_scan() {
+    shipping_scan(DescriptionExit::Success, LITERAL, Some(true))
+}
+#[test]
+fn v1_confined_describe_absent_scan() {
+    shipping_scan(DescriptionExit::NoScan, "", None)
+}
+#[test]
+fn v1_confined_describe_scan_mismatch() {
+    shipping_scan(DescriptionExit::Mismatch, HIDDEN, Some(false))
+}
+
+#[test]
+fn v1_parent_worker_launch_provenance() {
+    use crate::steel::source_observation::{observe, Phase};
+    for owned in [true, false] {
+        let mut test = TestBridge::new();
+        let mut ctx = test.context(
+            51,
+            1,
+            r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#,
+        );
+        ctx.owned_steel = owned;
+        let (tx, rx) = mpsc::channel();
+        let _watch = observe(&ctx.plugin_config.path, move |g, phase| {
+            if let Phase::Evaluated(runtime) = phase {
+                let r = runtime.ready().unwrap();
+                tx.send((
+                    g,
+                    r.runner.name.clone(),
+                    r.capabilities
+                        .iter()
+                        .any(|s| s == yinz_plugin_protocol::v1::NATIVE),
+                ))
+                .unwrap();
+            }
+        });
+        let id = ctx.plugin_id;
+        test.load(ctx).unwrap();
+        let mut generations = vec![];
+        for _ in 0..2 {
+            let (g, runner, native) = rx.recv_timeout(rv::default_timeout()).unwrap();
+            assert_eq!(runner, "steel");
+            assert_eq!(native, owned);
+            generations.push(g);
+        }
+        assert_ne!(generations[0], generations[1]);
+        test.bridge.unload_plugin(id).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn v1_worker_guard_release_and_phase_budgets() {
+    use crate::background_worker::tests::{Observations, Step};
+    use crate::steel::source_observation::{observe, Phase};
+    let dir = tempdir().unwrap();
+    let mut test = TestBridge::new();
+    let plugins = dir.path().canonicalize().unwrap().join("plugins");
+    let tree = plugins.join("builtins");
+    write_generation(&tree, "probe.scm", "stationary");
+    let path = tree.join("probe.scm");
+    let id = PluginId::new(52);
+    test.bridge.cancel_token(id);
+    test.bridge.plugin_executor.register_plugin(id);
+    let data = dir.path().canonicalize().unwrap();
+    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+        "file:probe.scm",
+        Some(data.clone()),
+    )
+    .unwrap();
+    let cfg = PluginConfig::from_run_plugin(&run).unwrap();
+    let mut ctx = LoadingContext::new(
+        &test.bridge,
+        None,
+        cfg,
+        id,
+        ClientId::new(1),
+        None,
+        Size { rows: 5, cols: 20 },
+    )
+    .unwrap();
+    ctx.plugin_own_cache_dir = data.join("cache");
+    ctx.yinz_data_dir = data;
+    ctx.user_plugin_dir = Some(tree);
+    test.bridge.panes.lock().unwrap().request(id, 0, shown());
+    ctx.pane_ticket = Some(PaneTicket {
+        load_id: 0,
+        reload: false,
+    });
+    ctx.owned_steel = true;
+    ctx.prefetched_declaration = None;
+    ctx.prefetched_source = None;
+    ctx.declare_pane(&test.bridge.senders).unwrap();
+    assert!(source_lock_blocked(&plugins));
+    let id = ctx.plugin_id;
+    let obs = Observations::new(&path);
+    let (tx, rx) = mpsc::channel();
+    let lock = plugins.clone();
+    let (release, gate) = mpsc::sync_channel(1);
+    let gate = Mutex::new(gate);
+    let first = std::sync::OnceLock::new();
+    let _watch = observe(&path, move |g, p| {
+        if matches!(p, Phase::Ready) && g != *first.get_or_init(|| g) {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(rv::default_timeout())
+                .unwrap();
+        }
+        let locked = source_lock_blocked(&lock);
+        match p {
+            Phase::Ready => {},
+            Phase::Evaluated(runtime) => {
+                tx.send((g, "evaluated", locked)).unwrap();
+                if first.get() == Some(&g) {
+                    return;
+                }
+                let tx = tx.clone();
+                let lock = lock.clone();
+                let once = std::sync::Once::new();
+                runtime.observe(move |event| {
+                    if let yinz_steel::worker::Observation::Budget(start, end) = event {
+                        assert_eq!(end - start, Duration::from_secs(30));
+                        once.call_once(|| {
+                            let _ = tx.send((g, "budget", source_lock_blocked(&lock)));
+                        });
+                    }
+                    std::time::Instant::now()
+                });
+            },
+            Phase::Released => tx.send((g, "released", locked)).unwrap(),
+        }
+    });
+    test.load(ctx).unwrap();
+    obs.spawned();
+    release.send(()).unwrap();
+    let next = || rx.recv_timeout(rv::default_timeout()).unwrap();
+    let (parent, phase, locked) = next();
+    assert_eq!((phase, locked), ("evaluated", true));
+    let worker = loop {
+        let (g, phase, locked) = next();
+        if g != parent {
+            assert_eq!((phase, locked), ("evaluated", true));
+            break g;
+        }
+    };
+    assert_eq!(next(), (worker, "released", false));
+    assert!(!source_lock_blocked(&plugins));
+    obs.next(Step::Bind).unwrap().send(()).unwrap();
+    obs.next(Step::Bound(false));
+    let (g, phase, locked) = next();
+    assert_eq!((g, phase, locked), (worker, "budget", false));
+    test.bridge.unload_plugin(id).unwrap();
+}
+
+#[test]
+fn v1_configured_git_location_and_split_lifetime() {
+    use yinz_types::input::git_plugin::{GitPlugin, GitRevision};
+    let mut test = TestBridge::new();
+    let mut ctx = test.context(53, 1, "(void)");
+    let log = strict_peer(&test, &mut ctx, "");
+    let mut env = crate::test_env::test_env();
+    env.strict_peer = ctx.strict_peer;
+    let path = ctx.plugin_config.path.canonicalize().unwrap();
+    let git = GitPlugin {
+        repo: "https://example.invalid/owner/repo".into(),
+        entrypoint: "53.scm".into(),
+        revision: Some(GitRevision::Branch("topic".into())),
+    };
+    env.plugin_config.location = RunPluginLocation::Git(git);
+    env.plugin_config.repository_root = Some(path.parent().unwrap().to_owned());
+    env.plugin_config.installed_commit = Some("a".repeat(40));
+    env.plugin_config.path = path.clone();
+    let mut instance =
+        crate::steel::SteelPlugin::new("(void)", &path, env, Arc::default()).unwrap();
+    let lines = std::fs::read_to_string(log).unwrap();
+    let msg: serde_json::Value = serde_json::from_str(lines.lines().nth(1).unwrap()).unwrap();
+    let init = &msg["Initialize"];
+    assert_eq!(init["plugin"]["generation"], instance.generation());
+    assert_eq!(
+        init["plugin"]["location"]["Git"]["revision"]["Branch"],
+        "topic"
+    );
+    assert_eq!(
+        init["runner"]["root"]["location"]["Git"]["revision"]["Commit"],
+        "a".repeat(40)
+    );
+    assert_eq!(init["entry"], path.to_str().unwrap());
+    assert_eq!(init["root"], path.parent().unwrap().to_str().unwrap());
+    instance.dispose_with_cleanup(false);
+    assert!(instance.is_disposed());
+}
+
+#[test]
+fn v1_strict_named_publication_and_cleanup() {
+    use crate::background_worker::tests::{Live, Step};
+    for fail in [false, true] {
+        let mut w = Live::new(&format!(
+            r#"(display "eval") (yinz-log "first")
+            (yinz-register-workers (hash "task" (lambda (a b) #f)))
+            (define orig yinz-worker-bind)
+            (set! yinz-worker-bind (lambda (n) (orig n) (display "bind") (yinz-log "second") {}))"#,
+            if fail {
+                r#"(error "stopped")"#
+            } else {
+                "json-null"
+            }
+        ));
+        let gate = w.hold(Step::Bind);
+        let ports = |w: &Live| {
+            w.records()
+                .into_iter()
+                .filter_map(|(_, line)| line.rsplit_once("] ").map(|(_, body)| body.to_owned()))
+                .filter(|line| matches!(line.as_str(), "eval" | "first" | "bind" | "second"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ports(&w), ["eval", "first"], "{:?}", w.records());
+        gate.send(()).unwrap();
+        if fail {
+            w.failed("stopped")
+        } else {
+            w.bound(false)
+        }
+        assert_eq!(
+            ports(&w),
+            ["eval", "first", "bind", "second"],
+            "{:?}",
+            w.records()
+        );
+        w.finish(!fail);
+    }
+}
+
+#[test]
+fn v1_worker_disposal_at_startup_boundaries() {
+    for native in [true, false] {
+        let mut test = TestBridge::new();
+        let mut ctx=test.context(54,1,r#"(yinz-register-workers (hash "task" (lambda (a b) #f))) (define (load cfg) (error "load stopped"))"#);
+        ctx.owned_steel = native;
+        let held = HeldLoad::start(&test, ctx);
+        let (result, count) = held.finish();
+        assert!(format!("{:#}", result.unwrap_err()).contains("load stopped"));
+        assert_eq!(count, 0);
+        assert!(test.bridge.all_plugin_ids().is_empty());
+    }
 }

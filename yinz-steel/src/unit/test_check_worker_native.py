@@ -70,14 +70,18 @@ class Preflight(unittest.TestCase):
         protocol = ["test", *BUILD[5:], "-p", "yinz-plugin-protocol", "--lib",
                     "--features", "process-supervisor,test-support"]
         integration = ["integration-test", *BUILD[5:], "--test"]
-        for target in (protocol, *([*integration, t] for t in ("steel_plugins", "steel_scenarios", "cli"))):
+        peer = [*protocol[:-3], "--test", "v1_conformance", *protocol[-2:]]
+        authoring = ["test", *BUILD[5:], "-p", "yinz-plugin-authoring", "--lib"]
+        for target in (protocol, peer, authoring,
+                       *([*integration, t] for t in ("steel_plugins", "steel_scenarios", "cli", "plugins"))):
             args = [*BUILD[:4], *target, *suffix]
             guard.main(["--exec-xtask", *args])
             self.launch.assert_called_once_with("cargo", args)
             self.launch.reset_mock()
             with self.assertRaises(SystemExit):
                 guard.main(["--exec-xtask", *BUILD[:4], *target])
-        for target in (protocol[:-2], [*protocol[:-1], "test-support"],
+        for target in ([*peer[:-3], "other", *peer[-2:]], [*peer[:-1], "test-support"],
+                       [*authoring[:-1], "--bins"], protocol[:-2], [*protocol[:-1], "test-support"],
                        [*protocol[:-3], "--tests"], [*integration, "unknown"]):
             with self.assertRaises(SystemExit):
                 guard.main(["--exec-xtask", *BUILD[:4], *target, *suffix])

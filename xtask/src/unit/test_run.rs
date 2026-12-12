@@ -110,3 +110,26 @@ fn worker_snapshot_survives_source_writes_and_replacement_until_runner_exit() {
     drop(run);
     assert!(!worker.exists());
 }
+
+#[test]
+fn v1_retained_worker_and_history_have_distinct_owners() {
+    use std::os::unix::fs::MetadataExt;
+    let run = TestRun::new().unwrap();
+    let binary = std::env::current_exe().unwrap();
+    let main = run.retain_worker(&binary).unwrap();
+    let history = run.retain_history(&binary).unwrap();
+    assert_ne!(main, history);
+    for worker in [&main, &history] {
+        let m = worker.symlink_metadata().unwrap();
+        assert!(m.is_file());
+        assert!(std::fs::read_to_string(worker.with_extension("receipt"))
+            .unwrap()
+            .starts_with(&format!("{} {} ", m.dev(), m.ino())));
+    }
+    assert_ne!(
+        main.metadata().unwrap().ino(),
+        history.metadata().unwrap().ino()
+    );
+    drop(run);
+    assert!(!main.exists() && !history.exists());
+}

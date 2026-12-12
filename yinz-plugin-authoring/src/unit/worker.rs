@@ -189,3 +189,18 @@ fn worker_frame_limits_cover_requests_and_both_output_streams() {
         .to_string()
         .contains("output exceeds"));
 }
+
+#[test]
+fn v1_launch_origin_requires_verified_image() {
+    let binary = std::env::current_exe().unwrap();
+    let pin = pin_executable(&binary, None).unwrap();
+    assert!(!pin.verified_image().unwrap());
+    let borrowed = pin_executable(&binary, Some(&binary)).unwrap();
+    assert!(!borrowed.verified_image().unwrap());
+    #[cfg(target_os = "linux")]
+    {
+        generation_identity::verify(pin.path()).unwrap();
+        let wrong = tempfile::NamedTempFile::new().unwrap();
+        assert!(generation_identity::verify(wrong.path()).is_err());
+    }
+}

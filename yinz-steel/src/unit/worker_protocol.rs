@@ -1517,3 +1517,119 @@ fn actor_call_entry_result_layout() {
     assert_eq!(encoding(MAX_FRAME + 1, 1, true), Encoding::Limit);
     boundary(30, MAX_FRAME - 30, 1, 0);
 }
+
+#[test]
+fn v1_all_projection_bounds_and_one_over() {
+    use super::super::compat::{control, Native};
+    assert_eq!(MAX_FRAME, 100_663_296);
+    let id = u64::MAX;
+    assert_eq!(
+        control(id, 0),
+        [b'Y', b'Z', b'C', b'1', 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    let value = json!("a\nλ");
+    let cost = json_len(&value).unwrap();
+    let projections = [
+        (
+            json_len(&Request::Call(Operation::Load(value.clone()))).unwrap(),
+            18,
+        ),
+        (
+            json_len(&Request::Next(Operation::LoadWithRender(value.clone()))).unwrap(),
+            18,
+        ),
+        (
+            json_len(&Request::Call(Operation::Pipe(value.clone()))).unwrap(),
+            18,
+        ),
+        (
+            json_len(&Request::Call(Operation::Update(value.clone()))).unwrap(),
+            20,
+        ),
+        (
+            json_len(&Request::Call(Operation::WorkerEvent(value.clone()))).unwrap(),
+            44,
+        ),
+        (
+            json_len(&Request::Call(Operation::Describe {
+                configuration: value.clone(),
+            }))
+            .unwrap(),
+            46,
+        ),
+        (json_len(&Native::HostCall(value.clone())).unwrap(), 13),
+        (json_len(&Request::HostReply(Ok(value))).unwrap(), 21),
+    ];
+    for (sample, overhead) in projections {
+        assert_eq!(sample - cost, overhead);
+        let payload = sample - cost + (100_663_296 - overhead);
+        assert!(STEEL_CODEC.checked_size(payload).is_ok());
+        assert!(STEEL_CODEC.checked_size(payload + 1).is_err());
+        assert_eq!(payload + 4 + 20 + 25, 100_663_345);
+    }
+}
+
+#[test]
+fn v1_grouped_capture_and_pair_matrix() {
+    use super::super::compat::Limits;
+    let limits = Limits::REDUCED;
+    let logs = Logs::Plain("l".repeat(256));
+    for (bytes, encoding) in [
+        (100, Encoding::Plain),
+        (8161, Encoding::Prefix),
+        (8162, Encoding::Limit),
+    ] {
+        let arm = Arm::Ok(Output::RenderLoaded("x".repeat(bytes)));
+        let layout = layout_with(&arm, 0, "ok", &logs, limits).unwrap();
+        assert_eq!(layout.legacy, 31 + bytes);
+        assert_eq!(layout.encoding, encoding);
+    }
+    let arm = Arm::Ok(Output::Eval(crate::EvalOutput {
+        values: vec!["v".into()],
+        output: String::new(),
+    }));
+    let first = layout_with(&arm, 0, "\0", &logs, limits).unwrap();
+    let prior = 8192 - first.legacy;
+    assert_ne!(
+        layout_with(&arm, prior, "\0", &logs, limits)
+            .unwrap()
+            .encoding,
+        Encoding::Limit
+    );
+    assert_eq!(
+        layout_with(&arm, prior + 1, "\0", &logs, limits)
+            .unwrap()
+            .encoding,
+        Encoding::Limit
+    );
+    assert!(layout_with(&arm, 0, &"x".repeat(2049), &logs, limits).is_err());
+    assert!(layout_with(&arm, 0, "", &Logs::Plain("x".repeat(257)), limits).is_err());
+}
+
+#[test]
+fn v1_named_init_capture_admission() {
+    use yinz_plugin_protocol::v1 as v;
+    let limits = v::PORTS;
+    assert_eq!((limits.display, limits.log), (16 << 20, 4 << 20));
+    let escaped_nul = json_len(&"\0").unwrap() - 2;
+    assert_eq!(escaped_nul, 6);
+    assert!(2 * escaped_nul * (9 << 20) > MAX_FRAME);
+    let charge = |n: usize| 4 * n.div_ceil(3) + r#"{"base64_utf8":""}"#.len();
+    let both = 2 * (charge(limits.display) + charge(limits.log));
+    assert_eq!(both, 55_924_136);
+    assert!(both + 2048 < MAX_FRAME);
+    for (n, encoded) in [
+        (0, ""),
+        (1, "AA=="),
+        (2, "AAA="),
+        (3, "AAAA"),
+        (5, "AAAAAAA="),
+        (6, "AAAAAAAA"),
+        (7, "AAAAAAAAAA=="),
+    ] {
+        assert_eq!(
+            json_len(&json!({"base64_utf8":encoded})).unwrap(),
+            charge(n)
+        );
+    }
+}

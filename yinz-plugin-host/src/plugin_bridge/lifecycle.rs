@@ -7,6 +7,14 @@ fn make_plugin_url_path_safe(url: String) -> String {
 
 #[derive(Debug, Clone)]
 pub struct LoadingContext {
+    pub(crate) worker_image:
+        Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
+    #[cfg(test)]
+    pub(crate) owned_steel: bool,
+    #[cfg(test)]
+    pub(crate) strict_peer: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) steel_fixture: Option<PathBuf>,
     /// The session's paths, from the bridge's senders.
     pub(crate) paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
     pub(crate) web: crate::web_host::WebHost,
@@ -343,7 +351,14 @@ impl LoadingContext {
         }
 
         Ok(LoadingContext {
+            #[cfg(test)]
+            owned_steel: false,
+            #[cfg(test)]
+            strict_peer: None,
+            #[cfg(test)]
+            steel_fixture: None,
             paths,
+            worker_image: plugin_bridge.worker_image.clone(),
             web: plugin_bridge.web.clone(),
             panes: plugin_bridge.panes.clone(),
             pane_ticket: None,
@@ -787,6 +802,9 @@ impl PluginBridge {
     ) -> Result<()> {
         self.web.retire_plugin(pid);
         self.pane_hooks.retain(|_, plugin_id| *plugin_id != pid);
+        if let Some(active) = self.repl_active.remove(&pid) {
+            active.store(false, std::sync::atomic::Ordering::Release);
+        }
         self.repl_pipe_owners.remove(&pid);
         self.cancel_plugin_picks(pid);
         let _ = self

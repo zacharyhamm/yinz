@@ -1,6 +1,7 @@
 //! A persistent interpreter process keeps native allocations and compiler failures out of the host.
 
 mod client;
+mod compat;
 mod diagnostics;
 mod protocol;
 mod server;
@@ -12,6 +13,7 @@ pub use client::Observation;
 pub(crate) use client::Process;
 pub use client::WorkerRuntime;
 pub use client::{Acting, Group, LogBuffer, Outcome};
+pub use client::{Initialization, Launch};
 pub use protocol::check_output;
 pub use protocol::{
     Actor, Entry, LifecycleResult, SourceParams, MAX_WORKERS, MAX_WORKER_NAME_BYTES,
@@ -19,6 +21,8 @@ pub use protocol::{
 };
 #[doc(hidden)]
 pub use server::confine_process;
+#[cfg(feature = "test-support")]
+pub use server::run_history;
 pub use server::run_worker;
 
 pub const ARG: &str = "--steel-runtime-worker";

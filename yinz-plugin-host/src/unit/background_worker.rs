@@ -206,7 +206,7 @@ impl Observations {
         }
     }
 
-    fn next(&self, expected: Step) -> Option<mpsc::Sender<()>> {
+    pub(crate) fn next(&self, expected: Step) -> Option<mpsc::Sender<()>> {
         let (step, release) = self.notices.recv_timeout(rv::default_timeout()).unwrap();
         assert_eq!(step, expected);
         release
@@ -753,4 +753,36 @@ impl Live {
         self.charge(0);
         self.gate.resume();
     }
+}
+
+#[test]
+fn v1_partial_spawn_and_stop_join_all() {
+    let task = Task::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("worker.scm");
+    let source = r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#;
+    std::fs::write(&path, source).unwrap();
+    let obs = Observations::new(&path);
+    let spawn = || {
+        let mut env = crate::test_env::test_env();
+        env.workers = Some(task.workers.clone());
+        let _scope = task.owner.scope();
+        task.workers.spawn("task".into(), source, &path, env, None)
+    };
+    spawn().unwrap();
+    obs.spawned();
+    let first = task.workers.generations().unwrap();
+    let gate = obs.next(Step::Bind).unwrap();
+    assert!(spawn().unwrap_err().to_string().contains("already running"));
+    assert_eq!(task.workers.generations().unwrap(), first);
+    gate.send(()).unwrap();
+    obs.spawned();
+    obs.next(Step::Bound(false));
+    task.workers.stop();
+    assert!(task.workers.generations().unwrap().is_empty());
+    assert!(spawn().unwrap_err().to_string().contains("closed"));
+    let witness = task.owner.witness.clone();
+    drop(task);
+    let report = witness.snapshot();
+    assert_eq!(report.joined(report.id("worker:task")), Some(true));
 }

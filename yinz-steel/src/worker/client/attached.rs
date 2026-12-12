@@ -98,6 +98,29 @@ impl Transport {
         ))
     }
 
+    pub(super) fn send_native(
+        &mut self,
+        io: &mut Session<'_>,
+        header: &[u8; 20],
+        actor: Option<&[u8; 25]>,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let result = self.0.send_native(header, actor, &frame[4..], deadline, io);
+        self.finish(io, result)
+    }
+    pub(super) fn receive_native(
+        &mut self,
+        io: &mut Session<'_>,
+        deadline: Instant,
+    ) -> Result<(Option<[u8; 20]>, Vec<u8>)> {
+        let result = self.0.receive_native(deadline, io);
+        self.finish(io, result)
+    }
+    pub(super) fn boundary(&mut self, io: &mut Session<'_>, deadline: Instant) -> Result<()> {
+        let result = self.0.boundary(deadline, io);
+        self.finish(io, result)
+    }
     pub(super) fn send(
         &mut self,
         io: &mut Session<'_>,
@@ -230,6 +253,13 @@ impl SteelHooks for Session<'_> {
     }
     #[cfg(any(test, feature = "test-support"))]
     fn observe(&mut self, event: Transfer<'_>) -> Result<()> {
+        if let Some(trace) = self.trace {
+            match &event {
+                Transfer::Write(_, bytes, Ok(n)) => trace(true, &bytes[..*n]),
+                Transfer::Retained(bytes, ..) => trace(false, bytes),
+                _ => {},
+            }
+        }
         if let Some(observer) = self.observer {
             let observation = match &event {
                 Transfer::Send(d) => Some(Observation::Send(*d)),

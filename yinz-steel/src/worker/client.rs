@@ -33,6 +33,14 @@ use super::{
 };
 use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
+mod wire;
+pub use wire::Initialization;
+use yinz_plugin_protocol::v1;
+pub enum Launch<'a> {
+    Strict(&'a Path),
+    VerifiedImage(&'a Path),
+}
+type Cancellation = [Arc<std::sync::atomic::AtomicBool>; 2];
 type Host = Box<dyn FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send>;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -87,9 +95,21 @@ pub enum Observation {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+type Trace = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
 type Observer = Arc<dyn Fn(Observation) -> Instant + Send + Sync>;
 
 pub struct WorkerRuntime {
+    #[cfg(any(test, feature = "test-support"))]
+    owner: Option<(std::fs::File, std::fs::File)>,
+    #[cfg(any(test, feature = "test-support"))]
+    trace: Option<Trace>,
+    wire: Option<v1::Session>,
+    limits: super::compat::Limits,
+    native: bool,
+    checkpoint: bool,
+    startup_cancel: Option<Cancellation>,
+    binding: Option<Outcome<LifecycleResult>>,
     #[cfg(any(test, feature = "test-support"))]
     observer: Option<Observer>,
     #[cfg(test)]
@@ -186,6 +206,24 @@ impl Charges {
         finished: Finished,
         acting: bool,
     ) -> Result<Outcome<Output, EvalError>> {
+        self.finish_inner(
+            kind,
+            prefix,
+            finished,
+            acting,
+            false,
+            super::compat::Limits::DEFAULT,
+        )
+    }
+    fn finish_inner(
+        &mut self,
+        kind: ResultKind,
+        prefix: Option<Arm>,
+        finished: Finished,
+        acting: bool,
+        public: bool,
+        limits: super::compat::Limits,
+    ) -> Result<Outcome<Output, EvalError>> {
         let Finished {
             result,
             output,
@@ -209,19 +247,21 @@ impl Charges {
             self.display = 0;
             self.escaped = 0;
         }
-        let output = output.decode(crate::MAX_RENDER_BYTES - self.display)?;
-        let layout = protocol::layout(&result, self.escaped, &output, &logs)?;
+        let output = output.decode(limits.ports.display - self.display)?;
+        let layout = protocol::layout_with(&result, self.escaped, &output, &logs, limits)?;
         anyhow::ensure!(
             layout.encoding != Encoding::Limit
-                && (layout.encoding == Encoding::Prefix) == paired
-                && (!entry_failed || compact_entry == (layout.encoding == Encoding::Compact)),
+                && (public || (layout.encoding == Encoding::Prefix) == paired)
+                && (public
+                    || !entry_failed
+                    || compact_entry == (layout.encoding == Encoding::Compact)),
             "invalid Steel result framing"
         );
         let (logs, web) = match logs {
             Logs::Plain(raw) => {
                 self.raw += raw.len();
                 anyhow::ensure!(
-                    self.raw + self.suffix <= crate::MAX_OUTPUT_BYTES,
+                    self.raw + self.suffix <= limits.ports.log,
                     "oversized Steel logs"
                 );
                 (raw, None)
@@ -246,9 +286,9 @@ impl Charges {
                 };
                 anyhow::ensure!(
                     self.suffix > 0
-                        && self.raw <= crate::MAX_OUTPUT_BYTES
+                        && self.raw <= limits.ports.log
                         && web.keep <= self.raw
-                        && web.keep + self.suffix <= crate::MAX_OUTPUT_BYTES,
+                        && web.keep + self.suffix <= limits.ports.log,
                     "invalid Steel web diagnostic bounds"
                 );
                 (web.raw, Some((web.keep, split)))
@@ -413,6 +453,10 @@ impl Acting<'_> {
 }
 
 impl WorkerRuntime {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trace_wire(&mut self, trace: impl Fn(bool, &[u8]) + Send + Sync + 'static) {
+        self.trace = Some(Arc::new(trace))
+    }
     pub fn acting(&mut self, entry: Entry) -> Acting<'_> {
         Acting {
             worker: self,
@@ -424,7 +468,7 @@ impl WorkerRuntime {
         binary: &Path,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
     ) -> Result<Self> {
-        Self::start(binary, Box::new(host), Reporter::default())
+        Self::start(binary, Box::new(host), Reporter::default(), true)
     }
 
     /// Report newly retained ordinary stderr on failure and retirement.
@@ -433,16 +477,69 @@ impl WorkerRuntime {
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
-        Self::start(binary, Box::new(host), Reporter::new(Box::new(sink)))
+        Self::start(binary, Box::new(host), Reporter::new(Box::new(sink)), true)
     }
 
-    fn start(binary: &Path, host: Host, reporter: Reporter) -> Result<Self> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn historical(
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+    ) -> Result<Self> {
+        let binary =
+            std::env::var_os("YINZ_STEEL_HISTORY").context("missing retained steel_history")?;
+        Self::start(
+            Path::new(&binary),
+            Box::new(host),
+            Reporter::default(),
+            false,
+        )
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn historical_with_stderr(
+        binary: &Path,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start(binary, Box::new(host), Reporter::new(Box::new(sink)), false)
+    }
+    fn start(binary: &Path, host: Host, reporter: Reporter, public: bool) -> Result<Self> {
         let mut command = Command::new(binary);
         command.arg(ARG);
-        Self::spawn_reporting(
+        Self::spawn_mode(
             command,
             host,
             reporter,
+            public,
+            false,
+            None,
+            super::compat::Limits::DEFAULT,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            transport::Fixture::Normal,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            None,
+        )
+    }
+    pub fn launch(
+        launch: Launch<'_>,
+        cancel: Cancellation,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let (path, native) = match launch {
+            Launch::Strict(p) => (p, false),
+            Launch::VerifiedImage(p) => (p, true),
+        };
+        let mut command = Command::new(path);
+        command.arg(ARG);
+        let host = Box::new(host);
+        let reporter = Reporter::new(Box::new(sink));
+        Self::spawn_mode(
+            command,
+            host,
+            reporter,
+            true,
+            native,
+            Some(cancel),
+            super::compat::Limits::DEFAULT,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             transport::Fixture::Normal,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -457,13 +554,39 @@ impl WorkerRuntime {
         private: transport::Fixture,
         startup: Option<&mut tests::native_startup::Launch>,
     ) -> Result<Self> {
-        Self::spawn_reporting(command, host, Reporter::default(), private, startup)
+        Self::spawn_reporting(command, host, Reporter::default(), false, private, startup)
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn spawn_reporting(
         command: Command,
         host: Host,
         reporter: Reporter,
+        public: bool,
+        private: transport::Fixture,
+        startup: Option<&mut tests::native_startup::Launch>,
+    ) -> Result<Self> {
+        Self::spawn_mode(
+            command,
+            host,
+            reporter,
+            public,
+            false,
+            None,
+            super::compat::Limits::DEFAULT,
+            private,
+            startup,
+        )
+    }
+
+    fn spawn_mode(
+        command: Command,
+        host: Host,
+        reporter: Reporter,
+        public: bool,
+        native: bool,
+        cancel: Option<Cancellation>,
+        limits: super::compat::Limits,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         private: transport::Fixture,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))] mut startup: Option<
@@ -476,6 +599,18 @@ impl WorkerRuntime {
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
         let (process, transport) = transport::Transport::spawn(command)?;
         let mut runtime = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            owner: None,
+            #[cfg(test)]
+            trace: tests::START_TRACE.take(),
+            #[cfg(all(not(test), feature = "test-support"))]
+            trace: None,
+            wire: None,
+            binding: None,
+            native,
+            limits,
+            checkpoint: false,
+            startup_cancel: None,
             #[cfg(any(test, feature = "test-support"))]
             observer: None,
             #[cfg(test)]
@@ -494,6 +629,12 @@ impl WorkerRuntime {
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         if let Some(launch) = startup.as_deref_mut() {
             launch.receiving(&mut runtime);
+        }
+        if public {
+            runtime.startup_cancel = cancel;
+            runtime.negotiate(Instant::now() + DEADLINE, native)?;
+            runtime.startup_cancel = None;
+            return Ok(runtime);
         }
         let response = runtime.receive(Instant::now() + DEADLINE);
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -517,6 +658,7 @@ impl WorkerRuntime {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_server_metadata(&mut self, metadata: crate::ServerMetadata) -> Result<Outcome<()>> {
         self.unit(Operation::Metadata(metadata))
     }
@@ -549,6 +691,7 @@ impl WorkerRuntime {
     }
 
     /// Install the source root once, then evaluate the exact host-scanned entry.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn eval_with_source_root(
         &mut self,
         source: &str,
@@ -594,10 +737,12 @@ impl WorkerRuntime {
             }))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn value(&mut self, name: &str) -> Result<Outcome<Value>> {
         Ok(self.call(Operation::Value(name.to_owned()))?.map(value))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn invoke(&mut self, name: &str, arguments: Vec<Value>) -> Result<Outcome<Value>> {
         Ok(self
             .call(Operation::Invoke(name.to_owned(), arguments))?
@@ -630,6 +775,12 @@ impl WorkerRuntime {
     }
 
     pub fn bind_worker(&mut self, name: String) -> Result<Outcome<LifecycleResult>> {
+        if std::mem::take(&mut self.checkpoint) {
+            return self.continue_binding();
+        }
+        if self.wire.is_some() {
+            return self.binding.take().context("missing Initialize binding");
+        }
         self.lifecycle(Operation::BindWorker(name))
     }
 
@@ -698,6 +849,7 @@ impl WorkerRuntime {
     pub fn cancel(&mut self) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Cancel)
     }
+    #[cfg(any(test, feature = "test-support"))]
     fn unit(&mut self, operation: Operation) -> Result<Outcome<()>> {
         Ok(self.call(operation)?.map(|_| ()))
     }
@@ -790,16 +942,44 @@ impl WorkerRuntime {
         } else {
             Request::Next(operation)
         };
-        let frame = self
-            .stage(&request)
-            .inspect_err(|_| self.diagnostics.offer())
-            .map_err(|error| frame_error(error, Phase::ParentRequest))?;
-        let prelude = entry
-            .map(|entry| entry.encode(&request, frame.len()))
-            .transpose()
-            .inspect_err(|_| self.diagnostics.offer())?;
-        drop(request);
-        match self.exchange(prelude, frame, deadline, kind, &mut charges) {
+        let exchange = if let Some(mut state) = self.wire.clone() {
+            #[cfg(test)]
+            if let Some(probe) = &mut self.probe {
+                probe
+                    .stage(&request)
+                    .map_err(|e| frame_error(e, Phase::ParentRequest))?;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            self.observe_stage(&request);
+            self.limits.admit(&request)?;
+            let acting = entry.is_some();
+            let id = state.next_id().inspect_err(|_| self.poison())?;
+            let call = super::compat::call(
+                request,
+                entry,
+                id,
+                state.generation().context("runner has not initialized")?,
+            )?;
+            state.call(&call)?;
+            let frame = self.stage_call(call)?;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observer) = &self.observer {
+                observer(Observation::Encoded);
+            }
+            self.public_exchange(state, frame, deadline, kind, &mut charges, acting)
+        } else {
+            let frame = self
+                .stage(&request)
+                .inspect_err(|_| self.diagnostics.offer())
+                .map_err(|error| frame_error(error, Phase::ParentRequest))?;
+            let prelude = entry
+                .map(|entry| entry.encode(&request, frame.len()))
+                .transpose()
+                .inspect_err(|_| self.diagnostics.offer())?;
+            drop(request);
+            self.exchange(prelude, frame, deadline, kind, &mut charges)
+        };
+        match exchange {
             Ok(result) => {
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(observer) = &self.observer {
@@ -909,7 +1089,8 @@ impl WorkerRuntime {
         }
     }
 
-    fn stage(&mut self, request: &Request) -> std::result::Result<Vec<u8>, FrameError> {
+    #[cfg(any(test, feature = "test-support"))]
+    fn observe_stage(&self, request: &Request) {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(observer) = &self.observer {
             let (form, operation) = match request {
@@ -930,6 +1111,10 @@ impl WorkerRuntime {
             };
             observer(Observation::Stage(form, name));
         }
+    }
+    fn stage(&mut self, request: &Request) -> std::result::Result<Vec<u8>, FrameError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.observe_stage(request);
         #[cfg(test)]
         let result = match &mut self.probe {
             Some(probe) => probe.stage(request),
@@ -951,6 +1136,9 @@ impl WorkerRuntime {
             &mut self.transport,
             Session {
                 process: &self.process,
+                #[cfg(any(test, feature = "test-support"))]
+                trace: self.trace.as_ref(),
+                cancel: self.startup_cancel.as_ref(),
                 #[cfg(any(test, feature = "test-support"))]
                 observer: self.observer.as_ref(),
                 diagnostics: &mut self.diagnostics,
@@ -1015,6 +1203,9 @@ impl WorkerRuntime {
 }
 
 struct Session<'a, P = Process> {
+    #[cfg(any(test, feature = "test-support"))]
+    trace: Option<&'a Trace>,
+    cancel: Option<&'a Cancellation>,
     process: &'a P,
     #[cfg(any(test, feature = "test-support"))]
     observer: Option<&'a Observer>,
@@ -1035,6 +1226,13 @@ impl<P> Session<'_, P> {
         #[cfg(test)] _output: &mut ChildStdout,
         site: Drain,
     ) -> Result<()> {
+        if self.cancel.is_some_and(|tokens| {
+            tokens
+                .iter()
+                .any(|t| t.load(std::sync::atomic::Ordering::Acquire))
+        }) {
+            bail!("Steel worker interrupted during startup")
+        }
         let available = if site == Drain::Live {
             0
         } else {

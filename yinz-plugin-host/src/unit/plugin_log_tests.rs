@@ -2590,3 +2590,20 @@ fn actor_call_armed_repl() {
     host.quiet("(if (and (= runs emissions) (not armed)) runs -1)", "1");
     assert!(host.logs().is_empty());
 }
+
+#[test]
+fn v1_reporter_phases_and_source_tags() {
+    let mut host = Host::start(
+        r#"(display "module") (yinz-log "initial") (define (update e) (display "update") (yinz-log "diagnostic") (error "stopped"))"#,
+        false,
+    );
+    assert_eq!(host.logs(), ["module", "initial"]);
+    let error = host
+        .plugin
+        .update(&yinz_types::data::Event::BeforeClose)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("stopped"));
+    assert_eq!(host.logs(), ["update", "diagnostic"]);
+    host.plugin.dispose_with_cleanup(false);
+    assert!(host.logs().is_empty());
+}

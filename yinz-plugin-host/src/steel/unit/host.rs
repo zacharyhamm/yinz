@@ -51,6 +51,12 @@ fn plugin(source: &str) -> SteelPlugin {
     SteelPlugin::new(source, Path::new("test.scm"), env(), Arc::default()).unwrap()
 }
 
+fn historical_plugin(source: &str) -> SteelPlugin {
+    let mut env = env();
+    env.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
+    SteelPlugin::new(source, Path::new("test.scm"), env, Arc::default()).unwrap()
+}
+
 fn env() -> PluginEnv {
     let mut env = test_env();
     env.plugin_config.path = "test.scm".into();
@@ -941,7 +947,7 @@ fn unload_deadline_bounds_both_pending_deferreds_and_guest_loops() {
 
 #[test]
 fn steel_diagnostics_are_drained_without_becoming_rendered_content() {
-    let mut plugin = plugin(
+    let mut plugin = historical_plugin(
         r#"
         (yinz-declare-pane)
         (yinz-log "initialization diagnostic")
@@ -1039,6 +1045,7 @@ fn cell_pixel_size_dispatch_uses_acting_client_without_permissions() {
 #[test]
 fn restart_agent_pane_requires_run_commands_and_returns_the_screen_reply() {
     let mut env = env();
+    env.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
     let (to_screen, screen) = channels::unbounded();
     env.senders.to_screen = Some(SenderWithContext::new(to_screen));
     let mut plugin = SteelPlugin::new(
@@ -4276,7 +4283,7 @@ fn actor_call_pure_in_group() {
 
 #[test]
 fn actor_call_host_entry_failure() {
-    let mut p = plugin(
+    let mut p = historical_plugin(
         r#"
       (yinz-declare-pane)
       (define polls 0)
@@ -4369,4 +4376,288 @@ fn actor_call_repl_reply_budget() {
             "REPL reply exceeds the 64 MiB IPC limit"
         );
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn observe_frames(p: &SteelPlugin) -> impl Fn() -> [Vec<Value>; 2] + use<> {
+    let frames = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+    let sink = frames.clone();
+    RUNTIMES.with(|r| {
+        r.borrow_mut()
+            .get_mut(&p.generation())
+            .unwrap()
+            .trace_wire(move |write, b| {
+                sink.lock().unwrap()[usize::from(write)].extend_from_slice(b)
+            })
+    });
+    move || {
+        std::mem::take(&mut *frames.lock().unwrap()).map(|bytes| {
+            let mut slice = bytes.as_slice();
+            let mut decoded = vec![];
+            while !slice.is_empty() {
+                decoded.push(
+                    yinz_plugin_protocol::v1::CODEC
+                        .read_json(&mut slice)
+                        .unwrap(),
+                );
+            }
+            decoded
+        })
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_plugin_ordinary_update_wire() {
+    let mut p = plugin(r#"(define (update event) (display "once") (yinz-log "diagnostic") #t)"#);
+    let who = attachment(7, 3);
+    p.env_mut().client_id = who;
+    let frames = observe_frames(&p);
+    assert!(p.update(&Event::BeforeClose).unwrap());
+    let [read, write] = frames();
+    assert_eq!(
+        write,
+        [
+            json!({"Call":{"exchange_id":3,"actor":actor_context(who),"generation":p.generation(),"operation":{"Update":{"event":"BeforeClose"}}}})
+        ]
+    );
+    assert_eq!(
+        read,
+        [
+            json!({"Finished":{"exchange_id":3,"value":{"Ok":"Unit"},"output":"once","diagnostics":"diagnostic\n","render_requested":true,"loaded":false}})
+        ]
+    );
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_caught_pure_denials_without_host_frames() {
+    let mut p = plugin(
+        r#"
+        (define (caught)
+          (equal? "host commands are unavailable during module initialization"
+            (with-handler (lambda (e) (error-object-message e)) (yinz-command "GetPluginIds"))))
+        (unless (caught) (error "source had authority"))
+        (set! yinz-pane-declared? (lambda (cfg) (caught)))
+        (set! yinz-worker-names (lambda () (if (caught) '() '("bad"))))"#,
+    );
+    let frames = observe_frames(&p);
+    assert!(p.pane_declared(&Default::default()).unwrap());
+    assert!(p.worker_names().unwrap().is_empty());
+    let [read, write] = frames();
+    assert_eq!((read.len(), write.len()), (2, 2));
+    assert!(read.iter().all(|m| m.get("Finished").is_some()));
+    assert_eq!(
+        write[0]["Call"]["operation"],
+        json!({"Describe":{"configuration":{}}})
+    );
+    assert_eq!(write[1]["Call"]["operation"], "DescribeNames");
+    assert!(write.iter().all(|m| m["Call"]["actor"].is_null()));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_missing_capabilities_and_pending_requests() {
+    let mut p = plugin("(void)");
+    p.env_mut().runner.as_mut().unwrap().capabilities.clear();
+    let frames = observe_frames(&p);
+    let msg = PipeMessage::new(PipeSource::Keybind, "ordinary", &None, &None, false);
+    for (cap, error) in [
+        ("render", p.render(4, 10).unwrap_err()),
+        ("pipe", p.pipe(&msg).unwrap_err()),
+        (
+            "palette",
+            p.palette(&yinz_types::command_palette::Message::Disconnect)
+                .unwrap_err(),
+        ),
+        ("web", p.web(json!({})).unwrap_err()),
+        ("eval", p.env().require_capability("eval").unwrap_err()),
+        (
+            "workers",
+            p.env().require_capability("workers").unwrap_err(),
+        ),
+    ] {
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("plugin") && text.contains("steel") && text.contains(cap),
+            "{text}"
+        );
+    }
+    assert!(p.env().web_pending.lock().unwrap().is_empty());
+    assert!(frames().iter().all(Vec::is_empty));
+    assert!(p.env().issued_actors.is_empty());
+}
+
+#[test]
+fn v1_prepublication_cancellation_and_worker_failure() {
+    let before = runtime_count();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("pre.scm");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let tripped = cancel.clone();
+    let _watch = source_observation::observe(&path, move |_, phase| {
+        assert!(matches!(phase, source_observation::Phase::Ready));
+        tripped.store(true, Ordering::Release);
+    });
+    let error = SteelPlugin::new("(error \"entered\")", &path, env(), cancel)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains(CANCELLED_BY_HOST));
+    let error = SteelPlugin::with_generation(
+        "(error \"task failed\")",
+        Path::new("test.scm"),
+        env(),
+        Arc::default(),
+        next_generation().unwrap(),
+        Some("task"),
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("task failed"));
+    assert_eq!(runtime_count(), before);
+}
+
+#[test]
+fn v1_parent_generation_and_web_readiness() {
+    let e = env();
+    let web = e.web.clone();
+    let id = e.plugin_id;
+    web.set_target(Some(id));
+    let mut p = SteelPlugin::new(
+        "(define (load cfg) (void))",
+        Path::new("test.scm"),
+        e,
+        Arc::default(),
+    )
+    .unwrap();
+    let g = p.generation();
+    assert_eq!(web.selected(id), Some(g));
+    let mut child = env();
+    child.web = web.clone();
+    child.workers = p.env().workers.clone();
+    let mut w = SteelPlugin::with_generation(
+        r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#,
+        Path::new("test.scm"),
+        child,
+        Arc::default(),
+        next_generation().unwrap(),
+        Some("task"),
+    )
+    .unwrap();
+    assert_ne!(w.generation(), g);
+    w.dispose_with_cleanup(false);
+    assert_eq!(web.selected(id), Some(g));
+    web.loaded(id, w.generation());
+    let (tx, _rx) = channels::unbounded();
+    p.env_mut().senders.to_plugin = Some(SenderWithContext::new(tx));
+    p.load(&Default::default(), false).unwrap();
+    assert_eq!(web.selected(id), Some(g));
+    p.dispose_with_cleanup(false);
+    assert_eq!(web.selected(id), None);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_grouped_actor_cleanup_and_stale_generations() {
+    let mut p = plugin("(define (unload) (void))");
+    let a = attachment(2, 1);
+    p.env_mut().client_id = a;
+    let frames = observe_frames(&p);
+    p.with_runtime(true, |c| {
+        c.unload()?;
+        c.unload_status()?;
+        c.cancel()?;
+        Ok(())
+    })
+    .unwrap();
+    let [read, write] = frames();
+    assert_eq!((read.len(), write.len()), (3, 3));
+    for (i, op) in ["Unload", "UnloadStatus", "Cancel"].into_iter().enumerate() {
+        let c = &write[i]["Call"];
+        assert_eq!(c["operation"], op);
+        assert_eq!(c["generation"], p.generation());
+        assert_eq!(
+            c["actor"],
+            if i == 1 {
+                Value::Null
+            } else {
+                json!(actor_context(a))
+            }
+        );
+        assert_eq!(
+            c["group"],
+            if i == 0 {
+                Value::Null
+            } else {
+                json!("continue")
+            }
+        );
+    }
+    assert_eq!(write[2]["Call"]["entry"], "restore");
+    let g = p.generation();
+    dispose_generation(g + 1);
+    p.dispose_with_cleanup(false);
+    assert!(!p.update(&Event::BeforeClose).unwrap());
+    assert!(frames().iter().all(Vec::is_empty));
+}
+
+#[test]
+fn v1_guest_context_to_issued_dispatch() {
+    let owner = crate::reply_verifier::direct().unwrap();
+    let w = owner.witness();
+    w.watch(&[CommandType::GetPluginIds]);
+    let mut p = plugin(r#"(define (update event) (yinz-command "GetPluginIds") #f)"#);
+    let a = attachment(2, 1);
+    let b = attachment(2, 2);
+    p.env_mut().client_id = a;
+    p.update(&Event::BeforeClose).unwrap();
+    p.env_mut().client_id = b;
+    assert!(dispatch(
+        p.env_mut(),
+        Some(actor_context(b)),
+        None,
+        json!("GetPluginIds")
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("unknown Steel acting attachment"));
+    dispatch(
+        p.env_mut(),
+        Some(actor_context(a)),
+        None,
+        json!("GetPluginIds"),
+    )
+    .unwrap();
+    assert_eq!(p.env().client_id, b);
+    assert_sites(&w, p.env(), &[a, a]);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_repl_and_web_capture_boundaries() {
+    let mut p =
+        plugin(r#"(set! yinz-web-dispatch (lambda (r) (display "web") (yinz-log "message") #f))"#);
+    let frames = observe_frames(&p);
+    for (s, fail) in [
+        (r#"(begin (display "ok") 42)"#, false),
+        (r#"(begin (display "ok") (error "bad"))"#, true),
+    ] {
+        let reply = p
+            .with_runtime(true, |c| {
+                c.evaluate(s, |worker, entry| worker.acting(entry).repl_poll())
+                    .map(|r| r.0)
+            })
+            .unwrap();
+        assert_eq!(reply["output"], "ok");
+        assert_eq!(reply.get("error").is_some(), fail);
+        let [read, write] = frames();
+        assert_eq!((read.len(), write.len()), (2, 2));
+        assert_eq!(write[1]["Call"]["entry"], "restore");
+        assert_eq!(write[1]["Call"]["group"], "reset_display");
+    }
+    p.web(json!({})).unwrap();
+    let [read, write] = frames();
+    assert_eq!(write[0]["Call"]["operation"], json!({"Web":{"request":{}}}));
+    assert_eq!(read[0]["Finished"]["output"], "web");
+    assert_eq!(read[0]["Finished"]["diagnostics"], "message\n");
 }

@@ -912,6 +912,13 @@ pub const CANCELLED_BY_HOST: &str = "plugin cancelled by the host";
 pub type WatchGenerations = Arc<Mutex<HashMap<yinz_types::internal_ids::DataWatchId, u64>>>;
 
 pub struct PluginEnv {
+    pub(crate) worker_image:
+        Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
+    pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,
+    #[cfg(test)]
+    pub(crate) owned_steel: bool,
+    #[cfg(test)]
+    pub(crate) strict_peer: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) steel_fixture: Option<PathBuf>,
     /// The session's paths: the plugin `/tmp`, the log, caches and config search.
@@ -1004,6 +1011,14 @@ pub struct PluginEnv {
 }
 
 impl PluginEnv {
+    pub(crate) fn require_capability(&self, cap: &str) -> Result<()> {
+        if let Some(ready) = &self.runner {
+            ready
+                .require(cap)
+                .with_context(|| format!("plugin {} ({})", self.plugin_id, self.log_identity()))?;
+        }
+        Ok(())
+    }
     pub(crate) fn close_web(&self) {
         self.unavailable.store(true, Ordering::Release);
         if let Some(generation) = self.generation {
@@ -1402,8 +1417,13 @@ impl RunningPlugin {
 
     /// Call the plugin's `render` entrypoint and collect the frame it produced. The bytes are a
     /// full-screen ANSI frame - the pane replaces its whole viewport with them.
+    #[cfg(test)]
     pub fn render(&mut self, rows: usize, columns: usize) -> Result<Vec<u8>> {
         self.runtime.render(rows, columns)
+    }
+
+    pub fn render_optional(&mut self, rows: usize, columns: usize) -> Result<Option<Vec<u8>>> {
+        self.runtime.render_optional(rows, columns)
     }
 
     pub fn next_event_id(&mut self, atomic_event: AtomicEvent) -> usize {

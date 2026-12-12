@@ -13,6 +13,7 @@ process-supervisor = ["dep:libc"]
 test-support = []
 
 [dependencies]
+base64 = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,7 +23,6 @@ yinz-types = { workspace = true }
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-base64 = { workspace = true }
 tempfile = { workspace = true }
 yinz-test-support = { path = "../yinz-test-support", default-features = false }
 
@@ -42,4 +42,16 @@ required-features = ["process-supervisor"]
 [[test]]
 name = "supervisor_native"
 path = "src/unit/supervisor_native.rs"
+required-features = ["process-supervisor", "test-support"]
+
+[[bin]]
+name = "v1_runner"
+path = "src/unit/v1_runner.rs"
+required-features = ["test-support"]
+test = false
+bench = false
+
+[[test]]
+name = "v1_conformance"
+path = "src/unit/v1_conformance.rs"
 required-features = ["process-supervisor", "test-support"]

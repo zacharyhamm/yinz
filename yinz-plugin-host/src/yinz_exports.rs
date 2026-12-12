@@ -209,6 +209,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
     match permission {
         (PermissionStatus::Granted, _) => match command {
             PluginCommand::CommandPalette(mut command) => {
+                env.require_capability("palette")?;
                 let generation = env
                     .generation
                     .context("Command palettes require a live plugin instance")?;
@@ -477,6 +478,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 response,
             } => web::respond(env, request_id, response)?,
             PluginCommand::HttpAssets { prefix, directory } => {
+                env.require_capability("web")?;
                 anyhow::ensure!(web::is_web_plugin(env), web::RESERVED);
                 web::assets(env, prefix, directory)?;
             },
@@ -485,6 +487,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 content_type,
                 body,
             } => {
+                env.require_capability("web")?;
                 anyhow::ensure!(web::is_web_plugin(env), web::RESERVED);
                 web::publish(env, path, content_type, body)?;
             },

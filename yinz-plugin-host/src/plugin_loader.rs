@@ -212,6 +212,14 @@ fn pane_declaration_changed(loaded: bool, declared: bool) -> String {
 }
 
 pub struct PluginLoader {
+    pub(crate) worker_image:
+        Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
+    #[cfg(test)]
+    owned_steel: bool,
+    #[cfg(test)]
+    strict_peer: Option<PathBuf>,
+    #[cfg(test)]
+    steel_fixture: Option<PathBuf>,
     paths: Arc<yinz_runtime::RuntimePaths>,
     web: crate::web_host::WebHost,
     panes: crate::plugin_panes::PluginPanes,
@@ -276,6 +284,13 @@ impl PluginLoader {
             &loading_context.plugin_own_cache_dir,
         );
         Self {
+            #[cfg(test)]
+            owned_steel: loading_context.owned_steel,
+            #[cfg(test)]
+            strict_peer: loading_context.strict_peer.clone(),
+            #[cfg(test)]
+            steel_fixture: loading_context.steel_fixture.clone(),
+            worker_image: loading_context.worker_image.clone(),
             paths: loading_context.paths.clone(),
             web: loading_context.web.clone(),
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
@@ -449,7 +464,18 @@ impl PluginLoader {
                 return Err(error).with_context(err_context);
             }
             let workers_started = (|| -> Result<()> {
-                for name in steel.worker_names()? {
+                if steel.env().surface != Surface::Headless {
+                    steel.env().require_capability("render")?;
+                }
+                let names = steel.worker_names()?;
+                if !names.is_empty() {
+                    steel.env().require_capability("workers")?;
+                }
+                let mut seen = std::collections::HashSet::new();
+                for name in names {
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
                     if let Some(workers) = &steel.env().workers {
                         workers.spawn(
                             name,
@@ -650,6 +676,8 @@ impl PluginLoader {
         let background = self.panes.lock().unwrap().background(self.plugin_id);
         let surface = self.surface();
         PluginEnv {
+            worker_image: self.worker_image.clone(),
+            runner: None,
             paths: self.paths.clone(),
             issued_actors: Default::default(),
             web: self.web.clone(),
@@ -695,7 +723,11 @@ impl PluginLoader {
             layout_dir: self.layout_dir.clone(),
             user_plugin_dir: self.user_plugin_dir.clone(),
             #[cfg(test)]
-            steel_fixture: None,
+            owned_steel: self.owned_steel,
+            #[cfg(test)]
+            strict_peer: self.strict_peer.clone(),
+            #[cfg(test)]
+            steel_fixture: self.steel_fixture.clone(),
             resolved_source_path: None,
             default_mode: self.default_mode,
             subscriptions: Arc::new(Mutex::new(HashSet::new())),

@@ -137,7 +137,7 @@ pub fn plugin_thread_main(
         .context("validate matching server and builtin generation")?;
     let _builtin_generation = yinz_steel_builtins::pin_session_generation(&data_dir)
         .context("retain this server's builtin generation")?;
-    let _worker_generation = plugin_authoring::worker::pin_server_executable()
+    let worker_generation = plugin_authoring::worker::pin_server_executable()
         .context("retain this server's worker executable")?;
     drop(startup_generation);
     let yinz_data_dir = data_dir.clone();
@@ -166,6 +166,7 @@ pub fn plugin_thread_main(
         plugin_aliases.clone(),
         server_session.clone(),
     )?;
+    plugin_bridge.worker_image = Some(worker_generation);
     plugin_bridge.site_plugin_dir = site_plugin_dir;
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.

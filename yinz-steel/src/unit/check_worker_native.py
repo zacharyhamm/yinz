@@ -33,7 +33,7 @@ def validate(command):
     args = command[8:]
     if command[4] == "integration-test":
         if len(args) < 2 or args[0] != "--test" or args[1] not in (
-                "plugin_testing", "steel_plugins", "steel_scenarios", "cli"):
+                "plugin_testing", "steel_plugins", "steel_scenarios", "cli", "plugins"):
             raise SystemExit("expected focused integration target")
         args = args[2:]
     elif command[4] == "test":
@@ -43,6 +43,7 @@ def validate(command):
             "yinz-steel-builtins": ["--lib"],
             "yinz-steel": ["--lib"],
             "yinz-plugin-protocol": ["--lib", "--features", "process-supervisor,test-support"],
+            "yinz-plugin-authoring": ["--lib"],
             "yinz-plugin-host": ["--lib"],
         }
         if len(args) < 2 or args[0] != "-p" or args[1] not in targets:
@@ -54,6 +55,8 @@ def validate(command):
         ]:
             raise SystemExit("expected exact builtin worker fixture")
         target = targets[args[1]]
+        if args[1] == "yinz-plugin-protocol" and args[2:3] == ["--test"]:
+            target = ["--test", "v1_conformance", *target[1:]]
         if args[2:2+len(target)] != target:
             raise SystemExit("expected focused target")
         args = args[2+len(target):]

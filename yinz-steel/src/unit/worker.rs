@@ -66,7 +66,7 @@ fn history_worker_releases_transcripts_between_refreshes() {
         "rows":[[{"Text":"history"},{"Int":1},{"Text":"message"},{"Text":"x".repeat(1_900_000)}],
                 [{"Text":"history"},{"Int":2},{"Text":"message"},{"Text":"newest"}]],
         "truncated":false,"next_cursor":null});
-    let mut worker = super::WorkerRuntime::new(&binary(), move |_, _, command| {
+    let mut worker = super::WorkerRuntime::historical(move |_, _, command| {
         if let Some(fetch) = command.get("DataFetch") {
             return Ok(if fetch["request"]["entity"] == "agent_run" {
                 headers.clone()
@@ -159,7 +159,7 @@ fn large_image_frames_fit_transport_and_keep_the_worker_healthy() {
         matches!(decoded, Response::Finished(Finished { result:Arm::Ok(Output::RenderBeforeLoad(text)), .. }) if text == expected)
     );
 
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker.eval("(define opened 0) (define (pipe message) (set! opened (+ opened 1)) #t) (define (render rows columns) (yinz-ui-image-png 1 (make-bytes 8388608 255)))").unwrap().result.unwrap();
     let pid = worker.process_id();
     for opened in 1..=12 {
@@ -193,7 +193,7 @@ fn layout_diagnostics_never_read_tiled_or_floating_contents_files() {
     let fifo = directory.path().join("contents.fifo");
     let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, _| {
+    let mut worker = super::WorkerRuntime::historical(|_, _, _| {
         panic!("layout diagnostics must not call the host")
     })
     .unwrap();
@@ -223,7 +223,7 @@ fn layout_diagnostics_never_read_tiled_or_floating_contents_files() {
 #[test]
 fn worker_keeps_state_and_transports_host_commands_and_errors() {
     use serde_json::json;
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, value| {
+    let mut worker = super::WorkerRuntime::historical(|_, _, value| {
         if value == json!("fail") {
             anyhow::bail!("permission denied");
         }
@@ -327,7 +327,7 @@ fn worker_keeps_state_and_transports_host_commands_and_errors() {
 
 #[test]
 fn worker_returns_deferred_text_settled_during_the_same_render() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(
             r#"(define render-calls 0)
@@ -397,7 +397,7 @@ fn worker_returns_deferred_text_settled_during_the_same_render() {
 
 #[test]
 fn worker_retains_previous_frame_until_deferred_render_completes() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(
             r#"(define render-calls 0)
@@ -478,7 +478,7 @@ fn worker_cancellation_kills_infinite_bytecode_and_reaps_process() {
     use std::sync::mpsc;
     use std::time::Duration;
     let (send, receive) = mpsc::channel();
-    let mut worker = super::WorkerRuntime::new(&binary(), move |_, _, value| {
+    let mut worker = super::WorkerRuntime::historical(move |_, _, value| {
         send.send(()).unwrap();
         Ok(value)
     })
@@ -513,7 +513,7 @@ fn slow_host_callbacks_do_not_retire_a_waiting_worker() {
     use std::time::{Duration, Instant};
 
     let (send_deadline, deadlines) = std::sync::mpsc::channel::<Instant>();
-    let mut worker = super::WorkerRuntime::new(&binary(), move |_, _, command| {
+    let mut worker = super::WorkerRuntime::historical(move |_, _, command| {
         if command == "spin" {
             return Ok(command);
         }
@@ -572,7 +572,7 @@ fn slow_host_callbacks_do_not_retire_a_waiting_worker() {
 #[test]
 fn worker_deadline_bounds_recursive_macro_expansion() {
     use std::time::{Duration, Instant};
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     let result = worker.call_before(
         Operation::Eval {
             source: "(define-syntax grow (syntax-rules () [(grow x) (grow (x x))])) (grow 1)"
@@ -583,17 +583,17 @@ fn worker_deadline_bounds_recursive_macro_expansion() {
         Instant::now() + Duration::from_millis(100),
     );
     assert!(result.err().unwrap().to_string().contains("deadline"));
-    let mut healthy = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut healthy = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     assert_eq!(healthy.eval("(+ 1 2)").unwrap().result.unwrap(), ["3"]);
 }
 
 #[test]
 #[cfg(not(target_os = "macos"))]
 fn worker_memory_limit_contains_single_huge_native_allocation() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     let error = worker.eval("(make-string 1073741824 #\\x)").unwrap_err();
     assert!(error.to_string().contains("Steel worker"), "{error:#}");
-    let mut healthy = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut healthy = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     assert_eq!(healthy.eval("(+ 1 2)").unwrap().result.unwrap(), ["3"]);
 }
 
@@ -612,7 +612,7 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
     )
     .unwrap();
     let root = file_params(directory.path().join("main.scm"));
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     let pid = worker.process_id();
     assert_eq!(
         worker
@@ -709,7 +709,7 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
 #[test]
 fn worker_sdk_discovers_binds_and_dispatches_named_worker() {
     use serde_json::json;
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker.eval("(yinz-register-workers (hash \"probe\" (lambda (name payload) (display name) (display payload))))").unwrap().result.unwrap();
     assert_eq!(
         worker
@@ -737,7 +737,7 @@ fn worker_sdk_discovers_binds_and_dispatches_named_worker() {
 
 #[test]
 fn worker_keeps_opaque_widget_state_inside_the_interpreter() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, _| {
+    let mut worker = super::WorkerRuntime::historical(|_, _, _| {
         anyhow::bail!("pure render must not invoke host commands")
     })
     .unwrap();
@@ -762,7 +762,7 @@ fn worker_keeps_opaque_widget_state_inside_the_interpreter() {
 
 #[test]
 fn worker_collects_large_live_mutable_graphs_within_its_resource_budget() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval("(define retained (map (lambda (n) (vector n)) (range 12000)))")
         .unwrap()
@@ -787,7 +787,7 @@ fn worker_collects_large_live_mutable_graphs_within_its_resource_budget() {
 
 #[test]
 fn oversized_finished_render_falls_back_and_preserves_worker() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(super::server::tests::RENDER_SETUP)
         .unwrap()
@@ -823,7 +823,7 @@ fn web_sdk_worker_deferred_success_failure_and_deadline_cleanup() {
     use std::sync::{Arc, Mutex};
     let commands = Arc::new(Mutex::new(Vec::new()));
     let output = commands.clone();
-    let mut worker = super::WorkerRuntime::new(&binary(), move |actor, _, command| {
+    let mut worker = super::WorkerRuntime::historical(move |actor, _, command| {
         output.lock().unwrap().push((actor, command));
         Ok(Value::Null)
     })
@@ -917,7 +917,7 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
     let root = file_params(directory.path().join("main.scm"));
     let commands = Arc::new(Mutex::new(Vec::new()));
     let output = commands.clone();
-    let mut worker = super::WorkerRuntime::new(&binary(), move |actor, _, command| {
+    let mut worker = super::WorkerRuntime::historical(move |actor, _, command| {
         output.lock().unwrap().push((actor, command));
         Ok(Value::Null)
     })
@@ -1027,7 +1027,7 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
 
 #[test]
 fn shared_render_prints_only_the_recipient_continuations_bytes() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(
             r#"
@@ -1075,7 +1075,7 @@ fn shared_render_prints_only_the_recipient_continuations_bytes() {
 
 #[test]
 fn attachment_generation_retired_render_failure_cannot_escape_into_new_recipient() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(
             r#"
@@ -1127,7 +1127,7 @@ fn attachment_generation_retired_render_failure_cannot_escape_into_new_recipient
 
 #[test]
 fn attachment_generation_palette_disconnect_only_releases_its_actor() {
-    let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker.eval(r#"
        (define callbacks '())
        (define (install label)
@@ -1202,7 +1202,7 @@ fn loaded(render_requested: bool) -> LifecycleResult {
 
 #[test]
 fn typed_tick_returns_dirty_and_raises_pending_failure_once() {
-    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     let pid = worker.process_id();
     worker
         .eval(
@@ -1238,7 +1238,7 @@ fn typed_tick_returns_dirty_and_raises_pending_failure_once() {
     assert_eq!(worker.process_id(), pid);
     drop(worker);
 
-    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval("(define gate (yinz-deferred)) (define (load config) gate)")
         .unwrap()
@@ -1270,7 +1270,7 @@ fn typed_tick_returns_dirty_and_raises_pending_failure_once() {
 
 #[test]
 fn typed_unload_status_waits_for_deferred_cleanup() {
-    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(
             r#"
@@ -1314,7 +1314,7 @@ fn typed_unload_status_waits_for_deferred_cleanup() {
 
 #[test]
 fn typed_cancel_rejects_pending_operations() {
-    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     worker
         .eval(
             r#"
@@ -1354,7 +1354,7 @@ fn typed_unknown_permission_preserves_request_and_returns_dirty() {
     use serde_json::json;
     use yinz_types::data::PermissionStatus::Granted;
     let (send, ids) = std::sync::mpsc::channel();
-    let mut worker = WorkerRuntime::new(&binary(), move |_, id, command| {
+    let mut worker = WorkerRuntime::historical(move |_, id, command| {
         if let Some(id) = id {
             assert!(command.get("RequestPluginPermissions").is_some());
             send.send(id).unwrap();
@@ -1453,7 +1453,7 @@ fn typed_unknown_permission_preserves_request_and_returns_dirty() {
 #[test]
 fn typed_load_arms_void_initial_render_only_when_requested() {
     for initial in [false, true] {
-        let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         worker
             .eval("(define (load config) (void))")
             .unwrap()
@@ -1479,7 +1479,7 @@ pub(super) fn limit_configuration(suffix: &str) -> serde_json::Value {
 #[test]
 fn load_preserves_inclusive_configuration_limit() {
     for initial in [false, true] {
-        let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         let pid = worker.process_id();
         worker
             .eval(
@@ -1514,7 +1514,7 @@ fn load_preserves_inclusive_configuration_limit() {
 #[test]
 fn render_preserves_inclusive_finished_payload_limit() {
     use protocol::{Output, STEEL_CODEC};
-    let mut worker = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut worker = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     let pid = worker.process_id();
     worker
         .eval(
@@ -1582,8 +1582,7 @@ fn worker_source_failures_preserve_limits_origins_and_recovery() {
         .set_len(crate::MAX_SOURCE_BYTES as u64 + 1)
         .unwrap();
 
-    let mut worker =
-        super::WorkerRuntime::new(&binary(), |_, _, _| panic!("entry body ran")).unwrap();
+    let mut worker = super::WorkerRuntime::historical(|_, _, _| panic!("entry body ran")).unwrap();
     let pid = worker.process_id();
     let source = r#"(require "./sub/helper.scm") (yinz-command "body")"#;
     let mut params = Some(file_params(root.join("main.scm")));
@@ -1685,7 +1684,7 @@ fn worker_root_identity_and_diagnostics_survive_later_evals() {
         revision: Some(GitRevision::Commit("a".repeat(40))),
     };
     for imported in [false, true] {
-        let mut worker = super::WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut worker = super::WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         let pid = worker.process_id();
         let missing = "(yinz-plugin-location)";
         assert!(worker
@@ -1786,7 +1785,7 @@ fn owned(source: &str) -> (tempfile::TempDir, WorkerRuntime, Outcome<Vec<String>
     let path = dir.path().canonicalize().unwrap().join("main.scm");
     std::fs::write(&path, source).unwrap();
     let mut worker =
-        WorkerRuntime::new(&binary(), |_, _, command| panic!("unexpected {command}")).unwrap();
+        WorkerRuntime::historical(|_, _, command| panic!("unexpected {command}")).unwrap();
     worker.frames = Some(vec![]);
     let eval = worker
         .eval_with_source_root(source, Some(&path), file_params(path.clone()))
@@ -2277,7 +2276,7 @@ fn render_error(over: usize) {
     let pid = worker.process_id();
     let path = _dir.path().canonicalize().unwrap().join("main.scm");
     let control = {
-        let mut other = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut other = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         quiet(
             other
                 .eval_with_source_root(source, Some(&path), file_params(path.clone()))
@@ -2394,7 +2393,7 @@ fn typed_worker_ops_pending_binding_shadow() {
         );
         std::fs::write(&entry, &source).unwrap();
         for typed in [false, true] {
-            let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+            let mut w = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
             let pid = w.process_id();
             w.eval_with_source_root(&source, Some(&entry), file_params(entry.clone()))
                 .unwrap()
@@ -2476,7 +2475,7 @@ fn typed_worker_ops_settlement_and_actor() {
         "(define yinz-worker-pending #f)",
     ] {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut w = WorkerRuntime::new(&binary(), move |actor, permission_id, command| {
+        let mut w = WorkerRuntime::historical(move |actor, permission_id, command| {
             if let Some(id) = permission_id {
                 assert_eq!(actor.unwrap().into_sdk(), json!(2));
                 assert!(command.get("RequestPluginPermissions").is_some());
@@ -2529,7 +2528,7 @@ fn typed_worker_ops_settlement_and_actor() {
 
 #[test]
 fn typed_worker_ops_event_conversion_and_rejection() {
-    let mut w = WorkerRuntime::new(&binary(), |_, _, _| Ok(json!(null))).unwrap();
+    let mut w = WorkerRuntime::historical(|_, _, _| Ok(json!(null))).unwrap();
     w.eval(
         r#"
       (define calls 0)
@@ -2574,7 +2573,7 @@ fn typed_worker_ops_event_conversion_and_rejection() {
 
 #[test]
 fn typed_worker_ops_read_raw_pending_only_for_workers() {
-    let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut w = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     w.eval(
         r#"(set! yinz-worker-pending (lambda () (error "called pending")))
         (yinz-register-workers (hash "task" (lambda (a b) (void))))
@@ -2629,7 +2628,7 @@ mod discovery_frames {
     }
 
     fn child(callback: Callback, body: &str) -> WorkerRuntime {
-        let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut w = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         let function = callback.function();
         w.eval_with_path(
             &format!(
@@ -2787,7 +2786,7 @@ mod discovery_frames {
                 }
             }
         }
-        let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut w = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         assert!(w
             .invoke("absent", vec![])
             .unwrap()
@@ -2810,7 +2809,7 @@ mod discovery_frames {
 fn worker_callbacks_keep_deferred_attachment() {
     use crate::async_tests::geometry;
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut runtime = WorkerRuntime::new(&binary(), geometry::host(calls.clone())).unwrap();
+    let mut runtime = WorkerRuntime::historical(geometry::host(calls.clone())).unwrap();
     runtime.eval(geometry::SOURCE).unwrap().result.unwrap();
     geometry::check(calls, |name, args| {
         runtime.invoke(name, args).unwrap().result.unwrap()
@@ -2819,7 +2818,7 @@ fn worker_callbacks_keep_deferred_attachment() {
 
 #[test]
 fn describe_evaluated_hooks_and_bridge_errors() {
-    let mut w = WorkerRuntime::new(&binary(), |actor, permission_id, command| {
+    let mut w = WorkerRuntime::historical(|actor, permission_id, command| {
         assert_eq!((actor, permission_id), (None, None));
         assert_eq!(command, "denied");
         anyhow::bail!("no authority")
@@ -2914,7 +2913,7 @@ fn check_description<T: serde::de::DeserializeOwned + PartialEq + std::fmt::Debu
 
 #[test]
 fn describe_admitted_value_shapes() {
-    let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    let mut w = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
     for body in [
         "json-null",
         "(void)",
@@ -2969,7 +2968,7 @@ fn description_edge(pane: bool, list: bool, over: bool) {
     assert_eq!(legacy_size(&expected()), 100_663_296 + usize::from(over));
     let mut legacy = None;
     for typed in [false, true] {
-        let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let mut w = WorkerRuntime::historical(|_, _, command| Ok(command)).unwrap();
         let pid = w.process_id();
         quiet(w.eval(&format!(r#"(yinz-declare-pane)
             (define runs 0)
@@ -3079,7 +3078,7 @@ fn describe_malformed_names_one_over() {
 #[test]
 fn describe_names_interruption_reaps_worker() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut worker = WorkerRuntime::new(&binary(), move |_, _, command| {
+    let mut worker = WorkerRuntime::historical(move |_, _, command| {
         tx.send(command).unwrap();
         Ok(json!(true))
     })
@@ -3117,7 +3116,7 @@ fn actor_call_stationary_root() {
         "(provide answer) (define answer 42)",
     )
     .unwrap();
-    let mut w = WorkerRuntime::new(&binary(), |_, _, _| panic!("unexpected callback")).unwrap();
+    let mut w = WorkerRuntime::historical(|_, _, _| panic!("unexpected callback")).unwrap();
     let pid = w.process_id();
     assert_eq!(
         w.eval_with_source_root(source, Some(&entry), file_params(entry.clone()))
@@ -3150,7 +3149,7 @@ fn actor_call_pre_hook_actor() {
         generation: Some(uuid::Uuid::from_bytes([2; 16]).to_string()),
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut w = WorkerRuntime::new(&binary(), move |actor, _, cmd| {
+    let mut w = WorkerRuntime::historical(move |actor, _, cmd| {
         tx.send((actor.unwrap(), cmd)).unwrap();
         Ok(json!(null))
     })
@@ -3212,7 +3211,7 @@ fn actor_call_eval_poll() {
         id: u32::MAX,
         generation: None,
     };
-    let mut w = WorkerRuntime::new(&binary(), |_, _, _| panic!()).unwrap();
+    let mut w = WorkerRuntime::historical(|_, _, _| panic!()).unwrap();
     quiet(
         w.eval(
             r#"(define saved yinz-async-enter)
@@ -3229,4 +3228,71 @@ fn actor_call_eval_poll() {
     assert_eq!(out.logs, "e\nv\n");
     assert_eq!(out.result.unwrap(), ["4294967295"]);
     quiet(g.acting(Entry::Restore(actor)).repl_poll().unwrap());
+}
+
+#[test]
+fn v1_confined_root_and_later_eval() {
+    for native in [false, true] {
+        let mut w = if native {
+            WorkerRuntime::owned_test(&binary(), |_, _, _| panic!("source callback"), |_| Ok(()))
+                .unwrap()
+        } else {
+            WorkerRuntime::new(&binary(), |_, _, _| panic!("source callback")).unwrap()
+        };
+        let pid = w.process_id();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let path = dir.join("main.scm");
+        std::fs::write(
+            dir.join("constant.scm"),
+            "(provide answer) (define answer 42)",
+        )
+        .unwrap();
+        let params = file_params(path.clone());
+        use yinz_plugin_protocol::v1;
+        let identity = super::Initialization {
+            plugin: v1::Plugin {
+                id: 1,
+                location: params.location.clone(),
+                generation: 1,
+            },
+            role: v1::Role::Parent,
+            server: v1::ServerMetadata {
+                binary: "yinz".into(),
+                session: None,
+                incarnation: None,
+            },
+        };
+        let init = w
+            .initialize(
+                identity,
+                r#"(require "./constant.scm") (display answer)"#,
+                &path,
+                params,
+            )
+            .unwrap();
+        init.result.unwrap();
+        assert_eq!(init.output, "42");
+        assert!(w
+            .acting(super::Entry::Enter(v1::Actor {
+                id: 7,
+                generation: None
+            }))
+            .eval("(error \"failed\")")
+            .unwrap()
+            .result
+            .is_err());
+        assert_eq!(
+            w.acting(super::Entry::Enter(v1::Actor {
+                id: 7,
+                generation: None
+            }))
+            .eval("(+ answer 1)")
+            .unwrap()
+            .result
+            .unwrap(),
+            ["43"]
+        );
+        assert_eq!(pid, w.process_id());
+    }
 }

@@ -161,6 +161,10 @@ pub struct AttachedExchange {
     exchange: FrameExchange,
     pending: Vec<u8>,
     unparsed: bool,
+    guarded: bool,
+    native: bool,
+    control: [u8; 20],
+    control_used: usize,
 }
 
 impl FrameExchange {
@@ -176,6 +180,10 @@ impl FrameExchange {
                 exchange: self,
                 pending: Vec::with_capacity(8192),
                 unparsed: false,
+                guarded: false,
+                native: false,
+                control: [0; 20],
+                control_used: 0,
             },
             handle,
         ))
@@ -201,6 +209,68 @@ impl FrameExchange {
 }
 
 impl AttachedExchange {
+    /// One negotiated record. The inner frame retains the original codec limit.
+    pub fn send_native(
+        &mut self,
+        header: &[u8; 20],
+        actor: Option<&[u8; 25]>,
+        payload: &[u8],
+        deadline: Instant,
+        hooks: &mut impl SteelHooks,
+    ) -> Result<(), AttachedError> {
+        let size = self
+            .exchange
+            .codec
+            .checked_size(payload.len())
+            .map_err(AttachedError::Frame)?;
+        let mut prefix = [0u8; 49];
+        prefix[..20].copy_from_slice(header);
+        let offset = if let Some(a) = actor {
+            prefix[20..45].copy_from_slice(a);
+            45
+        } else {
+            20
+        };
+        prefix[offset..offset + 4].copy_from_slice(&size.header());
+        Operation {
+            session: self,
+            deadline,
+            hooks,
+        }
+        .send_parts(&prefix[..offset + 4], payload, 0)
+    }
+
+    /// Read either public framing or a negotiated Steel correlation header.
+    pub fn receive_native(
+        &mut self,
+        deadline: Instant,
+        hooks: &mut impl SteelHooks,
+    ) -> Result<(Option<[u8; 20]>, Vec<u8>), AttachedError> {
+        self.native = true;
+        let bytes = self.receive(deadline, hooks)?;
+        self.native = false;
+        let control = (self.control_used == 20).then_some(self.control);
+        self.control_used = 0;
+        Ok((control, bytes))
+    }
+
+    /// Opt into the typed turn boundary. Raw exchanges keep their read-ahead policy.
+    pub fn boundary(
+        &mut self,
+        deadline: Instant,
+        hooks: &mut impl SteelHooks,
+    ) -> Result<(), AttachedError> {
+        self.guarded = true;
+        let mut op = Operation {
+            session: self,
+            hooks,
+            deadline,
+        };
+        op.check_stop()?;
+        op.time()?;
+        op.quiet()
+    }
+
     pub fn send(
         &mut self,
         payload: &[u8],
@@ -334,6 +404,31 @@ struct Operation<'a, H> {
 }
 
 impl<H: SteelHooks> Operation<'_, H> {
+    fn quiet(&mut self) -> Result<(), AttachedError> {
+        let x = &mut self.session.exchange;
+        let c = &x.cursor;
+        let surplus =
+            || AttachedError::Diagnostic(anyhow::anyhow!("unexpected bytes at runner boundary"));
+        if self.session.control_used != 0
+            || self.session.unparsed
+            || !self.session.pending.is_empty()
+            || c.used != 0
+            || c.length.is_some()
+            || !c.body.is_empty()
+        {
+            return Err(surplus());
+        }
+        for _ in 0..16 {
+            match x.read_stdout(&mut [0; 1]) {
+                Ok(0) => return Err(AttachedError::Eof),
+                Ok(_) => return Err(surplus()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(AttachedError::Frame(FrameError::ReadHeader(e))),
+            }
+        }
+        Err(AttachedError::Interrupted)
+    }
     fn check_stop(&self) -> Result<(), AttachedError> {
         let owner = &self.session.exchange.owner;
         if owner.stopped.is_interrupted() {
@@ -425,6 +520,26 @@ impl<H: SteelHooks> Operation<'_, H> {
         if !self.session.unparsed {
             return Ok(None);
         }
+        if self.session.native && x.cursor.length.is_none() && self.session.control_used < 20 {
+            let mut used = self.session.control_used;
+            let mut n = 0;
+            while used < 20 && n < pending.len() {
+                self.session.control[used] = pending[n];
+                used += 1;
+                n += 1;
+                if used == 4 && &self.session.control[..4] != b"YZC1" {
+                    x.retain(&self.session.control[..4]);
+                    used = 0;
+                    break;
+                }
+            }
+            pending.drain(..n);
+            self.session.control_used = used;
+            if (1..20).contains(&used) {
+                self.session.unparsed = false;
+                return Ok(None);
+            }
+        }
         let mut consumed = 0;
         if x.cursor.length.is_none() {
             let n = (HEADER_LEN - x.cursor.used).min(pending.len());
@@ -485,6 +600,9 @@ impl<H: SteelHooks> SteelIo for Operation<'_, H> {
             .map_err(AttachedError::Diagnostic)?;
         self.check_stop()?;
         self.alive()?;
+        if self.session.guarded {
+            self.quiet()?;
+        }
         self.check_stop()
     }
     fn write_part(&mut self, header: &[u8], payload: &[u8], offset: usize) -> io::Result<usize> {

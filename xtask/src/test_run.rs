@@ -42,6 +42,24 @@ impl TestRun {
         self.path().join("tmp")
     }
 
+    fn witness(&self, worker: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = worker.symlink_metadata().context("inspect test worker")?;
+        let lease = self.0.inherited_lease_fd().context("test run lease")?;
+        let tree = crate::project_root()
+            .canonicalize()
+            .context("canonical worktree")?;
+        let receipt = format!("{} {} {lease}\n{}", meta.dev(), meta.ino(), tree.display());
+        std::fs::write(worker.with_extension("receipt"), receipt).context("retain worker identity")
+    }
+
+    pub fn retain_history(&self, binary: &Path) -> anyhow::Result<PathBuf> {
+        let history = self.path().join("worker/steel_history");
+        std::fs::copy(binary, &history).context("retain historical Steel test worker")?;
+        self.witness(&history)?;
+        Ok(history)
+    }
+
     /// Snapshot once, before launching any tests. All nextest processes borrow this
     /// immutable generation, and the inherited run lease keeps it alive for them.
     /// Never link a mutable Cargo artifact into the run.
@@ -51,6 +69,7 @@ impl TestRun {
         let worker = directory.join("yinz");
         std::fs::copy(binary, &worker).context("retain shared test worker generation")?;
         println!(">> Shared test worker generation: {}", worker.display());
+        self.witness(&worker)?;
         Ok(worker)
     }
 }

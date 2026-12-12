@@ -265,16 +265,47 @@ The optional raw runner exchange (#523) uses the same checked sizes.
 
 The Steel child reads and writes compact tagged JSON frames over stdin and
 stdout using the shared codec in `yinz-plugin-protocol/src/frame.rs`. The
-Steel-only serde message definitions live in `yinz-steel/src/worker/protocol.rs`.
+public serde contract lives in `yinz_plugin_protocol::v1`. See the [host](../yinz-plugin-protocol/src/unit/v1/host.json) and [runner](../yinz-plugin-protocol/src/unit/v1/runner.json) goldens.
 Each frame starts with an unsigned four-byte big-endian payload length. The
 inclusive encoded JSON payload limit is 100,663,296 bytes (96 MiB). The maximum
 complete frame is 100,663,300 bytes including the prefix. The worker keeps up to
 64 KiB of stderr and uses a 30 s call deadline (`yinz-steel/src/worker/mod.rs`).
 
+### Turn ownership and Steel negotiation
+
+Every frame contains one externally tagged JSON value. Variant names use
+PascalCase, unit variants are strings and object fields use snake_case.
+Unsigned `exchange_id` starts at 1 on Hello and Ready. Initialize and each
+Call grant the exact successor. HostCall consumes that grant. HostReply
+echoes it and issues the successor as `next_id`, even for a caught error.
+The next callback or Finished echoes the new ID. No counter wraps. The
+target `generation` on Call identifies the process instance independently.
+
+After synchronous spawn and pipe acquisition the host starts a 30 second
+budget before encoding Hello. Each operation starts its own absolute budget
+before staging. Only measured synchronous host handling extends it. Readers
+check retained and immediately available partial input at turn boundaries.
+These checks can detect observed surplus. A delayed response still has to
+pass the grant check. Protocol failure, interrupted I/O or expiry retires the
+process group. Unsent local admission errors and valid guest errors keep
+the stream synchronized.
+
+After verifying the running installation and retaining its executable,
+the host can offer `host.extensions: ["yinz-steel-native/1"]`. It requires an
+exact acknowledgment in capabilities from the same Steel build. Explicit
+unverified overrides use plain Hello. Negotiation never retries an old peer.
+Both directions use public framing whenever representable. The private
+exception preserves standalone Steel admission at the original limit.
+Each private record adds 20 bytes before the framed JSON, ASCII `YZC1`
+followed by big-endian u64 current and next grants. Next is zero except
+on HostReply and ContinueInit. The maximum is 100,663,320 bytes, or
+100,663,345 with the following acting prelude. The raw exchange has no
+private mode.
+
 ### Private Steel actor prelude (#608)
 
-Only a same-build outer request with an acting client has a 25-byte prelude
-immediately before the unchanged frame. The complete acting request is at
+Only a negotiated overflow request with an acting client has a 25-byte prelude
+immediately before the unchanged frame. The inner acting request is at
 most 100,663,325 bytes. An actorless request starts at the length word and
 still fits in 100,663,300 bytes. The child recognizes the prelude only at
 an outer request boundary. No prelude is valid on nested replies, startup,
@@ -318,23 +349,19 @@ failure on Eval skips polling.
 
 ### Private Steel operations and results
 
-The first rooted Steel `Eval` carries the host-scanned entry text, diagnostic
+Steel `Initialize` carries the host-scanned entry text, diagnostic
 path, selected entry and optional repository root, and plugin location with
 the selected Git commit. After process confinement the child opens the root,
 freezes installed builtin sources and resolves imports and plugin locations
 locally. Each parent and named worker keeps its host installation read guard
-through successful `Finished(Ok(Eval))`. Startup `Ready` precedes graph loading.
+through validated module evaluation. Startup `Ready` precedes graph loading.
 Later evaluations, including REPL calls, reuse that root with fresh graph
 accounting. Root setup errors carry the message and ordered causes separately
 from ordinary evaluation error strings.
 
-The private Steel protocol returns one terminal `Finished` with required
-`result`, `output` and `logs` fields, including on guest errors. The operations
-are Eval, Metadata, Value, Invoke, Describe, DescribeNames, Load, Update,
-Pipe, Palette, Web, Render, Tick, RetireClient, PermissionResult, Unload,
-UnloadStatus, Cancel, BindWorker, WorkerMessage and WorkerEvent.
-There are no output or log requests. `Call` starts a callback budget, `Next`
-continues both ports and the REPL's `Poll` wraps Tick and continues only
+The public terminal is Finished. There are no output or log requests.
+The omitted group starts a callback budget. `continue` continues both ports
+and the REPL's `reset_display` wraps Tick and continues only
 the log budget. Each operation transfers its own display. Render clears stale
 display and entry writes only after entry succeeds. Entry and body share
 port charges and publish their fragments together. Deferred web diagnostics
@@ -355,7 +382,7 @@ and gives a guest error precedence over the output error.
 The worker can compact typed strings using base64 without interpreting
 objects inside guest JSON. Only when an eligible result still cannot fit
 with its captures does the child stage a plain result-only `Prefix` and an
-immediately following `Finished` referencing it. This includes large render
+immediately following private `SFinish1` referencing it. Both carry the same grant. This includes large render
 frames and errors. Both frames must fit separately. The child stages both
 before writing and flushes once. The parent validates the operation, original
 size, need for the pair and both captures before publishing anything. Both
@@ -367,7 +394,7 @@ reservation failure with its original typed cause before staging any `Finished`.
 A failed reservation for a callback reply leaves the body unread, so the child
 retires before reading another `Call`.
 
-For `BindWorker`, `WorkerMessage` and `WorkerEvent`, the child first stages
+For worker binding, `Message` and `Event`, the child first stages
 the evaluated callback's original `Finished(Ok(Value))` locally. Even a
 discarded return must fit both the Scheme bridge and the encoded frame,
 including JSON escapes. On overflow the child sends the usual bounded
@@ -729,20 +756,19 @@ Frame kinds:
 | host → runner | `Call` | One operation from the tables below | **Decision** |
 | runner → host | `HostCall` | A host command made during a call | **Decision** |
 | host → runner | `HostReply` | The answer to one `HostCall` | **Decision** |
-| runner → host | `Result` | Ends the call in flight | **Decision** |
+| runner → host | `Finished` | Ends the call in flight | **Decision** |
 
 ## Handshake
 
-*Today* the Steel worker's only handshake is a `Finished` carrying `Output::Ready` and empty captures
-(`yinz-steel/src/worker/client.rs`). There is no version or capability exchange.
-#397 replaces it with:
-
-| Step | Shape | Status |
-|---|---|---|
-| The host sends `Hello`. | `{versions: [supported protocol versions], limits: {max_frame, stderr_bound, call_deadline}}`. v1 offers `[1]`. | **Decision** |
-| The runner answers `Ready`. | `{version: chosen version, runner: {name, version}, capabilities: [names]}`. | **Decision** |
-| A version outside the offered set, a malformed `Ready`, any other frame, or no answer within the call deadline fails the spawn. The host kills the process group and reports the runner name when it has one. | — | **Decision** |
-| A runner may advertise capability names the host does not know. The host ignores them. | — | **Decision** |
+The host sends Hello with grant 1, `versions: [1]`, limits
+`{max_frame:100663296, stderr_bound:65536, call_deadline:30000}` in bytes
+and milliseconds, and `host: {name:"yinz",version:build}`. Ready returns
+grant 1, protocol `version:1`, `runner: {name,version}` and a string array
+`capabilities`. Software versions are distinct from protocol selection.
+Unknown capabilities are ignored outside the reserved native namespace.
+Unknown kinds, invalid selection and late or absent Ready fail startup.
+The diagnostic gives the offered and selected versions, using unknown
+for unreadable fields.
 
 ## Initialize
 
@@ -755,8 +781,8 @@ sends it once per process.
 | `role` | `parent`, or `worker {name}`. | **Decision** |
 | `entry` | For Steel, the absolute Scheme entrypoint. For configured runners, the absolute path resolved from the manifest's `entrypoint` relative to the selected manifest directory. Absent for `exec`. | **Decision** |
 | `root` | For Steel, the Scheme entrypoint directory or the pinned repository root for Git locations. For non-Steel runners, the selected manifest directory, which is also their working directory and base for relative manifest paths. A separate pinned Git root supplies containment for Git manifests. | **Decision** |
-| `server` | Server metadata supplied by the host (today `Operation::Metadata`, sent separately after `Ready`). | **Decision** |
-| `runner` | Runner payload, opaque to the host. The Steel payload carries its source-root and builtin-directory settings. | **Decision** |
+| `server` | Host-supplied binary and explicitly nullable session and incarnation. | **Decision** |
+| `runner` | Runner payload, opaque to the host. Steel sends source, diagnostic path and root parameters with the resolved location. | **Decision** |
 
 **Decision**: server metadata is supplied by the host before evaluation and
 cannot be replaced through guest configuration or the runner payload
@@ -771,11 +797,43 @@ diagnostics like every call result.
 **Decision**: a failed `Initialize` disposes the process. The host does not send
 `unload` to an instance that never initialized.
 
+### Named initialization and capture limits
+
+Steel evaluates once with host authority disabled and binds the selected
+worker once on success. Strict named initialization has one deadline and
+one Finished. The source guard remains held through validation. The
+`worker_init` record has phase `eval` or `bind` and an `eval` record with
+output and diagnostics. Top-level ports contain only bind data, empty
+on module failure. Success includes initial busy. Each phase has its own
+16 MiB display and 4 MiB log budget. Publish module display and diagnostics
+before bind display and diagnostics, preserving partial lines.
+
+Try all four UTF-8 strings first. On overflow select the shorter spelling
+for each port, retaining text on ties. The alternative is the one-key object
+`{"base64_utf8":"…"}` using canonical padded RFC 4648 standard base64 over
+UTF-8. Its compact JSON cost is 18 + 4 × ceil(bytes / 3). At the production
+limits the encoded data totals at most 55,924,064 bytes. Adding 1,024 bytes
+for fixed fields and a bounded outcome fits 96 MiB. The test profile uses
+8,192 bytes with 2,048 display and 256 log, giving 7,176 including reserve.
+Only an unrepresentable strict named error can require the bounded message
+`worker initialization error exceeds public frame limit` and
+`InitErrorLimit` detail identifying setup, eval or bind. All four ports remain.
+
+On the negotiated path an evaluated worker sends a private Evaluated
+checkpoint. The host validates and publishes the module ports and releases
+the source guard before ContinueInit grants the successor and starts a new
+bind budget. Binding returns an ordinary terminal. If the complete by-value
+Initialize alone exceeds the cap after all original parts qualify, send
+SInit, SMeta and SRoot consecutively under one grant. The host retains the
+configured location for that generation. Only this split uses the nonzero
+generation as a connection-local location reference. The resolved source
+always travels by value. The split costs at most 201,328,712 bytes.
+
 ## Call model
 
 **Decision** (Q4): the protocol is strictly host-driven, for parent and worker
 roles alike. A runner writes a frame only while a call is in flight: zero or more
-`HostCall` frames, then exactly one `Result`. Between calls a runner cannot wake
+`HostCall` frames, then exactly one `Finished`. Between calls a runner cannot wake
 the host.
 
 **Decision**: every call settles, before it returns, the deferred work that its
@@ -785,7 +843,7 @@ own delivery unblocks: a host reply or `Timer` event delivered by `update`, a
 `render_requested`. A runner must not hold such work back for a later `tick`.
 Work that nothing delivered unblocks stays pending until a later call settles it.
 *Today* Steel polls during load, update, pipe, palette and web delivery.
-The private worker also polls on `Tick` and as part of `PermissionResult`,
+The worker also polls on `Tick` and as part of `PermissionResult`,
 including an unknown request id. It does not poll on render, retirement,
 unload, status or cancellation.
 
@@ -819,7 +877,7 @@ uses the private request prelude described above (#608).
   head reaches the host, later requests include earlier grants, and a private
   completion resolves the requesting work exactly once.
 
-**Decision**: every `Result` carries:
+**Decision**: every `Finished` carries:
 
 | Field | Meaning |
 |---|---|
@@ -838,7 +896,7 @@ lifecycle operation (#392). It carries `render_requested` and the SDK's actual
 `loaded` state. The three named-worker callbacks added in #393 return only
 `busy`, leaving the other fields at their defaults. A bound worker's `Tick`
 and `PermissionResult` retain their existing fields and also return `busy`.
-An omitted `busy` means false. Only `UnloadStatus` adds `unloaded`. Only
+Worker terminals always include `busy`, including false. Parent terminals omit it. Only `UnloadStatus` adds `unloaded`. Only
 `Render` adds frame text, which may be empty. Each operation returns its
 own captures (#395).
 A typical host callback takes one round trip including actor entry (#608).
@@ -891,9 +949,38 @@ acting operation makes the environment available to nested host commands.
 
 A refused host call returns an error `HostReply` with a diagnostic, and the call
 that made it fails. In v1 worker binding happens in `Initialize` (#397).
-Today Steel binds once with a separate host-disabled `BindWorker` after
-successful rooted `Eval` and release of the installation read guard.
+Steel rejects disabled guest calls locally, so Scheme can still catch a denial. An actual forbidden HostCall fails the exchange even if the peer sends a success afterward.
 Worker startup remains asynchronous.
+
+### Wire values and routing
+
+Call carries `actor` (null on pure operations) and `operation`. An actor
+contains a numeric id and generation, either null or a canonical UUID.
+The default entry invokes the live entry hook once. `restore` reselects a
+saved actor. HostCall carries command and nullable permission_id. Omitted
+actor denotes bare scope, null denotes detached scope. HostReply carries
+`reply` as Ok with a bare payload or Err with a diagnostic. Events,
+commands and replies use the typed bare codecs without recursively
+interpreting opaque JSON.
+
+Finished value wraps Unit, Frame(text), Unchanged, Status {finished},
+Eval {values}, Pane or Names in Ok, or contains Err with a string.
+The optional error_detail distinguishes Entry, EvalLimit, Setup causes
+and the strict named limit. A web edit carries written, keep and suffix
+(Replace or Unchanged). An Unchanged render omits only that recipient's
+asset. Frame with an empty string sends an explicit empty asset.
+
+Describe with configuration runs only for a scanned declaration. Compare
+the evaluated pane before the separate DescribeNames. Validate the full
+raw roster before scheduling one worker per distinct exact name in first
+occurrence order. Worker startup remains asynchronous. The first targeted
+CLI stream owns a configured REPL through ordinary Pipe refusal and replay.
+Eval and Close are reserved independently of Pipe. Only the owner may close.
+
+The test-only v1_runner speaks public frames using the protocol crate alone.
+The confined steel_history example retains retired byte transcripts and
+the explicit reduced profile. Production coverage uses the separately
+retained yinz executable. Neither test endpoint is a release runner.
 
 ## Lifecycle operations
 
@@ -1081,7 +1168,7 @@ host starts the next queued `message` only when the worker reports not busy.
 definitions can shadow it. It reads that same slot when projecting each
 successful worker callback. Only Scheme false means idle. An unrelated
 deferred can remain pending. Generic SDK callers can still invoke
-`yinz-worker-ready`. The live queue uses the state returned by `BindWorker`
+`yinz-worker-ready`. The live queue uses the initial busy state returned by Initialize
 and subsequent callbacks without a readiness call or extra poll.
 
 `WorkerMessage` delivers the job name and payload to the bound handler.
@@ -1154,7 +1241,7 @@ deadline. Failed or interrupted instances skip guest cleanup.
 | `palette` | `palette` calls | The host never sends `palette`; the plugin offers no palette entries. | **Decision** |
 | `web` | `web` calls | The host never sends `web`; the plugin offers no web routes. | **Decision** |
 | `workers` | the `worker {name}` role | A plugin that declares workers fails to load. | **Decision** |
-| `eval` | the Steel-extension `Eval`, `Value` and `Invoke` operations | Not used by the plugin lifecycle. `yinz repl` and tooling require it and refuse a runner without it. | **Decision** |
+| `eval` | the Steel-extension `Eval` operation | Not used by the plugin lifecycle. `yinz repl` and tooling require it and refuse a runner without it. | **Decision** |
 
 **Decision**: a load failure for a missing capability carries a diagnostic that
 names the plugin, the runner and the capability.
@@ -2008,14 +2095,14 @@ owning issue.
 | `Output::Changed` and host read of `%async-loaded` | Steel worker | `LifecycleResult` carries `render_requested` and `loaded` | #392 | **Implemented** |
 | `yinz-worker-names` | `steel/workers.rs` | `DescribeNames` for Steel and manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
 | `yinz-pane-declared?` | `steel/workers.rs` | `Describe` for Steel and manifest `pane` for other runners | #607, #402 | **Implemented** for private Steel |
-| `yinz-worker-bind` | Steel SDK | `BindWorker` today, worker-role `Initialize` in v1 (#397) | #393 | **Implemented** for private Steel |
+| `yinz-worker-bind` | Steel SDK | Worker-role Initialize | #393 | **Implemented** for private Steel |
 | `yinz-worker-event` | Steel SDK | `WorkerEvent` | #393 | **Implemented** for private Steel |
 | `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for private Steel |
 | `yinz-worker-message` | Steel SDK | `WorkerMessage` | #393 | **Implemented** for private Steel |
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
-| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
+| Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
-| Two round trips (enter, call with captures) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #608 | **Decision** |
+| Two round trips (enter, call with captures) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Decision** |
 | Outbound command context | `steel/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
@@ -2035,5 +2122,5 @@ owning issue.
 | Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Decision** |
 | `.test.scm` unit tests | Steel test runner | Kept Steel-only; Rust plugins use an in-memory host | #410, #411 | **Decision** |
 | `.integration.test.scm` session tests | Steel test runner | Kept for Steel; integration suites for other runners | #416 | **Decision** |
-| `yinz repl` | `steel/repl.rs`, CLI | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
+| `yinz repl` | `steel/repl.rs`, CLI | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Decision** |

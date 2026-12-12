@@ -42,3 +42,11 @@ yinz-test-support = { path = "../yinz-test-support" }
 hegeltest = "0.29.3"
 tempfile = { workspace = true }
 yinz-plugin-protocol = { workspace = true, features = ["test-support"] }
+
+[[example]]
+name = "steel_history"
+path = "src/unit/steel_history.rs"
+required-features = ["test-support"]
+harness = false
+test = false
+bench = false

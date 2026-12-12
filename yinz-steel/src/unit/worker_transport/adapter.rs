@@ -838,6 +838,7 @@ fn start_with(
             bail!("unexpected callback")
         }),
         reporter(&p),
+        false,
         transport::Fixture::Observed(p.clone()),
         None,
     );

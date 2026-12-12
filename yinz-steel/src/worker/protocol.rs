@@ -10,26 +10,11 @@ use yinz_plugin_protocol::frame::{FrameCodec, FrameError};
 use yinz_types::data::PermissionStatus;
 
 use super::MAX_FRAME;
-use crate::{EvalOutput, MAX_EVAL_BYTES, MAX_RENDER_BYTES};
+use crate::{EvalOutput, MAX_EVAL_BYTES};
 use anyhow::{ensure, Context};
 use yinz_types::compact_bytes;
 
-/// ClientId's normal serialization omits the attachment generation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Actor {
-    pub id: u32,
-    /// Canonical attachment UUID when the client has an attachment.
-    pub generation: Option<String>,
-}
-
-impl Actor {
-    pub fn into_sdk(self) -> Value {
-        match self.generation {
-            Some(generation) => serde_json::json!({"id": self.id, "generation": generation}),
-            None => Value::from(self.id),
-        }
-    }
-}
+pub use yinz_plugin_protocol::v1::Actor;
 
 /// Only the outer, same-build worker request accepts this prelude. The inner
 /// JSON frame, including its phase, still goes through the original codec.
@@ -104,7 +89,7 @@ impl Entry {
         Ok(bytes)
     }
 
-    fn decode(bytes: [u8; 21]) -> anyhow::Result<Self> {
+    pub(super) fn decode(bytes: [u8; 21]) -> anyhow::Result<Self> {
         let id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         let generation = match bytes[0] {
             1 | 3 => {
@@ -310,6 +295,7 @@ impl Output {
 
     pub fn into_render(self) -> anyhow::Result<LifecycleResult> {
         let (loaded, text) = match self {
+            Self::Lifecycle(state) if state.frame.is_none() => return Ok(state),
             Self::RenderBeforeLoad(text) => (false, text),
             Self::RenderLoaded(text) => (true, text),
             _ => anyhow::bail!("unexpected Steel render response"),
@@ -377,6 +363,9 @@ pub(super) fn frame_error(error: FrameError, phase: Phase) -> anyhow::Error {
 }
 
 pub(super) trait FrameIo: Send + Sync + 'static {
+    fn wire(&self) -> Option<&std::sync::Mutex<super::server::Wire>> {
+        None
+    }
     fn input(&self) -> impl Read + '_;
     fn output(&self) -> impl Write + '_;
 
@@ -769,8 +758,6 @@ impl Arm {
     }
 }
 
-const COMPACT_AT: usize = 32 * 1024 * 1024;
-
 // The count excludes quotes, so adjacent display fragments share one wrapper.
 pub(super) fn escaped(text: &str) -> usize {
     text.as_bytes().iter().fold(0usize, |n, b| {
@@ -871,28 +858,37 @@ pub(super) fn layout(
     display: &str,
     logs: &Logs,
 ) -> anyhow::Result<Layout> {
-    ensure!(display.len() <= MAX_RENDER_BYTES, "oversized Steel display");
+    layout_with(result, prior, display, logs, super::compat::Limits::DEFAULT)
+}
+pub(super) fn layout_with(
+    result: &Arm,
+    prior: usize,
+    display: &str,
+    logs: &Logs,
+    limits: super::compat::Limits,
+) -> anyhow::Result<Layout> {
+    ensure!(
+        display.len() <= limits.ports.display,
+        "oversized Steel display"
+    );
     match logs {
-        Logs::Plain(text) => ensure!(
-            text.len() <= crate::MAX_OUTPUT_BYTES,
-            "oversized Steel logs"
-        ),
+        Logs::Plain(text) => ensure!(text.len() <= limits.ports.log, "oversized Steel logs"),
         Logs::Web(web) => {
             let suffix = match &web.suffix {
                 Suffix::Replace(text) => text.len(),
                 Suffix::Unchanged => 0,
             };
             ensure!(
-                web.written <= crate::MAX_OUTPUT_BYTES
+                web.written <= limits.ports.log
                     && web.raw.len() <= web.written
-                    && web.keep <= crate::MAX_OUTPUT_BYTES
-                    && suffix <= crate::MAX_OUTPUT_BYTES - web.keep,
+                    && web.keep <= limits.ports.log
+                    && suffix <= limits.ports.log - web.keep,
                 "invalid Steel web diagnostic bounds"
             );
         },
     }
     let output = escaped(display);
-    let compact_output = output > COMPACT_AT;
+    let compact_output = output > limits.compact;
     let output_len = if compact_output {
         marker_len(display.len())
     } else {
@@ -910,7 +906,7 @@ pub(super) fn layout(
             }
             let plain = r#"{"Ok":{"Eval":}}"#.len() + vector;
             let smaller = r#"{"Ok":{"CompactEval":}}"#.len() + selected;
-            if vector > COMPACT_AT && smaller < plain {
+            if vector > limits.compact && smaller < plain {
                 compact = Some(smaller);
             }
             (
@@ -939,7 +935,7 @@ pub(super) fn layout(
             };
             let content = escaped(text);
             let plain = base.len() + content;
-            if content > COMPACT_AT && text.len() <= compact_bytes::MAX_BYTES {
+            if content > limits.compact && text.len() <= compact_bytes::MAX_BYTES {
                 let smaller = tag.len() + marker_len(text.len());
                 if smaller < plain {
                     compact = Some(smaller);
@@ -956,7 +952,7 @@ pub(super) fn layout(
         + compact.unwrap_or(plain)
         + output_len
         + json_len(logs)?;
-    let encoding = encoding(legacy, len, compact.is_some());
+    let encoding = select_encoding(legacy, len, compact.is_some(), limits.ports.frame);
     Ok(Layout {
         legacy,
         encoding,
@@ -966,10 +962,14 @@ pub(super) fn layout(
     })
 }
 
+#[cfg(test)]
 fn encoding(legacy: usize, len: usize, compact: bool) -> Encoding {
-    if legacy > MAX_FRAME {
+    select_encoding(legacy, len, compact, MAX_FRAME)
+}
+fn select_encoding(legacy: usize, len: usize, compact: bool, max: usize) -> Encoding {
+    if legacy > max {
         Encoding::Limit
-    } else if len > MAX_FRAME {
+    } else if len > max {
         Encoding::Prefix
     } else if compact {
         Encoding::Compact

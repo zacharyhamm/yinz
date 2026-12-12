@@ -91,6 +91,10 @@ impl OwnedDir {
 
     /// Test runners pass their lease to descendants so killing the runner cannot make
     /// a still-running nextest or test child look abandoned. Plugin hosts keep CLOEXEC.
+    pub fn inherited_lease_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.lease.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
     pub fn inherit_lock(&self) -> io::Result<()> {
         if let Some(lease) = &self.lease {
             // SAFETY: the owned file remains open; F_SETFD changes only its descriptor flags.

@@ -95,6 +95,46 @@ impl Transport {
     pub(super) fn pipes(&mut self) -> (&mut ChildStdin, &mut ChildStdout, &mut ChildStderr) {
         (&mut self.input, &mut self.output, &mut self.errors)
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn send_native(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        header: &[u8; 20],
+        actor: Option<&[u8; 25]>,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut prefix = header.to_vec();
+        if let Some(a) = actor {
+            prefix.extend_from_slice(a)
+        }
+        self.send_parts(io, &prefix, frame, deadline)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn receive_native(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        deadline: Instant,
+    ) -> Result<(Option<[u8; 20]>, Vec<u8>)> {
+        let mut prefix = None;
+        let bytes = self.receive_record(io, deadline, Some(&mut prefix))?;
+        Ok((prefix, bytes))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn boundary(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.check_alive(io, deadline)?;
+        anyhow::ensure!(self.received.is_empty(), "unexpected retained worker bytes");
+        match self.output.read(&mut [0; 1]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(e).context("check worker output"),
+            Ok(0) => bail!("Steel worker exited"),
+            Ok(_) => bail!("unexpected worker output"),
+        }
+    }
     pub(super) fn send(
         &mut self,
         io: &mut Session<'_, Process>,
@@ -129,6 +169,10 @@ impl Transport {
                 }
                 self.check_alive(io, deadline)?;
                 let written = self.input.write(remaining);
+                #[cfg(any(test, feature = "test-support"))]
+                if let (Some(trace), Ok(n)) = (io.trace, &written) {
+                    trace(true, &remaining[..*n]);
+                }
                 #[cfg(test)]
                 if let Some(probe) = io.probe {
                     probe.write(remaining, &written);
@@ -158,8 +202,25 @@ impl Transport {
         io: &mut Session<'_, Process>,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
+        self.receive_record(io, deadline, None)
+    }
+    fn receive_record(
+        &mut self,
+        io: &mut Session<'_, Process>,
+        deadline: Instant,
+        mut prefix: Option<&mut Option<[u8; 20]>>,
+    ) -> Result<Vec<u8>> {
         loop {
-            if let Some(&header) = self.received.first_chunk::<HEADER_LEN>() {
+            if let Some(slot) = prefix.as_mut()
+                && slot.is_none()
+                && self.received.starts_with(b"YZC1")
+            {
+                if let Some(&header) = self.received.first_chunk::<20>() {
+                    **slot = Some(header);
+                    self.received.drain(..20);
+                    continue;
+                }
+            } else if let Some(&header) = self.received.first_chunk::<HEADER_LEN>() {
                 let size = match STEEL_CODEC.decode_header(header) {
                     Ok(size) => size,
                     Err(error) => {
@@ -199,6 +260,10 @@ impl Transport {
                     #[cfg(test)]
                     if let Some(probe) = io.probe {
                         probe.body_appends += 1;
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(trace) = io.trace {
+                        trace(false, &buffer[..count]);
                     }
                     self.received.extend_from_slice(&buffer[..count]);
                 },

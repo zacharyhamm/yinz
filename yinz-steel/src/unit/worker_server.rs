@@ -1607,3 +1607,159 @@ fn actor_call_group_captures() {
         assert_eq!(suffix, if replace { "last" } else { "first" });
     }
 }
+
+use yinz_plugin_protocol::v1 as v;
+fn acting_wire() -> Wire {
+    let mut w = Wire::new(
+        super::super::compat::Limits::REDUCED,
+        v::Hello::new(true),
+        v::Ready::steel(true),
+    )
+    .unwrap();
+    w.session
+        .initialize(&v::Initialize {
+            exchange_id: 2,
+            plugin: v::Plugin {
+                id: 1,
+                generation: 1,
+                location: Default::default(),
+            },
+            role: v::Role::Parent,
+            entry: None,
+            root: "/".into(),
+            server: v::ServerMetadata {
+                binary: "yinz".into(),
+                session: None,
+                incarnation: None,
+            },
+            runner: json!(null),
+        })
+        .unwrap();
+    w.session
+        .finish(&mut v::Finished::success(2, v::Value::Unit))
+        .unwrap();
+    w.session
+        .call(&v::Call {
+            exchange_id: 3,
+            generation: 1,
+            actor: Some(v::Actor {
+                id: 7,
+                generation: None,
+            }),
+            entry: v::Entry::Enter,
+            group: v::Group::Start,
+            operation: v::Operation::Tick,
+        })
+        .unwrap();
+    w
+}
+
+#[test]
+fn v1_grants_and_control_boundaries() {
+    let control = super::super::compat::control(3, 4);
+    let bytes = [control.as_slice(), &legacy_frame("{}")].concat();
+    for n in [0, 1, 3, 4, 19, 20, 23] {
+        assert!(Wire::record_from(&bytes[..n], true, 3, 4).is_err())
+    }
+    for (current, next) in [(2, 4), (3, 3), (3, 0), (4, 5)] {
+        assert!(Wire::record_from(&bytes[..], true, current, next).is_err())
+    }
+    for native in [false, true] {
+        let (private, mut reader) = Wire::record_from(&bytes[..], native, 3, 4).unwrap();
+        assert_eq!(private, native);
+        let value = v::CODEC.read_json::<Value>(&mut reader);
+        if native {
+            assert_eq!(value.unwrap(), json!({}))
+        } else {
+            assert!(value.is_err())
+        }
+    }
+}
+
+#[test]
+fn v1_nested_failure_is_sticky() {
+    for bytes in [
+        vec![],
+        legacy_frame("{"),
+        legacy_frame(r#"{"HostReply":{"exchange_id":2,"next_id":4,"reply":{"Ok":true}}}"#),
+        legacy_frame(r#"{"HostReply":{"exchange_id":3,"next_id":5,"reply":{"Ok":true}}}"#),
+        legacy_frame(r#"{"HostReply":{"exchange_id":3,"next_id":4,"reply":{"Err":false}}}"#),
+    ] {
+        let mut wire = acting_wire();
+        let request = || Response::BareHostCall(json!("GetYinzVersion"));
+        assert!(wire
+            .callback_with(request(), |w, _, _| w.decode_reply(false, bytes.as_slice()))
+            .is_err());
+        assert!(wire
+            .callback_with(request(), |_, _, _| panic!("second callback after failure"))
+            .is_err());
+        assert!(wire.check().is_err());
+        assert!(wire.check().is_err());
+    }
+}
+
+#[test]
+fn v1_caught_refusal_and_matched_error_recover() {
+    let mut w = acting_wire();
+    assert!(w
+        .callback_with(
+            Response::BareHostCall(json!("x".repeat(8192))),
+            |_, _, _| panic!()
+        )
+        .is_err());
+    for (id, reply) in [(3, Err("denied".to_owned())), (4, Ok(json!("answer")))] {
+        let out=w.callback_with(Response::BareHostCall(json!("GetYinzVersion")),|state,msg,_|{
+            assert_eq!(serde_json::to_value(msg).unwrap(),json!({"HostCall":{"exchange_id":id,"command":"GetYinzVersion","permission_id":null}}));
+            let bytes=legacy_frame(&json!({"HostReply":{"exchange_id":id,"next_id":id+1,"reply":reply}}).to_string());
+            state.decode_reply(false,&bytes[..])
+        }).unwrap();
+        let Request::HostReply(actual) = out else {
+            panic!()
+        };
+        assert_eq!(actual, reply);
+        w.check().unwrap();
+    }
+    w.session
+        .finish(&mut v::Finished::success(5, v::Value::Unit))
+        .unwrap();
+}
+
+#[test]
+fn v1_guest_scope_original_cost_and_normalization() {
+    let canonical = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    for spelling in [
+        canonical.to_uppercase(),
+        canonical.replace('-', ""),
+        format!("{{{canonical}}}"),
+        format!("urn:uuid:{canonical}"),
+    ] {
+        let mut w = acting_wire();
+        let cost = 85 + spelling.len() + 2 + 1 + 4 + 2;
+        let request = |over| Response::HostCall {
+            actor: Some(v::Actor {
+                id: 2,
+                generation: Some(spelling.clone()),
+            }),
+            permission_id: None,
+            command: json!("x".repeat(8192 - cost + over)),
+        };
+        assert!(w.callback_with(request(1), |_, _, _| panic!()).is_err());
+        w.callback_with(request(0), |_, msg, n| {
+            assert_eq!(n, Some(spelling.len() + 2));
+            let v::RunnerMessage::HostCall(c) = msg else {
+                panic!()
+            };
+            assert_eq!(
+                c.actor.flatten().unwrap().generation.as_deref(),
+                Some(canonical)
+            );
+            Ok(v::HostReply {
+                exchange_id: 3,
+                next_id: 4,
+                reply: Ok(Value::Null),
+            })
+        })
+        .unwrap();
+        w.check().unwrap();
+    }
+}

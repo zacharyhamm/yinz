@@ -28,6 +28,21 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         .run()
         .context(err_context)?;
     let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
+    let (selection, filtered) = selection(&flags.args);
+    let history = match &selection {
+        Selection::Packages(packages) => selected_package_names(packages)
+            .iter()
+            .any(|name| matches!(name.as_str(), "yinz-steel" | "yinz-plugin-host")),
+        _ => true,
+    };
+    let _history = if history {
+        cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example steel_history --features test-support").run().context("build historical Steel test worker")?;
+        let history =
+            run.retain_history(&crate::project_root().join("target/debug/examples/steel_history"))?;
+        Some(sh.push_env("YINZ_STEEL_HISTORY", history))
+    } else {
+        None
+    };
     let _worker = sh.push_env("YINZ_COMPILATION_WORKER", &worker);
     let _generation = sh.push_env("YINZ_TEST_WORKER_GENERATION", &worker);
 
@@ -50,7 +65,6 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     // caller's package selection and link the whole tree anyway. When the caller narrowed to
     // packages, theirs is the only selection - and the `EXCLUDED` sweep, which only exists to keep
     // `--workspace` off the integration tests, has nothing left to do.
-    let (selection, filtered) = selection(&flags.args);
     let narrowed_to_packages = matches!(selection, Selection::Packages(_));
 
     let mut cmd = if use_nextest {

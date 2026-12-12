@@ -138,9 +138,23 @@ static PINNED_EXECUTABLE: std::sync::Mutex<std::sync::Weak<PinnedExecutable>> =
 /// Keeps future worker launches on the live server's build after installation
 /// publication. The plugin thread retains this guard through worker shutdown.
 /// Test runners can instead own a shared snapshot for all their test processes.
+#[derive(Debug)]
 pub struct PinnedExecutable {
+    verified: bool,
     path: PathBuf,
     _directory: Option<tempfile::TempDir>,
+}
+
+impl PinnedExecutable {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn verified_image(&self) -> Result<bool> {
+        if self.verified {
+            generation_identity::verify(&self.path)?;
+        }
+        Ok(self.verified)
+    }
 }
 
 pub fn pin_server_executable() -> Result<std::sync::Arc<PinnedExecutable>> {
@@ -148,7 +162,18 @@ pub fn pin_server_executable() -> Result<std::sync::Arc<PinnedExecutable>> {
         .lock()
         .to_anyhow()
         .context("lock worker executable generation")?;
+    let installed = std::env::var_os("YINZ_COMPILATION_WORKER").is_none();
+    if installed {
+        verify_server_generation()?;
+    }
     if let Some(pinned) = existing.upgrade() {
+        anyhow::ensure!(
+            installed == pinned.verified,
+            "worker executable origin changed while pinned"
+        );
+        if pinned.verified {
+            generation_identity::verify(&pinned.path)?;
+        }
         return Ok(pinned);
     }
     let binary = unpinned_server_executable()?;
@@ -162,16 +187,14 @@ pub fn pin_server_executable() -> Result<std::sync::Arc<PinnedExecutable>> {
     // test metadata must never change how a production server pins itself.
     let test_generation = std::env::var_os("YINZ_TEST_WORKER_GENERATION")
         .filter(|_| std::env::var_os("YINZ_COMPILATION_WORKER").is_some());
-    let pinned = std::sync::Arc::new(pin_executable(
-        &binary,
-        test_generation.as_deref().map(Path::new),
-    )?);
-    #[cfg(target_os = "macos")]
-    if std::env::var_os("YINZ_COMPILATION_WORKER").is_none() {
+    let mut pinned = pin_executable(&binary, test_generation.as_deref().map(Path::new))?;
+    if installed {
         // Validate the copied inode too: another installation sharing this
         // executable may publish while locking a different builtin directory.
         generation_identity::verify(&pinned.path)?;
+        pinned.verified = true;
     }
+    let pinned = std::sync::Arc::new(pinned);
     *existing = std::sync::Arc::downgrade(&pinned);
     Ok(pinned)
 }
@@ -190,6 +213,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
             // owns cleanup, even when a test exits without unwinding server threads.
             // Copying here would allocate a full debug binary per nextest process.
             return Ok(PinnedExecutable {
+                verified: false,
                 path: generation,
                 _directory: None,
             });
@@ -205,6 +229,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
             // This resolves the running inode, even after its installed path is
             // replaced. The parent outlives every supervised worker.
             return Ok(PinnedExecutable {
+                verified: false,
                 path: format!("/proc/{}/exe", std::process::id()).into(),
                 _directory: None,
             });
@@ -217,6 +242,7 @@ fn pin_executable(binary: &Path, test_generation: Option<&Path>) -> Result<Pinne
     let path = directory.path().join("yinz");
     std::fs::copy(binary, &path).context("retain worker executable generation")?;
     Ok(PinnedExecutable {
+        verified: false,
         path,
         _directory: Some(directory),
     })
