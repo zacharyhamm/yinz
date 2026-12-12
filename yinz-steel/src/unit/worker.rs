@@ -1,4 +1,5 @@
 use super::protocol::{self, Operation, Request};
+use super::protocol::{Arm, Finished};
 use super::{LifecycleResult, WorkerRuntime};
 use std::io::Cursor;
 
@@ -93,9 +94,11 @@ fn history_worker_releases_transcripts_between_refreshes() {
           (define entries (map (lambda (row) (hash "text" (hash-ref (list-ref row 3) "Text"))) rows))
           (yinz-post-plugin name (yinz-json-string (hash "run" (hash "entries" (list (hash "text" (keep-newest entries))) "omitted_entries" (- (length entries) 1))))))
         (yinz-register-workers (hash "history" history-worker))
-    "#).unwrap();
+    "#).unwrap().result.unwrap();
     worker
         .invoke("yinz-worker-bind", vec![json!("history")])
+        .unwrap()
+        .result
         .unwrap();
     // Repeated real jobs must release discarded transcripts before the tracing heap's
     // allocation-count threshold is reached. Large captures can exhaust the process first.
@@ -108,6 +111,8 @@ fn history_worker_releases_transcripts_between_refreshes() {
                     json!(json!({"id":"history", "revision":false}).to_string()),
                 ],
             )
+            .unwrap()
+            .result
             .unwrap_or_else(|error| panic!("refresh {refresh}: {error:#}"));
     }
     assert_eq!(replies.load(Ordering::Relaxed), 100);
@@ -138,8 +143,8 @@ fn large_image_frames_fit_transport_and_keep_the_worker_healthy() {
     let png = vec![255; crate::MAX_PNG_BYTES];
     let expected = png_transmit_sequence(1, &png);
     let frame = protocol::STEEL_CODEC
-        .encode_json(&Response::Finished(Ok(Output::RenderBeforeLoad(
-            expected.clone(),
+        .encode_json(&Response::Finished(Finished::empty(Arm::Ok(
+            Output::RenderBeforeLoad(expected.clone()),
         ))))
         .unwrap();
     assert!(frame.len() < super::MAX_FRAME);
@@ -151,21 +156,32 @@ fn large_image_frames_fit_transport_and_keep_the_worker_healthy() {
         .read_json(&mut Cursor::new(frame))
         .unwrap();
     assert!(
-        matches!(decoded, Response::Finished(Ok(Output::RenderBeforeLoad(text))) if text == expected)
+        matches!(decoded, Response::Finished(Finished { result:Arm::Ok(Output::RenderBeforeLoad(text)), .. }) if text == expected)
     );
 
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
-    worker.eval("(define opened 0) (define (pipe message) (set! opened (+ opened 1)) #t) (define (render rows columns) (yinz-ui-image-png 1 (make-bytes 8388608 255)))").unwrap();
+    worker.eval("(define opened 0) (define (pipe message) (set! opened (+ opened 1)) #t) (define (render rows columns) (yinz-ui-image-png 1 (make-bytes 8388608 255)))").unwrap().result.unwrap();
     let pid = worker.process_id();
     for opened in 1..=12 {
-        assert_eq!(worker.render(24, 80).unwrap().frame.unwrap(), expected);
+        assert_eq!(
+            worker
+                .render(24, 80)
+                .unwrap()
+                .result
+                .unwrap()
+                .frame
+                .unwrap(),
+            expected
+        );
         assert!(
             worker
                 .pipe(serde_json::json!({"name":"open"}))
                 .unwrap()
+                .result
+                .unwrap()
                 .render_requested
         );
-        assert_eq!(worker.value("opened").unwrap(), opened);
+        assert_eq!(worker.value("opened").unwrap().result.unwrap(), opened);
         assert_eq!(worker.process_id(), pid);
     }
 }
@@ -195,10 +211,12 @@ fn layout_diagnostics_never_read_tiled_or_floating_contents_files() {
                     "yinz-format-layout-error",
                     vec![json!(format!("layout {{ {pane} }}"))]
                 )
+                .unwrap()
+                .result
                 .unwrap(),
             ""
         );
-        assert_eq!(worker.eval("(+ 40 2)").unwrap().values, ["42"]);
+        assert_eq!(worker.eval("(+ 40 2)").unwrap().result.unwrap(), ["42"]);
     }
 }
 
@@ -219,13 +237,23 @@ fn worker_keeps_state_and_transports_host_commands_and_errors() {
             session: Some("worker-session".into()),
             incarnation: None,
         })
+        .unwrap()
+        .result
         .unwrap();
     assert_eq!(
-        worker.invoke("yinz-server-session", vec![]).unwrap(),
+        worker
+            .invoke("yinz-server-session", vec![])
+            .unwrap()
+            .result
+            .unwrap(),
         json!("worker-session")
     );
     assert_eq!(
-        worker.invoke("yinz-server-incarnation", vec![]).unwrap(),
+        worker
+            .invoke("yinz-server-incarnation", vec![])
+            .unwrap()
+            .result
+            .unwrap(),
         serde_json::Value::Null
     );
     worker
@@ -233,37 +261,68 @@ fn worker_keeps_state_and_transports_host_commands_and_errors() {
             "(define x 40)",
             Some(std::path::Path::new("builtin:example.scm")),
         )
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.eval("(+ x 2)").unwrap().values, ["42"]);
+    assert_eq!(worker.eval("(+ x 2)").unwrap().result.unwrap(), ["42"]);
     assert_eq!(
         worker
             .eval("(yinz-command 18446744073709551615)")
             .unwrap()
-            .values,
+            .result
+            .unwrap(),
         ["18446744073709551615"]
     );
-    assert!(worker
+    let failed = worker
         .eval("(display \"before\") (yinz-command \"fail\")")
-        .is_err());
-    assert_eq!(worker.take_output().unwrap(), "before");
+        .unwrap();
+    assert!(failed.result.is_err());
+    assert_eq!(failed.output, "before");
     assert_eq!(
-        worker.eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "fail"))"#).unwrap().values,
+        worker.eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-command "fail"))"#).unwrap().result.unwrap(),
         [r#""permission denied""#]
     );
     assert_eq!(
-        worker.eval(r#"(yinz-command "echo")"#).unwrap().values,
+        worker
+            .eval(r#"(yinz-command "echo")"#)
+            .unwrap()
+            .result
+            .unwrap(),
         [r#""echo""#]
     );
     assert_eq!(worker.process_id(), pid);
-    worker.eval("(define (load config) (set! x (hash-ref config \"x\"))) (define (update event) #t) (define (render rows columns) (display x))").unwrap();
-    worker.load(json!({"x": 12}), false).unwrap();
-    assert!(worker.update(json!({})).unwrap().render_requested);
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "12");
+    worker.eval("(define (load config) (set! x (hash-ref config \"x\"))) (define (update event) #t) (define (render rows columns) (display x))").unwrap().result.unwrap();
+    worker
+        .load(json!({"x": 12}), false)
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(
+        worker
+            .update(json!({}))
+            .unwrap()
+            .result
+            .unwrap()
+            .render_requested
+    );
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "12"
+    );
     worker
         .eval("(define (render rows columns) (yinz-log \"worker diagnostic\") \"frame\")")
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "frame");
-    assert_eq!(worker.take_logs().unwrap(), "worker diagnostic\n");
+    let rendered = worker.render(10, 20).unwrap();
+    assert_eq!(rendered.result.unwrap().frame.unwrap(), "frame");
+    assert_eq!(rendered.logs, "worker diagnostic\n");
 }
 
 #[test]
@@ -276,10 +335,30 @@ fn worker_returns_deferred_text_settled_during_the_same_render() {
                  (set! render-calls (+ render-calls 1))
                  (yinz-then "ready" (lambda (s) s)))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "ready");
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "ready");
-    assert_eq!(worker.value("render-calls").unwrap(), 1);
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "ready"
+    );
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "ready"
+    );
+    assert_eq!(worker.value("render-calls").unwrap().result.unwrap(), 1);
 
     worker
         .eval(
@@ -288,12 +367,32 @@ fn worker_returns_deferred_text_settled_during_the_same_render() {
                  (yinz-then "fresh" (lambda (s) s)))
                (yinz-request-render)"#,
         )
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "fresh");
-    assert_eq!(worker.value("render-calls").unwrap(), 2);
-    worker.unload().unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "");
-    assert_eq!(worker.value("render-calls").unwrap(), 2);
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "fresh"
+    );
+    assert_eq!(worker.value("render-calls").unwrap().result.unwrap(), 2);
+    worker.unload().unwrap().result.unwrap();
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        ""
+    );
+    assert_eq!(worker.value("render-calls").unwrap().result.unwrap(), 2);
 }
 
 #[test]
@@ -307,18 +406,71 @@ fn worker_retains_previous_frame_until_deferred_render_completes() {
                  (set! render-calls (+ render-calls 1))
                  frame)"#,
         )
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "previous");
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "previous"
+    );
     worker
         .eval("(set! frame (yinz-deferred)) (yinz-request-render)")
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "previous");
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "previous");
-    assert_eq!(worker.value("render-calls").unwrap(), 2);
-    worker.eval("(yinz-resolve! frame \"completed\")").unwrap();
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "completed");
-    assert_eq!(worker.render(10, 20).unwrap().frame.unwrap(), "completed");
-    assert_eq!(worker.value("render-calls").unwrap(), 2);
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "previous"
+    );
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "previous"
+    );
+    assert_eq!(worker.value("render-calls").unwrap().result.unwrap(), 2);
+    worker
+        .eval("(yinz-resolve! frame \"completed\")")
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "completed"
+    );
+    assert_eq!(
+        worker
+            .render(10, 20)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "completed"
+    );
+    assert_eq!(worker.value("render-calls").unwrap().result.unwrap(), 2);
 }
 
 #[test]
@@ -380,29 +532,29 @@ fn slow_host_callbacks_do_not_retire_a_waiting_worker() {
     .unwrap();
     worker
         .eval("(define events 0) (define (update event) (yinz-command event) (set! events (+ events 1)) #f)")
-        .unwrap();
+        .unwrap().result.unwrap();
     for command in [json!({"DataApply": {}}), json!("fail")] {
         let deadline = Instant::now() + Duration::from_secs(2);
         send_deadline.send(deadline).unwrap();
         let result = worker.call_before(Operation::Update(command.clone()), deadline);
         if command == "fail" {
-            let error = result.err().unwrap();
+            let error = result.unwrap().result.unwrap_err();
             assert!(
                 error.to_string().contains("host operation failed"),
                 "{error:#}"
             );
         } else {
             assert!(matches!(
-                result.unwrap(),
+                result.unwrap().result.unwrap(),
                 super::protocol::Output::Lifecycle(LifecycleResult {
                     render_requested: false,
                     ..
                 })
             ));
         }
-        assert_eq!(worker.value("events").unwrap(), 1);
+        assert_eq!(worker.value("events").unwrap().result.unwrap(), 1);
     }
-    assert_eq!(worker.eval("(+ events 1)").unwrap().values, ["2"]);
+    assert_eq!(worker.eval("(+ events 1)").unwrap().result.unwrap(), ["2"]);
     let error = worker
         .call_before(
             Operation::Eval {
@@ -432,7 +584,7 @@ fn worker_deadline_bounds_recursive_macro_expansion() {
     );
     assert!(result.err().unwrap().to_string().contains("deadline"));
     let mut healthy = super::WorkerRuntime::new(&binary(), Ok).unwrap();
-    assert_eq!(healthy.eval("(+ 1 2)").unwrap().values, ["3"]);
+    assert_eq!(healthy.eval("(+ 1 2)").unwrap().result.unwrap(), ["3"]);
 }
 
 #[test]
@@ -442,7 +594,7 @@ fn worker_memory_limit_contains_single_huge_native_allocation() {
     let error = worker.eval("(make-string 1073741824 #\\x)").unwrap_err();
     assert!(error.to_string().contains("Steel worker"), "{error:#}");
     let mut healthy = super::WorkerRuntime::new(&binary(), Ok).unwrap();
-    assert_eq!(healthy.eval("(+ 1 2)").unwrap().values, ["3"]);
+    assert_eq!(healthy.eval("(+ 1 2)").unwrap().result.unwrap(), ["3"]);
 }
 
 #[test]
@@ -466,7 +618,8 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
         worker
             .eval_with_source_root("(require \"./helpers/value.scm\") answer", None, root)
             .unwrap()
-            .values
+            .result
+            .unwrap()
             .last()
             .unwrap(),
         "42"
@@ -477,18 +630,21 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
         "(require \"yinz-module:constant.scm\")",
         "(require-builtin steel/process)",
     ] {
-        assert!(worker.eval(source).is_err(), "accepted {source}");
+        assert!(
+            worker.eval(source).unwrap().result.is_err(),
+            "accepted {source}"
+        );
     }
-    assert_eq!(worker.eval("answer").unwrap().values, ["42"]);
-    worker.eval("(define own-location (yinz-plugin-location)) (define sibling-location (yinz-plugin-resolve \"./constant.scm\"))").unwrap();
+    assert_eq!(worker.eval("answer").unwrap().result.unwrap(), ["42"]);
+    worker.eval("(define own-location (yinz-plugin-location)) (define sibling-location (yinz-plugin-resolve \"./constant.scm\"))").unwrap().result.unwrap();
     assert_eq!(
-        worker.value("own-location").unwrap(),
+        worker.value("own-location").unwrap().result.unwrap(),
         url::Url::from_file_path(directory.path().canonicalize().unwrap().join("main.scm"))
             .unwrap()
             .as_str()
     );
     assert_eq!(
-        worker.value("sibling-location").unwrap(),
+        worker.value("sibling-location").unwrap().result.unwrap(),
         url::Url::from_file_path(
             directory
                 .path()
@@ -501,26 +657,37 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
     );
     assert!(worker
         .eval("(yinz-plugin-resolve \"../escape.scm\")")
+        .unwrap()
+        .result
         .is_err());
     let diagnostic = "module path needs an explicit .scm, .ss or .sld extension";
     assert_eq!(
-        worker.eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-plugin-resolve "./constant.txt"))"#).unwrap().values,
+        worker.eval(r#"(with-handler (lambda (error) (error-object-message error)) (yinz-plugin-resolve "./constant.txt"))"#).unwrap().result.unwrap(),
         [format!(r#""{diagnostic}""#)]
     );
     assert_eq!(
         worker
             .eval(r#"(yinz-plugin-resolve "./constant.scm")"#)
             .unwrap()
-            .values,
+            .result
+            .unwrap(),
         [format!(
             r#""{}""#,
-            worker.value("sibling-location").unwrap().as_str().unwrap()
+            worker
+                .value("sibling-location")
+                .unwrap()
+                .result
+                .unwrap()
+                .as_str()
+                .unwrap()
         )]
     );
     assert_eq!(worker.process_id(), pid);
 
     let error = worker
         .eval(r#"(require "./constant.txt") (error "body ran")"#)
+        .unwrap()
+        .result
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -530,7 +697,8 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
         worker
             .eval(r#"(require "./helpers/value.scm") answer"#)
             .unwrap()
-            .values
+            .result
+            .unwrap()
             .last()
             .unwrap(),
         "42"
@@ -542,21 +710,28 @@ fn worker_imports_confined_files_and_keeps_unknown_modules_unavailable() {
 fn worker_sdk_discovers_binds_and_dispatches_named_worker() {
     use serde_json::json;
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
-    worker.eval("(yinz-register-workers (hash \"probe\" (lambda (name payload) (display name) (display payload))))").unwrap();
+    worker.eval("(yinz-register-workers (hash \"probe\" (lambda (name payload) (display name) (display payload))))").unwrap().result.unwrap();
     assert_eq!(
-        worker.invoke("yinz-worker-names", vec![]).unwrap(),
+        worker
+            .invoke("yinz-worker-names", vec![])
+            .unwrap()
+            .result
+            .unwrap(),
         json!(["probe"])
     );
     worker
         .invoke("yinz-worker-bind", vec![json!("probe")])
+        .unwrap()
+        .result
         .unwrap();
-    worker
+    let message = worker
         .invoke(
             "yinz-worker-message",
             vec![json!("message"), json!("payload")],
         )
         .unwrap();
-    assert_eq!(worker.take_output().unwrap(), "messagepayload");
+    message.result.unwrap();
+    assert_eq!(message.output, "messagepayload");
 }
 
 #[test]
@@ -565,15 +740,21 @@ fn worker_keeps_opaque_widget_state_inside_the_interpreter() {
         anyhow::bail!("pure render must not invoke host commands")
     })
     .unwrap();
-    worker.eval("(define form (yinz-ui-form (list (yinz-ui-input \"name\" \"Name\" \"initial\")))) (define (render rows columns) (hash-ref (yinz-ui-render-buffer form (yinz-ui-coordinates 0 0 columns rows)) \"text\"))").unwrap();
+    worker.eval("(define form (yinz-ui-form (list (yinz-ui-input \"name\" \"Name\" \"initial\")))) (define (render rows columns) (hash-ref (yinz-ui-render-buffer form (yinz-ui-coordinates 0 0 columns rows)) \"text\"))").unwrap().result.unwrap();
     worker
         .eval("(yinz-ui-set-value! form \"name\" \"edited\")")
+        .unwrap()
+        .result
         .unwrap();
-    let frame = worker.render(2, 30).unwrap().frame.unwrap();
+    let frame = worker.render(2, 30).unwrap().result.unwrap().frame.unwrap();
     assert!(frame.contains(yinz_types::ui_components::UI_COMPONENT_DCS_PREFIX));
-    assert!(worker.value("form").is_err());
+    assert!(worker.value("form").unwrap().result.is_err());
     assert_eq!(
-        worker.eval("(yinz-ui-value form \"name\")").unwrap().values,
+        worker
+            .eval("(yinz-ui-value form \"name\")")
+            .unwrap()
+            .result
+            .unwrap(),
         ["\"edited\""]
     );
 }
@@ -583,17 +764,22 @@ fn worker_collects_large_live_mutable_graphs_within_its_resource_budget() {
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
     worker
         .eval("(define retained (map (lambda (n) (vector n)) (range 12000)))")
+        .unwrap()
+        .result
         .unwrap();
     for _ in 0..4 {
         worker
             .eval("(for-each (lambda (n) (vector n n n)) (range 30000))")
+            .unwrap()
+            .result
             .unwrap();
     }
     assert_eq!(
         worker
             .eval("(list (length retained) (vector-ref (list-ref retained 11999) 0))")
             .unwrap()
-            .values,
+            .result
+            .unwrap(),
         ["(12000 11999)"]
     );
 }
@@ -601,17 +787,32 @@ fn worker_collects_large_live_mutable_graphs_within_its_resource_budget() {
 #[test]
 fn oversized_finished_render_falls_back_and_preserves_worker() {
     let mut worker = super::WorkerRuntime::new(&binary(), Ok).unwrap();
-    worker.eval(super::server::tests::RENDER_SETUP).unwrap();
+    worker
+        .eval(super::server::tests::RENDER_SETUP)
+        .unwrap()
+        .result
+        .unwrap();
     let pid = worker.process_id();
     // Each NUL takes six JSON bytes, so the render fits Steel's text bound
-    // while the 31-byte Finished/Ok render envelope puts it over the wire cap.
-    let failure = worker.render(24, 80).unwrap_err();
+    // while the 31-byte Finished/Ok/Text envelope puts it over the wire cap.
+    let failure = worker.render(24, 80).unwrap().result.unwrap_err();
     assert_eq!(failure.to_string(), "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB");
-    assert_eq!(worker.value("renders").unwrap(), 1);
+    assert_eq!(worker.value("renders").unwrap().result.unwrap(), 1);
     worker
         .eval(r#"(define (render rows columns) "small frame")"#)
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.render(24, 80).unwrap().frame.unwrap(), "small frame");
+    assert_eq!(
+        worker
+            .render(24, 80)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "small frame"
+    );
     assert_eq!(worker.process_id(), pid);
 }
 
@@ -631,38 +832,71 @@ fn web_sdk_worker_deferred_success_failure_and_deadline_cleanup() {
       (yinz-web-route "GET" "/later" (lambda (_) (yinz-then (yinz-wait-for-event "CustomMessage") (lambda (_) (yinz-command "GetPluginIds") (yinz-web-text "done")))))
       (yinz-web-route "GET" "/bad" (lambda (_) (error "private-worker-failure")))
       (yinz-web-route "GET" "/expire" (lambda (_) (yinz-then (yinz-agent-view (hash "op" "list")) (lambda (_) (set! callbacks (+ callbacks 1)) (yinz-web-text "late")))))
-    "#).unwrap();
-    worker.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
+    "#).unwrap().result.unwrap();
+    let mut logs = String::new();
+    let step = worker.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
     let req = |id, path: &str, deadline| json!({"id":id,"method":"HEAD","path":path,"segments":[path.trim_start_matches('/')],"deadline_ms":deadline});
-    worker.web(req(1, "/later", 9_000_000_000_000u64)).unwrap();
-    worker.invoke("yinz-async-enter", vec![json!(9)]).unwrap();
-    worker.update(json!({"CustomMessage":["go",""]})).unwrap();
-    worker.web(req(2, "/bad", 9_000_000_000_000u64)).unwrap();
-    let logs = worker.take_logs().unwrap();
+    let step = worker.web(req(1, "/later", 9_000_000_000_000u64)).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.invoke("yinz-async-enter", vec![json!(9)]).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.update(json!({"CustomMessage":["go",""]})).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.web(req(2, "/bad", 9_000_000_000_000u64)).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+
     assert!(logs.contains("private-worker-failure"));
     worker
         .eval("(define deadline (+ (yinz-wall-clock-ms) 1000))")
+        .unwrap()
+        .result
         .unwrap();
-    let deadline = worker.value("deadline").unwrap().as_u64().unwrap();
+    let deadline = worker
+        .value("deadline")
+        .unwrap()
+        .result
+        .unwrap()
+        .as_u64()
+        .unwrap();
     // Replace only the exposed clocks in this isolated fixture; production uses native clocks.
-    worker.eval("(set! yinz-now-ms (lambda () 0))").unwrap();
-    worker.web(req(3, "/expire", deadline)).unwrap();
-    worker.eval("(set! yinz-now-ms (lambda () 2000))").unwrap();
-    worker.update(json!({"Timer":2.0})).unwrap();
+    worker
+        .eval("(set! yinz-now-ms (lambda () 0))")
+        .unwrap()
+        .result
+        .unwrap();
+    worker
+        .web(req(3, "/expire", deadline))
+        .unwrap()
+        .result
+        .unwrap();
+    worker
+        .eval("(set! yinz-now-ms (lambda () 2000))")
+        .unwrap()
+        .result
+        .unwrap();
+    worker.update(json!({"Timer":2.0})).unwrap().result.unwrap();
     let sent = commands.lock().unwrap().clone();
     for command in &sent {
         let raw = command
             .pointer("/__yinz_runtime/command")
             .unwrap_or(command);
         if let Some(call) = raw.get("AgentView") {
-            worker.update(json!({"CustomMessage":["agent-view-response",json!({"id":call["id"],"reply":{"ok":true}}).to_string()]})).unwrap();
+            worker.update(json!({"CustomMessage":["agent-view-response",json!({"id":call["id"],"reply":{"ok":true}}).to_string()]})).unwrap().result.unwrap();
         }
     }
-    assert_eq!(worker.value("callbacks").unwrap(), 0);
+    assert_eq!(worker.value("callbacks").unwrap().result.unwrap(), 0);
     worker
         .eval("(define pending (length (hash-keys->list %async-operations)))")
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.value("pending").unwrap(), 0);
+    assert_eq!(worker.value("pending").unwrap().result.unwrap(), 0);
     let replies: Vec<_> = sent
         .iter()
         .filter_map(|c| c.pointer("/__yinz_runtime/command/HttpRespond"))
@@ -698,19 +932,34 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
       (yinz-web-route "GET" "/wait" (lambda (_) (yinz-then shared (lambda (_) (yinz-web-text "concurrent")))))
       (yinz-web-route "GET" "/ok" (lambda (_) (yinz-web-text "healthy")))
       (define (render rows cols) "visible")
-    "#, None, root).unwrap();
+    "#, None, root).unwrap().result.unwrap();
     let pid = worker.process_id();
     let req = |id, path: &str| json!({"id":id,"method":"GET","path":path,"segments":[path.trim_start_matches('/')],"deadline_ms":9_000_000_000_000u64});
-    worker.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
+    let mut logs = String::new();
+    let step = worker.invoke("yinz-async-enter", vec![json!(2)]).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
     for (id, path) in [(1, "/sync"), (2, "/chain"), (3, "/timer"), (4, "/every")] {
-        worker.web(req(id, path)).unwrap();
+        let step = worker.web(req(id, path)).unwrap();
+        step.result.unwrap();
+        logs.push_str(&step.logs);
     }
-    worker.invoke("yinz-async-enter", vec![json!(3)]).unwrap();
-    worker.web(req(5, "/wait")).unwrap();
-    worker.invoke("yinz-async-enter", vec![json!(9)]).unwrap();
-    worker.update(json!({"Timer":0.0})).unwrap();
-    worker.update(json!({"Timer":0.0})).unwrap();
-    let logs = worker.take_logs().unwrap();
+    let step = worker.invoke("yinz-async-enter", vec![json!(3)]).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.web(req(5, "/wait")).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.invoke("yinz-async-enter", vec![json!(9)]).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.update(json!({"Timer":0.0})).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+    let step = worker.update(json!({"Timer":0.0})).unwrap();
+    step.result.unwrap();
+    logs.push_str(&step.logs);
+
     for expected in [
         "private-sync",
         "private-chain",
@@ -721,14 +970,32 @@ fn web_sdk_worker_timer_failures_preserve_requests_and_imported_source_logs() {
     ] {
         assert!(logs.contains(expected), "missing {expected}: {logs}");
     }
-    assert!(worker.take_logs().unwrap().is_empty());
-    worker.eval("(yinz-resolve! shared #t)").unwrap();
-    worker.tick().unwrap();
-    worker.web(req(6, "/ok")).unwrap();
+    let quiet = worker.value("%async-loaded").unwrap();
+    quiet.result.unwrap();
+    assert!(quiet.logs.is_empty());
+    worker
+        .eval("(yinz-resolve! shared #t)")
+        .unwrap()
+        .result
+        .unwrap();
+    worker.tick().unwrap().result.unwrap();
+    worker.web(req(6, "/ok")).unwrap().result.unwrap();
     assert_eq!(worker.process_id(), pid);
-    assert_eq!(worker.render(10, 80).unwrap().frame.unwrap(), "visible");
-    worker.eval("(define counts (list (length (hash-keys->list %async-operations)) (length (hash-keys->list %async-owners)) (length (hash-keys->list %async-timers))))").unwrap();
-    assert_eq!(worker.value("counts").unwrap(), json!([0, 0, 0]));
+    assert_eq!(
+        worker
+            .render(10, 80)
+            .unwrap()
+            .result
+            .unwrap()
+            .frame
+            .unwrap(),
+        "visible"
+    );
+    worker.eval("(define counts (list (length (hash-keys->list %async-operations)) (length (hash-keys->list %async-owners)) (length (hash-keys->list %async-timers))))").unwrap().result.unwrap();
+    assert_eq!(
+        worker.value("counts").unwrap().result.unwrap(),
+        json!([0, 0, 0])
+    );
     let sent = commands.lock().unwrap();
     let replies: Vec<_> = sent
         .iter()
@@ -773,16 +1040,34 @@ fn shared_render_prints_only_the_recipient_continuations_bytes() {
                      (yinz-resolve! gate "go")
                      "-return")))"#,
         )
-        .unwrap();
+        .unwrap().result.unwrap();
     let a = serde_json::json!({"id": 1, "generation": "A"});
     let b = serde_json::json!({"id": 1, "generation": "B"});
-    worker.invoke("yinz-async-enter", vec![a.clone()]).unwrap();
-    assert_eq!(worker.render(1, 5).unwrap().frame.unwrap(), "");
-    worker.invoke("yinz-async-enter", vec![b]).unwrap();
-    assert_eq!(worker.render(1, 6).unwrap().frame.unwrap(), "new-return");
-    worker.invoke("yinz-async-enter", vec![a]).unwrap();
+    worker
+        .invoke("yinz-async-enter", vec![a.clone()])
+        .unwrap()
+        .result
+        .unwrap();
     assert_eq!(
-        worker.render(1, 5).unwrap().frame.unwrap(),
+        worker.render(1, 5).unwrap().result.unwrap().frame.unwrap(),
+        ""
+    );
+    worker
+        .invoke("yinz-async-enter", vec![b])
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        worker.render(1, 6).unwrap().result.unwrap().frame.unwrap(),
+        "new-return"
+    );
+    worker
+        .invoke("yinz-async-enter", vec![a])
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        worker.render(1, 5).unwrap().result.unwrap().frame.unwrap(),
         "old-late-return"
     );
 }
@@ -801,21 +1086,41 @@ fn attachment_generation_retired_render_failure_cannot_escape_into_new_recipient
                (yinz-then gate (lambda (_) (set! late 2) (display "obsolete") (error "old error"))))
               (else (display "fresh-") (yinz-resolve! gate #t) "frame")))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
     let old = serde_json::json!({"id": 4, "generation":"A"});
     let new = serde_json::json!({"id": 4, "generation":"B"});
-    worker.invoke("yinz-async-enter", vec![old]).unwrap();
-    assert_eq!(worker.render(2, 5).unwrap().frame.unwrap(), "");
+    worker
+        .invoke("yinz-async-enter", vec![old])
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        worker.render(2, 5).unwrap().result.unwrap().frame.unwrap(),
+        ""
+    );
     worker
         .retire_client(super::Actor {
             id: 4,
             generation: Some("A".into()),
         })
+        .unwrap()
+        .result
         .unwrap();
-    worker.invoke("yinz-async-enter", vec![new]).unwrap();
-    assert_eq!(worker.render(2, 5).unwrap().frame.unwrap(), "fresh-frame");
+    worker
+        .invoke("yinz-async-enter", vec![new])
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        worker.render(2, 5).unwrap().result.unwrap().frame.unwrap(),
+        "fresh-frame"
+    );
     worker
         .eval("(unless (= late 2) (error \"old callback did not settle\"))")
+        .unwrap()
+        .result
         .unwrap();
 }
 
@@ -832,30 +1137,56 @@ fn attachment_generation_palette_disconnect_only_releases_its_actor() {
          (set! %palette-tasks (hash-insert %palette-tasks (%palette-task-key scope owner) task))
          handle)
        (define (remaining handle) (list (hash-contains? %palette-handles handle) callbacks))
-    "#).unwrap();
+    "#).unwrap().result.unwrap();
     let a = serde_json::json!({"id": 2, "generation":"A"});
     let b = serde_json::json!({"id": 2, "generation":"B"});
-    worker.invoke("yinz-async-enter", vec![a.clone()]).unwrap();
+    worker
+        .invoke("yinz-async-enter", vec![a.clone()])
+        .unwrap()
+        .result
+        .unwrap();
     let old = worker
         .invoke("install", vec![serde_json::json!("old")])
+        .unwrap()
+        .result
         .unwrap();
-    worker.invoke("yinz-async-enter", vec![b]).unwrap();
+    worker
+        .invoke("yinz-async-enter", vec![b])
+        .unwrap()
+        .result
+        .unwrap();
     let new = worker
         .invoke("install", vec![serde_json::json!("new")])
+        .unwrap()
+        .result
         .unwrap();
-    worker.invoke("yinz-async-enter", vec![a]).unwrap();
+    worker
+        .invoke("yinz-async-enter", vec![a])
+        .unwrap()
+        .result
+        .unwrap();
     worker
         .invoke(
             "yinz-palette-message",
             vec![serde_json::json!({"type":"disconnect"})],
         )
+        .unwrap()
+        .result
         .unwrap();
     assert_eq!(
-        worker.invoke("remaining", vec![old]).unwrap(),
+        worker
+            .invoke("remaining", vec![old])
+            .unwrap()
+            .result
+            .unwrap(),
         serde_json::json!([false, ["old"]])
     );
     assert_eq!(
-        worker.invoke("remaining", vec![new]).unwrap(),
+        worker
+            .invoke("remaining", vec![new])
+            .unwrap()
+            .result
+            .unwrap(),
         serde_json::json!([true, ["old"]])
     );
 }
@@ -881,42 +1212,59 @@ fn typed_tick_returns_dirty_and_raises_pending_failure_once() {
           (set! calls (+ calls 1))
           (yinz-then "settled" (lambda (text) text)))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
     assert_eq!(
-        worker.load(serde_json::json!({}), false).unwrap(),
+        worker
+            .load(serde_json::json!({}), false)
+            .unwrap()
+            .result
+            .unwrap(),
         loaded(false)
     );
-    assert_eq!(worker.tick().unwrap(), loaded(false));
+    assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(false));
     assert_eq!(
-        worker.render(1, 10).unwrap(),
+        worker.render(1, 10).unwrap().result.unwrap(),
         LifecycleResult {
             frame: Some("settled".into()),
             ..loaded(false)
         }
     );
-    assert_eq!(worker.tick().unwrap(), loaded(true));
-    assert_eq!(worker.tick().unwrap(), loaded(false));
-    assert_eq!(worker.value("calls").unwrap(), 1);
+    assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(true));
+    assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(false));
+    assert_eq!(worker.value("calls").unwrap().result.unwrap(), 1);
     assert_eq!(worker.process_id(), pid);
     drop(worker);
 
     let mut worker = WorkerRuntime::new(&binary(), Ok).unwrap();
     worker
         .eval("(define gate (yinz-deferred)) (define (load config) gate)")
+        .unwrap()
+        .result
         .unwrap();
     assert_eq!(
-        worker.load(serde_json::json!({}), false).unwrap(),
+        worker
+            .load(serde_json::json!({}), false)
+            .unwrap()
+            .result
+            .unwrap(),
         LifecycleResult::default()
     );
     worker
         .eval(r#"(yinz-reject! gate "pending load failed") (void)"#)
+        .unwrap()
+        .result
         .unwrap();
-    let error = worker.tick().unwrap_err();
+    let error = worker.tick().unwrap().result.unwrap_err();
     assert!(
         error.to_string().contains("pending load failed"),
         "{error:#}"
     );
-    assert_eq!(worker.tick().unwrap(), LifecycleResult::default());
+    assert_eq!(
+        worker.tick().unwrap().result.unwrap(),
+        LifecycleResult::default()
+    );
 }
 
 #[test]
@@ -930,12 +1278,18 @@ fn typed_unload_status_waits_for_deferred_cleanup() {
           (set! calls (+ calls 1))
           (yinz-wait-for-event "CustomMessage"))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
-    worker.load(serde_json::json!({}), false).unwrap();
-    assert_eq!(worker.unload().unwrap(), loaded(false));
+    worker
+        .load(serde_json::json!({}), false)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(worker.unload().unwrap().result.unwrap(), loaded(false));
     for _ in 0..2 {
         assert_eq!(
-            worker.unload_status().unwrap(),
+            worker.unload_status().unwrap().result.unwrap(),
             LifecycleResult {
                 unloaded: Some(false),
                 ..loaded(false)
@@ -944,15 +1298,17 @@ fn typed_unload_status_waits_for_deferred_cleanup() {
     }
     worker
         .update(serde_json::json!({"CustomMessage":["done",""]}))
+        .unwrap()
+        .result
         .unwrap();
     assert_eq!(
-        worker.unload_status().unwrap(),
+        worker.unload_status().unwrap().result.unwrap(),
         LifecycleResult {
             unloaded: Some(true),
             ..loaded(false)
         }
     );
-    assert_eq!(worker.value("calls").unwrap(), 1);
+    assert_eq!(worker.value("calls").unwrap().result.unwrap(), 1);
 }
 
 #[test]
@@ -967,16 +1323,29 @@ fn typed_cancel_rejects_pending_operations() {
         (define (state) (list (vector-ref pending 1) (vector-ref pending 2)))
         (unless (yinz-pending? pending) (error "expected pending operation"))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.cancel().unwrap(), LifecycleResult::default());
+    assert_eq!(
+        worker.cancel().unwrap().result.unwrap(),
+        LifecycleResult::default()
+    );
     let rejected = serde_json::json!(["rejected", "operation cancelled"]);
-    assert_eq!(worker.invoke("state", vec![]).unwrap(), rejected);
+    assert_eq!(
+        worker.invoke("state", vec![]).unwrap().result.unwrap(),
+        rejected
+    );
     worker
         .update(serde_json::json!({"CustomMessage":["late",""]}))
+        .unwrap()
+        .result
         .unwrap();
-    worker.tick().unwrap();
-    assert_eq!(worker.invoke("state", vec![]).unwrap(), rejected);
-    assert_eq!(worker.value("success").unwrap(), false);
+    worker.tick().unwrap().result.unwrap();
+    assert_eq!(
+        worker.invoke("state", vec![]).unwrap().result.unwrap(),
+        rejected
+    );
+    assert_eq!(worker.value("success").unwrap().result.unwrap(), false);
 }
 
 #[test]
@@ -994,7 +1363,11 @@ fn typed_unknown_permission_preserves_request_and_returns_dirty() {
         Ok(serde_json::Value::Null)
     })
     .unwrap();
-    worker.invoke("yinz-async-enter", vec![json!(1)]).unwrap();
+    worker
+        .invoke("yinz-async-enter", vec![json!(1)])
+        .unwrap()
+        .result
+        .unwrap();
     worker
         .eval(
             r#"
@@ -1004,21 +1377,46 @@ fn typed_unknown_permission_preserves_request_and_returns_dirty() {
           (set! pending (yinz-wait-for-permissions (list "ReadFiles")))
           pending)"#,
         )
+        .unwrap()
+        .result
         .unwrap();
-    assert!(!worker.load(json!({}), false).unwrap().loaded);
+    assert!(
+        !worker
+            .load(json!({}), false)
+            .unwrap()
+            .result
+            .unwrap()
+            .loaded
+    );
     let id = ids.try_recv().unwrap();
-    worker.eval("(yinz-request-render)").unwrap();
+    worker
+        .eval("(yinz-request-render)")
+        .unwrap()
+        .result
+        .unwrap();
     let result = worker
         .permission_result("unknown".into(), Ok(Granted))
+        .unwrap()
+        .result
         .unwrap();
     assert!(result.render_requested && !result.loaded);
-    assert_eq!(worker.tick().unwrap(), LifecycleResult::default());
-    assert_eq!(worker.invoke("waiting?", vec![]).unwrap(), true);
     assert_eq!(
-        worker.permission_result(id, Ok(Granted)).unwrap(),
+        worker.tick().unwrap().result.unwrap(),
+        LifecycleResult::default()
+    );
+    assert_eq!(
+        worker.invoke("waiting?", vec![]).unwrap().result.unwrap(),
+        true
+    );
+    assert_eq!(
+        worker
+            .permission_result(id, Ok(Granted))
+            .unwrap()
+            .result
+            .unwrap(),
         loaded(true)
     );
-    assert_eq!(worker.tick().unwrap(), loaded(false));
+    assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(false));
 
     worker
         .eval(
@@ -1027,31 +1425,51 @@ fn typed_unknown_permission_preserves_request_and_returns_dirty() {
         (define caught (yinz-catch (yinz-wait-for-permissions (list "RunCommands"))
           (lambda (message) (set! failures (cons message failures)))))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
     let id = ids.try_recv().unwrap();
     let message = "queued dispatch failed for request 392";
     worker
         .permission_result(id.clone(), Err(message.into()))
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.value("failures").unwrap(), json!([message]));
+    assert_eq!(
+        worker.value("failures").unwrap().result.unwrap(),
+        json!([message])
+    );
     worker
         .permission_result(id, Err("duplicate".into()))
+        .unwrap()
+        .result
         .unwrap();
-    assert_eq!(worker.tick().unwrap(), loaded(false));
-    assert_eq!(worker.value("failures").unwrap(), json!([message]));
+    assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(false));
+    assert_eq!(
+        worker.value("failures").unwrap().result.unwrap(),
+        json!([message])
+    );
 }
 
 #[test]
 fn typed_load_arms_void_initial_render_only_when_requested() {
     for initial in [false, true] {
         let mut worker = WorkerRuntime::new(&binary(), Ok).unwrap();
-        worker.eval("(define (load config) (void))").unwrap();
+        worker
+            .eval("(define (load config) (void))")
+            .unwrap()
+            .result
+            .unwrap();
         assert_eq!(
-            worker.load(serde_json::json!({}), initial).unwrap(),
+            worker
+                .load(serde_json::json!({}), initial)
+                .unwrap()
+                .result
+                .unwrap(),
             loaded(initial)
         );
-        assert_eq!(worker.tick().unwrap(), loaded(initial));
-        assert_eq!(worker.tick().unwrap(), loaded(false));
+        assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(initial));
+        assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(false));
     }
 }
 
@@ -1076,21 +1494,27 @@ fn load_preserves_inclusive_configuration_limit() {
               (set! calls (+ calls 1))
               (void))"#,
             )
+            .unwrap()
+            .result
             .unwrap();
         assert_eq!(
-            worker.load(limit_configuration("ABCD"), initial).unwrap(),
+            worker
+                .load(limit_configuration("ABCD"), initial)
+                .unwrap()
+                .result
+                .unwrap(),
             loaded(initial)
         );
-        assert_eq!(worker.tick().unwrap(), loaded(initial));
-        assert_eq!(worker.tick().unwrap(), loaded(false));
-        assert_eq!(worker.value("calls").unwrap(), 1);
+        assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(initial));
+        assert_eq!(worker.tick().unwrap().result.unwrap(), loaded(false));
+        assert_eq!(worker.value("calls").unwrap().result.unwrap(), 1);
         assert_eq!(worker.process_id(), pid);
     }
 }
 
 #[test]
 fn render_preserves_inclusive_finished_payload_limit() {
-    use protocol::{Output, Response, STEEL_CODEC};
+    use protocol::{Output, STEEL_CODEC};
     let mut worker = WorkerRuntime::new(&binary(), Ok).unwrap();
     let pid = worker.process_id();
     worker
@@ -1103,34 +1527,44 @@ fn render_preserves_inclusive_finished_payload_limit() {
               (string-append (make-string 16777210 (integer->char 0))
                              (if (= rows 2) "ABCDE" "ABCDEF"))))"#,
         )
+        .unwrap()
+        .result
         .unwrap();
     assert_eq!(
-        worker.render(1, 80).unwrap(),
+        worker.render(1, 80).unwrap().result.unwrap(),
         LifecycleResult {
             frame: Some("small".into()),
             ..Default::default()
         }
     );
-    assert_eq!(worker.value("calls").unwrap(), 1);
-    worker.load(serde_json::json!({}), false).unwrap();
-    let result = worker.render(2, 80).unwrap();
+    assert_eq!(worker.value("calls").unwrap().result.unwrap(), 1);
+    worker
+        .load(serde_json::json!({}), false)
+        .unwrap()
+        .result
+        .unwrap();
+    let result = worker.render(2, 80).unwrap().result.unwrap();
     assert!(result.loaded && !result.render_requested && result.unloaded.is_none());
     let bytes = result.frame.as_ref().unwrap().as_bytes();
     assert_eq!(bytes.len(), 16_777_215);
     assert!(bytes[..16_777_210].iter().all(|b| *b == 0));
     assert_eq!(&bytes[16_777_210..], b"ABCDE");
+    // Measure the standalone #392 result independently of the bundled encoding.
     let frame = STEEL_CODEC
-        .encode_json(&Response::Finished(Ok(Output::render(result).unwrap())))
+        .encode_json(&json!({"Finished":{"Ok":Output::render(result).unwrap()}}))
         .unwrap();
     assert_eq!(frame.len(), 100_663_300);
     assert_eq!(frame[..4], [6, 0, 0, 0]);
     drop(frame);
-    assert_eq!(worker.value("calls").unwrap(), 2);
+    assert_eq!(worker.value("calls").unwrap().result.unwrap(), 2);
     assert_eq!(worker.process_id(), pid);
-    assert_eq!(worker.render(3,80).unwrap_err().to_string(), "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB");
-    assert_eq!(worker.value("calls").unwrap(), 3);
-    assert_eq!(worker.render(1, 80).unwrap().frame.unwrap(), "small");
-    assert_eq!(worker.value("calls").unwrap(), 4);
+    assert_eq!(worker.render(3,80).unwrap().result.unwrap_err().to_string(), "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB");
+    assert_eq!(worker.value("calls").unwrap().result.unwrap(), 3);
+    assert_eq!(
+        worker.render(1, 80).unwrap().result.unwrap().frame.unwrap(),
+        "small"
+    );
+    assert_eq!(worker.value("calls").unwrap().result.unwrap(), 4);
     assert_eq!(worker.process_id(), pid);
 }
 
@@ -1168,13 +1602,15 @@ fn worker_source_failures_preserve_limits_origins_and_recovery() {
         let error = if let Some(params) = params.take() {
             let super::EvalError::Evaluation(error) = worker
                 .eval_with_source_root(source, None, params)
+                .unwrap()
+                .result
                 .unwrap_err()
             else {
                 panic!("expected import failure");
             };
             error
         } else {
-            worker.eval(source).unwrap_err()
+            worker.eval(source).unwrap().result.unwrap_err()
         };
         assert!(
             error.to_string().starts_with(&format!(
@@ -1185,6 +1621,8 @@ fn worker_source_failures_preserve_limits_origins_and_recovery() {
     }
     assert!(worker
         .eval(r#"(require "yinz-module:unknown.scm")"#)
+        .unwrap()
+        .result
         .is_err());
     for index in 0..65 {
         fs::write(
@@ -1196,6 +1634,8 @@ fn worker_source_failures_preserve_limits_origins_and_recovery() {
     assert_eq!(
         worker
             .eval(r#"(require "./depth0.scm") (yinz-command "body")"#)
+            .unwrap()
+            .result
             .unwrap_err()
             .to_string(),
         "module import depth exceeds 64"
@@ -1207,7 +1647,12 @@ fn worker_source_failures_preserve_limits_origins_and_recovery() {
     }
     imports.push_str(r#"(yinz-command "body")"#);
     assert_eq!(
-        worker.eval(&imports).unwrap_err().to_string(),
+        worker
+            .eval(&imports)
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string(),
         r#"resolve "./1023.scm" from yinz-module:main.scm: module graph exceeds 64 MiB or 1024 modules"#
     );
     fs::write(root.join("fresh.sld"), "(provide fresh) (define fresh 42)").unwrap();
@@ -1215,7 +1660,8 @@ fn worker_source_failures_preserve_limits_origins_and_recovery() {
         worker
             .eval(r#"(require "./fresh.sld") fresh"#)
             .unwrap()
-            .values
+            .result
+            .unwrap()
             .last()
             .unwrap(),
         "42"
@@ -1244,19 +1690,23 @@ fn worker_root_identity_and_diagnostics_survive_later_evals() {
         let missing = "(yinz-plugin-location)";
         assert!(worker
             .eval(missing)
+            .unwrap()
+            .result
             .unwrap_err()
             .to_string()
             .contains("Steel plugin has no source root"));
         let bad = file_params(directory.path().join("missing/entry.scm"));
         let super::EvalError::Setup(error) = worker
             .eval_with_source_root("(define ran 1)", None, bad)
+            .unwrap()
+            .result
             .unwrap_err()
         else {
             panic!("expected setup failure");
         };
         assert_eq!(error.to_string(), "resolve plugin source root");
         assert_eq!(error.chain().count(), 2);
-        assert!(worker.value("ran").is_err());
+        assert!(worker.value("ran").unwrap().result.is_err());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("helper.scm"),
@@ -1275,28 +1725,46 @@ fn worker_root_identity_and_diagnostics_survive_later_evals() {
         };
         worker
             .eval_with_source_root(source, Some(std::path::Path::new("display.scm")), params)
+            .unwrap()
+            .result
             .unwrap();
         let conflict = file_params(dir.join("other.scm"));
         assert!(matches!(
-            worker.eval_with_source_root("(define ran 2)", None, conflict),
+            worker
+                .eval_with_source_root("(define ran 2)", None, conflict)
+                .unwrap()
+                .result,
             Err(super::EvalError::Setup(_))
         ));
-        assert!(worker.value("ran").is_err());
-        worker.eval(r#"(define own (yinz-plugin-location)) (define sibling (yinz-plugin-resolve "./helper.scm"))"#).unwrap();
-        assert_eq!(worker.value("own").unwrap(), repo.descriptor());
+        assert!(worker.value("ran").unwrap().result.is_err());
+        worker.eval(r#"(define own (yinz-plugin-location)) (define sibling (yinz-plugin-resolve "./helper.scm"))"#).unwrap().result.unwrap();
+        assert_eq!(
+            worker.value("own").unwrap().result.unwrap(),
+            repo.descriptor()
+        );
         let mut sibling = repo.clone();
         sibling.entrypoint = "nested/helper.scm".into();
-        assert_eq!(worker.value("sibling").unwrap(), sibling.descriptor());
+        assert_eq!(
+            worker.value("sibling").unwrap().result.unwrap(),
+            sibling.descriptor()
+        );
         let error = worker
             .eval(r#"(yinz-plugin-resolve "./missing.scm")"#)
+            .unwrap()
+            .result
             .unwrap_err()
             .to_string();
         assert!(
             error.contains("resolve confined plugin target: "),
             "{error}"
         );
-        worker.load(json!({}), false).unwrap();
-        let error = worker.update(json!({"Timer":0.0})).unwrap_err().to_string();
+        worker.load(json!({}), false).unwrap().result.unwrap();
+        let error = worker
+            .update(json!({"Timer":0.0}))
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string();
         let expected = if imported {
             "helper.scm:3:"
         } else {
@@ -1304,5 +1772,545 @@ fn worker_root_identity_and_diagnostics_survive_later_evals() {
         };
         assert!(error.contains(expected), "{error}");
         assert_eq!(worker.process_id(), pid);
+    }
+}
+
+use super::Outcome;
+use serde_json::json;
+
+const MIB: usize = 1024 * 1024;
+const LIMIT: &str = "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+
+fn owned(source: &str) -> (tempfile::TempDir, WorkerRuntime, Outcome<Vec<String>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("main.scm");
+    std::fs::write(&path, source).unwrap();
+    let mut worker =
+        WorkerRuntime::new(&binary(), |command| panic!("unexpected {command}")).unwrap();
+    worker.frames = Some(vec![]);
+    let eval = worker
+        .eval_with_source_root(source, Some(&path), file_params(path.clone()))
+        .unwrap()
+        .map_result(|r| r.map_err(super::EvalError::into_error));
+    (dir, worker, eval)
+}
+
+fn quiet<T>(outcome: Outcome<T>) -> T {
+    assert!(outcome.output.is_empty() && outcome.logs.is_empty());
+    outcome.result.unwrap()
+}
+
+fn frames(worker: &mut WorkerRuntime, tags: &[&str]) {
+    let seen = std::mem::take(worker.frames.as_mut().unwrap());
+    assert!(seen.iter().all(|(_, len)| (1..=96 * MIB).contains(len)));
+    assert_eq!(
+        seen.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        tags,
+        "{seen:?}"
+    );
+}
+
+fn repeated(text: &str, len: usize, byte: u8) {
+    assert_eq!(text.len(), len);
+    assert!(text.bytes().all(|b| b == byte));
+}
+
+fn recovered(worker: &mut WorkerRuntime, pid: u32, runs: usize) {
+    assert_eq!(quiet(worker.value("runs").unwrap()), runs);
+    frames(worker, &["call", "finished"]);
+    assert_eq!(worker.process_id(), pid);
+}
+
+#[test]
+fn worker_capture_failure_and_recovery() {
+    let (_dir, mut worker, eval) = owned(
+        r#"
+(define runs 0)
+(define (update event)
+  (set! runs (+ runs 1))
+  (display "before")
+  (yinz-log "diagnostic")
+  (error "Timer failed"))
+(define (render rows cols) "clean")"#,
+    );
+    quiet(eval);
+    let pid = worker.process_id();
+    frames(&mut worker, &["call", "finished"]);
+    let outcome = worker.update(json!({"Timer":0.0})).unwrap();
+    frames(&mut worker, &["call", "finished"]);
+    assert_eq!(outcome.output, "before");
+    assert_eq!(outcome.logs, "diagnostic\n");
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(
+        error.contains("Timer failed") && error.contains("main.scm:7"),
+        "{error}"
+    );
+    recovered(&mut worker, pid, 1);
+    assert_eq!(
+        quiet(worker.render(10, 80).unwrap()).frame.unwrap(),
+        "clean"
+    );
+}
+
+#[test]
+fn worker_capture_limits_and_recovery() {
+    let (_dir, mut worker, eval) = owned(
+        r#"
+(define runs 0)
+(define (update event)
+  (set! runs (+ runs 1))
+  (display (make-string 16777211 (integer->char 0)))
+  (yinz-log "separate") #t)"#,
+    );
+    quiet(eval);
+    let pid = worker.process_id();
+    frames(&mut worker, &["call", "finished"]);
+    let outcome = worker.update(json!({"Timer":0.0})).unwrap();
+    assert!(outcome.result.unwrap().render_requested);
+    repeated(&outcome.output, 16777211, 0);
+    assert_eq!(outcome.logs, "separate\n");
+    frames(&mut worker, &["call", "display"]);
+    recovered(&mut worker, pid, 1);
+    for (i, (source,display,logs,err)) in [
+        (r#"(display (make-string 16777216 #\x)) (yinz-log "tag")"#,16*MIB,4,None),
+        (r#"(display "kept") (yinz-log "tag") (display (make-string 16777213 #\x))"#,4,4,Some("unable to write string to port")),
+        (r#"(display "kept") (yinz-log (make-string 4194303 #\x))"#,4,4*MIB,None),
+        (r#"(display "kept") (yinz-log (make-string 4194304 #\x))"#,4,4*MIB,Some("unable to write string to port")),
+        (r#"(display (make-string 16777216 (integer->char 0))) (yinz-log (make-string 4194303 (integer->char 0)))"#,16*MIB,4*MIB,Some(LIMIT))
+    ].into_iter().enumerate() {
+        let outcome=worker.eval(&format!("(set! runs (+ runs 1)) {source}")).unwrap();
+        assert_eq!(outcome.eval_limit,err==Some(LIMIT));
+        match err {
+            Some(message) => assert!(outcome.result.unwrap_err().to_string().contains(message)),
+            None => {outcome.result.unwrap();}
+        }
+        if display==4 { assert_eq!(outcome.output,"kept"); }
+        else { repeated(&outcome.output,display,if i==4 {0} else {b'x'}); }
+        if logs==4 { assert_eq!(outcome.logs,"tag\n"); }
+        else { assert_eq!(outcome.logs.len(), logs); assert_eq!(outcome.logs.ends_with('\n'), i!=3); repeated(outcome.logs.strip_suffix('\n').unwrap_or(&outcome.logs),logs-usize::from(i!=3),if i==4 {0} else {b'x'}); }
+        frames(&mut worker,&["call",if i==4 {"display"} else {"finished"}]);
+        recovered(&mut worker,pid,i+2);
+    }
+}
+
+#[test]
+fn worker_callback_port_budgets_and_recovery() {
+    let (_dir, mut worker, eval) = owned(
+        r#"
+(define armed #f) (define runs 0) (define emissions 0)
+(define enter-original yinz-async-enter)
+(set! yinz-async-enter (lambda (actor)
+ (when armed (set! armed #f) (set! emissions (+ emissions 1)) (display (make-string 1 (integer->char 0))))
+ (enter-original actor)))
+(define (write-n n) (display (make-string n #\x)))
+(define (render rows cols) "fresh")
+(define (charge) (yinz-log (make-string 4194303 #\z)))
+(define (more) (yinz-log "over") (set! runs 100))
+(define (caught) (with-handler (lambda (e) (display "ok")) (write-n 3)))"#,
+    );
+    quiet(eval);
+    let pid = worker.process_id();
+    {
+        let mut g = worker.group();
+        assert!(g.eval(&" ".repeat(crate::MAX_SOURCE_BYTES + 1)).is_err());
+        let out = g.invoke("write-n", vec![json!(16777214)]).unwrap();
+        out.result.unwrap();
+        repeated(&out.output, 16777214, b'x');
+        let out = g.invoke("caught", vec![]).unwrap();
+        out.result.unwrap();
+        assert_eq!(out.output, "ok");
+        assert!(g
+            .invoke("write-n", vec![json!(1)])
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("unable to write"));
+        assert_eq!(quiet(g.render(10, 80).unwrap()).frame.unwrap(), "fresh");
+        let out = g.invoke("write-n", vec![json!(1)]).unwrap();
+        out.result.unwrap();
+        assert_eq!(out.output, "x");
+        let out = g.invoke("charge", vec![]).unwrap();
+        out.result.unwrap();
+        assert_eq!(out.logs.len(), 4 * MIB);
+        assert!(g.eval(&" ".repeat(crate::MAX_SOURCE_BYTES + 1)).is_err());
+        quiet(g.repl_poll().unwrap());
+        assert!(g.invoke("more", vec![]).unwrap().result.is_err());
+    }
+    assert_eq!(quiet(worker.value("runs").unwrap()), 0);
+    for k in [2, 3] {
+        let mut g = worker.group();
+        quiet(g.eval("(set! armed #t)").unwrap());
+        quiet(g.repl_poll().unwrap());
+        drop(g);
+        let mut g = worker.group();
+        let enter = g.invoke("yinz-async-enter", vec![json!(1)]).unwrap();
+        enter.result.unwrap();
+        assert_eq!(enter.output, "\0");
+        assert!(enter.logs.is_empty());
+        g.frames = Some(vec![]);
+        let out=g.eval(&format!(r#"(begin (set! runs (+ runs 1)) (display (make-string 16777205 (integer->char 0))) (display (make-string {k} #\x)) 42)"#)).unwrap();
+        frames(&mut g, &["call", "display"]);
+        assert_eq!(
+            r#"{"Finished":{"Ok":{"Eval":{"values":["42"],"output":""}}}}"#.len(),
+            58
+        );
+        assert_eq!(58 + 6 * 16777206 + k, 96 * MIB + k - 2);
+        assert_eq!(out.eval_limit, k == 3);
+        if k == 2 {
+            assert_eq!(out.result.unwrap(), ["42"]);
+        } else {
+            assert_eq!(out.result.unwrap_err().to_string(), LIMIT);
+        }
+        assert!(out.logs.is_empty());
+        repeated(&out.output[..16777205], 16777205, 0);
+        repeated(&out.output[16777205..], k, b'x');
+        quiet(g.repl_poll().unwrap());
+        drop(g);
+        let mut g = worker.group();
+        quiet(g.invoke("yinz-async-enter", vec![json!(1)]).unwrap());
+        assert_eq!(
+            quiet(
+                g.eval("(if (and (= runs emissions) (not armed)) runs -1)")
+                    .unwrap()
+            ),
+            [(k - 1).to_string()]
+        );
+        quiet(g.repl_poll().unwrap());
+        assert_eq!(g.process_id(), pid);
+    }
+}
+
+#[test]
+fn worker_render_direct_text_at_frame_limit_and_one_over() {
+    let (_dir, mut worker, eval) = owned(
+        r#"
+(yinz-declare-pane)
+(define runs 0)
+(define saved yinz-async-lifecycle)
+(set! yinz-async-lifecycle (lambda (kind hook args cleanup)
+ (if (equal? kind "render")
+  (begin (set! runs (+ runs 1)) (display "outside") (yinz-log "tag")
+         (make-string (+ 100663264 runs) #\a))
+  (saved kind hook args cleanup))))"#,
+    );
+    quiet(eval);
+    let pid = worker.process_id();
+    assert_eq!(
+        quiet(
+            worker
+                .invoke("yinz-pane-declared?", vec![json!({})])
+                .unwrap()
+        ),
+        true
+    );
+    quiet(worker.invoke("yinz-async-enter", vec![json!(1)]).unwrap());
+    assert_eq!(quiet(worker.load(json!({}), true).unwrap()), loaded(true));
+    worker.frames = Some(vec![]);
+    assert_eq!(r#"{"Finished":{"Ok":{"Text":""}}}"#.len(), 31);
+    for n in [1, 2] {
+        let out = worker.render(10, 80).unwrap();
+        assert_eq!(out.output, "outside");
+        assert_eq!(out.logs, "tag\n");
+        if n == 1 {
+            let result = out.result.unwrap();
+            assert!(result.loaded);
+            repeated(&result.frame.unwrap(), 100663265, b'a');
+            assert_eq!(worker.frames.as_ref().unwrap()[1].1, 100663294);
+            frames(&mut worker, &["call", "prefix", "reference"]);
+        } else {
+            assert_eq!(out.result.unwrap_err().to_string(), LIMIT);
+            frames(&mut worker, &["call", "finished"]);
+        }
+        recovered(&mut worker, pid, n);
+    }
+}
+
+fn sdk_render(sizes: &[(usize, usize)]) {
+    let (_dir, mut worker, eval) = owned(
+        r#"
+(define runs 0)
+(define (render rows cols)
+ (set! runs (+ runs 1))
+ (yinz-log (make-string 2097152 (integer->char 0)))
+ (string-append (make-string rows (integer->char 0)) (make-string cols #\x)))"#,
+    );
+    quiet(eval);
+    let pid = worker.process_id();
+    worker.frames = Some(vec![]);
+    for (i, &(r, c)) in sizes.iter().enumerate() {
+        let out = worker.render(r, c).unwrap();
+        assert!(out.output.is_empty());
+        repeated(out.logs.strip_suffix('\n').unwrap(), 2 * MIB, 0);
+        if 31 + 6 * r + c <= 96 * MIB {
+            let result = out.result.unwrap();
+            assert!(!result.loaded);
+            let text = result.frame.unwrap();
+            repeated(&text[..r], r, 0);
+            repeated(&text[r..], c, b'x');
+            frames(&mut worker, &["call", "compact"]);
+        } else {
+            assert_eq!(out.result.unwrap_err().to_string(), LIMIT);
+            frames(&mut worker, &["call", "finished"]);
+        }
+        recovered(&mut worker, pid, i + 1);
+    }
+}
+
+#[test]
+fn worker_render_and_log_fit_together() {
+    sdk_render(&[(15 * MIB, 0)]);
+}
+#[test]
+fn worker_render_text_at_frame_limit_and_one_over() {
+    sdk_render(&[(16777210, 5), (16777211, 0)]);
+}
+
+fn capture_source(size: usize, printable: bool) -> String {
+    let log = if printable {
+        r"(make-string 3145728 #\l)"
+    } else {
+        "(make-string 2097152 (integer->char 0))"
+    };
+    format!(
+        r#"
+(begin (yinz-declare-pane) (void))
+(define runs 0)
+(define (send)
+  (set! runs (+ runs 1))
+  (display (make-string 1048576 #\d))
+  (yinz-log {log})
+  (make-string {size} (integer->char 0)))"#
+    )
+}
+
+fn captured<T>(out: Outcome<T>, printable: bool) -> anyhow::Result<T> {
+    repeated(&out.output, MIB, b'd');
+    let logs = out.logs.strip_suffix('\n').unwrap();
+    if printable {
+        repeated(logs, 3 * MIB, b'l');
+    } else {
+        repeated(logs, 2 * MIB, 0);
+    }
+    out.result
+}
+
+#[test]
+fn worker_module_values_and_captures_fit_together() {
+    for (size, printable) in [(15 * MIB, false), (31 * MIB / 2, true)] {
+        let source = capture_source(size, printable) + "\n1 (string->symbol (send)) 42";
+        let (_dir, mut worker, eval) = owned(&source);
+        let pid = worker.process_id();
+        let values = captured(eval, printable).unwrap();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0], "1");
+        repeated(&values[1], size, 0);
+        assert_eq!(values[2], "42");
+        assert!(size * 6 + MIB + 128 < 96 * MIB);
+        assert!(size * 6 + MIB + if printable { 3 * MIB } else { 12 * MIB } > 96 * MIB);
+        frames(&mut worker, &["call", "compact"]);
+        recovered(&mut worker, pid, 1);
+        assert_eq!(
+            quiet(
+                worker
+                    .invoke("yinz-pane-declared?", vec![json!({})])
+                    .unwrap()
+            ),
+            true
+        );
+    }
+}
+
+#[test]
+fn worker_invoke_value_and_captures_fit_together() {
+    let source = capture_source(15 * MIB, false)
+        + r#"
+(define (over)
+  (set! runs (+ runs 1)) (display "before") (yinz-log "logged")
+  (make-string 16777216 (integer->char 0)))"#;
+    let (_dir, mut worker, eval) = owned(&source);
+    quiet(eval);
+    let pid = worker.process_id();
+    worker.frames = Some(vec![]);
+    let value = captured(worker.invoke("send", vec![]).unwrap(), false).unwrap();
+    repeated(value.as_str().unwrap(), 15 * MIB, 0);
+    drop(value);
+    frames(&mut worker, &["call", "compact"]);
+    recovered(&mut worker, pid, 1);
+    let out = worker.invoke("over", vec![]).unwrap();
+    assert_eq!(out.output, "before");
+    assert_eq!(out.logs, "logged\n");
+    assert_eq!(out.result.unwrap_err().to_string(), LIMIT);
+    frames(&mut worker, &["call", "finished"]);
+    recovered(&mut worker, pid, 2);
+}
+
+#[test]
+fn worker_nested_invoke_preserves_captures() {
+    let source = capture_source(15 * MIB / 2, false)
+        + r#"
+(define (nested)
+ (define s (send))
+ (hash "$yinz-bytes" "AA==" "nested" (list s (hash "CompactValueString" s))))"#;
+    let (_dir, mut worker, eval) = owned(&source);
+    quiet(eval);
+    let pid = worker.process_id();
+    worker.frames = Some(vec![]);
+    let value = captured(worker.invoke("nested", vec![]).unwrap(), false).unwrap();
+    assert_eq!(value["$yinz-bytes"], "AA==");
+    repeated(value["nested"][0].as_str().unwrap(), 15 * MIB / 2, 0);
+    repeated(
+        value["nested"][1]["CompactValueString"].as_str().unwrap(),
+        15 * MIB / 2,
+        0,
+    );
+    frames(&mut worker, &["call", "prefix", "reference"]);
+    recovered(&mut worker, pid, 1);
+}
+
+fn expanded_error(error: &str, control: &str, byte: u8, count: usize) {
+    let token = String::from_utf8(vec![byte; 77]).unwrap();
+    let (start, end) = control.split_once(&token).expect("missing control error");
+    assert!(!end.contains(&token));
+    let message = error
+        .strip_prefix(start)
+        .and_then(|s| s.strip_suffix(end))
+        .expect("changed source diagnostic");
+    repeated(message, count, byte);
+}
+
+#[test]
+fn worker_callback_error_and_captures_fit_together() {
+    for (size, printable) in [(15 * MIB, false), (31 * MIB / 2, true)] {
+        let source = capture_source(size, printable)
+            + r#"
+(define (update event)
+  (error (if (= runs 0) (begin (set! runs 1) (make-string 77 (integer->char 0))) (send))))"#;
+        let (_dir, mut worker, eval) = owned(&source);
+        quiet(eval);
+        let pid = worker.process_id();
+        let timer = json!({"Timer":0.0});
+        let control = worker
+            .update(timer.clone())
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string();
+        assert!(control.contains("main.scm:"));
+        worker.frames = Some(vec![]);
+        let error = captured(worker.update(timer).unwrap(), printable)
+            .unwrap_err()
+            .to_string();
+        expanded_error(&error, &control, 0, size);
+        frames(&mut worker, &["call", "compact"]);
+        recovered(&mut worker, pid, 2);
+    }
+}
+
+fn render_error(over: usize) {
+    let source = r#"(define runs 0)
+(define (render rows cols)
+ (set! runs (+ runs 1))
+ (display "local")
+ (yinz-log (make-string 3145728 #\l))
+ (error (make-string rows #\a)))
+(yinz-then 0 (lambda (_) (display "outside"))) (void)"#;
+    let (_dir, mut worker, eval) = owned(source);
+    quiet(eval);
+    let pid = worker.process_id();
+    let path = _dir.path().canonicalize().unwrap().join("main.scm");
+    let control = {
+        let mut other = WorkerRuntime::new(&binary(), Ok).unwrap();
+        quiet(
+            other
+                .eval_with_source_root(source, Some(&path), file_params(path.clone()))
+                .unwrap()
+                .map_result(|r| r.map_err(super::EvalError::into_error)),
+        );
+        other
+            .render(77, 20)
+            .unwrap()
+            .result
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(
+        control.contains("main.scm:6")
+            && control.contains("Steel hook yinz-async-lifecycle")
+            && control.contains("(error (make-string rows"),
+        "{control}"
+    );
+    let base = serde_json::to_vec(&json!({"Finished":{"Err":control}}))
+        .unwrap()
+        .len();
+    let rows = 96 * MIB - base + 77 + over;
+    worker.frames = Some(vec![]);
+    let out = worker.render(rows, 20).unwrap();
+    assert_eq!(out.output, "outside");
+    repeated(out.logs.strip_suffix('\n').unwrap(), 3 * MIB, b'l');
+    let error = out.result.unwrap_err().to_string();
+    if over == 0 {
+        expanded_error(&error, &control, b'a', rows);
+        frames(&mut worker, &["call", "prefix", "reference"]);
+    } else {
+        assert!(error == LIMIT);
+        frames(&mut worker, &["call", "finished"]);
+    }
+    recovered(&mut worker, pid, 1);
+}
+
+#[test]
+fn worker_render_error_at_frame_limit_keeps_captures() {
+    render_error(0);
+}
+#[test]
+fn worker_render_error_over_frame_limit_keeps_fallback() {
+    render_error(1);
+}
+
+#[test]
+fn worker_result_prefix_preserves_owned_outcome() {
+    let overhead = r#"{"Finished":{"Err":""}}"#.len();
+    for extra in [0, 1] {
+        let pair = super::server::tests::Pair::default();
+        let size = 96 * MIB - overhead + extra;
+        super::server::respond(
+            &pair,
+            Arm::Err(protocol::FinishedError::Message("a".repeat(size))),
+            0,
+            "outside".into(),
+            protocol::Logs::Plain("tag\n".into()),
+        )
+        .unwrap();
+        assert_eq!(*pair.flushes.lock().unwrap(), 1);
+        let frames = pair.frames.lock().unwrap();
+        assert_eq!(frames.len(), 2 - extra);
+        for frame in frames.iter() {
+            assert_eq!(&frame[..4], &((frame.len() - 4) as u32).to_be_bytes());
+            assert!(frame.len() <= 96 * MIB + 4);
+        }
+        if extra == 0 {
+            assert_eq!(frames[0].len(), 96 * MIB + 2);
+            let protocol::Response::Prefix(Arm::Err(protocol::FinishedError::Message(text))) =
+                serde_json::from_slice(&frames[0][4..]).unwrap()
+            else {
+                panic!("expected prefix")
+            };
+            repeated(&text, size, b'a');
+        }
+        let protocol::Response::Finished(finished) =
+            serde_json::from_slice(&frames.last().unwrap()[4..]).unwrap()
+        else {
+            panic!("expected terminal")
+        };
+        assert_eq!(finished.output.decode(16 * MIB).unwrap(), "outside");
+        assert!(matches!(finished.logs,protocol::Logs::Plain(text) if text=="tag\n"));
+        if extra == 0 {
+            assert!(matches!(finished.result, Arm::Prefixed));
+        } else {
+            assert!(
+                matches!(finished.result,Arm::Err(protocol::FinishedError::Message(text)) if text==LIMIT)
+            );
+        }
     }
 }

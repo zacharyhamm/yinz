@@ -927,7 +927,11 @@ fn steel_diagnostics_are_drained_without_becoming_rendered_content() {
     plugin.load(&BTreeMap::new(), true).unwrap();
     assert_eq!(plugin.render(10, 80).unwrap(), b"visible frame");
     assert!(plugin
-        .with_runtime(false, |runtime| runtime.take_logs())
+        .with_runtime(false, |runtime| {
+            let outcome = runtime.worker.value("%async-loaded")?;
+            outcome.result?;
+            Ok(outcome.logs)
+        })
         .unwrap()
         .is_empty());
     plugin.dispose_with_cleanup(true);
@@ -3899,4 +3903,50 @@ fn repl_tick_reports_failure_and_preserves_output() {
         .unwrap()
         .contains("owner"));
     plugin.dispose_with_cleanup(true);
+}
+
+#[test]
+fn repl_reply_at_ipc_limit_and_one_over() {
+    use yinz_ipc::ipc::{ServerToClientMsg, MAX_IPC_FRAME_LEN};
+    for pipe in ["p", "a-longer-pipe-name"] {
+        // Find the exact transport boundary independently of the REPL encoder.
+        let mut low = MAX_IPC_FRAME_LEN - 128;
+        let mut high = MAX_IPC_FRAME_LEN;
+        while low + 1 < high {
+            let n = (low + high) / 2;
+            if ServerToClientMsg::cli_pipe_output(pipe.into(), "a".repeat(n)).is_ok() {
+                low = n;
+            } else {
+                high = n;
+            }
+        }
+        let mut reply = json!({"values":["42"],"output":"\0\n","error":"bad"});
+        let remaining = low - reply.to_string().len();
+        reply["output"] = Value::String(format!("\0\n{}", "x".repeat(remaining)));
+        let exact = repl::encode_reply(pipe, &reply).unwrap();
+        assert_eq!(exact.len(), low);
+        assert!(serde_json::from_str::<Value>(&exact).unwrap() == reply);
+        drop(exact);
+        let Value::String(text) = &mut reply["output"] else {
+            unreachable!()
+        };
+        text.push('x');
+        let overflow = repl::encode_reply(pipe, &reply).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&overflow).unwrap(),
+            json!({"values":[],"output":"","error":"REPL reply exceeds the 64 MiB IPC limit"})
+        );
+    }
+    for key in ["values", "error"] {
+        let text = "\0".repeat(MAX_IPC_FRAME_LEN / 6 + 1);
+        let mut reply = json!({"values":[],"output":""});
+        reply[key] = if key == "values" {
+            Value::Array(vec![Value::String(text)])
+        } else {
+            Value::String(text)
+        };
+        assert!(repl::encode_reply("pipe", &reply)
+            .unwrap()
+            .contains("REPL reply exceeds"));
+    }
 }

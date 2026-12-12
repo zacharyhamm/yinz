@@ -10,7 +10,9 @@ use yinz_plugin_protocol::frame::{FrameCodec, FrameError};
 use yinz_types::data::PermissionStatus;
 
 use super::MAX_FRAME;
-use crate::EvalOutput;
+use crate::{EvalOutput, MAX_EVAL_BYTES, MAX_RENDER_BYTES};
+use anyhow::{ensure, Context};
+use yinz_types::compact_bytes;
 
 /// ClientId's normal serialization omits the attachment generation.
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,6 +33,7 @@ impl Actor {
 
 /// State at the end of a successful lifecycle operation, without an extra poll.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LifecycleResult {
     pub render_requested: bool,
     pub loaded: bool,
@@ -61,6 +64,8 @@ impl From<Load> for Operation {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
     Call(Operation),
+    Next(Operation),
+    Poll(Operation),
     HostReply(std::result::Result<Value, String>),
 }
 
@@ -99,14 +104,29 @@ pub(super) enum Operation {
     Web(Value),
     Render(usize, usize),
     Unload,
-    Output,
-    Logs,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Response {
     HostCall(Value),
-    Finished(std::result::Result<Output, FinishedError>),
+    Prefix(Arm),
+    Finished(#[serde(deserialize_with = "object")] Finished),
+}
+
+// Serde's derived struct visitor also accepts a positional array. Require
+// named fields on this JSON wire, including inside the untagged captures.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a Steel response object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
 }
 
 // Keep ordinary errors byte-compatible. Setup carries at least one message,
@@ -125,22 +145,6 @@ impl FinishedError {
             causes: error.chain().skip(1).map(ToString::to_string).collect(),
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) enum Output {
-    Ready,
-    Unit,
-    Eval(EvalOutput),
-    Value(Value),
-    Lifecycle(LifecycleResult),
-    // Render never requests another draw or carries unload status. Encode the
-    // remaining bit in the tag to keep the 31-byte Finished/Ok/Text overhead.
-    #[serde(rename = "Rld0")]
-    RenderBeforeLoad(String),
-    #[serde(rename = "Rld1")]
-    RenderLoaded(String),
-    Text(String),
 }
 
 impl Output {
@@ -343,6 +347,442 @@ pub(super) trait FrameIo: Send + Sync + 'static {
 
     #[cfg(test)]
     fn executed(&self, _result: &anyhow::Result<Output>) {}
+}
+
+pub(super) const FINISHED_LIMIT_MESSAGE: &str =
+    "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Finished {
+    pub result: Arm,
+    pub output: Field,
+    pub logs: Logs,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Arm {
+    Ok(Output),
+    Err(FinishedError),
+    CompactErr(#[serde(deserialize_with = "object")] Marker),
+    EvalLimit,
+    Prefixed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Output {
+    Ready,
+    Unit,
+    Eval(#[serde(with = "values")] EvalOutput),
+    Value(Value),
+    Lifecycle(#[serde(deserialize_with = "object")] LifecycleResult),
+    // Preserve the loaded bit and the old 31-byte render overhead.
+    #[serde(rename = "Rld0")]
+    RenderBeforeLoad(String),
+    #[serde(rename = "Rld1")]
+    RenderLoaded(String),
+    CompactRld0(#[serde(deserialize_with = "object")] Marker),
+    CompactRld1(#[serde(deserialize_with = "object")] Marker),
+    CompactValueString(#[serde(deserialize_with = "object")] Marker),
+    CompactEval(Vec<Field>),
+}
+
+// Eval display belongs to Finished.output alone.
+mod values {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        eval: &EvalOutput,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        eval.values.serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<EvalOutput, D::Error> {
+        Ok(EvalOutput {
+            values: Vec::deserialize(d)?,
+            output: String::new(),
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Marker {
+    #[serde(rename = "$yinz-bytes")]
+    data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Field {
+    Plain(String),
+    Compact(#[serde(deserialize_with = "object")] Marker),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Logs {
+    Plain(String),
+    Web(#[serde(deserialize_with = "object")] WebLogs),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WebLogs {
+    pub raw: String,
+    pub written: usize,
+    pub keep: usize,
+    pub suffix: Suffix,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Suffix {
+    Replace(String),
+    Unchanged,
+}
+
+impl Finished {
+    pub fn empty(result: Arm) -> Self {
+        Self {
+            result,
+            output: Field::Plain(String::new()),
+            logs: Logs::Plain(String::new()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ResultKind {
+    Unit,
+    Eval,
+    Value,
+    Lifecycle,
+    UnloadStatus,
+    Render,
+}
+
+impl Operation {
+    pub fn kind(&self) -> ResultKind {
+        match self {
+            Self::Metadata(_) => ResultKind::Unit,
+            Self::Eval { .. } => ResultKind::Eval,
+            Self::Value(_) | Self::Invoke(..) => ResultKind::Value,
+            Self::UnloadStatus => ResultKind::UnloadStatus,
+            Self::Render(..) => ResultKind::Render,
+            Self::Load(_)
+            | Self::LoadWithRender(_)
+            | Self::Tick
+            | Self::RetireClient(_)
+            | Self::PermissionResult { .. }
+            | Self::Cancel
+            | Self::Update(_)
+            | Self::Pipe(_)
+            | Self::Palette(_)
+            | Self::Web(_)
+            | Self::Unload => ResultKind::Lifecycle,
+        }
+    }
+}
+
+impl Marker {
+    fn new(text: String) -> anyhow::Result<Self> {
+        Ok(serde_json::from_value(compact_bytes::encode(
+            text.as_bytes(),
+        )?)?)
+    }
+
+    fn decode(self, limit: usize) -> anyhow::Result<String> {
+        ensure!(
+            self.data.len() <= limit.min(compact_bytes::MAX_BYTES).div_ceil(3) * 4,
+            "oversized compact Steel field"
+        );
+        let bytes = compact_bytes::decode(&serde_json::to_value(self)?)?;
+        ensure!(bytes.len() <= limit, "oversized Steel field");
+        String::from_utf8(bytes).context("invalid Steel field UTF-8")
+    }
+}
+
+impl Field {
+    pub fn decode(self, limit: usize) -> anyhow::Result<String> {
+        match self {
+            Self::Plain(text) => {
+                ensure!(text.len() <= limit, "oversized Steel field");
+                Ok(text)
+            },
+            Self::Compact(marker) => marker.decode(limit),
+        }
+    }
+}
+
+impl Arm {
+    pub fn decode(self) -> anyhow::Result<Self> {
+        use Output::*;
+        Ok(match self {
+            Self::Ok(CompactRld0(marker)) => Self::Ok(RenderBeforeLoad(marker.decode(MAX_FRAME)?)),
+            Self::Ok(CompactRld1(marker)) => Self::Ok(RenderLoaded(marker.decode(MAX_FRAME)?)),
+            Self::Ok(CompactValueString(marker)) => Self::Ok(Value(serde_json::Value::String(
+                marker.decode(compact_bytes::MAX_BYTES)?,
+            ))),
+            Self::CompactErr(marker) => {
+                Self::Err(FinishedError::Message(marker.decode(MAX_FRAME)?))
+            },
+            Self::Ok(CompactEval(fields)) => {
+                let mut remaining = MAX_EVAL_BYTES;
+                let mut values = Vec::new();
+                for field in fields {
+                    let text = field.decode(remaining)?;
+                    remaining -= text.len();
+                    values.push(text);
+                }
+                Self::Ok(Eval(EvalOutput {
+                    values,
+                    output: String::new(),
+                }))
+            },
+            arm => arm,
+        })
+    }
+
+    pub fn validate(&self, kind: ResultKind, prefix: bool) -> anyhow::Result<()> {
+        use Output::*;
+        let valid = match self {
+            Self::Ok(Unit) => !prefix && kind == ResultKind::Unit,
+            Self::Ok(Lifecycle(result)) => {
+                !prefix
+                    && result.frame.is_none()
+                    && matches!(
+                        (kind, result.unloaded),
+                        (ResultKind::Lifecycle, None) | (ResultKind::UnloadStatus, Some(_))
+                    )
+            },
+            Self::Ok(RenderBeforeLoad(_) | RenderLoaded(_)) => kind == ResultKind::Render,
+            Self::Ok(Value(value)) => {
+                kind == ResultKind::Value
+                    && value
+                        .as_str()
+                        .is_none_or(|s| s.len() <= compact_bytes::MAX_BYTES)
+            },
+            Self::Ok(Eval(eval)) => {
+                kind == ResultKind::Eval
+                    && eval.values.iter().map(String::len).sum::<usize>() <= MAX_EVAL_BYTES
+            },
+            Self::Err(FinishedError::Setup { .. }) => kind == ResultKind::Eval,
+            Self::Err(FinishedError::Message(_)) => true,
+            Self::EvalLimit => !prefix && kind == ResultKind::Eval,
+            _ => false,
+        };
+        ensure!(valid, "unexpected Steel operation response");
+        Ok(())
+    }
+}
+
+const COMPACT_AT: usize = 32 * 1024 * 1024;
+
+// The count excludes quotes, so adjacent display fragments share one wrapper.
+pub(super) fn escaped(text: &str) -> usize {
+    text.as_bytes().iter().fold(0usize, |n, b| {
+        n.saturating_add(match b {
+            b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+    })
+}
+
+/// Apply the pre-bundling Text frame limit once to a complete display drain.
+pub fn check_output(text: &str) -> anyhow::Result<()> {
+    if text.len() > (MAX_FRAME - 31) / 6 {
+        ensure!(escaped(text) <= MAX_FRAME - 31, FINISHED_LIMIT_MESSAGE);
+    }
+    Ok(())
+}
+
+struct Count(usize);
+impl Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len()).min(MAX_FRAME + 1);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len(value: &impl Serialize) -> anyhow::Result<usize> {
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).context("measure Steel worker result")?;
+    Ok(count.0)
+}
+
+fn marker_len(raw: usize) -> usize {
+    r#"{"$yinz-bytes":""}"#.len() + 4 * raw.div_ceil(3)
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Encoding {
+    Plain,
+    Compact,
+    Prefix,
+    Limit,
+}
+
+pub(super) struct Layout {
+    pub legacy: usize,
+    pub encoding: Encoding,
+    pub compact_output: bool,
+    pub escaped_output: usize,
+    pub len: usize,
+}
+
+// Measure the old standalone result first. Neither shorter tags nor a compact
+// spelling may turn a synchronized size failure into a successful operation.
+pub(super) fn layout(
+    result: &Arm,
+    prior: usize,
+    display: &str,
+    logs: &Logs,
+) -> anyhow::Result<Layout> {
+    ensure!(display.len() <= MAX_RENDER_BYTES, "oversized Steel display");
+    match logs {
+        Logs::Plain(text) => ensure!(
+            text.len() <= crate::MAX_OUTPUT_BYTES,
+            "oversized Steel logs"
+        ),
+        Logs::Web(web) => {
+            let suffix = match &web.suffix {
+                Suffix::Replace(text) => text.len(),
+                Suffix::Unchanged => 0,
+            };
+            ensure!(
+                web.written <= crate::MAX_OUTPUT_BYTES
+                    && web.raw.len() <= web.written
+                    && web.keep <= crate::MAX_OUTPUT_BYTES
+                    && suffix <= crate::MAX_OUTPUT_BYTES - web.keep,
+                "invalid Steel web diagnostic bounds"
+            );
+        },
+    }
+    let output = escaped(display);
+    let compact_output = output > COMPACT_AT;
+    let output_len = if compact_output {
+        marker_len(display.len())
+    } else {
+        output + 2
+    };
+    let mut compact = None;
+    let (legacy, plain) = match result {
+        Arm::Ok(Output::Eval(eval)) => {
+            let mut vector = 2 + eval.values.len().saturating_sub(1);
+            let mut selected = vector;
+            for value in &eval.values {
+                let cost = escaped(value) + 2;
+                vector += cost;
+                selected += cost.min(marker_len(value.len()));
+            }
+            let plain = r#"{"Ok":{"Eval":}}"#.len() + vector;
+            let smaller = r#"{"Ok":{"CompactEval":}}"#.len() + selected;
+            if vector > COMPACT_AT && smaller < plain {
+                compact = Some(smaller);
+            }
+            (
+                r#"{"Finished":{"Ok":{"Eval":{"values":,"output":""}}}}"#.len()
+                    + vector
+                    + prior
+                    + output,
+                plain,
+            )
+        },
+        Arm::Ok(Output::RenderBeforeLoad(text) | Output::RenderLoaded(text))
+        | Arm::Err(FinishedError::Message(text))
+        | Arm::Ok(Output::Value(Value::String(text))) => {
+            let (base, tag) = match result {
+                Arm::Ok(Output::RenderBeforeLoad(_) | Output::RenderLoaded(_)) => {
+                    (r#"{"Ok":{"Rld0":""}}"#, r#"{"Ok":{"CompactRld0":}}"#)
+                },
+                Arm::Err(FinishedError::Message(_)) => (r#"{"Err":""}"#, r#"{"CompactErr":}"#),
+                _ => (
+                    r#"{"Ok":{"Value":""}}"#,
+                    r#"{"Ok":{"CompactValueString":}}"#,
+                ),
+            };
+            let content = escaped(text);
+            let plain = base.len() + content;
+            if content > COMPACT_AT && text.len() <= compact_bytes::MAX_BYTES {
+                let smaller = tag.len() + marker_len(text.len());
+                if smaller < plain {
+                    compact = Some(smaller);
+                }
+            }
+            (13 + plain, plain)
+        },
+        _ => {
+            let plain = json_len(result)?;
+            (13 + plain, plain)
+        },
+    };
+    let len = r#"{"Finished":{"result":,"output":,"logs":}}"#.len()
+        + compact.unwrap_or(plain)
+        + output_len
+        + json_len(logs)?;
+    let encoding = encoding(legacy, len, compact.is_some());
+    Ok(Layout {
+        legacy,
+        encoding,
+        compact_output,
+        len,
+        escaped_output: output,
+    })
+}
+
+fn encoding(legacy: usize, len: usize, compact: bool) -> Encoding {
+    if legacy > MAX_FRAME {
+        Encoding::Limit
+    } else if len > MAX_FRAME {
+        Encoding::Prefix
+    } else if compact {
+        Encoding::Compact
+    } else {
+        Encoding::Plain
+    }
+}
+
+impl Arm {
+    pub fn compact(self) -> anyhow::Result<Self> {
+        Ok(match self {
+            Self::Err(FinishedError::Message(text)) => Self::CompactErr(Marker::new(text)?),
+            Self::Ok(Output::RenderBeforeLoad(text)) => {
+                Self::Ok(Output::CompactRld0(Marker::new(text)?))
+            },
+            Self::Ok(Output::RenderLoaded(text)) => {
+                Self::Ok(Output::CompactRld1(Marker::new(text)?))
+            },
+            Self::Ok(Output::Value(Value::String(text))) => {
+                Self::Ok(Output::CompactValueString(Marker::new(text)?))
+            },
+            Self::Ok(Output::Eval(eval)) => {
+                let fields = eval
+                    .values
+                    .into_iter()
+                    .map(|v| {
+                        if marker_len(v.len()) < escaped(&v) + 2 {
+                            Ok(Field::Compact(Marker::new(v)?))
+                        } else {
+                            Ok(Field::Plain(v))
+                        }
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                Self::Ok(Output::CompactEval(fields))
+            },
+            _ => anyhow::bail!("invalid Steel compact result"),
+        })
+    }
+}
+
+pub(super) fn display_field(output: String, compact: bool) -> anyhow::Result<Field> {
+    if compact {
+        Ok(Field::Compact(Marker::new(output)?))
+    } else {
+        Ok(Field::Plain(output))
+    }
 }
 
 #[cfg(test)]

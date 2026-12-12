@@ -235,7 +235,12 @@ an initial render. See [Pane declaration](#pane-declaration).
 
 Rendered text has a 16 MiB limit, including printed and returned text together.
 Formatted evaluation results have a separate aggregate 16 MiB limit.
-Diagnostic output retains its 4 MiB limit. Worker and application transport limits remain separate.
+Outside rendering, printed output has a separate 16 MiB budget. The 4 MiB
+diagnostic budget includes the newline added by each `yinz-log`. Operations
+within one callback share these write budgets. The session REPL returns
+printed output to the CLI and starts a fresh display budget for polling,
+while diagnostics still share the original budget and go to the plugin log.
+Worker and application transport limits remain separate.
 
 All callbacks are optional. Use `(yinz-request-render)` after a state change that
 needs a new render. Outside `render`, output goes to the plugin log. `yinz-log`

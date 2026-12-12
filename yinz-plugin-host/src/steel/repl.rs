@@ -1,5 +1,6 @@
 //! The session REPL accepts evaluation only from the CLI pipe transport.
 use super::*;
+use yinz_ipc::ipc::{ServerToClientMsg, MAX_IPC_FRAME_LEN};
 use yinz_types::data::PipeSource;
 use yinz_types::input::layout::RunPluginLocation;
 
@@ -29,31 +30,14 @@ impl SteelPlugin {
         } else {
             let source = message.payload.as_deref().unwrap_or_default();
             let mut reply = Value::Null;
-            self.with_lifecycle(|runtime| {
-                reply = match runtime.eval(source) {
-                    Ok(result) => serde_json::to_value(result).context("encoding REPL result")?,
-                    Err(error) => serde_json::json!({
-                        "values": [],
-                        "output": runtime.take_output().unwrap_or_default(),
-                        "error": format!("{error:#}"),
-                    }),
-                };
-                let tick = runtime.tick().unwrap_or_else(|error| {
-                    reply["error"] = Value::String(format!("{error:#}"));
-                    LifecycleResult::default()
-                });
-                let output = runtime.take_output().unwrap_or_default();
-                if !output.is_empty() {
-                    reply["output"] = Value::String(format!(
-                        "{}{output}",
-                        reply["output"].as_str().unwrap_or_default(),
-                    ));
-                }
+            self.with_lifecycle(|callback| {
+                let (value, tick) = callback.evaluate(source)?;
+                reply = value;
                 Ok(tick)
             })?;
             reply
         };
-        let output = serde_json::to_string(&reply).context("encoding REPL pipe response")?;
+        let output = encode_reply(pipe, &reply)?;
         dispatch(
             self.env_mut(),
             serde_json::to_value(PluginCommand::CliPipeOutput(pipe.clone(), output))?,
@@ -70,4 +54,102 @@ impl SteelPlugin {
         }
         Ok(Some(false))
     }
+}
+
+impl Callback<'_> {
+    fn evaluate(&mut self, source: &str) -> Result<(Value, LifecycleResult)> {
+        let evaluation = self.worker.eval(source);
+        let mut output = std::mem::take(&mut self.output);
+        let values = match evaluation {
+            Ok(mut outcome) => {
+                outcome.collect_logs(&mut self.logs);
+                output.push_str(&outcome.output);
+                if outcome.eval_limit {
+                    output.clear();
+                }
+                outcome.result
+            },
+            Err(error) if self.worker.failed() => return Err(error),
+            Err(error) => Err(error),
+        };
+        // Failed Eval left display for a separate Text pull. A successful
+        // Eval already included it in the legacy result size.
+        if values.is_err() && check_output(&output).is_err() {
+            output.clear();
+        }
+        let mut poll = self.worker.repl_poll()?;
+        poll.collect_logs(&mut self.logs);
+        if check_output(&poll.output).is_ok() {
+            output.push_str(&poll.output);
+        }
+        let mut reply = serde_json::Map::new();
+        let (values, error) = match values {
+            Ok(values) => (values, None),
+            Err(error) => (vec![], Some(error)),
+        };
+        reply.insert(
+            "values".into(),
+            Value::Array(values.into_iter().map(Value::String).collect()),
+        );
+        reply.insert("output".into(), Value::String(output));
+        let (tick, poll_error) = match poll.result {
+            Ok(tick) => (tick, None),
+            Err(error) => (LifecycleResult::default(), Some(error)),
+        };
+        if let Some(error) = poll_error.or(error) {
+            let message = error
+                .downcast::<String>()
+                .unwrap_or_else(|error| format!("{error:#}"));
+            reply.insert("error".into(), Value::String(message));
+        }
+        Ok((Value::Object(reply), tick))
+    }
+}
+
+#[derive(Default)]
+struct ReplyBytes {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+
+impl std::io::Write for ReplyBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_IPC_FRAME_LEN - self.bytes.len() {
+            self.overflow = true;
+            return Err(std::io::Error::other("oversized REPL reply"));
+        }
+        self.bytes
+            .try_reserve(bytes.len())
+            .map_err(std::io::Error::other)?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn encode_reply(pipe: &str, reply: &Value) -> Result<String> {
+    let mut encoded = ReplyBytes::default();
+    let result = serde_json::to_writer(&mut encoded, reply);
+    if !encoded.overflow {
+        result.context("encoding REPL pipe response")?;
+        let output = String::from_utf8(encoded.bytes).context("REPL reply UTF-8")?;
+        // cli_pipe_output checks the actual encoded protobuf, including the pipe name.
+        match ServerToClientMsg::cli_pipe_output(pipe.into(), output) {
+            Ok(ServerToClientMsg::CliPipeOutput { output, .. }) => return Ok(output),
+            Ok(_) => bail!("unexpected REPL pipe message"),
+            Err(error) if !error.to_string().starts_with("refusing to send a ") => {
+                return Err(error)
+            },
+            Err(_) => (),
+        }
+    }
+    let small = serde_json::json!({"values": [], "output": "", "error": "REPL reply exceeds the 64 MiB IPC limit"});
+    let ServerToClientMsg::CliPipeOutput { output, .. } =
+        ServerToClientMsg::cli_pipe_output(pipe.into(), small.to_string())?
+    else {
+        bail!("unexpected REPL pipe message")
+    };
+    Ok(output)
 }

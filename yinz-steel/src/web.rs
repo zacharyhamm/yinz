@@ -15,6 +15,8 @@ const TRUNCATED: &str = "\n[web diagnostics truncated or dropped]\n";
 pub(crate) struct Diagnostics {
     errors: Vec<steel::SteelErr>,
     dropped: bool,
+    formatted: Vec<String>,
+    previous: Option<String>,
 }
 
 /// Copy only a bounded message and the failing span. No guest values or trace graphs survive.
@@ -86,27 +88,55 @@ impl Diagnostics {
         format: impl Fn(steel::SteelErr) -> String,
         limit: usize,
     ) -> String {
-        let mut dropped = std::mem::take(&mut self.dropped);
-        for error in std::mem::take(&mut self.errors) {
-            // Put the useful message before any optional source excerpt is clipped.
+        let (keep, suffix) = self.fragment(output.len(), format, limit);
+        output.truncate(output.floor_char_boundary(keep.min(output.len())));
+        output.push_str(&suffix.unwrap_or_default());
+        *self = Self::default();
+        output
+    }
+
+    // Raw writes precede all deferred records. Later writes can displace the
+    // suffix, but must never spend capacity on it. Format each record once.
+    pub(crate) fn fragment(
+        &mut self,
+        raw: usize,
+        format: impl Fn(steel::SteelErr) -> String,
+        limit: usize,
+    ) -> (usize, Option<String>) {
+        if self.errors.is_empty() && self.formatted.is_empty() && !self.dropped {
+            return (raw, None);
+        }
+        for error in self.errors.drain(..) {
             let message = error.to_string();
-            let diagnostic = clipped(
+            self.formatted.push(clipped(
                 &format!("web handler: {message}\n{}\n", format(error)),
                 MAX_DIAGNOSTIC,
-            );
-            if output.len().saturating_add(diagnostic.len())
-                <= limit.saturating_sub(TRUNCATED.len())
-            {
-                output.push_str(&diagnostic);
+            ));
+        }
+        let mut dropped = self.dropped;
+        let mut suffix = String::new();
+        let room = limit.saturating_sub(TRUNCATED.len());
+        for diagnostic in &self.formatted {
+            if raw + suffix.len() + diagnostic.len() <= room {
+                suffix.push_str(diagnostic);
             } else {
                 dropped = true;
             }
         }
+        let mut keep = raw;
         if dropped {
-            output = clipped(&output, limit.saturating_sub(TRUNCATED.len()));
-            output.push_str(TRUNCATED);
+            // Preserve clipped(output, room) followed by the dropped marker.
+            if raw > room {
+                keep = room.saturating_sub(TRUNCATED.len());
+                suffix.push_str(TRUNCATED);
+            }
+            suffix.push_str(TRUNCATED);
         }
-        output
+        if self.previous.as_ref() == Some(&suffix) {
+            return (keep, None);
+        }
+        self.previous = Some(suffix.clone());
+        (keep, Some(suffix))
     }
 }
 fn err(e: impl std::fmt::Display) -> steel::rerrs::SteelErr {
@@ -229,7 +259,7 @@ pub(crate) fn register(engine: &mut Engine, diagnostics: Arc<Mutex<Diagnostics>>
     engine.register_fn("%web-diagnostic", move |value: SteelVal| {
         // Best effort only: diagnostic saturation must never fail a handled request.
         let mut records = diagnostics.lock().unwrap_or_else(|e| e.into_inner());
-        if records.errors.len() < MAX_DIAGNOSTICS {
+        if records.errors.len() + records.formatted.len() < MAX_DIAGNOSTICS {
             records.errors.push(diagnostic_error(&value));
         } else {
             records.dropped = true;

@@ -484,7 +484,11 @@ fn own(
             });
         },
         Large => {
-            runtime.eval("(define (echo value) value)").unwrap();
+            runtime
+                .eval("(define (echo value) value)")
+                .unwrap()
+                .result
+                .unwrap();
             assert_eq!(
                 Witness::receive(&ack, scope.at(35)),
                 Witness {
@@ -747,7 +751,11 @@ fn run(input: &Inputs, case: Case, name: &str, stop_at_channels: Option<&mut usi
             let mut runtime = worker();
             scope.mark("ready", 10);
             let pid = runtime.process_id();
-            runtime.eval("(define (echo value) value)").unwrap();
+            runtime
+                .eval("(define (echo value) value)")
+                .unwrap()
+                .result
+                .unwrap();
             round_trip(&mut runtime, &scope);
             drop(runtime);
             reaped(pid);

@@ -73,7 +73,14 @@ pub struct EvalOutput {
 }
 
 #[derive(Clone)]
-struct Output(Arc<Mutex<Vec<u8>>>, usize, &'static str);
+struct Output(Arc<Mutex<Port>>, usize, &'static str);
+
+#[derive(Default)]
+struct Port {
+    bytes: Vec<u8>,
+    // Moving bytes to a worker response does not restore guest write capacity.
+    prior: usize,
+}
 
 /// A render may outlive its recipient while Scheme still retains a continuation.
 #[derive(Clone)]
@@ -122,7 +129,27 @@ impl Write for CallbackOutput {
 
 impl Output {
     fn new(limit: usize, diagnostic: &'static str) -> Self {
-        Self(Arc::new(Mutex::new(Vec::new())), limit, diagnostic)
+        Self(Arc::default(), limit, diagnostic)
+    }
+
+    fn take(&self, carry: bool) -> Result<String> {
+        let mut port = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Steel output lock poisoned"))?;
+        let bytes = std::mem::take(&mut port.bytes);
+        port.prior = if carry { port.prior + bytes.len() } else { 0 };
+        drop(port);
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+
+    fn reset_charge(&self) -> Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow!("Steel output lock poisoned"))?
+            .prior = 0;
+        Ok(())
     }
 }
 
@@ -132,10 +159,15 @@ impl Write for Output {
             .0
             .lock()
             .map_err(|_| io::Error::other("output lock poisoned"))?;
-        if output.len().saturating_add(bytes.len()) > self.1 {
+        if output
+            .prior
+            .checked_add(output.bytes.len())
+            .and_then(|n| n.checked_add(bytes.len()))
+            .is_none_or(|n| n > self.1)
+        {
             return Err(io::Error::other(self.2));
         }
-        output.extend_from_slice(bytes);
+        output.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -682,15 +714,10 @@ impl Runtime {
         {
             let mut rendered = Output::new(MAX_EVAL_BYTES, "Steel values exceed 16 MiB");
             write!(rendered, "{value}").context("format Steel value within output limit")?;
-            let bytes = std::mem::take(
-                &mut *rendered
-                    .0
-                    .lock()
-                    .map_err(|_| anyhow!("Steel value output lock poisoned"))?,
-            );
+            let bytes = rendered.take(false)?;
             size += bytes.len();
             anyhow::ensure!(size <= MAX_EVAL_BYTES, "Steel values exceed 16 MiB");
-            values.push(String::from_utf8_lossy(&bytes).into_owned());
+            values.push(bytes);
         }
         Ok(EvalOutput {
             values,
@@ -715,13 +742,7 @@ impl Runtime {
     }
 
     fn drain_output(output: &Output) -> Result<String> {
-        let bytes = std::mem::take(
-            &mut *output
-                .0
-                .lock()
-                .map_err(|_| anyhow!("Steel output lock poisoned"))?,
-        );
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        output.take(false)
     }
 
     pub fn load(&mut self, configuration: Value) -> Result<()> {

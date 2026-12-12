@@ -26,7 +26,7 @@ fn render_budgets_bound_printed_returned_and_combined_output() {
         if let Ok(frame) = frame {
             assert_eq!(frame.len(), printed + returned);
             assert!(runtime.take_output().unwrap().is_empty());
-            assert_eq!(runtime.output.0.lock().unwrap().capacity(), 0);
+            assert_eq!(runtime.output.0.lock().unwrap().bytes.capacity(), 0);
         }
     }
 }
@@ -56,7 +56,7 @@ fn evaluation_and_diagnostics_have_independent_budgets() {
         ))
         .unwrap();
     assert_eq!(runtime.take_logs().unwrap().len(), MAX_OUTPUT_BYTES);
-    assert_eq!(runtime.logs.0.lock().unwrap().capacity(), 0);
+    assert_eq!(runtime.logs.0.lock().unwrap().bytes.capacity(), 0);
     assert!(runtime
         .eval(&format!("(yinz-log (make-string {MAX_OUTPUT_BYTES} #\\x))"))
         .is_err());
@@ -1147,4 +1147,68 @@ fn web_sdk_diagnostics_clip_large_errors_after_preserving_the_failing_location()
     assert!(logs.contains("truncated or dropped"));
     assert!(logs.len() <= 16 * 1024);
     assert!(runtime.take_logs().unwrap().is_empty());
+}
+
+#[test]
+fn worker_port_charge_survives_capture_and_refused_writes() {
+    let mut port = Output::new(5, "too much");
+    let mut clone = port.clone();
+    port.write_all("界".as_bytes()).unwrap();
+    assert_eq!(port.take(true).unwrap(), "界");
+    assert_eq!(clone.write_all(b"abc").unwrap_err().to_string(), "too much");
+    clone.write_all(b"ab").unwrap();
+    assert!(port.write_all(b"\n").is_err());
+    assert_eq!(port.take(true).unwrap(), "ab");
+    assert!(clone.write_all(b"c").is_err());
+    clone.reset_charge().unwrap();
+    clone.write_all(b"12345").unwrap();
+    assert_eq!(Runtime::drain_output(&port).unwrap(), "12345");
+    assert_eq!(port.0.lock().unwrap().bytes.capacity(), 0);
+    port.write_all(b"abcde").unwrap();
+}
+
+#[test]
+fn worker_port_web_queue_matches_a_single_local_drain() {
+    let mut local = runtime();
+    let mut grouped = runtime();
+    let mut raw = String::new();
+    let mut suffix = String::new();
+    for source in [
+        r#"(yinz-log "one") (%web-diagnostic "first")"#,
+        r#"(yinz-log "two")"#,
+        r#"(for-each (lambda (_) (%web-diagnostic "later")) (range 64))"#,
+    ] {
+        local.eval(source).unwrap();
+        grouped.eval(source).unwrap();
+        raw.push_str(&grouped.logs.take(true).unwrap());
+        let total = grouped.logs.0.lock().unwrap().prior;
+        let (keep, update) = grouped.web_diagnostics.lock().unwrap().fragment(
+            total,
+            |e| grouped.diagnostic(e),
+            MAX_OUTPUT_BYTES,
+        );
+        raw.truncate(raw.floor_char_boundary(keep));
+        if let Some(update) = update {
+            suffix = update;
+        } else {
+            assert!(source.contains("two"));
+        }
+    }
+    assert!(raw + &suffix == local.take_logs().unwrap());
+    assert!(local.take_logs().unwrap().is_empty());
+}
+
+#[test]
+fn worker_port_clips_raw_utf8_before_web_markers() {
+    let mut runtime = runtime();
+    runtime.eval(r#"(%web-diagnostic "delayed")"#).unwrap();
+    let marker = "\n[web diagnostics truncated or dropped]\n";
+    let text = "界".repeat(30);
+    let logs = runtime
+        .web_diagnostics
+        .lock()
+        .unwrap()
+        .drain(text, |e| runtime.diagnostic(e), 100);
+    // The 20-byte remaining budget ends partway through the seventh character.
+    assert_eq!(logs, format!("{}{marker}{marker}", "界".repeat(6)));
 }

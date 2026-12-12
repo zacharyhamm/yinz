@@ -8,8 +8,8 @@ use yinz_plugin_protocol::frame::FrameError;
 
 use super::diagnostics::Record;
 use super::protocol::{
-    frame_error, FinishedError, FrameIo, Load, Operation, Output, Phase, Request, Response,
-    SourceParams,
+    self, frame_error, Arm, Encoding, Finished, FinishedError, FrameIo, Load, Logs, Operation,
+    Output, Phase, Request, Response, SourceParams, Suffix, WebLogs, FINISHED_LIMIT_MESSAGE,
 };
 use super::LifecycleResult;
 use crate::{modules::SourceRoot, Runtime};
@@ -30,9 +30,6 @@ pub fn run_worker() -> Result<()> {
     confine_process().context("limit Steel worker resources")?;
     run(Stdio)
 }
-
-const FINISHED_LIMIT_MESSAGE: &str =
-    "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
 
 struct CallbackFailure {
     phase: Phase,
@@ -135,16 +132,40 @@ fn run(io: impl FrameIo) -> Result<()> {
     transport.io.setup(&mut runtime);
     transport
         .io
-        .write_frame(Phase::Ready, &Response::Finished(Ok(Output::Ready)))
+        .write_frame(
+            Phase::Ready,
+            &Response::Finished(Finished::empty(Arm::Ok(Output::Ready))),
+        )
         .map_err(|error| frame_error(error, Phase::Ready))?;
+    let mut completed = false;
+    let mut prior = 0;
     loop {
         let request = transport
             .io
             .read_frame(Phase::Call)
             .map_err(|error| frame_error(error, Phase::Call))?;
-        let Request::Call(mut operation) = request else {
-            anyhow::bail!("unexpected Steel host reply")
+        let mut operation = match request {
+            Request::Call(op) => {
+                runtime.output.reset_charge()?;
+                runtime.logs.reset_charge()?;
+                *runtime
+                    .web_diagnostics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Default::default();
+                prior = 0;
+                op
+            },
+            Request::Next(op) if completed => op,
+            Request::Poll(Operation::Tick) if completed => {
+                runtime.output.reset_charge()?;
+                prior = 0;
+                Operation::Tick
+            },
+            _ => anyhow::bail!("unexpected Steel host reply"),
         };
+        if matches!(operation, Operation::Render(..)) {
+            prior = 0;
+        }
         let setup = match &mut operation {
             Operation::Eval { root, .. } => root.take(),
             _ => None,
@@ -167,31 +188,175 @@ fn run(io: impl FrameIo) -> Result<()> {
         if let Some(failure) = failure {
             return Err(frame_error(failure.error, failure.phase));
         }
-        // Give an earlier callback reservation failure priority even over
-        // allocating the diagnostic for a failed operation.
-        let response = Response::Finished(match result {
+        // A saved reservation fault takes precedence over formatting any guest error.
+        let result = match result {
             Ok(executed) => executed.map_err(|error| FinishedError::Message(format!("{error:#}"))),
             Err(setup) => Err(FinishedError::setup(setup)),
-        });
-        let primary = transport.io.stage_frame(Phase::Finished, &response);
-        drop(response);
-        let frame = match primary {
-            Ok(frame) => frame,
-            Err(FrameError::PayloadTooLarge { .. }) => transport
-                .io
-                .stage_frame(
-                    Phase::Fallback,
-                    &Response::Finished(Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()))),
-                )
-                .map_err(|error| frame_error(error, Phase::Fallback))?,
-            Err(error) => return Err(frame_error(error, Phase::Finished)),
         };
-        let mut output = transport.io.output();
-        output
-            .write_all(&frame)
-            .context("write Steel worker response")?;
-        output.flush().context("flush Steel worker response")?;
+        let (result, output, logs) = capture(&runtime, result);
+        prior = respond(&transport.io, result, prior, output, logs)?;
+        completed = true;
     }
+}
+
+fn capture(runtime: &Runtime, mut result: Result<Output, FinishedError>) -> (Arm, String, Logs) {
+    let display = match &mut result {
+        Ok(Output::Eval(eval)) => Ok(std::mem::take(&mut eval.output)),
+        _ => runtime.output.take(true),
+    };
+    let logs = (|| -> Result<Logs> {
+        let mut raw = runtime.logs.take(true)?;
+        let total = runtime
+            .logs
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Steel output lock poisoned"))?
+            .prior;
+        let (keep, suffix) = runtime
+            .web_diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fragment(
+                total,
+                |error| runtime.diagnostic(error),
+                crate::MAX_OUTPUT_BYTES,
+            );
+        Ok(match suffix {
+            None if keep == total => Logs::Plain(raw),
+            suffix => {
+                let written = raw.len();
+                let visible = keep.saturating_sub(total - written);
+                raw.truncate(raw.floor_char_boundary(visible));
+                Logs::Web(WebLogs {
+                    raw,
+                    written,
+                    keep,
+                    suffix: suffix.map_or(Suffix::Unchanged, Suffix::Replace),
+                })
+            },
+        })
+    })();
+    let output = display.unwrap_or_else(|error| {
+        if result.is_ok() {
+            result = Err(FinishedError::Message(format!(
+                "reading Steel plugin output: {error:#}"
+            )));
+        }
+        String::new()
+    });
+    let logs = logs.unwrap_or_else(|error| {
+        if result.is_ok() {
+            result = Err(FinishedError::Message(format!(
+                "reading Steel plugin diagnostics: {error:#}"
+            )));
+        }
+        Logs::Plain(String::new())
+    });
+    (
+        match result {
+            Ok(value) => Arm::Ok(value),
+            Err(error) => Arm::Err(error),
+        },
+        output,
+        logs,
+    )
+}
+
+pub(super) fn respond(
+    io: &impl FrameIo,
+    result: Arm,
+    prior: usize,
+    output: String,
+    logs: Logs,
+) -> Result<usize> {
+    let layout = protocol::layout(&result, prior, &output, &logs)?;
+    let next = if matches!(result, Arm::Ok(Output::Eval(_))) {
+        0
+    } else {
+        prior + layout.escaped_output
+    };
+    send_result(io, result, output, logs, layout)?;
+    Ok(next)
+}
+
+fn send_result(
+    io: &impl FrameIo,
+    mut result: Arm,
+    output: String,
+    logs: Logs,
+    layout: protocol::Layout,
+) -> Result<()> {
+    let mut prefix = None;
+    let mut phase = Phase::Finished;
+    match layout.encoding {
+        Encoding::Limit => {
+            let eval = matches!(result, Arm::Ok(Output::Eval(_)));
+            if matches!(
+                result,
+                Arm::Ok(Output::RenderBeforeLoad(_) | Output::RenderLoaded(_))
+            ) {
+                // Keep the capped serializer and its fatal allocation faults on this path.
+                match io.stage_frame(
+                    Phase::Finished,
+                    &Response::Finished(Finished::empty(result)),
+                ) {
+                    Err(FrameError::PayloadTooLarge { .. }) => (),
+                    Err(error) => return Err(frame_error(error, Phase::Finished)),
+                    Ok(_) => anyhow::bail!("unexpected Steel frame size"),
+                }
+            }
+            result = if eval {
+                Arm::EvalLimit
+            } else {
+                Arm::Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()))
+            };
+            phase = Phase::Fallback;
+        },
+        Encoding::Prefix => {
+            prefix = Some(
+                io.stage_frame(phase, &Response::Prefix(result))
+                    .map_err(|error| frame_error(error, phase))?,
+            );
+            result = Arm::Prefixed;
+        },
+        Encoding::Compact => result = result.compact()?,
+        Encoding::Plain => (),
+    }
+    let mut response = Response::Finished(Finished {
+        result,
+        output: protocol::display_field(output, layout.compact_output)?,
+        logs,
+    });
+    let frame = match io.stage_frame(phase, &response) {
+        Ok(frame) => {
+            if matches!(layout.encoding, Encoding::Compact | Encoding::Plain) {
+                anyhow::ensure!(frame.len() == layout.len + 4, "unexpected Steel frame size");
+            }
+            frame
+        },
+        // Root setup precedes guest execution. Keep its typed error and the
+        // codec's standalone overflow fallback, even with a smaller codec.
+        Err(FrameError::PayloadTooLarge { max_payload_len }) if prefix.is_none() => {
+            let Response::Finished(finished) = &mut response else { unreachable!() };
+            anyhow::ensure!(matches!(finished.result, Arm::Err(FinishedError::Setup { .. }))
+                && layout.legacy > max_payload_len, "unexpected Steel frame size");
+            finished.result = Arm::Err(FinishedError::Message(FINISHED_LIMIT_MESSAGE.into()));
+            io.stage_frame(Phase::Fallback, &response)
+                .map_err(|error| frame_error(error, Phase::Fallback))?
+        },
+        Err(error) => return Err(frame_error(error, phase)),
+    };
+    drop(response);
+    let mut output = io.output();
+    if let Some(prefix) = prefix {
+        output
+            .write_all(&prefix)
+            .context("write Steel worker response")?;
+    }
+    output
+        .write_all(&frame)
+        .context("write Steel worker response")?;
+    output.flush().context("flush Steel worker response")
 }
 
 fn install_root(
@@ -235,8 +400,6 @@ fn execute(
         Operation::Invoke(name, arguments) => {
             return runtime.invoke(&name, arguments).map(Output::Value)
         },
-        Operation::Output => return runtime.take_output().map(Output::Text),
-        Operation::Logs => return runtime.take_logs().map(Output::Text),
         Operation::Load(configuration) => {
             result.render_requested = load(
                 runtime,

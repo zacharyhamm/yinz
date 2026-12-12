@@ -26,12 +26,12 @@ use yinz_types::data::PermissionStatus;
 use super::{
     diagnostics::{queued, Diagnostics, Drain},
     protocol::{
-        frame_error, FinishedError, Load, Operation, Output, Phase, Request, Response,
-        SourceParams, STEEL_CODEC,
+        self, frame_error, Arm, Encoding, Finished, FinishedError, Load, Logs, Operation, Output,
+        Phase, Request, Response, ResultKind, SourceParams, Suffix, STEEL_CODEC,
     },
     Actor, LifecycleResult, ARG, DEADLINE,
 };
-use crate::{EvalOutput, InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
+use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
 type Host = Box<dyn FnMut(Value) -> Result<Value> + Send>;
 
@@ -45,7 +45,7 @@ pub enum EvalError {
 }
 
 impl EvalError {
-    fn into_error(self) -> anyhow::Error {
+    pub(super) fn into_error(self) -> anyhow::Error {
         match self {
             Self::Setup(error) | Self::Evaluation(error) => error,
         }
@@ -69,6 +69,10 @@ impl From<FinishedError> for EvalError {
 }
 
 pub struct WorkerRuntime {
+    #[cfg(test)]
+    pub(super) frames: Option<Vec<(&'static str, usize)>>,
+    group: Option<Charges>,
+    failed: bool,
     process: Arc<Process>,
     transport: transport::Transport,
 
@@ -78,6 +82,211 @@ pub struct WorkerRuntime {
     probe: Option<tests::Probe>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pressure: Option<tests::native_scope::Pressure>,
+}
+
+/// A completed guest operation. Transport failures have no outcome.
+#[derive(Debug)]
+#[must_use]
+pub struct Outcome<T, E = anyhow::Error> {
+    pub result: Result<T, E>,
+    pub output: String,
+    pub logs: String,
+    /// The successful Eval took display before the legacy result exceeded its limit.
+    pub eval_limit: bool,
+    web: Option<(usize, Option<usize>)>,
+}
+
+/// Deferred web diagnostics follow all raw writes at the callback boundary.
+#[derive(Default)]
+pub struct LogBuffer {
+    raw: String,
+    suffix: String,
+}
+
+impl LogBuffer {
+    pub fn finish(mut self) -> String {
+        self.raw.push_str(&self.suffix);
+        self.raw
+    }
+}
+
+impl<T, E> Outcome<T, E> {
+    pub(super) fn map_result<U, F>(
+        self,
+        f: impl FnOnce(Result<T, E>) -> Result<U, F>,
+    ) -> Outcome<U, F> {
+        Outcome {
+            result: f(self.result),
+            output: self.output,
+            logs: self.logs,
+            eval_limit: self.eval_limit,
+            web: self.web,
+        }
+    }
+
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U, E> {
+        self.map_result(|result| result.map(f))
+    }
+
+    pub fn collect_logs(&mut self, buffer: &mut LogBuffer) {
+        if let Some((keep, split)) = self.web {
+            if let Some(split) = split {
+                buffer.suffix = self.logs.split_off(split);
+            }
+            buffer.raw.push_str(&self.logs);
+            buffer
+                .raw
+                .truncate(buffer.raw.floor_char_boundary(keep.min(buffer.raw.len())));
+        } else {
+            buffer.raw.push_str(&self.logs);
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Charges {
+    completed: bool,
+    display: usize,
+    escaped: usize,
+    raw: usize,
+    suffix: usize,
+}
+
+impl Charges {
+    fn finish(
+        &mut self,
+        kind: ResultKind,
+        prefix: Option<Arm>,
+        finished: Finished,
+    ) -> Result<Outcome<Output, EvalError>> {
+        let Finished {
+            result,
+            output,
+            logs,
+        } = finished;
+        let paired = prefix.is_some();
+        let result = match (prefix, result) {
+            (Some(arm), Arm::Prefixed) => arm,
+            (None, result) => result.decode()?,
+            _ => bail!("missing Steel result reference"),
+        };
+        result.validate(kind, paired)?;
+        let output = output.decode(crate::MAX_RENDER_BYTES - self.display)?;
+        let layout = protocol::layout(&result, self.escaped, &output, &logs)?;
+        anyhow::ensure!(
+            layout.encoding != Encoding::Limit && (layout.encoding == Encoding::Prefix) == paired,
+            "invalid Steel result framing"
+        );
+        let (logs, web) = match logs {
+            Logs::Plain(raw) => {
+                self.raw += raw.len();
+                anyhow::ensure!(
+                    self.raw + self.suffix <= crate::MAX_OUTPUT_BYTES,
+                    "oversized Steel logs"
+                );
+                (raw, None)
+            },
+            Logs::Web(mut web) => {
+                let visible = web.keep.saturating_sub(self.raw);
+                self.raw += web.written;
+                anyhow::ensure!(
+                    visible >= web.raw.len()
+                        && visible - web.raw.len() <= 3
+                        && (web.keep < self.raw || web.raw.len() == web.written),
+                    "invalid Steel log offset"
+                );
+                let split = match web.suffix {
+                    Suffix::Replace(text) => {
+                        self.suffix = text.len();
+                        let split = web.raw.len();
+                        web.raw.push_str(&text);
+                        Some(split)
+                    },
+                    Suffix::Unchanged => None,
+                };
+                anyhow::ensure!(
+                    self.suffix > 0
+                        && self.raw <= crate::MAX_OUTPUT_BYTES
+                        && web.keep <= self.raw
+                        && web.keep + self.suffix <= crate::MAX_OUTPUT_BYTES,
+                    "invalid Steel web diagnostic bounds"
+                );
+                (web.raw, Some((web.keep, split)))
+            },
+        };
+        let eval_limit = matches!(result, Arm::EvalLimit);
+        if eval_limit || matches!(result, Arm::Ok(Output::Eval(_))) {
+            self.display = 0;
+            self.escaped = 0;
+        } else {
+            self.display += output.len();
+            self.escaped += layout.escaped_output;
+        }
+        self.completed = true;
+        let result = match result {
+            Arm::Ok(value) => Ok(value),
+            Arm::Err(error) => Err(error.into()),
+            Arm::EvalLimit => Err(EvalError::Evaluation(anyhow!(
+                protocol::FINISHED_LIMIT_MESSAGE
+            ))),
+            _ => bail!("invalid Steel result"),
+        };
+        Ok(Outcome {
+            result,
+            output,
+            logs,
+            eval_limit,
+            web,
+        })
+    }
+}
+
+/// One former drain boundary. Dropping the guard ends the group on every exit.
+pub struct Group<'a>(&'a mut WorkerRuntime);
+
+impl std::ops::Deref for Group<'_> {
+    type Target = WorkerRuntime;
+    fn deref(&self) -> &WorkerRuntime {
+        self.0
+    }
+}
+impl std::ops::DerefMut for Group<'_> {
+    fn deref_mut(&mut self) -> &mut WorkerRuntime {
+        self.0
+    }
+}
+impl Drop for Group<'_> {
+    fn drop(&mut self) {
+        self.0.group = None;
+    }
+}
+impl Group<'_> {
+    pub fn failed(&self) -> bool {
+        self.0.failed
+    }
+
+    pub fn repl_poll(&mut self) -> Result<Outcome<LifecycleResult>> {
+        self.0.request(Operation::Tick, true)?.lifecycle(false)
+    }
+}
+
+impl Outcome<Output, EvalError> {
+    fn ordinary(self) -> Outcome<Output> {
+        self.map_result(|result| result.map_err(EvalError::into_error))
+    }
+
+    fn lifecycle(self, status: bool) -> Result<Outcome<LifecycleResult>> {
+        Ok(self
+            .ordinary()
+            .map_result(|result| result.and_then(|output| output.into_lifecycle(status))))
+    }
+}
+
+fn value(output: Output) -> Value {
+    let Output::Value(value) = output else {
+        unreachable!("validated Steel value")
+    };
+    value
 }
 
 impl WorkerRuntime {
@@ -112,6 +321,10 @@ impl WorkerRuntime {
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
         let (process, transport) = transport::Transport::spawn(command)?;
         let mut runtime = Self {
+            #[cfg(test)]
+            frames: None,
+            group: None,
+            failed: false,
             process,
             transport,
             diagnostics: Diagnostics::default(),
@@ -131,8 +344,15 @@ impl WorkerRuntime {
             launch.received(&runtime);
         }
         match response? {
-            Response::Finished(Ok(Output::Ready)) => Ok(runtime),
-            Response::Finished(Err(error)) => bail!(
+            Response::Finished(Finished {
+                result: Arm::Ok(Output::Ready),
+                output: protocol::Field::Plain(output),
+                logs: Logs::Plain(logs),
+            }) if output.is_empty() && logs.is_empty() => Ok(runtime),
+            Response::Finished(Finished {
+                result: Arm::Err(error),
+                ..
+            }) => bail!(
                 "initializing Steel worker: {}",
                 EvalError::from(error).into_error()
             ),
@@ -140,7 +360,7 @@ impl WorkerRuntime {
         }
     }
 
-    pub fn set_server_metadata(&mut self, metadata: crate::ServerMetadata) -> Result<()> {
+    pub fn set_server_metadata(&mut self, metadata: crate::ServerMetadata) -> Result<Outcome<()>> {
         self.unit(Operation::Metadata(metadata))
     }
 
@@ -153,13 +373,22 @@ impl WorkerRuntime {
         self.process.pid()
     }
 
-    pub fn eval(&mut self, source: &str) -> Result<EvalOutput> {
+    pub fn group(&mut self) -> Group<'_> {
+        self.group = Some(Charges::default());
+        Group(self)
+    }
+
+    pub fn eval(&mut self, source: &str) -> Result<Outcome<Vec<String>>> {
         self.eval_with_path(source, None)
     }
 
-    pub fn eval_with_path(&mut self, source: &str, path: Option<&Path>) -> Result<EvalOutput> {
+    pub fn eval_with_path(
+        &mut self,
+        source: &str,
+        path: Option<&Path>,
+    ) -> Result<Outcome<Vec<String>>> {
         self.eval_request(source, path, None)
-            .map_err(EvalError::into_error)
+            .map(|outcome| outcome.map_result(|result| result.map_err(EvalError::into_error)))
     }
 
     /// Install the source root once, then evaluate the exact host-scanned entry.
@@ -168,7 +397,7 @@ impl WorkerRuntime {
         source: &str,
         path: Option<&Path>,
         root: SourceParams,
-    ) -> Result<EvalOutput, EvalError> {
+    ) -> Result<Outcome<Vec<String>, EvalError>> {
         self.eval_request(source, path, Some(Box::new(root)))
     }
 
@@ -177,37 +406,43 @@ impl WorkerRuntime {
         source: &str,
         path: Option<&Path>,
         root: Option<Box<SourceParams>>,
-    ) -> Result<EvalOutput, EvalError> {
-        if source.len() > MAX_SOURCE_BYTES {
-            return Err(EvalError::Evaluation(anyhow!("Steel source exceeds 8 MiB")));
-        }
-        match self.call_typed(Operation::Eval {
-            source: source.to_owned(),
-            path: path.map(Path::to_owned),
-            root,
-        })? {
-            Output::Eval(result) => Ok(result),
-            _ => Err(EvalError::Evaluation(anyhow!(
-                "unexpected Steel evaluation response"
-            ))),
-        }
+    ) -> Result<Outcome<Vec<String>, EvalError>> {
+        anyhow::ensure!(
+            source.len() <= MAX_SOURCE_BYTES,
+            "Steel source exceeds 8 MiB"
+        );
+        Ok(self
+            .request(
+                Operation::Eval {
+                    source: source.to_owned(),
+                    path: path.map(Path::to_owned),
+                    root,
+                },
+                false,
+            )?
+            .map(|output| {
+                let Output::Eval(eval) = output else {
+                    unreachable!("validated Steel Eval")
+                };
+                eval.values
+            }))
     }
 
-    pub fn value(&mut self, name: &str) -> Result<Value> {
-        match self.call(Operation::Value(name.to_owned()))? {
-            Output::Value(value) => Ok(value),
-            _ => bail!("unexpected Steel value response"),
-        }
+    pub fn value(&mut self, name: &str) -> Result<Outcome<Value>> {
+        Ok(self.call(Operation::Value(name.to_owned()))?.map(value))
     }
 
-    pub fn invoke(&mut self, name: &str, arguments: Vec<Value>) -> Result<Value> {
-        match self.call(Operation::Invoke(name.to_owned(), arguments))? {
-            Output::Value(value) => Ok(value),
-            _ => bail!("unexpected Steel invocation response"),
-        }
+    pub fn invoke(&mut self, name: &str, arguments: Vec<Value>) -> Result<Outcome<Value>> {
+        Ok(self
+            .call(Operation::Invoke(name.to_owned(), arguments))?
+            .map(value))
     }
 
-    pub fn load(&mut self, configuration: Value, initial_render: bool) -> Result<LifecycleResult> {
+    pub fn load(
+        &mut self,
+        configuration: Value,
+        initial_render: bool,
+    ) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(
             Load {
                 configuration,
@@ -216,73 +451,59 @@ impl WorkerRuntime {
             .into(),
         )
     }
-    pub fn update(&mut self, event: Value) -> Result<LifecycleResult> {
+    pub fn update(&mut self, event: Value) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Update(event))
     }
-    pub fn pipe(&mut self, message: Value) -> Result<LifecycleResult> {
+    pub fn pipe(&mut self, message: Value) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Pipe(message))
     }
-    pub fn palette(&mut self, message: Value) -> Result<LifecycleResult> {
+    pub fn palette(&mut self, message: Value) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Palette(message))
     }
     /// Delivers one web request; the guest answers with an `HttpRespond` host command.
-    pub fn web(&mut self, request: Value) -> Result<LifecycleResult> {
+    pub fn web(&mut self, request: Value) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Web(request))
     }
-    pub fn render(&mut self, rows: usize, columns: usize) -> Result<LifecycleResult> {
-        self.call(Operation::Render(rows, columns))?.into_render()
+    pub fn render(&mut self, rows: usize, columns: usize) -> Result<Outcome<LifecycleResult>> {
+        Ok(self
+            .call(Operation::Render(rows, columns))?
+            .map_result(|result| result.and_then(Output::into_render)))
     }
-    pub fn tick(&mut self) -> Result<LifecycleResult> {
+    pub fn tick(&mut self) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Tick)
     }
-    pub fn retire_client(&mut self, actor: Actor) -> Result<LifecycleResult> {
+    pub fn retire_client(&mut self, actor: Actor) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::RetireClient(actor))
     }
     pub fn permission_result(
         &mut self,
         id: String,
         result: Result<PermissionStatus, String>,
-    ) -> Result<LifecycleResult> {
+    ) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::PermissionResult { id, result })
     }
-    pub fn unload(&mut self) -> Result<LifecycleResult> {
+    pub fn unload(&mut self) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Unload)
     }
-    pub fn unload_status(&mut self) -> Result<LifecycleResult> {
+    pub fn unload_status(&mut self) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::UnloadStatus)
     }
-    pub fn cancel(&mut self) -> Result<LifecycleResult> {
+    pub fn cancel(&mut self) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::Cancel)
     }
-    pub fn take_output(&mut self) -> Result<String> {
-        self.text(Operation::Output)
+    fn unit(&mut self, operation: Operation) -> Result<Outcome<()>> {
+        Ok(self.call(operation)?.map(|_| ()))
     }
-    pub fn take_logs(&mut self) -> Result<String> {
-        self.text(Operation::Logs)
-    }
-
-    fn unit(&mut self, operation: Operation) -> Result<()> {
-        match self.call(operation)? {
-            Output::Unit => Ok(()),
-            _ => bail!("unexpected Steel lifecycle response"),
-        }
-    }
-    fn lifecycle(&mut self, operation: Operation) -> Result<LifecycleResult> {
+    fn lifecycle(&mut self, operation: Operation) -> Result<Outcome<LifecycleResult>> {
         let status = matches!(operation, Operation::UnloadStatus);
-        self.call(operation)?.into_lifecycle(status)
-    }
-    fn text(&mut self, operation: Operation) -> Result<String> {
-        match self.call(operation)? {
-            Output::Text(text) => Ok(text),
-            _ => bail!("unexpected Steel output response"),
-        }
+        self.request(operation, false)?.lifecycle(status)
     }
 
-    fn call(&mut self, operation: Operation) -> Result<Output> {
-        self.call_typed(operation).map_err(EvalError::into_error)
+    fn call(&mut self, operation: Operation) -> Result<Outcome<Output>> {
+        Ok(self.request(operation, false)?.ordinary())
     }
 
-    fn call_typed(&mut self, operation: Operation) -> Result<Output, EvalError> {
+    fn request(&mut self, operation: Operation, poll: bool) -> Result<Outcome<Output, EvalError>> {
         let now = Instant::now();
         #[cfg(test)]
         let now = self
@@ -295,9 +516,7 @@ impl WorkerRuntime {
         if let Some(probe) = &mut self.probe {
             probe.call_deadline(now, deadline);
         }
-        self.dispatch_before(operation, deadline)
-            .map_err(EvalError::Evaluation)?
-            .map_err(EvalError::from)
+        self.request_before(operation, deadline, poll)
     }
 
     #[cfg(test)]
@@ -305,25 +524,47 @@ impl WorkerRuntime {
         &mut self,
         operation: Operation,
         deadline: Instant,
-    ) -> Result<Output> {
-        self.dispatch_before(operation, deadline)?
-            .map_err(|error| EvalError::from(error).into_error())
+    ) -> Result<Outcome<Output>> {
+        Ok(self.request_before(operation, deadline, false)?.ordinary())
     }
 
-    fn dispatch_before(
+    fn request_before(
         &mut self,
         operation: Operation,
         deadline: Instant,
-    ) -> Result<Result<Output, FinishedError>> {
+        poll: bool,
+    ) -> Result<Outcome<Output, EvalError>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.process.admit(&self.diagnostics)?;
+        self.process
+            .admit(&self.diagnostics)
+            .inspect_err(|_| self.failed = true)?;
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
+        let kind = operation.kind();
+        let mut charges = self.group.unwrap_or_default();
+        if poll || kind == ResultKind::Render {
+            charges.display = 0;
+            charges.escaped = 0;
+        }
+        let request = if !charges.completed {
+            Request::Call(operation)
+        } else if poll {
+            Request::Poll(operation)
+        } else {
+            Request::Next(operation)
+        };
         let frame = self
-            .stage(&Request::Call(operation))
+            .stage(&request)
             .map_err(|error| frame_error(error, Phase::ParentRequest))?;
-        match self.exchange(frame, deadline) {
-            Ok(result) => Ok(result),
+        drop(request);
+        match self.exchange(frame, deadline, kind, &mut charges) {
+            Ok(result) => {
+                if let Some(group) = &mut self.group {
+                    *group = charges;
+                }
+                Ok(result)
+            },
             Err(error) => {
+                self.failed = true;
                 self.process.terminate();
                 Err(error)
             },
@@ -334,10 +575,17 @@ impl WorkerRuntime {
         &mut self,
         frame: Vec<u8>,
         mut deadline: Instant,
-    ) -> Result<Result<Output, FinishedError>> {
+        kind: ResultKind,
+        charges: &mut Charges,
+    ) -> Result<Outcome<Output, EvalError>> {
         #[cfg(test)]
         if let Some(probe) = &mut self.probe {
             probe.exchange(deadline);
+        }
+        #[cfg(test)]
+        if let Some(frames) = &mut self.frames {
+            assert_eq!(frame[..4], ((frame.len() - 4) as u32).to_be_bytes());
+            frames.push(("call", frame.len() - 4));
         }
         self.send_frame(&frame, deadline)?;
         #[cfg(test)]
@@ -351,7 +599,15 @@ impl WorkerRuntime {
                 w.dispatch(&response);
             }
             match response {
-                Response::Finished(result) => return Ok(result),
+                Response::Finished(finished) => return charges.finish(kind, None, finished),
+                Response::Prefix(result) => {
+                    result.validate(kind, true)?;
+                    // No new admission, callback dispatch or deadline between the pair.
+                    let Response::Finished(finished) = self.receive(deadline)? else {
+                        bail!("expected terminal Steel result reference")
+                    };
+                    return charges.finish(kind, Some(result), finished);
+                },
                 Response::HostCall(command) => {
                     let started = Instant::now();
                     let reply = (self.host)(command).map_err(|error| format!("{error:#}"));
@@ -411,7 +667,36 @@ impl WorkerRuntime {
         if let Some(w) = self.probe.as_mut().and_then(|p| p.watch.as_mut()) {
             w.decode(&payload);
         }
-        serde_json::from_slice(&payload).context("decode Steel worker response")
+        let response = serde_json::from_slice(&payload).context("decode Steel worker response")?;
+        #[cfg(test)]
+        if let Some(frames) = &mut self.frames {
+            let tag = match &response {
+                Response::Prefix(_) => "prefix",
+                Response::Finished(Finished {
+                    result: Arm::Prefixed,
+                    ..
+                }) => "reference",
+                Response::Finished(Finished {
+                    result:
+                        Arm::CompactErr(_)
+                        | Arm::Ok(
+                            Output::CompactEval(_)
+                            | Output::CompactRld0(_)
+                            | Output::CompactRld1(_)
+                            | Output::CompactValueString(_),
+                        ),
+                    ..
+                }) => "compact",
+                Response::Finished(Finished {
+                    output: protocol::Field::Compact(_),
+                    ..
+                }) => "display",
+                Response::Finished(_) => "finished",
+                _ => "callback",
+            };
+            frames.push((tag, payload.len()));
+        }
+        Ok(response)
     }
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn diagnostic(&self) -> String {

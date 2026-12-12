@@ -187,13 +187,21 @@ cargo metadata --locked --offline --format-version 1 >/dev/null &&
 python3 -I yinz-steel/src/unit/check_worker_native.py --freshness-only
 ```
 
-Prebuild with `env CARGO_NET_OFFLINE=true cargo --locked --offline x build -- --locked --offline`.
+For locked offline builds and focused Steel checks, use the guard to run
+both checks before handing the original command to Cargo. For example,
+
+```sh
+env CARGO_NET_OFFLINE=true python3 -I yinz-steel/src/unit/check_worker_native.py --exec-xtask \
+  cargo --locked --offline x build -- --locked --offline
+```
+
 Repeat the preflight before the test. This example checks the actual
 interruption and includes the timing verdict.
 
 ```sh
 case_name=worker::client::tests::worker_send_cancellation_releases_a_full_input_pipe
 env CARGO_NET_OFFLINE=true YINZ_STEEL_TIMED_CASE="$case_name" \
+  python3 -I yinz-steel/src/unit/check_worker_native.py --exec-xtask \
   cargo --locked --offline x test -- --locked --offline -p yinz-steel --lib \
   -E "package(=yinz-steel) & binary(=yinz_steel) & test(=$case_name)" \
   --user-config-file none --run-ignored default -j 1 --no-tests fail --retries 0 \
@@ -273,9 +281,37 @@ Later evaluations, including REPL calls, reuse that root with fresh graph
 accounting. Root setup errors carry the message and ordered causes separately
 from ordinary evaluation error strings.
 
-When the Steel child’s serialized `Finished` exceeds the payload limit, it
-sends a small `Finished(Err)` and can serve another call after flushing that
-reply. When an operation returns, the child reports the earliest callback
+The private Steel protocol returns one terminal `Finished` with required
+`result`, `output` and `logs` fields, including on guest errors. The operations
+are Eval, Metadata, Value, Invoke, Load, Update, Pipe, Palette, Web, Render,
+Tick, RetireClient, PermissionResult, Unload, UnloadStatus and Cancel. There are no output or log requests. `Call` starts a callback
+budget, `Next` continues both ports and the REPL's `Poll` wraps Tick and continues only the
+log budget. Each operation transfers its own display. Render clears stale
+display before the hook. Deferred web diagnostics follow all raw log lines.
+The host replaces the provisional web suffix when later writes change it
+and publishes the final lines once under the plugin's source identity.
+
+The original standalone JSON size still determines eligibility. For Text
+that means 31 bytes plus the JSON-escaped content, even for a direct lifecycle
+return. Eval includes formatted values and all pending display, including
+actor entry. An oversized standalone result returns the same transport-limit
+error with both captures. A distinct Eval fallback records that the successful
+evaluation already consumed its display. The worker remains usable. The host
+checks ordinary display once per callback against the original Text limit
+before logging it. On overflow it omits that display, keeps the separate logs
+and gives a guest error precedence over the output error.
+
+The worker can compact typed strings using base64 without interpreting
+objects inside guest JSON. Only when an eligible result still cannot fit
+with its captures does the child stage a plain result-only `Prefix` and an
+immediately following `Finished` referencing it. This includes large Render
+Text and errors. Both frames must fit separately. The child stages both
+before writing and flushes once. The parent validates the operation, original
+size, need for the pair and both captures before publishing anything. Both
+reads share the original deadline. A missing, redundant or mismatched prefix,
+intervening callback or incomplete pair retires the worker.
+
+When an operation returns, the child reports the earliest callback
 reservation failure with its original typed cause before staging any `Finished`.
 A failed reservation for a callback reply leaves the body unread, so the child
 retires before reading another `Call`.
@@ -624,7 +660,7 @@ Frame kinds:
 
 ## Handshake
 
-*Today* the Steel worker's only handshake is a bare `Output::Ready` result
+*Today* the Steel worker's only handshake is a `Finished` carrying `Output::Ready` and empty captures
 (`yinz-steel/src/worker/client.rs`). There is no version or capability exchange.
 #397 replaces it with:
 
@@ -717,9 +753,9 @@ when the call failed. Neither ever becomes frame content.
 *Today* the private Steel protocol returns a `LifecycleResult` for each successful
 lifecycle operation (#392). It carries `render_requested` and the SDK's actual
 `loaded` state. Only `UnloadStatus` adds `unloaded`. Only `Render` adds frame
-text, which may be empty. A typical host callback still takes four round trips
-for actor entry, the call, output and logs. Actor entry (#394) and the two port
-drains (#395) remain separate. The host combines redraw requests across a
+text, which may be empty. Each operation returns its own captures (#395).
+A typical host callback takes two round trips for actor entry (#394) and
+the call. The host combines redraw requests across a
 compound delivery and publishes the final load state to the registered web
 parent generation after both drains succeed. An ordinary permission update
 precedes its private answers. A tick delivers pending answers before polling.
@@ -734,7 +770,8 @@ and do not specify the v1 protocol.
   pane declaration query via `Invoke` has 46 bytes of overhead, so it can
   accept a smaller configuration than a standalone load.
 - `Rld0` and `Rld1` encode `loaded` false and true respectively. Both wrap
-  the frame with 31 bytes of overhead beyond its escaped contents.
+  the standalone frame with 31 bytes of overhead beyond its escaped contents.
+  Compact and prefixed results retain the same loaded bit and admission limit.
   `render_requested` is implicitly false and unload status is absent.
 
 **Decision** (Q9): command, event and reply payloads are those of
@@ -1671,7 +1708,7 @@ owning issue.
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Kept as a Steel-runner extension behind `eval` | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
-| Four round trips (enter, call, output, logs) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #394, #395 | **Decision** |
+| Two round trips (enter, call with captures) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Result` | #394 | **Decision** |
 | `__yinz_runtime` command wrapper | `steel/mod.rs`, `yinz-steel/src/binary.rs`, `yinz-steel/src/async.scm` | Replaced by `HostCall` fields | #394 | **Decision** |
 | `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |

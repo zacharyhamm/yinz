@@ -18,7 +18,8 @@ use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
 use yinz_steel::worker::{
-    Actor, EvalError, LifecycleResult, SourceParams, WorkerRuntime as Runtime,
+    check_output, Actor, EvalError, Group, LifecycleResult, LogBuffer, Outcome, SourceParams,
+    WorkerRuntime as Runtime,
 };
 use yinz_steel::InterruptHandle;
 use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
@@ -105,6 +106,158 @@ pub struct SteelPlugin {
     first_render_started: Option<Instant>,
 }
 
+fn log_tag(identity: &str, path: &Path) -> String {
+    let mut tag = format!("{identity} [steel:");
+    for c in path.to_string_lossy().chars() {
+        if c.is_control() {
+            tag.extend(c.escape_default());
+        } else {
+            tag.push(c);
+        }
+    }
+    tag.push(']');
+    tag
+}
+
+fn publish(tag: &str, text: &str) {
+    for line in text.lines() {
+        log::info!("{tag} {line}");
+    }
+}
+
+/// A callback can enter an actor, perform several operations and leave via
+/// any of their errors. Keep their captures until the original drain point.
+struct Callback<'a> {
+    worker: Group<'a>,
+    output: String,
+    logs: LogBuffer,
+}
+
+impl<'a> Callback<'a> {
+    fn new(runtime: &'a mut Runtime) -> Self {
+        Self {
+            worker: runtime.group(),
+            output: String::new(),
+            logs: LogBuffer::default(),
+        }
+    }
+
+    fn collect<T>(&mut self, mut outcome: Outcome<T>) -> Result<T> {
+        self.output.push_str(&outcome.output);
+        outcome.collect_logs(&mut self.logs);
+        outcome.result
+    }
+
+    fn finish<T>(self, tag: &str, result: Result<T>) -> Result<T> {
+        let eligible = check_output(&self.output);
+        if eligible.is_ok() {
+            publish(tag, &self.output);
+        }
+        publish(tag, &self.logs.finish());
+        let value = result?;
+        eligible.context("reading Steel plugin output")?;
+        Ok(value)
+    }
+
+    fn module(
+        &mut self,
+        source: &str,
+        source_path: &Path,
+        sources: SourceParams,
+        path: &Path,
+        tag: &str,
+    ) -> Result<()> {
+        let context = || format!("evaluating Steel plugin {}", path.display());
+        let mut outcome = self
+            .worker
+            .eval_with_source_root(source, Some(source_path), sources)
+            .with_context(context)?;
+        self.output.push_str(&outcome.output);
+        outcome.collect_logs(&mut self.logs);
+        if outcome.result.is_ok() {
+            publish(tag, &self.output);
+        }
+        if outcome.eval_limit || outcome.result.is_ok() {
+            self.output.clear();
+        }
+        outcome.result.map(|_| ()).map_err(|error| match error {
+            EvalError::Setup(error) => error,
+            EvalError::Evaluation(error) => error.context(context()),
+        })
+    }
+
+    fn invoke(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
+        let outcome = self.worker.invoke(name, args)?;
+        self.collect(outcome)
+    }
+
+    #[cfg(test)]
+    fn value(&mut self, name: &str) -> Result<Value> {
+        let outcome = self.worker.value(name)?;
+        self.collect(outcome)
+    }
+
+    fn load(&mut self, config: Value, initial: bool) -> Result<LifecycleResult> {
+        let outcome = self.worker.load(config, initial)?;
+        self.collect(outcome)
+    }
+
+    fn tick(&mut self) -> Result<LifecycleResult> {
+        let outcome = self.worker.tick()?;
+        self.collect(outcome)
+    }
+    fn permission_result(
+        &mut self,
+        id: String,
+        result: Result<PermissionStatus, String>,
+    ) -> Result<LifecycleResult> {
+        let outcome = self.worker.permission_result(id, result)?;
+        self.collect(outcome)
+    }
+    fn retire_client(&mut self, actor: Actor) -> Result<LifecycleResult> {
+        let outcome = self.worker.retire_client(actor)?;
+        self.collect(outcome)
+    }
+    fn unload_status(&mut self) -> Result<LifecycleResult> {
+        let outcome = self.worker.unload_status()?;
+        self.collect(outcome)
+    }
+    fn cancel(&mut self) -> Result<LifecycleResult> {
+        let outcome = self.worker.cancel()?;
+        self.collect(outcome)
+    }
+    fn unload(&mut self) -> Result<LifecycleResult> {
+        let outcome = self.worker.unload()?;
+        self.collect(outcome)
+    }
+
+    fn update(&mut self, event: Value) -> Result<LifecycleResult> {
+        let outcome = self.worker.update(event)?;
+        self.collect(outcome)
+    }
+
+    fn pipe(&mut self, message: Value) -> Result<LifecycleResult> {
+        let outcome = self.worker.pipe(message)?;
+        self.collect(outcome)
+    }
+
+    fn palette(&mut self, message: Value) -> Result<LifecycleResult> {
+        let outcome = self.worker.palette(message)?;
+        self.collect(outcome)
+    }
+
+    fn web(&mut self, request: Value) -> Result<LifecycleResult> {
+        let outcome = self.worker.web(request)?;
+        self.collect(outcome)
+    }
+
+    fn render(&mut self, rows: usize, columns: usize) -> Result<LifecycleResult> {
+        let outcome = self.worker.render(rows, columns)?;
+        self.output.clear();
+        self.collect(outcome)
+    }
+}
+
 impl SteelPlugin {
     pub fn new(
         source: &str,
@@ -176,11 +329,15 @@ impl SteelPlugin {
         #[cfg(test)]
         source_observation::report(&source_path, generation, source_observation::Phase::Ready);
         let identity = crate::host_bridge::server_identity(&env.server_session)?;
-        runtime.set_server_metadata(yinz_steel::ServerMetadata {
+        let metadata = runtime.set_server_metadata(yinz_steel::ServerMetadata {
             binary: identity.server_binary,
             session: Some(identity.server_session),
             incarnation: Some(identity.server_incarnation.to_owned()),
         })?;
+        let tag = log_tag(&env.log_identity(), &env.plugin_config.path);
+        publish(&tag, &metadata.output);
+        publish(&tag, &metadata.logs);
+        metadata.result?;
         let interrupt = runtime.interruption_handle();
         let active = Arc::new(Mutex::new(false));
         let watcher = {
@@ -237,23 +394,19 @@ impl SteelPlugin {
         let log_identity = plugin.env().log_identity();
         let evaluation_started = Instant::now();
         let initialized = plugin.with_runtime(false, |runtime| {
-            let evaluated = runtime
-                .eval_with_source_root(source, Some(&source_path), sources)
-                .map_err(|error| match error {
-                    EvalError::Setup(error) => error,
-                    EvalError::Evaluation(error) => {
-                        error.context(format!("evaluating Steel plugin {}", path.display()))
-                    },
-                })?;
+            runtime.module(
+                source,
+                &source_path,
+                sources,
+                path,
+                &log_tag(&log_identity, path),
+            )?;
             #[cfg(test)]
             source_observation::report(
                 &source_path,
                 generation,
-                source_observation::Phase::Evaluated(runtime),
+                source_observation::Phase::Evaluated(&mut runtime.worker),
             );
-            for line in evaluated.output.lines() {
-                log::info!("{log_identity} [steel:{}] {line}", path.display());
-            }
             Ok(())
         });
         log::info!(
@@ -294,7 +447,7 @@ impl SteelPlugin {
     fn with_runtime<T: Default>(
         &mut self,
         allow_host: bool,
-        call: impl FnOnce(&mut Runtime) -> Result<T>,
+        call: impl FnOnce(&mut Callback<'_>) -> Result<T>,
     ) -> Result<T> {
         if self.is_disposed() {
             return Ok(T::default());
@@ -302,11 +455,7 @@ impl SteelPlugin {
         if self.thread != thread::current().id() {
             bail!("Steel plugin must run on its pinned executor thread");
         }
-        let log_tag = format!(
-            "{} [steel:{}]",
-            self.env().log_identity(),
-            self.env().plugin_config.path.display()
-        );
+        let log_tag = log_tag(&self.env().log_identity(), &self.env().plugin_config.path);
         let client = self.env().client_id;
         if allow_host {
             self.env_mut().issued_actors.insert(client);
@@ -345,30 +494,23 @@ impl SteelPlugin {
             let runtime = runtimes
                 .get_mut(&self.generation)
                 .context("Steel runtime is no longer available")?;
-            for owner in retired {
-                runtime.retire_client(actor_context(owner))?;
-            }
-            if allow_host {
-                runtime.invoke("yinz-async-enter", vec![actor_context(client).into_sdk()])?;
-            }
-            let result = call(runtime);
-            let output = runtime.take_output();
-            let logs = runtime.take_logs();
-            for captured in [&output, &logs].into_iter().flatten() {
-                for line in captured.lines() {
-                    log::info!("{log_tag} {line}");
+            let mut callback = Callback::new(runtime);
+            let result = (|| {
+                for owner in retired {
+                    callback.retire_client(actor_context(owner))?;
                 }
-            }
-            let result = result?;
-            output.context("reading Steel plugin output")?;
-            logs.context("reading Steel plugin diagnostics")?;
-            Ok(result)
+                if allow_host {
+                    callback.invoke("yinz-async-enter", vec![actor_context(client).into_sdk()])?;
+                }
+                call(&mut callback)
+            })();
+            callback.finish(&log_tag, result)
         })
     }
 
     fn with_lifecycle(
         &mut self,
-        call: impl FnOnce(&mut Runtime) -> Result<LifecycleResult>,
+        call: impl FnOnce(&mut Callback<'_>) -> Result<LifecycleResult>,
     ) -> Result<LifecycleResult> {
         let env = self.env();
         let publication = (env
@@ -389,7 +531,7 @@ impl SteelPlugin {
 
     fn call_for_redraw(
         &mut self,
-        call: impl FnOnce(&mut Runtime) -> Result<LifecycleResult>,
+        call: impl FnOnce(&mut Callback<'_>) -> Result<LifecycleResult>,
     ) -> Result<bool> {
         Ok(self.with_lifecycle(call)?.render_requested)
     }
@@ -810,7 +952,7 @@ fn dispatch_command(
 }
 
 fn deliver_permission(
-    runtime: &mut Runtime,
+    runtime: &mut Callback<'_>,
     completion: crate::permissions::Completion,
 ) -> Result<LifecycleResult> {
     #[cfg(test)]

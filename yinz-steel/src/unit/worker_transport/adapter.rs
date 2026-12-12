@@ -39,15 +39,15 @@ while True:
     else: raise RuntimeError(op)
     s.send(data)
 "#;
-const CALL: &str = r#"{"Call":"Output"}"#;
-const READY: &str = r#"{"Finished":{"Ok":"Ready"}}"#;
+const CALL: &str = r#"{"Call":{"Render":[1,1]}}"#;
+const READY: &str = r#"{"Finished":{"result":{"Ok":"Ready"},"output":"","logs":""}}"#;
 const MARKER: &[u8] = b"late marker";
 const STATUS: &str = "Steel worker exited with exit status: 23: late marker";
 const EOF: &str = "Steel worker exited: late marker";
 const LIMIT: Duration = Duration::from_secs(8);
 
 fn text(value: &str) -> Vec<u8> {
-    let json = json!({"Finished":{"Ok":{"Text":value}}});
+    let json = json!({"Finished":{"result":{"Ok":{"Rld0":value}}, "output":"", "logs":""}});
     let wire = legacy_frame(&json.to_string());
     assert!(wire.len() < 512);
     assert_eq!(&wire[..4], &((wire.len() - 4) as u32).to_be_bytes());
@@ -495,7 +495,7 @@ impl Peer {
     pub(in crate::worker::client) fn ready(&self) {
         self.live();
         self.write(&legacy_frame(if self.fault == Fault::Invalid {
-            r#"{"Finished":{"Ok":"Unit"}}"#
+            r#"{"Finished":{"result":{"Ok":"Unit"},"output":"","logs":""}}"#
         } else {
             READY
         }));
@@ -504,6 +504,8 @@ impl Peer {
 
 enum Gate {
     Quiet,
+    Prefix(Vec<u8>, Vec<u8>, bool),
+    PrefixInterrupt(InterruptHandle),
     Reply(Vec<u8>),
     Idle(Vec<u8>),
     Fragment(Vec<u8>, usize),
@@ -552,14 +554,29 @@ impl Watch {
         self.peer.record(Event::Deadline(d));
     }
     pub(in crate::worker::client) fn stage(&self, request: &Request) {
-        assert!(matches!(request, Request::Call(Operation::Output)));
+        assert!(matches!(request, Request::Call(Operation::Render(1, 1))));
         self.peer.record(Event::Stage);
     }
     pub(in crate::worker::client) fn decode(&self, payload: &[u8]) {
         self.peer.record(Event::Decode(payload.to_vec()));
     }
     pub(in crate::worker::client) fn dispatch(&self, response: &Response) {
-        assert!(matches!(response, Response::Finished(Ok(Output::Text(_)))));
+        if let Gate::PrefixInterrupt(handle) = &self.gate {
+            assert!(matches!(response, Response::Prefix(_)));
+            handle.interrupt();
+        } else if let Gate::Prefix(_, terminal, _) = &self.gate {
+            if matches!(response, Response::Prefix(_)) && !terminal.is_empty() {
+                self.peer.write(terminal);
+            }
+        } else if !matches!((&self.gate, response), (Gate::Idle(_), Response::Prefix(_))) {
+            assert!(matches!(
+                response,
+                Response::Finished(Finished {
+                    result: Arm::Ok(Output::RenderBeforeLoad(_)),
+                    ..
+                })
+            ));
+        }
         self.peer.record(Event::Dispatch);
     }
     pub(in crate::worker::client) fn before(
@@ -569,9 +586,13 @@ impl Watch {
         if stream == Some(PipeStream::Stdout) && std::mem::take(&mut self.first) {
             self.peer.consumed();
             match &self.gate {
-                Gate::Reply(bytes) | Gate::Reserve(bytes) | Gate::Expire(bytes, _) => {
-                    self.peer.write(bytes)
-                },
+                Gate::PrefixInterrupt(_) => self
+                    .peer
+                    .write(&legacy_frame(r#"{"Prefix":{"Err":"interrupted"}}"#)),
+                Gate::Prefix(bytes, ..)
+                | Gate::Reply(bytes)
+                | Gate::Reserve(bytes)
+                | Gate::Expire(bytes, _) => self.peer.write(bytes),
                 Gate::Body => {
                     self.peer.write(&text("body")[..6]);
                     return Ok(());
@@ -658,6 +679,11 @@ impl Watch {
             Transfer::Retained(bytes, header, body, stdout) => {
                 p.record(Event::Retain(bytes.to_vec(), header, body));
                 match &self.gate {
+                    Gate::Prefix(_, terminal, true) if bytes == terminal => {
+                        let deadline = self.deadline.unwrap();
+                        assert!(self.now.replace(deadline).is_none());
+                        p.record(Event::Expired);
+                    },
                     Gate::Expire(wire, _) => {
                         assert_eq!(bytes, wire);
                         p.live();
@@ -786,7 +812,7 @@ fn operations(p: &Peer) -> Vec<Event> {
 }
 fn refused(w: &mut WorkerRuntime) {
     let before = w.probe.as_ref().unwrap().io;
-    assert!(w.take_output().is_err());
+    assert!(w.render(1, 1).is_err());
     assert_eq!(before, w.probe.as_ref().unwrap().io);
 }
 fn finish(p: &Peer, w: WorkerRuntime, h: InterruptHandle) {
@@ -855,7 +881,7 @@ fn invalid_ready_retires_initialized_supervisor() {
 #[test]
 fn inflight_decode_error_retires_worker() {
     let (p, mut w, h) = fixture(Fault::None, Gate::Reply(legacy_frame("{")));
-    let err = w.take_output().unwrap_err();
+    let err = w.render(1, 1).unwrap_err();
     assert_eq!(err.to_string(), "decode Steel worker response");
     assert_eq!(err.chain().count(), 2);
     let cause = err.downcast_ref::<serde_json::Error>().unwrap();
@@ -874,7 +900,7 @@ fn live_epipe() {
         p.send(b'i', &[]);
         p.live();
         os_error(
-            &w.take_output().unwrap_err(),
+            &w.render(1, 1).unwrap_err(),
             "write Steel worker request",
             libc::EPIPE,
         );
@@ -904,7 +930,7 @@ fn exited_eof() {
 fn pre_write_exit() {
     let (p, mut w, h) = fixture(Fault::None, Gate::Quiet);
     p.marked_exit();
-    assert_eq!(w.take_output().unwrap_err().to_string(), STATUS);
+    assert_eq!(w.render(1, 1).unwrap_err().to_string(), STATUS);
     assert_eq!(w.probe.as_ref().unwrap().io.writes, 0);
     p.reaped();
     finish(&p, w, h);
@@ -913,7 +939,7 @@ fn pre_write_exit() {
 fn quiet_exit() {
     let (p, mut w, h) = fixture(Fault::None, Gate::Exit);
     let _writers = p.hold();
-    assert_eq!(w.take_output().unwrap_err().to_string(), STATUS);
+    assert_eq!(w.render(1, 1).unwrap_err().to_string(), STATUS);
     p.reaped();
     finish(&p, w, h);
 }
@@ -924,7 +950,7 @@ fn quiet_interrupt() {
     let gate = yinz_test_support::Watched::new(0);
     w.probe.as_mut().unwrap().watch.as_mut().unwrap().gate = Gate::Interrupt(gate.clone());
     std::thread::scope(|scope| {
-        let call = scope.spawn(|| w.take_output());
+        let call = scope.spawn(|| w.render(1, 1));
         gate.wait_until("idle receive poll", LIMIT, |state| {
             (*state == 1).then_some(())
         });
@@ -947,7 +973,7 @@ fn idle_interrupt_and_drop() {
             let before = w.probe.as_ref().unwrap().io;
             let status = ExitStatus::from_raw(libc::SIGKILL);
             assert_eq!(
-                w.take_output().unwrap_err().to_string(),
+                w.render(1, 1).unwrap_err().to_string(),
                 format!("Steel worker exited with {status}: ")
             );
             assert_eq!(before, w.probe.as_ref().unwrap().io);
@@ -965,9 +991,9 @@ fn idle_interrupt_and_drop() {
 
 fn idle(bytes: Vec<u8>, expected: Option<&str>) {
     let (p, mut w, h) = fixture(Fault::None, Gate::Idle(bytes.clone()));
-    let result = w.take_output();
+    let result = w.render(1, 1);
     match expected {
-        Some(value) => assert_eq!(result.unwrap(), value),
+        Some(value) => assert_eq!(result.unwrap().result.unwrap().frame.unwrap(), value),
         None => assert_eq!(result.unwrap_err().to_string(), EOF),
     }
     let log = p.history();
@@ -1047,7 +1073,7 @@ fn io_causes() {
         ),
     ] {
         let (p, mut w, h) = fixture(fault, gate);
-        let err = w.take_output().unwrap_err();
+        let err = w.render(1, 1).unwrap_err();
         source.assert_cause(&err, context);
         assert_eq!(err.chain().count(), 2);
         assert!(
@@ -1069,14 +1095,14 @@ fn read_ahead_pair() {
     p.write(&pair);
     w.probe.as_mut().unwrap().watch.as_mut().unwrap().first = false;
     assert!(
-        matches!(w.receive(deadline).unwrap(),Response::Finished(Ok(Output::Text(v))) if v=="first")
+        matches!(w.receive(deadline).unwrap(),Response::Finished(Finished { result:Arm::Ok(Output::RenderBeforeLoad(v)), .. }) if v=="first")
     );
     assert_eq!(*w.transport.pending(), second);
     assert!(p.history().contains(&Event::Retain(pair, 0, 0)));
     let before = w.probe.as_ref().unwrap().io;
     assert_eq!(before.stdout_reads, 1);
     assert!(
-        matches!(w.receive(deadline).unwrap(),Response::Finished(Ok(Output::Text(v))) if v=="second")
+        matches!(w.receive(deadline).unwrap(),Response::Finished(Finished { result:Arm::Ok(Output::RenderBeforeLoad(v)), .. }) if v=="second")
     );
     assert!(w.transport.pending().is_empty());
     let probe = w.probe.as_ref().unwrap();
@@ -1155,7 +1181,7 @@ fn attached_final_group_before_reap() {
     p.member.store(pid as i32, SeqCst);
     p.live();
     assert!(p.member_live());
-    assert_eq!(w.take_output().unwrap_err().to_string(), STATUS);
+    assert_eq!(w.render(1, 1).unwrap_err().to_string(), STATUS);
     let mut expected = natural(&p);
     expected.extend([
         Event::Consume(p.pid(), libc::WNOHANG, 23 << 8),
@@ -1186,7 +1212,7 @@ fn wait_fault(fault: Fault) {
     } else {
         libc::ECHILD
     };
-    let err = w.take_output().unwrap_err();
+    let err = w.render(1, 1).unwrap_err();
     os_error(&err, "check Steel worker exit", errno);
     let lost = if status {
         WaitStage::Status
@@ -1267,7 +1293,7 @@ fn attached_body_reserve_failure() {
     let wire = text("withheld tail");
     let part = wire[..9].to_vec();
     let (p, mut w, h) = fixture(Fault::None, Gate::Reserve(part.clone()));
-    let err = w.take_output().unwrap_err();
+    let err = w.render(1, 1).unwrap_err();
     assert_reserve(&err, Phase::ParentResponse);
     let log = p.history();
     assert!(log.contains(&Event::Retain(part, 0, 0)));
@@ -1332,7 +1358,7 @@ fn expiry(fault: bool) {
         assert_eq!(&wire[..4], &((wire.len() - 4) as u32).to_be_bytes());
         let _: Response = serde_json::from_slice(&wire[4..]).unwrap();
         let (p, mut w, h) = fixture(Fault::None, Gate::Expire(wire.clone(), fault));
-        let error = w.take_output().unwrap_err();
+        let error = w.render(1, 1).unwrap_err();
         let log = p.history();
         let d = call_budget(&log);
         let probe = w.probe.as_ref().unwrap();
@@ -1408,7 +1434,10 @@ fn attached_fragment_before_exit_probe() {
         let expected = format!("split at {split}");
         let wire = text(&expected);
         let (p, mut w, h) = fixture(Fault::None, Gate::Fragment(wire.clone(), split));
-        assert_eq!(w.take_output().unwrap(), expected);
+        assert_eq!(
+            w.render(1, 1).unwrap().result.unwrap().frame.unwrap(),
+            expected
+        );
         p.record(Event::Returned);
         assert_eq!(native_wait::peek(p.pid(), libc::WEXITED), Ok(Some(23)));
         assert!(w.transport.pending().is_empty());
@@ -1498,4 +1527,75 @@ fn attached_fragment_before_exit_probe() {
         assert_eq!(operations(&p), ops);
         assert!(p.destroyed.load(SeqCst));
     }
+}
+
+#[test]
+fn prefixed_result_requires_immediate_valid_reference_on_original_deadline() {
+    let prefix = legacy_frame(r#"{"Prefix":{"Ok":{"Rld0":"small"}}}"#);
+    let end = legacy_frame(r#"{"Finished":{"result":"Prefixed","output":"","logs":""}}"#);
+    for bytes in [
+        end.clone(),
+        [prefix.clone(), end.clone()].concat(), // redundant, including buffered read-ahead
+        [prefix.clone(), text("ordinary")].concat(),
+        [prefix.clone(), prefix.clone()].concat(),
+        legacy_frame(r#"{"Prefix":{"Ok":"Unit"}}"#),
+        legacy_frame(r#"{"Prefix":{"Ok":"Ready"}}"#),
+        legacy_frame(r#"{"Prefix":{"Ok":{"Lifecycle":{"render_requested":true,"loaded":false}}}}"#),
+        legacy_frame(r#"{"Prefix":{"Ok":{"Value":null}}}"#),
+        legacy_frame(r#"{"Prefix":"EvalLimit"}"#),
+        legacy_frame(r#"{"Finished":{"result":"EvalLimit","output":"","logs":""}}"#),
+        legacy_frame(r#"{"Finished":{"result":{"Ok":"Unit"},"output":"","logs":""}}"#),
+        legacy_frame(
+            r#"{"Finished":{"result":{"Ok":{"Rld0":"ok"}},"output":"","logs":{"raw":"","written":0,"keep":1,"suffix":"Unchanged"}}}"#,
+        ),
+        legacy_frame(
+            r#"{"Finished":{"result":{"Ok":{"Rld0":"ok"}},"output":{"$yinz-bytes":"/w=="},"logs":""}}"#,
+        ),
+    ] {
+        let (p, mut w, h) = fixture(Fault::None, Gate::Prefix(bytes, vec![], false));
+        assert!(w.render(1, 1).is_err());
+        fatal(&p, w, h);
+    }
+    for terminal in [
+        legacy_frame(r#"{"HostCall":"never"}"#),
+        legacy_frame(r#"{"SourceRequest":{"origin":"x","specifier":"y"}}"#),
+        legacy_frame(r#"{"ResolverRequest":null}"#),
+        legacy_frame(r#"{"Finished":{"result":"Prefixed","output":""}}"#),
+        legacy_frame(r#"{"Finished":{"result":"Prefixed","output":"","logs":""}}x"#),
+        end.clone(),
+    ] {
+        let expire = terminal == end;
+        let (p, mut w, h) = fixture(Fault::None, Gate::Prefix(prefix.clone(), terminal, expire));
+        let error = w.render(1, 1).unwrap_err();
+        let log = p.history();
+        let d = call_budget(&log);
+        assert_eq!(
+            log.iter()
+                .filter(|event| **event == Event::Receive(d))
+                .count(),
+            2
+        );
+        assert!(!log.contains(&Event::Callback));
+        if expire {
+            assert_eq!(
+                error.to_string(),
+                "Steel worker exceeded 30 second deadline"
+            );
+        }
+        fatal(&p, w, h);
+    }
+}
+
+#[test]
+fn incomplete_prefix_never_publishes_a_result() {
+    let prefix = legacy_frame(r#"{"Prefix":{"Err":"incomplete"}}"#);
+    let terminal = legacy_frame(r#"{"Finished":{"result":"Prefixed","output":"","logs":""}}"#);
+    for n in [0, 2, 6] {
+        idle([prefix.as_slice(), &terminal[..n]].concat(), None);
+    }
+    let (p, mut w, h) = fixture(Fault::None, Gate::Quiet);
+    w.probe.as_mut().unwrap().watch.as_mut().unwrap().gate =
+        Gate::PrefixInterrupt(w.interruption_handle());
+    assert!(w.render(1, 1).is_err());
+    fatal(&p, w, h);
 }

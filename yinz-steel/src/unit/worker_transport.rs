@@ -93,7 +93,7 @@ impl Probe {
         }
         assert!(self.stages.len() < 3, "unexpected additional staged frame");
         let (phase, reply_ok) = match request {
-            Request::Call(_) => (Stage::Call, None),
+            Request::Call(_) | Request::Next(_) | Request::Poll(_) => (Stage::Call, None),
             Request::HostReply(reply) => {
                 let after_cap = self.stages.last().is_some_and(|stage| {
                     stage.phase == Stage::HostReply && stage.failure == Some(StageFailure::Cap)
@@ -266,7 +266,7 @@ fn reaped(pid: u32) {
 }
 
 fn assert_recovery(worker: &mut WorkerRuntime, pid: u32) {
-    assert_eq!(worker.eval("(+ 40 2)").unwrap().values, ["42"]);
+    assert_eq!(worker.eval("(+ 40 2)").unwrap().result.unwrap(), ["42"]);
     assert_eq!(worker.process_id(), pid);
 }
 
@@ -433,7 +433,7 @@ fn worker_host_reply_cap_rejection_sends_only_small_fallback() {
         ..Probe::default()
     });
     let result = worker.eval(CATCH_HOST_ERROR).unwrap();
-    assert_eq!(result.values, [format!("\"{FALLBACK}\"")]);
+    assert_eq!(result.result.unwrap(), [format!("\"{FALLBACK}\"")]);
     let probe = worker.probe.take().unwrap();
     let [call, primary, fallback]: [Staging; 3] = probe.stages.try_into().unwrap();
     assert_eq!(call.phase, Stage::Call);
@@ -514,7 +514,7 @@ fn eval_with_observed_wire(
     worker: &mut WorkerRuntime,
     source: &str,
     reply: (Stage, &str),
-) -> Result<EvalOutput> {
+) -> Result<Vec<String>> {
     worker.probe = Some(Probe {
         capture_wire: true,
         ..Probe::default()
@@ -535,7 +535,7 @@ fn eval_with_observed_wire(
     assert!(staged_reply.io.writes > 0);
     assert!(probe.io.writes > staged_reply.io.writes);
     assert_eq!(probe.written, [expected_call, expected_reply].concat());
-    result
+    result?.result
 }
 
 #[test]
@@ -567,11 +567,13 @@ fn worker_reads_modules_after_confinement_without_callbacks() {
             (
                 Ok(worker
                     .eval_with_source_root(source, None, file_params(entry.clone()))
+                    .unwrap()
+                    .result
                     .unwrap()),
                 json!({"entry": entry, "repository_root": null, "location": {"File": entry}}),
             )
         } else {
-            (worker.eval(source), Value::Null)
+            (worker.eval(source).unwrap().result, Value::Null)
         };
         let probe = worker.probe.take().unwrap();
         assert_eq!(probe.exchanges, 1);
@@ -588,14 +590,14 @@ fn worker_reads_modules_after_confinement_without_callbacks() {
         result
     };
     let imported = observed(r#"(require "./nested/value.ss") result"#, true).unwrap();
-    assert_eq!(imported.values.last().unwrap(), "43");
+    assert_eq!(imported.last().unwrap(), "43");
     for (source, path) in [
         ("(yinz-plugin-location)", entry.clone()),
         (RESOLVE, dir.join("constant.scm")),
     ] {
         let location = url::Url::from_file_path(path).unwrap();
         assert_eq!(
-            observed(source, false).unwrap().values,
+            observed(source, false).unwrap(),
             [json!(location.as_str()).to_string()]
         );
     }
@@ -625,9 +627,7 @@ fn worker_reads_modules_after_confinement_without_callbacks() {
         r#"{"HostReply":{"Err":"permission denied"}}"#,
     );
     assert_eq!(
-        eval_with_observed_wire(&mut worker, r#"(yinz-command "allow")"#, host_ok)
-            .unwrap()
-            .values,
+        eval_with_observed_wire(&mut worker, r#"(yinz-command "allow")"#, host_ok).unwrap(),
         ["42"]
     );
     let error =
@@ -721,7 +721,9 @@ fn worker_malformed_response_consumes_one_buffered_frame() {
     let mut worker = worker();
     let pid = worker.process_id();
     assert!(worker.transport.pending().is_empty());
-    let following = legacy_frame(r#"{"Finished":{"Ok":{"Text":"following"}}}"#);
+    let following = legacy_frame(
+        r#"{"Finished":{"result":{"Ok":{"Rld0":"following"}},"output":"","logs":""}}"#,
+    );
     worker
         .transport
         .seed(&[legacy_frame("{"), following.clone()].concat());
@@ -744,7 +746,7 @@ fn worker_malformed_response_consumes_one_buffered_frame() {
     assert_eq!(*worker.transport.pending(), following);
     assert!(matches!(
         worker.receive(deadline).unwrap(),
-        Response::Finished(Ok(Output::Text(text))) if text == "following"
+        Response::Finished(Finished { result:Arm::Ok(Output::RenderBeforeLoad(text)), .. }) if text == "following"
     ));
     assert!(worker.transport.pending().is_empty());
     let probe = worker.probe.take().unwrap();
@@ -785,7 +787,14 @@ fn worker_startup_rejects_invalid_custody_evidence() {
 fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
     let pid = runtime.process_id();
     let text = "界".repeat(3 * 1024 * 1024);
-    assert_eq!(runtime.invoke("echo", vec![json!(text)]).unwrap(), text);
+    assert_eq!(
+        runtime
+            .invoke("echo", vec![json!(text)])
+            .unwrap()
+            .result
+            .unwrap(),
+        text
+    );
     scope.mark("echo", 35);
     runtime.host = Box::new({
         let scope = scope.clone();
@@ -799,7 +808,8 @@ fn round_trip(runtime: &mut WorkerRuntime, scope: &native_scope::Scope) {
         runtime
             .eval("(utf8-length (yinz-command \"large reply\"))")
             .unwrap()
-            .values,
+            .result
+            .unwrap(),
         ["9437184"]
     );
     scope.mark("bytes9437184", 35);
@@ -1004,32 +1014,41 @@ fn worker_unix_transport_surface() {
     type HostCallback = fn(Value) -> Result<Value>;
     let _: fn(&Path, HostCallback) -> Result<Runtime> = Runtime::new;
     let _: fn(&Runtime) -> InterruptHandle = Runtime::interruption_handle;
-    let _: fn(&mut Runtime) -> Result<String> = Runtime::take_output;
-    let _: fn(&mut Runtime) -> Result<String> = Runtime::take_logs;
-    let _: fn(&mut Runtime, &str) -> Result<EvalOutput> = Runtime::eval;
-    let _: fn(&mut Runtime, &str, Option<&Path>) -> Result<EvalOutput> = Runtime::eval_with_path;
-    let _: fn(&mut Runtime, &str) -> Result<Value> = Runtime::value;
-    let _: fn(&mut Runtime, &str, Vec<Value>) -> Result<Value> = Runtime::invoke;
-    let _: fn(&mut Runtime, &str, Option<&Path>, SourceParams) -> Result<EvalOutput, EvalError> =
-        Runtime::eval_with_source_root;
-    let _: fn(&mut Runtime, crate::ServerMetadata) -> Result<()> = Runtime::set_server_metadata;
-    let _: fn(&mut Runtime, Value, bool) -> Result<LifecycleResult> = Runtime::load;
-    let _: [fn(&mut Runtime, Value) -> Result<LifecycleResult>; 4] = [
+    let _: fn(&mut Runtime, &str) -> Result<Outcome<Vec<String>>> = Runtime::eval;
+    type EvalWithPath = fn(&mut Runtime, &str, Option<&Path>) -> Result<Outcome<Vec<String>>>;
+    let _: EvalWithPath = Runtime::eval_with_path;
+    let _: fn(&mut Runtime, &str) -> Result<Outcome<Value>> = Runtime::value;
+    let _: fn(&mut Runtime, &str, Vec<Value>) -> Result<Outcome<Value>> = Runtime::invoke;
+    type RootEval = fn(
+        &mut Runtime,
+        &str,
+        Option<&Path>,
+        SourceParams,
+    ) -> Result<Outcome<Vec<String>, EvalError>>;
+    let _: RootEval = Runtime::eval_with_source_root;
+    let _: fn(&mut Runtime, crate::ServerMetadata) -> Result<Outcome<()>> =
+        Runtime::set_server_metadata;
+    let _: fn(&mut Runtime, Value, bool) -> Result<Outcome<LifecycleResult>> = Runtime::load;
+    type EventCall = fn(&mut Runtime, Value) -> Result<Outcome<LifecycleResult>>;
+    let _: [EventCall; 4] = [
         Runtime::update,
         Runtime::pipe,
         Runtime::web,
         Runtime::palette,
     ];
-    let _: fn(&mut Runtime, usize, usize) -> Result<LifecycleResult> = Runtime::render;
-    let _: [fn(&mut Runtime) -> Result<LifecycleResult>; 4] = [
+    let _: fn(&mut Runtime, usize, usize) -> Result<Outcome<LifecycleResult>> = Runtime::render;
+    let _: [fn(&mut Runtime) -> Result<Outcome<LifecycleResult>>; 4] = [
         Runtime::unload,
         Runtime::unload_status,
         Runtime::cancel,
         Runtime::tick,
     ];
-    let _: fn(&mut Runtime, Actor) -> Result<LifecycleResult> = Runtime::retire_client;
-    let _: fn(&mut Runtime, String, Result<PermissionStatus, String>) -> Result<LifecycleResult> =
-        Runtime::permission_result;
+    let _: fn(&mut Runtime, Actor) -> Result<Outcome<LifecycleResult>> = Runtime::retire_client;
+    let _: fn(
+        &mut Runtime,
+        String,
+        Result<PermissionStatus, String>,
+    ) -> Result<Outcome<LifecycleResult>> = Runtime::permission_result;
     let _: fn(Arc<crate::worker::Process>) -> InterruptTarget = InterruptTarget::Process;
     let _: fn(&crate::worker::Process) = Process::terminate;
     let _: fn(&InterruptHandle) = InterruptHandle::interrupt;

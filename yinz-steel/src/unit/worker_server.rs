@@ -9,8 +9,8 @@ use std::{
 };
 use yinz_plugin_protocol::frame::FrameCodec;
 
-const READY: &str = r#"{"Finished":{"Ok":"Ready"}}"#;
-const FALLBACK: &str = r#"{"Finished":{"Err":"result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB"}}"#;
+const READY: &str = r#"{"Finished":{"result":{"Ok":"Ready"},"output":"","logs":""}}"#;
+const FALLBACK: &str = r#"{"Finished":{"result":{"Err":"result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB"},"output":"","logs":""}}"#;
 pub(in crate::worker) const RENDER_SETUP: &str = r#"(define renders 0)
     (define (render rows columns)
       (set! renders (+ renders 1))
@@ -65,7 +65,7 @@ fn eval_result(value: &str) -> Step {
     output(
         Phase::Finished,
         &format!(
-            r#"{{"Finished":{{"Ok":{{"Eval":{{"values":[{}],"output":""}}}}}}}}"#,
+            r#"{{"Finished":{{"result":{{"Ok":{{"Eval":[{}]}}}},"output":"","logs":""}}}}"#,
             json!(value)
         ),
     )
@@ -253,9 +253,9 @@ impl FrameIo for Fixture {
     fn executed(&self, result: &Result<Output>) {
         let observed = match result {
             Ok(Output::Eval(eval)) => Execution::Eval(eval.values.clone(), eval.output.clone()),
-            Ok(
-                Output::Text(text) | Output::RenderBeforeLoad(text) | Output::RenderLoaded(text),
-            ) => Execution::Text(text.len()),
+            Ok(Output::RenderBeforeLoad(text) | Output::RenderLoaded(text)) => {
+                Execution::Text(text.len())
+            },
             Err(error) => Execution::Error(format!("{error:#}")),
             _ => return,
         };
@@ -369,7 +369,11 @@ impl Write for &Fixture {
             else {
                 panic!("expected Finished frame");
             };
-            script.finished.push(result);
+            script.finished.push(match result.result {
+                Arm::Ok(v) => Ok(v),
+                Arm::Err(e) => Err(e),
+                _ => panic!("unexpected result"),
+            });
         }
         Ok(())
     }
@@ -423,7 +427,7 @@ fn ready_write_and_call_read_preserve_original_frame_errors() {
             ready(),
             Step::Input {
                 phase: Phase::Call,
-                bytes: Cursor::new(legacy_frame(r#"{"Call":"Logs"}"#)),
+                bytes: Cursor::new(legacy_frame(r#"{"Call":"Tick"}"#)),
                 fault: Some(fault),
             },
             eval("42"),
@@ -450,7 +454,7 @@ fn ready_write_and_call_read_preserve_original_frame_errors() {
     );
     assert_unread_call(&fixture.lock());
 
-    let fixture = Fixture::new([ready(), call(r#"{"Call":"Logs"}"#)]);
+    let fixture = Fixture::new([ready(), call(r#"{"Call":"Tick"}"#)]);
     fixture.lock().reserve_fault = Some(Phase::Call);
     assert_reserve(&fixture.run(), Phase::Call);
     let script = fixture.lock();
@@ -626,7 +630,7 @@ fn unexpected_reply(reply: &str, diagnostic: &str) {
 
 #[test]
 fn host_callback_rejects_unexpected_reply_and_keeps_worker_loop() {
-    unexpected_reply(r#"{"Call":"Logs"}"#, "expected Steel host reply");
+    unexpected_reply(r#"{"Call":"Tick"}"#, "expected Steel host reply");
 }
 
 #[test]
@@ -770,7 +774,7 @@ fn finished_stream_fault(fault: StreamFault) {
         eval("42"),
         output_fault(
             Phase::Finished,
-            r#"{"Finished":{"Ok":{"Eval":{"values":["42"],"output":""}}}}"#,
+            r#"{"Finished":{"result":{"Ok":{"Eval":["42"]}},"output":"","logs":""}}"#,
             fault,
         ),
         eval("99"),
@@ -808,7 +812,7 @@ fn finished_reservation_failure_exits_worker_loop_without_writing() {
             "root":{"entry":"bad.txt","repository_root":null,"location":{"File":"bad.txt"}}}}})
             .to_string(),
         );
-        let error = r#"{"Finished":{"Err":{"setup":"module path needs an explicit .scm, .ss or .sld extension","causes":[]}}}"#;
+        let error = r#"{"Finished":{"result":{"Err":{"setup":"module path needs an explicit .scm, .ss or .sld extension","causes":[]}},"output":"","logs":""}}"#;
         let phase = if capped {
             Phase::Fallback
         } else {
@@ -854,7 +858,7 @@ fn finished_fallback_failures_exit_worker_loop() {
             eval(RENDER_SETUP),
             output(
                 Phase::Finished,
-                r#"{"Finished":{"Ok":{"Eval":{"values":[],"output":""}}}}"#,
+                r#"{"Finished":{"result":{"Ok":{"Eval":[]}},"output":"","logs":""}}"#,
             ),
             call(r#"{"Call":{"Render":[24,80]}}"#),
         ];
@@ -907,5 +911,160 @@ fn finished_fallback_failures_exit_worker_loop() {
             fault == Some(StreamFault::Flush)
         );
         assert_unread_call(&script);
+    }
+}
+
+#[test]
+fn invalid_continuations_and_failed_drains() {
+    for payload in [r#"{"Next":"Unload"}"#, r#"{"Poll":"Tick"}"#] {
+        let fixture = Fixture::new([output(Phase::Ready, READY), call(payload)]);
+        assert_eq!(fixture.run().to_string(), "unexpected Steel host reply");
+    }
+    let fixture = Fixture::new([
+        output(Phase::Ready, READY),
+        eval("42"),
+        eval_result("42"),
+        call(r#"{"Poll":{"Invoke":["other",[]]}}"#),
+    ]);
+    assert_eq!(fixture.run().to_string(), "unexpected Steel host reply");
+
+    for primary in [true, false] {
+        for logs in [true, false] {
+            let runtime = Runtime::new(Ok).unwrap();
+            let (broken, mut good) = if logs {
+                (&runtime.logs, runtime.output.clone())
+            } else {
+                (&runtime.output, runtime.logs.clone())
+            };
+            good.write_all(b"kept").unwrap();
+            let _ = std::panic::catch_unwind(|| {
+                let _guard = broken.0.lock().unwrap();
+                panic!("poison fixture");
+            });
+            let result = if primary {
+                Err(FinishedError::Message("guest".into()))
+            } else {
+                Ok(Output::Unit)
+            };
+            let (Arm::Err(FinishedError::Message(error)), display, Logs::Plain(diagnostic)) =
+                capture(&runtime, result)
+            else {
+                panic!("expected drain error")
+            };
+            if primary {
+                assert_eq!(error, "guest");
+            } else {
+                assert!(error.contains("lock poisoned"));
+            }
+            assert_eq!(if logs { display } else { diagnostic }, "kept");
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::worker) struct Pair {
+    pub frames: Mutex<Vec<Vec<u8>>>,
+    pub flushes: Mutex<usize>,
+    stages: Mutex<usize>,
+    fail_stage: usize,
+    fault: Option<StreamFault>,
+}
+
+impl FrameIo for Pair {
+    fn input(&self) -> impl Read + '_ {
+        io::empty()
+    }
+    fn output(&self) -> impl Write + '_ {
+        self
+    }
+    fn staging(&self, _: Phase, _: &Response) {
+        *self.stages.lock().unwrap() += 1;
+    }
+    fn reserve(&self, _: Phase, bytes: &mut Vec<u8>, size: usize) -> Result<(), TryReserveError> {
+        if *self.stages.lock().unwrap() == self.fail_stage {
+            return Err(capacity_overflow());
+        }
+        bytes.try_reserve_exact(size)
+    }
+}
+impl Write for &Pair {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut frames = self.frames.lock().unwrap();
+        if self.fault == Some(StreamFault::Write) && !frames.is_empty() {
+            return Err(StreamFault::Write.error());
+        }
+        frames.push(bytes.to_vec());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        *self.flushes.lock().unwrap() += 1;
+        if self.fault == Some(StreamFault::Flush) {
+            return Err(StreamFault::Flush.error());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pair_stages_before_output_and_never_retries() {
+    for (fail_stage, fault) in [
+        (1, None),
+        (2, None),
+        (0, Some(StreamFault::Write)),
+        (0, Some(StreamFault::Flush)),
+        (0, None),
+    ] {
+        let io = Pair {
+            fail_stage,
+            fault,
+            ..Default::default()
+        };
+        let result = send_result(
+            &io,
+            Arm::Err(FinishedError::Message("error".into())),
+            "display".into(),
+            Logs::Plain("log".into()),
+            protocol::Layout {
+                legacy: 0,
+                encoding: Encoding::Prefix,
+                compact_output: false,
+                len: 0,
+                escaped_output: 7,
+            },
+        );
+        let frames = io.frames.lock().unwrap();
+        let flushes = *io.flushes.lock().unwrap();
+        if fail_stage != 0 {
+            assert_reserve(&result.unwrap_err(), Phase::Finished);
+            assert!(frames.is_empty());
+            assert_eq!(flushes, 0);
+        } else {
+            assert_eq!(frames[0], legacy_frame(r#"{"Prefix":{"Err":"error"}}"#));
+            if fault == Some(StreamFault::Write) {
+                assert_eq!(frames.len(), 1);
+                assert_eq!(flushes, 0);
+            } else {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(
+                    frames[1],
+                    legacy_frame(
+                        r#"{"Finished":{"result":"Prefixed","output":"display","logs":"log"}}"#
+                    )
+                );
+                assert_eq!(flushes, 1);
+            }
+            if let Some(fault) = fault {
+                fault.assert_cause(
+                    &result.unwrap_err(),
+                    if fault == StreamFault::Write {
+                        "write Steel worker response"
+                    } else {
+                        "flush Steel worker response"
+                    },
+                );
+            } else {
+                result.unwrap();
+            }
+        }
     }
 }

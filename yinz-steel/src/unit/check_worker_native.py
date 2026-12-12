@@ -1,5 +1,8 @@
 """Read-only preflight before xtask can regenerate either IPC contract."""
 import argparse
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -20,11 +23,66 @@ def check(directory, include):
     print(f"{len(schemas)} schemas current against {output}")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--freshness-only", required=True, action="store_true")
-    parser.parse_args()
+def validate(command):
+    if command[:4] != ["cargo", "--locked", "--offline", "x"] or command[5:8] != [
+        "--", "--locked", "--offline"
+    ]:
+        raise SystemExit("expected locked offline cargo x invocation")
+    if command[4:] == ["build", "--", "--locked", "--offline"]:
+        return
+    args = command[8:]
+    if command[4] == "integration-test":
+        if args[:2] != ["--test", "plugin_testing"]:
+            raise SystemExit("expected plugin_testing")
+        args = args[2:]
+    elif command[4] == "test":
+        targets = {
+            "xtask": ["--bin", "xtask"],
+            "yinz": ["--test", "portable_cli"],
+            "yinz-steel": ["--lib"],
+            "yinz-plugin-host": ["--lib"],
+        }
+        if len(args) < 2 or args[0] != "-p" or args[1] not in targets:
+            raise SystemExit("expected focused package")
+        target = targets[args[1]]
+        if args[2:2+len(target)] != target:
+            raise SystemExit("expected focused target")
+        args = args[2+len(target):]
+    else:
+        raise SystemExit("unsupported xtask command")
+    if len(args) < 12 or args[0] != "-E" or "test(" not in args[1] or args[1].startswith("-"):
+        raise SystemExit("expected focused test filter")
+    if (args[2:7] != ["--user-config-file", "none", "--run-ignored", "default", "-j"]
+            or args[7] not in ("1", "4", "16")
+            or args[8:12] != ["--no-tests", "fail", "--retries", "0"]
+            or args[12:] not in ([], [
+                "--success-output", "immediate", "--status-level", "pass",
+                "--final-status-level", "none", "--color", "never", "--show-progress", "none"
+            ])):
+        raise SystemExit("unexpected nextest options")
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--freshness-only", action="store_true")
+    mode.add_argument("--exec-xtask", action="store_true")
+    command = argv[1:] if parser.parse_args(argv[:1]).exec_xtask else None
+    if command is None and len(argv) != 1:
+        parser.error("unexpected arguments")
+    if command is not None:
+        validate(command)
+        subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
+                       check=True, stdout=subprocess.DEVNULL)
     check("yinz-ipc/src/client_server_contract",
           "yinz-ipc/assets/prost_ipc/generated_client_server_api.rs")
     check("yinz-ipc/src/nested_session_contract",
           "yinz-host-protocol/assets/prost_nested_session/generated_nested_session_api.rs")
+    if command is not None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execvp(command[0], command)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

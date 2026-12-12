@@ -308,8 +308,8 @@ pub(in crate::worker) fn assert_legacy_wire() {
             Request::Call(Render(24, 80)),
         ),
         (r#"{"Call":"Unload"}"#, Request::Call(Unload)),
-        (r#"{"Call":"Output"}"#, Request::Call(Output)),
-        (r#"{"Call":"Logs"}"#, Request::Call(Logs)),
+        (r#"{"Next":{"Render":[1,1]}}"#, Request::Next(Render(1, 1))),
+        (r#"{"Poll":"Tick"}"#, Request::Poll(Tick)),
         (
             r#"{"HostReply":{"Ok":{"value":42}}}"#,
             Request::HostReply(Ok(json!({"value": 42}))),
@@ -336,64 +336,72 @@ pub(in crate::worker) fn assert_legacy_wire() {
 
     use super::Output;
     let text = "a".repeat(256);
-    let long_payload = format!(r#"{{"Finished":{{"Ok":{{"Text":"{text}"}}}}}}"#);
+    let long_payload = format!(
+        r#"{{"Finished":{{"result":{{"Ok":{{"Rld0":"{text}"}}}},"output":"","logs":""}}}}"#
+    );
     let responses = [
         (
             r#"{"HostCall":{"value":42}}"#,
             Response::HostCall(json!({"value": 42})),
         ),
         (
-            r#"{"Finished":{"Err":{"setup":"resolve root","causes":["open","missing"]}}}"#,
-            Response::Finished(Err(FinishedError::setup(
+            r#"{"Finished":{"result":{"Err":{"setup":"resolve root","causes":["open","missing"]}},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Err(FinishedError::setup(
                 anyhow::anyhow!("missing")
                     .context("open")
                     .context("resolve root"),
-            ))),
+            )))),
         ),
         (
-            r#"{"Finished":{"Ok":"Ready"}}"#,
-            Response::Finished(Ok(Output::Ready)),
+            r#"{"Finished":{"result":{"Ok":"Ready"},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Ok(Output::Ready))),
         ),
         (
-            r#"{"Finished":{"Ok":"Unit"}}"#,
-            Response::Finished(Ok(Output::Unit)),
+            r#"{"Finished":{"result":{"Ok":"Unit"},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Ok(Output::Unit))),
         ),
         (
-            r#"{"Finished":{"Ok":{"Eval":{"values":["42"],"output":""}}}}"#,
-            Response::Finished(Ok(Output::Eval(EvalOutput {
+            r#"{"Finished":{"result":{"Ok":{"Eval":["42"]}},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Ok(Output::Eval(EvalOutput {
                 values: vec!["42".into()],
                 output: String::new(),
-            }))),
+            })))),
         ),
         (
-            r#"{"Finished":{"Ok":{"Value":{"a":1}}}}"#,
-            Response::Finished(Ok(Output::Value(json!({"a": 1})))),
+            r#"{"Finished":{"result":{"Ok":{"Value":{"a":1}}},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Ok(Output::Value(json!({"a": 1}))))),
         ),
         (
-            r#"{"Finished":{"Ok":{"Lifecycle":{"render_requested":true,"loaded":false}}}}"#,
-            Response::Finished(Ok(Output::Lifecycle(LifecycleResult {
-                render_requested: true,
-                ..Default::default()
-            }))),
+            r#"{"Finished":{"result":{"Ok":{"Lifecycle":{"render_requested":true,"loaded":false}}},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Ok(Output::Lifecycle(
+                LifecycleResult {
+                    render_requested: true,
+                    ..Default::default()
+                },
+            )))),
         ),
         (
-            r#"{"Finished":{"Ok":{"Lifecycle":{"render_requested":false,"loaded":true,"unloaded":true}}}}"#,
-            Response::Finished(Ok(Output::Lifecycle(LifecycleResult {
-                loaded: true,
-                unloaded: Some(true),
-                ..Default::default()
-            }))),
+            r#"{"Finished":{"result":{"Ok":{"Lifecycle":{"render_requested":false,"loaded":true,"unloaded":true}}},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Ok(Output::Lifecycle(
+                LifecycleResult {
+                    loaded: true,
+                    unloaded: Some(true),
+                    ..Default::default()
+                },
+            )))),
         ),
         (
-            r#"{"Finished":{"Err":"operation failed"}}"#,
-            Response::Finished(Err(FinishedError::Message("operation failed".into()))),
+            r#"{"Finished":{"result":{"Err":"operation failed"},"output":"","logs":""}}"#,
+            Response::Finished(Finished::empty(Arm::Err(FinishedError::Message(
+                "operation failed".into(),
+            )))),
         ),
         (
             long_payload.as_str(),
-            Response::Finished(Ok(Output::Text(text))),
+            Response::Finished(Finished::empty(Arm::Ok(Output::RenderBeforeLoad(text)))),
         ),
     ];
-    assert_eq!(&legacy_frame(&long_payload)[..4], &[0, 0, 0x01, 0x1f]);
+    assert_eq!(&legacy_frame(&long_payload)[..4], &[0, 0, 0x01, 0x40]);
     for (payload, value) in responses {
         let probe = Probe::default();
         let frame = legacy_frame(payload);
@@ -443,7 +451,7 @@ pub(in crate::worker) fn assert_legacy_wire() {
     assert_eq!(legacy.len(), 31);
     assert_eq!(
         STEEL_CODEC
-            .encode_json(&Response::Finished(Ok(Output::Text(String::new()))))
+            .encode_json(&json!({"Finished":{"Ok":{"Text":""}}}))
             .unwrap(),
         legacy_frame(legacy)
     );
@@ -458,12 +466,22 @@ pub(in crate::worker) fn assert_legacy_wire() {
                 frame: Some(text.into()),
                 ..Default::default()
             };
-            let response = Response::Finished(Ok(Output::render(result()).unwrap()));
-            let frame = STEEL_CODEC.encode_json(&response).unwrap();
+            let rendered = Output::render(result()).unwrap();
             if text.is_empty() {
-                assert_eq!(frame, legacy_frame(empty));
+                assert_eq!(
+                    STEEL_CODEC
+                        .encode_json(&json!({"Finished":{"Ok":&rendered}}))
+                        .unwrap(),
+                    legacy_frame(empty)
+                );
             }
-            let Response::Finished(Ok(output)) = Probe::input(frame).read().unwrap() else {
+            let response = Response::Finished(Finished::empty(Arm::Ok(rendered)));
+            let frame = STEEL_CODEC.encode_json(&response).unwrap();
+            let Response::Finished(Finished {
+                result: Arm::Ok(output),
+                ..
+            }) = Probe::input(frame).read().unwrap()
+            else {
                 panic!("missing render")
             };
             assert_eq!(output.into_render().unwrap(), result());
@@ -483,7 +501,7 @@ pub(in crate::worker) fn assert_legacy_wire() {
     assert!(Output::RenderLoaded(String::new())
         .into_lifecycle(false)
         .is_err());
-    assert!(Output::Text(String::new()).into_render().is_err());
+    assert!(Output::Unit.into_render().is_err());
     assert!(Output::render(LifecycleResult {
         render_requested: true,
         frame: Some(String::new()),
@@ -491,18 +509,18 @@ pub(in crate::worker) fn assert_legacy_wire() {
     })
     .is_err());
 
-    let good = legacy_frame(r#"{"Call":"Logs"}"#);
+    let good = legacy_frame(r#"{"Poll":"Tick"}"#);
     let probe = Probe::input([&[0; 4][..], &good].concat());
     let error = probe.read::<Request>().err().unwrap();
     assert_eq!(error.to_string(), "decode Steel worker frame");
     assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_eof());
     assert_eq!(*probe.reads.lock().unwrap(), [4]);
     assert!(probe.reservations.lock().unwrap().is_empty());
-    assert!(matches!(probe.read().unwrap(), Request::Call(Logs)));
+    assert!(matches!(probe.read().unwrap(), Request::Poll(Tick)));
 
     let probe = Probe::input([legacy_frame("{"), good.clone()].concat());
     assert!(probe.read::<Request>().is_err());
-    assert!(matches!(probe.read().unwrap(), Request::Call(Logs)));
+    assert!(matches!(probe.read().unwrap(), Request::Poll(Tick)));
     for (bytes, context) in [
         (&good[..3], "read Steel worker frame length"),
         (&good[..good.len() - 1], "read Steel worker frame"),
@@ -653,4 +671,100 @@ fn blocking_flush_preserves_context_and_io_cause() {
     StreamFault::Flush.assert_cause(&probe.write(&42).unwrap_err(), "flush Steel worker frame");
     assert_eq!(*probe.output.lock().unwrap(), legacy_frame("42"));
     assert_eq!(*probe.flushes.lock().unwrap(), 1);
+}
+
+#[test]
+fn rejects_obsolete_pulls_and_incomplete_captures() {
+    for old in [r#"{"Call":"Logs"}"#, r#"{"Call":"Output"}"#] {
+        assert!(serde_json::from_str::<Request>(old).is_err());
+    }
+    for malformed in [
+        r#"{"Finished":[{"Err":"oops"},"",""]}"#,
+        r#"{"Finished":{"result":{"Err":"oops"},"output":["YQ=="],"logs":""}}"#,
+        r#"{"Finished":{"Err":"oops"}}"#,
+        r#"{"Finished":{"result":{"Err":"oops"},"logs":""}}"#,
+        r#"{"Finished":{"result":{"Err":"oops"},"output":""}}"#,
+        r#"{"Finished":{"result":{"Err":"oops"},"output":"","logs":"","extra":0}}"#,
+        r#"{"Finished":{"result":{"Err":"oops"},"output":"","logs":"","logs":""}}"#,
+        r#"{"Finished":{"result":"Prefixed","output":{"$yinz-bytes":"","$yinz-bytes":""},"logs":""}}"#,
+        r#"{"Prefix":{"Prefix":{"Err":"oops"}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Response>(malformed).is_err(),
+            "{malformed}"
+        );
+    }
+    for data in ["??", "/w==", "YQ="] {
+        assert!(Marker { data: data.into() }.decode(10).is_err());
+    }
+    assert!(Marker::new("界".into()).unwrap().decode(2).is_err());
+    assert!(Arm::EvalLimit.validate(ResultKind::Render, false).is_err());
+    assert!(Arm::EvalLimit.validate(ResultKind::Eval, true).is_err());
+    assert!(Arm::Ok(Output::RenderBeforeLoad(String::new()))
+        .validate(ResultKind::Value, true)
+        .is_err());
+    assert!(Arm::Ok(Output::Lifecycle(LifecycleResult::default()))
+        .validate(ResultKind::Render, false)
+        .is_err());
+}
+
+#[test]
+fn canonical_costs_match_the_wire() {
+    let mixed = "界\n\\\"\r\u{8}\u{c}\t\0\u{1f}suffix";
+    assert_eq!(
+        escaped(mixed),
+        serde_json::to_string(mixed).unwrap().len() - 2
+    );
+    assert_eq!(escaped(&mixed[..3]) + escaped(&mixed[3..]), escaped(mixed));
+    for text in ["", "a", "abc", mixed] {
+        assert_eq!(
+            marker_len(text.len()),
+            serde_json::to_vec(&Marker::new(text.into()).unwrap())
+                .unwrap()
+                .len()
+        );
+    }
+    let result = Arm::Ok(Output::RenderBeforeLoad(mixed.into()));
+    let logs = Logs::Plain(mixed.into());
+    let measured = layout(&result, 0, mixed, &logs).unwrap();
+    let response = Response::Finished(Finished {
+        result,
+        output: Field::Plain(mixed.into()),
+        logs,
+    });
+    assert_eq!(serde_json::to_vec(&response).unwrap().len(), measured.len);
+    assert_eq!(r#"{"Prefix":{"Ok":{"Text":""}}}"#.len(), 29);
+    let result = Arm::Ok(Output::Eval(EvalOutput {
+        values: vec!["42".into()],
+        output: String::new(),
+    }));
+    let logs = Logs::Plain(String::new());
+    assert_eq!(
+        layout(&result, MAX_FRAME - 58 - 6, "\0", &logs)
+            .unwrap()
+            .encoding,
+        Encoding::Plain
+    );
+    assert_eq!(
+        layout(&result, MAX_FRAME - 58 - 5, "\0", &logs)
+            .unwrap()
+            .encoding,
+        Encoding::Limit
+    );
+    let opaque = json!({"$yinz-bytes":"AA==","nested":[{"CompactValueString":"xyz"}]});
+    let wire = serde_json::to_vec(&Arm::Ok(Output::Value(opaque.clone()))).unwrap();
+    assert!(
+        matches!(serde_json::from_slice::<Arm>(&wire).unwrap(),Arm::Ok(Output::Value(v)) if v==opaque)
+    );
+}
+
+#[test]
+fn result_selection_preserves_both_inclusive_bounds() {
+    assert_eq!(encoding(MAX_FRAME, MAX_FRAME, false), Encoding::Plain);
+    assert_eq!(encoding(MAX_FRAME, MAX_FRAME, true), Encoding::Compact);
+    assert_eq!(encoding(MAX_FRAME, MAX_FRAME + 1, false), Encoding::Prefix);
+    assert_eq!(
+        encoding(MAX_FRAME + 1, MAX_FRAME - 1, true),
+        Encoding::Limit
+    );
 }

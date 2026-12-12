@@ -1771,3 +1771,93 @@ fn attached_client_capture_retains_early_exit_output() {
 
 #[path = "terminal_startup_size.rs"]
 mod terminal_startup_size;
+
+#[test]
+fn repl_oversized_reply_keeps_session() {
+    let session = Session::with_setup(|dir| {
+        let config = dir.join("config.kdl");
+        let contents = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            config,
+            contents.replace("detachable_panes false", "detachable_panes true"),
+        )
+        .unwrap();
+    });
+    let reply = session.run(&["repl","--eval",r#"(begin (display "kept")
+        (%async-enqueue %async-client #f (lambda () (display (make-string 16777216 (integer->char 0))))) 42)"#],None);
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    assert_eq!(reply.stdout, b"kept42\n");
+    let reply = session.run(
+        &["repl"],
+        Some(
+            r#"(begin
+        (%async-enqueue %async-client #f (lambda () (display "poll-ok") (error "poll-failed")))
+        (display (make-string 16777216 (integer->char 0))) 42)"#,
+        ),
+    );
+    assert!(!reply.status.success());
+    assert_eq!(reply.stdout, b"poll-ok");
+    assert!(String::from_utf8_lossy(&reply.stderr).contains("poll-failed"));
+
+    let reference = session.0.path().join("repl.ref");
+    let pane = session.run(
+        &[
+            "action",
+            "new-pane",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf %s "$YINZ_PANE_REF" > "$1"; exec "$2" repl"#,
+            "repl",
+            reference.to_str().unwrap(),
+            env!("CARGO_BIN_EXE_yinz"),
+        ],
+        None,
+    );
+    assert!(
+        pane.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pane.stderr)
+    );
+    let pane = std::str::from_utf8(&pane.stdout).unwrap().trim();
+    let wait = |text: &str| {
+        // pane-wait matches physical rows. Check the complete diagnostic
+        // across soft wraps after observing its final words.
+        let observed =
+            success(session.run(&["action", "pane-wait", pane, "--contains", text], None));
+        observed["viewport"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect::<String>()
+    };
+    wait("Connected to Yinz session portable-test.");
+    let reference = std::fs::read_to_string(reference).unwrap();
+    assert!(!reference.is_empty());
+    let send = |input: &str| {
+        let result = command(session.0.path())
+            .env("YINZ_PANE_REF", &reference)
+            .args(["action", "write-chars", "--pane-id", pane, input])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    send("(define runs 0)\n(begin (set! runs (+ runs 1)) (display (make-string 16777216 (integer->char 0))) 42)\n");
+    assert!(wait("96 MiB").contains("result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB"));
+    send("(display \"recovered=\") (+ 100 runs)\n");
+    wait("recovered=101");
+    send("(begin (set! runs (+ runs 1)) (display (make-string 6291456 (integer->char 0))) (%async-enqueue %async-client #f (lambda () (display (make-string 6291456 (integer->char 0))))) 42)\n");
+    assert!(wait("IPC limit").contains("REPL reply exceeds the 64 MiB IPC limit"));
+    send("(display \"recovered=\") (+ 100 runs)\n");
+    wait("recovered=102");
+    send(":quit\n");
+}

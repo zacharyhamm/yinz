@@ -200,7 +200,10 @@ pub(super) fn peer(
         peer.park();
     }
     STEEL_CODEC
-        .write_json(&mut wire, &Response::Finished(Ok(Output::Ready)))
+        .write_json(
+            &mut wire,
+            &Response::Finished(Finished::empty(Arm::Ok(Output::Ready))),
+        )
         .unwrap();
     peer.signal(GATED, 1);
     let mut stderr = io::stderr().lock();
@@ -215,14 +218,16 @@ pub(super) fn peer(
     }
     assert!(matches!(
         STEEL_CODEC.read_json(&mut io::stdin().lock()).unwrap(),
-        Request::Call(Operation::Output)
+        Request::Call(Operation::Render(1, 1))
     ));
     if case.status() {
         stderr.write_all(FIRST).unwrap();
         STEEL_CODEC
             .write_json(
                 &mut wire,
-                &Response::Finished(Ok(Output::Text("healthy".into()))),
+                &Response::Finished(Finished::empty(Arm::Ok(Output::RenderBeforeLoad(
+                    "healthy".into(),
+                )))),
             )
             .unwrap();
         peer.wait(READ);
@@ -650,7 +655,7 @@ fn callback(case: Case) {
     assert_eq!(probe.body_appends, 0);
     verify(&mut runtime, Cause::Terminate, None);
     assert_eq!(runtime.transport.pipes().2.read(&mut [0; 1]).unwrap(), 0);
-    for result in [runtime.take_output(), runtime.take_logs()] {
+    for result in [runtime.render(1, 1), runtime.render(2, 2)] {
         assert_eq!(result.unwrap_err().to_string(), expected);
     }
 }
@@ -707,7 +712,10 @@ fn publication_pressure_preserves_cause() {
 fn late(case: Case) {
     let mut runtime = start(case);
     let pid = runtime.process_id();
-    assert_eq!(runtime.take_output().unwrap(), "healthy");
+    assert_eq!(
+        runtime.render(1, 1).unwrap().result.unwrap().frame.unwrap(),
+        "healthy"
+    );
     assert_eq!(runtime.process_id(), pid);
     observation(&runtime).live();
     assert_eq!(runtime.diagnostics.ordinary(), FIRST);
@@ -717,11 +725,11 @@ fn late(case: Case) {
     let expired = case == Case::Expired;
     let error = if expired {
         runtime
-            .call_before(Operation::Output, Instant::now())
+            .call_before(Operation::Render(1, 1), Instant::now())
             .err()
             .unwrap()
     } else {
-        runtime.take_output().unwrap_err()
+        runtime.render(1, 1).unwrap_err()
     };
     let observed = observation(&runtime);
     assert!(observed.released && !observed.eof);
@@ -773,7 +781,7 @@ fn late_terminal_after_empty_drain() {
 
 fn eof(case: Case) {
     let mut runtime = start(case);
-    let error = runtime.take_output().unwrap_err();
+    let error = runtime.render(1, 1).unwrap_err();
     let observed = observation(&runtime);
     assert!(observed.eof);
     assert_eq!(observed.live.len(), case.padding());
@@ -820,7 +828,7 @@ fn diagnostic_failure_and_deadline_order() {
     late(Case::Expired);
     eof(Case::EofFault);
     let mut runtime = start(Case::LiveFault);
-    let error = runtime.take_output().unwrap_err();
+    let error = runtime.render(1, 1).unwrap_err();
     StreamFault::Body.assert_cause(&error, "read Steel worker diagnostics");
     verify(&mut runtime, Cause::Terminate, None);
 
@@ -830,7 +838,7 @@ fn diagnostic_failure_and_deadline_order() {
     observed.expect(QUEUED, 2);
     assert_eq!(available(runtime.transport.pipes().2), MARKER.len());
     let error = runtime
-        .call_before(Operation::Output, Instant::now())
+        .call_before(Operation::Render(1, 1), Instant::now())
         .err()
         .unwrap();
     assert_eq!(error.to_string(), cause("HostCall", "first", ""));

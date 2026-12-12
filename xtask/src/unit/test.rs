@@ -136,6 +136,32 @@ fn steel_native_unit_reservations_cover_exact_roster() {
     assert_eq!(other["priority"].as_integer(), Some(100));
     let filter = other["filter"].as_str().unwrap();
     assert!(filter.contains("package(yinz-plugin-protocol) & test(/^(legacy_wire_tests|encode_tests|event_tests|reply_tests)::large_/)"));
+    for case in [
+        "(package(=yinz-steel) & test(=worker::tests::worker_capture_limits_and_recovery))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_callback_port_budgets_and_recovery))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_render_and_log_fit_together))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_render_error_at_frame_limit_keeps_captures))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_render_error_over_frame_limit_keeps_fallback))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_render_direct_text_at_frame_limit_and_one_over))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_render_text_at_frame_limit_and_one_over))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_module_values_and_captures_fit_together))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_invoke_value_and_captures_fit_together))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_callback_error_and_captures_fit_together))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_result_prefix_preserves_owned_outcome))",
+        "(package(=yinz-steel) & test(=worker::tests::worker_nested_invoke_preserves_captures))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::large_module_initialization_keeps_generation))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_load_preserves_shared_display_budget))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_update_preserves_output_limit))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_load_preserves_grouped_output_limit))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::steel_output_limit_stops_batch))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::connected_repl_combined_overflow_recovers))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::connected_repl_preserves_legacy_replies))",
+        "(package(=yinz-plugin-host) & test(=yinz_exports::plugin_log_tests::connected_repl_preserves_shared_log_budget))",
+        "(package(=yinz-plugin-host) & test(=steel::tests::repl_reply_at_ipc_limit_and_one_over))",
+        "(package(=yinz) & test(=repl_oversized_reply_keeps_session))",
+    ] {
+        assert!(filter.contains(case), "missing full-pool rule for {case}");
+    }
     for name in [
         "steel_command_helper_receives_eight_mib_in_each_output_stream",
         "steel_data_blobs_preserve_eight_mib_through_apply_fetch_and_watch",

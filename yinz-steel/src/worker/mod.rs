@@ -8,6 +8,8 @@ mod server;
 pub use client::EvalError;
 pub(crate) use client::Process;
 pub use client::WorkerRuntime;
+pub use client::{Group, LogBuffer, Outcome};
+pub use protocol::check_output;
 pub use protocol::{Actor, LifecycleResult, SourceParams};
 #[doc(hidden)]
 pub use server::confine_process;

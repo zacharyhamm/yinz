@@ -1715,7 +1715,10 @@ fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
                     } else {
                         "worker-label"
                     };
-                    ("evaluated", Some(runtime.value(key).unwrap()))
+                    (
+                        "evaluated",
+                        Some(runtime.value(key).unwrap().result.unwrap()),
+                    )
                 },
                 Phase::Released => ("released", None),
             };
