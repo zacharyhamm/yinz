@@ -195,7 +195,9 @@ pub(super) fn peer(
         let events = Arc::new(Mutex::new(Vec::new()));
         let error = server::run_fixture(CallbackIo {
             peer: peer.clone(),
-            wire,
+            // Keep the original writer open through RETURNED and park so
+            // dropping CallbackIo cannot race the live stderr drain with EOF.
+            wire: wire.try_clone().unwrap(),
             events: events.clone(),
             flags: Mutex::new(None),
         })
@@ -524,6 +526,7 @@ impl Observation {
     pub(in crate::worker::client) fn read(
         &mut self,
         site: Drain,
+        output: &mut ChildStdout,
         errors: &mut ChildStderr,
         buf: &mut [u8],
         ordinary: &[u8],
@@ -569,6 +572,12 @@ impl Observation {
                                 self.expect(IN_LOOP, 2);
                             } else {
                                 self.expect(RETURNED, 2);
+                                // The live drain must see a silent, still-open stdout
+                                // even if the peer finished before our next read.
+                                assert_eq!(
+                                    output.read_exact(&mut [0]).unwrap_err().kind(),
+                                    io::ErrorKind::WouldBlock
+                                );
                             }
                             self.released = true;
                         }

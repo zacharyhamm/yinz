@@ -581,7 +581,13 @@ impl WorkerRuntime {
                     probe.io.stderr_reads += 1;
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if let Some(witness) = &mut probe.diagnostic {
-                        return witness.read(site, &mut self.errors, buffer, _ordinary);
+                        return witness.read(
+                            site,
+                            &mut self.output,
+                            &mut self.errors,
+                            buffer,
+                            _ordinary,
+                        );
                     }
                 }
                 self.errors.read(buffer)
