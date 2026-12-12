@@ -1049,6 +1049,60 @@ const WORKER_LIMIT:&str="result exceeds worker transport limit: serialize Steel 
 const IPC_LIMIT: &str = "REPL reply exceeds the 64 MiB IPC limit";
 
 #[test]
+fn connected_repl_keeps_eval_after_unsent_poll() {
+    use yinz_plugin_protocol::frame::FrameError;
+
+    fn reserve_error() -> anyhow::Error {
+        let cause = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        anyhow::Error::new(FrameError::EncodeReserve(cause)).context("serialize Steel worker frame")
+    }
+
+    let mut host = Host::start("(define runs 0)", true);
+    let generation = host.plugin.generation();
+    for (last, values, runs) in [
+        ("42", json!(["42"]), "1"),
+        (r#"(error "eval failed")"#, json!([]), "2"),
+    ] {
+        // The transport test injects the reservation fault in the codec. Here
+        // reproduce its outer error without sending Poll to the live worker.
+        host.plugin.next_repl_poll = Some(|_| Err(reserve_error()));
+        let reply = host.eval(&format!(
+            r#"(begin (set! runs (+ runs 1)) (display "kept") (yinz-log "diagnostic") {last})"#
+        ));
+        assert_eq!(
+            reply,
+            json!({"values":values, "output":"kept", "error":format!("{:#}", reserve_error())})
+        );
+        assert_eq!(host.logs(), ["diagnostic"]);
+        host.quiet("runs", runs);
+        assert_eq!(host.plugin.generation(), generation);
+    }
+}
+
+#[test]
+fn connected_repl_propagates_worker_loss_before_poll() {
+    let mut host = Host::start("", true);
+    host.plugin.next_repl_poll = Some(|worker| {
+        worker.interruption_handle().interrupt();
+        let result = worker.repl_poll();
+        assert!(worker.failed());
+        result
+    });
+    let message = PipeMessage::new(
+        PipeSource::Cli("repl-check".into()),
+        "__yinz_repl_eval",
+        &Some(r#"(begin (yinz-log "before loss") 42)"#.into()),
+        &None,
+        true,
+    );
+    assert!(host.plugin.pipe(&message).is_err());
+    assert!(host.server.is_empty());
+    let pending = &host.plugin.env().input_pipes_to_unblock;
+    assert!(pending.lock().unwrap().is_empty());
+    assert_eq!(host.logs(), ["before loss"]);
+}
+
+#[test]
 fn connected_repl_combined_overflow_recovers() {
     let mut host = Host::start("(define runs 0)", true);
     for (i, failure) in ["42", r#"(error "eval failed")"#].into_iter().enumerate() {

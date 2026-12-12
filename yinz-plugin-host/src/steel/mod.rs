@@ -90,6 +90,9 @@ impl Drop for EnvScope<'_> {
 #[cfg(test)]
 pub(crate) use tests::source_observation;
 
+#[cfg(test)]
+type ReplPoll = fn(&mut Group<'_>) -> Result<Outcome<LifecycleResult>>;
+
 pub struct SteelPlugin {
     env: Option<PluginEnv>,
     host: HostEnv,
@@ -101,6 +104,8 @@ pub struct SteelPlugin {
     active: Arc<Mutex<bool>>,
     client_cancel: Arc<AtomicBool>,
     repl_pipe: Option<String>,
+    #[cfg(test)]
+    pub(crate) next_repl_poll: Option<ReplPoll>,
     disposed: bool,
     render_owners: std::collections::HashSet<crate::ClientId>,
     first_render_started: Option<Instant>,
@@ -374,6 +379,8 @@ impl SteelPlugin {
             active,
             client_cancel,
             repl_pipe: None,
+            #[cfg(test)]
+            next_repl_poll: None,
             disposed: false,
             render_owners: Default::default(),
             first_render_started: Some(started),

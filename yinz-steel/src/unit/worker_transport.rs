@@ -406,6 +406,37 @@ fn worker_call_reserve_failure_is_unsent_and_preserves_pid() {
 }
 
 #[test]
+fn worker_call_reserve_failure_on_repl_poll_is_unsent() {
+    let mut worker = worker();
+    let pid = worker.process_id();
+    {
+        let mut group = worker.group();
+        let eval = group
+            .eval(r#"(define answer 42) (display "kept") (yinz-log "diagnostic") answer"#)
+            .unwrap();
+        assert_eq!(eval.result.unwrap(), ["42"]);
+        assert_eq!(eval.output, "kept");
+        assert_eq!(eval.logs, "diagnostic\n");
+        group.probe = Some(Probe {
+            fault: Some(Stage::Call),
+            ..Probe::default()
+        });
+        let error = group.repl_poll().unwrap_err();
+        let stage = assert_unsent(&mut group, StageFailure::Reserve);
+        assert_reserve_error(&error, &stage);
+        assert!(!group.failed());
+    }
+    let mut group = worker.group();
+    let eval = group.eval("answer").unwrap();
+    assert_eq!(eval.result.unwrap(), ["42"]);
+    assert!(eval.output.is_empty() && eval.logs.is_empty());
+    let poll = group.repl_poll().unwrap();
+    poll.result.unwrap();
+    assert!(poll.output.is_empty() && poll.logs.is_empty());
+    assert_eq!(group.process_id(), pid);
+}
+
+#[test]
 fn worker_call_serialize_error_is_unsent_and_preserves_pid() {
     let mut worker = worker();
     let pid = worker.process_id();

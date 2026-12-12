@@ -29,9 +29,12 @@ impl SteelPlugin {
             serde_json::json!({"values": [], "output": ""})
         } else {
             let source = message.payload.as_deref().unwrap_or_default();
+            let poll = |worker: &mut Group<'_>| worker.repl_poll();
+            #[cfg(test)]
+            let poll = self.next_repl_poll.take().unwrap_or(poll);
             let mut reply = Value::Null;
             self.with_lifecycle(|callback| {
-                let (value, tick) = callback.evaluate(source)?;
+                let (value, tick) = callback.evaluate(source, poll)?;
                 reply = value;
                 Ok(tick)
             })?;
@@ -57,7 +60,11 @@ impl SteelPlugin {
 }
 
 impl Callback<'_> {
-    fn evaluate(&mut self, source: &str) -> Result<(Value, LifecycleResult)> {
+    fn evaluate(
+        &mut self,
+        source: &str,
+        poll: impl FnOnce(&mut Group<'_>) -> Result<Outcome<LifecycleResult>>,
+    ) -> Result<(Value, LifecycleResult)> {
         let evaluation = self.worker.eval(source);
         let mut output = std::mem::take(&mut self.output);
         let values = match evaluation {
@@ -77,11 +84,18 @@ impl Callback<'_> {
         if values.is_err() && check_output(&output).is_err() {
             output.clear();
         }
-        let mut poll = self.worker.repl_poll()?;
-        poll.collect_logs(&mut self.logs);
-        if check_output(&poll.output).is_ok() {
-            output.push_str(&poll.output);
-        }
+        let poll_result = match poll(&mut self.worker) {
+            Ok(mut outcome) => {
+                outcome.collect_logs(&mut self.logs);
+                if check_output(&outcome.output).is_ok() {
+                    output.push_str(&outcome.output);
+                }
+                outcome.result
+            },
+            Err(error) if self.worker.failed() => return Err(error),
+            // An unsent Poll has no captures and leaves the completed Eval intact.
+            Err(error) => Err(error),
+        };
         let mut reply = serde_json::Map::new();
         let (values, error) = match values {
             Ok(values) => (values, None),
@@ -92,7 +106,7 @@ impl Callback<'_> {
             Value::Array(values.into_iter().map(Value::String).collect()),
         );
         reply.insert("output".into(), Value::String(output));
-        let (tick, poll_error) = match poll.result {
+        let (tick, poll_error) = match poll_result {
             Ok(tick) => (tick, None),
             Err(error) => (LifecycleResult::default(), Some(error)),
         };
