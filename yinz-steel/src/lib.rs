@@ -180,6 +180,7 @@ pub use yinz_plugin_protocol::v1::ServerMetadata;
 
 pub struct Runtime {
     engine: Engine,
+    eval_limit: usize,
     output: Output,
     logs: Output,
     web_diagnostics: Arc<Mutex<web::Diagnostics>>,
@@ -527,6 +528,7 @@ impl Runtime {
             .map_err(|error| anyhow!("initializing Steel web app SDK: {error}"))?;
         Ok(Self {
             engine,
+            eval_limit: MAX_EVAL_BYTES,
             output,
             logs,
             web_diagnostics,
@@ -782,15 +784,20 @@ impl Runtime {
             })?;
         let mut values = Vec::new();
         let mut size = 0;
+        let diagnostic = if self.eval_limit == MAX_EVAL_BYTES {
+            "Steel values exceed 16 MiB"
+        } else {
+            "Steel values exceed the test profile limit"
+        };
         for value in result
             .into_iter()
             .filter(|value| !matches!(value, SteelVal::Void))
         {
-            let mut rendered = Output::new(MAX_EVAL_BYTES, "Steel values exceed 16 MiB");
+            let mut rendered = Output::new(self.eval_limit, diagnostic);
             write!(rendered, "{value}").context("format Steel value within output limit")?;
             let bytes = rendered.take(false)?;
             size += bytes.len();
-            anyhow::ensure!(size <= MAX_EVAL_BYTES, "Steel values exceed 16 MiB");
+            anyhow::ensure!(size <= self.eval_limit, diagnostic);
             values.push(bytes);
         }
         Ok(EvalOutput {

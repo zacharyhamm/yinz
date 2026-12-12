@@ -50,7 +50,7 @@ pub fn run_history() -> Result<()> {
         return run(Stdio(None));
     }
     anyhow::ensure!(
-        args == ["reduced-1", "8192", "2048", "2048", "256"],
+        args == super::compat::Limits::reduced_args(),
         "unknown Steel test profile"
     );
     run(Stdio(Some(Mutex::new(Wire::start(
@@ -265,9 +265,9 @@ fn run(io: impl FrameIo) -> Result<()> {
     #[cfg(test)]
     transport.io.setup(&mut runtime);
     if let Some(wire) = transport.io.wire() {
-        wire.lock()
-            .map_err(|_| anyhow!("runner state poisoned"))?
-            .ready(&transport.io)?;
+        let wire = wire.lock().map_err(|_| anyhow!("runner state poisoned"))?;
+        runtime.eval_limit = wire.limits.eval;
+        wire.ready(&transport.io)?;
     } else {
         transport
             .io

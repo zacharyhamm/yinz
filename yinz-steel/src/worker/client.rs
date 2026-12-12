@@ -235,10 +235,10 @@ impl Charges {
         let compact_entry = matches!(result, Arm::CompactEnt(_));
         let result = match (prefix, result) {
             (Some(arm), Arm::Prefixed) => arm,
-            (None, result) => result.decode()?,
+            (None, result) => result.decode(limits.eval)?,
             _ => bail!("missing Steel result reference"),
         };
-        result.validate(kind, paired)?;
+        result.validate(kind, paired, limits.eval)?;
         anyhow::ensure!(
             !acting || !matches!(result, Arm::Err(FinishedError::Setup { .. })),
             "unexpected Steel setup response"
@@ -1061,7 +1061,7 @@ impl WorkerRuntime {
                     return charges.finish(kind, None, finished, prelude.is_some())
                 },
                 Response::Prefix(result) => {
-                    result.validate(kind, true)?;
+                    result.validate(kind, true, self.limits.eval)?;
                     anyhow::ensure!(
                         !matches!(result, Arm::Ent(_)) || prelude.is_some(),
                         "unsolicited Steel entry failure"

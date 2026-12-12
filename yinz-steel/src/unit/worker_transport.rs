@@ -1829,7 +1829,7 @@ fn v1_session(
     WorkerRuntime,
     Outcome<Vec<String>, EvalError>,
 ) {
-    let mut w = if native {
+    let w = if native {
         WorkerRuntime::owned_test(
             &super::super::tests::binary(),
             |_, _, cmd| Ok(cmd),
@@ -1840,6 +1840,19 @@ fn v1_session(
         worker()
     };
     assert_eq!(w.native, native);
+    initialize_session(w, role, source)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn initialize_session(
+    mut w: WorkerRuntime,
+    role: v1::Role,
+    source: &str,
+) -> (
+    tempfile::TempDir,
+    WorkerRuntime,
+    Outcome<Vec<String>, EvalError>,
+) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap().join("main.scm");
     std::fs::write(&path, source).unwrap();
@@ -2358,6 +2371,80 @@ fn v1_confined_actor_load_pipe_and_poll() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_reduced_eval_value_admission() {
+    for native in [false, true] {
+        let mut w = reduced(native, Box::new(|_, _, _| panic!()));
+        let _dir = initialize_parent(&mut w);
+        let pid = w.process_id();
+        // Each formatted string includes two quotes. Check the individual
+        // formatter and the cumulative budget independently of display.
+        for (source, expected) in [
+            (r#"(make-string 2046 #\x)"#, vec![2048]),
+            (
+                r#"(make-string 1022 #\x) (make-string 1022 #\y)"#,
+                vec![1024, 1024],
+            ),
+            (r#"(make-string 2047 #\x)"#, vec![]),
+            (r#"(make-string 1022 #\x) (make-string 1023 #\y)"#, vec![]),
+        ] {
+            let result = w
+                .acting(Entry::Enter(acting_client()))
+                .eval(&format!(r#"(display "kept") {source}"#))
+                .unwrap();
+            assert_eq!(result.output, "kept");
+            assert!(!result.eval_limit && !result.entry_failed);
+            if expected.is_empty() {
+                let error = result.result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("Steel values exceed"),
+                    "{error:#}"
+                );
+            } else {
+                let values = result.result.unwrap();
+                assert_eq!(values.iter().map(String::len).collect::<Vec<_>>(), expected);
+            }
+        }
+        assert_recovery(&mut w, pid);
+    }
+
+    // Exercise the receiving side independently. A correct runner never
+    // transmits an over-budget vector, even if the envelope would fit.
+    let limits = super::super::compat::Limits::REDUCED;
+    for extra in [0, 1] {
+        let arm = |ch: &str| {
+            Arm::Ok(Output::Eval(crate::EvalOutput {
+                values: vec![ch.repeat(1024), ch.repeat(1024 + extra)],
+                output: String::new(),
+            }))
+        };
+        let accepted = extra == 0;
+        let finished = Finished::empty(arm("x"));
+        assert!(v1::measure(&finished).unwrap() < 8192);
+        assert_eq!(
+            Charges::default()
+                .finish_inner(ResultKind::Eval, None, finished, true, true, limits)
+                .is_ok(),
+            accepted
+        );
+        assert_eq!(
+            arm("x")
+                .validate(ResultKind::Eval, true, limits.eval)
+                .is_ok(),
+            accepted
+        );
+        assert_eq!(
+            arm("\0").compact().unwrap().decode(limits.eval).is_ok(),
+            accepted
+        );
+        assert_eq!(
+            protocol::layout_with(&arm("x"), 0, "", &Logs::Plain(String::new()), limits).is_ok(),
+            accepted
+        );
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v1_reduced_profile_agreement_and_refusal() {
     for native in [true, false] {
         let mut w = reduced(native, Box::new(|_, _, _| panic!()));
@@ -2585,6 +2672,76 @@ fn v1_ownership_interruption_and_transport_faults() {
         assert!(w.failed);
         assert!(trace.lock().unwrap()[1].is_empty());
         reaped(pid);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_peer_faults_retire_before_retry() {
+    for (mode, cause) in [
+        ("stall", "exceeded 30 second deadline"),
+        ("size", "frame exceeds 96 MiB"),
+        ("stderr", "exceeded 30 second deadline"),
+        ("exit", "Steel worker exited"),
+        ("forbidden", "forbidden HostCall"),
+        ("invalid", "unexpected runner result"),
+        ("stale", "unexpected runner grant 3"),
+    ] {
+        let mut command = Command::new(std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap());
+        command.arg(mode);
+        let worker = WorkerRuntime::spawn_reporting(
+            command,
+            Box::new(|_, _, _| panic!("unexpected dispatch")),
+            Reporter::default(),
+            true,
+            transport::Fixture::Normal,
+            None,
+        )
+        .unwrap();
+        let (_root, mut w, init) = initialize_session(worker, v1::Role::Parent, "(void)");
+        init.result.unwrap();
+        let tick = |w: &mut WorkerRuntime| w.acting(Entry::Enter(acting_client())).tick();
+        if mode == "stale" {
+            tick(&mut w).unwrap().result.unwrap();
+        }
+        if matches!(mode, "stall" | "stderr") {
+            // The fixture writes one header byte after its finite diagnostic.
+            // Advance only after that rendezvous, leaving the real timeout as a backstop.
+            let expired = std::sync::atomic::AtomicBool::new(false);
+            w.observe(move |event| {
+                use std::sync::atomic::Ordering;
+                if matches!(event, Observation::Read) {
+                    expired.store(true, Ordering::Relaxed);
+                }
+                Instant::now()
+                    + if expired.load(Ordering::Relaxed) {
+                        DEADLINE
+                    } else {
+                        Duration::ZERO
+                    }
+            });
+        }
+        let pid = w.process_id();
+        assert!(native_wait::live(pid.try_into().unwrap()), "{mode}");
+        let trace = record_wire(&mut w);
+        let error = if mode == "forbidden" {
+            w.describe_names().unwrap_err()
+        } else {
+            tick(&mut w).unwrap_err()
+        };
+        assert!(format!("{error:#}").contains(cause), "{mode}: {error:#}");
+        if mode == "stderr" {
+            assert_eq!(w.diagnostics.ordinary(), b"short finite diagnostic");
+        }
+        // Inspect the live client before any retry, explicit retirement or Drop.
+        assert!(w.failed, "{mode}");
+        assert!(w.process.0.stopped(), "{mode}");
+        assert!(w.process.0.reaped_status().is_some(), "{mode}");
+        reaped(pid);
+        let sent = trace.lock().unwrap()[1].len();
+        assert!(sent > 0);
+        assert!(tick(&mut w).is_err(), "{mode}");
+        assert_eq!(trace.lock().unwrap()[1].len(), sent, "{mode}");
     }
 }
 

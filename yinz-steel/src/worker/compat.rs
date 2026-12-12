@@ -324,11 +324,13 @@ pub(super) enum Native {
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub ports: v::PortLimits,
+    pub eval: usize,
     pub compact: usize,
 }
 impl Limits {
     pub const DEFAULT: Self = Self {
         ports: v::PORTS,
+        eval: crate::MAX_EVAL_BYTES,
         compact: 32 << 20,
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -338,8 +340,25 @@ impl Limits {
             display: 2048,
             log: 256,
         },
+        eval: 2048,
         compact: 2048,
     };
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reduced_args() -> [String; 6] {
+        let Self {
+            ports,
+            compact,
+            eval,
+        } = Self::REDUCED;
+        [
+            "reduced-1".into(),
+            ports.frame.to_string(),
+            compact.to_string(),
+            ports.display.to_string(),
+            ports.log.to_string(),
+            eval.to_string(),
+        ]
+    }
     pub fn codec(self) -> v::FrameCodec {
         v::FrameCodec::new(self.ports.frame)
     }

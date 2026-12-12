@@ -1,5 +1,5 @@
 use super::*;
-use crate::ServerMetadata;
+use crate::{ServerMetadata, MAX_EVAL_BYTES};
 use anyhow::Result;
 use serde_json::json;
 use std::{
@@ -490,7 +490,7 @@ pub(in crate::worker) fn assert_legacy_wire() {
                 .unwrap();
             let encoded = serde_json::to_vec(&compact).unwrap();
             let decoded: Arm = serde_json::from_slice(&encoded).unwrap();
-            let Arm::Ok(output) = decoded.decode().unwrap() else {
+            let Arm::Ok(output) = decoded.decode(MAX_EVAL_BYTES).unwrap() else {
                 panic!("missing compact render");
             };
             assert_eq!(output.into_render().unwrap(), result());
@@ -709,13 +709,17 @@ fn rejects_obsolete_pulls_and_incomplete_captures() {
         assert!(Marker { data: data.into() }.decode(10).is_err());
     }
     assert!(Marker::new("界".into()).unwrap().decode(2).is_err());
-    assert!(Arm::EvalLimit.validate(ResultKind::Render, false).is_err());
-    assert!(Arm::EvalLimit.validate(ResultKind::Eval, true).is_err());
+    assert!(Arm::EvalLimit
+        .validate(ResultKind::Render, false, MAX_EVAL_BYTES)
+        .is_err());
+    assert!(Arm::EvalLimit
+        .validate(ResultKind::Eval, true, MAX_EVAL_BYTES)
+        .is_err());
     assert!(Arm::Ok(Output::RenderBeforeLoad(String::new()))
-        .validate(ResultKind::Value, true)
+        .validate(ResultKind::Value, true, MAX_EVAL_BYTES)
         .is_err());
     assert!(Arm::Ok(Output::Lifecycle(LifecycleResult::default()))
-        .validate(ResultKind::Render, false)
+        .validate(ResultKind::Render, false, MAX_EVAL_BYTES)
         .is_err());
 }
 
@@ -1015,7 +1019,7 @@ fn describe_legacy_value_accounting() {
             },
             Operation::DescribeNames,
         ] {
-            arm.validate(op.kind(), false).unwrap();
+            arm.validate(op.kind(), false, MAX_EVAL_BYTES).unwrap();
         }
         let layout = layout(&arm, 0, "out", &Logs::Plain("log".into())).unwrap();
         assert_eq!(layout.legacy, expected);
@@ -1505,12 +1509,12 @@ fn actor_call_entry_result_layout() {
     assert_eq!(cost.encoding, Encoding::Plain);
     assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"Ent":"é\n"}"#);
     let compact = plain.compact().unwrap();
-    assert!(matches!(compact.decode().unwrap(),Arm::Ent(v) if v=="é\n"));
+    assert!(matches!(compact.decode(MAX_EVAL_BYTES).unwrap(),Arm::Ent(v) if v=="é\n"));
     assert!(serde_json::from_str::<Arm>(r#"{"Ent":{"setup":"x","causes":[]}}"#).is_err());
     assert!(
         serde_json::from_str::<Arm>(r#"{"CompactEnt":{"$yinz-bytes":"!"}}"#)
             .unwrap()
-            .decode()
+            .decode(MAX_EVAL_BYTES)
             .is_err()
     );
     assert_eq!(encoding(MAX_FRAME, MAX_FRAME + 1, true), Encoding::Prefix);

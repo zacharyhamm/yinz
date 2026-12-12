@@ -527,7 +527,8 @@ impl Wire {
             f.loaded = false;
             f.render_requested = false;
             f.busy = worker.then_some(false);
-            f.error_detail = None;
+            // The host must still skip the REPL poll if entry never reached Eval.
+            f.error_detail = f.error_detail.filter(|d| *d == v::ErrorDetail::Entry);
         }
         let success = f.value.is_ok();
         self.send(io, v::RunnerMessage::Finished(f))?;

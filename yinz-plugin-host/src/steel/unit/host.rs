@@ -4380,16 +4380,15 @@ fn actor_call_repl_reply_budget() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn observe_frames(p: &SteelPlugin) -> impl Fn() -> [Vec<Value>; 2] + use<> {
+    RUNTIMES.with(|r| observe_runtime_frames(r.borrow_mut().get_mut(&p.generation()).unwrap()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn observe_runtime_frames(runtime: &mut Runtime) -> impl Fn() -> [Vec<Value>; 2] + use<> {
     let frames = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
     let sink = frames.clone();
-    RUNTIMES.with(|r| {
-        r.borrow_mut()
-            .get_mut(&p.generation())
-            .unwrap()
-            .trace_wire(move |write, b| {
-                sink.lock().unwrap()[usize::from(write)].extend_from_slice(b)
-            })
-    });
+    runtime
+        .trace_wire(move |write, b| sink.lock().unwrap()[usize::from(write)].extend_from_slice(b));
     move || {
         std::mem::take(&mut *frames.lock().unwrap()).map(|bytes| {
             let mut slice = bytes.as_slice();
@@ -4404,6 +4403,65 @@ fn observe_frames(p: &SteelPlugin) -> impl Fn() -> [Vec<Value>; 2] + use<> {
             decoded
         })
     }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn v1_strict_entry_overflow_skips_repl_poll() {
+    use yinz_plugin_protocol::v1;
+    let mut runtime = Runtime::reduced_test(false, |_, _, _| panic!(), |_| Ok(())).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("entry.scm");
+    let location = RunPluginLocation::File(path.clone());
+    let identity = yinz_steel::worker::Initialization {
+        plugin: v1::Plugin {
+            id: 1,
+            generation: 7,
+            location: location.clone(),
+        },
+        role: v1::Role::Parent,
+        server: v1::ServerMetadata {
+            binary: "yinz".into(),
+            session: None,
+            incarnation: None,
+        },
+    };
+    // Both standalone results fit. Escaping the display alone costs 7740 bytes,
+    // so the original error cannot share the 8192-byte public terminal.
+    let source = r#"
+        (set! yinz-async-enter (lambda (actor)
+          (display (make-string 1290 (integer->char 0)))
+          (yinz-log "entry")
+          (error (make-string 512 #\x))))"#;
+    let params = SourceParams {
+        entry: path.clone(),
+        repository_root: None,
+        location,
+    };
+    runtime
+        .initialize(identity, source, &path, params)
+        .unwrap()
+        .result
+        .unwrap();
+    let frames = observe_runtime_frames(&mut runtime);
+    let environment = env();
+    let client = environment.client_id;
+    let mut env = Some(environment);
+    let mut callback = Callback::new(&mut runtime, Some(&mut env), Arc::default(), client);
+    let error = callback
+        .evaluate("42", |g, e| g.acting(e).repl_poll())
+        .unwrap_err();
+    assert_eq!(error.to_string(), v1::EVAL_LIMIT);
+    assert_eq!(callback.output, "\0".repeat(1290));
+    assert_eq!(std::mem::take(&mut callback.logs).finish(), "entry\n");
+    let [read, write] = frames();
+    assert_eq!((read.len(), write.len()), (1, 1));
+    assert_eq!(
+        write[0]["Call"]["operation"],
+        json!({"Eval":{"source":"42"}})
+    );
+    assert_eq!(read[0]["Finished"]["error_detail"], "Entry");
+    assert!(!callback.worker.failed());
 }
 
 #[test]

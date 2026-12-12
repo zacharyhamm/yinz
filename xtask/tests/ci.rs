@@ -78,9 +78,13 @@ case "$*" in
     fi ;;
   'tree -q -p yinz -e '*) [ "$GATE_FAILURE" = 1 ] && echo 'nix v0.30.1 [ioctl]' || echo 'nix v0.30.1 []' ;;
   'tree -q -p yinz-integration-tests '*) echo 'nix v0.30.1 []' ;;
+  'build --locked --offline -p yinz-plugin-protocol --bin v1_runner --features test-support')
+    cp /usr/bin/true target/debug/v1_runner || exit 1 ;;
   'build --locked --offline -p yinz-steel --example steel_history --features test-support')
     mkdir -p target/debug/examples && cp /usr/bin/true target/debug/examples/steel_history || exit 1 ;;
   'nextest run --profile unit'*|'test --no-fail-fast'*|'test --doc'*)
+    [ "$YINZ_TEST_V1_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/v1_runner" ] &&
+      [ -x "$YINZ_TEST_V1_RUNNER" ] || exit 96
     [ "$YINZ_STEEL_HISTORY" = "$YINZ_TEST_CACHE_ROOT/worker/steel_history" ] &&
       [ -x "$YINZ_STEEL_HISTORY" ] && [ -s "$YINZ_STEEL_HISTORY.receipt" ] || exit 97
     case "$*" in

@@ -10,7 +10,7 @@ use yinz_plugin_protocol::frame::{FrameCodec, FrameError};
 use yinz_types::data::PermissionStatus;
 
 use super::MAX_FRAME;
-use crate::{EvalOutput, MAX_EVAL_BYTES};
+use crate::EvalOutput;
 use anyhow::{ensure, Context};
 use yinz_types::compact_bytes;
 
@@ -698,7 +698,7 @@ impl Field {
 }
 
 impl Arm {
-    pub fn decode(self) -> anyhow::Result<Self> {
+    pub fn decode(self, eval_limit: usize) -> anyhow::Result<Self> {
         use Output::*;
         Ok(match self {
             Self::Ok(CompactRld0(marker)) => Self::Ok(RenderBeforeLoad(marker.decode(MAX_FRAME)?)),
@@ -711,7 +711,7 @@ impl Arm {
                 Self::Err(FinishedError::Message(marker.decode(MAX_FRAME)?))
             },
             Self::Ok(CompactEval(fields)) => {
-                let mut remaining = MAX_EVAL_BYTES;
+                let mut remaining = eval_limit;
                 let mut values = Vec::new();
                 for field in fields {
                     let text = field.decode(remaining)?;
@@ -727,7 +727,12 @@ impl Arm {
         })
     }
 
-    pub fn validate(&self, kind: ResultKind, prefix: bool) -> anyhow::Result<()> {
+    pub fn validate(
+        &self,
+        kind: ResultKind,
+        prefix: bool,
+        eval_limit: usize,
+    ) -> anyhow::Result<()> {
         use Output::*;
         let valid = match self {
             Self::Ok(Unit) => !prefix && kind == ResultKind::Unit,
@@ -748,7 +753,7 @@ impl Arm {
             },
             Self::Ok(Eval(eval)) => {
                 kind == ResultKind::Eval
-                    && eval.values.iter().map(String::len).sum::<usize>() <= MAX_EVAL_BYTES
+                    && eval.values.iter().map(String::len).sum::<usize>() <= eval_limit
             },
             Self::Err(FinishedError::Setup { .. }) => kind == ResultKind::Eval,
             Self::Err(FinishedError::Message(_)) | Self::Ent(_) => true,
@@ -901,7 +906,10 @@ pub(super) fn layout_with(
         Arm::Ok(Output::Eval(eval)) => {
             let mut vector = 2 + eval.values.len().saturating_sub(1);
             let mut selected = vector;
+            let mut remaining = limits.eval;
             for value in &eval.values {
+                ensure!(value.len() <= remaining, "oversized Steel Eval values");
+                remaining -= value.len();
                 let cost = escaped(value) + 2;
                 vector += cost;
                 selected += cost.min(marker_len(value.len()));

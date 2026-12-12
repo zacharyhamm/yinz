@@ -270,7 +270,7 @@ impl WorkerRuntime {
                     serde_json::from_slice(&payload).context("decode native response")?;
                 let mut prefix = None;
                 if let Native::Prefix(arm) = piece {
-                    arm.validate(kind, true)?;
+                    arm.validate(kind, true, self.limits.eval)?;
                     prefix = Some(arm);
                     let (private, bytes) = self.record(id, deadline)?;
                     ensure!(private, "missing private reference");
@@ -477,7 +477,7 @@ impl Charges {
                         )
                 );
                 (
-                    arm.decode()?,
+                    arm.decode(limits.eval)?,
                     if compact {
                         Encoding::Compact
                     } else {
@@ -487,7 +487,7 @@ impl Charges {
             },
             _ => bail!("missing Steel result reference"),
         };
-        arm.validate(kind, encoding == Encoding::Prefix)?;
+        arm.validate(kind, encoding == Encoding::Prefix, limits.eval)?;
         if let Arm::Ok(Output::Lifecycle(l)) = &arm {
             ensure!(state.is_worker() || !l.busy, "unexpected busy parent");
         }
@@ -548,7 +548,7 @@ impl WorkerRuntime {
         );
         let owner = Self::test_owner(&path, "steel_history")?;
         let mut command = Command::new(path);
-        command.args(["reduced-1", "8192", "2048", "2048", "256"]);
+        command.args(compat::Limits::reduced_args());
         let mut runtime = Self::spawn_mode(
             command,
             Box::new(host),

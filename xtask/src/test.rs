@@ -29,13 +29,26 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         .context(err_context)?;
     let worker = run.retain_worker(&crate::project_root().join("target/debug/yinz"))?;
     let (selection, filtered) = selection(&flags.args);
-    let history = match &selection {
+    let selects = |name: &str| match &selection {
         Selection::Packages(packages) => selected_package_names(packages)
             .iter()
-            .any(|name| matches!(name.as_str(), "yinz-steel" | "yinz-plugin-host")),
+            .any(|selected| selected == name),
         _ => true,
     };
-    let _history = if history {
+    // Cargo only provides CARGO_BIN_EXE_v1_runner to the protocol crate's tests.
+    // Retain the same independent peer for the Steel client's failure checks.
+    let _peer = if selects("yinz-steel") {
+        cmd!(sh, "{cargo} build --locked --offline -p yinz-plugin-protocol --bin v1_runner --features test-support")
+            .run()
+            .context("build public protocol test runner")?;
+        let peer = run.path().join("worker/v1_runner");
+        std::fs::copy(crate::project_root().join("target/debug/v1_runner"), &peer)
+            .context("retain public protocol test runner")?;
+        Some(sh.push_env("YINZ_TEST_V1_RUNNER", peer))
+    } else {
+        None
+    };
+    let _history = if selects("yinz-steel") || selects("yinz-plugin-host") {
         cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example steel_history --features test-support").run().context("build historical Steel test worker")?;
         let history =
             run.retain_history(&crate::project_root().join("target/debug/examples/steel_history"))?;
