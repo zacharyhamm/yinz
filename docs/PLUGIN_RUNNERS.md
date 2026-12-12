@@ -283,9 +283,9 @@ from ordinary evaluation error strings.
 
 The private Steel protocol returns one terminal `Finished` with required
 `result`, `output` and `logs` fields, including on guest errors. The operations
-are Eval, Metadata, Value, Invoke, Load, Update, Pipe, Palette, Web, Render,
-Tick, RetireClient, PermissionResult, Unload, UnloadStatus, Cancel,
-BindWorker, WorkerMessage and WorkerEvent.
+are Eval, Metadata, Value, Invoke, Describe, DescribeNames, Load, Update,
+Pipe, Palette, Web, Render, Tick, RetireClient, PermissionResult, Unload,
+UnloadStatus, Cancel, BindWorker, WorkerMessage and WorkerEvent.
 There are no output or log requests. `Call` starts a callback budget, `Next`
 continues both ports and the REPL's `Poll` wraps Tick and continues only
 the log budget. Each operation transfers its own display. Render clears stale
@@ -804,8 +804,8 @@ and do not specify the v1 protocol.
 
 - `Load` and `Ldr1` encode `initial_render` false and true respectively. Both
   wrap the unmodified configuration with 18 bytes of overhead. The separate
-  pane declaration query via `Invoke` has 46 bytes of overhead, so it can
-  accept a smaller configuration than a standalone load.
+  `Describe { configuration }` uses the tag `DescribePaneV1` to preserve the
+  former pane query's 46 bytes of overhead. `DescribeNames` takes no arguments.
 - `Rld0` and `Rld1` encode `loaded` false and true respectively. Both wrap
   the standalone frame with 31 bytes of overhead beyond its escaped contents.
   Compact and prefixed results retain the same loaded bit and admission limit.
@@ -986,10 +986,19 @@ ones.
 **Decision**: worker names come from the manifest `workers` list for non-Steel
 plugins (#420). Each manifest list has at most 16 distinct names of 1–128 UTF-8
 bytes each. Names are unique by their exact decoded strings, so each name
-addresses one worker. Steel plugins declare workers in source. Today the
-host calls `yinz-pane-declared?` and `yinz-worker-names` separately through
-`Invoke` after evaluation. #607 owns their typed replacements. The host checks
-the entire list before starting any of the 16 allowed workers. Each name
+addresses one worker.
+
+Steel plugins declare workers in source. After Eval, the host queries the
+same supervised parent in two stages with host commands disabled.
+When a scan exists, `Describe` calls `yinz-pane-declared?` to seal the declaration.
+The host publishes display then diagnostics under the source identity and
+compares the result with the scan. Only a match or an absent scan permits
+`DescribeNames` to call `yinz-worker-names`. Each stage has its own `Call` port
+budgets and 30-second guest deadline starting before encoding. Synchronous
+publication and comparison between calls consume neither budget. Each full
+bridge value must pass standalone admission before the parent decodes the
+boolean or list locally. Type failures retain their captures and cause, even
+when the diagnostic would exceed a frame. The host checks the entire list before starting any of the 16 allowed workers. Each name
 must contain 1–128 UTF-8 bytes.
 
 ### Worker-role operations
@@ -1946,8 +1955,8 @@ owning issue.
 | `yinz-async-permission` | Steel worker | `PermissionResult` | #392 | **Implemented** |
 | `yinz-request-render` after load | Steel worker | `initial_render` arms the next poll | #392 | **Implemented** |
 | `Output::Changed` and host read of `%async-loaded` | Steel worker | `LifecycleResult` carries `render_requested` and `loaded` | #392 | **Implemented** |
-| `yinz-worker-names` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `workers` for other runners | #607, #420 | **Decision** |
-| `yinz-pane-declared?` | `steel/workers.rs` | Replaced by a typed Steel-extension query; manifest `pane` for other runners | #607, #402 | **Decision** |
+| `yinz-worker-names` | `steel/workers.rs` | `DescribeNames` for Steel and manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
+| `yinz-pane-declared?` | `steel/workers.rs` | `Describe` for Steel and manifest `pane` for other runners | #607, #402 | **Implemented** for private Steel |
 | `yinz-worker-bind` | Steel SDK | `BindWorker` today, worker-role `Initialize` in v1 (#397) | #393 | **Implemented** for private Steel |
 | `yinz-worker-event` | Steel SDK | `WorkerEvent` | #393 | **Implemented** for private Steel |
 | `yinz-worker-ready` | Steel SDK | `busy` on the callback result | #393 | **Implemented** for private Steel |
@@ -1966,7 +1975,7 @@ owning issue.
 | Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
 | Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |
-| Worker names read after evaluation | `steel/workers.rs` | Kept for Steel through a typed query; manifest `workers` for other runners | #607, #420 | **Decision** |
+| Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
 | Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |
 | `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed (#409). Per Q3, #206 splits `yinz-types` before the Rust SDK (#412) ships. | #409, #206, #412 | **Decision** |

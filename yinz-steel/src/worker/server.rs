@@ -479,6 +479,16 @@ fn execute(
         Operation::Invoke(name, arguments) => {
             return runtime.invoke(&name, arguments).map(Output::Value)
         },
+        Operation::Describe { configuration } => {
+            return runtime
+                .invoke("yinz-pane-declared?", vec![configuration])
+                .map(Output::Value)
+        },
+        Operation::DescribeNames => {
+            return runtime
+                .invoke("yinz-worker-names", vec![])
+                .map(Output::Value)
+        },
         Operation::BindWorker(name) => return runtime.bind_worker(name).map(Output::Value),
         Operation::WorkerMessage { name, payload } => {
             return runtime.worker_message(name, payload).map(Output::Value)

@@ -6,6 +6,9 @@ mod protocol;
 mod server;
 
 pub use client::EvalError;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use client::Observation;
 pub(crate) use client::Process;
 pub use client::WorkerRuntime;
 pub use client::{Group, LogBuffer, Outcome};

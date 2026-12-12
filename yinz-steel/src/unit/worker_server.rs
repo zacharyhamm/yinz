@@ -1295,3 +1295,38 @@ fn scoped_hostcall_preflight_preserves_callback_error() {
     );
     assert!(script.publication.is_none());
 }
+
+#[test]
+fn describe_dispatch_and_drains() {
+    let fixture = Fixture::new([
+        ready(),
+        call(r#"{"Call":{"DescribePaneV1":{"configuration":{"key":"value"}}}}"#),
+        output(
+            Phase::Finished,
+            r#"{"Finished":{"result":{"Ok":{"Value":true}},"output":"p","logs":"P"}}"#,
+        ),
+        call(r#"{"Call":"DescribeNames"}"#),
+        output(
+            Phase::Finished,
+            r#"{"Finished":{"result":{"Ok":{"Value":["value"]}},"output":"n","logs":"N"}}"#,
+        ),
+        Step::End,
+    ]);
+    fixture.lock().worker_setup = Some(
+        r#"
+        (define seen #f)
+        (set! %async-loaded (lambda () (error "unexpected projection")))
+        (set! yinz-pane-declared? (lambda (config)
+          (when seen (error "duplicate"))
+          (set! seen (hash-ref config "key"))
+          (display "p") (yinz-raw-display "P" yinz-log-port) #t))
+        (set! yinz-worker-names (lambda ()
+          (display "n") (yinz-raw-display "N" yinz-log-port) (list seen)))"#
+            .into(),
+    );
+    fixture.complete();
+    assert_eq!(
+        fixture.lock().flushes,
+        [Phase::Ready, Phase::Finished, Phase::Finished]
+    );
+}

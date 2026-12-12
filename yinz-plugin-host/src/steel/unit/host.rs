@@ -368,6 +368,14 @@ fn pane_declaration_is_read_from_the_evaluated_module_and_sealed() {
     assert!(plugin(conditional).pane_declared(&BTreeMap::new()).unwrap());
     assert!(!plugin(conditional).pane_declared(&duplicate).unwrap());
 
+    let mut discovery = plugin("(set! yinz-worker-names (lambda () (yinz-declare-pane)))");
+    assert!(!discovery.pane_declared(&BTreeMap::new()).unwrap());
+    assert!(discovery
+        .worker_names()
+        .unwrap_err()
+        .to_string()
+        .contains("must be a top-level form"));
+
     let mut plugin = plugin("(define (load configuration) (yinz-declare-pane))");
     assert!(!plugin.pane_declared(&BTreeMap::new()).unwrap());
     let error = plugin.load(&BTreeMap::new(), true).unwrap_err();
@@ -3998,5 +4006,77 @@ fn repl_reply_at_ipc_limit_and_one_over() {
         assert!(repl::encode_reply("pipe", &reply)
             .unwrap()
             .contains("REPL reply exceeds"));
+    }
+}
+
+/// Scoped to the canonical entry, including clones on the same executor.
+pub(crate) mod describe_observation {
+    use super::*;
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Event {
+        Initialized,
+        Describe(Value),
+        Names,
+        Invoke(String),
+        Command(String),
+        Finish(bool),
+        Published,
+        Inactive,
+        Comparing(bool, bool),
+        Matched,
+        RegistrationSkipped,
+        Interrupted,
+        Disposed,
+    }
+
+    type Hook = Arc<dyn Fn(crate::ClientId, u64, bool, Event) + Send + Sync>;
+    static HOOKS: std::sync::LazyLock<Mutex<HashMap<std::path::PathBuf, Hook>>> =
+        std::sync::LazyLock::new(Mutex::default);
+
+    pub(crate) struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().remove(&self.0);
+        }
+    }
+    pub(crate) fn observe(
+        path: &Path,
+        hook: impl Fn(crate::ClientId, u64, bool, Event) + Send + Sync + 'static,
+    ) -> Guard {
+        assert!(HOOKS
+            .lock()
+            .unwrap()
+            .insert(path.into(), Arc::new(hook))
+            .is_none());
+        Guard(path.into())
+    }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Probe(Option<Arc<dyn Fn(Event) + Send + Sync>>);
+    impl Probe {
+        pub(in crate::steel) fn new(
+            path: &Path,
+            client: crate::ClientId,
+            generation: u64,
+            active: Arc<Mutex<bool>>,
+        ) -> Self {
+            let hook = HOOKS.lock().unwrap().get(path).cloned();
+            Self(hook.map(|hook| {
+                Arc::new(move |event| {
+                    let running = *active.lock().unwrap();
+                    hook(client, generation, running, event);
+                }) as _
+            }))
+        }
+        pub(in crate::steel) fn describe(&self, configuration: &Value) {
+            if let Some(hook) = &self.0 {
+                hook(Event::Describe(configuration.clone()));
+            }
+        }
+        pub(crate) fn record(&self, event: Event) {
+            if let Some(hook) = &self.0 {
+                hook(event);
+            }
+        }
     }
 }

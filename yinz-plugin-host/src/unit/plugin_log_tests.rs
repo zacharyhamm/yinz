@@ -2163,3 +2163,138 @@ fn connected_repl_stderr_at_poll_error() {
         1
     );
 }
+
+fn description_host(pane: &str, names: &str) -> Host {
+    Host::start(
+        &format!(
+            r#"
+        (set! yinz-pane-declared? (lambda (cfg) {pane}))
+        (set! yinz-worker-names (lambda () {names}))
+        (define (load cfg) (void))"#
+        ),
+        false,
+    )
+}
+
+#[test]
+fn describe_source_order_and_partial_lines() {
+    let mut host = description_host(
+        r#"(display "p1\np2") (yinz-raw-display "P1\nP2" yinz-log-port) #t"#,
+        r#"(display "n1\nn2") (yinz-raw-display "N1\nN2" yinz-log-port) '()"#,
+    );
+    assert!(host.plugin.pane_declared(&Default::default()).unwrap());
+    assert_eq!(host.logs(), ["p1", "p2", "P1", "P2"]);
+    assert!(host.plugin.worker_names().unwrap().is_empty());
+    assert_eq!(host.logs(), ["n1", "n2", "N1", "N2"]);
+    host.plugin.load(&Default::default(), false).unwrap();
+    host.plugin.dispose_with_cleanup(true);
+    assert!(host.logs().is_empty());
+}
+
+#[test]
+fn describe_independent_port_budgets() {
+    for (extra, failed) in [
+        ("", false),
+        (r#"(display "x")"#, true),
+        (r#"(yinz-raw-display "x" yinz-log-port)"#, true),
+    ] {
+        let body = |a, b, end| {
+            format!(
+                r#"(display (make-string 16777216 #\{a}))
+            (yinz-raw-display (make-string 4194304 #\{b}) yinz-log-port) {extra} {end}"#
+            )
+        };
+        let mut host = description_host(&body('p', 'P', "#t"), &body('n', 'N', "'()"));
+        // Exercise each port directly, including recovery on the same parent.
+        for (pane, a, b) in [(true, b'p', b'P'), (false, b'n', b'N')] {
+            let result = if pane {
+                host.plugin
+                    .pane_declared(&Default::default())
+                    .map(|v| assert!(v))
+            } else {
+                host.plugin.worker_names().map(|v| assert!(v.is_empty()))
+            };
+            if failed {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unable to write string to port"));
+            } else {
+                result.unwrap();
+            }
+            let lines = host.logs();
+            assert_eq!(lines.len(), 2);
+            all_bytes(&lines[0], 16777216, a);
+            all_bytes(&lines[1], 4194304, b);
+        }
+    }
+}
+
+fn display_edge(pane: bool, extra: usize, result: &str) -> anyhow::Result<()> {
+    let suffix = "x".repeat(5 + extra);
+    assert_eq!(31 + 6 * 16_777_210 + suffix.len(), 100_663_296 + extra);
+    let body = format!(
+        r#"(display (make-string 16777210 (integer->char 27))) (display "{suffix}")
+        (yinz-raw-display "diagnostic" yinz-log-port) {result}"#
+    );
+    let mut host = if pane {
+        description_host(&body, "(error \"unexpected discovery\")")
+    } else {
+        description_host("(display \"ready\") #t", &body)
+    };
+    let answer = if pane {
+        host.plugin
+            .pane_declared(&Default::default())
+            .map(|v| assert!(v))
+    } else {
+        assert!(host.plugin.pane_declared(&Default::default()).unwrap());
+        assert_eq!(host.logs(), ["ready"]);
+        host.plugin.worker_names().map(|v| assert!(v.is_empty()))
+    };
+    let lines = host.logs();
+    if extra == 0 {
+        all_bytes(&lines[0][..16_777_210], 16_777_210, 27);
+        assert_eq!(&lines[0][16_777_210..], suffix);
+        assert_eq!(lines[1..], ["diagnostic"]);
+    } else {
+        assert_eq!(lines, ["diagnostic"]);
+    }
+    host.plugin.dispose_with_cleanup(false);
+    assert!(host.logs().is_empty());
+    answer
+}
+
+#[test]
+fn describe_pane_display_eligibility() {
+    display_edge(true, 0, "#t").unwrap();
+    assert_eq!(
+        format!("{:#}", display_edge(true, 1, "#t").unwrap_err()),
+        OUTPUT_ERROR
+    );
+}
+
+#[test]
+fn describe_names_display_eligibility() {
+    display_edge(false, 0, "'()").unwrap();
+    assert_eq!(
+        format!("{:#}", display_edge(false, 1, r#"'("")"#).unwrap_err()),
+        OUTPUT_ERROR
+    );
+}
+
+#[test]
+fn describe_capture_failure_precedence() {
+    for (pane, body, reason) in [
+        (true, "(error \"pane failure\")", "pane failure"),
+        (true, "'()", "reading the Steel pane declaration"),
+        (
+            false,
+            "(lambda () #t)",
+            "Scheme value cannot cross the JSON bridge",
+        ),
+        (false, "#f", "reading Steel worker names"),
+    ] {
+        let error = display_edge(pane, 1, body).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error:#}");
+    }
+}

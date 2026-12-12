@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = ["yinz-plugin-protocol/test-support"]
+
 [dependencies]
 agent-proto = { path = "../default-plugins/agent-proto" }
 anyhow = { workspace = true }

@@ -95,6 +95,7 @@ fn history_worker_releases_transcripts_between_refreshes() {
           (yinz-post-plugin name (yinz-json-string (hash "run" (hash "entries" (list (hash "text" (keep-newest entries))) "omitted_entries" (- (length entries) 1))))))
         (yinz-register-workers (hash "history" history-worker))
     "#).unwrap().result.unwrap();
+    assert_eq!(quiet(worker.describe_names().unwrap()), ["probe"]);
     worker
         .invoke("yinz-worker-bind", vec![json!("history")])
         .unwrap()
@@ -2814,4 +2815,292 @@ fn worker_callbacks_keep_deferred_attachment() {
     geometry::check(calls, |name, args| {
         runtime.invoke(name, args).unwrap().result.unwrap()
     });
+}
+
+#[test]
+fn describe_evaluated_hooks_and_bridge_errors() {
+    let mut w = WorkerRuntime::new(&binary(), |actor, permission_id, command| {
+        assert_eq!((actor, permission_id), (None, None));
+        assert_eq!(command, "denied");
+        anyhow::bail!("no authority")
+    })
+    .unwrap();
+    quiet(
+        w.eval(
+            r#"
+        (yinz-declare-pane-unless "mode" "hide")
+        (define original yinz-pane-declared?)
+        (define runs 0)
+        (set! yinz-pane-declared? (lambda (config)
+          (display "pane") (yinz-log "p") (set! runs (+ runs 1)) (original config)))
+        (set! yinz-worker-names (lambda ()
+          (set! runs (+ runs 1))
+          (display "names") (yinz-log "n")
+          (list (with-handler (lambda (e) (error-object-message e)) (yinz-declare-pane))
+                (with-handler (lambda (e) (error-object-message e)) (yinz-command "denied")))))"#,
+        )
+        .unwrap(),
+    );
+    let pane = w.group().describe(json!({"mode":"hide"})).unwrap();
+    assert!(!pane.result.unwrap());
+    assert_eq!((pane.output, pane.logs), ("pane".into(), "p\n".into()));
+    assert_eq!(quiet(w.value("runs").unwrap()), 1);
+    let names = w.group().describe_names().unwrap();
+    assert_eq!((names.output, names.logs), ("names".into(), "n\n".into()));
+    let errors = names.result.unwrap();
+    assert!(errors[0].contains("must be a top-level form"));
+    assert!(errors[1].contains("no authority"));
+    assert_eq!(quiet(w.value("runs").unwrap()), 2);
+    for (body, cause) in [
+        ("(error \"guest refusal\")", "guest refusal"),
+        ("(vector 1)", "Scheme value cannot cross the JSON bridge"),
+        (
+            "(lambda () #t)",
+            "Scheme value cannot cross the JSON bridge",
+        ),
+        (
+            "(foldl (lambda (i v) (list v)) 1 (range 65))",
+            "JSON bridge nesting exceeds 64",
+        ),
+        (
+            "(make-bytes 99999 0)",
+            "JSON bridge value exceeds size limit",
+        ),
+        (
+            "(make-string 67108865 #\\x)",
+            "JSON bridge value exceeds size limit",
+        ),
+    ] {
+        quiet(
+            w.eval(&format!(
+                r#"(define (fail args) (display "out") (yinz-log "log") {body})
+        (set! yinz-pane-declared? fail) (set! yinz-worker-names (lambda () (fail #f)))"#
+            ))
+            .unwrap(),
+        );
+        for outcome in [
+            w.describe(json!({})).unwrap().map_result(|r| r.map(|_| ())),
+            w.describe_names().unwrap().map_result(|r| r.map(|_| ())),
+        ] {
+            assert_eq!(outcome.output, "out");
+            assert_eq!(outcome.logs, "log\n");
+            let error = outcome.result.unwrap_err().to_string();
+            assert!(error.contains(cause), "{error}");
+        }
+    }
+}
+
+fn check_description<T: serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+    result: anyhow::Result<T>,
+    legacy: serde_json::Value,
+    context: &str,
+) {
+    match serde_json::from_value::<T>(legacy) {
+        Ok(expected) => assert_eq!(result.unwrap(), expected),
+        Err(cause) => {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), context);
+            assert_eq!(error.chain().count(), 2);
+            assert!(
+                error
+                    .downcast_ref::<serde_json::Error>()
+                    .unwrap()
+                    .to_string()
+                    == cause.to_string()
+            );
+        },
+    }
+}
+
+#[test]
+fn describe_admitted_value_shapes() {
+    let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+    for body in [
+        "json-null",
+        "(void)",
+        "#t",
+        "#f",
+        "-2",
+        "18446744073709551615",
+        "1.5",
+        r#""""#,
+        r#""é\n\"""#,
+        "'()",
+        r#"'("z" "a" "z")"#,
+        r#"(immutable-vector "x" "y")"#,
+        r#"(list "" #t 3)"#,
+        r#"(hash "a\n" (list (hash "$yinz-bytes" "AA==")))"#,
+        "(make-bytes 2 255)",
+    ] {
+        quiet(w.eval(&format!("(set! yinz-pane-declared? (lambda (config) {body})) (set! yinz-worker-names (lambda () {body}))")).unwrap());
+        let raw = quiet(w.invoke("yinz-pane-declared?", vec![json!({})]).unwrap());
+        check_description(
+            w.describe(json!({})).unwrap().result,
+            raw,
+            "reading the Steel pane declaration",
+        );
+        let raw = quiet(w.invoke("yinz-worker-names", vec![]).unwrap());
+        check_description(
+            w.describe_names().unwrap().result,
+            raw,
+            "reading Steel worker names",
+        );
+    }
+}
+
+fn description_edge(pane: bool, list: bool, over: bool) {
+    use protocol::tests::{encoded_size, legacy_size};
+    let suffix = "x".repeat(if list { 2 } else { 4 } + usize::from(over));
+    let text = format!(r#"(string-append (make-string 16777210 (integer->char 27)) "{suffix}")"#);
+    let body = if list { format!("(list {text})") } else { text };
+    let (hook, args) = if pane {
+        ("yinz-pane-declared?", vec![json!({})])
+    } else {
+        ("yinz-worker-names", vec![])
+    };
+    let expected = || {
+        let s = "\x1b".repeat(16_777_210) + &suffix;
+        if list {
+            json!([s])
+        } else {
+            json!(s)
+        }
+    };
+    assert_eq!(legacy_size(&expected()), 100_663_296 + usize::from(over));
+    let mut legacy = None;
+    for typed in [false, true] {
+        let mut w = WorkerRuntime::new(&binary(), |_, _, command| Ok(command)).unwrap();
+        let pid = w.process_id();
+        quiet(w.eval(&format!(r#"(yinz-declare-pane)
+            (define runs 0)
+            (set! {hook} (lambda args (set! runs (+ runs 1)) (display "out") (yinz-log "log") {body}))"#)).unwrap());
+        if !pane {
+            if typed {
+                assert!(quiet(w.group().describe(json!({})).unwrap()));
+            } else {
+                assert_eq!(
+                    quiet(w.invoke("yinz-pane-declared?", vec![json!({})]).unwrap()),
+                    true
+                );
+            }
+        }
+        w.frames = Some(vec![]);
+        let outcome = if !typed {
+            w.group().invoke(hook, args.clone()).unwrap()
+        } else if pane {
+            w.group()
+                .describe(json!({}))
+                .unwrap()
+                .map_result(|r| r.map(Into::into))
+        } else {
+            w.group()
+                .describe_names()
+                .unwrap()
+                .map_result(|r| r.map(Into::into))
+        };
+        assert_eq!(outcome.output, "out");
+        assert_eq!(outcome.logs, "log\n");
+        if over {
+            frames(&mut w, &["call", "finished"]);
+            let error = outcome.result.unwrap_err();
+            assert_eq!(error.to_string(), LIMIT);
+            assert_eq!(error.chain().count(), 1);
+        } else {
+            if list {
+                frames(&mut w, &["call", "prefix", "reference"]);
+            } else {
+                frames(&mut w, &["call", "compact"]);
+            }
+            if !typed {
+                let raw = outcome.result.unwrap();
+                assert!(raw == expected());
+                legacy = Some(raw);
+            } else if pane {
+                check_description(
+                    outcome.result.map(|v| v.as_bool().unwrap()),
+                    legacy.take().unwrap(),
+                    "reading the Steel pane declaration",
+                );
+            } else if list {
+                assert!(outcome.result.unwrap() == legacy.take().unwrap());
+            } else {
+                let error = outcome.result.unwrap_err();
+                let message = error
+                    .downcast_ref::<serde_json::Error>()
+                    .unwrap()
+                    .to_string();
+                assert!(message.ends_with("expected a sequence"));
+                assert!(
+                    encoded_size(&protocol::LegacyReply::Finished(Arm::Err(
+                        protocol::FinishedError::Message(message)
+                    ))) > 96 * MIB
+                );
+                check_description::<Vec<String>>(
+                    Err(error),
+                    legacy.take().unwrap(),
+                    "reading Steel worker names",
+                );
+            }
+        }
+        recovered(&mut w, pid, 1);
+    }
+}
+
+#[test]
+fn describe_pane_value_fit() {
+    description_edge(true, false, false)
+}
+
+#[test]
+fn describe_pane_value_over() {
+    description_edge(true, false, true)
+}
+
+#[test]
+fn describe_names_value_fit() {
+    description_edge(false, true, false)
+}
+
+#[test]
+fn describe_names_value_over() {
+    description_edge(false, true, true)
+}
+
+#[test]
+fn describe_malformed_names_error_frame() {
+    description_edge(false, false, false)
+}
+
+#[test]
+fn describe_malformed_names_one_over() {
+    description_edge(false, false, true)
+}
+
+#[test]
+fn describe_names_interruption_reaps_worker() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut worker = WorkerRuntime::new(&binary(), move |_, _, command| {
+        tx.send(command).unwrap();
+        Ok(json!(true))
+    })
+    .unwrap();
+    quiet(worker.eval(r#"(define (spin) (spin)) (set! yinz-worker-names (lambda () (yinz-command "names") (spin)))"#).unwrap());
+    let pid = worker.process_id();
+    let interrupt = worker.interruption_handle();
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| worker.describe_names());
+        let marker = rx.recv_timeout(yinz_test_support::default_timeout());
+        interrupt.interrupt();
+        assert_eq!(marker.unwrap(), "names");
+        assert!(call.join().unwrap().is_err());
+    });
+    assert!(worker.describe_names().is_err());
+    assert_eq!(
+        unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
 }

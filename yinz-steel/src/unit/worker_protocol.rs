@@ -949,3 +949,143 @@ fn hostcall_payload_accounting() {
         }
     }
 }
+
+#[test]
+fn describe_request_envelopes() {
+    let config = json!({"x":"é\n"});
+    for (op, wire) in [
+        (
+            Operation::Describe {
+                configuration: config.clone(),
+            },
+            r#"{"Call":{"DescribePaneV1":{"configuration":{"x":"é\n"}}}}"#,
+        ),
+        (
+            Operation::Invoke("yinz-pane-declared?".into(), vec![config.clone()]),
+            r#"{"Call":{"Invoke":["yinz-pane-declared?",[{"x":"é\n"}]]}}"#,
+        ),
+        (Operation::DescribeNames, r#"{"Call":"DescribeNames"}"#),
+        (
+            Operation::Invoke("yinz-worker-names".into(), vec![]),
+            r#"{"Call":{"Invoke":["yinz-worker-names",[]]}}"#,
+        ),
+    ] {
+        if wire.contains("\"x\"") {
+            assert_eq!(wire.len(), 46 + serde_json::to_vec(&config).unwrap().len());
+        }
+        let bytes = STEEL_CODEC.encode_json(&Request::Call(op)).unwrap();
+        assert_eq!(bytes, legacy_frame(wire));
+        let decoded: Request = STEEL_CODEC.read_json(&mut Cursor::new(bytes)).unwrap();
+        let Request::Call(ref op) = decoded else {
+            panic!()
+        };
+        assert_eq!(op.kind(), ResultKind::Value);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
+    }
+}
+
+pub(in crate::worker) fn encoded_size(value: &impl serde::Serialize) -> usize {
+    struct Size(usize);
+    impl io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value).unwrap();
+    size.0
+}
+
+pub(in crate::worker) fn legacy_size(value: &Value) -> usize {
+    r#"{"Finished":{"Ok":{"Value":}}}"#.len() + encoded_size(value)
+}
+
+#[test]
+fn describe_legacy_value_accounting() {
+    let check = |value: Value, expected, encoding| {
+        assert_eq!(legacy_size(&value), expected);
+        let arm = Arm::Ok(Output::Value(value));
+        for op in [
+            Operation::Describe {
+                configuration: json!({}),
+            },
+            Operation::DescribeNames,
+        ] {
+            arm.validate(op.kind(), false).unwrap();
+        }
+        let layout = layout(&arm, 0, "out", &Logs::Plain("log".into())).unwrap();
+        assert_eq!(layout.legacy, expected);
+        assert_eq!(layout.encoding, encoding);
+    };
+    for value in [
+        Value::Null,
+        json!(false),
+        json!(true),
+        json!(-42),
+        json!(u64::MAX),
+        json!(3.5),
+        json!(""),
+        json!("é\n\\\"\u{1b}"),
+        json!([]),
+        json!(["é", "b"]),
+        json!([0, 255]),
+        json!([null, true, ["x"]]),
+        json!({"a\n\"":{"$yinz-bytes":"AA=="}}),
+    ] {
+        let legacy = format!(r#"{{"Finished":{{"Ok":{{"Value":{value}}}}}}}"#);
+        assert_eq!(
+            STEEL_CODEC
+                .encode_json(&LegacyReply::Finished(Arm::Ok(Output::Value(
+                    value.clone()
+                ))))
+                .unwrap(),
+            legacy_frame(&legacy)
+        );
+        check(value, legacy.len(), Encoding::Plain);
+    }
+    let cap = 100_663_296;
+    // Each original reply can fill the frame, even if a combined report could not.
+    let mut admitted = vec![];
+    for shape in 0..4 {
+        let wrap = |s: String| match shape {
+            0 => Value::String(s),
+            1 => json!([s]),
+            2 => json!([{"k\n":[{"$yinz-bytes":s}]}]),
+            _ => json!(["", false, s]),
+        };
+        let remaining = cap - legacy_size(&wrap(String::new()));
+        for extra in 0..=1 {
+            let leaf = "\x1b".repeat(remaining / 6) + &"x".repeat(remaining % 6 + extra);
+            let expected = if extra == 1 {
+                Encoding::Limit
+            } else if shape == 0 {
+                Encoding::Compact
+            } else {
+                Encoding::Prefix
+            };
+            let value = wrap(leaf);
+            if extra == 0 {
+                admitted.push(legacy_size(&value));
+                if shape == 3 {
+                    let cause = serde_json::from_value::<Vec<String>>(value.clone()).unwrap_err();
+                    assert_eq!(
+                        cause.to_string(),
+                        serde_json::from_value::<Vec<String>>(json!(["", false]))
+                            .unwrap_err()
+                            .to_string()
+                    );
+                }
+            }
+            check(value, cap + extra, expected);
+        }
+    }
+    // Replacing a standalone Value by [pane, names] adds three array
+    // delimiters and removes one envelope. Both combinations must overflow.
+    for pane in [admitted[0], legacy_size(&json!(true))] {
+        assert!(pane + admitted[1] + 3 - r#"{"Finished":{"Ok":{"Value":}}}"#.len() > MAX_FRAME);
+    }
+}

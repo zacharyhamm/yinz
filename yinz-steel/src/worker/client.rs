@@ -68,7 +68,30 @@ impl From<FinishedError> for EvalError {
     }
 }
 
+/// Test-only observations on one parent. Never copy guest payloads into the trace.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    Now,
+    Budget(Instant, Instant),
+    Stage(&'static str, &'static str),
+    Encoded,
+    Send(Instant),
+    Receive(Instant),
+    Time(Instant, Instant),
+    Read,
+    Blocked,
+    HostStart(Instant),
+    HostEnd(Instant),
+    Validated,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type Observer = Arc<dyn Fn(Observation) -> Instant + Send + Sync>;
+
 pub struct WorkerRuntime {
+    #[cfg(any(test, feature = "test-support"))]
+    observer: Option<Observer>,
     #[cfg(test)]
     pub(super) frames: Option<Vec<(&'static str, usize)>>,
     group: Option<Charges>,
@@ -345,6 +368,8 @@ impl WorkerRuntime {
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
         let (process, transport) = transport::Transport::spawn(command)?;
         let mut runtime = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            observer: None,
             #[cfg(test)]
             frames: None,
             group: None,
@@ -462,6 +487,31 @@ impl WorkerRuntime {
             .map(value))
     }
 
+    /// Seal the evaluated declaration. The host checks the report before discovery.
+    pub fn describe(&mut self, configuration: Value) -> Result<Outcome<bool>> {
+        self.description(
+            Operation::Describe { configuration },
+            "reading the Steel pane declaration",
+        )
+    }
+
+    /// Also used independently when the host has no scan to compare.
+    pub fn describe_names(&mut self) -> Result<Outcome<Vec<String>>> {
+        self.description(Operation::DescribeNames, "reading Steel worker names")
+    }
+
+    // Admit the complete Value first. Even a type diagnostic too large for
+    // a frame stays local, alongside the captures from this stage.
+    fn description<T: serde::de::DeserializeOwned>(
+        &mut self,
+        operation: Operation,
+        context: &'static str,
+    ) -> Result<Outcome<T>> {
+        Ok(self
+            .call(operation)?
+            .map_result(|result| serde_json::from_value(value(result?)).context(context)))
+    }
+
     pub fn bind_worker(&mut self, name: String) -> Result<Outcome<LifecycleResult>> {
         self.lifecycle(Operation::BindWorker(name))
     }
@@ -543,8 +593,22 @@ impl WorkerRuntime {
         Ok(self.request(operation, false)?.ordinary())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn observe(&mut self, observer: impl Fn(Observation) -> Instant + Send + Sync + 'static) {
+        self.observer = Some(Arc::new(observer));
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(observer) = &self.observer {
+            return observer(Observation::Now);
+        }
+        Instant::now()
+    }
+
     fn request(&mut self, operation: Operation, poll: bool) -> Result<Outcome<Output, EvalError>> {
-        let now = Instant::now();
+        let now = self.now();
         #[cfg(test)]
         let now = self
             .probe
@@ -555,6 +619,10 @@ impl WorkerRuntime {
         #[cfg(test)]
         if let Some(probe) = &mut self.probe {
             probe.call_deadline(now, deadline);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(observer) = &self.observer {
+            observer(Observation::Budget(now, deadline));
         }
         self.request_before(operation, deadline, poll)
     }
@@ -600,6 +668,10 @@ impl WorkerRuntime {
         drop(request);
         match self.exchange(frame, deadline, kind, &mut charges) {
             Ok(result) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(observer) = &self.observer {
+                    observer(Observation::Validated);
+                }
                 if let Some(group) = &mut self.group {
                     *group = charges;
                 }
@@ -661,11 +733,20 @@ impl WorkerRuntime {
                     return charges.finish(kind, Some(result), finished);
                 },
             };
-            let started = Instant::now();
+            let started = self.now();
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observer) = &self.observer {
+                observer(Observation::HostStart(started));
+            }
             let reply =
                 (self.host)(actor, permission_id, command).map_err(|error| format!("{error:#}"));
             // The worker is waiting on host I/O, not spending its execution budget.
-            deadline += started.elapsed();
+            let ended = self.now();
+            deadline += ended.duration_since(started);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observer) = &self.observer {
+                observer(Observation::HostEnd(ended));
+            }
             // Drop the primary reply before encoding the small fallback.
             let primary = self.stage(&Request::HostReply(reply));
             let frame = match primary {
@@ -683,11 +764,39 @@ impl WorkerRuntime {
     }
 
     fn stage(&mut self, request: &Request) -> std::result::Result<Vec<u8>, FrameError> {
-        #[cfg(test)]
-        if let Some(probe) = &mut self.probe {
-            return probe.stage(request);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(observer) = &self.observer {
+            let (form, operation) = match request {
+                Request::Call(op) => ("Call", Some(op)),
+                Request::Next(op) => ("Next", Some(op)),
+                Request::Poll(op) => ("Poll", Some(op)),
+                Request::HostReply(_) => ("HostReply", None),
+            };
+            let name = match operation {
+                Some(Operation::Describe { .. }) => "Describe",
+                Some(Operation::DescribeNames) => "DescribeNames",
+                Some(Operation::Invoke(name, _)) if name == "yinz-pane-declared?" => "pane Invoke",
+                Some(Operation::Invoke(name, _)) if name == "yinz-worker-names" => "names Invoke",
+                Some(Operation::Load(_) | Operation::LoadWithRender(_)) => "Load",
+                Some(Operation::Unload) => "Unload",
+                _ => "other",
+            };
+            observer(Observation::Stage(form, name));
         }
-        STEEL_CODEC.encode_json(request)
+        #[cfg(test)]
+        let result = match &mut self.probe {
+            Some(probe) => probe.stage(request),
+            None => STEEL_CODEC.encode_json(request),
+        };
+        #[cfg(not(test))]
+        let result = STEEL_CODEC.encode_json(request);
+        #[cfg(any(test, feature = "test-support"))]
+        if result.is_ok()
+            && let Some(observer) = &self.observer
+        {
+            observer(Observation::Encoded);
+        }
+        result
     }
 
     fn split(&mut self) -> (&mut transport::Transport, Session<'_>) {
@@ -695,6 +804,8 @@ impl WorkerRuntime {
             &mut self.transport,
             Session {
                 process: &self.process,
+                #[cfg(any(test, feature = "test-support"))]
+                observer: self.observer.as_ref(),
                 diagnostics: &mut self.diagnostics,
                 #[cfg(test)]
                 probe: &mut self.probe,
@@ -757,6 +868,8 @@ impl WorkerRuntime {
 
 struct Session<'a, P = Process> {
     process: &'a P,
+    #[cfg(any(test, feature = "test-support"))]
+    observer: Option<&'a Observer>,
     diagnostics: &'a mut Diagnostics,
     #[cfg(test)]
     probe: &'a mut Option<tests::Probe>,

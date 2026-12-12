@@ -93,6 +93,12 @@ pub(super) enum Operation {
     Metadata(crate::ServerMetadata),
     Value(String),
     Invoke(String, Vec<Value>),
+    // Match the former pane Invoke's 46 bytes beyond the configuration.
+    #[serde(rename = "DescribePaneV1")]
+    Describe {
+        configuration: Value,
+    },
+    DescribeNames,
     // Keep the former Invoke envelopes (43, 47 and 44 bytes beyond the arguments).
     #[serde(rename = "BindNamedSteelWorkerToHandler")]
     BindWorker(String),
@@ -505,7 +511,9 @@ impl Operation {
         match self {
             Self::Metadata(_) => ResultKind::Unit,
             Self::Eval { .. } => ResultKind::Eval,
-            Self::Value(_) | Self::Invoke(..) => ResultKind::Value,
+            Self::Value(_) | Self::Invoke(..) | Self::Describe { .. } | Self::DescribeNames => {
+                ResultKind::Value
+            },
             Self::UnloadStatus => ResultKind::UnloadStatus,
             Self::Render(..) => ResultKind::Render,
             Self::BindWorker(_)

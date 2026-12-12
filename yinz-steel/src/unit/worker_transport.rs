@@ -1256,3 +1256,226 @@ fn scoped_hostcall_preserves_encoded_admission() {
     worker.process.terminate();
     guard.verify(Cause::Terminate, None);
 }
+
+#[test]
+fn describe_configuration_fit_and_unsent_over() {
+    for typed in [false, true] {
+        let mut w = worker();
+        let pid = w.process_id();
+        w.eval(
+            r#"(define calls 0)
+          (set! yinz-pane-declared? (lambda (cfg)
+            (set! calls (+ calls 1))
+            (equal? (hash-ref cfg "x") (make-string 16777207 (integer->char 27)))))"#,
+        )
+        .unwrap()
+        .result
+        .unwrap();
+        for extra in ["", "x"] {
+            let cfg = json!({"x":"\x1b".repeat(16_777_207)+extra});
+            assert_eq!(
+                46 + protocol::tests::encoded_size(&cfg),
+                PAYLOAD_CAP + extra.len()
+            );
+            w.frames = Some(vec![]);
+            w.probe = Some(Probe::default());
+            let result = if typed {
+                w.describe(cfg)
+            } else {
+                w.invoke("yinz-pane-declared?", vec![cfg])
+                    .map(|out| out.map(|v| v.as_bool().unwrap()))
+            };
+            if extra.is_empty() {
+                assert!(result.unwrap().result.unwrap());
+                assert_eq!(w.frames.as_ref().unwrap()[0], ("call", PAYLOAD_CAP));
+                w.probe = None;
+            } else {
+                assert_eq!(
+                    format!("{:#}", result.unwrap_err()),
+                    "serialize Steel worker frame: Steel worker frame exceeds 96 MiB"
+                );
+                assert_unsent(&mut w, StageFailure::Cap);
+                assert!(w.frames.as_ref().unwrap().is_empty());
+            }
+            assert_eq!(w.value("calls").unwrap().result.unwrap(), 1);
+            assert_recovery(&mut w, pid);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn describe_stage_deadlines() {
+    use Observation::*;
+    let mut w = worker();
+    let start = Instant::now();
+    let clock = Arc::new(Mutex::new((start, Vec::new())));
+    let trace = clock.clone();
+    w.observe(move |event| {
+        let mut state = trace.lock().unwrap();
+        let now = state.0;
+        match event {
+            Now => (),
+            Time(t, d) => {
+                assert_eq!(now, t);
+                assert!(matches!(d.duration_since(t).as_secs(), 20 | 23));
+            },
+            Read | Blocked => (),
+            // Header and body (and any retries) check the same deadline.
+            Send(_) if state.1.last() == Some(&(now, event)) => (),
+            _ => state.1.push((now, event)),
+        }
+        if matches!(event, Stage(..)) {
+            state.0 += Duration::from_secs(7);
+        }
+        if matches!(event, Receive(_)) {
+            state.0 += Duration::from_secs(3);
+        }
+        if start.elapsed() >= DEADLINE {
+            return start + 4 * DEADLINE;
+        }
+        state.0
+    });
+    w.probe = Some(Probe {
+        capture_wire: true,
+        ..Default::default()
+    });
+    assert!(!w.group().describe(json!({})).unwrap().result.unwrap());
+    {
+        let mut state = clock.lock().unwrap();
+        assert_eq!(state.0, start + Duration::from_secs(10));
+        state.0 += Duration::from_secs(40);
+    }
+    assert!(w
+        .group()
+        .describe_names()
+        .unwrap()
+        .result
+        .unwrap()
+        .is_empty());
+    let state = clock.lock().unwrap();
+    assert_eq!(state.0, start + Duration::from_secs(60));
+    let mut expected = vec![];
+    for (offset, name) in [(0, "Describe"), (50, "DescribeNames")] {
+        let origin = start + Duration::from_secs(offset);
+        let sent = origin + Duration::from_secs(7);
+        let deadline = origin + Duration::from_secs(30);
+        expected.extend([
+            (origin, Budget(origin, deadline)),
+            (origin, Stage("Call", name)),
+            (sent, Encoded),
+            (sent, Send(deadline)),
+            (sent, Receive(deadline)),
+            (sent + Duration::from_secs(3), Validated),
+        ]);
+    }
+    assert_eq!(state.1, expected);
+    let probe = w.probe.as_ref().unwrap();
+    assert_eq!(
+        probe.stages[0].frame,
+        Some(legacy_frame(
+            r#"{"Call":{"DescribePaneV1":{"configuration":{}}}}"#
+        ))
+    );
+    assert_eq!(
+        probe.stages[1].frame,
+        Some(legacy_frame(r#"{"Call":"DescribeNames"}"#))
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn describe_expiry_reaps_each_stage() {
+    for pane in [true, false] {
+        for expire in [false, true] {
+            let mut w = worker();
+            let pid = w.process_id();
+            if !pane {
+                assert!(!w.group().describe(json!({})).unwrap().result.unwrap());
+            }
+            let start = Instant::now();
+            let edge = start + DEADLINE
+                - if expire {
+                    Duration::ZERO
+                } else {
+                    Duration::from_nanos(1)
+                };
+            let clock = Arc::new(Mutex::new((start, false)));
+            let trace = clock.clone();
+            w.observe(move |event| {
+                let mut state = trace.lock().unwrap();
+                if start.elapsed() >= DEADLINE {
+                    return start + DEADLINE;
+                }
+                match event {
+                    Observation::Read => state.0 = edge,
+                    Observation::Time(t, d) if t == edge => {
+                        assert_eq!(d, start + DEADLINE);
+                        state.1 = true;
+                    },
+                    Observation::Validated => assert!(!expire),
+                    _ => (),
+                }
+                state.0
+            });
+            let result = if pane {
+                w.group().describe(json!({})).map(|o| o.result.unwrap())
+            } else {
+                w.group()
+                    .describe_names()
+                    .map(|o| !o.result.unwrap().is_empty())
+            };
+            assert!(clock.lock().unwrap().1);
+            if expire {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Steel worker exceeded 30 second deadline"
+                );
+                assert!(w.failed);
+                reaped(pid);
+                assert!(w.describe_names().is_err());
+            } else {
+                assert!(!result.unwrap());
+                w.observer = None;
+                assert_recovery(&mut w, pid);
+            }
+        }
+    }
+
+    // The pane is complete. After the guest has entered discovery and the
+    // marker reply has been sent, let a stalled read consume the entire budget.
+    let mut w = worker();
+    let pid = w.process_id();
+    w.eval(
+        r#"(define (spin) (spin))
+      (set! yinz-worker-names (lambda () (yinz-command "entered") (spin)))"#,
+    )
+    .unwrap()
+    .result
+    .unwrap();
+    assert!(!w.group().describe(json!({})).unwrap().result.unwrap());
+    let start = Instant::now();
+    let clock = Arc::new(Mutex::new((false, false)));
+    let trace = clock.clone();
+    w.observe(move |event| {
+        let mut observed = trace.lock().unwrap();
+        match event {
+            Observation::HostEnd(_) => observed.0 = true,
+            Observation::Blocked if observed.0 => observed.1 = true,
+            Observation::Validated => panic!("no terminal reply"),
+            _ => (),
+        }
+        if observed.1 || start.elapsed() >= DEADLINE {
+            start + DEADLINE
+        } else {
+            start
+        }
+    });
+    assert_eq!(
+        w.group().describe_names().unwrap_err().to_string(),
+        "Steel worker exceeded 30 second deadline"
+    );
+    assert_eq!(*clock.lock().unwrap(), (true, true));
+    reaped(pid);
+    assert!(w.describe_names().is_err());
+}

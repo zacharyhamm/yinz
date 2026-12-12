@@ -8,10 +8,7 @@ use yinz_steel::worker::{MAX_WORKERS, MAX_WORKER_NAME_BYTES, MIN_WORKER_NAME_BYT
 
 impl SteelPlugin {
     pub(crate) fn worker_names(&mut self) -> Result<Vec<String>> {
-        let names = self.with_runtime(false, |runtime| {
-            serde_json::from_value::<Vec<String>>(runtime.invoke("yinz-worker-names", vec![])?)
-                .context("reading Steel worker names")
-        })?;
+        let names = self.with_runtime(false, |runtime| runtime.describe_names())?;
         if names.len() > MAX_WORKERS
             || names
                 .iter()
@@ -29,12 +26,7 @@ impl SteelPlugin {
     ) -> Result<bool> {
         let configuration =
             serde_json::to_value(configuration).context("encoding pane configuration")?;
-        self.with_runtime(false, |runtime| {
-            serde_json::from_value::<bool>(
-                runtime.invoke("yinz-pane-declared?", vec![configuration])?,
-            )
-            .context("reading the Steel pane declaration")
-        })
+        self.with_runtime(false, |runtime| runtime.describe(configuration))
     }
 }
 

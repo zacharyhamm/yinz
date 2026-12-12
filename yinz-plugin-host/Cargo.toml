@@ -57,6 +57,7 @@ close_fds = "0.3.2"
 nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
 
 [dev-dependencies]
+yinz-steel = { path = "../yinz-steel", features = ["test-support"] }
 yinz-bus = { path = "../yinz-bus", features = ["test-support"] }
 rusqlite = { version = "0.30", default-features = false, features = ["bundled"] }
 interprocess = { workspace = true }

@@ -172,13 +172,21 @@ impl SteelHooks for Session<'_> {
         self.drain(pipe, Drain::Live)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn now(&self) -> Instant {
-        self.probe
+        if let Some(observer) = self.observer {
+            return observer(Observation::Now);
+        }
+        #[cfg(test)]
+        if let Some(now) = self
+            .probe
             .as_ref()
             .and_then(|p| p.watch.as_ref())
             .and_then(|w| w.now)
-            .unwrap_or_else(Instant::now)
+        {
+            return now;
+        }
+        Instant::now()
     }
     #[cfg(test)]
     fn fault(&mut self, stream: Option<PipeStream>) -> std::io::Result<()> {
@@ -199,11 +207,28 @@ impl SteelHooks for Session<'_> {
         }
         Ok(())
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn observe(&mut self, event: Transfer<'_>) -> Result<()> {
+        if let Some(observer) = self.observer {
+            let observation = match &event {
+                Transfer::Send(d) => Some(Observation::Send(*d)),
+                Transfer::Receive(d) => Some(Observation::Receive(*d)),
+                Transfer::Time(now, d) => Some(Observation::Time(*now, *d)),
+                Transfer::Read(_, Ok(n), _) if *n > 0 => Some(Observation::Read),
+                Transfer::Read(_, Err(e), _) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Some(Observation::Blocked)
+                },
+                _ => None,
+            };
+            if let Some(observation) = observation {
+                observer(observation);
+            }
+        }
+        #[cfg(test)]
         if let Some(w) = self.probe.as_mut().and_then(|p| p.watch.as_mut()) {
             w.observe(&event);
         }
+        #[cfg(test)]
         match event {
             Transfer::Send(deadline) => {
                 if let Some(p) = self.probe {
@@ -253,7 +278,7 @@ impl SteelHooks for Session<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use yinz_plugin_protocol::exchange::Transfer;
 #[cfg(test)]
 pub(super) enum Fixture {

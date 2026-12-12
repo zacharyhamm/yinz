@@ -11367,3 +11367,62 @@ fn typed_worker_ops_name_limits() {
     drop(observations);
     test.bridge.unload_plugin(PluginId::new(400)).unwrap();
 }
+
+#[test]
+fn describe_shape_precedes_roster_limits() {
+    use crate::background_worker::tests::Observations;
+    use crate::steel::describe_observation::{observe, Event as Report};
+    let _owner = rv::direct().expect("direct owner");
+    let dir = tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("roster.scm");
+    let before = crate::steel::runtime_count();
+    for (body, valid) in [
+        (r#"'("z" "é" "a" "é" "z")"#, true),
+        (r#"(list "" #f)"#, false),
+        (
+            r#"(append (map (lambda (i) "x") (range 17)) (list #f))"#,
+            false,
+        ),
+    ] {
+        let source = format!("(set! yinz-worker-names (lambda () {body}))");
+        std::fs::write(&path, &source).unwrap();
+        let mut env = crate::test_env::test_env();
+        env.plugin_config.path = path.clone();
+        env.plugin_config.location = RunPluginLocation::File(path.clone());
+        let client = env.client_id;
+        let spawns = Observations::new(&path);
+        let (sent, received) = std::sync::mpsc::channel();
+        let _guard = observe(&path, move |c, g, active, event| {
+            if matches!(
+                event,
+                Report::Names | Report::Describe(_) | Report::Invoke(_)
+            ) {
+                sent.send((c, g, active, event)).unwrap();
+            }
+        });
+        let mut plugin =
+            crate::steel::SteelPlugin::new(&source, &path, env, Default::default()).unwrap();
+        let generation = plugin.generation();
+        let result = plugin.worker_names();
+        if valid {
+            assert_eq!(result.unwrap(), ["z", "é", "a", "é", "z"]);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "reading Steel worker names");
+            assert_eq!(
+                error
+                    .downcast_ref::<serde_json::Error>()
+                    .unwrap()
+                    .to_string(),
+                "invalid type: boolean \x60false\x60, expected a string"
+            );
+        }
+        plugin.dispose_with_cleanup(false);
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [(client, generation, true, Report::Names)]
+        );
+        assert_eq!(crate::steel::runtime_count(), before);
+        spawns.no_more();
+    }
+}

@@ -653,7 +653,7 @@ fn a_declaration_the_scan_cannot_see_fails_the_load() {
         toast(
             i,
             plugin,
-            "(yinz-declare-pane) must appear literally at the top level of the entry file",
+            "(yinz-declare-pane) must appear literally at the top level of the entry file (found no pane, evaluated a pane)",
         )
     });
     assert!(added(&session.log.lock(), plugin).is_empty());

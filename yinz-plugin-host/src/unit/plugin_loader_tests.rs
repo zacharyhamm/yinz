@@ -1897,3 +1897,843 @@ fn loader_reports_root_setup_and_import_failures_separately() {
     assert_eq!(test.bridge.all_plugin_ids(), [(PluginId::new(100), client)]);
     test.bridge.unload_plugin(PluginId::new(100)).unwrap();
 }
+
+// One real loader and its pinned executor per case. The trace observes three
+// independent boundaries: host callbacks, staged requests and guest commands.
+mod description {
+    use super::*;
+    use crate::steel::{
+        describe_observation::{self, Event as Report},
+        source_observation,
+    };
+    use serde_json::json;
+    use std::time::Instant;
+    use yinz_steel::worker::Observation as Wire;
+    use yinz_test_support::Watched;
+    use Report::*;
+
+    pub(super) const LITERAL: &str = "(yinz-declare-pane)";
+    pub(super) const HIDDEN: &str = "(begin (yinz-declare-pane))";
+    pub(super) const NORMAL: &str = "(original cfg)";
+    pub(super) const EMPTY: &str = "'()";
+    pub(super) const LIMIT: &str =
+        "result exceeds worker transport limit: serialize Steel worker frame: Steel worker frame exceeds 96 MiB";
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Exit {
+        Success,
+        NoScan,
+        Mismatch,
+        PaneError,
+        NamesError,
+        Roster,
+        BeforePane,
+        BeforeHeadless,
+        AfterPane,
+        DuringPane,
+        DuringNames,
+        Cancel,
+    }
+    use Exit::*;
+
+    struct Capture(Mutex<Vec<String>>);
+    static LOG: Capture = Capture(Mutex::new(Vec::new()));
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record<'_>) {
+            let line = r.args().to_string();
+            if line.starts_with("[plugin-source:") {
+                self.0.lock().unwrap().push(line);
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Step {
+        Host(Report, bool),
+        Transport(Wire),
+        Line(String),
+    }
+
+    struct Trace {
+        origin: Instant,
+        seconds: u64,
+        timed: bool,
+        names: bool,
+        records: Vec<(u64, u64, Step)>,
+    }
+
+    impl Trace {
+        fn push(&mut self, g: u64, step: Step) {
+            self.records.push((g, self.seconds, step));
+        }
+        fn host(&mut self, g: u64, active: bool, event: Report) {
+            if event == Published {
+                for line in std::mem::take(&mut *LOG.0.lock().unwrap()) {
+                    self.push(g, Step::Line(line));
+                }
+            }
+            if self.timed {
+                match event {
+                    Names => self.names = true,
+                    Inactive if self.names => self.timed = false,
+                    _ => (),
+                }
+            }
+            self.push(g, Step::Host(event.clone(), active));
+            if self.timed {
+                self.seconds += match event {
+                    Finish(_) if !self.names => 17,
+                    Comparing(..) => 11,
+                    Matched => 12,
+                    Command(_) if self.names => 4,
+                    _ => 0,
+                };
+            }
+        }
+
+        fn wire(&mut self, g: u64, event: Wire) -> Instant {
+            use Wire::*;
+            // Even a missing reply must eventually expire in real time.
+            if self.timed && self.origin.elapsed() >= Duration::from_secs(30) {
+                return self.origin + Duration::from_secs(120);
+            }
+            if !self.timed {
+                if matches!(event, Stage(..) | Validated) {
+                    self.push(g, Step::Transport(event));
+                }
+                return Instant::now();
+            }
+            if !matches!(event, Now | Read | Blocked) {
+                self.push(g, Step::Transport(event));
+            }
+            self.seconds += match event {
+                Stage("Call", _) => 7,
+                Stage("HostReply", _) if self.names => 1,
+                // Receipt of the marker is the first read of the pane call.
+                Receive(_) if !self.names && self.seconds == 7 => 3,
+                _ => 0,
+            };
+            self.origin + Duration::from_secs(self.seconds)
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn verify_clock(&self, g: u64, tag: &str) {
+            use Step::*;
+            use Wire::*;
+            let at = |s| self.origin + Duration::from_secs(s);
+            let mut actual = vec![];
+            let mut checked = vec![];
+            for (generation, s, step) in &self.records {
+                assert_eq!(*generation, g);
+                match step {
+                    Transport(Time(t, d)) => {
+                        assert_eq!(*t, at(*s));
+                        assert_eq!(
+                            *d,
+                            at(match *s {
+                                7 | 10 => 30,
+                                57 => 80,
+                                62 => 84,
+                                _ => panic!("unexpected transfer at {s}"),
+                            })
+                        );
+                        checked.push(*s);
+                        continue;
+                    },
+                    Transport(Send(_)) if actual.last() == Some(&(*s, step.clone())) => continue,
+                    _ => (),
+                }
+                actual.push((*s, step.clone()));
+                if *step == Host(Inactive, false) && *s == 62 {
+                    break;
+                }
+            }
+            for t in [7, 10, 57, 62] {
+                assert!(checked.contains(&t));
+            }
+            let marker = |s: &str| Host(Command(format!("describe-{s}")), true);
+            let line = |s: &str| Line(format!("{tag}{s}"));
+            assert_eq!(
+                actual,
+                [
+                    (0, Host(Initialized, false)),
+                    (0, Host(Describe(json!({"mode":"test"})), true)),
+                    (0, Transport(Budget(at(0), at(30)))),
+                    (0, Transport(Stage("Call", "Describe"))),
+                    (7, Transport(Encoded)),
+                    (7, Transport(Send(at(30)))),
+                    (7, Transport(Receive(at(30)))),
+                    (10, Transport(HostStart(at(10)))),
+                    (10, marker("pane")),
+                    (10, Transport(HostEnd(at(10)))),
+                    (10, Transport(Stage("HostReply", "other"))),
+                    (10, Transport(Encoded)),
+                    (10, Transport(Send(at(30)))),
+                    (10, Transport(Receive(at(30)))),
+                    (10, Transport(Validated)),
+                    (10, Host(Finish(true), true)),
+                    (27, line("pane")),
+                    (27, line("P")),
+                    (27, Host(Published, true)),
+                    (27, Host(Inactive, false)),
+                    (27, Host(Comparing(true, true), false)),
+                    (38, Host(Matched, false)),
+                    (50, Host(Names, true)),
+                    (50, Transport(Budget(at(50), at(80)))),
+                    (50, Transport(Stage("Call", "DescribeNames"))),
+                    (57, Transport(Encoded)),
+                    (57, Transport(Send(at(80)))),
+                    (57, Transport(Receive(at(80)))),
+                    (57, Transport(HostStart(at(57)))),
+                    (57, marker("names")),
+                    (61, Transport(HostEnd(at(61)))),
+                    (61, Transport(Stage("HostReply", "other"))),
+                    (62, Transport(Encoded)),
+                    (62, Transport(Send(at(84)))),
+                    (62, Transport(Receive(at(84)))),
+                    (62, Transport(Validated)),
+                    (62, Host(Finish(true), true)),
+                    (62, line("names")),
+                    (62, line("N")),
+                    (62, Host(Published, true)),
+                    (62, Host(Inactive, false))
+                ]
+            );
+        }
+    }
+
+    fn source(declaration: &str, pane: &str, names: &str, exit: Exit) -> String {
+        let hold = |stage| {
+            if stage == exit {
+                r#"(marker "describe-hold")"#
+            } else {
+                ""
+            }
+        };
+        let seal = if exit == NoScan { "" } else { "(check-sealed)" };
+        format!(
+            r#"
+        {declaration}
+        (define original yinz-pane-declared?)
+        (define (marker name)
+            (define failure (with-handler (lambda (e) (error-object-message e)) (yinz-command name)))
+            (unless (equal? failure "host commands are unavailable during module initialization")
+              (error "unexpected authority" failure)))
+        (define (check-sealed)
+          (unless (string-contains? (with-handler (lambda (e) (error-object-message e)) (yinz-declare-pane))
+                   "yinz-declare-pane must be a top-level form of the plugin's entry file")
+            (error "unsealed")))
+        (set! yinz-pane-declared? (lambda (cfg)
+            (marker "describe-pane") {pane_hold}
+            (display "pane") (yinz-raw-display "P" yinz-log-port) {pane}))
+        (set! yinz-worker-names (lambda ()
+            (marker "describe-names") {names_hold} {seal}
+            (display "names") (yinz-raw-display "N" yinz-log-port) {names}))
+        (define (load config) {seal} (yinz-command (hash "Subscribe" '("ConfigWasWrittenToDisk"))))
+        (define (render rows columns) "size ready;")
+        "#,
+            pane_hold = hold(DuringPane),
+            names_hold = hold(DuringNames)
+        )
+    }
+
+    fn prepare(test: &mut TestBridge, source: &str, scan: Option<bool>) -> LoadingContext {
+        let id = PluginId::new(607);
+        test.bridge.cancel_token(id);
+        test.bridge.plugin_executor.register_plugin(id);
+        let path = test._dirs[0]
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("describe.scm");
+        std::fs::write(&path, source).unwrap();
+        let config = PluginConfig::from_run_plugin(&RunPlugin {
+            location: RunPluginLocation::File(path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut context = LoadingContext::new(
+            &test.bridge,
+            None,
+            config,
+            id,
+            ClientId::new(1),
+            None,
+            Size { rows: 5, cols: 20 },
+        )
+        .unwrap();
+        context
+            .plugin_config
+            .initial_userspace_configuration
+            .insert("mode", "test");
+        context.plugin_own_cache_dir = path.with_file_name("cache");
+        if let Some(declared) = scan {
+            let readable = yinz_steel::manifest::readable_pane_declaration(source)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                readable.applies(
+                    context
+                        .plugin_config
+                        .initial_userspace_configuration
+                        .inner()
+                ),
+                declared
+            );
+            test.bridge.panes.lock().unwrap().request(id, 0, shown());
+            context.pane_ticket = Some(PaneTicket {
+                load_id: 0,
+                reload: false,
+            });
+            assert!(context.declare_pane(&test.bridge.senders).unwrap());
+            assert_eq!(context.prefetched_source.as_ref().unwrap().path, path);
+        }
+        assert_eq!(context.prefetched_declaration, scan);
+        assert_eq!(context.panes.lock().unwrap().scanned(id), scan);
+        context
+    }
+
+    pub(super) fn run(
+        exit: Exit,
+        declaration: &str,
+        pane: &str,
+        names: &str,
+    ) -> Option<anyhow::Error> {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            log::set_logger(&LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let primary = ClientId::new(1);
+        let peer = ClientId::new(2);
+        let gate = match exit {
+            BeforePane | BeforeHeadless => Some(Initialized),
+            AfterPane | Cancel => Some(Matched),
+            DuringPane | DuringNames => Some(Command("describe-hold".into())),
+            _ => None,
+        };
+        let mut test = TestBridge::new();
+        let clients = [primary, peer];
+        test.connect(&clients[..if gate.is_some() { 2 } else { 1 }]);
+        let scan = (exit != NoScan).then_some(declaration == LITERAL);
+        let context = prepare(&mut test, &source(declaration, pane, names, exit), scan);
+        let id = context.plugin_id;
+        let cancel = context.cancel.clone();
+        let attachment = context.client_cancel.clone();
+        let tokens = context.client_cancellations.lock().unwrap();
+        assert!(Arc::ptr_eq(&tokens[&primary], &attachment));
+        assert!(!attachment.load(Ordering::Acquire));
+        assert!(!context.plugin_config.is_shared());
+        assert!(test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .load_is_current(id, &cancel));
+        if gate.is_some() {
+            assert!(!tokens[&peer].load(Ordering::Acquire));
+        }
+        drop(tokens);
+        let path = context.plugin_config.path.clone();
+        let identity = crate::plugin_authoring::LogIdentity::new(
+            &context.plugin_config.location,
+            &path,
+            &context.plugin_cwd,
+        )
+        .marker();
+        let tag = format!("{identity} [steel:{}] ", path.display());
+        let workers = crate::background_worker::tests::Observations::new(&path);
+        let trace = Arc::new(Mutex::new(Trace {
+            origin: Instant::now(),
+            seconds: 0,
+            timed: exit == Success,
+            names: false,
+            records: vec![],
+        }));
+        let observed = trace.clone();
+        let _source = source_observation::observe(&path, move |g, phase| {
+            if let source_observation::Phase::Evaluated(runtime) = phase {
+                let wire = observed.clone();
+                runtime.observe(move |event| wire.lock().unwrap().wire(g, event));
+            }
+        });
+        let interrupted = Watched::new(false);
+        let tripped = interrupted.clone();
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let barrier = Mutex::new(Some(wait));
+        let observed = trace.clone();
+        let generations = Arc::new(Mutex::new(Vec::new()));
+        let seen = generations.clone();
+        let pause = gate.clone();
+        let _host = describe_observation::observe(&path, move |client, g, active, event| {
+            if event == Initialized {
+                seen.lock().unwrap().push((client, g));
+            }
+            if !seen.lock().unwrap().contains(&(client, g)) {
+                return;
+            }
+            observed.lock().unwrap().host(g, active, event.clone());
+            if event == Interrupted {
+                *tripped.lock() = true;
+            }
+            if client == primary && Some(&event) == pause.as_ref() {
+                let wait = barrier.lock().unwrap().take().unwrap();
+                entered.send(active).unwrap();
+                wait.recv_timeout(yinz_test_support::default_timeout())
+                    .expect("release description stage");
+            }
+        });
+        let (done, completion) = mpsc::channel();
+        test.bridge.plugin_executor.execute_for_plugin_tagged(
+            id,
+            "describe load",
+            false,
+            move |senders, map, clients| {
+                let mut loader = PluginLoader::new(context, senders, map, clients);
+                let result = loader.start_plugin();
+                drop(loader);
+                done.send((result, crate::steel::runtime_count())).unwrap();
+            },
+        );
+        let held = HeldLoad {
+            release,
+            done: completion,
+        };
+        let (result, runtimes) = if gate.is_some() {
+            let active = matches!(exit, DuringPane | DuringNames);
+            assert_eq!(started.recv_timeout(rv::default_timeout()).unwrap(), active);
+            if matches!(exit, AfterPane | DuringNames | Cancel) {
+                let lines = trace.lock().unwrap().lines();
+                assert_eq!(lines, [format!("{tag}pane"), format!("{tag}P")]);
+            }
+            if exit == Cancel {
+                cancel.store(true, Ordering::Release);
+            } else {
+                test.bridge.remove_client(primary);
+                assert!(attachment.load(Ordering::Acquire));
+                assert!(!cancel.load(Ordering::Acquire));
+            }
+            if active {
+                interrupted.wait_until(
+                    "watcher interrupted active guest",
+                    rv::default_timeout(),
+                    |v| v.then_some(()),
+                );
+            }
+            held.finish()
+        } else {
+            held.wait()
+        };
+        let survivor = match exit {
+            BeforeHeadless | AfterPane | DuringNames => Some(peer),
+            Success | NoScan => Some(primary),
+            _ => None,
+        };
+        assert_eq!(result.is_ok(), survivor.is_some(), "{exit:?}: {result:?}");
+        let ids = generations.lock().unwrap().clone();
+        let old = ids[0].1;
+        assert_eq!(ids[0].0, primary);
+        assert_eq!(ids.len(), if survivor == Some(peer) { 2 } else { 1 });
+        let live = ids.last().unwrap().1;
+        if survivor == Some(peer) {
+            assert_eq!(ids[1].0, peer);
+            assert_ne!(live, old);
+        }
+        let expected = survivor.map(|c| (id, c)).into_iter().collect::<Vec<_>>();
+        assert_eq!(runtimes, expected.len());
+        assert_eq!(test.bridge.all_plugin_ids(), expected);
+        test.settle(id);
+        assert_eq!(test.bridge.all_plugin_ids(), expected);
+        assert_eq!(executor_runtime_count(&test, id), expected.len());
+        assert_eq!(
+            test.bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .has_available_instance(id),
+            survivor.is_some()
+        );
+        let mut ticks = vec![];
+        let mut subscriptions = vec![];
+        for (instruction, _) in test.receiver::<PluginInstruction>().try_iter() {
+            match instruction {
+                PluginInstruction::PluginTick(i, c, g) => ticks.push((i, c, g)),
+                PluginInstruction::PluginSubscribedToEvents(i, c, events, ..) => {
+                    assert!(events.contains(&EventType::ConfigWasWrittenToDisk));
+                    subscriptions.push((i, c));
+                },
+                _ => (),
+            }
+        }
+        assert_eq!(subscriptions, expected);
+        assert_eq!(
+            ticks,
+            survivor
+                .map(|c| (id, c, live))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        if let Some(client) = survivor {
+            let map = test.bridge.plugin_map.lock().unwrap();
+            assert!(map.contains_generation(id, live));
+            assert_eq!(
+                map.get_running_plugin(id, Some(client))
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .generation(),
+                Some(live)
+            );
+            drop(map);
+            let (shutdown, _) = tokio::sync::mpsc::channel(1);
+            test.bridge.plugin_tick(id, live, shutdown);
+            test.settle(id);
+            let rendered = frames_by_client(&mut test, id);
+            if scan == Some(true) {
+                assert_eq!(rendered, [(client, "size ready".into())]);
+            } else {
+                assert!(rendered.is_empty());
+            }
+            // Queue the barrier before unload unregisters this executor assignment.
+            let release = test.hold_executor(id);
+            test.bridge.unload_plugin(id).unwrap();
+            let (tx, rx) = mpsc::channel();
+            test.bridge
+                .plugin_executor
+                .execute_for_plugin(id, move |_, _, _| {
+                    tx.send(crate::steel::runtime_count()).unwrap();
+                });
+            release.send(()).unwrap();
+            assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), 0);
+        }
+        assert!(test.bridge.all_plugin_ids().is_empty());
+        workers.no_more();
+        // A dropped mailbox routes a late completion as a plain generation event.
+        for (client, g) in &ids {
+            test.bridge
+                .senders
+                .send_plugin_event(id, *client, Some(*g), Event::InputReceived)
+                .unwrap();
+            assert!(test.receiver::<PluginInstruction>().try_iter().any(|(i,_)|
+                matches!(i,PluginInstruction::PluginEvent(p,c,n,Event::InputReceived) if (p,c,n)==(id,*client,*g))));
+        }
+        assert!(LOG.0.lock().unwrap().is_empty());
+        let observed = trace.lock().unwrap();
+        observed.verify(exit, old, live, &tag);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if exit == Success {
+            observed.verify_clock(old, &tag);
+        }
+        result.err().inspect(|error| {
+            assert_eq!(
+                error.to_string(),
+                format!("failed to start the script plugin at '{}'", path.display())
+            );
+        })
+    }
+
+    impl Trace {
+        fn lines(&self) -> Vec<String> {
+            self.records
+                .iter()
+                .filter_map(|(_, _, step)| match step {
+                    Step::Line(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn verify(&self, exit: Exit, old: u64, live: u64, tag: &str) {
+            use Step::*;
+            // Match every query and marker, including failed generic attempts.
+            let mut actual = vec![];
+            for (g, _, step) in &self.records {
+                match step {
+                    Host(
+                        Describe(_) | Names | Invoke(_) | Command(_) | Comparing(..) | Matched
+                        | RegistrationSkipped | Disposed,
+                        _,
+                    )
+                    | Line(_)
+                    | Transport(Wire::Stage(
+                        _,
+                        "Describe" | "DescribeNames" | "pane Invoke" | "names Invoke" | "Load"
+                        | "Unload",
+                    )) => actual.push((*g, step.clone())),
+                    _ => (),
+                }
+            }
+            let mut expected = vec![];
+            for (g, case) in [(old, exit), (live, Success)] {
+                let mut push = |step| expected.push((g, step));
+                let marker = |name: &str| Host(Command(format!("describe-{name}")), true);
+                let line = |text: &str| Line(format!("{tag}{text}"));
+                if !matches!(case, NoScan | BeforePane | BeforeHeadless) {
+                    push(Host(Describe(json!({"mode":"test"})), true));
+                    push(Transport(Wire::Stage("Call", "Describe")));
+                    push(marker("pane"));
+                    if exit == DuringPane {
+                        push(marker("hold"));
+                    }
+                    if case != DuringPane {
+                        push(line("pane"));
+                        push(line("P"));
+                    }
+                }
+                if !matches!(case, NoScan | PaneError | DuringPane) {
+                    let scanned = exit != BeforeHeadless && case != Mismatch;
+                    let evaluated =
+                        !matches!(case, BeforePane | BeforeHeadless) && exit != BeforeHeadless;
+                    push(Host(Comparing(scanned, evaluated), false));
+                    if scanned == evaluated {
+                        push(Host(Matched, false));
+                    }
+                }
+                if matches!(case, Success | NoScan | DuringNames | NamesError | Roster) {
+                    push(Host(Names, true));
+                    push(Transport(Wire::Stage("Call", "DescribeNames")));
+                    push(marker("names"));
+                    if exit == DuringNames {
+                        push(marker("hold"));
+                    }
+                    if case != DuringNames {
+                        push(line("names"));
+                        push(line("N"));
+                    }
+                }
+                if matches!(case, AfterPane | BeforeHeadless) {
+                    push(Host(RegistrationSkipped, false));
+                }
+                if matches!(case, Success | NoScan) {
+                    push(Transport(Wire::Stage("Next", "Load")));
+                    push(Transport(Wire::Stage("Next", "Unload")));
+                }
+                push(Host(Disposed, false));
+                if live == old || case == Success {
+                    break;
+                }
+            }
+            assert_eq!(actual, expected, "{exit:?}");
+            if matches!(exit, DuringNames | DuringPane) {
+                let start = self
+                    .records
+                    .iter()
+                    .position(|(_, _, s)| matches!(s, Host(Interrupted, true)))
+                    .unwrap();
+                let before_dispose = self.records[start..]
+                    .iter()
+                    .take_while(|(_, _, s)| *s != Host(Disposed, false))
+                    .collect::<Vec<_>>();
+                assert!(before_dispose
+                    .iter()
+                    .any(|(_, _, s)| *s == Host(Finish(false), true)));
+                assert!(!before_dispose
+                    .iter()
+                    .any(|(_, _, s)| *s == Transport(Wire::Validated)));
+            }
+        }
+    }
+}
+
+use description::{run as describe_load, Exit as DescriptionExit, EMPTY, HIDDEN, LITERAL, NORMAL};
+
+fn description_error(error: anyhow::Error, reason: &str) {
+    let causes = error
+        .chain()
+        .skip(1)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(causes, [reason]);
+}
+
+#[test]
+fn describe_scan_mismatch_prevents_discovery() {
+    description_error(
+        describe_load(DescriptionExit::Mismatch, HIDDEN, NORMAL, EMPTY).unwrap(),
+        "(yinz-declare-pane) must appear literally at the top level of the entry file (found no pane, evaluated a pane)");
+}
+
+#[test]
+fn describe_matched_scan_seals_before_discovery() {
+    assert!(describe_load(DescriptionExit::Success, LITERAL, NORMAL, EMPTY).is_none());
+}
+
+#[test]
+fn describe_without_scan_only_discovers() {
+    assert!(describe_load(DescriptionExit::NoScan, "", NORMAL, EMPTY).is_none());
+}
+
+#[test]
+fn describe_detach_before_pane_scanned_pane() {
+    description_error(
+        describe_load(DescriptionExit::BeforePane, LITERAL, NORMAL, EMPTY).unwrap(),
+        "(yinz-declare-pane) must appear literally at the top level of the entry file (found a pane, evaluated no pane)");
+}
+
+#[test]
+fn describe_detach_before_pane_scanned_headless() {
+    assert!(describe_load(DescriptionExit::BeforeHeadless, "", NORMAL, EMPTY).is_none());
+}
+
+#[test]
+fn describe_detach_after_matched_pane() {
+    assert!(describe_load(DescriptionExit::AfterPane, LITERAL, NORMAL, EMPTY).is_none());
+}
+
+#[test]
+fn describe_detach_during_names() {
+    assert!(describe_load(DescriptionExit::DuringNames, LITERAL, NORMAL, EMPTY).is_none());
+}
+
+#[test]
+fn describe_detach_during_pane_is_fatal() {
+    let error = describe_load(DescriptionExit::DuringPane, LITERAL, NORMAL, EMPTY).unwrap();
+    // The gate only releases after the watcher has retired and reaped the child.
+    use std::os::unix::process::ExitStatusExt;
+    let status = std::process::ExitStatus::from_raw(libc::SIGKILL);
+    description_error(error, &format!("Steel worker exited with {status}: "));
+}
+
+#[test]
+fn describe_whole_load_cancel_stops_discovery() {
+    description_error(
+        describe_load(DescriptionExit::Cancel, LITERAL, NORMAL, EMPTY).unwrap(),
+        crate::plugin_map::CANCELLED_BY_HOST,
+    );
+}
+
+fn description_shape(error: anyhow::Error, context: &str, cause: serde_json::Error) {
+    assert_eq!(error.chain().count(), 3);
+    assert_eq!(error.chain().nth(1).unwrap().to_string(), context);
+    assert!(
+        error
+            .downcast_ref::<serde_json::Error>()
+            .unwrap()
+            .to_string()
+            == cause.to_string()
+    );
+}
+
+#[test]
+fn describe_loader_keeps_stage_causes() {
+    use serde_json::json;
+    use DescriptionExit::*;
+    description_shape(
+        describe_load(PaneError, LITERAL, "42", EMPTY).unwrap(),
+        "reading the Steel pane declaration",
+        serde_json::from_value::<bool>(json!(42)).unwrap_err(),
+    );
+    description_shape(
+        describe_load(NamesError, LITERAL, NORMAL, r#"(list "" #f)"#).unwrap(),
+        "reading Steel worker names",
+        serde_json::from_value::<Vec<String>>(json!(["", false])).unwrap_err(),
+    );
+    for (exit, pane, names) in [
+        (PaneError, "(lambda () #t)", EMPTY),
+        (NamesError, NORMAL, "(lambda () #t)"),
+    ] {
+        description_error(
+            describe_load(exit, LITERAL, pane, names).unwrap(),
+            "Scheme value cannot cross the JSON bridge",
+        );
+    }
+    for (exit, pane, names, hook) in [
+        (
+            PaneError,
+            r#"(error "broken")"#,
+            EMPTY,
+            "yinz-pane-declared?",
+        ),
+        (
+            NamesError,
+            NORMAL,
+            r#"(error "broken")"#,
+            "yinz-worker-names",
+        ),
+    ] {
+        let error = describe_load(exit, LITERAL, pane, names).unwrap();
+        let inner = error.root_cause().to_string();
+        assert!(
+            inner.starts_with(&format!("calling Steel function {hook}:"))
+                && inner.contains("broken"),
+            "{inner}"
+        );
+    }
+}
+fn long_description(list: bool, over: bool) -> String {
+    let n = if list { 2 } else { 4 } + usize::from(over);
+    assert_eq!(
+        (if list { 34 } else { 32 }) + 6 * 16_777_210 + n,
+        100_663_296 + usize::from(over)
+    );
+    let text = format!(
+        r#"(string-append (make-string 16777210 (integer->char 27)) "{}")"#,
+        "x".repeat(n)
+    );
+    if list {
+        format!("(list {text})")
+    } else {
+        text
+    }
+}
+
+#[test]
+fn describe_admitted_scalar_keeps_loader_cause() {
+    let error = describe_load(
+        DescriptionExit::NamesError,
+        LITERAL,
+        NORMAL,
+        &long_description(false, false),
+    )
+    .unwrap();
+    let raw = serde_json::Value::String("\x1b".repeat(16_777_210) + "xxxx");
+    let cause = serde_json::from_value::<Vec<String>>(raw).unwrap_err();
+    assert!(cause.to_string().ends_with("expected a sequence"));
+    description_shape(error, "reading Steel worker names", cause);
+}
+
+#[test]
+fn describe_admitted_list_reaches_name_limit() {
+    description_error(
+        describe_load(
+            DescriptionExit::Roster,
+            LITERAL,
+            NORMAL,
+            &long_description(true, false),
+        )
+        .unwrap(),
+        "a Steel plugin supports up to 16 workers with names of 1–128 bytes",
+    );
+}
+
+#[test]
+fn describe_pane_over_limit_keeps_captures() {
+    description_error(
+        describe_load(
+            DescriptionExit::PaneError,
+            LITERAL,
+            &long_description(false, true),
+            EMPTY,
+        )
+        .unwrap(),
+        description::LIMIT,
+    );
+}
+
+#[test]
+fn describe_names_over_limit_keeps_captures() {
+    description_error(
+        describe_load(
+            DescriptionExit::NamesError,
+            LITERAL,
+            NORMAL,
+            &long_description(false, true),
+        )
+        .unwrap(),
+        description::LIMIT,
+    );
+}

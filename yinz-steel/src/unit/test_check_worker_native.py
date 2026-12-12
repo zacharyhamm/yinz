@@ -51,6 +51,20 @@ class Preflight(unittest.TestCase):
             guard.main(["--exec-xtask", *BUILD])
         self.launch.assert_not_called()
 
+    def test_builtin_worker_fixture(self):
+        prefix = [*BUILD[:4], "test", *BUILD[5:], "-p", "yinz-steel-builtins"]
+        name = "test(=fixture_tests::fixture_workers_keep_state_and_reply_through_the_parent_event)"
+        options = "--user-config-file none --run-ignored default -j 1 --no-tests fail --retries 0".split()
+        for target, selector in [("--bins", name), ("--lib", "test(worker)"), ("--lib", name + " | all()")]:
+            with self.assertRaises(SystemExit):
+                guard.main(["--exec-xtask", *prefix, target, "-E", selector, *options])
+        self.metadata.assert_not_called()
+        self.launch.assert_not_called()
+        args = [*prefix, "--lib", "-E", name, *options]
+        guard.main(["--exec-xtask", *args])
+        self.metadata.assert_called_once()
+        self.launch.assert_called_once_with("cargo", args)
+
     def test_launch(self):
         guard.main(["--freshness-only"])
         self.metadata.assert_not_called()

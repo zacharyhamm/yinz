@@ -88,12 +88,16 @@ impl Drop for EnvScope<'_> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::source_observation;
+use describe_observation::{Event as Report, Probe};
+#[cfg(test)]
+pub(crate) use tests::{describe_observation, source_observation};
 
 #[cfg(test)]
 type ReplPoll = fn(&mut Group<'_>) -> Result<Outcome<LifecycleResult>>;
 
 pub struct SteelPlugin {
+    #[cfg(test)]
+    pub(crate) probe: Probe,
     env: Option<PluginEnv>,
     host: HostEnv,
     generation: u64,
@@ -151,6 +155,8 @@ fn publish(tag: &str, text: &str) {
 /// A callback can enter an actor, perform several operations and leave via
 /// any of their errors. Keep their captures until the original drain point.
 struct Callback<'a> {
+    #[cfg(test)]
+    probe: Probe,
     worker: Group<'a>,
     output: String,
     logs: LogBuffer,
@@ -159,6 +165,8 @@ struct Callback<'a> {
 impl<'a> Callback<'a> {
     fn new(runtime: &'a mut Runtime) -> Self {
         Self {
+            #[cfg(test)]
+            probe: Probe::default(),
             worker: runtime.group(),
             output: String::new(),
             logs: LogBuffer::default(),
@@ -172,11 +180,15 @@ impl<'a> Callback<'a> {
     }
 
     fn finish<T>(self, tag: &str, result: Result<T>) -> Result<T> {
+        #[cfg(test)]
+        self.probe.record(Report::Finish(result.is_ok()));
         let eligible = check_output(&self.output);
         if eligible.is_ok() {
             publish(tag, &self.output);
         }
         publish(tag, &self.logs.finish());
+        #[cfg(test)]
+        self.probe.record(Report::Published);
         let value = result?;
         eligible.context("reading Steel plugin output")?;
         Ok(value)
@@ -209,7 +221,25 @@ impl<'a> Callback<'a> {
         })
     }
 
+    fn describe(&mut self, configuration: Value) -> Result<bool> {
+        #[cfg(test)]
+        self.probe.describe(&configuration);
+        let outcome = self.worker.describe(configuration)?;
+        self.collect(outcome)
+    }
+
+    fn describe_names(&mut self) -> Result<Vec<String>> {
+        #[cfg(test)]
+        self.probe.record(Report::Names);
+        let outcome = self.worker.describe_names()?;
+        self.collect(outcome)
+    }
+
     fn invoke(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(test)]
+        if matches!(name, "yinz-pane-declared?" | "yinz-worker-names") {
+            self.probe.record(Report::Invoke(name.into()));
+        }
         let outcome = self.worker.invoke(name, args)?;
         self.collect(outcome)
     }
@@ -349,6 +379,11 @@ impl SteelPlugin {
         crate::reply_verifier::register(&env);
         let host: HostEnv = Arc::default();
         let commands = host.clone();
+        let active = Arc::new(Mutex::new(false));
+        #[cfg(test)]
+        let probe = Probe::new(&source_path, env.client_id, generation, active.clone());
+        #[cfg(test)]
+        let marker = probe.clone();
         let tag = log_tag(&env.log_identity(), &env.plugin_config.path);
         let stderr = stderr_tag(&tag, generation, worker);
         #[cfg(test)]
@@ -362,6 +397,10 @@ impl SteelPlugin {
         let runtime = Runtime::new_with_stderr(
             &binary,
             move |actor, permission_id, command| {
+                #[cfg(test)]
+                if let Some(name) = command.as_str().filter(|s| s.starts_with("describe-")) {
+                    marker.record(Report::Command(name.into()));
+                }
                 let mut host = commands
                     .lock()
                     .map_err(|_| anyhow!("Steel host lock poisoned"))?;
@@ -397,8 +436,9 @@ impl SteelPlugin {
         publish(&tag, &metadata.logs);
         metadata.result?;
         let interrupt = runtime.interruption_handle();
-        let active = Arc::new(Mutex::new(false));
         let watcher = {
+            #[cfg(test)]
+            let interrupted = probe.clone();
             let interrupt = interrupt.clone();
             let active = active.clone();
             let cancel = env.cancel.clone();
@@ -414,6 +454,11 @@ impl SteelPlugin {
                         {
                             tripped.store(true, Ordering::Release);
                             interrupt.interrupt();
+                            #[cfg(test)]
+                            {
+                                drop(active);
+                                interrupted.record(Report::Interrupted);
+                            }
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -422,6 +467,8 @@ impl SteelPlugin {
         };
         RUNTIMES.with(|runtimes| runtimes.borrow_mut().insert(generation, runtime));
         let mut plugin = Self {
+            #[cfg(test)]
+            probe,
             env: Some(env),
             host,
             generation,
@@ -547,7 +594,7 @@ impl SteelPlugin {
             host: self.host.clone(),
             active: self.active.clone(),
         };
-        RUNTIMES.with(|runtimes| {
+        let result = RUNTIMES.with(|runtimes| {
             let mut runtimes = runtimes
                 .try_borrow_mut()
                 .context("reentrant Steel execution")?;
@@ -555,6 +602,10 @@ impl SteelPlugin {
                 .get_mut(&self.generation)
                 .context("Steel runtime is no longer available")?;
             let mut callback = Callback::new(runtime);
+            #[cfg(test)]
+            {
+                callback.probe = self.probe.clone();
+            }
             let result = (|| {
                 for owner in retired {
                     callback.retire_client(actor_context(owner))?;
@@ -565,7 +616,11 @@ impl SteelPlugin {
                 call(&mut callback)
             })();
             callback.finish(&log_tag, result)
-        })
+        });
+        drop(_scope);
+        #[cfg(test)]
+        self.probe.record(Report::Inactive);
+        result
     }
 
     fn with_lifecycle(
@@ -881,6 +936,8 @@ impl SteelPlugin {
             .non_fatal();
         if self.thread == thread::current().id() {
             dispose_generation(self.generation);
+            #[cfg(test)]
+            self.probe.record(Report::Disposed);
             #[cfg(test)]
             if self
                 .env()

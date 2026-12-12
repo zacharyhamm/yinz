@@ -39,11 +39,18 @@ def validate(command):
         targets = {
             "xtask": ["--bin", "xtask"],
             "yinz": ["--test", "portable_cli"],
+            "yinz-steel-builtins": ["--lib"],
             "yinz-steel": ["--lib"],
             "yinz-plugin-host": ["--lib"],
         }
         if len(args) < 2 or args[0] != "-p" or args[1] not in targets:
             raise SystemExit("expected focused package")
+        if args[1] == "yinz-steel-builtins" and args[3:] != [
+            "-E", "test(=fixture_tests::fixture_workers_keep_state_and_reply_through_the_parent_event)",
+            "--user-config-file", "none", "--run-ignored", "default", "-j", "1",
+            "--no-tests", "fail", "--retries", "0",
+        ]:
+            raise SystemExit("expected exact builtin worker fixture")
         target = targets[args[1]]
         if args[2:2+len(target)] != target:
             raise SystemExit("expected focused target")

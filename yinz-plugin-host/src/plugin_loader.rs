@@ -424,6 +424,8 @@ impl PluginLoader {
             }
         }
         let subscriptions = plugin_env.subscriptions.clone();
+        #[cfg(test)]
+        let registration;
         let running = {
             let client_cancel = if self.plugin_config.is_shared() {
                 Arc::default()
@@ -438,6 +440,10 @@ impl PluginLoader {
                     },
                     Err(error) => return Err(error).with_context(err_context),
                 };
+            #[cfg(test)]
+            steel
+                .probe
+                .record(crate::steel::describe_observation::Event::Initialized);
             if let Err(error) = self.check_pane_declaration(&mut steel) {
                 steel.dispose_with_cleanup(false);
                 return Err(error).with_context(err_context);
@@ -463,6 +469,10 @@ impl PluginLoader {
                 }
                 return Err(error).with_context(err_context);
             }
+            #[cfg(test)]
+            {
+                registration = steel.probe.clone();
+            }
             RunningPlugin::new(steel, self.size.rows, self.size.cols)
         };
         let plugin = Arc::new(Mutex::new(running));
@@ -476,6 +486,8 @@ impl PluginLoader {
             let load_is_current = plugin_map.load_is_current(self.plugin_id, &self.cancel);
             if !load_is_current || self.script_client_disconnected() {
                 drop(plugin_map);
+                #[cfg(test)]
+                registration.record(crate::steel::describe_observation::Event::RegistrationSkipped);
                 let mut running = plugin.lock().unwrap();
                 running.mark_failed();
                 running.dispose();
@@ -580,9 +592,19 @@ impl PluginLoader {
         };
         let evaluated =
             steel.pane_declared(self.plugin_config.initial_userspace_configuration.inner())?;
+        #[cfg(test)]
+        steel
+            .probe
+            .record(crate::steel::describe_observation::Event::Comparing(
+                scanned, evaluated,
+            ));
         if evaluated != scanned {
             bail!("{}", pane_declaration_mismatch(scanned, evaluated));
         }
+        #[cfg(test)]
+        steel
+            .probe
+            .record(crate::steel::describe_observation::Event::Matched);
         Ok(())
     }
 
