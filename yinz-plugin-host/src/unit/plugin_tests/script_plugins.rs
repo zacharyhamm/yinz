@@ -466,6 +466,8 @@ pub fn script_plugin_is_not_sent_events_it_did_not_subscribe_to() {
 /// marker whose value `agent_from_run` turns into the pane's `Spawned` record.
 fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
     use yinz_types::input::command::RunCommand;
+    use yinz_types::internal_ids::TerminalId;
+    const TERMINAL: TerminalId = TerminalId::new(42);
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
@@ -479,10 +481,9 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         |instruction| {
             if let PtyInstruction::SpawnTerminal(_, _, _, _, _, Some(completion), _) = instruction {
                 let gate = completion.launch.as_ref().unwrap();
-                let terminal = yinz_types::internal_ids::TerminalId::new(42);
-                gate.allocated(terminal);
+                gate.allocated(TERMINAL);
                 gate.admit(yinz_types::agent::launch::LaunchSlot {
-                    pane_id: PaneId::Terminal(terminal),
+                    pane_id: PaneId::Terminal(TERMINAL),
                     process_generation: 1,
                     tab_id: TabId::new(1),
                     tab_incarnation: "script-test".into(),
@@ -490,17 +491,27 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
                     worker_region: None,
                     placement_generation: 1,
                 });
-                completion.set_affected_pane_id(PaneId::Terminal(terminal));
+                completion.set_affected_pane_id(PaneId::Terminal(TERMINAL));
                 completion.complete_pane_placement(TabId::new(1));
             }
         },
         |_| {},
     );
-    let received_screen_instructions = teardown.grant(
+    let life = teardown.owner.life.clone();
+    let received_screen_instructions = teardown.answers_with(
         screen_receiver,
         cache_path,
         &plugin_thread_sender,
-        PermissionType::RunCommands,
+        legacy_observers::grant_if_requested(PermissionType::RunCommands),
+        move |instruction| {
+            if let ScreenInstruction::ReleaseAgentLaunch { terminal_id, reply } = instruction {
+                assert_eq!(*terminal_id, TERMINAL);
+                // The PTY admitted a reservation, but this screen owns no layout
+                // and the fixture never started a process to clean up.
+                reply.send(false).expect("launch is waiting for release");
+                life.mark("agent release answered");
+            }
+        },
     );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
@@ -538,10 +549,34 @@ fn spawned_agent_command(key: char) -> yinz_types::input::command::RunCommand {
         teardown,
         received_pty_instructions.seen("agent reservation", 1, |e| matches!(
             e,
-            PtyInstruction::StartAgentReservation { .. }
+            PtyInstruction::StartAgentReservation {
+                terminal_id: TERMINAL,
+                ..
+            }
         ))
     );
+    observed!(
+        teardown,
+        received_screen_instructions.seen("agent release", 1, |e| matches!(
+            e,
+            ScreenInstruction::ReleaseAgentLaunch {
+                terminal_id: TERMINAL,
+                ..
+            }
+        ))
+    );
+    observed!(
+        teardown,
+        received_pty_instructions.seen("revoked reservation close", 1, |e| matches!(
+            e,
+            PtyInstruction::ClosePane(PaneId::Terminal(TERMINAL), None)
+        ))
+    );
+    let witness = teardown.witness();
     teardown.finish();
+    // ClosePane alone also follows a timed-out release request.
+    let report = witness.snapshot();
+    assert!(report.marked(report.id("screen"), "agent release answered"));
 
     let instructions = received_pty_instructions.lock();
     let (_reservation, placement): (RunCommand, ClientTabIndexOrPaneId) = instructions

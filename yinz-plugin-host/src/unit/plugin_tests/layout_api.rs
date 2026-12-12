@@ -447,19 +447,44 @@ pub fn get_layout_dir_plugin_command() {
     assert_snapshot!(format!("{:#?}", plugin_bytes_event));
 }
 
+fn answer_layout_query(instruction: &ScreenInstruction) {
+    match instruction {
+        ScreenInstruction::GetFocusedPaneInfo {
+            response_channel, ..
+        } => response_channel
+            .send(yinz_types::data::GetFocusedPaneInfoResponse::Ok {
+                tab_id: TabId::new(1),
+                pane_id: PaneId::Plugin(crate::PluginId::new(0)),
+            })
+            .expect("focused pane query is still waiting"),
+        ScreenInstruction::DumpLayoutToPlugin {
+            response_channel, ..
+        } => response_channel
+            .send(crate::DumpSessionLayoutResponse {
+                layout_result: Ok("layout { pane; }".into()),
+                metadata: None,
+            })
+            .expect("session layout query is still waiting"),
+        _ => {},
+    }
+}
+
 #[test]
 #[serial(plugin_tests)]
 pub fn get_focused_pane_info_plugin_command() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) =
+    let (plugin_thread_sender, screen_receiver, mut teardown) =
         owned_default(Some(plugin_host_folder.clone()), None);
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.answers_with(
+        screen_receiver,
+        cache_path,
+        &plugin_thread_sender,
+        |_| PermissionStatus::Granted,
+        answer_layout_query,
+    );
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
@@ -499,6 +524,7 @@ pub fn get_focused_pane_info_plugin_command() {
     observed!(teardown, received_screen_instructions.permissions());
 
     let checkpoint = received_screen_instructions.lock().len();
+    teardown.witness().watch(&[Cmd::GetFocusedPaneInfo]);
     // Send Ctrl+Shift+E to trigger get_focused_pane_info()
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -526,6 +552,10 @@ pub fn get_focused_pane_info_plugin_command() {
             describe_renders,
         )
     ));
+    observed!(
+        teardown,
+        teardown.key_reply(Cmd::GetFocusedPaneInfo, client_id)
+    );
     teardown.finish();
     assert_snapshot!(format!("{:#?}", focused_pane_info_query));
 }
@@ -536,13 +566,16 @@ pub fn dump_session_layout_plugin_command() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) =
+    let (plugin_thread_sender, screen_receiver, mut teardown) =
         owned_default(Some(plugin_host_folder.clone()), None);
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.answers_with(
+        screen_receiver,
+        cache_path,
+        &plugin_thread_sender,
+        |_| PermissionStatus::Granted,
+        answer_layout_query,
+    );
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
@@ -582,6 +615,7 @@ pub fn dump_session_layout_plugin_command() {
     observed!(teardown, received_screen_instructions.permissions());
 
     let checkpoint = received_screen_instructions.lock().len();
+    teardown.witness().watch(&[Cmd::DumpSessionLayout]);
     // Send Ctrl+Shift+F to trigger dump_session_layout()
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -614,6 +648,10 @@ pub fn dump_session_layout_plugin_command() {
             describe_renders,
         )
     ));
+    observed!(
+        teardown,
+        teardown.key_reply(Cmd::DumpSessionLayout, client_id)
+    );
     teardown.finish();
     assert_snapshot!(format!("{:#?}", dump_layout_instruction));
 }
@@ -624,13 +662,16 @@ pub fn dump_session_layout_for_tab_plugin_command() {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
-    let (plugin_thread_sender, screen_receiver, teardown) =
+    let (plugin_thread_sender, screen_receiver, mut teardown) =
         owned_default(Some(plugin_host_folder.clone()), None);
 
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let received_screen_instructions = teardown.answers_with(
+        screen_receiver,
+        cache_path,
+        &plugin_thread_sender,
+        |_| PermissionStatus::Granted,
+        answer_layout_query,
+    );
 
     let plugin_should_float = Some(false);
     let plugin_title = Some("test_plugin".to_owned());
@@ -670,6 +711,7 @@ pub fn dump_session_layout_for_tab_plugin_command() {
     observed!(teardown, received_screen_instructions.permissions());
 
     let checkpoint = received_screen_instructions.lock().len();
+    teardown.witness().watch(&[Cmd::DumpSessionLayout]);
     // Send Ctrl+Shift+G to trigger dump_session_layout_for_tab(0)
     let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![(
         None,
@@ -702,6 +744,10 @@ pub fn dump_session_layout_for_tab_plugin_command() {
             describe_renders,
         )
     ));
+    observed!(
+        teardown,
+        teardown.key_reply(Cmd::DumpSessionLayout, client_id)
+    );
     teardown.finish();
     assert_snapshot!(format!("{:#?}", dump_layout_instruction));
 }

@@ -203,6 +203,18 @@ fn detach_pty(mut event: PtyInstruction) -> PtyInstruction {
     }
 }
 
+pub(super) fn grant_if_requested(
+    permission: PermissionType,
+) -> impl Fn(&[PermissionType]) -> PermissionStatus {
+    move |requested| {
+        if requested.contains(&permission) {
+            PermissionStatus::Granted
+        } else {
+            PermissionStatus::Denied
+        }
+    }
+}
+
 impl Teardown {
     pub fn fail(self, error: String) -> ! {
         self.owner.error(error);
@@ -248,6 +260,18 @@ impl Teardown {
         sender: &SenderWithContext<PluginInstruction>,
         answer: impl Fn(&[PermissionType]) -> PermissionStatus + Send + 'static,
     ) -> Log<ScreenInstruction> {
+        self.answers_with(rx, cache, sender, answer, |_| {})
+    }
+
+    // Service fixture-specific handshakes before publishing their requests.
+    pub fn answers_with(
+        &self,
+        rx: Receiver<(ScreenInstruction, ErrorContext)>,
+        cache: PathBuf,
+        sender: &SenderWithContext<PluginInstruction>,
+        answer: impl Fn(&[PermissionType]) -> PermissionStatus + Send + 'static,
+        handle: impl Fn(&ScreenInstruction) + Send + 'static,
+    ) -> Log<ScreenInstruction> {
         let sender = sender.clone();
         self.screen_with(rx, move |e| {
             if let ScreenInstruction::RequestPluginPermissions(_, request) = e {
@@ -258,6 +282,8 @@ impl Teardown {
                         cache_path: Some(cache.clone()),
                     })
                     .expect("enqueue permission answer before publishing readiness");
+            } else {
+                handle(e);
             }
         })
     }
@@ -269,13 +295,7 @@ impl Teardown {
         sender: &SenderWithContext<PluginInstruction>,
         permission: PermissionType,
     ) -> Log<ScreenInstruction> {
-        self.answers(rx, cache, sender, move |requested| {
-            if requested.contains(&permission) {
-                PermissionStatus::Granted
-            } else {
-                PermissionStatus::Denied
-            }
-        })
+        self.answers(rx, cache, sender, grant_if_requested(permission))
     }
 
     // Control and the outgoing service bus are distinct. Publish forwarded

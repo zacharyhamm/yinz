@@ -250,6 +250,55 @@ pub fn web_request_plugin_command() {
     assert_snapshot!(format!("{:#?}", new_tab_event));
 }
 
+fn pipe_observers(
+    teardown: &teardown::Teardown,
+    server: Receiver<(ServerInstruction, ErrorContext)>,
+    screen: Receiver<(ScreenInstruction, ErrorContext)>,
+    cache: PathBuf,
+    sender: &SenderWithContext<PluginInstruction>,
+) -> (Log<ServerInstruction>, Log<ScreenInstruction>) {
+    let server = teardown.server_log(server);
+    let screen = teardown.answers(screen, cache, sender, |_| PermissionStatus::Granted);
+    (server, screen)
+}
+
+#[test]
+#[serial(plugin_tests)]
+fn pipe_permission_miss_collects_server() {
+    let dir = tempdir().unwrap();
+    let (sender, server, screen, mut teardown) = owned_server(None, None);
+    // Omit Load so no prompt can arrive, even with both readers live.
+    teardown.deadline = std::time::Instant::now();
+    let (server, screen) = pipe_observers(
+        &teardown,
+        server,
+        screen,
+        dir.path().join("permissions.kdl"),
+        &sender,
+    );
+    let witness = teardown.witness();
+    let error = screen.permissions().unwrap_err();
+    assert!(error.contains("action timeout waiting for 1 permission answer"));
+    teardown.owner.error(error.clone());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| teardown.finish()))
+        .expect_err("the owner must report the missed permission after collection");
+
+    let report = witness.snapshot();
+    assert_eq!(report.errors, [error]);
+    assert!(report.first.is_none() && report.disconnected);
+    let id = report.id("server");
+    assert!(report.events.iter().any(|event| matches!(
+        event, rv::Event::Send(plugin, "server", true) if *plugin == report.id("plugin")
+    )));
+    assert!(server
+        .lock()
+        .iter()
+        .any(|event| matches!(event, ServerInstruction::KillSession)));
+    assert!(report.marked(id, "received exit"));
+    assert!(report.marked(id, "observer end"));
+    assert_eq!(report.joined(id), Some(true));
+}
+
 #[test]
 #[serial(plugin_tests)]
 pub fn unblock_input_plugin_command() {
@@ -274,10 +323,13 @@ pub fn unblock_input_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let (server_log, received_screen_instructions) = pipe_observers(
+        &teardown,
+        server_receiver,
+        screen_receiver,
+        cache_path,
+        &plugin_thread_sender,
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -299,7 +351,6 @@ pub fn unblock_input_plugin_command() {
         overlay_placement: None,
     })));
     observed!(teardown, received_screen_instructions.permissions());
-    let server_log = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
         focus_plugin: false,
@@ -353,10 +404,13 @@ pub fn block_input_plugin_command() {
         cols: 121,
         rows: 20,
     };
-    let received_screen_instructions =
-        teardown.answers(screen_receiver, cache_path, &plugin_thread_sender, |_| {
-            PermissionStatus::Granted
-        });
+    let (server_log, received_screen_instructions) = pipe_observers(
+        &teardown,
+        server_receiver,
+        screen_receiver,
+        cache_path,
+        &plugin_thread_sender,
+    );
 
     let _ = plugin_thread_sender.send(PluginInstruction::AddClient(client_id));
     let _ = plugin_thread_sender.send(PluginInstruction::Load(Box::new(LoadPluginRequest {
@@ -378,7 +432,6 @@ pub fn block_input_plugin_command() {
         overlay_placement: None,
     })));
     observed!(teardown, received_screen_instructions.permissions());
-    let server_log = teardown.server_log(server_receiver);
 
     let _ = plugin_thread_sender.send(PluginInstruction::CliPipe {
         focus_plugin: false,
