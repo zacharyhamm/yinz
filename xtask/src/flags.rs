@@ -41,6 +41,12 @@ xflags::xflags! {
 
         cmd proto {}
 
+        /// Generate the public plugin protocol JSON Schema.
+        cmd plugin-schema {
+            /// Verify the checked-in bytes without writing.
+            optional --check
+        }
+
         /// Build a Linux source-update archive with Zig (requires installed toolchains).
         cmd source-build {
             required target: String
@@ -156,6 +162,7 @@ pub enum XtaskCmd {
     Deprecated(Deprecated),
     Ci(Ci),
     Proto(Proto),
+    PluginSchema(PluginSchema),
     SourceBuild(SourceBuild),
     Make(Make),
     Install(Install),
@@ -208,6 +215,11 @@ pub struct BuildRelease;
 
 #[derive(Debug)]
 pub struct Proto;
+
+#[derive(Debug)]
+pub struct PluginSchema {
+    pub check: bool,
+}
 
 #[derive(Debug)]
 pub struct SourceBuild {

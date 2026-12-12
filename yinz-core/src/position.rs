@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Hash, Copy, Clone, PartialEq, Eq, PartialOrd, Deserialize, Serialize)]
 pub struct Position {
     pub line: Line,
@@ -46,6 +47,7 @@ impl Default for Position {
 macro_rules! coordinate {
     ($(#[$meta:meta])* $name:ident($scalar:ty)) => {
         $(#[$meta])*
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, PartialOrd, Ord)]
         #[repr(transparent)]
         #[serde(transparent)]
@@ -89,6 +91,7 @@ coordinate!(
 );
 
 /// Visible cursor coordinates, serialized as the legacy `[x, y]` array.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "(usize, usize)", into = "(usize, usize)")]
 pub struct CellCoordinates {

@@ -10,7 +10,7 @@ use yinz_types::{
 
 use crate::{decode_event, encode_event, event::decode_with_limit};
 
-const DIRECT: [&str; 6] = [
+pub(super) const DIRECT: [&str; 6] = [
     "/RunCommandResult/1",
     "/RunCommandResult/2",
     "/WebRequestResult/2",
@@ -19,7 +19,7 @@ const DIRECT: [&str; 6] = [
     "/WebRequestStreamChunk/chunk",
 ];
 
-fn direct_event(slot: usize, bytes: Vec<u8>) -> Event {
+pub(super) fn direct_event(slot: usize, bytes: Vec<u8>) -> Event {
     let context = [("request".into(), "{\"$yinz-bytes\":\"%%%\"}".into())].into();
     match slot {
         0 => Event::RunCommandResult(Some(1), bytes, vec![], context),
@@ -50,7 +50,7 @@ fn direct_event(slot: usize, bytes: Vec<u8>) -> Event {
     }
 }
 
-fn changed(first: Vec<u8>, second: Vec<u8>) -> Event {
+pub(super) fn changed(first: Vec<u8>, second: Vec<u8>) -> Event {
     Event::PluginDataChanged {
         watch_id: DataWatchId::new(7),
         rows: DataRows {

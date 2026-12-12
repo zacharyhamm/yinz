@@ -39,6 +39,7 @@ pub fn is_pi_extension_argument(arg: &str) -> bool {
 }
 
 /// What the agent in a pane is doing.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 pub enum AgentState {
     /// Working, including tracked background workers. Prompt readiness is independent.
@@ -104,6 +105,7 @@ impl<'a> LiveAgentOrder<'a> {
 }
 
 /// Who wrote a pane's agent record.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 pub enum AgentSource {
     /// The pane was opened as an agent pane, and nothing has been heard from the agent since:
@@ -122,6 +124,7 @@ pub enum AgentSource {
 }
 
 /// What kind of input the agent is waiting for, independently of its display text.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Display)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -139,6 +142,7 @@ pub enum AgentWaitReason {
 /// agent-report`, which is what coding-agent hooks call. A record is complete every time it is
 /// set; nothing merges — with one stated exception, [`AgentInfo::run_id`], which the agent
 /// never reports and the session therefore carries forward for it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AgentInfo {
     /// `claude`, `codex`, … — the program, not a version of it.
@@ -159,6 +163,7 @@ pub struct AgentInfo {
     pub waiting_on: Option<String>,
     /// Absent for older or manually reported records without a classified wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub wait_reason: Option<AgentWaitReason>,
     /// Whether this wait is one a person has to answer, when the state is `Waiting`.
     ///
@@ -301,13 +306,16 @@ pub struct AgentSpawnSpec {
 /// always what it asked for - a name already taken is cut afresh with a suffix, and a branch
 /// held by another worktree sends the agent there. Both travel back rather than being
 /// re-derived from the request, because the request no longer knows.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnedAgent {
     /// Observed destination on success; a known/requested destination on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub tab_id: Option<yinz_core::internal_ids::TabId>,
     /// A launch-created tab, retained or uncertain on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub created_tab_id: Option<yinz_core::internal_ids::TabId>,
     pub pane_id: PaneId,
     /// The branch the agent is on, when git work was done. `None` for a spawn that made no
@@ -318,13 +326,16 @@ pub struct SpawnedAgent {
     /// The branch the caller asked for, present only when the agent ended up on another one:
     /// a taken name cut afresh with a suffix, or a reused worktree holding a different branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub requested_branch: Option<String>,
     /// The agent joined a worktree that already existed (`--reuse`) instead of a new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schema", schemars(extend("const" = true)))]
     pub reused: bool,
     /// Other live agents already working in `cwd`. Reported, not refused: `--reuse` asked
     /// for this folder, but two agents editing one checkout can overwrite each other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minItems" = 1)))]
     pub occupied_by: Vec<PaneId>,
 }
 

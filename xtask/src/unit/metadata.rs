@@ -332,7 +332,7 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     );
     assert_eq!(
         protocol["features"],
-        json!({"process-supervisor": ["dep:libc"], "test-support": []})
+        json!({"process-supervisor": ["dep:libc"], "test-support": [], "schema": ["dep:schemars", "yinz-types/schema"]})
     );
     for name in ["tempfile", "yinz-test-support"] {
         let deps: Vec<_> = declared.iter().filter(|dep| dep["name"] == name).collect();
@@ -346,6 +346,7 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     for (mode, flags, expected_features) in [
         ("default features", &[][..], ""),
         ("no default features", &["--no-default-features"][..], ""),
+        ("schema", &["--features", "schema"][..], "schema"),
         (
             "test support",
             &["--no-default-features", "--features", "test-support"][..],
@@ -840,4 +841,86 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
             .unwrap();
         assert_eq!(protocol.split_once('\t').map_or("", |(_, f)| f), "");
     }
+}
+
+#[test]
+fn plugin_schema_is_opt_in_and_validator_is_dev_only() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let owners = [
+        "yinz-plugin-protocol",
+        "yinz-types",
+        "yinz-plugin-types",
+        "yinz-layout-types",
+        "yinz-agent-types",
+        "yinz-core",
+    ];
+    for name in owners {
+        let pkg = packages.iter().find(|p| p["name"] == name).unwrap();
+        let deps = pkg["dependencies"].as_array().unwrap();
+        let schema = deps
+            .iter()
+            .find(|d| d["name"] == "schemars" && d["kind"].is_null())
+            .unwrap();
+        assert_eq!(schema["optional"], true, "{name}");
+        assert!(pkg["features"]["schema"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("dep:schemars")));
+        if name == "yinz-plugin-protocol" {
+            let target = pkg["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "plugin-schema")
+                .unwrap();
+            assert_eq!(target["required-features"], json!(["schema"]));
+            assert_eq!(target["test"], false);
+            let validator = deps.iter().find(|d| d["name"] == "jsonschema").unwrap();
+            assert_eq!(validator["kind"], "dev");
+            assert_eq!(validator["uses_default_features"], false);
+            assert_eq!(validator["features"], json!([]));
+        }
+    }
+    // Resolve independently. Including dev edges would unify the protocol
+    // tests' schema feature with the normal graphs we want to inspect.
+    let format = "{p}\t{f}";
+    for root in owners.into_iter().chain([
+        "xtask",
+        "yinz",
+        "yinz-plugin-host",
+        "yinz-plugin-sdk",
+        "yinz-steel",
+        "yinz-tile",
+        "yinz-tile-markdown",
+    ]) {
+        let tree = cmd!(sh, "{cargo} tree --locked -p {root} --target all --edges normal,build --prefix none --format {format} --color never").read().unwrap();
+        for line in tree.lines() {
+            let name = line.split_whitespace().next().unwrap();
+            assert!(
+                !matches!(name, "schemars" | "schemars_derive" | "jsonschema"),
+                "{root}: {line}"
+            );
+            if owners.contains(&name) {
+                assert!(
+                    !line
+                        .split_once('\t')
+                        .unwrap()
+                        .1
+                        .split(',')
+                        .any(|f| f == "schema"),
+                    "{root}: {line}"
+                );
+            }
+        }
+    }
+    let tree = dependency_tree_command(&sh, &cargo, "yinz-plugin-protocol", "normal,build")
+        .args(["--features", "schema"])
+        .read()
+        .unwrap();
+    assert!(tree.lines().any(|l| l.starts_with("schemars ")));
+    assert!(!tree.lines().any(|l| l.starts_with("jsonschema ")));
 }

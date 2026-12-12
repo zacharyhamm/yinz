@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 /// attribute of *where* the command runs rather than of what it is. `Local` is
 /// the default, so every existing layout and serialized session parses
 /// unchanged.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PaneTarget {
     /// This machine.

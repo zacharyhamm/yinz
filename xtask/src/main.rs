@@ -16,6 +16,7 @@ mod integration_test;
 mod lint;
 mod metadata;
 mod pipelines;
+mod plugin_schema;
 mod remote_test;
 mod source_build;
 mod test;
@@ -109,6 +110,7 @@ fn main() -> anyhow::Result<()> {
         flags::XtaskCmd::RemoteTest(flags) => remote_test::main(shell, flags),
         flags::XtaskCmd::Bench(flags) => bench::bench(shell, flags),
         flags::XtaskCmd::Proto(_flags) => build::proto(shell),
+        flags::XtaskCmd::PluginSchema(flags) => plugin_schema::run(shell, flags),
         // Pipelines
         // These are composite commands, made up of multiple "stages" defined above.
         flags::XtaskCmd::Make(flags) => pipelines::make(shell, flags),

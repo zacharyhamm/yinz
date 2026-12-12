@@ -15,6 +15,7 @@ use std::str::FromStr;
 /// use yinz_core::{pane_id::PaneId, internal_ids::ClientId};
 /// let _ = PaneId::Plugin(ClientId::new(0));
 /// ```
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PaneId {
     Terminal(TerminalId),
@@ -60,10 +61,15 @@ pub mod legacy_tuple {
 /// Serde adapter for the flattened identity fields in a pane manifest.
 pub mod legacy_fields {
     use super::*;
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
     #[derive(Serialize, Deserialize)]
     struct Identity {
         id: u32,
         is_plugin: bool,
+    }
+    #[cfg(feature = "schema")]
+    pub fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <Identity as schemars::JsonSchema>::json_schema(generator)
     }
     pub fn serialize<S: serde::Serializer>(
         pane: &PaneId,

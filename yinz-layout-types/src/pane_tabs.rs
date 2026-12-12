@@ -9,20 +9,24 @@ use yinz_core::{
     pane_id::PaneId,
 };
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PaneTabsId(pub u64);
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneTabDescriptor {
     /// Saved entries for this slot until its pane is instantiated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minProperties" = 1)))]
     pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
     pub label: String,
     pub location: String,
     #[serde(default)]
     pub configuration: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub initial_cwd: Option<PathBuf>,
 }
 
@@ -50,6 +54,7 @@ impl PaneTabDescriptor {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PaneTabLoadState {
     #[default]
@@ -60,11 +65,13 @@ pub enum PaneTabLoadState {
     Failed(String),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneTabInfo {
     pub descriptor: PaneTabDescriptor,
     pub plugin_id: Option<PluginId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub terminal_id: Option<yinz_core::internal_ids::TerminalId>,
     pub state: PaneTabLoadState,
 }
@@ -77,10 +84,12 @@ impl PaneTabInfo {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneTabsInfo {
     /// This container is the session's configured overlay group.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schema", schemars(extend("const" = true)))]
     pub overlay_group: bool,
     pub id: PaneTabsId,
     pub pane_id: PaneId,
@@ -121,6 +130,7 @@ impl PaneTabsInfo {
 }
 
 /// Persist descriptors and selection, never runtime identities or guest memory.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneTabsLayout {
     pub tabs: Vec<PaneTabDescriptor>,

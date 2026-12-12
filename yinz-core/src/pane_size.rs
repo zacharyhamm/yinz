@@ -106,6 +106,7 @@ pub struct Size {
     pub cols: usize,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SizeInPixels {
     pub height: usize,

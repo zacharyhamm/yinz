@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use yinz_core::{pane_id::PaneId, pane_size::PaneGeom};
 
 /// A container identity, independent of either child's process or plugin identity.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MultipaneId(pub u64);
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MultipaneDirection {
     LeftRight,
@@ -15,6 +17,7 @@ pub enum MultipaneDirection {
 }
 
 /// Requested first-child share, in basis points. Effective sizes may be clamped.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MultipaneSplit {
     pub direction: MultipaneDirection,
@@ -88,6 +91,7 @@ impl MultipaneSplit {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MultipaneInfo {
     pub id: MultipaneId,

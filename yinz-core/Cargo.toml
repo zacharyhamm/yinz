@@ -8,10 +8,14 @@ description = "Identities, shared key, coordinate, geometry and value types, and
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars"]
+
 # No workspace crates: everything here is a low-churn identity, value type or style and theme
 # model that leaves such as the key codec, the terminal graphics engine and `yinz-errors` can link
 # without the rest of `yinz-types` or the agent contracts. External crates are fine.
 [dependencies]
+schemars = { workspace = true, optional = true }
 colorsys = { version = "0.6.5", default-features = false, features = ["std"] }
 regex = { workspace = true }
 serde = { workspace = true }

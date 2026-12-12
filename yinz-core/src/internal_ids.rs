@@ -9,6 +9,7 @@ use std::fmt;
 /// use yinz_core::internal_ids::{TerminalId, PluginId};
 /// let _: TerminalId = PluginId::new(0);
 /// ```
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -45,6 +46,7 @@ impl fmt::Display for TerminalId {
 /// use yinz_core::internal_ids::{PluginId, ClientId};
 /// let _: PluginId = ClientId::new(0);
 /// ```
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -83,6 +85,7 @@ pub struct AttachmentGeneration(pub [u8; 16]);
 /// fn for_client(_: ClientId) {}
 /// for_client(1_u32);
 /// ```
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ClientId(u32, #[serde(skip)] Option<AttachmentGeneration>);
@@ -206,6 +209,7 @@ impl TryFrom<usize> for ClientId {
 macro_rules! numeric_identity {
     ($(#[$doc:meta])* $name:ident($raw:ty)) => {
         $(#[$doc])*
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         #[repr(transparent)]
@@ -342,6 +346,7 @@ impl TryFrom<u64> for DataRevision {
 macro_rules! string_identity {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         #[repr(transparent)]

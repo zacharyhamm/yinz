@@ -266,6 +266,7 @@ prost = { version = "0.12.6", default-features = false, features = ["std", "pros
 # Tungstenite enables these defaults in the binary; request the same features in shared runtimes.
 rand = { version = "0.10.2" }
 regex = { version = "1.5.5", default-features = false, features = ["perf", "std", "unicode-perl"] }
+schemars = { version = "=1.2.2", default-features = false, features = ["std", "derive"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 # Preserve the JSON ordering and float parsing used before the runtime dependency was removed.
 serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "float_roundtrip"] }

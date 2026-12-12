@@ -38,6 +38,7 @@ use crate::data::PluginTag;
 /// so adding a point is adding a variant, its name and its [shape](HookPoint::shape). The serde
 /// spelling is the same name, so a Scheme plugin reading the event point sees what it wrote in its
 /// config.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookPoint {

@@ -3,6 +3,7 @@
 use colorsys::Ansi256;
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PaletteColor {
     Rgb((u8, u8, u8)),

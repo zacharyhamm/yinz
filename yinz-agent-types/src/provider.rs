@@ -7,6 +7,7 @@ use std::{
 };
 use yinz_core::keys::KeyWithModifier;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentProvider {
@@ -22,6 +23,7 @@ pub struct AgentProvider {
 
 /// Argument templates are argv elements, never shell commands. `{value}` is substituted
 /// inside an element without splitting it. An empty template rejects that operation.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentLaunch {
@@ -38,6 +40,7 @@ pub struct AgentLaunch {
 
 /// Explicit argv grammar for restarting without replaying the previous prompt/session.
 /// Unknown options and ambiguous positionals are errors.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentRestart {
@@ -52,6 +55,7 @@ pub struct AgentRestart {
     pub max_positionals: usize,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentInput {
@@ -85,6 +89,7 @@ impl AgentInput {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentHookBase {
@@ -93,6 +98,7 @@ pub enum AgentHookBase {
     Home,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentHookArtifact {

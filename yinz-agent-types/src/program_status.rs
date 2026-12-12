@@ -10,6 +10,7 @@ pub enum AttentionStatus {
     NeedsYou,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockedKind {
     Permission,
@@ -42,6 +43,7 @@ impl BlockedKind {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProgramState {
     Idle,
@@ -100,6 +102,7 @@ impl ProgramState {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct ProgramStatusRecord {
     pub id: Option<String>,
@@ -122,6 +125,7 @@ impl ProgramStatusRecord {
 }
 
 /// Pane-local presentation. `app` and `id` never establish agent identity.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProgramStatusView {
     pub records: Vec<ProgramStatusRecord>,

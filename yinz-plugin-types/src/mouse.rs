@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::position::Position;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 /// A mouse event can have any number of buttons (including no
 /// buttons) pressed or released.
@@ -36,6 +37,7 @@ pub struct MouseEvent {
 }
 
 /// A mouse related event
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, Deserialize, Serialize)]
 pub enum MouseEventType {
     /// A mouse button was pressed.

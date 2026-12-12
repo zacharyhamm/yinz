@@ -35,3 +35,6 @@ pub mod plugin_data;
 pub mod project_config;
 pub mod project_provider;
 pub mod session_destination;
+
+#[cfg(feature = "schema")]
+mod schema;

@@ -57,6 +57,7 @@ impl FromStr for ResizeDirection {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum SearchDirection {
     #[default]
@@ -78,6 +79,7 @@ impl FromStr for SearchDirection {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum SearchOption {
     #[default]
@@ -108,6 +110,7 @@ impl FromStr for SearchOption {
 // They might need to be adjusted in the default config
 // as well `../../assets/config/default.yaml`
 /// Actions that can be bound to keys.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Clone,
     Debug,
@@ -477,6 +480,7 @@ pub enum Action {
     SwitchSession {
         name: SessionName,
         tab_position: Option<TabNumber>,
+        #[cfg_attr(feature = "schema", schemars(with = "Option<(u32, bool)>"))]
         #[serde(default, with = "crate::pane_id::legacy_tuple")]
         pane_id: Option<PaneId>,
         layout: Option<LayoutInfo>,

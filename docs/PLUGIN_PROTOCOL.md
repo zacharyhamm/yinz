@@ -4,6 +4,44 @@ This reference describes the values accepted by `yinz-command` and delivered to
 `update` and `pipe`. Use the Scheme functions in [the SDK reference](PLUGIN_SDK.md)
 to construct and consume them.
 
+## Public v1 JSON Schema
+
+The [generated Draft 7 schema](schema/plugin-protocol-v1.schema.json) is
+authoritative for canonical public v1 message and event shapes wherever the
+illustrative SDK tables differ. Its root describes one JSON payload after
+the four-byte length prefix. Use `#/definitions/HostMessage` or
+`#/definitions/RunnerMessage` for one direction. Both `Call` operations
+`Update` and `Event` carry the same [bare Event](schema/plugin-protocol-v1.schema.json#/definitions/Event).
+The `HostCall.command` and `HostReply.reply.Ok` payloads remain opaque until
+the command and reply schemas and generated tables land in #400.
+
+The Rust types and codec projections are the source. After changing them,
+run `cargo x plugin-schema` and commit the result. Run
+`cargo x plugin-schema --check` to compare bytes without writing.
+`cargo x test -p yinz-plugin-protocol` checks freshness and validates the
+wire fixtures.
+
+The schema describes what writers emit. Readers also accept some older or
+explicit forms. For example, `Call` omits `entry` for `"enter"` and `group`
+for `"start"`. A pane manifest always carries a `metadata` object, even
+`{}`. Pane tab descriptors, layouts and transferred panes omit an empty
+map. Each metadata value can be any JSON, including a marker lookalike.
+
+At typed event byte positions the writer uses `{"$yinz-bytes":"…"}`.
+Legacy byte arrays and positional plugin-data rows are reader conveniences.
+Action bytes inside events remain integer arrays. Pane render reports use
+keys such as `terminal_7` and `plugin_7`. Nonfinite timer or data-cell
+`Real` values serialize as JSON null and cannot round-trip through the reader.
+
+Output and diagnostic ports accept plain text or `{"base64_utf8":"…"}`.
+Both encoded object forms use standard base64 with canonical padding and
+zero unused bits. Plain text has no base64 constraint. The runtime checks
+decoded port UTF-8, text versus encoded selection, per-phase byte limits,
+the 64 MiB decoded event budget and the 96 MiB frame ceiling. Session
+ordering, grants, roles and deadlines also require runtime checks.
+
+## SDK notation
+
 The notation describes data, not executable plugin source:
 
 - `string`, `boolean`, `number`, and `null` correspond to Scheme strings, booleans,

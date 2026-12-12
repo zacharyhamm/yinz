@@ -24,15 +24,21 @@ pub fn measure(value: &impl Serialize) -> anyhow::Result<usize> {
 }
 
 /// Keep the spelling until the role, phase and whole terminal are known.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Port {
     Text(String),
     Encoded(#[serde(deserialize_with = "object")] Encoded),
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Encoded {
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(schema_with = "yinz_types::compact_bytes::base64_schema")
+    )]
     base64_utf8: String,
 }
 impl From<String> for Port {

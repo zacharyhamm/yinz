@@ -79,3 +79,14 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>
 #[cfg(test)]
 #[path = "unit/compact_bytes.rs"]
 mod tests;
+
+/// RFC 4648 standard alphabet, complete quartets and zero unused pad bits.
+/// The negative guard also rejects final newlines in engines with a permissive '$'.
+#[cfg(feature = "schema")]
+pub fn base64_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+        "not": {"pattern": "[^A-Za-z0-9+/=]"}
+    })
+}

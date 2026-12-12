@@ -15,6 +15,7 @@ macro_rules! codex_verified_version {
     };
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentThemeLaunch {
     pub launch_id: String,
@@ -78,18 +79,21 @@ impl AgentThemeEvent {
 
 /// Offsets refer to the ANSI bytes produced in the same serialization pass.
 /// A null palette explicitly restores shell/unmapped output.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaletteAssociation {
     pub offset: usize,
     pub palette: Option<usize>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffLaunch {
     pub launch_id: String,
     pub palette: usize,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentThemeHandoff {
     pub version: u32,
@@ -193,6 +197,7 @@ pub enum AgentThemeMapping {
     Off,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SourceColor {
     Default,
@@ -200,6 +205,7 @@ pub enum SourceColor {
     Rgb(u8, u8, u8),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Channel {
     Foreground,
@@ -207,7 +213,9 @@ pub enum Channel {
     Underline,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", schemars(rename = "ThemeRole"))]
 pub enum Role {
     Foreground,
     Background,
@@ -228,6 +236,7 @@ pub enum Role {
     RemovalWord,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Target {
     pub role: Role,
@@ -244,6 +253,7 @@ impl From<Role> for Target {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Definition {
     pub token: String,
@@ -255,6 +265,7 @@ pub struct Definition {
     pub target: Option<Target>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MatchKey {
     pub channel: Channel,
@@ -262,12 +273,14 @@ pub struct MatchKey {
     pub pair: Option<(SourceColor, SourceColor)>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collision {
     pub key: MatchKey,
     pub tokens: Vec<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Availability {
     Available,
@@ -275,6 +288,7 @@ pub enum Availability {
     Unavailable(String),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentThemeSnapshot {
     pub version: u32,

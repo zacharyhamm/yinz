@@ -92,14 +92,20 @@ impl AttrKind {
 
 /// A value in the store. The variants map one-to-one onto SQLite's storage classes, plus `Bool`
 /// which is an `Int` with an interpretation.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", schemars(rename = "EventDataValue"))]
 pub enum DataValue {
     Null,
     Int(i64),
-    Real(f64),
+    Real(#[cfg_attr(feature = "schema", schemars(with = "Option<f64>"))] f64),
     Text(String),
     Bool(bool),
-    Blob(#[serde(deserialize_with = "crate::compact_bytes::deserialize")] Vec<u8>),
+    Blob(
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
+        #[serde(deserialize_with = "crate::compact_bytes::deserialize")]
+        Vec<u8>,
+    ),
 }
 
 impl DataValue {
@@ -1149,6 +1155,7 @@ impl From<UpdateBuilder> for Mutation {
 ///
 /// `columns` is sent once for the whole result set rather than per row: the transport amplifies
 /// every byte by 3-4x, and a column name repeated per row is the single easiest thing to not send.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DataRows {
     pub columns: Vec<String>,

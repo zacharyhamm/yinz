@@ -4,6 +4,7 @@ use crate::pane_size::{Constraint, Dimension, PaneGeom};
 use serde::{Deserialize, Serialize};
 use std::{fmt, ops::Not, str::FromStr};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Eq, Clone, Copy, Debug, PartialEq, Hash, Deserialize, Serialize, PartialOrd, Ord, Default,
 )]
@@ -62,6 +63,7 @@ impl FromStr for Direction {
 }
 
 /// Resize operation to perform.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Deserialize, Serialize, Default)]
 pub enum Resize {
     #[default]
@@ -252,6 +254,7 @@ impl fmt::Display for ResizeStrategy {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone, Copy, Default)]
 pub enum SplitDirection {
     #[default]
@@ -279,6 +282,7 @@ impl From<Direction> for SplitDirection {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum SplitSize {
     #[serde(alias = "percent")]
@@ -316,6 +320,7 @@ impl SplitSize {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PercentOrFixed {
     Percent(usize), // 1 to 100
@@ -383,6 +388,7 @@ impl FromStr for PercentOrFixed {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct FloatingPaneCoordinates {
     pub x: Option<PercentOrFixed>,

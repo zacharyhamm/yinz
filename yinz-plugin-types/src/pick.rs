@@ -82,6 +82,7 @@ pub enum PickCommand {
     },
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PickResult {
     pub request_id: String,

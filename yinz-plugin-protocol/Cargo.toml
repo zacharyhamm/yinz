@@ -9,10 +9,12 @@ license.workspace = true
 workspace = true
 
 [features]
+schema = ["dep:schemars", "yinz-types/schema"]
 process-supervisor = ["dep:libc"]
 test-support = []
 
 [dependencies]
+schemars = { workspace = true, optional = true }
 base64 = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
@@ -23,6 +25,10 @@ yinz-types = { workspace = true }
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
+jsonschema = { version = "=0.17.1", default-features = false }
+schemars = { workspace = true }
+strum = { workspace = true }
+yinz-types = { workspace = true, features = ["schema"] }
 tempfile = { workspace = true }
 yinz-test-support = { path = "../yinz-test-support", default-features = false }
 
@@ -55,3 +61,10 @@ bench = false
 name = "v1_conformance"
 path = "src/unit/v1_conformance.rs"
 required-features = ["process-supervisor", "test-support"]
+
+[[bin]]
+name = "plugin-schema"
+path = "src/bin/plugin-schema.rs"
+required-features = ["schema"]
+test = false
+bench = false

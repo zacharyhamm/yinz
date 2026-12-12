@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 macro_rules! time_unit {
     ($(#[$meta:meta])* $name:ident($scalar:ty) $(, $derive:ident)*) => {
         $(#[$meta])*
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd, Serialize, Deserialize $(, $derive)*)]
         #[serde(transparent)]
         #[repr(transparent)]

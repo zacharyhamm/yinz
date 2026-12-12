@@ -49,6 +49,7 @@ fn scope<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Actor>>, D::Er
 }
 
 /// Byte ceilings and absolute call budget in milliseconds.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -58,6 +59,7 @@ pub struct Limits {
 }
 
 /// Software identity, distinct from protocol version.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -65,16 +67,19 @@ pub struct Identity {
     pub version: String,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     pub name: String,
     pub version: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(extend("minItems" = 1)))]
     pub extensions: Vec<String>,
 }
 
 /// First host grant. Only a verified launch may offer the native extension.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
@@ -87,6 +92,7 @@ pub struct Hello {
 }
 
 /// No guest code has run at this point.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ready {
@@ -98,6 +104,7 @@ pub struct Ready {
 }
 
 /// Configured location, independent of any resolved repository revision.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plugin {
@@ -106,6 +113,7 @@ pub struct Plugin {
     pub generation: u64,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerMetadata {
@@ -116,6 +124,7 @@ pub struct ServerMetadata {
     pub incarnation: Option<String>,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Worker {
@@ -123,6 +132,7 @@ pub struct Worker {
 }
 
 /// One per process. The runner payload is opaque to the protocol.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Initialize {
@@ -135,6 +145,7 @@ pub struct Initialize {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
+    #[cfg_attr(any(test, feature = "schema"), schemars(required))]
     pub entry: Option<PathBuf>,
     pub root: PathBuf,
     #[serde(deserialize_with = "object")]
@@ -143,15 +154,21 @@ pub struct Initialize {
 }
 
 /// Session client with its optional canonical attachment UUID.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Actor {
     pub id: u32,
     #[serde(deserialize_with = "nullable")]
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(schema_with = "crate::schema::generation")
+    )]
     pub generation: Option<String>,
 }
 
 /// One logical delivery. Generation targets the initialized instance.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
@@ -160,13 +177,16 @@ pub struct Call {
     #[serde(deserialize_with = "actor")]
     pub actor: Option<Actor>,
     #[serde(default, skip_serializing_if = "Entry::is_enter")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(extend("const" = "restore")))]
     pub entry: Entry,
     #[serde(default, skip_serializing_if = "Group::is_start")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(extend("enum" = ["continue", "reset_display"])))]
     pub group: Group,
     pub operation: Operation,
 }
 
 /// Missing actor means bare scope, null means detached.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostCall {
@@ -183,6 +203,7 @@ pub struct HostCall {
 }
 
 /// Echo the consumed grant and issue its exact successor.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostReply {
@@ -191,37 +212,56 @@ pub struct HostReply {
     pub reply: Result<Json, String>,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Load {
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(with = "std::collections::BTreeMap<String, String>")
+    )]
     pub configuration: Json,
     pub initial_render: bool,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(with = "std::collections::BTreeMap<String, String>")
+    )]
     pub configuration: Json,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(any(test, feature = "schema"), schemars(rename = "EventDelivery"))]
 pub struct Event {
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(with = "yinz_types::data::Event")
+    )]
     pub event: Json,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
     pub message: Json,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Web {
     pub request: Json,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Render {
@@ -229,12 +269,14 @@ pub struct Render {
     pub columns: usize,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Eval {
     pub source: String,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Retire {
@@ -242,6 +284,7 @@ pub struct Retire {
     pub client: Actor,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Permission {
@@ -249,6 +292,7 @@ pub struct Permission {
     pub outcome: Result<PermissionStatus, String>,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
@@ -256,18 +300,21 @@ pub struct Message {
     pub payload: String,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
     pub finished: bool,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Values {
     pub values: Vec<String>,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
@@ -276,6 +323,7 @@ pub struct Edit {
     pub suffix: Suffix,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
@@ -283,6 +331,7 @@ pub struct Capture {
     pub diagnostics: Port,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerInit {
@@ -292,6 +341,7 @@ pub struct WorkerInit {
 }
 
 /// Terminal response. Display, diagnostics and rendered content have separate owners.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finished {
@@ -306,27 +356,32 @@ pub struct Finished {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
+    #[cfg_attr(any(test, feature = "schema"), schemars(required))]
     pub busy: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "record"
     )]
+    #[cfg_attr(any(test, feature = "schema"), schemars(required))]
     pub worker_init: Option<WorkerInit>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
+    #[cfg_attr(any(test, feature = "schema"), schemars(required))]
     pub error_detail: Option<ErrorDetail>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "record"
     )]
+    #[cfg_attr(any(test, feature = "schema"), schemars(required))]
     pub edit: Option<Edit>,
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HostMessage {
     Hello(#[serde(deserialize_with = "object")] Hello),
@@ -334,6 +389,7 @@ pub enum HostMessage {
     Call(#[serde(deserialize_with = "object")] Call),
     HostReply(#[serde(deserialize_with = "object")] HostReply),
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RunnerMessage {
     Ready(#[serde(deserialize_with = "object")] Ready),
@@ -341,12 +397,14 @@ pub enum RunnerMessage {
     Finished(#[serde(deserialize_with = "object")] Finished),
 }
 
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Parent,
     Worker(Worker),
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Entry {
@@ -359,6 +417,7 @@ impl Entry {
         *self == Self::Enter
     }
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
@@ -374,6 +433,7 @@ impl Group {
 }
 
 /// Parent lifecycle, optional deliveries, pure discovery and named worker deliveries.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Operation {
     Load(Load),
@@ -395,6 +455,7 @@ pub enum Operation {
     Event(Event),
 }
 /// A frame can be empty. Unchanged keeps the prior recipient asset.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Value {
     Unit,
@@ -405,6 +466,7 @@ pub enum Value {
     Pane(Json),
     Names(Json),
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum ErrorDetail {
     Entry,
@@ -412,6 +474,7 @@ pub enum ErrorDetail {
     Setup(Vec<String>),
     InitErrorLimit(Origin),
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
@@ -419,12 +482,14 @@ pub enum Origin {
     Eval,
     Bind,
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Eval,
     Bind,
 }
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Suffix {
     Replace(String),

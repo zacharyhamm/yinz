@@ -12,8 +12,10 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU8;
 
 /// One of the multiplayer colors `player_1` to `player_10`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
+#[cfg_attr(feature = "schema", schemars(extend("minimum" = 1, "maximum" = ColorSlot::COUNT)))]
 pub struct ColorSlot(NonZeroU8);
 
 impl ColorSlot {

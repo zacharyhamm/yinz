@@ -8,10 +8,14 @@ description = "Plugin and action contracts for Yinz: plugin events and commands,
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars", "yinz-core/schema", "yinz-agent-types/schema", "yinz-layout-types/schema"]
+
 # Only `yinz-core`, `yinz-agent-types` and `yinz-layout-types` among workspace crates: the plugin
 # and action contracts sit above the core identities, agent contracts and layout contracts and
 # below `yinz-types`, and must never depend on `yinz-types`. This is the tree a plugin SDK links.
 [dependencies]
+schemars = { workspace = true, optional = true }
 yinz-core = { workspace = true }
 yinz-agent-types = { workspace = true }
 yinz-layout-types = { workspace = true }

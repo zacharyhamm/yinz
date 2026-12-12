@@ -597,10 +597,10 @@ compiler, make and Perl. [Build instructions](../README.md#install)
 |---|---|
 | A frame is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON. The host writes frames to the runner's stdin and reads them from its stdout. The [private Steel actor prelude](#private-steel-actor-prelude-608) is outside the frame and excluded from v1. | **Decision** |
 | stderr carries diagnostics only. The host keeps at most the advertised stderr bound and logs it under the plugin's source identity. stderr never carries frames. | **Decision** |
-| Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 defines the typed positions in the schema and #400 publishes them. | **Decision** |
+| Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 covers event positions. #400 covers command and reply positions. | **Decision** |
 | Limits are values the host advertises in `Hello`. The v1 defaults are a 96 MiB payload cap, 64 KiB stderr bound and 30 s call deadline. The host fails the call if a runner exceeds the advertised payload cap. | **Decision** |
 | Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
-| Exact JSON encoding of each frame (tagging, field case) comes from the typed schema. The field names in this document are normative. | **Open** (default: serde externally tagged enums, as today; settled by #399) |
+| The [v1 schema](schema/plugin-protocol-v1.schema.json) specifies public message and event tags and field names. Serde external tags use a string for a unit variant and a single-key object for a payload. | **Decision** (#399) |
 
 **Implemented (#390, #458)** · `yinz_plugin_protocol::encode_command` consumes
 a typed `PluginCommand` and returns a fallible bare `serde_json::Value`.
@@ -941,7 +941,8 @@ and do not specify the v1 protocol.
 
 **Decision** (Q9): command, event and reply payloads are those of
 [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md). This document does not repeat them.
-#399 defines the typed schema and #400 generates the `CommandArgs`,
+#399 defines the [public message and event schema](PLUGIN_PROTOCOL.md#public-v1-json-schema).
+#400 adds typed command and reply payloads and generates the `CommandArgs`,
 `EventPayloads` and `CommandReplies` tables of PLUGIN_PROTOCOL.md from it.
 
 ### Host-call authority

@@ -120,3 +120,51 @@ fn remote_test_inventory_filter_preserves_option_operands() {
         assert_eq!(super::remote_test::inventory_filter(&args), expected);
     }
 }
+
+#[test]
+fn plugin_schema_dispatches_only_the_opt_in_generator() {
+    let shell = xshell::Shell::new().unwrap();
+    for check in [false, true] {
+        let mut args = vec!["plugin-schema".into()];
+        let mut expected = vec![
+            "run",
+            "--locked",
+            "-p",
+            "yinz-plugin-protocol",
+            "--features",
+            "schema",
+            "--bin",
+            "plugin-schema",
+            "--",
+        ];
+        if check {
+            args.push("--check".into());
+            expected.push("--check");
+        }
+        let super::flags::XtaskCmd::PluginSchema(flags) =
+            super::flags::Xtask::from_vec(args).unwrap().subcommand
+        else {
+            panic!("wrong subcommand")
+        };
+        let command =
+            std::process::Command::from(super::plugin_schema::command(&shell, flags).unwrap());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn plugin_schema_help_and_unknown_arguments() {
+    for arg in ["--help", "--write", "extra"] {
+        let message = super::flags::Xtask::from_vec(vec!["plugin-schema".into(), arg.into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(if arg == "--help" {
+                "--check"
+            } else {
+                "unexpected"
+            }),
+            "{message}"
+        );
+    }
+}

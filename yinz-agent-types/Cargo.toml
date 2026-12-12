@@ -8,9 +8,13 @@ description = "Agent contracts for Yinz: hook events, control and launch models,
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars", "yinz-core/schema"]
+
 # Only `yinz-core` among workspace crates: the agent contracts sit above the core identities and
 # below `yinz-types`, and must not depend on layout or plugin contracts.
 [dependencies]
+schemars = { workspace = true, optional = true }
 yinz-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

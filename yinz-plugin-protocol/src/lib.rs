@@ -72,3 +72,10 @@ pub mod v1;
 #[cfg(test)]
 #[path = "unit/v1.rs"]
 mod v1_tests;
+
+#[cfg(any(test, feature = "schema"))]
+pub mod schema;
+
+#[cfg(test)]
+#[path = "unit/schema.rs"]
+mod schema_tests;

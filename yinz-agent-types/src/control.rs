@@ -554,6 +554,7 @@ pub enum AgentRequest {
 }
 
 /// Outcomes describe the observed operation, independently of the agent's current state.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOutcome {
@@ -615,6 +616,7 @@ pub struct CreatedProject {
 }
 
 /// Evidence about actual prompt writes, independent of preparation marker/clearing writes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptDelivery {
@@ -884,6 +886,7 @@ mod pane_string {
 /// The caller registers this before writing and verifies pane identity and input ownership.
 /// Codex and Muse require provider turn IDs; Claude requires prompt IDs and transcript
 /// confirmation.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptObservation {
     kind: String,

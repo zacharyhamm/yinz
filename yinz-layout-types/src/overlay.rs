@@ -9,6 +9,7 @@ use yinz_core::geometry::FloatingPaneCoordinates;
 /// The distinction used to be a string in the plugin's own configuration map, read back out of
 /// `Pane::invoked_with()` at every decision point - which meant only a plugin pane could ever be
 /// modal, and that a caller which rebuilt a pane's coordinates silently dropped it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OverlayKind {
     /// Watches `PaneUpdate` and closes itself once it sees it is no longer focused, so focus may
@@ -42,6 +43,7 @@ impl FromStr for OverlayKind {
 ///
 /// The placement is the thing that says what the pane is, so
 /// that overlay-ness cannot be lost by a caller that rebuilds the coordinates.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayPlacement {
     pub kind: OverlayKind,

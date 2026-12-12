@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A snapshot taken on the screen thread immediately before removing a pane.
 /// Revisions are relative to `input_revision`; monotonic clocks restart on receipt.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTrackingHandoff {
     pub agent: AgentInfo,
@@ -21,12 +22,14 @@ pub struct AgentTrackingHandoff {
     pub events: EventTrackingHandoff,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerWaits {
     pub parent: AgentInfo,
     pub waits: BTreeMap<String, Option<String>>,
     /// Older handoffs carry only the display text for each worker.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minProperties" = 1)))]
     pub wait_reasons: BTreeMap<String, AgentWaitReason>,
 }
 
@@ -42,12 +45,14 @@ impl WorkerWaits {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionWait {
     pub conversation: String,
     pub input_revision: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleState {
     pub kind: String,
@@ -77,6 +82,7 @@ pub struct LifecycleState {
 }
 
 /// Parent presentation, worker waits, and retained turn confirmations have separate lifetimes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ClaudeActivity {
     #[serde(default)]
@@ -98,6 +104,7 @@ pub struct ClaudeActivity {
     pub message_sequence: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeTurn {
     /// Transcript acceptance has not yet received its native submission evidence.
@@ -107,6 +114,7 @@ pub struct ClaudeTurn {
     pub sequence: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeNotification {
     /// Processing observation can fail independently of a native input wait. Keep
@@ -117,6 +125,7 @@ pub struct ClaudeNotification {
     pub permission_revision: Option<u64>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogInput {
     pub kind: String,
@@ -126,6 +135,7 @@ pub struct DialogInput {
     pub fresh_waiting: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Submission {
     #[serde(default)]
@@ -138,6 +148,7 @@ pub struct Submission {
     pub result: Option<SubmissionResult>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionResult {
     pub outcome: AgentOutcome,
@@ -148,6 +159,7 @@ pub struct SubmissionResult {
 
 /// Correlation for the destination's lifecycle feed. Subscribers, cursors, and the
 /// source session's event journal remain local to the source.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventTrackingHandoff {
     pub turns: VecDeque<ObservedAgentTurn>,
@@ -156,6 +168,7 @@ pub struct EventTrackingHandoff {
     pub turn_id: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedAgentTurn {
     pub identity: (Option<String>, Option<String>),

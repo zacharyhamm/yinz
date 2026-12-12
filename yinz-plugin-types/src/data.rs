@@ -35,6 +35,7 @@ use unicode_width::UnicodeWidthChar;
 
 pub use crate::internal_ids::ClientId;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnblockCondition {
     /// Unblock only when exit status is 0 (success)
@@ -56,6 +57,7 @@ impl UnblockCondition {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandOrPlugin {
     Command(RunCommandAction),
@@ -87,6 +89,7 @@ use crate::geometry::{Direction, Resize, ResizeStrategy};
 /// horizontal scrolling exists alongside vertical. The middle button is not delivered.
 ///
 /// The variants mirror the Scheme SDK event values.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mouse {
     ScrollUp(usize),   // number of lines
@@ -114,6 +117,7 @@ impl Mouse {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileMetadata {
     pub is_dir: bool,
@@ -142,6 +146,7 @@ impl From<Metadata> for FileMetadata {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyledText {
     pub text: String,
@@ -151,6 +156,7 @@ pub struct StyledText {
 /// Events delivered to plugins through their `update` callback.
 // Keeping ModeInfo inline preserves the public Rust signature of Event::ModeUpdate.
 #[allow(clippy::large_enum_variant)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, EnumDiscriminants, Display, Serialize, Deserialize)]
 #[strum_discriminants(derive(EnumString, EnumIter, Display, Hash, Serialize, Deserialize))]
 #[strum_discriminants(name(EventType))]
@@ -170,7 +176,10 @@ pub enum Event {
     /// A timer expired set by the `set_timeout` method exported by `yinz-tile`. It carries the
     /// time the host timer slept, measured when it fired; delivery to the plugin can add more,
     /// so a plugin that needs elapsed wall time reads its own clock.
-    Timer(FractionalSeconds),
+    Timer(
+        #[cfg_attr(feature = "schema", schemars(with = "Option<FractionalSeconds>"))]
+        FractionalSeconds,
+    ),
     /// Text was copied to the clipboard anywhere in the app
     CopyToClipboard(CopyDestination),
     /// Failed to copy text to clipboard anywhere in the app
@@ -200,20 +209,27 @@ pub enum Event {
     ),
     PaneOutput {
         pane_id: u32,
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
         data: Vec<u8>,
         context: BTreeMap<String, String>,
     },
     RunCommandOutput {
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
         data: Vec<u8>,
         stderr: bool,
         context: BTreeMap<String, String>,
     },
-    RunCommandResult(Option<i32>, Vec<u8>, Vec<u8>, BTreeMap<String, String>), // exit_code, STDOUT, STDERR,
+    RunCommandResult(
+        Option<i32>,
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))] Vec<u8>,
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))] Vec<u8>,
+        BTreeMap<String, String>,
+    ), // exit_code, STDOUT, STDERR,
     // context
     WebRequestResult(
         u16,
         BTreeMap<String, String>,
-        Vec<u8>,
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))] Vec<u8>,
         BTreeMap<String, String>,
     ), // status,
     // headers,
@@ -224,6 +240,7 @@ pub enum Event {
     /// chunk with `done: true` - on clean EOF, on network error and on cancellation alike.
     WebRequestStreamChunk {
         stream_id: String,
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
         chunk: Vec<u8>,
         /// no further chunks will arrive for this stream_id
         done: bool,
@@ -264,7 +281,10 @@ pub enum Event {
         Option<crate::internal_ids::TerminalId>,
         Option<ClientId>,
     ), // Action, client_id, terminal_id, cli_client_id
-    PaneRenderReport(HashMap<PaneId, PaneContents>),
+    PaneRenderReport(
+        #[cfg_attr(feature = "schema", schemars(schema_with = "crate::schema::report"))]
+        HashMap<PaneId, PaneContents>,
+    ),
     ActionComplete(Action, Option<PaneId>, BTreeMap<String, String>), // Action, pane_id, context
     CwdChanged(PaneId, PathBuf, Vec<ClientId>), // pane_id, cwd, focused_client_ids
     CommandChanged(PaneId, Vec<String>, bool, Vec<ClientId>), // pane_id, command, is_foreground, focused_client_ids
@@ -297,7 +317,10 @@ pub enum Event {
     InitialKeybinds(KeybindsVec),
     /// The host terminal indicated its color palette theme mode (CSI 2031 / DSR 997).
     HostTerminalThemeChanged(HostTerminalThemeMode),
-    HintText(BTreeMap<usize, StyledText>),
+    HintText(
+        #[cfg_attr(feature = "schema", schemars(transform = crate::schema::position_keys))]
+        BTreeMap<usize, StyledText>,
+    ),
     ActivePaneScroll(Option<(usize, usize)>),
     /// The results of a watch registered with `data_watch` have changed.
     ///
@@ -523,6 +546,7 @@ impl PluginPermission {
 }
 
 /// Describes the different input modes, which change the way that keystrokes will be interpreted.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Debug,
     PartialEq,
@@ -664,6 +688,7 @@ pub struct RegexHighlight {
 /// `separator` is a variant spelled as a flag rather than as an enum because a separator is a row
 /// like any other everywhere it matters - layout, hit-testing, and the wire format - and an enum
 /// would put a match in each of those for one uninteresting case.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItem {
     /// Identifies a configured item across the plugin boundary. `None` for an item a plugin made
@@ -732,6 +757,7 @@ impl ContextMenuItem {
 }
 
 /// A `link`-plugin regex match sitting under the cursor when the menu was opened.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuLink {
     /// The plugin that registered the highlight, so an item can be aimed back at it.
@@ -752,10 +778,12 @@ pub struct ContextMenuLink {
 ///   blocking `recv_timeout`. A plugin asks for it itself with `get_pane_cwd`.
 /// - **scrollback** can be megabytes. `get_pane_scrollback` already exists for a plugin that
 ///   wants it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuContext {
     /// Source reference captured for the clicked terminal's registered transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub pane_ref: Option<String>,
     /// Correlates the plugin's answer with the menu that asked. An answer naming a menu that has
     /// since closed is dropped.
@@ -823,13 +851,16 @@ pub use crate::style::{
 pub type KeybindsVec = Vec<(InputMode, Vec<(KeyWithModifier, Vec<Action>)>)>;
 
 /// Provides information helpful in rendering the Yinz controls for UI bars
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeInfo {
     /// Maximum agent content width; values below 80 disable the limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub max_agent_width: Option<usize>,
     /// Missing values preserve the default enabled behavior for older plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub tab_groups: Option<bool>,
     pub mode: InputMode,
     pub base_mode: Option<InputMode>,
@@ -889,6 +920,7 @@ impl ModeInfo {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SessionInfo {
     pub name: SessionName,
@@ -903,12 +935,16 @@ pub struct SessionInfo {
     pub connected_clients: usize,
     pub is_current_session: bool,
     pub available_layouts: Vec<LayoutInfo>,
+    #[cfg_attr(feature = "schema", schemars(transform = crate::schema::id_keys))]
     pub plugins: BTreeMap<crate::internal_ids::PluginId, PluginInfo>,
+    #[cfg_attr(feature = "schema", schemars(transform = crate::schema::id_keys))]
     pub tab_history: BTreeMap<ClientId, Vec<TabId>>,
+    #[cfg_attr(feature = "schema", schemars(transform = crate::schema::id_keys))]
     pub pane_history: BTreeMap<ClientId, Vec<PaneId>>,
     pub creation_time: Duration,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PluginInfo {
     pub location: String,
@@ -924,6 +960,7 @@ impl From<RunPlugin> for PluginInfo {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum LayoutInfo {
     BuiltIn(String),
@@ -937,6 +974,7 @@ impl AsRef<LayoutInfo> for LayoutInfo {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LayoutMetadata {
     pub tabs: Vec<TabMetadata>,
@@ -944,6 +982,7 @@ pub struct LayoutMetadata {
     pub update_time: String,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TabMetadata {
     pub panes: Vec<PaneMetadata>,
@@ -982,6 +1021,7 @@ impl
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PaneMetadata {
     pub name: Option<String>,
@@ -1143,9 +1183,11 @@ impl SessionInfo {
 use crate::agent::{AgentInfo, AgentState};
 
 /// Contains all the information for a currently opened tab.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct TabInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub group: Option<crate::tab_bar::TabGroupInfo>,
     /// The Tab's 0 indexed position
     pub position: TabPosition,
@@ -1165,6 +1207,7 @@ pub struct TabInfo {
     /// for a client past the tenth. Client ids grow without bound, so a plugin colors a client by
     /// its slot (`player_<slot>`), not its id. Empty from a host that does not send it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minItems" = 1)))]
     pub other_focused_client_slots: Vec<Option<crate::multiplayer::ColorSlot>>,
     pub active_swap_layout_name: Option<String>,
     /// Whether the user manually changed the layout, moving out of the swap layout scheme
@@ -1194,8 +1237,10 @@ pub struct TabInfo {
 /// The `PaneManifest` contains a dictionary of panes, indexed by the tab position (0 indexed).
 /// Panes include all panes in the relevant tab, including `tiled` panes, `floating` panes and
 /// `suppressed` panes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PaneManifest {
+    #[cfg_attr(feature = "schema", schemars(transform = crate::schema::position_keys))]
     pub panes: HashMap<TabPosition, Vec<PaneInfo>>, // keyed by display position
 }
 
@@ -1210,6 +1255,7 @@ pub const MAX_SESSION_METADATA_BYTES: usize = 4 * 1024 * 1024;
 /// [`PaneInfoFocus`] for focus and visibility, and [`PaneInfoProcess`] for the process or agent
 /// running in it. The grouping is Rust-only: the serialized form stays the flat object it has
 /// always been, with the same keys, defaults, omissions and key order (see `PaneInfoWire`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(from = "PaneInfoWire", into = "PaneInfoWire")]
 pub struct PaneInfo {
@@ -1340,15 +1386,22 @@ pub struct PaneInfoProcess {
 ///
 /// Both conversions destructure exhaustively, so a field added on either side fails to compile
 /// until the other side has it too.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Deserialize, Serialize)]
 struct PaneInfoWire {
     #[serde(default)]
     metadata: PaneMetadataMap,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pane_tabs: Option<crate::pane_tabs::PaneTabsInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     multipane: Option<crate::multipane::MultipaneInfo>,
     #[serde(flatten, with = "crate::pane_id::legacy_fields")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::pane_id::legacy_fields::schema")
+    )]
     id: PaneId,
     is_focused: bool,
     is_fullscreen: bool,
@@ -1358,6 +1411,7 @@ struct PaneInfoWire {
     is_stack_list_member: bool,
     title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     display_title: Option<String>,
     exited: bool,
     exit_status: Option<i32>,
@@ -1365,6 +1419,7 @@ struct PaneInfoWire {
     #[serde(default)]
     restart_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     last_agent_session_id: Option<String>,
     pane_x: Column,
     pane_content_x: Column,
@@ -1378,6 +1433,7 @@ struct PaneInfoWire {
     terminal_command: Option<String>,
     plugin_url: Option<String>,
     is_selectable: bool,
+    #[cfg_attr(feature = "schema", schemars(transform = crate::schema::id_keys))]
     index_in_pane_group: BTreeMap<ClientId, usize>,
     default_fg: Option<String>,
     default_bg: Option<String>,
@@ -1393,8 +1449,10 @@ struct PaneInfoWire {
         default,
         skip_serializing_if = "crate::program_status::ProgramStatusView::is_empty"
     )]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::schema::nonempty_status))]
     program_status: crate::program_status::ProgramStatusView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     last_hook_at_ms: Option<i64>,
 }
 
@@ -1645,6 +1703,7 @@ impl NotificationInfo {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ClientInfo {
     pub client_id: ClientId,
@@ -1691,6 +1750,7 @@ impl PaneRenderReport {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PaneContents {
     // NOTE: both lines_above_viewport and lines_below_viewport are only populated if explicitly
@@ -2036,6 +2096,7 @@ pub enum EditLayoutResponse {
     Err(String),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedText {
     pub start: Position,
@@ -2100,6 +2161,7 @@ pub struct PluginIds {
     pub max_session_name_bytes: Option<usize>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PluginCapabilities {
     pub arrow_fonts: bool,
@@ -2120,6 +2182,7 @@ impl Default for PluginCapabilities {
 }
 
 /// Represents a Clipboard type
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CopyDestination {
     Command,
@@ -2127,12 +2190,14 @@ pub enum CopyDestination {
     System,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PermissionStatus {
     Granted,
     Denied,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileToOpen {
@@ -2167,6 +2232,7 @@ use crate::command::{CommandToRun, PaneTarget};
 /// variants are told apart by the fields only one of them has. The `agent_exit` point is the
 /// exception: its first firing opens a plugin in place of the pane with a string configuration
 /// map. Re-entry delivers the new firing's string map to that same plugin.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HookPayload {
@@ -2424,6 +2490,7 @@ impl PipeMessage {
 }
 
 /// Where a warped or adopted pane should land in the session receiving it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum WarpPlacement {
     /// A tab of its own. The default, because it is the only placement that
@@ -2445,9 +2512,11 @@ pub const WARP_TERMINAL_STATE_VERSION: u32 = 2;
 /// all held by the pty-host, and the adopting server learns them from the
 /// `AttachAck` — so this carries what lives in the *terminal emulator* plus the
 /// server-side agent record attached to that process.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct WarpedPane {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minProperties" = 1)))]
     pub metadata: PaneMetadataMap,
     /// Versioned semantic emulator state, independent of pane identity and layout.
     #[serde(default)]
@@ -2504,6 +2573,7 @@ pub struct WarpedPane {
 }
 
 /// Legacy Codex input evidence. New transfers also carry provider-neutral tracking.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WarpedAgentInput {
     pub kind: String,
@@ -2512,6 +2582,7 @@ pub struct WarpedAgentInput {
 }
 
 /// Saved state for a terminal that is not running.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HeldTerminal {
     pub command: RunCommand,
@@ -2531,6 +2602,7 @@ pub struct HeldTerminal {
 /// the broker's answer to a resume carries none. Without it the pane would
 /// arrive unable to say what it runs, unable to re-run on the right machine when
 /// held, and unable to title itself.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct RemotePaneHandoff {
     /// The ssh destination the pane was opened against.
@@ -2555,6 +2627,7 @@ pub struct RemotePaneHandoff {
 /// The panes are split into two lists for the same reason `apply_layout` takes
 /// two: tiled and floating slots are filled from separate queues, in separate
 /// orders.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct WarpedTab {
     /// The source screen's UUID, paired with the layout's group ID across separate pulls.
@@ -2629,12 +2702,14 @@ impl WarpedTab {
 
 /// References index all layout slots: tiled first, then floating, including plugins.
 /// Hidden companions occupy extra floating slots until relationships are restored.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct WarpRelationships {
     pub hidden: Vec<WarpHiddenPane>,
     pub stacks: Vec<WarpStackList>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WarpHiddenPane {
     pub pane: u32,
@@ -2642,6 +2717,7 @@ pub struct WarpHiddenPane {
     pub is_scrollback_editor: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WarpStackList {
     pub members: Vec<u32>,
@@ -2710,6 +2786,7 @@ pub use yinz_layout_types::{
 /// Marks command panes opened by the new/duplicate agent actions.
 pub const AGENT_PANE_CONTEXT: &str = "agent_pane";
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum NewPanePlacement {
     NoPreference {
@@ -3750,11 +3827,13 @@ pub enum ConversionError {
     UnknownInputMode(String),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LayoutWithError {
     pub layout_name: String,
     pub error: LayoutParsingError,
 }
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum LayoutParsingError {
     KdlError {
@@ -3765,6 +3844,7 @@ pub enum LayoutParsingError {
     },
     SyntaxError,
 }
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LayoutDiagnostic {
     pub error_message: String,

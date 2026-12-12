@@ -24,6 +24,7 @@ impl TerminalAction {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenFilePayload {
     pub path: PathBuf,
@@ -58,13 +59,16 @@ impl OpenFilePayload {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Deserialize, Default, Serialize, PartialEq, Eq)]
 pub struct RunCommand {
     /// Conversation to restore when launching a saved agent pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub resume_agent: Option<yinz_agent_types::AgentInfo>,
     /// Launch-time palette retained by the supervisor across adoption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub agent_theme: Option<yinz_agent_types::theme::AgentThemeLaunch>,
     #[serde(alias = "cmd")]
     pub command: PathBuf,
@@ -155,6 +159,7 @@ impl std::fmt::Display for RunCommand {
 }
 
 /// Intermediate representation
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Default, Serialize, PartialEq, Eq)]
 pub struct RunCommandAction {
     #[serde(rename = "cmd")]
@@ -271,9 +276,11 @@ impl RunCommand {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OriginatingPlugin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub generation: Option<u64>,
     pub plugin_id: yinz_core::internal_ids::PluginId,
     pub client_id: ClientId,

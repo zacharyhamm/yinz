@@ -4,6 +4,7 @@ use crate::colors::{default_colors, PaletteColor};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HostTerminalThemeMode {
     Dark,
@@ -90,6 +91,7 @@ pub struct Palette {
 }
 
 /// Literal pane colors, independent of host colors and application overrides.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TerminalTheme {
     pub foreground: (u8, u8, u8),
@@ -194,6 +196,7 @@ impl Default for ApplicationBaseline {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Style {
     // Renderer policy is carried by Options, not the plugin styling contract.
@@ -203,6 +206,7 @@ pub struct Style {
     #[serde(skip)]
     pub application: ApplicationBaseline,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub terminal: Option<TerminalTheme>,
     pub colors: Styling,
     pub rounded_corners: bool,
@@ -256,6 +260,7 @@ impl Coloration {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct Styling {
     #[serde(default)]
@@ -277,6 +282,7 @@ pub struct Styling {
     pub multiplayer_user_colors: MultiplayerColors,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct StyleDeclaration {
     pub base: PaletteColor,
@@ -287,6 +293,7 @@ pub struct StyleDeclaration {
     pub emphasis_3: PaletteColor,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct MultiplayerColors {
     pub player_1: PaletteColor,

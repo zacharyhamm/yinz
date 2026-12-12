@@ -408,3 +408,19 @@ fn walk(
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) fn event_paths() -> Vec<String> {
+    EVENT_SLOTS
+        .iter()
+        .map(|descriptor| {
+            descriptor
+                .segments()
+                .map(|segment| match segment {
+                    Key(key) | StructField(key, _) | TupleIndex(_, key) => format!("/{key}"),
+                    Each => "/*".to_owned(),
+                })
+                .collect()
+        })
+        .collect()
+}

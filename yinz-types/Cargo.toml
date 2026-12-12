@@ -9,9 +9,11 @@ description = "Shared domain contracts for Yinz"
 workspace = true
 
 [features]
+schema = ["dep:schemars", "yinz-plugin-types/schema"]
 test-support = ["dep:hegeltest"]
 
 [dependencies]
+schemars = { workspace = true, optional = true }
 yinz-core = { workspace = true }
 yinz-agent-types = { workspace = true }
 yinz-layout-types = { workspace = true }

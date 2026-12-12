@@ -7,7 +7,9 @@ pub const DETAIL: &str = "approve Claude permission request";
 /// Active observations renew every 500ms. Loss releases only this overlay.
 pub const LEASE_MS: u64 = 3_000;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", schemars(rename = "PermissionState"))]
 pub enum Status {
     Active,
     Inactive,
@@ -15,6 +17,7 @@ pub enum Status {
     Unavailable,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sample {
     pub source: Source,
@@ -26,6 +29,7 @@ pub struct Sample {
     pub status: Status,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overlay {
     pub sample: Sample,

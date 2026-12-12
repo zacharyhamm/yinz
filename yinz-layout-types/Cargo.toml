@@ -8,10 +8,14 @@ description = "Layout contracts for Yinz: layout tree, run commands, plugin loca
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars", "yinz-core/schema", "yinz-agent-types/schema"]
+
 # Only `yinz-core` and `yinz-agent-types` among workspace crates: the layout contracts sit above
 # the core identities and agent contracts and below `yinz-types`, and must not depend on
 # `yinz-types` or the plugin contracts.
 [dependencies]
+schemars = { workspace = true, optional = true }
 yinz-core = { workspace = true }
 yinz-agent-types = { workspace = true }
 serde = { workspace = true }

@@ -15,6 +15,7 @@ use std::{
 use yinz_core::geometry::{PercentOrFixed, SplitDirection, SplitSize};
 use yinz_core::internal_ids::TabPosition;
 use yinz_core::pane_size::{Dimension, PaneGeom, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RunPluginOrAlias {
     RunPlugin(RunPlugin),
@@ -212,6 +213,7 @@ impl RunPluginOrAlias {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum Run {
     #[serde(rename = "plugin")]
@@ -429,6 +431,7 @@ impl Run {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct RunPlugin {
     #[serde(default)]
@@ -524,6 +527,7 @@ impl RunPlugin {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, Default, Eq)]
 pub struct PluginAlias {
     pub name: String,
@@ -648,6 +652,7 @@ impl PartialOrd for RunPlugin {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PluginUserConfiguration(BTreeMap<String, String>);
 
@@ -722,6 +727,7 @@ impl FromStr for PluginUserConfiguration {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RunPluginLocation {
     File(PathBuf),
@@ -759,12 +765,20 @@ impl fmt::Display for RunPluginLocation {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", schemars(transform = swap_keys))]
 pub enum LayoutConstraint {
     MaxPanes(usize),
     MinPanes(usize),
     ExactPanes(usize),
     NoConstraint,
+}
+
+// Swap maps use serde_json object keys. Only the unit variant can be a key.
+#[cfg(feature = "schema")]
+fn swap_keys(schema: &mut schemars::Schema) {
+    *schema = schemars::json_schema!({"type": "string", "enum": [LayoutConstraint::NoConstraint]});
 }
 
 impl Display for LayoutConstraint {
@@ -795,6 +809,7 @@ pub struct Layout {
 }
 
 /// Layout configuration for a single tab in multi-tab override
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TabLayoutInfo {
     /// Zero-based display position, resolved to a stable ID by the screen.
@@ -806,9 +821,11 @@ pub struct TabLayoutInfo {
     pub swap_floating_layouts: Option<Vec<SwapFloatingLayout>>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct FloatingPaneLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub pane_tabs: Option<crate::pane_tabs::PaneTabsLayout>,
     pub name: Option<String>,
     pub height: Option<PercentOrFixed>,
@@ -823,6 +840,7 @@ pub struct FloatingPaneLayout {
     pub pane_initial_contents: Option<String>,
     pub logical_position: Option<usize>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minProperties" = 1)))]
     pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
@@ -954,9 +972,11 @@ impl From<&TiledPaneLayout> for FloatingPaneLayout {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct TiledPaneLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub pane_tabs: Option<crate::pane_tabs::PaneTabsLayout>,
     pub children_split_direction: SplitDirection,
     pub name: Option<String>,
@@ -977,11 +997,14 @@ pub struct TiledPaneLayout {
     #[serde(default)]
     pub user_named: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub tab_group: Option<yinz_core::tab_bar::TabGroupInfo>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schema", schemars(extend("const" = true)))]
     pub group_focused: bool,
     pub pane_initial_contents: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("minProperties" = 1)))]
     pub metadata: yinz_core::pane_metadata::PaneMetadataMap,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,

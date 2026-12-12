@@ -167,6 +167,7 @@ pub fn claude_prompt_hook(command: &str) -> Value {
 /// prose fields, `prompt` and `last_message`, are read off the same bounded event `raw` was
 /// written from: an event that fit keeps them whole, and one that was pruned has them cut the
 /// way `raw` has - the cap is on the whole event, not on one field of it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEvent {
     /// The terminal pane the agent runs in.
