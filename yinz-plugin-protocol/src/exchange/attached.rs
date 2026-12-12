@@ -290,6 +290,9 @@ impl AttachedExchange {
         let c = &self.exchange.cursor;
         (c.used, c.body.len(), c.length)
     }
+    pub fn body_capacity(&self) -> usize {
+        self.exchange.cursor.body.capacity()
+    }
 }
 
 struct Operation<'a, H> {

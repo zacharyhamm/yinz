@@ -635,6 +635,15 @@ fn worker_stages_legacy_call_and_callback_reply_wire() {
     assert_recovery(&mut worker, pid);
 }
 
+fn assert_header_only(worker: &WorkerRuntime, header: [u8; HEADER_LEN], capacity: usize) {
+    assert_eq!(*worker.transport.pending(), header);
+    assert_eq!(worker.transport.pending().capacity(), capacity);
+    assert!(capacity <= 8192);
+    // The attached reader stores the body separately from the pending header.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(worker.transport.0.body_capacity(), 0);
+}
+
 #[test]
 fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
     let mut worker = worker();
@@ -654,9 +663,7 @@ fn worker_rejects_buffered_cap_plus_one_header_before_body_work() {
     assert_eq!(probe.receive_size, None);
     assert_eq!(probe.decodes, 0);
     assert_eq!(probe.body_appends, 0);
-    assert_eq!(*worker.transport.pending(), header);
-    assert_eq!(worker.transport.pending().capacity(), capacity);
-    assert!(capacity <= 8192);
+    assert_header_only(&worker, header, capacity);
     drop(interrupt);
 }
 
@@ -702,9 +709,7 @@ fn worker_admits_exact_cap_header_and_polls_for_body() {
     assert_eq!(poll.result, 0, "worker pipes should still be pending");
     assert_eq!(probe.decodes, 0);
     assert_eq!(probe.body_appends, 0);
-    assert_eq!(*worker.transport.pending(), EXACT_HEADER);
-    assert_eq!(worker.transport.pending().capacity(), capacity);
-    assert!(capacity <= 8192);
+    assert_header_only(&worker, EXACT_HEADER, capacity);
     worker.transport.seed(&[]);
     assert_recovery(&mut worker, pid);
 }
