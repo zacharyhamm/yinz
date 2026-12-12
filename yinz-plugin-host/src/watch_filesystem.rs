@@ -1,4 +1,4 @@
-use super::{ClientId, PluginId, PluginInstruction};
+use super::{ClientId, PluginId};
 use crate::plugin_map::PluginEnv;
 
 use std::path::Path;
@@ -109,9 +109,7 @@ fn watch_filesystem(
         move |result: DebounceEventResult| match result {
             Ok(events) => {
                 for event in plugin_events_from_filesystem_events(events, &current_dir) {
-                    let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
-                        plugin_id, client_id, generation, event,
-                    ));
+                    let _ = senders.send_plugin_event(plugin_id, client_id, generation, event);
                 }
             },
             Err(errors) => errors

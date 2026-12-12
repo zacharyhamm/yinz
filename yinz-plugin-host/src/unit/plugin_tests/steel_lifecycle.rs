@@ -836,7 +836,7 @@ fn steel_command_helper_completes_and_reload_rejects_the_old_host_reply() {
                             _,
                             _,
                             generation,
-                        ) => Some(PluginInstruction::for_plugin_event(
+                        ) => Some(raw_plugin_event(
                             *plugin,
                             *client,
                             *generation,
@@ -877,7 +877,7 @@ fn steel_command_helper_completes_and_reload_rejects_the_old_host_reply() {
             client,
             generation,
             Event::RunCommandResult(_, _, _, context),
-        ) => PluginInstruction::for_plugin_event(
+        ) => raw_plugin_event(
             *plugin,
             *client,
             Some(*generation),
@@ -957,7 +957,7 @@ fn steel_pane_output_subscriptions_reload_with_new_generations() {
     assert_ne!(old.2, current.2);
     assert!(harness.log.lock().iter().any(|instruction| matches!(instruction, ScreenInstruction::UnsubscribePaneOutput(plugin, generation) if *plugin==old.0 && *generation == old.2)));
     let chunk = |(plugin, client, generation)| {
-        PluginInstruction::for_plugin_event(
+        raw_plugin_event(
             plugin,
             client,
             generation,

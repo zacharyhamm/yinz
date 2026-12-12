@@ -618,12 +618,12 @@ fn unload_drains_replies_already_queued_for_its_generation() {
         }
     };
     senders
-        .send_to_plugin(PluginInstruction::for_plugin_event(
+        .send_plugin_event(
             id,
             client,
             Some(generation),
             Event::RunCommandResult(Some(0), vec![], vec![], context),
-        ))
+        )
         .unwrap();
     let reply = loop {
         if let PluginInstruction::PluginReply(_, _, _, Event::RunCommandResult(..), reply) =
@@ -709,12 +709,12 @@ fn unload_mailbox_drains_replies_under_their_original_attachments() {
             }
         };
         senders
-            .send_to_plugin(PluginInstruction::for_plugin_event(
+            .send_plugin_event(
                 id,
                 client,
                 Some(generation),
                 Event::RunCommandResult(Some(0), stdout, stderr, context),
-            ))
+            )
             .unwrap();
     }
     plugin.dispose_with_cleanup(true);

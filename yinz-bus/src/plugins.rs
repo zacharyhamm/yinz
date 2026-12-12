@@ -475,8 +475,11 @@ pub enum PluginInstruction {
 }
 
 impl PluginInstruction {
-    /// Async completions belong to the runtime instance that started the operation.
-    pub fn for_plugin_event(
+    /// An event for a plugin that skips the reply mailbox of the runtime `generation` names (see
+    /// [`crate::plugin_replies`]). Only a producer holding a bare plugin sender rather than
+    /// [`ThreadSenders`](crate::thread_bus::ThreadSenders) builds one; every other producer
+    /// sends with `ThreadSenders::send_plugin_event`, which routes the event to that mailbox.
+    pub fn unrouted_plugin_event(
         plugin_id: PluginId,
         client_id: ClientId,
         generation: Option<u64>,

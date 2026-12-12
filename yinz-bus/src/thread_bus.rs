@@ -1,9 +1,14 @@
 //! Definitions and helpers for sending and receiving messages between threads.
 
 use crate::{
-    background_jobs::BackgroundJob, delivery::Delivery, os_input_output::ServerOsApi,
-    plugins::PluginInstruction, pty::PtyInstruction, pty_writer::PtyWriteInstruction,
-    screen::ScreenInstruction, ClientId, ServerInstruction,
+    background_jobs::BackgroundJob,
+    delivery::Delivery,
+    os_input_output::ServerOsApi,
+    plugins::{PluginId, PluginInstruction},
+    pty::PtyInstruction,
+    pty_writer::PtyWriteInstruction,
+    screen::ScreenInstruction,
+    ClientId, ServerInstruction,
 };
 use std::path::Path;
 use yinz_config::config::Config;
@@ -11,6 +16,7 @@ use yinz_config::screen_config::ScreenConfig;
 use yinz_runtime::channels;
 use yinz_runtime::channels::SenderWithContext;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::data::Event;
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::input::command::{RunCommand, TerminalAction};
 use yinz_types::input::options::Options;
@@ -19,76 +25,7 @@ use yinz_types::input::options::Options;
 #[path = "unit/thread_bus_tests.rs"]
 mod tests;
 
-// Generations are process-wide runtime identities. Replies belong to the runtime,
-// including while notifications wait on the bus or its pinned executor.
-// ponytail: one registry lock per plugin reply; shard if reply traffic contends.
-type PluginReply = (ClientId, yinz_types::data::Event);
-#[derive(Default)]
-struct ReplyMailbox {
-    next_id: u64,
-    pending: std::collections::BTreeMap<u64, PluginReply>,
-    cleanup: Option<std::sync::mpsc::Sender<PluginReply>>,
-}
-static REPLY_MAILBOXES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<u64, ReplyMailbox>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// An internal notification can claim its reply only on the owning executor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PluginReplyId {
-    generation: u64,
-    id: u64,
-}
-
-impl PluginReplyId {
-    pub fn claim(self) -> Option<PluginReply> {
-        let mut mailboxes = REPLY_MAILBOXES
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mailbox = mailboxes.get_mut(&self.generation)?;
-        if mailbox.cleanup.is_some() {
-            return None;
-        }
-        mailbox.pending.remove(&self.id)
-    }
-}
-
-pub struct PluginReplies {
-    generation: u64,
-}
-
-impl PluginReplies {
-    pub fn new(generation: u64) -> Self {
-        REPLY_MAILBOXES
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(generation, ReplyMailbox::default());
-        Self { generation }
-    }
-
-    pub fn begin_cleanup(&self) -> std::sync::mpsc::Receiver<PluginReply> {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut mailboxes = REPLY_MAILBOXES
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(mailbox) = mailboxes.get_mut(&self.generation) {
-            for (_, reply) in std::mem::take(&mut mailbox.pending) {
-                let _ = sender.send(reply);
-            }
-            mailbox.cleanup = Some(sender);
-        }
-        receiver
-    }
-}
-
-impl Drop for PluginReplies {
-    fn drop(&mut self) {
-        REPLY_MAILBOXES
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.generation);
-    }
-}
+pub use crate::plugin_replies::{PluginReplies, PluginReplyId};
 
 /// A container for senders to the different threads in yinz on the server side
 #[derive(Default, Clone)]
@@ -257,43 +194,51 @@ impl ThreadSenders {
         .context("failed to send message to pty")
     }
 
+    /// Sends `instruction` to the plugin thread. A `PluginEvent` or `PluginReply` is refused: an
+    /// event for a plugin goes through [`Self::send_plugin_event`], which routes it to the reply
+    /// mailbox of the runtime that started the operation.
     pub fn send_to_plugin(&self, instruction: PluginInstruction) -> Result<()> {
+        if matches!(
+            instruction,
+            PluginInstruction::PluginEvent(..) | PluginInstruction::PluginReply(..)
+        ) {
+            return Err(anyhow!(
+                "a plugin event must be sent with ThreadSenders::send_plugin_event, which routes \
+                 it through its runtime's reply mailbox"
+            ));
+        }
+        self.send_plugin_notification(instruction)
+    }
+
+    /// Sends `event` to `plugin_id` on behalf of `client_id`. An asynchronous completion carries
+    /// the `generation` of the runtime instance that started the operation and becomes a reply
+    /// owned by that runtime (see [`crate::plugin_replies`]); without one, the event is a plain
+    /// `Update` for the plugin.
+    pub fn send_plugin_event(
+        &self,
+        plugin_id: PluginId,
+        client_id: ClientId,
+        generation: Option<u64>,
+        event: Event,
+    ) -> Result<()> {
+        match generation {
+            Some(generation) => {
+                crate::plugin_replies::route(self, plugin_id, client_id, generation, event)
+            },
+            None => self.send_to_plugin(PluginInstruction::Update(vec![(
+                Some(plugin_id),
+                Some(client_id),
+                event,
+            )])),
+        }
+    }
+
+    pub(crate) fn send_plugin_notification(&self, instruction: PluginInstruction) -> Result<()> {
         #[cfg(feature = "native-update-test-support")]
         native_update_test_observer::record(
             self,
             native_update_test_observer::Sent::Plugin(&instruction),
         );
-        let instruction = if let PluginInstruction::PluginEvent(plugin, client, generation, event) =
-            instruction
-        {
-            let mut mailboxes = REPLY_MAILBOXES
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(mailbox) = mailboxes.get_mut(&generation) {
-                if let Some(sender) = &mailbox.cleanup {
-                    let _ = sender.send((client, event));
-                    return Ok(());
-                }
-                let id = mailbox.next_id;
-                mailbox.next_id = id.checked_add(1).context("plugin reply IDs exhausted")?;
-                mailbox.pending.insert(id, (client, event.clone()));
-                // Enqueue under the routing lock to preserve producer order with cleanup.
-                return self.send_plugin_notification(PluginInstruction::PluginReply(
-                    plugin,
-                    client,
-                    generation,
-                    event,
-                    PluginReplyId { generation, id },
-                ));
-            }
-            PluginInstruction::PluginEvent(plugin, client, generation, event)
-        } else {
-            instruction
-        };
-        self.send_plugin_notification(instruction)
-    }
-
-    fn send_plugin_notification(&self, instruction: PluginInstruction) -> Result<()> {
         self.to_plugin
             .as_ref()
             .context("failed to get plugin sender")?

@@ -430,14 +430,12 @@ pub(super) fn post_message_to_plugin(env: &PluginEnv, plugin_message: PluginMess
         ));
     }
     if let Some(workers) = &env.workers {
-        return env
-            .senders
-            .send_to_plugin(PluginInstruction::for_plugin_event(
-                env.plugin_id,
-                env.client_id,
-                Some(workers.parent_generation),
-                Event::CustomMessage(plugin_message.name, plugin_message.payload),
-            ));
+        return env.senders.send_plugin_event(
+            env.plugin_id,
+            env.client_id,
+            Some(workers.parent_generation),
+            Event::CustomMessage(plugin_message.name, plugin_message.payload),
+        );
     }
     env.senders
         .send_to_plugin(PluginInstruction::PostMessageToPlugin(

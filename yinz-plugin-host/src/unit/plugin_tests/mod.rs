@@ -272,6 +272,21 @@ fn log_until_disconnect<T: Send + 'static>(
         .unwrap()
 }
 
+/// The instruction a producer's event becomes on the plugin channel, for a test that writes
+/// to that channel directly: a `PluginEvent` for the runtime `generation` names, or a plain
+/// `Update` without one. It never passes through the runtime's reply mailbox.
+fn raw_plugin_event(
+    plugin_id: yinz_types::internal_ids::PluginId,
+    client_id: ClientId,
+    generation: Option<u64>,
+    event: Event,
+) -> PluginInstruction {
+    match generation {
+        Some(generation) => PluginInstruction::PluginEvent(plugin_id, client_id, generation, event),
+        None => PluginInstruction::Update(vec![(Some(plugin_id), Some(client_id), event)]),
+    }
+}
+
 /// A rendered frame as text, with the plugin's `\n\r` line endings folded to `\n`.
 fn frame_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\n\r", "\n")

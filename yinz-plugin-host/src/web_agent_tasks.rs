@@ -1,5 +1,5 @@
 //! The production plugin-loop AgentView arm, kept together for quiescence regression tests.
-use crate::{update_quiescence::NativeTasks, PluginInstruction};
+use crate::update_quiescence::NativeTasks;
 use std::sync::Arc;
 use yinz_bus::{thread_bus::ThreadSenders, web::AgentViewCall};
 use yinz_runtime::errors::prelude::*;
@@ -8,7 +8,7 @@ use yinz_types::data::Event;
 
 fn deliver(senders: &ThreadSenders, call: &AgentViewCall, reply: serde_json::Value) {
     senders
-        .send_to_plugin(PluginInstruction::for_plugin_event(
+        .send_plugin_event(
             call.plugin_id,
             call.client,
             call.generation,
@@ -16,7 +16,7 @@ fn deliver(senders: &ThreadSenders, call: &AgentViewCall, reply: serde_json::Val
                 "agent-view-response".into(),
                 serde_json::json!({"id":call.id,"reply":reply}).to_string(),
             ),
-        ))
+        )
         .context("deliver agent view response")
         .non_fatal();
 }

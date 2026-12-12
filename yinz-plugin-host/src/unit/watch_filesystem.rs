@@ -1,4 +1,5 @@
 use super::*;
+use crate::PluginInstruction;
 use notify_debouncer_full::notify::{
     event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode},
     Event as NotifyEvent,

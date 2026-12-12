@@ -1271,9 +1271,8 @@ pub fn plugin_thread_main(
                 }
                 let event = Event::ListClients(client_list_for_plugin);
                 if let Some(generation) = generation {
-                    bus.senders.send_to_plugin(PluginInstruction::PluginEvent(
-                        plugin_id, client_id, generation, event,
-                    ))?;
+                    bus.senders
+                        .send_plugin_event(plugin_id, client_id, Some(generation), event)?;
                 } else {
                     plugin_bridge.update_plugins(
                         vec![(Some(plugin_id), Some(client_id), event)],
@@ -1798,7 +1797,7 @@ pub fn plugin_thread_main(
                     });
                 if let (Some(request_id), Err(error)) = (started, &result) {
                     bus.senders
-                        .send_to_plugin(PluginInstruction::for_plugin_event(
+                        .send_plugin_event(
                             plugin_id,
                             client_id,
                             generation,
@@ -1806,7 +1805,7 @@ pub fn plugin_thread_main(
                                 request_id,
                                 result: Err(error.clone()),
                             }),
-                        ))
+                        )
                         .context("deliver picker start failure")
                         .non_fatal();
                 }

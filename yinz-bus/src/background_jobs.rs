@@ -525,17 +525,15 @@ fn background_jobs_with_runtime(
                             })?;
                             let emit = |stderr, data: &[u8]| {
                                 if stream_output == Some(true) {
-                                    let _ = senders.send_to_plugin(
-                                        PluginInstruction::for_plugin_event(
-                                            plugin_id,
-                                            client_id,
-                                            generation,
-                                            Event::RunCommandOutput {
-                                                data: data.to_vec(),
-                                                stderr,
-                                                context: context.clone(),
-                                            },
-                                        ),
+                                    let _ = senders.send_plugin_event(
+                                        plugin_id,
+                                        client_id,
+                                        generation,
+                                        Event::RunCommandOutput {
+                                            data: data.to_vec(),
+                                            stderr,
+                                            context: context.clone(),
+                                        },
                                     );
                                 }
                             };
@@ -554,26 +552,24 @@ fn background_jobs_with_runtime(
                         match output {
                             Ok((status, stdout, stderr)) => {
                                 let exit_code = status.code();
-                                let _ =
-                                    senders.send_to_plugin(PluginInstruction::for_plugin_event(
-                                        plugin_id,
-                                        client_id,
-                                        generation,
-                                        Event::RunCommandResult(exit_code, stdout, stderr, context),
-                                    ));
+                                let _ = senders.send_plugin_event(
+                                    plugin_id,
+                                    client_id,
+                                    generation,
+                                    Event::RunCommandResult(exit_code, stdout, stderr, context),
+                                );
                             },
                             Err(e) => {
                                 log::error!("Failed to run command: {}", e);
                                 let stdout = vec![];
                                 let stderr = format!("{}", e).as_bytes().to_vec();
                                 let exit_code = Some(2);
-                                let _ =
-                                    senders.send_to_plugin(PluginInstruction::for_plugin_event(
-                                        plugin_id,
-                                        client_id,
-                                        generation,
-                                        Event::RunCommandResult(exit_code, stdout, stderr, context),
-                                    ));
+                                let _ = senders.send_plugin_event(
+                                    plugin_id,
+                                    client_id,
+                                    generation,
+                                    Event::RunCommandResult(exit_code, stdout, stderr, context),
+                                );
                             },
                         }
                     }
@@ -624,12 +620,12 @@ fn background_jobs_with_runtime(
                                     )
                                 },
                             };
-                            let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
+                            let _ = senders.send_plugin_event(
                                 plugin_id,
                                 client_id,
                                 runtime_generation,
                                 event,
-                            ));
+                            );
                         });
                     },
                     Some(stream_id) => {
@@ -1247,12 +1243,7 @@ async fn streamed_web_request(
 ) {
     let (plugin_id, client_id, stream_id) = key.clone();
     let emit_event = |event: Event| {
-        let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
-            plugin_id,
-            client_id,
-            runtime_generation,
-            event,
-        ));
+        let _ = senders.send_plugin_event(plugin_id, client_id, runtime_generation, event);
     };
     let send_event = |event: Event| {
         let mut state = state.lock().unwrap();
@@ -1437,7 +1428,7 @@ fn finish_stream(
     stream.abort_handle.abort();
     let (plugin_id, client_id, stream_id) = key;
     if !state.response_sent {
-        let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
+        let _ = senders.send_plugin_event(
             plugin_id,
             client_id,
             stream.runtime_generation,
@@ -1450,11 +1441,11 @@ fn finish_stream(
                     .into_bytes(),
                 stream.context,
             ),
-        ));
+        );
         state.response_sent = true;
     }
     if !state.pending.is_empty() {
-        let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
+        let _ = senders.send_plugin_event(
             plugin_id,
             client_id,
             stream.runtime_generation,
@@ -1464,10 +1455,10 @@ fn finish_stream(
                 done: false,
                 error: None,
             },
-        ));
+        );
     }
     state.finished = true;
-    let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
+    let _ = senders.send_plugin_event(
         plugin_id,
         client_id,
         stream.runtime_generation,
@@ -1477,7 +1468,7 @@ fn finish_stream(
             done: true,
             error,
         },
-    ));
+    );
 }
 
 fn job_already_running(

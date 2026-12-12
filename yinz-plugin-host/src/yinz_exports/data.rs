@@ -1,7 +1,6 @@
 //! Plugin namespaces, guarded data mutations, and watch delivery.
 
 use crate::plugin_map::PluginEnv;
-use crate::PluginInstruction;
 use std::collections::BTreeSet;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_plugin_protocol::TypedReply;
@@ -290,12 +289,12 @@ fn deliver_data_watch_changes(
             rows: change.rows,
         };
         senders
-            .send_to_plugin(PluginInstruction::for_plugin_event(
+            .send_plugin_event(
                 change.plugin_id,
                 change.client_id,
                 generations.get(&change.watch_id).copied(),
                 event,
-            ))
+            )
             .with_context(|| "failed to deliver a data store change".to_string())
             .non_fatal();
     }

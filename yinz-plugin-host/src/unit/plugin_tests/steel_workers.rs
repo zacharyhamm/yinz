@@ -645,7 +645,7 @@ fn steel_worker_pane_replies_cannot_reach_a_reloaded_parent_or_worker() {
     ] {
         harness
             .sender
-            .send(PluginInstruction::for_plugin_event(
+            .send(raw_plugin_event(
                 old.plugin_id,
                 old.client_id,
                 old.generation,
@@ -659,7 +659,7 @@ fn steel_worker_pane_replies_cannot_reach_a_reloaded_parent_or_worker() {
     ] {
         harness
             .sender
-            .send(PluginInstruction::for_plugin_event(
+            .send(raw_plugin_event(
                 current.plugin_id,
                 current.client_id,
                 current.generation,

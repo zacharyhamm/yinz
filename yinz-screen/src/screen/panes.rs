@@ -8,7 +8,6 @@ use super::agent_placement::is_agent_spawn;
 use super::thread_main::{replay_pending_pane_event, PendingEvents};
 use super::{active_tab_and_connected_client_id, Screen, ScreenInstruction};
 use crate::panes::PaneId;
-use crate::plugins::PluginInstruction;
 use crate::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use crate::route::NotificationEnd;
 use crate::tab::Tab;
@@ -898,17 +897,15 @@ impl Screen {
                                 &self.core.pane_output_subscriptions
                             {
                                 if filter.iter().all(|(k, v)| origin.context.get(k) == Some(v)) {
-                                    let _ = self.core.bus.senders.send_to_plugin(
-                                        PluginInstruction::for_plugin_event(
-                                            *plugin,
-                                            *client,
-                                            *generation,
-                                            Event::PaneOutput {
-                                                pane_id: pid.get(),
-                                                data: bytes.clone(),
-                                                context: origin.context.clone(),
-                                            },
-                                        ),
+                                    let _ = self.core.bus.senders.send_plugin_event(
+                                        *plugin,
+                                        *client,
+                                        *generation,
+                                        Event::PaneOutput {
+                                            pane_id: pid.get(),
+                                            data: bytes.clone(),
+                                            context: origin.context.clone(),
+                                        },
                                     );
                                 }
                             }

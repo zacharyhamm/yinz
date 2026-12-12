@@ -26,6 +26,7 @@ pub mod global_async_runtime;
 pub mod loading_indication;
 pub mod nested_guest;
 pub mod os_input_output;
+pub mod plugin_replies;
 pub mod plugins;
 pub mod pty;
 pub mod pty_writer;

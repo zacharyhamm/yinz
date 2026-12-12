@@ -96,27 +96,3 @@ fn format_context_names_the_thread_and_the_instruction() {
          \t6. background_jobs_thread: Exit\n"
     );
 }
-
-#[test]
-fn asynchronous_plugin_events_preserve_generation_and_legacy_routing() {
-    use yinz_types::data::Event;
-
-    let plugin = PluginId::new(7);
-    let client = ClientId::new(2);
-    let tagged =
-        PluginInstruction::for_plugin_event(plugin, client, Some(41), Event::InputReceived);
-    assert!(matches!(
-        tagged,
-        PluginInstruction::PluginEvent(id, origin, 41, Event::InputReceived)
-            if id == plugin && origin == client
-    ));
-    match PluginInstruction::for_plugin_event(plugin, client, None, Event::InputReceived) {
-        PluginInstruction::Update(events) => {
-            assert_eq!(
-                events,
-                vec![(Some(plugin), Some(client), Event::InputReceived)]
-            );
-        },
-        other => panic!("legacy completion changed routing: {other:?}"),
-    }
-}

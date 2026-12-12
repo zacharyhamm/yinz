@@ -1042,9 +1042,7 @@ impl PluginBridge {
                             .context("failed to change plugin host folder")
                             .non_fatal();
                     }
-                    let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
-                        plugin_id, client_id, generation, event,
-                    ));
+                    let _ = senders.send_plugin_event(plugin_id, client_id, generation, event);
                 };
                 let new_host_dir = if structured_pick {
                     match new_host_dir

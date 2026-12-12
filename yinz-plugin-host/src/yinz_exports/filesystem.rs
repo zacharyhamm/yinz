@@ -892,7 +892,10 @@ pub(super) fn scan_host_folder(env: &PluginEnv, folder_to_scan: PathBuf) {
                             send_plugin_instructions
                                 .ok_or(anyhow!("found no sender to send plugin instruction to"))
                                 .map(|sender| {
-                                    let _ = sender.send(PluginInstruction::for_plugin_event(
+                                    // This scan holds a bare plugin sender, so its result
+                                    // skips the runtime's reply mailbox as it always has.
+                                    // Whether it should be routed is a recorded follow-up.
+                                    let _ = sender.send(PluginInstruction::unrouted_plugin_event(
                                         update_target,
                                         client_id,
                                         generation,

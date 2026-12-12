@@ -201,7 +201,7 @@ fn steel_shared_instance_survives_its_owners_disconnect() {
         .unwrap();
     harness.rendered("shared keys=1");
     let output = || {
-        PluginInstruction::for_plugin_event(
+        raw_plugin_event(
             subscription.0,
             subscription.1,
             subscription.2,

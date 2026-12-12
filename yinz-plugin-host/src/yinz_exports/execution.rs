@@ -2,7 +2,6 @@
 
 use super::pane_creation::translate_plugin_path;
 use crate::plugin_map::PluginEnv;
-use crate::PluginInstruction;
 use log::warn;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -48,12 +47,12 @@ pub(super) fn set_timeout(env: &PluginEnv, secs: FractionalSeconds) {
         let elapsed_time = Instant::now().duration_since(start_time).as_secs_f64();
 
         senders
-            .send_to_plugin(PluginInstruction::for_plugin_event(
+            .send_plugin_event(
                 update_target,
                 client_id,
                 generation,
                 Event::Timer(FractionalSeconds::new(elapsed_time)),
-            ))
+            )
             .with_context(|| {
                 format!(
                     "failed to set host timeout of {secs} s for plugin {}",

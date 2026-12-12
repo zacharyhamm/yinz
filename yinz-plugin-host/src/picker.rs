@@ -437,7 +437,7 @@ impl PluginBridge {
                 .is_some()
         {
             self.senders
-                .send_to_plugin(PluginInstruction::for_plugin_event(
+                .send_plugin_event(
                     pick.caller,
                     pick.client,
                     pick.generation,
@@ -447,7 +447,7 @@ impl PluginBridge {
                             .result
                             .unwrap_or_else(|| Err("picker retirement failed".into())),
                     }),
-                ))
+                )
                 .context("deliver picker result")
                 .non_fatal();
         }

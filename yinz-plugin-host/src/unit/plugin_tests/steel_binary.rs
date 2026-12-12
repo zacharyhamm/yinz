@@ -479,7 +479,7 @@ fn steel_command_helper_receives_eight_mib_in_each_output_stream() {
     );
     harness
         .sender
-        .send(PluginInstruction::for_plugin_event(
+        .send(raw_plugin_event(
             plugin,
             client,
             generation,
@@ -558,7 +558,7 @@ fn steel_web_helper_receives_the_full_sixty_four_mib_buffered_body() {
     *body.last_mut().unwrap() = 17;
     harness
         .sender
-        .send(PluginInstruction::for_plugin_event(
+        .send(raw_plugin_event(
             plugin,
             client,
             generation,

@@ -460,12 +460,12 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     }
                     let payload = payload.to_string();
                     senders
-                        .send_to_plugin(PluginInstruction::for_plugin_event(
+                        .send_plugin_event(
                             target,
                             client,
                             generation,
                             Event::CustomMessage("agent-response".into(), payload),
-                        ))
+                        )
                         .context("deliver agent response")
                         .non_fatal();
                 });

@@ -118,12 +118,12 @@ fn report_pane_start_failure(
             if let Some(originating_plugin) = run_command.originating_plugin.clone() {
                 pty.bus
                     .senders
-                    .send_to_plugin(PluginInstruction::for_plugin_event(
+                    .send_plugin_event(
                         originating_plugin.plugin_id,
                         originating_plugin.client_id,
                         originating_plugin.generation,
                         Event::CommandPaneExited(terminal_id, Some(2), originating_plugin.context),
-                    ))
+                    )
                     .with_context(err_context)?;
             }
             send_pane_error_to_screen(pty.bus.senders.clone(), terminal_id, message, run_command)
@@ -578,12 +578,12 @@ fn terminal_quit_callback(
         if let PaneId::Terminal(terminal_id) = pane_id
             && let Some(plugin) = edit_plugin.as_ref()
         {
-            let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
+            let _ = senders.send_plugin_event(
                 plugin.plugin_id,
                 plugin.client_id,
                 plugin.generation,
                 Event::EditPaneExited(terminal_id, exit_status, plugin.context.clone()),
-            ));
+            );
         }
         let _ = senders.send_to_screen(terminal_exit_instruction(
             pane_id,
@@ -594,12 +594,12 @@ fn terminal_quit_callback(
         if let PaneId::Terminal(terminal_id) = pane_id
             && let Some(plugin) = command_plugin.as_ref()
         {
-            let _ = senders.send_to_plugin(PluginInstruction::for_plugin_event(
+            let _ = senders.send_plugin_event(
                 plugin.plugin_id,
                 plugin.client_id,
                 plugin.generation,
                 Event::CommandPaneExited(terminal_id, exit_status, plugin.context.clone()),
-            ));
+            );
         }
     })
 }
@@ -1161,18 +1161,12 @@ impl Pty {
                         ))?;
                     let command = command.context("a command pane must have a command")?;
                     if let Some(plugin) = command.originating_plugin.as_ref() {
-                        self.bus
-                            .senders
-                            .send_to_plugin(PluginInstruction::for_plugin_event(
-                                plugin.plugin_id,
-                                plugin.client_id,
-                                plugin.generation,
-                                Event::CommandPaneExited(
-                                    terminal_id,
-                                    Some(2),
-                                    plugin.context.clone(),
-                                ),
-                            ))?;
+                        self.bus.senders.send_plugin_event(
+                            plugin.plugin_id,
+                            plugin.client_id,
+                            plugin.generation,
+                            Event::CommandPaneExited(terminal_id, Some(2), plugin.context.clone()),
+                        )?;
                     }
                     let message = pane_start_failure(&error)
                         .map(|(_, message)| message)
@@ -1513,14 +1507,12 @@ impl Pty {
         self.originating_plugins
             .insert(terminal_id, originating_plugin.clone());
         let update_event = Event::CommandPaneOpened(terminal_id, originating_plugin.context);
-        self.bus
-            .senders
-            .send_to_plugin(PluginInstruction::for_plugin_event(
-                originating_plugin.plugin_id,
-                originating_plugin.client_id,
-                originating_plugin.generation,
-                update_event,
-            ))
+        self.bus.senders.send_plugin_event(
+            originating_plugin.plugin_id,
+            originating_plugin.client_id,
+            originating_plugin.generation,
+            update_event,
+        )
     }
 
     /// Tell the plugin that asked for this pane that it is open: a command pane
@@ -1540,14 +1532,12 @@ impl Pty {
         if let Some(originating_plugin) =
             open_file_payload.and_then(|payload| payload.originating_plugin.clone())
         {
-            self.bus
-                .senders
-                .send_to_plugin(PluginInstruction::for_plugin_event(
-                    originating_plugin.plugin_id,
-                    originating_plugin.client_id,
-                    originating_plugin.generation,
-                    Event::EditPaneOpened(terminal_id, originating_plugin.context),
-                ))?;
+            self.bus.senders.send_plugin_event(
+                originating_plugin.plugin_id,
+                originating_plugin.client_id,
+                originating_plugin.generation,
+                Event::EditPaneOpened(terminal_id, originating_plugin.context),
+            )?;
         }
         Ok(())
     }
@@ -2034,14 +2024,12 @@ impl Pty {
             self.capture_initial_cwd(id, child_pid, requested_cwd);
         }
         if let Some(plugin) = self.originating_plugins.get(&id) {
-            self.bus
-                .senders
-                .send_to_plugin(PluginInstruction::for_plugin_event(
-                    plugin.plugin_id,
-                    plugin.client_id,
-                    plugin.generation,
-                    Event::CommandPaneReRun(id, plugin.context.clone()),
-                ))?;
+            self.bus.senders.send_plugin_event(
+                plugin.plugin_id,
+                plugin.client_id,
+                plugin.generation,
+                Event::CommandPaneReRun(id, plugin.context.clone()),
+            )?;
         }
         Ok(())
     }

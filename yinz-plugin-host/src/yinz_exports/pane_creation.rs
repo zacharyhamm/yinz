@@ -23,7 +23,7 @@ pub(super) fn terminal_reply(pane: Option<PaneId>) -> Result<TypedReply> {
         pane.map(terminal_id).transpose()?,
     )))
 }
-use crate::{PaneId, PluginInstruction};
+use crate::PaneId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::thread;
@@ -390,15 +390,13 @@ pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<
         // After action completes, send ActionComplete event with context
         // Convert server PaneId to yinz_types PaneId
         let pane_id_for_event = pane_id;
-        let instruction = PluginInstruction::for_plugin_event(
+        // Send the ActionComplete event back to the plugin
+        if let Err(e) = senders.send_plugin_event(
             plugin_id,
             client_id,
             generation,
             Event::ActionComplete(action_clone, pane_id_for_event, context),
-        );
-
-        // Send the ActionComplete event back to the plugin
-        if let Err(e) = senders.send_to_plugin(instruction) {
+        ) {
             log::error!("Failed to send ActionComplete event: {:?}", e);
         }
     };

@@ -406,7 +406,7 @@ pub(crate) fn start(
 ) -> Result<()> {
     if let Err(error) = start_run(env, name, options, request_id.clone()) {
         env.senders
-            .send_to_plugin(crate::PluginInstruction::for_plugin_event(
+            .send_plugin_event(
                 env.plugin_id,
                 env.client_id,
                 env.generation,
@@ -416,7 +416,7 @@ pub(crate) fn start(
                         "{error:#}"
                     )))?,
                 ),
-            ))
+            )
             .context("deliver test startup failure")?;
     }
     Ok(())
@@ -490,7 +490,7 @@ fn start_run(
         done.store(true, Ordering::Release);
         RUNS.lock().unwrap().remove(&key);
         sender
-            .send_to_plugin(crate::PluginInstruction::for_plugin_event(
+            .send_plugin_event(
                 key.0,
                 key.1,
                 key.2,
@@ -498,7 +498,7 @@ fn start_run(
                     format!("__yinz_plugin_test:{request_id}"),
                     serde_json::to_string(&result).unwrap_or_default(),
                 ),
-            ))
+            )
             .context("deliver plugin test result")
             .non_fatal();
     });
