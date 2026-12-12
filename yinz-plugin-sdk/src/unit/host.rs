@@ -57,12 +57,13 @@ fn sdk_last_grant_terminal() {
             assert_eq!(f.diagnostics, Port::Text("final\n".into()));
             assert_eq!((f.loaded, f.render_requested), (!panic, !panic));
             if panic {
-                assert!(f.value.unwrap_err().contains("after refusal"))
+                assert!(f.value.unwrap_err().contains("after refusal"));
+                t.verify_script().unwrap();
             } else {
-                assert_eq!(f.value, Ok(Value::Unit))
+                assert_eq!(f.value, Ok(Value::Unit));
+                t.verify().unwrap();
             }
             assert_eq!(t.commands().len(), usize::from(via != "direct"));
-            t.verify().unwrap();
             assert!(!t.driver.step().unwrap());
             assert!(t.update(actor(1), Event::InputReceived).is_err());
             assert_eq!(

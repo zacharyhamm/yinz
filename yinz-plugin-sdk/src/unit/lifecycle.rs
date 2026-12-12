@@ -267,7 +267,9 @@ fn sdk_retire_exact_attachment() {
     t.call(Some(actor(1)), load(true)).unwrap();
     t.call(None, retire(actor(1))).unwrap();
     assert!(t.call(Some(actor(2)), Op::Tick).unwrap().render_requested);
-    t.call(Some(actor(2)), render()).unwrap();
+    let rendered = t.call(Some(actor(2)), render()).unwrap();
+    assert_eq!(rendered.value, Ok(Value::Frame("contents".into())));
+    t.verify().unwrap();
     assert_eq!(
         t.plugin().calls,
         [
@@ -286,6 +288,7 @@ fn sdk_permissions_private_and_ordinary() {
         Event::PermissionRequestResult(PermissionStatus::Denied),
     )
     .unwrap();
+    t.verify().unwrap();
     assert!(t.plugin().permissions.is_empty());
     for outcome in [
         Ok(PermissionStatus::Granted),
@@ -404,12 +407,13 @@ fn sdk_grouped_permission_capture() {
         );
         if extra.is_empty() {
             assert!(result.loaded && result.render_requested);
+            t.verify().unwrap();
         } else {
             error(result);
             error(t.update(actor(1), Event::InputReceived).unwrap());
+            t.verify_script().unwrap();
         }
         assert_eq!(t.plugin().seen, [actor(2), actor(1)]);
-        t.verify().unwrap();
     }
 }
 

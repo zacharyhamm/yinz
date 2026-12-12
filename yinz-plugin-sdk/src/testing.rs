@@ -1,6 +1,11 @@
 //! Drive the same framed dispatcher in memory. Use [Host::output](crate::Host::output)
 //! to inspect display bytes here. Process-wide print macros still go to
-//! the test process. Call [Harness::verify] to check for unused replies.
+//! the test process.
+//!
+//! A delivered turn returns a [Finished] even when the hook panics. Use
+//! `?` on each delivery and finish a positive test with [Harness::verify]
+//! to check every result and the script. For an expected failure, assert
+//! on [Finished::value] directly and check the script with [Harness::verify_script].
 //!
 //! ```
 //! use yinz_plugin_sdk::{*, testing::{Harness, parent}};
@@ -9,6 +14,7 @@
 //! impl Plugin for Keys {
 //!     fn update(&mut self, _: Event, host: &mut Host<'_>) -> bool {
 //!         host.command(PluginCommand::Write(vec![255])).unwrap();
+//!         assert_eq!(host.actor().id, 4, "unexpected client");
 //!         true
 //!     }
 //! }
@@ -20,6 +26,14 @@
 //! assert!(result.render_requested);
 //! assert_eq!(test.commands()[0].call.actor, Some(Some(actor)));
 //! test.verify()?;
+//!
+//! // Deliberately fail the hook after it consumes the scripted reply.
+//! test.expect(PluginCommand::Write(vec![255]), TypedReply::Unit(()))?;
+//! let other = Actor { id: 5, generation: None };
+//! let failed = test.update(other, Event::InputReceived)?;
+//! assert!(failed.value.unwrap_err().contains("unexpected client"));
+//! assert!(test.verify().is_err());
+//! test.verify_script()?;
 //! # Ok::<(), Error>(())
 //! ```
 
@@ -126,7 +140,25 @@ impl<P: Plugin> Harness<P> {
         let expected = ExpectedCommand::Exact(command);
         self.driver.wire.io.script.push_back((expected, reply));
     }
+    /// Check every recorded result and the command script. The first failed
+    /// [Finished::value] reports its exchange ID and diagnostic, even if a
+    /// later turn succeeded. Use [Self::verify_script] after asserting an
+    /// expected failure.
     pub fn verify(&self) -> Result<(), Error> {
+        for terminal in self.terminals() {
+            if let Err(reason) = &terminal.value {
+                return Err(Error::local(format!(
+                    "exchange {} failed: {reason}",
+                    terminal.exchange_id
+                )));
+            }
+        }
+        self.verify_script()
+    }
+
+    /// Check for a broken exchange or unused replies. This accepts failed
+    /// [Finished::value] results, including caught hook panics.
+    pub fn verify_script(&self) -> Result<(), Error> {
         let io = &self.driver.wire.io;
         if io.failed {
             return Err(Error::wire("failed harness turn"));
@@ -139,13 +171,23 @@ impl<P: Plugin> Harness<P> {
         }
         Ok(())
     }
+
+    /// Deliver a typed event. `Ok` means the exchange completed. Check
+    /// [Finished::value] or call [Self::verify] to catch a failed update.
     pub fn update(&mut self, actor: Actor, event: Event) -> Result<Finished, Error> {
         let event = protocol::encode_event(&event).map_err(Error::local)?;
         self.call(Some(actor), Operation::Update(v1::Event { event }))
     }
+
+    /// Start a new group with this operation. `Ok` means the exchange completed.
+    /// Check [Finished::value] or call [Self::verify] for operation success.
     pub fn call(&mut self, actor: Option<Actor>, operation: Operation) -> Result<Finished, Error> {
         self.turn(actor, operation, Entry::Enter, Group::Start)
     }
+
+    /// Deliver an operation with explicit entry and group settings. `Ok` means
+    /// the exchange completed. A rejected operation or caught hook panic is
+    /// recorded in [Finished::value] and fails [Self::verify].
     pub fn turn(
         &mut self,
         actor: Option<Actor>,

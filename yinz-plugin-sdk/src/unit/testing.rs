@@ -76,6 +76,7 @@ fn sdk_scripts_are_strict() {
             )
             .unwrap();
             assert!(t.verify().is_err());
+            assert!(t.verify_script().is_err());
         }
         let f = t.update(actor(1), Event::InputReceived);
         if kind == "exact" {
@@ -89,9 +90,59 @@ fn sdk_scripts_are_strict() {
             };
             assert!(f.unwrap_err().to_string().contains(expected));
             assert!(t.verify().is_err());
+            assert!(t.verify_script().is_err());
             assert_eq!(t.terminals().len(), 1);
         }
     }
+}
+
+#[test]
+fn sdk_verify_reports_hook_assertion_after_script() -> Result<(), Error> {
+    struct Keys;
+    impl Plugin for Keys {
+        fn update(&mut self, _: Event, host: &mut Host<'_>) -> bool {
+            for byte in [255, 1] {
+                host.command(PluginCommand::Write(vec![byte])).unwrap();
+            }
+            assert_eq!(host.actor().id, 43, "unexpected client");
+            true
+        }
+    }
+
+    let mut t = Harness::start(Keys, parent())?;
+    for byte in [255, 1] {
+        t.expect(PluginCommand::Write(vec![byte]), TypedReply::Unit(()))?;
+    }
+    let client = Actor {
+        id: 42,
+        generation: None,
+    };
+    t.update(client.clone(), Event::InputReceived)?;
+    assert_eq!(t.commands().len(), 2);
+    let failure = t.verify().unwrap_err().to_string();
+    let terminal = &t.terminals()[1];
+    assert_eq!(terminal.exchange_id, 5);
+    let reason = terminal.value.as_ref().unwrap_err();
+    assert!(reason.contains("unexpected client"));
+    assert!(failure.contains("exchange 5") && failure.contains(reason));
+    t.verify_script()?;
+
+    let next = t.update(client, Event::InputReceived)?;
+    assert_eq!(next.value.unwrap_err(), "plugin quarantined");
+    assert_eq!(t.verify().unwrap_err().to_string(), failure);
+    Ok(())
+}
+
+#[test]
+fn sdk_verify_remembers_rejection_after_success() -> Result<(), Error> {
+    let mut t = Harness::start(Quiet, parent())?;
+    let failed = t.turn(None, Operation::UnloadStatus, Entry::Enter, Group::Start)?;
+    let diagnostic = failed.value.unwrap_err();
+    assert_eq!(diagnostic, "premature cleanup operation");
+    assert!(t.call(Some(actor(1)), load(false))?.loaded);
+    t.verify_script()?;
+    assert!(t.verify().unwrap_err().to_string().contains(&diagnostic));
+    Ok(())
 }
 
 // Send fixed wire orders instead of relying on randomized HashSet iteration.
