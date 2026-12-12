@@ -223,13 +223,13 @@ impl WebTerminalLog {
 pub struct TerminalPane {
     metadata: yinz_types::data::PaneMetadataMap,
     web_terminal: Option<WebTerminalLog>,
-    pub grid: Grid,
-    pub pid: TerminalId,
-    pub selectable: bool,
-    pub geom: PaneGeom,
-    pub geom_override: Option<PaneGeom>,
-    pub active_at: Instant,
-    pub style: Style,
+    grid: Grid,
+    pid: TerminalId,
+    selectable: bool,
+    geom: PaneGeom,
+    geom_override: Option<PaneGeom>,
+    active_at: Instant,
+    style: Style,
     vte_parser: vte::Parser,
     parser_boundary: yinz_terminal::panes::parser_boundary::ParserBoundary,
     #[cfg(test)]
@@ -2447,6 +2447,15 @@ fn agent_from_run(invoked_with: Option<&Run>) -> Option<AgentInfo> {
 }
 
 impl TerminalPane {
+    /// The emulated terminal behind this pane.
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+    /// For harnesses that feed bytes straight to the emulator. Grid's public methods keep its
+    /// invariants, so this cannot leave the pane inconsistent.
+    pub fn grid_mut(&mut self) -> &mut Grid {
+        &mut self.grid
+    }
     fn clear_agent_identity(&mut self) {
         self.set_agent_info(None);
         self.was_an_agent = false;

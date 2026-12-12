@@ -215,11 +215,11 @@ fn read_from_channel(
                             should_sleep = true;
                         },
                         Ok(count) => {
-                            vte_parser.advance(&mut terminal_output.grid, &buf[..count]);
+                            vte_parser.advance(terminal_output.grid_mut(), &buf[..count]);
                             let current_snapshot = take_snapshot(&mut terminal_output);
                             let mut last_snapshot = last_snapshot.lock().unwrap();
                             *cursor_coordinates.lock().unwrap() = terminal_output
-                                .grid
+                                .grid()
                                 .cursor_coordinates()
                                 .map(|(x, y, _)| (x, y))
                                 .unwrap_or((0, 0));
