@@ -1426,6 +1426,136 @@ fn ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches() {
 }
 
 #[test]
+fn retained_alias_keeps_cached_permissions_and_absolute_reload_identity() {
+    use std::fs;
+
+    let data = tempdir().unwrap();
+    let cwd = data.path().canonicalize().unwrap();
+    let plugins = cwd.join("plugins");
+    let tree = plugins.join("builtins");
+    let entry = tree.join("probe.scm");
+    let install = |marker: &str| {
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(
+            tree.join("value.scm"),
+            format!(r#"(provide dependency) (define dependency "dep-{marker}")"#),
+        )
+        .unwrap();
+        fs::write(
+            &entry,
+            format!(
+                r#"(yinz-declare-pane)
+                   (require "./value.scm")
+                   (define (load config)
+                     (yinz-command (hash "RequestPluginPermissions" '("ReadFiles"))))
+                   (define (render rows cols)
+                     (string-append "size entry-{marker}/" dependency ";"))"#
+            ),
+        )
+        .unwrap();
+    };
+    install("old");
+    let _generation = yinz_steel_builtins::pin_session_generation(&cwd).unwrap();
+    let alias = cwd.join("scripts");
+    std::os::unix::fs::symlink(&tree, &alias).unwrap();
+    let mut test = TestBridge::new();
+    test.bridge.yinz_data_dir = cwd.clone();
+    test.bridge.yinz_cwd = cwd.clone();
+    test.bridge.user_plugin_dir = Some(alias);
+    let absolute = RunPlugin {
+        location: RunPluginLocation::File(entry.clone()),
+        ..Default::default()
+    };
+    let mut cache = PermissionCache::from_path(test.bridge.permission_cache_path(None).unwrap());
+    cache.grant(
+        absolute.location.to_string(),
+        vec![PermissionType::ReadFiles],
+    );
+    cache.write_to_file().unwrap();
+    // The first lookup through the alias happens after the old tree is gone.
+    {
+        let publisher = fs::File::open(&plugins).unwrap();
+        publisher.try_lock().unwrap();
+        let backup = plugins.join("previous");
+        fs::rename(&tree, &backup).unwrap();
+        install("new");
+        fs::remove_dir_all(backup).unwrap();
+    }
+
+    let run = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+        "file:probe.scm",
+        Some(cwd.clone()),
+    )
+    .unwrap();
+    assert_eq!(run.location, RunPluginLocation::File(cwd.join("probe.scm")));
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let (id, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run.clone()),
+            None,
+            Size { rows: 5, cols: 80 },
+            None,
+            false,
+            Some(client),
+            shown(),
+        )
+        .unwrap();
+    let check_load = |test: &mut TestBridge| {
+        test.finish_reload(id);
+        let instance = test.instance_id(id, client);
+        // The command reads cached grants synchronously during load. The bridge
+        // then checks the same identity before deciding whether to prompt.
+        let host = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .permission_instance(id, instance)
+            .unwrap()
+            .host;
+        assert_eq!(host.location, run.location);
+        assert_eq!(
+            host.permissions(),
+            Some(HashSet::from([PermissionType::ReadFiles]))
+        );
+        assert_eq!(host.resolved_source_path.as_ref(), Some(&entry));
+        let permissions = test
+            .receiver::<PluginInstruction>()
+            .try_iter()
+            .find_map(|(instruction, _)| match instruction {
+                PluginInstruction::RequestPermissions {
+                    instance_id,
+                    permissions,
+                    ..
+                } if instance_id == instance => Some(permissions),
+                _ => None,
+            })
+            .unwrap();
+        let (shutdown, _) = tokio::sync::mpsc::channel(1);
+        test.bridge
+            .request_permissions(id, instance, client, permissions, shutdown)
+            .unwrap();
+        assert!(test.bridge.permission_requests.is_empty());
+        test.wait_for_executor(id);
+        let rendered = frames(test, id);
+        assert!(
+            rendered
+                .iter()
+                .any(|frame| frame == "size entry-old/dep-old"),
+            "{rendered:?}"
+        );
+        instance
+    };
+    let first = check_load(&mut test);
+    test.bridge.reload_plugin(&absolute).unwrap();
+    assert_ne!(check_load(&mut test), first);
+    assert_eq!(test.bridge.all_plugin_ids(), [(id, client)]);
+    test.bridge.unload_plugin(id).unwrap();
+}
+
+#[test]
 fn prefetched_entry_and_guard_cover_parent_and_named_worker_eval() {
     use crate::steel::source_observation::{observe, Phase};
     use std::fs;

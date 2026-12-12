@@ -160,7 +160,12 @@ fn resolve_script_source<'a>(
     if path != canonical {
         let retained = source_path(&canonical)?;
         if retained != canonical {
-            return ScriptSource::installed(retained, guard);
+            // The alias resolves to the installed file for permissions, reload and
+            // diagnostics. Steel maps that path to this same snapshot for imports.
+            return Ok(ScriptSource {
+                path: canonical,
+                ..ScriptSource::installed(retained, guard)?
+            });
         }
     }
     let (checked, source) = plugin_config.resolve_source_in(directories)?;
