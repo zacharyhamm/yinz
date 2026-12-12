@@ -8,7 +8,7 @@ use std::{
         fd::{AsFd, AsRawFd},
         unix::{
             fs::{symlink, MetadataExt},
-            process::CommandExt,
+            process::{CommandExt, ExitStatusExt},
         },
     },
     path::Path,
@@ -16,11 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 use yinz_config::plugin_manifest::{
-    discover_manifest_path, parse_manifest, validate_manifest_path, ManifestLaunch,
-    ManifestPathAbsence as Absence, ManifestPathDeclaration as Declaration,
+    discover_manifest_path, parse_manifest, validate_manifest_path, EvidenceGap,
+    ManifestAbsenceUncertainty as Uncertainty, ManifestBuildRefusal, ManifestLaunch,
+    ManifestPathAbsence as Absence, ManifestPathDeclaration as Declaration, ManifestPathDiagnostic,
     ManifestPathField as Field, ManifestPathOrigin, ManifestPathOutcome as Discovery,
     ManifestPathValidation as Validation, ManifestProgram, ManifestValidationOutcome as Verdict,
-    NativePathMetadata, ValidationOperation, ValidationSide, ValidationStage,
+    NativeOperation, NativePathMetadata, NativeSelection, ValidationOperation, ValidationReason,
+    ValidationSide, ValidationStage,
 };
 
 const EXAMPLE: &str = r#"runner "exec"
@@ -145,6 +147,265 @@ fn present(base: &File, decl: Declaration<'_>, path: &Path) {
     }
 }
 
+// Measure the prerequisites on the stationary public fixture independently
+// of the validator. The standalone Cargo fixture always requires full proof.
+#[derive(Debug)]
+struct Gap {
+    operation: ValidationOperation,
+    native: NativeOperation,
+    reason: ValidationReason,
+    errno: Option<i32>,
+}
+
+impl Gap {
+    fn check(&self, d: &ManifestPathDiagnostic) {
+        assert_ne!(
+            std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+            Ok("1"),
+            "required capability unavailable: {self:?}"
+        );
+        assert_eq!(
+            (d.stage, d.side, d.position),
+            (ValidationStage::Initial, ValidationSide::Original, 0)
+        );
+        assert_eq!(
+            (d.operation, d.native, d.reason, d.errno),
+            (self.operation, Some(self.native), self.reason, self.errno)
+        );
+        let fallback = match self.reason {
+            ValidationReason::Evidence(EvidenceGap::StatxUnavailable { errno }) => Some(errno),
+            _ => None,
+        };
+        assert_eq!(d.statx_errno, fallback);
+        eprintln!("measured unavailable capability: {d}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn attachment_gap(base: &File, selected: Option<&str>) -> Option<Gap> {
+    use yinz_config::plugin_manifest::{MountIdKind, PartialStatx};
+    let (operation, flags) = if selected.is_some() {
+        (ValidationOperation::WholeStat, 0)
+    } else {
+        (ValidationOperation::BaseHeldStat, libc::AT_EMPTY_PATH)
+    };
+    let name = CString::new(selected.unwrap_or_default()).unwrap();
+    const UNIQUE: u32 = 0x4000;
+    let request = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID | UNIQUE;
+    // SAFETY: live descriptor, terminated name and writable statx buffer.
+    // The raw syscall avoids libc's fallback on older kernels.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            base.as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            request,
+            &mut st,
+        )
+    };
+    let reason = if rc < 0 {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap();
+        if selected.is_none() {
+            assert!(matches!(
+                errno,
+                libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES
+            ));
+            return Some(Gap {
+                operation,
+                native: NativeOperation::Statx,
+                reason: ValidationReason::Native,
+                errno: Some(errno),
+            });
+        }
+        assert_eq!(errno, libc::ENOSYS);
+        EvidenceGap::StatxUnavailable { errno }
+    } else {
+        let mask = st.stx_mask;
+        let mount = match mask & (libc::STATX_MNT_ID | UNIQUE) {
+            0 => None,
+            libc::STATX_MNT_ID => Some((MountIdKind::Ordinary, st.stx_mnt_id)),
+            _ => Some((MountIdKind::Unique, st.stx_mnt_id)),
+        };
+        let file_type =
+            (mask & libc::STATX_TYPE != 0).then_some(u32::from(st.stx_mode) & libc::S_IFMT);
+        let inode = (mask & libc::STATX_INO != 0).then_some(st.stx_ino);
+        if file_type.is_some() && inode.is_some() && mount.is_some() {
+            return None;
+        }
+        EvidenceGap::Partial(PartialStatx {
+            mask,
+            file_type,
+            inode,
+            mount,
+            device: libc::makedev(st.stx_dev_major, st.stx_dev_minor),
+        })
+    };
+    Some(Gap {
+        operation,
+        native: NativeOperation::Statx,
+        reason: ValidationReason::Evidence(reason),
+        errno: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn attachment_gap(base: &File, selected: Option<&str>) -> Option<Gap> {
+    if selected.is_some() {
+        return None;
+    }
+    let mut st = std::mem::MaybeUninit::uninit();
+    // SAFETY: the held directory and output buffer are live.
+    (unsafe { libc::fstatfs(base.as_raw_fd(), st.as_mut_ptr()) } < 0).then(|| Gap {
+        operation: ValidationOperation::BaseHeldStat,
+        native: NativeOperation::Fstatfs,
+        reason: ValidationReason::Native,
+        errno: io::Error::last_os_error().raw_os_error(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn qualification_gap(base: &File, spelling: &str) -> Option<Gap> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let path = CString::new(spelling).unwrap();
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: the original operand and open_how are live through openat2.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            base.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: the successful call returned a fresh descriptor.
+        drop(unsafe { OwnedFd::from_raw_fd(fd as _) });
+        return None;
+    }
+    let errno = io::Error::last_os_error().raw_os_error().unwrap();
+    assert!(matches!(
+        errno,
+        libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES
+    ));
+    Some(Gap {
+        operation: ValidationOperation::QualificationOpen,
+        native: NativeOperation::QualificationOpen,
+        reason: ValidationReason::Native,
+        errno: Some(errno),
+    })
+}
+
+fn public_absent(base: &File, decl: Declaration<'_>, eligible: bool) {
+    let Some(gap) = attachment_gap(base, None) else {
+        if eligible {
+            return missing(base, base, decl, 2..9);
+        }
+        return required(base, decl);
+    };
+    native_miss(base, decl.spelling(), 0);
+    stopped_absence(base, decl, &gap, eligible);
+    if eligible {
+        let strict = decl.existing_only();
+        check_borrowed(strict, decl);
+        stopped_absence(base, strict, &gap, false);
+    }
+}
+
+fn stopped_absence(base: &File, decl: Declaration<'_>, gap: &Gap, eligible: bool) {
+    let v = validate(base, decl);
+    let Verdict::OriginalError(primary) = &v.outcome else {
+        panic!("{v}")
+    };
+    let Discovery::OriginalError {
+        operation,
+        errno,
+        statx_errno,
+    } = discover_manifest_path(decl, base.as_fd()).unwrap().outcome
+    else {
+        panic!("{v}")
+    };
+    assert_eq!(errno, libc::ENOENT);
+    assert_eq!(primary.reason, ValidationReason::Native);
+    assert_eq!(
+        (primary.stage, primary.side, primary.operation),
+        (
+            ValidationStage::Initial,
+            ValidationSide::Original,
+            ValidationOperation::WholeStat
+        )
+    );
+    assert_eq!(
+        (primary.native, primary.errno, primary.statx_errno),
+        (Some(operation), Some(errno), statx_errno)
+    );
+    assert!(v.initial_selection.is_none() && v.initial_partial.is_none());
+    let Some(Absence::Uncertain(Uncertainty::Stopped(stop))) = &v.absence else {
+        panic!("{v}")
+    };
+    gap.check(stop);
+    if eligible {
+        assert!(matches!(
+            v.build_refusal,
+            Some(ManifestBuildRefusal::Insufficient)
+        ));
+    } else {
+        assert!(v.build_refusal.is_none());
+    }
+}
+
+fn public_selected(base: &File, decl: Declaration<'_>, leaf: &Path, linked: bool) {
+    let named = fs::symlink_metadata(leaf).unwrap();
+    assert_eq!(named.is_symlink(), linked);
+    let gap = attachment_gap(base, Some(decl.spelling())).or_else(|| attachment_gap(base, None));
+    #[cfg(target_os = "linux")]
+    let gap = gap.or_else(|| {
+        if linked {
+            qualification_gap(base, decl.spelling())
+        } else {
+            None
+        }
+    });
+    if !linked && gap.is_none() {
+        return present(base, decl, leaf);
+    }
+    let expected = fs::metadata(leaf).unwrap();
+    assert!(expected.is_file());
+    for d in [decl, decl.existing_only()] {
+        check_borrowed(d, decl);
+        let v = validate(base, d);
+        assert!(v.absence.is_none() && v.build_refusal.is_none());
+        if let Some(gap) = &gap {
+            let Verdict::Insufficient(stop) = &v.outcome else {
+                panic!("{v}")
+            };
+            gap.check(stop);
+            if let (
+                ValidationOperation::WholeStat,
+                ValidationReason::Evidence(EvidenceGap::Partial(p)),
+            ) = (gap.operation, gap.reason)
+            {
+                assert_eq!(v.initial_partial, Some(p));
+                assert_eq!(v.initial_selection, NativeSelection::Partial(p).metadata());
+            } else {
+                assert!(v.initial_partial.is_none());
+                identity(v.initial_selection.unwrap(), &expected);
+            }
+            if gap.operation == ValidationOperation::QualificationOpen {
+                identity(stop.named.unwrap(), &named);
+                assert_eq!(stop.expected, v.initial_selection);
+                assert_eq!(stop.original.as_ref().unwrap().component.range(), 2..9);
+            }
+        } else {
+            assert!(matches!(v.outcome, Verdict::Outside { .. }), "{v}");
+        }
+    }
+}
+
 pub(super) fn public_api() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path().join("manifest");
@@ -157,7 +418,7 @@ pub(super) fn public_api() {
         "runner \"python\"\nentrypoint \"./program\"\n",
     ] {
         let plain = parse_manifest(&label, launch).unwrap();
-        required(&base, Declaration::pre_build_launch(&label, &plain));
+        public_absent(&base, Declaration::pre_build_launch(&label, &plain), false);
         let text = format!("{launch}build \"./builder\" \"arg\"\nagent-provider \"./provider\"\n");
         let manifest = parse_manifest(&label, &text).unwrap();
         let decl = Declaration::pre_build_launch(&label, &manifest);
@@ -169,14 +430,16 @@ pub(super) fn public_api() {
         };
         check_borrowed(decl, strict);
         assert_eq!(decl.spelling(), "./program");
-        required(&base, strict);
-        required(
+        public_absent(&base, strict, false);
+        public_absent(
             &base,
             Declaration::build(&label, manifest.build.as_ref().unwrap()),
+            false,
         );
-        required(
+        public_absent(
             &base,
             Declaration::agent_provider(&label, manifest.agent_provider.as_ref().unwrap()),
+            false,
         );
         let discovery = discover_manifest_path(decl, base.as_fd()).unwrap();
         check_borrowed(discovery.declaration(), decl);
@@ -187,19 +450,14 @@ pub(super) fn public_api() {
                 ..
             }
         ));
-        missing(&base, &base, decl, 2..9);
+        public_absent(&base, decl, true);
         File::create(&leaf).unwrap();
-        present(&base, decl, &leaf);
+        public_selected(&base, decl, &leaf, false);
         fs::remove_file(&leaf).unwrap();
-        missing(&base, &base, decl, 2..9);
+        public_absent(&base, decl, true);
         File::create(scratch.path().join("outside")).unwrap();
         symlink("../outside", &leaf).unwrap();
-        for d in [decl, decl.existing_only()] {
-            assert!(matches!(
-                validate(&base, d).outcome,
-                Verdict::Outside { .. }
-            ));
-        }
+        public_selected(&base, decl, &leaf, true);
         fs::remove_file(&leaf).unwrap();
     }
     let mut m = parse_manifest(
@@ -225,32 +483,80 @@ pub(super) fn public_api() {
 // No pipes need draining while Cargo waits for its compiler and linker.
 struct Group(Option<Child>);
 
+fn poll_until<T>(
+    deadline: Instant,
+    mut probe: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    while Instant::now() < deadline {
+        match probe() {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => std::thread::park_timeout(Duration::from_millis(10)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "native tool deadline",
+    ))
+}
+
 impl Group {
     fn start(cmd: &mut Command) -> Self {
         Self(Some(cmd.process_group(0).spawn().unwrap()))
     }
-    fn poll(&mut self, deadline: Instant) -> io::Result<ExitStatus> {
-        while Instant::now() < deadline {
-            if let Some(status) = self.0.as_mut().unwrap().try_wait()? {
-                self.0.take();
-                return Ok(status);
+
+    fn terminate(&self) -> io::Result<()> {
+        let pid = self.0.as_ref().unwrap().id() as libc::pid_t;
+        // SAFETY: only our unreaped child's freshly created group.
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
             }
-            std::thread::park_timeout(Duration::from_millis(10));
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "native tool deadline",
-        ))
+        Ok(())
+    }
+
+    fn reap(&mut self, deadline: Instant) -> io::Result<ExitStatus> {
+        let child = self.0.as_mut().unwrap();
+        let status = poll_until(deadline, || child.try_wait())?;
+        self.0.take();
+        Ok(status)
+    }
+
+    fn poll(&mut self, deadline: Instant) -> io::Result<ExitStatus> {
+        let pid = self.0.as_ref().unwrap().id() as libc::id_t;
+        let success = poll_until(deadline, || {
+            // SAFETY: WNOWAIT leaves the status and group identity reserved.
+            // Zero the buffer for kernels that leave it untouched on WNOHANG.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.si_signo == 0 {
+                return Ok(None);
+            }
+            // SAFETY: waitid reported this child's exit.
+            Ok(Some(
+                info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0,
+            ))
+        })?;
+        if !success {
+            self.terminate()?;
+        }
+        self.reap(deadline)
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(child) = &self.0 {
-            // SAFETY: only our unreaped child's freshly created group.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            if let Err(e) = self.poll(Instant::now() + Duration::from_secs(5)) {
-                eprintln!("could not reap fixture group: {e}");
+        if self.0.is_some() {
+            let killed = self.terminate();
+            let reaped = self.reap(Instant::now() + Duration::from_secs(5));
+            if let Err(e) = killed.and(reaped) {
+                eprintln!("could not clean up fixture group: {e}");
                 assert!(std::thread::panicking());
             }
         }
@@ -258,6 +564,44 @@ impl Drop for Group {
 }
 
 pub(super) fn cleanup() {
+    // Both children block on separate open pipes. Make the member a direct
+    // child so we can inspect and reap it independently of the host's init.
+    let owned = tempfile::tempdir().unwrap();
+    let path = owned.path().to_owned();
+    let mut group = Group::start(
+        Command::new("/bin/cat")
+            .current_dir(&path)
+            .stdin(Stdio::piped()),
+    );
+    let leader = group.0.as_mut().unwrap();
+    let pid = leader.id() as libc::pid_t;
+    let mut member = Command::new("/bin/cat")
+        .current_dir(&path)
+        .stdin(Stdio::piped())
+        .process_group(pid)
+        .spawn()
+        .unwrap();
+    leader.kill().unwrap();
+    assert!(member.try_wait().unwrap().is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = group.poll(deadline);
+    let member_status = poll_until(deadline, || member.try_wait());
+    if member_status.is_err() {
+        // A regression must still clean up our second child before failing.
+        member.kill().unwrap();
+        poll_until(Instant::now() + Duration::from_secs(5), || {
+            member.try_wait()
+        })
+        .unwrap();
+    }
+    assert_eq!(status.unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(member_status.unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    owned.close().unwrap();
+    assert!(!path.try_exists().unwrap());
+    eprintln!("failed leader and live group member reaped, owned scratch removed");
+
     for unwind in [false, true] {
         let mut pid = 0;
         let mut path = None;
