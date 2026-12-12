@@ -1,6 +1,7 @@
 //! A persistent interpreter process keeps native allocations and compiler failures out of the host.
 
 mod client;
+pub use client::runner;
 mod compat;
 mod diagnostics;
 mod protocol;

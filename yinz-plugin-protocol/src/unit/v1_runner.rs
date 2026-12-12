@@ -45,6 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("expected Initialize")
     };
     assert_eq!(init.exchange_id, 2);
+    if mode.starts_with("host-") {
+        return host_script(&mode, init, &mut input, &mut output);
+    }
     assert_eq!(init.plugin.generation, 7);
     let worker = matches!(init.role, Role::Worker(_));
     let mut f = Finished::success(2, Value::Unit);
@@ -132,5 +135,217 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         CODEC.write_json(&mut output, &RunnerMessage::Finished(f))?;
     }
+    Ok(())
+}
+
+// The host allocates the generation. This peer knows only the public wire types.
+fn host_script(
+    mode: &str,
+    init: Initialize,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        std::env::args().skip(1).collect::<Vec<_>>(),
+        [mode, "one argument"]
+    );
+    let root = std::env::current_dir()?;
+    assert_eq!(init.root, root);
+    assert_eq!(
+        init.entry,
+        (mode == "host-parent").then(|| root.join("entry.data"))
+    );
+    assert_eq!(init.plugin.id, 1);
+    assert_ne!(init.plugin.generation, 0);
+    assert_eq!(
+        init.plugin.location,
+        RunPluginLocation::File("test.scm".into())
+    );
+    assert_eq!(init.runner, json!([17,{"opaque":true}]));
+    assert!(!init.server.binary.is_empty());
+    assert!(init.server.session.is_some());
+    assert!(init.server.incarnation.is_some_and(|s| s.len() == 36));
+    let worker = mode == "host-worker";
+    let mut f = Finished::success(2, Value::Unit);
+    if worker {
+        assert_eq!(
+            init.role,
+            Role::Worker(Worker {
+                name: "task".into()
+            })
+        );
+        f.busy = Some(true);
+        f.worker_init = Some(WorkerInit {
+            phase: Phase::Bind,
+            eval: Capture {
+                output: "eval-out".to_owned().into(),
+                diagnostics: "eval-log".to_owned().into(),
+            },
+        });
+        f.output = "bind-out".to_owned().into();
+        f.diagnostics = "bind-log".to_owned().into();
+    } else {
+        assert_eq!(init.role, Role::Parent);
+    }
+    CODEC.write_json(output, &RunnerMessage::Finished(f))?;
+    let mut id = 2;
+    let mut saved = None;
+    let steps: &[&str] = match mode {
+        "host-parent" => &[
+            "load",
+            "permission",
+            "answer",
+            "save",
+            "resume",
+            "render",
+            "tick",
+            "frame",
+            "unload",
+            "status",
+            "cancel",
+        ],
+        "host-worker" => &["tick", "message", "tick"],
+        "host-interrupt" => &["held"],
+        "host-pending" => &["unload", "status", "held"],
+        _ => panic!("unknown host script"),
+    };
+    for &step in steps {
+        let HostMessage::Call(c) = CODEC.read_json(input)? else {
+            panic!("expected {step}")
+        };
+        id += 1;
+        assert_eq!(c.exchange_id, id);
+        assert_eq!(c.generation, init.plugin.generation);
+        assert_eq!(
+            c.group,
+            if matches!(step, "answer" | "status" | "cancel")
+                || (step == "held" && mode == "host-pending")
+            {
+                Group::Continue
+            } else {
+                Group::Start
+            }
+        );
+        assert_eq!(
+            c.entry,
+            if matches!(step, "answer" | "cancel") {
+                Entry::Restore
+            } else {
+                Entry::Enter
+            }
+        );
+        let actor = c.actor;
+        let expected = match step {
+            "status" => None,
+            "save" => Some(2),
+            "held" if mode == "host-pending" => Some(3),
+            "load" | "permission" | "answer" | "held" => Some(1),
+            "unload" if mode == "host-pending" => Some(1),
+            _ => Some(2),
+        };
+        assert_eq!(actor.as_ref().map(|a| a.id), expected, "{step}");
+        let attachment = match expected {
+            Some(2) if worker || step == "save" => Some("02020202-0202-0202-0202-020202020202"),
+            Some(2) => Some("03030303-0303-0303-0303-030303030303"),
+            Some(3) => Some("04040404-0404-0404-0404-040404040404"),
+            _ => None,
+        };
+        assert_eq!(
+            actor.as_ref().and_then(|a| a.generation.as_deref()),
+            attachment,
+            "{step}"
+        );
+        let mut callback = |scope: Option<Option<Actor>>,
+                            permission_id: Option<String>,
+                            command: Json|
+         -> Result<TypedReply, Box<dyn std::error::Error>> {
+            let kind = (&decode_command(command.clone())?).into();
+            CODEC.write_json(
+                output,
+                &RunnerMessage::HostCall(HostCall {
+                    exchange_id: id,
+                    actor: scope,
+                    permission_id,
+                    command,
+                }),
+            )?;
+            let HostMessage::HostReply(reply) = CODEC.read_json(input)? else {
+                panic!("expected HostReply")
+            };
+            assert_eq!(reply.exchange_id, id);
+            id += 1;
+            assert_eq!(reply.next_id, id);
+            Ok(decode_typed_reply(&kind, reply.reply?)?)
+        };
+        let mut value = Value::Unit;
+        match (step, c.operation) {
+            ("load", Operation::Load(l)) => {
+                assert!(l.initial_render);
+                assert_eq!(l.configuration, json!({"fixture":"plain"}));
+                assert!(matches!(
+                    callback(
+                        Some(actor),
+                        Some("read".into()),
+                        json!({"RequestPluginPermissions":["ReadApplicationState"]})
+                    )?,
+                    TypedReply::Unit(())
+                ));
+            },
+            ("permission", Operation::Update(e)) => {
+                assert_eq!(e.event, json!({"PermissionRequestResult":"Granted"}))
+            },
+            ("answer", Operation::PermissionResult(p)) => {
+                assert_eq!(p.id, "read");
+                assert_eq!(p.outcome, Ok(PermissionStatus::Granted));
+            },
+            ("save", Operation::Update(_)) => saved = actor,
+            ("resume", Operation::Update(_)) => {
+                assert_ne!(actor, saved);
+                for scope in [Some(actor.clone()), Some(saved.take()), None] {
+                    let TypedReply::PluginIds(ids) = callback(scope, None, json!("GetPluginIds"))?
+                    else {
+                        panic!("expected IDs")
+                    };
+                    assert_eq!((ids.plugin_id.get(), ids.client_id.get()), (1, 2));
+                }
+                let TypedReply::String(path) = callback(Some(actor), None, json!("GetLayoutDir"))?
+                else {
+                    panic!("expected layout directory")
+                };
+                assert_eq!(path, "/fixture/layouts");
+            },
+            ("held", Operation::Update(_)) => {
+                callback(Some(actor), None, json!("GetPluginIds"))?;
+                panic!("host replied after interrupt")
+            },
+            ("message", Operation::Message(m)) => {
+                assert_eq!(m.name, "A");
+                assert_eq!(m.payload, "payload");
+            },
+            ("render" | "frame", Operation::Render(r)) => {
+                assert_eq!((r.rows, r.columns), (5, 40));
+                value = if step == "frame" {
+                    Value::Frame("settled".into())
+                } else {
+                    Value::Unchanged
+                };
+            },
+            ("status", Operation::UnloadStatus) => {
+                value = Value::Status(Status {
+                    finished: mode == "host-parent",
+                })
+            },
+            ("tick", Operation::Tick)
+            | ("unload", Operation::Unload)
+            | ("cancel", Operation::Cancel) => {},
+            (_, op) => panic!("expected {step}, got {op:?}"),
+        }
+        let mut f = Finished::success(id, value);
+        f.busy = worker.then_some(step == "message");
+        f.render_requested = !worker && matches!(step, "tick" | "resume" | "answer");
+        CODEC.write_json(output, &RunnerMessage::Finished(f))?;
+    }
+    // Keep the process alive through the host's final validated read.
+    assert!(input.read_exact(&mut [0; 1]).is_err());
     Ok(())
 }

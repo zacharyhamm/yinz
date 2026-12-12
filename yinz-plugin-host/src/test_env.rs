@@ -104,3 +104,34 @@ pub(crate) fn test_env() -> PluginEnv {
         workers: None,
     }
 }
+
+pub(crate) fn notification(
+    generation: u64,
+    client: crate::ClientId,
+    event: yinz_types::data::Event,
+) -> crate::PluginInstruction {
+    let (tx, rx) = yinz_runtime::channels::unbounded();
+    let senders = ThreadSenders {
+        to_plugin: Some(yinz_runtime::channels::SenderWithContext::new(tx)),
+        ..Default::default()
+    };
+    senders
+        .send_plugin_event(crate::PluginId::new(1), client, Some(generation), event)
+        .unwrap();
+    rx.recv_timeout(crate::reply_verifier::default_timeout())
+        .unwrap()
+        .0
+}
+
+pub(crate) fn queued(
+    generation: u64,
+    client: crate::ClientId,
+    event: yinz_types::data::Event,
+) -> yinz_bus::thread_bus::PluginReplyId {
+    let crate::PluginInstruction::PluginReply(_, _, _, _, reply) =
+        notification(generation, client, event)
+    else {
+        panic!("missing mailbox")
+    };
+    reply
+}

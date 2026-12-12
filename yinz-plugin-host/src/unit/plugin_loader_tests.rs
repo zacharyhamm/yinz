@@ -45,7 +45,8 @@ impl HeldLoad {
                 );
                 let result = loader.start_plugin();
                 drop(loader);
-                done.send((result, crate::steel::runtime_count())).unwrap();
+                done.send((result, crate::plugin_process::runtime_count()))
+                    .unwrap();
             },
         );
         started.recv_timeout(rv::default_timeout()).unwrap();
@@ -207,7 +208,7 @@ fn unload_during_initialization_cannot_publish_or_resurrect_metadata() {
             id,
             "after unload",
             false,
-            move |_, _, _| done.send(crate::steel::runtime_count()).unwrap(),
+            move |_, _, _| done.send(crate::plugin_process::runtime_count()).unwrap(),
         ));
         let (loaded, runtimes) = held.finish();
         let remaining = finished.recv_timeout(rv::default_timeout()).unwrap();
@@ -1578,7 +1579,7 @@ fn actor_call_stationary_guard() {
 }
 
 fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) {
-    use crate::steel::source_observation::{observe, Phase};
+    use crate::plugin_process::source_observation::{observe, Phase};
     use std::fs;
     use yinz_test_support::default_timeout;
 
@@ -1800,7 +1801,7 @@ fn executor_runtime_count(test: &TestBridge, id: PluginId) -> usize {
     test.bridge
         .plugin_executor
         .execute_for_plugin(id, move |_, _, _| {
-            send.send(crate::steel::runtime_count()).unwrap();
+            send.send(crate::plugin_process::runtime_count()).unwrap();
         });
     receive
         .recv_timeout(yinz_test_support::default_timeout())
@@ -1915,7 +1916,7 @@ fn loader_reports_root_setup_and_import_failures_separately() {
 // independent boundaries: host callbacks, staged requests and guest commands.
 mod description {
     use super::*;
-    use crate::steel::{
+    use crate::plugin_process::{
         describe_observation::{self, Event as Report},
         source_observation,
     };
@@ -2315,7 +2316,8 @@ mod description {
                 let mut loader = PluginLoader::new(context, senders, map, clients);
                 let result = loader.start_plugin();
                 drop(loader);
-                done.send((result, crate::steel::runtime_count())).unwrap();
+                done.send((result, crate::plugin_process::runtime_count()))
+                    .unwrap();
             },
         );
         let held = HeldLoad {
@@ -2424,7 +2426,7 @@ mod description {
             test.bridge
                 .plugin_executor
                 .execute_for_plugin(id, move |_, _, _| {
-                    tx.send(crate::steel::runtime_count()).unwrap();
+                    tx.send(crate::plugin_process::runtime_count()).unwrap();
                 });
             release.send(()).unwrap();
             assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), 0);
@@ -2757,7 +2759,7 @@ fn describe_names_over_limit_keeps_captures() {
 }
 
 fn shipping_scan(exit: DescriptionExit, declaration: &str, scan: Option<bool>) {
-    use crate::steel::source_observation::{observe, Phase};
+    use crate::plugin_process::source_observation::{observe, Phase};
     for owned in [false, true] {
         let mut test = TestBridge::new();
         test.connect(&[ClientId::new(1)]);
@@ -2824,7 +2826,7 @@ fn v1_confined_describe_scan_mismatch() {
 
 #[test]
 fn v1_parent_worker_launch_provenance() {
-    use crate::steel::source_observation::{observe, Phase};
+    use crate::plugin_process::source_observation::{observe, Phase};
     for owned in [true, false] {
         let mut test = TestBridge::new();
         let mut ctx = test.context(
@@ -2865,7 +2867,7 @@ fn v1_parent_worker_launch_provenance() {
 #[test]
 fn v1_worker_guard_release_and_phase_budgets() {
     use crate::background_worker::tests::{Observations, Step};
-    use crate::steel::source_observation::{observe, Phase};
+    use crate::plugin_process::source_observation::{observe, Phase};
     let dir = tempdir().unwrap();
     let mut test = TestBridge::new();
     let plugins = dir.path().canonicalize().unwrap().join("plugins");
@@ -3027,7 +3029,7 @@ fn v1_configured_git_location_and_split_lifetime() {
     env.plugin_config.installed_commit = Some("a".repeat(40));
     env.plugin_config.path = path.clone();
     let mut instance =
-        crate::steel::SteelPlugin::new("(void)", &path, env, Arc::default()).unwrap();
+        crate::plugin_process::PluginProcess::new("(void)", &path, env, Arc::default()).unwrap();
     let lines = std::fs::read_to_string(log).unwrap();
     let msg: serde_json::Value = serde_json::from_str(lines.lines().nth(1).unwrap()).unwrap();
     let init = &msg["Initialize"];
@@ -3049,7 +3051,7 @@ fn v1_configured_git_location_and_split_lifetime() {
         GitRevision::Branch("topic".repeat(1600)),
         GitRevision::Tag("tag".repeat(2700)),
     ] {
-        use crate::steel::source_observation::{observe, Phase};
+        use crate::plugin_process::source_observation::{observe, Phase};
         let mut env = crate::test_env::test_env();
         env.reduced_steel = true;
         env.plugin_config = instance.env().plugin_config.clone();
@@ -3071,7 +3073,8 @@ fn v1_configured_git_location_and_split_lifetime() {
             }
         });
         let mut split =
-            crate::steel::SteelPlugin::new("(void)", &path, env, Arc::default()).unwrap();
+            crate::plugin_process::PluginProcess::new("(void)", &path, env, Arc::default())
+                .unwrap();
         assert_ne!(split.generation(), previous);
         previous = split.generation();
         assert_eq!(split.env().plugin_config.location, configured);
@@ -3146,7 +3149,7 @@ fn v1_strict_named_publication_and_cleanup() {
 
 #[test]
 fn v1_worker_disposal_at_startup_boundaries() {
-    use crate::steel::source_observation::{observe, Phase};
+    use crate::plugin_process::source_observation::{observe, Phase};
     for (native, target) in [
         (false, "ready"),
         (true, "ready"),
@@ -3259,5 +3262,68 @@ fn v1_worker_disposal_at_startup_boundaries() {
             .events
             .iter()
             .any(|e| matches!(e,rv::Event::Spawn(_,name,_) if name == &format!("worker:{fail}"))));
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verified_pin_reaches_both_role_specs() {
+    use yinz_plugin_protocol::v1::{Role, Worker};
+    const NAME: &str =
+        "plugin_bridge::plugin_bridge_tests::loader_tests::verified_pin_reaches_both_role_specs";
+    let verified = std::env::var_os("YINZ_PIN_PROBE").is_some();
+    {
+        let mut test = TestBridge::new();
+        let (_builtins, pin) = crate::pin_generation(test._dirs[0].path()).unwrap();
+        assert_eq!(pin.verified_image().unwrap(), verified);
+        let image = pin.image();
+        assert_eq!(image.is_some(), verified);
+        crate::assign_worker(&mut test.bridge, pin.clone());
+        let check = move |p: &Option<Arc<crate::plugin_authoring::worker::PinnedExecutable>>| {
+            let actual = p.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&pin, actual));
+            if let Some(image) = &image {
+                assert!(Arc::ptr_eq(image, &actual.image().unwrap()));
+            } else {
+                assert!(actual.image().is_none());
+            }
+            pin.clone()
+        };
+        check(&test.bridge.worker_image);
+        let context = test.context(1, 1, SOURCE);
+        check(&context.worker_image);
+        let id = context.plugin_id;
+        let (tx, rx) = mpsc::sync_channel(2);
+        assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
+            id,
+            "inspect pins",
+            false,
+            move |senders, map, clients| {
+                let loader = PluginLoader::new(context, senders, map, clients);
+                check(&loader.worker_image);
+                for (env, worker) in loader.role_envs().into_iter().zip([None, Some("task")]) {
+                    let pin = check(&env.worker_image);
+                    let spec = crate::steel::spec(SOURCE.into(), &env.plugin_config.path);
+                    tx.send(spec.inspect_steel(&env, worker, &pin)).unwrap();
+                }
+            }
+        ));
+        assert_eq!(
+            rx.recv_timeout(rv::default_timeout()).unwrap(),
+            Role::Parent
+        );
+        assert_eq!(
+            rx.recv_timeout(rv::default_timeout()).unwrap(),
+            Role::Worker(Worker {
+                name: "task".into()
+            })
+        );
+        test.wait_for_executor(id);
+        test.bridge.plugin_executor.unregister_plugin(id);
+    }
+    if verified {
+        println!("verified-pin {NAME}");
+    } else {
+        crate::steel::launch_tests::exact_child(NAME);
     }
 }

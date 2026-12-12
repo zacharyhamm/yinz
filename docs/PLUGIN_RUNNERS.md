@@ -453,6 +453,16 @@ Steel enables this feature on Linux and macOS (#391). Other Unix targets
 retain the local Steel client. The public worker API and message types are
 shared. The compilation worker remains independent.
 
+**Host process handle (#401).** `PluginProcess` keeps a supervised
+`yinz_steel::runner_client::Client` on the generation's executor. A fresh
+`RunnerSpec` supplies either the Steel recipe or a public command with exact
+OS arguments, root, optional entry and opaque JSON. The host supplies identity,
+role, generation and server metadata. Public commands inherit the environment,
+run in the supplied root and close extra descriptors on exec. They receive no
+implicit entry argument or native offer. The loader still builds only Steel
+specs. The independent peer exercises both roles through the host without
+configuration or a manifest.
+
 **Attached Steel worker.** Before reading the typed Ready response,
 `WorkerRuntime` attaches to a fresh Steel-compatible exchange. The runtime
 owns the pipes and parser. Interrupt handles share only the supervisor and
@@ -791,7 +801,7 @@ cannot be replaced through guest configuration or the runner payload
 **Decision**: `Initialize` evaluates the entry and has no host-call authority. A
 `HostCall` during `Initialize` is refused with a diagnostic and `Initialize`
 fails. *Today* module evaluation runs with `with_runtime(false)`
-(`yinz-plugin-host/src/steel/mod.rs`). Its result carries captured output and
+(`yinz-plugin-host/src/plugin_process/mod.rs`). Its result carries captured output and
 diagnostics like every call result.
 
 **Decision**: a failed `Initialize` disposes the process. The host does not send
@@ -931,7 +941,7 @@ and do not specify the v1 protocol.
 
 ### Host-call authority
 
-*Today* `SteelPlugin::with_runtime(allow_host)` leaves the plugin environment
+*Today* `PluginProcess::with_runtime(allow_host)` leaves the plugin environment
 out of scope when `allow_host` is false. Even in an enabled delivery only an
 acting operation makes the environment available to nested host commands.
 
@@ -1099,7 +1109,7 @@ settles the timed work. The host sends `tick` to a parent only:
   permission completion for the parent generation. The `tick` delivers the
   queued completions.
 
-*Today* these are the only two `PluginTick` senders (`steel/mod.rs` `load` and
+*Today* these are the only two `PluginTick` senders (`plugin_process/mod.rs` `load` and
 `permissions.rs` `wake_permissions`). Ticks addressed to a worker are described
 under [Named workers](#named-workers).
 
@@ -1150,9 +1160,15 @@ must contain 1–128 UTF-8 bytes.
 
 ### Worker-role operations
 
+For a tagged parent reply the executor claims after matching generation and
+client, before subscription and delivery filters. Cached replay first verifies
+the instance is still mapped and available. Workers claim after cancellation
+checks and before attachment and permission filters. Filtered replies stay
+consumed. Cleanup diverts the remaining replies in routing order.
+
 The host sends a worker-role runner exactly these operations. *Today* they
 correspond to `background_worker::Message` handling in
-`yinz-plugin-host/src/steel/workers.rs`.
+`yinz-plugin-host/src/plugin_process/workers.rs`.
 
 | Operation | Request fields | Delivery | Replaces | Status |
 |---|---|---|---|---|
@@ -1219,13 +1235,13 @@ stops ordinary delivery and then:
 
 1. calls `unload`;
 2. calls `unload-status`; while it reports not finished, the host keeps
-   delivering claimed replies to the runner as `update` calls, in routing order,
+   delivering previously unclaimed and newly routed replies to the runner as `update` calls, in routing order,
    each with that reply's own acting client, and polls `unload-status` again;
 3. calls `cancel` once `unload-status` reports finished;
 4. interrupts the runner if the grace expires first.
 
-*Today* this is the cleanup loop of `SteelPlugin::dispose_with_cleanup`
-(`yinz-plugin-host/src/steel/mod.rs`). Delivering replies during the grace lets
+*Today* this is the cleanup loop of `PluginProcess::dispose_with_cleanup`
+(`yinz-plugin-host/src/plugin_process/mod.rs`). Delivering replies during the grace lets
 an unload hook that awaits command results finish in a host-driven model. During
 shutdown, background jobs stay available until plugins finish.
 
@@ -2093,8 +2109,8 @@ owning issue.
 
 | Coupling | Where (today) | Disposition | Owner | Status |
 |---|---|---|---|---|
-| `yinz-async-enter` before each host-capable callback | `steel/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #608 | **Decision** |
-| `yinz-async-enter` for each reply during the unload grace | `steel/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Decision** |
+| `yinz-async-enter` before each host-capable callback | `plugin_process/mod.rs` (`with_runtime`) | Removed: the acting client travels on the call and each `HostCall` | #608 | **Decision** |
+| `yinz-async-enter` for each reply during the unload grace | `plugin_process/mod.rs` (`dispose_with_cleanup`) | Removed: an `update` call carries the reply's acting client | #608 | **Decision** |
 | `yinz-async-retire` for lost recipients and explicit disconnects | Steel worker | `RetireClient` names the client and optional attachment generation | #392 | **Implemented** |
 | `yinz-async-poll` on tick | Steel worker | `Tick` | #392 | **Implemented** |
 | Post-evaluation poll | `steel/repl.rs` | Uses `Tick` today. The v1 runner keeps polling behind `eval`. | #392, #397 | **Implemented** for private Steel |
@@ -2111,9 +2127,9 @@ owning issue.
 | `agent-provider` value read | `steel/agent_provider.rs` | Replaced by the manifest's JSON file for other runners; kept for Steel | #407 | **Decision** |
 | Scheme `Eval`, `Value` and `Invoke` operations | `yinz-steel/src/worker/protocol.rs` | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | Steel module and plugin location resolution | `yinz-steel/src/worker/server.rs` | Handled inside the worker without callback messages | #396 | **Decision** |
-| Two round trips (enter, call with captures) | `steel/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Decision** |
-| Outbound command context | `steel/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
-| `SteelPlugin` named in five production files | `yinz-plugin-host` | Replaced by a runner handle | #401, #402 | **Decision** |
+| Two round trips (enter, call with captures) | `plugin_process/mod.rs` (`with_runtime`) | Replaced by one `Call` and one `Finished` | #608 | **Decision** |
+| Outbound command context | `plugin_process/mod.rs`, `yinz-steel/src/worker/protocol.rs`, `yinz-steel/src/async.scm` | Separate `HostCall` fields | #394 | **Implemented** |
+| Plugin instance lifetime | `yinz-plugin-host/src/plugin_process` | `PluginProcess` owns each parent and named worker | #401 | **Implemented** |
 | Command decoder and compact command byte positions | `yinz-plugin-protocol/src/command.rs`, `positions.rs` | Shared by host decoding and Steel command conversion and mock capture | #390 | **Decision** |
 | Event and synchronous-reply byte positions | `yinz-plugin-protocol/src/positions.rs`, `event.rs`, `reply.rs` | Shared by the live host writers, Rust readers and Steel conversion | #456 | **Implemented** |
 | Typed command native metadata validation | `yinz-plugin-protocol/src/command_validation.rs` | Reject native metadata that the command wire would discard before the encoder stages or serializes the command | #503 | **Implemented** |

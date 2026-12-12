@@ -12,7 +12,10 @@ mod permissions;
 pub use compilation_worker::run_compilation_worker;
 mod event;
 mod host_bridge;
+mod plugin_process;
 mod steel;
+#[doc(hidden)]
+pub use steel::dispatch_steel_worker;
 pub mod testing;
 pub use host_bridge::ServerSession;
 mod pinned_executor;
@@ -90,6 +93,27 @@ use {
     yinz_types::input::plugins::PluginAliases,
 };
 
+fn pin_generation(
+    data_dir: &std::path::Path,
+) -> Result<(
+    yinz_runtime::builtin_generation::SessionGeneration,
+    Arc<plugin_authoring::worker::PinnedExecutable>,
+)> {
+    let startup_generation = yinz_steel_builtins::read_guard(data_dir)
+        .context("pin installation while this server starts")?;
+    plugin_authoring::worker::verify_server_generation()
+        .context("validate matching server and builtin generation")?;
+    let builtin_generation = yinz_steel_builtins::pin_session_generation(data_dir)
+        .context("retain this server's builtin generation")?;
+    let worker_generation = plugin_authoring::worker::pin_server_executable()
+        .context("retain this server's worker executable")?;
+    drop(startup_generation);
+    Ok((builtin_generation, worker_generation))
+}
+fn assign_worker(bridge: &mut PluginBridge, pin: Arc<plugin_authoring::worker::PinnedExecutable>) {
+    bridge.worker_image = Some(pin);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plugin_thread_main(
     bus: Bus<PluginInstruction>,
@@ -131,15 +155,7 @@ pub fn plugin_thread_main(
     let mut notification_policy = None;
     std::fs::create_dir_all(data_dir.join("plugins"))
         .context("create builtin generation parent")?;
-    let startup_generation = yinz_steel_builtins::read_guard(&data_dir)
-        .context("pin installation while this server starts")?;
-    plugin_authoring::worker::verify_server_generation()
-        .context("validate matching server and builtin generation")?;
-    let _builtin_generation = yinz_steel_builtins::pin_session_generation(&data_dir)
-        .context("retain this server's builtin generation")?;
-    let worker_generation = plugin_authoring::worker::pin_server_executable()
-        .context("retain this server's worker executable")?;
-    drop(startup_generation);
+    let (_builtin_generation, worker_generation) = pin_generation(&data_dir)?;
     let yinz_data_dir = data_dir.clone();
     layout.populate_plugin_aliases_in_layout(&plugin_aliases);
 
@@ -166,7 +182,7 @@ pub fn plugin_thread_main(
         plugin_aliases.clone(),
         server_session.clone(),
     )?;
-    plugin_bridge.worker_image = Some(worker_generation);
+    assign_worker(&mut plugin_bridge, worker_generation);
     plugin_bridge.site_plugin_dir = site_plugin_dir;
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.

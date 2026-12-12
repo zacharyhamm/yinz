@@ -1971,7 +1971,17 @@ pub(super) fn arm_unload_watchdog(
     // Observing a call must not keep its disposed instance and temporary directory alive.
     let instances: Vec<_> = instances.iter().map(Arc::downgrade).collect();
     yinz_bus::global_async_runtime::get_tokio_runtime().spawn(async move {
-        tokio::time::sleep(UNLOAD_GRACE).await;
+        let grace = UNLOAD_GRACE;
+        #[cfg(test)]
+        let (grace, expired) = if let Some(gate) = super::plugin_bridge_tests::watchdog(&cancel) {
+            let _ = gate.armed.send(grace);
+            let _ =
+                tokio::time::timeout(crate::reply_verifier::default_timeout(), gate.start).await;
+            (Duration::from_millis(1), Some(gate.expired))
+        } else {
+            (grace, None)
+        };
+        tokio::time::sleep(grace).await;
         if instances
             .iter()
             .filter_map(Weak::upgrade)
@@ -1982,6 +1992,10 @@ pub(super) fn arm_unload_watchdog(
                  its unload; cancelling it"
             );
             cancel.store(true, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(expired) = expired {
+                let _ = expired.send(());
+            }
         }
     });
 }

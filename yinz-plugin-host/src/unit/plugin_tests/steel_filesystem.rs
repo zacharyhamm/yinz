@@ -69,7 +69,8 @@ fn run_in(
     env.user_plugin_dir = Some(roots.plugins.path().to_owned());
     env.permissions = Arc::new(std::sync::Mutex::new(Some(grants)));
     let path = roots.host.path().join("filesystem.scm");
-    let mut plugin = crate::steel::SteelPlugin::new(&source, &path, env, Arc::default()).unwrap();
+    let mut plugin =
+        crate::plugin_process::PluginProcess::new(&source, &path, env, Arc::default()).unwrap();
     plugin.load(&BTreeMap::new(), true).unwrap();
     serde_json::from_slice(&plugin.render(1, 400).unwrap()).unwrap()
 }
@@ -859,9 +860,13 @@ fn steel_project_resolve_helper_delivers_deferred_membership_and_null() {
             (lambda (outside) (set! reply (yinz-json-string (list project outside))))))))
       (define (render rows cols) reply)
     "#;
-    let mut plugin =
-        crate::steel::SteelPlugin::new(source, &root.join("resolve.scm"), env, Arc::default())
-            .unwrap();
+    let mut plugin = crate::plugin_process::PluginProcess::new(
+        source,
+        &root.join("resolve.scm"),
+        env,
+        Arc::default(),
+    )
+    .unwrap();
     plugin
         .load(
             &BTreeMap::from([(

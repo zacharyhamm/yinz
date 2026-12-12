@@ -1,4 +1,4 @@
-use crate::steel::SteelPlugin;
+use crate::plugin_process::PluginProcess;
 use crate::{PaneId, PluginId};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -1269,7 +1269,7 @@ pub struct RunningPlugin {
     pipes_released: bool,
     pub failed: bool,
     pub pipe_requests: HashMap<String, yinz_bus::plugins::PipeRequestId>,
-    runtime: SteelPlugin,
+    runtime: PluginProcess,
     pub rows: usize,
     pub columns: usize,
     next_event_ids: HashMap<AtomicEvent, usize>,
@@ -1287,8 +1287,8 @@ pub struct RunningPlugin {
 impl RunningPlugin {
     /// A plugin with no pane (`surface` is `Headless`) gets no area: it is never resized or
     /// rendered.
-    pub fn new(steel: SteelPlugin, rows: usize, columns: usize) -> Self {
-        let headless = steel.env().surface == crate::plugin_panes::Surface::Headless;
+    pub fn new(runtime: PluginProcess, rows: usize, columns: usize) -> Self {
+        let headless = runtime.env().surface == crate::plugin_panes::Surface::Headless;
         let (rows, columns) = if headless { (0, 0) } else { (rows, columns) };
         let resize = if headless {
             ResizeSlot::headless()
@@ -1296,11 +1296,11 @@ impl RunningPlugin {
             ResizeSlot::new(rows, columns)
         };
         Self {
-            instance_id: steel.env().instance_id,
+            instance_id: runtime.env().instance_id,
             pipes_released: false,
             failed: false,
             pipe_requests: HashMap::new(),
-            runtime: steel,
+            runtime,
             rows,
             columns,
             next_event_ids: HashMap::new(),

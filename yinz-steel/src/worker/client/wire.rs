@@ -153,7 +153,7 @@ impl WorkerRuntime {
             observer(Observation::Budget(now, deadline));
         }
         ensure!(!self.failed, "retired Steel worker");
-        let mut state = self.wire.clone().context("missing runner handshake")?;
+        let state = self.wire.clone().context("missing runner handshake")?;
         ensure!(
             source.len() <= MAX_SOURCE_BYTES,
             "Steel source exceeds 8 MiB"
@@ -195,6 +195,17 @@ impl WorkerRuntime {
             })
             .context("encode Steel source")?,
         };
+        Ok(self
+            .initialize_staged(state, init, deadline)?
+            .map(|()| Vec::new()))
+    }
+
+    pub(super) fn initialize_staged(
+        &mut self,
+        mut state: v::Session,
+        init: v::Initialize,
+        deadline: Instant,
+    ) -> Result<Outcome<(), EvalError>> {
         state.initialize(&init)?;
         let message = v::HostMessage::Initialize(init);
         let frame = if self.native && v::measure(&message)? > self.limits.ports.frame {
@@ -240,7 +251,7 @@ impl WorkerRuntime {
         {
             self.poison()
         }
-        Ok(outcome?.map(|_| Vec::new()))
+        Ok(outcome?.map(|_| ()))
     }
     pub(super) fn poison(&mut self) {
         self.failed = true;
@@ -248,6 +259,19 @@ impl WorkerRuntime {
         self.diagnostics.retire(self.transport.stderr(), false);
     }
 
+    fn finish_terminal(
+        &self,
+        charges: &mut Charges,
+        kind: ResultKind,
+        f: v::Finished,
+        acting: bool,
+    ) -> Result<Outcome<Output, EvalError>> {
+        if self.ordinary {
+            charges.ordinary(kind, f, self.limits)
+        } else {
+            charges.finish_public(kind, f, acting, self.limits)
+        }
+    }
     pub(super) fn public_exchange(
         &mut self,
         mut state: v::Session,
@@ -424,15 +448,19 @@ impl WorkerRuntime {
                             let mut eval = v::Finished::success(f.exchange_id, v::Value::Unit);
                             std::mem::swap(&mut eval, &mut f);
                             binding = Some(
-                                Charges::default()
-                                    .finish_public(ResultKind::Lifecycle, eval, false, self.limits)?
-                                    .lifecycle(false),
+                                self.finish_terminal(
+                                    &mut Charges::default(),
+                                    ResultKind::Lifecycle,
+                                    eval,
+                                    false,
+                                )?
+                                .lifecycle(false),
                             );
                         }
                         f.output = record.eval.output;
                         f.diagnostics = record.eval.diagnostics;
                     }
-                    let outcome = charges.finish_public(kind, f, acting, self.limits)?;
+                    let outcome = self.finish_terminal(charges, kind, f, acting)?;
                     self.boundary(deadline)?;
                     self.wire = Some(state);
                     self.binding = binding;

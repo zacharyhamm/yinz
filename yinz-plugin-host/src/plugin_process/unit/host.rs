@@ -1,10 +1,12 @@
 use super::*;
 use crate::plugin_map::{PluginMap, RunningPlugin};
+use crate::steel::repl;
 use crate::test_env::test_env;
 use serde_json::json;
 use std::collections::HashSet;
 use yinz_runtime::channels::{self, SenderWithContext};
 use yinz_steel::manifest::{pane_declaration, PaneDeclaration};
+use yinz_steel::worker::{SourceParams, WorkerRuntime as Runtime};
 use yinz_types::data::{EventType, PermissionType, PipeSource};
 use yinz_types::input::layout::RunPluginLocation;
 
@@ -39,7 +41,7 @@ pub(crate) mod source_observation {
             .insert(path.to_owned(), Arc::new(hook));
         Observation(path.to_owned())
     }
-    pub(in crate::steel) fn report(path: &Path, generation: u64, phase: Phase<'_>) {
+    pub(crate) fn report(path: &Path, generation: u64, phase: Phase<'_>) {
         let hook = HOOKS.lock().unwrap().get(path).cloned();
         if let Some(hook) = hook {
             hook(generation, phase);
@@ -47,14 +49,14 @@ pub(crate) mod source_observation {
     }
 }
 
-fn plugin(source: &str) -> SteelPlugin {
-    SteelPlugin::new(source, Path::new("test.scm"), env(), Arc::default()).unwrap()
+fn plugin(source: &str) -> PluginProcess {
+    PluginProcess::new(source, Path::new("test.scm"), env(), Arc::default()).unwrap()
 }
 
-fn historical_plugin(source: &str) -> SteelPlugin {
+fn historical_plugin(source: &str) -> PluginProcess {
     let mut env = env();
     env.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
-    SteelPlugin::new(source, Path::new("test.scm"), env, Arc::default()).unwrap()
+    PluginProcess::new(source, Path::new("test.scm"), env, Arc::default()).unwrap()
 }
 
 fn env() -> PluginEnv {
@@ -163,7 +165,7 @@ fn failed_and_interrupted_generations_cancel_preparations_before_replacement() {
             assert!(pending.is_empty());
             assert!(requests.try_recv().is_err());
         });
-        let prepare = |plugin: &mut SteelPlugin, client| {
+        let prepare = |plugin: &mut PluginProcess, client| {
             plugin.env_mut().client_id = client;
             crate::session_destinations::switch(
                 plugin.env_mut(),
@@ -227,7 +229,7 @@ fn denied_commands_are_errors_and_host_state_survives_them() {
 
 #[test]
 fn module_initialization_cannot_issue_host_commands() {
-    let result = SteelPlugin::new(
+    let result = PluginProcess::new(
         "(yinz-command \"GetPluginIds\")",
         Path::new("test.scm"),
         env(),
@@ -279,7 +281,7 @@ fn cancellation_interrupts_guest_loops_and_skips_unload() {
     let cancel = env.cancel.clone();
     let (sender, receiver) = channels::unbounded();
     env.senders.to_plugin = Some(SenderWithContext::new(sender));
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         r#"
         (define (load configuration)
           (yinz-command (hash "Subscribe" (list "Key")))
@@ -447,7 +449,7 @@ fn migrated_builtins_load_through_the_real_host_dispatcher() {
             env.yinz_data_dir = data.path().to_owned();
             env.resolved_source_path = Some(data.path().join("plugins/builtins/web.scm"));
         }
-        let mut plugin = SteelPlugin::new(
+        let mut plugin = PluginProcess::new(
             &source,
             &yinz_steel_builtins::asset_dir().join(format!("{name}.scm")),
             env,
@@ -604,16 +606,16 @@ type ReplReplies = channels::Receiver<(
     yinz_types::diagnostics::ErrorContext,
 )>;
 
-fn session_repl(data: Option<&Path>) -> (SteelPlugin, ReplReplies) {
+fn session_repl(data: Option<&Path>) -> (PluginProcess, ReplReplies) {
     let mut env = repl_env();
     let (sender, receiver) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(sender));
     let plugin = if let Some(data) = data {
         let selected = crate::plugin_loader::script_source(&env.plugin_config, None, data).unwrap();
         env.resolved_source_path = Some(selected.path.clone());
-        SteelPlugin::new(&selected.source, &selected.path, env, Arc::default()).unwrap()
+        PluginProcess::new(&selected.source, &selected.path, env, Arc::default()).unwrap()
     } else {
-        SteelPlugin::new(
+        PluginProcess::new(
             "",
             &yinz_steel_builtins::asset_dir().join("repl.scm"),
             env,
@@ -624,7 +626,7 @@ fn session_repl(data: Option<&Path>) -> (SteelPlugin, ReplReplies) {
     (plugin, receiver)
 }
 
-fn repl_eval(receiver: &ReplReplies, plugin: &mut SteelPlugin, source: &str) -> Value {
+fn repl_eval(receiver: &ReplReplies, plugin: &mut PluginProcess, source: &str) -> Value {
     use yinz_bus::ServerInstruction;
     plugin
         .pipe(&PipeMessage::new(
@@ -689,7 +691,7 @@ fn session_repl_imports_from_retained_builtin_generation() {
         |path: &Path| json!([format!("\"{}\"", url::Url::from_file_path(path).unwrap())]);
     // The resolver holds its own source identity. Check it against the same
     // generation as imports, including a target only the replacement has.
-    let check_retained = |replies: &ReplReplies, plugin: &mut SteelPlugin, entry: &Path| {
+    let check_retained = |replies: &ReplReplies, plugin: &mut PluginProcess, entry: &Path| {
         assert_eq!(
             repl_eval(replies, plugin, "(yinz-plugin-location)")["values"],
             identity(entry)
@@ -749,7 +751,7 @@ fn session_repl_imports_from_retained_builtin_generation() {
 #[test]
 fn session_repl_keeps_definitions_and_rejects_non_cli_evaluation() {
     let (mut plugin, receiver) = session_repl(None);
-    let evaluate = |plugin: &mut SteelPlugin, source: &str| repl_eval(&receiver, plugin, source);
+    let evaluate = |plugin: &mut PluginProcess, source: &str| repl_eval(&receiver, plugin, source);
     assert!(evaluate(&mut plugin, "(define answer 40)")
         .get("error")
         .is_none());
@@ -793,7 +795,7 @@ fn unload_drains_replies_already_queued_for_its_generation() {
     env.senders.to_plugin = Some(SenderWithContext::new(notifications));
     env.senders.to_screen = Some(SenderWithContext::new(screen));
     let senders = env.senders.clone();
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         r#"
       (define pending #f)
       (define (load config)
@@ -856,7 +858,7 @@ fn unload_mailbox_drains_replies_under_their_original_attachments() {
     env.senders.to_plugin = Some(SenderWithContext::new(notifications));
     let senders = env.senders.clone();
     senders.session.register_attachment(old);
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         r#"
         (define finished (yinz-deferred))
         (define count 0)
@@ -961,7 +963,7 @@ fn steel_diagnostics_are_drained_without_becoming_rendered_content() {
     assert_eq!(plugin.render(10, 80).unwrap(), b"visible frame");
     assert!(plugin
         .with_runtime(false, |runtime| {
-            let outcome = runtime.worker.value("%async-loaded")?;
+            let outcome = runtime.worker.steel()?.value("%async-loaded")?;
             outcome.result?;
             Ok(outcome.logs)
         })
@@ -975,7 +977,7 @@ fn steel_load_schedules_its_initial_render_while_permissions_are_unanswered() {
     let (sender, receiver) = channels::unbounded();
     let mut env = env();
     env.senders.to_plugin = Some(SenderWithContext::new(sender));
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         r#"
         (yinz-declare-pane)
         (define (load config)
@@ -1048,7 +1050,7 @@ fn restart_agent_pane_requires_run_commands_and_returns_the_screen_reply() {
     env.steel_fixture = Some(std::env::var_os("YINZ_STEEL_HISTORY").unwrap().into());
     let (to_screen, screen) = channels::unbounded();
     env.senders.to_screen = Some(SenderWithContext::new(to_screen));
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         r#"(yinz-declare-pane) (define result #f) (define failure #f)
         (define (load config)
           (yinz-catch (yinz-then (yinz-agent-restart 7 (hash "session" "resume" "prompt" "P" "context" (hash "job" "fix")))
@@ -1111,7 +1113,7 @@ fn plugin_pane_in_place_of_pane_id_requires_open_terminals_or_plugins_and_report
     let mut env = env();
     let (to_screen, screen) = channels::unbounded();
     env.senders.to_screen = Some(SenderWithContext::new(to_screen));
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         r#"(yinz-declare-pane) (define result #f) (define failure #f)
         (define (open)
           (set! result #f) (set! failure #f)
@@ -1126,7 +1128,7 @@ fn plugin_pane_in_place_of_pane_id_requires_open_terminals_or_plugins_and_report
         Arc::default(),
     )
     .unwrap();
-    let outcome = |plugin: &mut SteelPlugin| -> serde_json::Value {
+    let outcome = |plugin: &mut PluginProcess| -> serde_json::Value {
         serde_json::from_slice(&plugin.render(10, 80).unwrap()).unwrap()
     };
     // Covering a pane is opening one: denied before anything reaches the screen.
@@ -1183,9 +1185,10 @@ fn client_timezone_real_dispatch_selects_actor_and_preserves_server_local_offset
     const CHILD: &str = "YINZ_CLIENT_TIMEZONE_DISPATCH_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "steel::tests::client_timezone_real_dispatch_selects_actor_and_preserves_server_local_offset", "--nocapture"])
+            .args(["--exact", "plugin_process::tests::client_timezone_real_dispatch_selects_actor_and_preserves_server_local_offset", "--nocapture"])
             .env(CHILD, "1").env("TZ", "UTC").output().unwrap();
         assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("timezone-dispatch-verified"));
         return;
     }
 
@@ -1282,6 +1285,7 @@ fn client_timezone_real_dispatch_selects_actor_and_preserves_server_local_offset
     assert_eq!(env.client_id, owner);
     drop(env);
     responder.join().unwrap();
+    println!("timezone-dispatch-verified");
 }
 
 #[test]
@@ -1382,7 +1386,7 @@ fn granted_cwd_queries_preserve_distinct_guest_path_projections() {
 }
 
 /// One synchronous host command per `CustomMessage`, recording its value or error message.
-fn command_outcome_plugin(command: &str, permission: PermissionType) -> SteelPlugin {
+fn command_outcome_plugin(command: &str, permission: PermissionType) -> PluginProcess {
     let mut env = env();
     env.set_permissions([permission].into());
     let source = format!(
@@ -1394,12 +1398,13 @@ fn command_outcome_plugin(command: &str, permission: PermissionType) -> SteelPlu
           #t)
         (define (render rows columns) (yinz-json-string outcome))"#
     );
-    let mut plugin = SteelPlugin::new(&source, Path::new("test.scm"), env, Arc::default()).unwrap();
+    let mut plugin =
+        PluginProcess::new(&source, Path::new("test.scm"), env, Arc::default()).unwrap();
     plugin.load(&BTreeMap::new(), true).unwrap();
     plugin
 }
 
-fn next_command_outcome(plugin: &mut SteelPlugin) -> serde_json::Value {
+fn next_command_outcome(plugin: &mut PluginProcess) -> serde_json::Value {
     plugin
         .update(&Event::CustomMessage("run".into(), String::new()))
         .unwrap();
@@ -1935,7 +1940,7 @@ fn callback(env: &mut PluginEnv, command: Value) -> Result<Value> {
     result
 }
 
-fn guest(command: &Value, permission: PermissionType) -> SteelPlugin {
+fn guest(command: &Value, permission: PermissionType) -> PluginProcess {
     let expression = format!(
         "(yinz-command (yinz-json-parse {}))",
         json!(command.to_string())
@@ -2744,7 +2749,7 @@ fn shared_namespace_denial_and_conflict_keep_guest_text() {
 
 const TOO_LARGE: usize = 67_108_865;
 
-fn with_oversized_git_probe(plugin: &mut SteelPlugin, check: impl FnOnce(&mut SteelPlugin)) {
+fn with_oversized_git_probe(plugin: &mut PluginProcess, check: impl FnOnce(&mut PluginProcess)) {
     // Prepare one reply per call, outside the host's 100 ms PTY response window.
     let response = GetPaneGitProbeResponse::Ok(PaneGitProbe {
         host: "local".into(),
@@ -3091,14 +3096,14 @@ fn picker_request_non_utf8_cwd_keeps_guest_error() {
     });
 }
 
-fn mutation(root: &Path, wire: &Value) -> SteelPlugin {
+fn mutation(root: &Path, wire: &Value) -> PluginProcess {
     let mut plugin = guest(wire, PermissionType::ReadApplicationState);
     plugin.env_mut().paths = private_paths(root);
     std::fs::create_dir_all(plugin.env().paths.socket_dir()).unwrap();
     plugin
 }
 
-fn require_change(plugin: &mut SteelPlugin, wire: &Value) {
+fn require_change(plugin: &mut PluginProcess, wire: &Value) {
     let name = wire
         .as_str()
         .unwrap_or_else(|| wire.as_object().unwrap().keys().next().unwrap());
@@ -3128,7 +3133,7 @@ fn checkpoint(env: &PluginEnv, name: &str) -> std::path::PathBuf {
     folder
 }
 
-fn operation_error(plugin: &mut SteelPlugin, wire: &Value, prefix: &str) {
+fn operation_error(plugin: &mut PluginProcess, wire: &Value, prefix: &str) {
     let error = callback(plugin.env_mut(), wire.clone()).unwrap_err();
     assert!(error.is::<GuestError>(), "{error:#}");
     assert!(error.to_string().starts_with(prefix), "{error:#}");
@@ -3216,7 +3221,7 @@ fn delete_dead_session_replies_true_after_removal() {
     operation_error(&mut plugin, &wire, "Failed to delete dead session:");
 }
 
-fn held_bulk(plugin: &mut SteelPlugin, supervised: bool, timeout: bool) {
+fn held_bulk(plugin: &mut PluginProcess, supervised: bool, timeout: bool) {
     let dead = [
         checkpoint(plugin.env(), "first"),
         checkpoint(plugin.env(), "second"),
@@ -3354,7 +3359,7 @@ fn grant_request(map: &PluginMap, running: &RunningPlugin, instructions: &Instru
     );
 }
 
-fn register_parent(steel: SteelPlugin) -> (PluginMap, Arc<Mutex<RunningPlugin>>) {
+pub(super) fn register_parent(steel: PluginProcess) -> (PluginMap, Arc<Mutex<RunningPlugin>>) {
     let mut map = PluginMap::default();
     let id = steel.env().plugin_id;
     let owner = steel.env().owner_client_id;
@@ -3369,7 +3374,7 @@ fn register_parent(steel: SteelPlugin) -> (PluginMap, Arc<Mutex<RunningPlugin>>)
 #[test]
 fn typed_permission_delivery_preserves_order_and_dirty() {
     let (env, instructions) = controlled_env();
-    let steel = SteelPlugin::new(
+    let steel = PluginProcess::new(
         r#"
         (yinz-declare-pane)
         (define trace "")
@@ -3439,7 +3444,7 @@ fn headless_private_permission_makes_selected_parent_ready_on_update() {
     let load = 392;
     web.begin_load(id, load);
     env.web = web.clone();
-    let mut steel = SteelPlugin::new(r#"
+    let mut steel = PluginProcess::new(r#"
         (define pending #f)
         (define phase "waiting")
         (define (publish body)
@@ -3517,7 +3522,7 @@ fn headless_private_permission_makes_selected_parent_ready_on_update() {
 
 fn loaded_pane(env: PluginEnv, source: &str) -> RunningPlugin {
     let configuration = env.plugin_config.initial_userspace_configuration.clone();
-    let mut steel = SteelPlugin::new(source, Path::new("test.scm"), env, Arc::default()).unwrap();
+    let mut steel = PluginProcess::new(source, Path::new("test.scm"), env, Arc::default()).unwrap();
     assert!(steel.pane_declared(configuration.inner()).unwrap());
     let mut running = RunningPlugin::new(steel, 5, 40);
     assert!(running.has_area());
@@ -3708,7 +3713,7 @@ fn typed_retirement_respects_watch_and_attachment_reuse() {
         env.plugin_config
             .initial_userspace_configuration
             .insert("shared", "true");
-        let mut plugin = SteelPlugin::new(
+        let mut plugin = PluginProcess::new(
             r#"
             (yinz-declare-pane)
             (define n 0)
@@ -3912,7 +3917,7 @@ fn repl_tick_reports_failure_and_preserves_output() {
     .unwrap();
     let (sender, receiver) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(sender));
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         "",
         &yinz_steel_builtins::asset_dir().join("repl.scm"),
         env,
@@ -4061,7 +4066,7 @@ pub(crate) mod describe_observation {
     #[derive(Clone, Default)]
     pub(crate) struct Probe(Option<Arc<dyn Fn(Event) + Send + Sync>>);
     impl Probe {
-        pub(in crate::steel) fn new(
+        pub(crate) fn new(
             path: &Path,
             client: crate::ClientId,
             generation: u64,
@@ -4075,7 +4080,7 @@ pub(crate) mod describe_observation {
                 }) as _
             }))
         }
-        pub(in crate::steel) fn describe(&self, configuration: &Value) {
+        pub(crate) fn describe(&self, configuration: &Value) {
             if let Some(hook) = &self.0 {
                 hook(Event::Describe(configuration.clone()));
             }
@@ -4088,7 +4093,11 @@ pub(crate) mod describe_observation {
     }
 }
 
-fn assert_sites(w: &crate::reply_verifier::Witness, env: &PluginEnv, actors: &[crate::ClientId]) {
+pub(super) fn assert_sites(
+    w: &crate::reply_verifier::Witness,
+    env: &PluginEnv,
+    actors: &[crate::ClientId],
+) {
     let report = w.snapshot();
     assert_eq!(report.checked.len(), actors.len(), "{report:?}");
     for (check, actor) in report.checked.iter().zip(actors) {
@@ -4345,7 +4354,7 @@ fn actor_call_host_entry_failure() {
 fn actor_call_stationary_cancellation() {
     let before = runtime_count();
     let cancel = Arc::new(AtomicBool::new(true));
-    assert!(SteelPlugin::new("", Path::new("test.scm"), env(), cancel).is_err());
+    assert!(PluginProcess::new("", Path::new("test.scm"), env(), cancel).is_err());
     let mut p = plugin(r#"(define (unload) (yinz-command "GetPluginIds"))"#);
     p.client_cancel.store(true, Ordering::Release);
     p.dispose_with_cleanup(true);
@@ -4379,8 +4388,15 @@ fn actor_call_repl_reply_budget() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn observe_frames(p: &SteelPlugin) -> impl Fn() -> [Vec<Value>; 2] + use<> {
-    RUNTIMES.with(|r| observe_runtime_frames(r.borrow_mut().get_mut(&p.generation()).unwrap()))
+fn observe_frames(p: &PluginProcess) -> impl Fn() -> [Vec<Value>; 2] + use<> {
+    RUNTIMES.with(|r| {
+        observe_runtime_frames(
+            r.borrow_mut()
+                .get_mut(&p.generation())
+                .unwrap()
+                .test_runtime(),
+        )
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4447,6 +4463,7 @@ fn v1_strict_entry_overflow_skips_repl_poll() {
     let environment = env();
     let client = environment.client_id;
     let mut env = Some(environment);
+    let mut runtime = Client::steel(runtime);
     let mut callback = Callback::new(&mut runtime, Some(&mut env), Arc::default(), client);
     let error = callback
         .evaluate("42", |g, e| g.acting(e).repl_poll())
@@ -4461,7 +4478,7 @@ fn v1_strict_entry_overflow_skips_repl_poll() {
         json!({"Eval":{"source":"42"}})
     );
     assert_eq!(read[0]["Finished"]["error_detail"], "Entry");
-    assert!(!callback.worker.failed());
+    assert!(!callback.worker.steel().unwrap().failed());
 }
 
 #[test]
@@ -4557,13 +4574,12 @@ fn v1_prepublication_cancellation_and_worker_failure() {
         assert!(matches!(phase, source_observation::Phase::Ready(_)));
         tripped.store(true, Ordering::Release);
     });
-    let error = SteelPlugin::new("(error \"entered\")", &path, env(), cancel)
+    let error = PluginProcess::new("(error \"entered\")", &path, env(), cancel)
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains(CANCELLED_BY_HOST));
-    let error = SteelPlugin::with_generation(
-        "(error \"task failed\")",
-        Path::new("test.scm"),
+    let error = PluginProcess::with_generation(
+        crate::steel::spec("(error \"task failed\")".into(), Path::new("test.scm")),
         env(),
         Arc::default(),
         next_generation().unwrap(),
@@ -4581,7 +4597,7 @@ fn v1_parent_generation_and_web_readiness() {
     let web = e.web.clone();
     let id = e.plugin_id;
     web.set_target(Some(id));
-    let mut p = SteelPlugin::new(
+    let mut p = PluginProcess::new(
         "(define (load cfg) (void))",
         Path::new("test.scm"),
         e,
@@ -4593,9 +4609,11 @@ fn v1_parent_generation_and_web_readiness() {
     let mut child = env();
     child.web = web.clone();
     child.workers = p.env().workers.clone();
-    let mut w = SteelPlugin::with_generation(
-        r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#,
-        Path::new("test.scm"),
+    let mut w = PluginProcess::with_generation(
+        crate::steel::spec(
+            r#"(yinz-register-workers (hash "task" (lambda (a b) #f)))"#.into(),
+            Path::new("test.scm"),
+        ),
         child,
         Arc::default(),
         next_generation().unwrap(),

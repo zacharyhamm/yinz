@@ -23,6 +23,7 @@ regex = { workspace = true, features = ["unicode-case", "unicode-gencat"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
 libc = { workspace = true }
+close_fds = "0.3.2"
 unicode-width = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }

@@ -111,11 +111,11 @@ fn scheme_installed_callback_dispatch_failures_advance_without_granting_or_steal
 
 #[test]
 fn scheme_installed_disposal_cancels_only_the_owning_instance_without_the_parent_token() {
-    use crate::{plugin_map::RunningPlugin, steel::SteelPlugin, test_env::test_env};
+    use crate::{plugin_map::RunningPlugin, plugin_process::PluginProcess, test_env::test_env};
     use std::sync::Arc;
 
     for disposal in ["shared steel", "direct steel"] {
-        let mut steel = SteelPlugin::new(
+        let mut steel = PluginProcess::new(
             "",
             Path::new("/tmp/disposal.scm"),
             test_env(),
@@ -474,7 +474,7 @@ const WEB_PERMISSIONS: &str = r#"
   (yinz-json-string (list requests answers (length (hash-keys->list %async-permissions)))))
 "#;
 
-type PermissionCalls = Arc<Mutex<Vec<(Option<yinz_steel::worker::Actor>, String, Value)>>>;
+type PermissionCalls = Arc<Mutex<Vec<(Option<yinz_plugin_protocol::v1::Actor>, String, Value)>>>;
 
 struct WebPermissions {
     state: State,

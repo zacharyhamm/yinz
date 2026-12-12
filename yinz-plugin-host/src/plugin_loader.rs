@@ -447,41 +447,43 @@ impl PluginLoader {
             } else {
                 self.client_cancel.clone()
             };
-            let mut steel =
-                match super::steel::SteelPlugin::new(&source, &path, plugin_env, client_cancel) {
-                    Ok(steel) => steel,
-                    Err(_) if self.script_client_disconnected() => {
-                        return self.clone_instance_for_other_clients();
-                    },
-                    Err(error) => return Err(error).with_context(err_context),
-                };
+            let mut process = match super::plugin_process::PluginProcess::start(
+                crate::steel::spec(source.clone(), &path),
+                plugin_env,
+                client_cancel,
+            ) {
+                Ok(process) => process,
+                Err(_) if self.script_client_disconnected() => {
+                    return self.clone_instance_for_other_clients();
+                },
+                Err(error) => return Err(error).with_context(err_context),
+            };
             #[cfg(test)]
-            steel
+            process
                 .probe
-                .record(crate::steel::describe_observation::Event::Initialized);
-            if let Err(error) = self.check_pane_declaration(&mut steel) {
-                steel.dispose_with_cleanup(false);
+                .record(crate::plugin_process::describe_observation::Event::Initialized);
+            if let Err(error) = self.check_pane_declaration(&mut process) {
+                process.dispose_with_cleanup(false);
                 return Err(error).with_context(err_context);
             }
             let workers_started = (|| -> Result<()> {
-                if steel.env().surface != Surface::Headless {
-                    steel.env().require_capability("render")?;
+                if process.env().surface != Surface::Headless {
+                    process.env().require_capability("render")?;
                 }
-                let names = steel.worker_names()?;
+                let names = process.worker_names()?;
                 if !names.is_empty() {
-                    steel.env().require_capability("workers")?;
+                    process.env().require_capability("workers")?;
                 }
                 let mut seen = std::collections::HashSet::new();
                 for name in names {
                     if !seen.insert(name.clone()) {
                         continue;
                     }
-                    if let Some(workers) = &steel.env().workers {
+                    if let Some(workers) = &process.env().workers {
                         workers.spawn(
                             name,
-                            &source,
-                            &path,
-                            self.worker_env(steel.env()),
+                            crate::steel::spec(source.clone(), &path),
+                            self.worker_env(process.env()),
                             guard.clone(),
                         )?;
                     }
@@ -489,7 +491,7 @@ impl PluginLoader {
                 Ok(())
             })();
             if let Err(error) = workers_started {
-                steel.dispose_with_cleanup(false);
+                process.dispose_with_cleanup(false);
                 if self.script_client_disconnected() {
                     return self.clone_instance_for_other_clients();
                 }
@@ -497,9 +499,9 @@ impl PluginLoader {
             }
             #[cfg(test)]
             {
-                registration = steel.probe.clone();
+                registration = process.probe.clone();
             }
-            RunningPlugin::new(steel, self.size.rows, self.size.cols)
+            RunningPlugin::new(process, self.size.rows, self.size.cols)
         };
         let plugin = Arc::new(Mutex::new(running));
         #[cfg(test)]
@@ -513,7 +515,9 @@ impl PluginLoader {
             if !load_is_current || self.script_client_disconnected() {
                 drop(plugin_map);
                 #[cfg(test)]
-                registration.record(crate::steel::describe_observation::Event::RegistrationSkipped);
+                registration.record(
+                    crate::plugin_process::describe_observation::Event::RegistrationSkipped,
+                );
                 let mut running = plugin.lock().unwrap();
                 running.mark_failed();
                 running.dispose();
@@ -609,7 +613,10 @@ impl PluginLoader {
     /// A load checks against the scan of the source it evaluates. Another client's instance,
     /// which read the entry again and found the same declaration there, checks against the
     /// plugin's.
-    fn check_pane_declaration(&self, steel: &mut super::steel::SteelPlugin) -> Result<()> {
+    fn check_pane_declaration(
+        &self,
+        process: &mut super::plugin_process::PluginProcess,
+    ) -> Result<()> {
         let scanned = self
             .prefetched_declaration
             .or_else(|| self.panes.lock().unwrap().scanned(self.plugin_id));
@@ -617,20 +624,18 @@ impl PluginLoader {
             return Ok(());
         };
         let evaluated =
-            steel.pane_declared(self.plugin_config.initial_userspace_configuration.inner())?;
+            process.pane_declared(self.plugin_config.initial_userspace_configuration.inner())?;
         #[cfg(test)]
-        steel
-            .probe
-            .record(crate::steel::describe_observation::Event::Comparing(
-                scanned, evaluated,
-            ));
+        process.probe.record(
+            crate::plugin_process::describe_observation::Event::Comparing(scanned, evaluated),
+        );
         if evaluated != scanned {
             bail!("{}", pane_declaration_mismatch(scanned, evaluated));
         }
         #[cfg(test)]
-        steel
+        process
             .probe
-            .record(crate::steel::describe_observation::Event::Matched);
+            .record(crate::plugin_process::describe_observation::Event::Matched);
         Ok(())
     }
 
@@ -644,6 +649,14 @@ impl PluginLoader {
                     .is_some_and(|current| {
                         current.generation().is_some() && current != self.client_id
                     }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn role_envs(&self) -> [PluginEnv; 2] {
+        let mut parent = self.create_plugin_env();
+        parent.resolved_source_path = Some(parent.plugin_config.path.clone());
+        let worker = self.worker_env(&parent);
+        [parent, worker]
     }
 
     fn worker_env(&self, parent: &PluginEnv) -> PluginEnv {

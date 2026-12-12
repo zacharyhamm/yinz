@@ -11,6 +11,8 @@ use yinz_types::style::default_palette;
 pub use yinz_bus::background_jobs;
 pub(crate) use yinz_bus::global_async_runtime;
 pub(crate) use yinz_plugin_host as plugins;
+#[doc(hidden)]
+pub use yinz_plugin_host::dispatch_steel_worker;
 pub use yinz_plugin_host::inspect_agent_provider;
 #[doc(hidden)]
 pub use yinz_plugin_host::run_compilation_worker;

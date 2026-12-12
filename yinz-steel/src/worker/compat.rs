@@ -206,10 +206,9 @@ pub(super) fn terminal(
     Ok(f)
 }
 
-pub(super) fn finished(f: v::Finished, kind: ResultKind) -> Result<Finished> {
-    let output = Field::Plain(f.output.into_text(crate::MAX_RENDER_BYTES)?);
-    let raw = f.diagnostics.into_text(crate::MAX_OUTPUT_BYTES)?;
-    let logs = match f.edit {
+pub(super) fn diagnostics(port: v::Port, edit: Option<v::Edit>) -> Result<Logs> {
+    let raw = port.into_text(crate::MAX_OUTPUT_BYTES)?;
+    Ok(match edit {
         None => Logs::Plain(raw),
         Some(edit) => Logs::Web(WebLogs {
             raw,
@@ -220,7 +219,12 @@ pub(super) fn finished(f: v::Finished, kind: ResultKind) -> Result<Finished> {
                 v::Suffix::Replace(s) => Suffix::Replace(s),
             },
         }),
-    };
+    })
+}
+
+pub(super) fn finished(f: v::Finished, kind: ResultKind) -> Result<Finished> {
+    let output = Field::Plain(f.output.into_text(crate::MAX_RENDER_BYTES)?);
+    let logs = diagnostics(f.diagnostics, f.edit)?;
     let state = LifecycleResult {
         render_requested: f.render_requested,
         loaded: f.loaded,

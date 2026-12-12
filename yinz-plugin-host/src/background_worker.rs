@@ -1,10 +1,9 @@
 //! Named guest workers: one persistent worker process and OS thread per worker.
-use crate::{plugin_map::PluginEnv, steel::next_generation, ClientId};
+use crate::{plugin_map::PluginEnv, plugin_process::next_generation, ClientId};
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Sender};
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -57,6 +56,8 @@ pub(super) fn post_job(
 }
 
 pub(crate) enum Message {
+    #[cfg(test)]
+    Probe(Box<dyn FnOnce() + Send>),
     Job(ClientId, String, String, PostReservation),
     Event(ClientId, Event, Option<yinz_bus::thread_bus::PluginReplyId>),
     Permission(super::permissions::Completion),
@@ -127,19 +128,17 @@ impl Workers {
     pub fn spawn(
         &self,
         name: String,
-        source: &str,
-        path: &Path,
+        spec: crate::plugin_process::RunnerSpec,
         env: PluginEnv,
         source_guard: Option<Arc<std::fs::File>>,
     ) -> Result<()> {
         #[cfg(test)]
-        tests::observe(path, tests::Step::Spawn);
+        tests::observe(&spec.path, tests::Step::Spawn);
         let generation = next_generation()?;
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        let source = source.to_owned();
-        let path = path.to_owned();
+
         let worker_name = name.clone();
         let identity = env.log_identity();
         #[cfg(test)]
@@ -157,7 +156,7 @@ impl Workers {
             bail!("worker {name:?} already running")
         };
         #[cfg(test)]
-        tests::check_spawn(&path, &name)?;
+        tests::check_spawn(&spec.path, &name)?;
         let thread = thread::Builder::new()
             .name(format!("plugin-worker-{generation}"))
             .spawn(move || {
@@ -165,10 +164,9 @@ impl Workers {
                 let _scope =
                     crate::reply_verifier::enter(producer, format!("worker:{worker_name}"));
                 let run = || -> Result<()> {
-                    crate::steel::workers::run(
+                    crate::plugin_process::workers::run(
                         &worker_name,
-                        &source,
-                        &path,
+                        spec,
                         env,
                         worker_cancel,
                         generation,

@@ -3,7 +3,11 @@
 Yinz plugins are Scheme modules executed by `yinz-steel`. The user guides are
 `docs/PLUGINS.md`, `docs/PLUGIN_SDK.md`, and `docs/PLUGIN_TESTING.md`.
 
-This directory adapts the interpreter to the plugin host. The engine and guest SDK
+This directory builds the Steel `RunnerSpec` and owns Scheme source preparation,
+discovery, the reserved REPL pipe, authoring and provider inspection. The host
+still selects only Steel. See [plugin_process](../plugin_process/mod.rs) for
+process lifetime, actor scopes and delivery and [the worker loop](../plugin_process/workers.rs)
+for named jobs. The engine and guest SDK
 live in `yinz-steel/src`; builtin source assets live in
 `yinz-steel-builtins/assets/plugins`.
 
@@ -32,7 +36,9 @@ replaced through guest configuration.
 ## Process and source confinement
 
 Live plugins and named workers run in separate supervised processes, using
-`yinz_steel::worker::WorkerRuntime`. Do not replace this with the in-process
+`yinz_steel::runner_client::Client` with a Steel worker in each. Only the retained
+verified executable may offer native compatibility in production. A path or an
+explicit worker override uses public v1. Do not replace this with the in-process
 `Runtime`: native parsing, macro expansion, or allocation can outlive a bytecode
 interrupt. The process boundary provides memory limits, deadlines, interruption,
 and reaping. A failed or interrupted worker cannot be reused. Replies, source
@@ -67,7 +73,7 @@ it, and never calls `load`.
 ## Lifetime and delivery
 
 An instance belongs to one executor thread. `RUNTIMES` is thread-local and keyed
-by generation; `SteelPlugin::with_runtime` rejects execution on another thread.
+by generation; `PluginProcess::with_runtime` rejects execution on another thread.
 
 A generation identifies one incarnation, including its workers. Replies, ticks,
 data watches, pane output, and queued jobs must keep that identity so stale work
@@ -76,15 +82,29 @@ ownership across map rekeys. Retiring one instance must release only its own pip
 registrations.
 
 The reply mailbox exists before initialization and survives until final disposal.
-The owning executor claims replies after subscription and permission checks.
+The bus records each tagged reply before sending its notification. The owning
+executor claims it once. Live parent delivery checks generation and client
+eligibility (owner or shared) and claims while collecting the batch, before the
+subscription filter and later availability, attachment and permission checks.
+Permission results bypass the subscription filter. Cached replay first checks
+that the instance is still mapped and available, routes workers separately,
+then checks the parent client and generation and claims before filtering.
+A worker claims on its own thread after disposal and cancellation checks, before
+checking attachments for modifiers and permission results and before checking
+event permissions. It has no parent subscription gate. A filtered claim stays
+consumed. Untagged events have no claim. If cleanup already took a reply the
+ordinary delivery skips it.
 Cleanup stops ordinary delivery, drains unclaimed replies in routing order, and
 preserves each acting client. Failed initialization and final disposal remove the
 mailbox.
 
 Reload calls `BeforeClose`, runs the optional `unload` hook once, clears old
-registrations, and then loads the replacement. An in-flight call gets the unload
+registrations, and then loads the replacement. An in-flight call gets the bridge's three-second
 grace before interruption. Failed or interrupted instances skip guest cleanup.
-Cleanup has a bounded deadline, and shutdown keeps background jobs available
+Guest cleanup has a separate two-second deadline. After unload, poll status,
+deliver pending replies under their original actors and restore the unload
+actor for cancel when finished. Interrupt on expiry.
+Shutdown keeps background jobs available
 until plugins finish so cleanup can await command results. No hook is guaranteed
 after a crash or after the session shutdown deadline.
 
@@ -96,7 +116,10 @@ replacement. Worker replies and timers carry the worker's generation.
 A plugin's pane follows its declaration. The prepare step scans the entry source
 and records the result in the pane ledger (`plugin_panes.rs`) before the executor
 job is queued, so `AddPlugin` precedes anything `load` sends. After evaluation,
-`SteelPlugin::pane_declared` must agree with the scan or the load fails.
+`PluginProcess::pane_declared` must agree with a readable scan or the load fails.
+Require render for a pane, then validate all worker names before spawning any.
+Named workers consume the cached public binding or continue native initialization
+only after the module drains and the source guard is released.
 `plugin_panes.rs` is the only host owner of `ScreenInstruction::AddPlugin`;
 `cargo x lint` enforces it. A headless plugin has no pane record and never renders.
 
@@ -134,6 +157,10 @@ build the production worker binary first. Do not rebuild it while session tests
 are running. Direct host tests must set `YINZ_COMPILATION_WORKER` to this
 worktree's freshly built binary and use sandbox escalation when they create
 sockets or the host cache.
+
+`cargo x test` also retains the independent v1 runner for host tests under
+`YINZ_TEST_V1_RUNNER`. The moved host tests live in
+[plugin_process/unit](../plugin_process/unit/host.rs).
 
 Engine tests cover the SDK and confined worker transport. Host tests cover real
 permission dispatch, generations, cancellation, workers, and plugin-thread

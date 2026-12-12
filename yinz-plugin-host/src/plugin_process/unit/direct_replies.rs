@@ -192,12 +192,13 @@ struct Bus {
 }
 
 impl Bus {
-    fn plugin(source: &str) -> (SteelPlugin, Self) {
+    fn plugin(source: &str) -> (PluginProcess, Self) {
         let mut env = env();
         env.client_id = CALLER;
         let (tx, rx) = channels::unbounded();
         env.senders.to_plugin = Some(SenderWithContext::new(tx));
-        let plugin = SteelPlugin::new(source, Path::new("test.scm"), env, Arc::default()).unwrap();
+        let plugin =
+            PluginProcess::new(source, Path::new("test.scm"), env, Arc::default()).unwrap();
         let site = Site::new(plugin.env());
         let generation = plugin.generation();
         assert_eq!(site.generation, Some(generation));
@@ -290,7 +291,7 @@ impl Bus {
         assert_eq!(token.claim(), Some((actor, event)));
     }
 
-    fn loaded(source: &str) -> (SteelPlugin, Self) {
+    fn loaded(source: &str) -> (PluginProcess, Self) {
         let (mut plugin, bus) = Self::plugin(source);
         plugin.load(&BTreeMap::new(), false).unwrap();
         bus.tick(CALLER);
@@ -375,7 +376,7 @@ fn cli_repl_both_faults() {
         env.client_id = CALLER;
         let (tx, rx) = channels::unbounded();
         env.senders.to_server = Some(SenderWithContext::new(tx));
-        let mut plugin = SteelPlugin::new(
+        let mut plugin = PluginProcess::new(
             "",
             &yinz_steel_builtins::asset_dir().join("repl.scm"),
             env,
@@ -478,7 +479,7 @@ fn message(name: &str) -> Event {
     Event::CustomMessage(name.into(), String::new())
 }
 
-fn queue_requests(plugin: &mut SteelPlugin, bus: &Bus, w: &v::Witness) -> (Key, Key) {
+fn queue_requests(plugin: &mut PluginProcess, bus: &Bus, w: &v::Witness) -> (Key, Key) {
     assert!(plugin.worker_names().unwrap().is_empty());
     w.watch(&[RequestPluginPermissions, GetPluginIds, PostMessageToPlugin]);
     plugin.env_mut().client_id = A;

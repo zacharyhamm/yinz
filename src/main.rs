@@ -182,9 +182,8 @@ fn main() {
         }
         return;
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(yinz_steel::worker::ARG))
-    {
-        if let Err(error) = yinz_steel::worker::run_worker() {
+    if let Some(result) = yinz_server::dispatch_steel_worker() {
+        if let Err(error) = result {
             eprintln!("{error:#}");
             std::process::exit(1);
         }

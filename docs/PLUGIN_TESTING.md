@@ -575,12 +575,25 @@ The implementation smoke used a temporary driver outside the repository; normal
 automated tests do not require a browser installation. This is recorded browser
 evidence, distinct from the TCP assertions.
 
+### Host process checks
+
+`cargo x test` builds and retains the independent protocol peer for
+`yinz-plugin-host` selections. The host supplies its path in `YINZ_TEST_V1_RUNNER`.
+The peer exercises a public command and opaque payload through the same
+supervisor, host command dispatcher and delivery scopes as Steel.
+
+```sh
+cargo x test -p yinz-plugin-host -E 'test(=plugin_process::peer::ordinary_host_lifecycle)' --no-tests fail
+cargo x test -p yinz-plugin-host -E 'test(=background_worker::tests::ordinary_named_worker_binding)' --no-tests fail
+cargo x test -p yinz-plugin-host -E 'test(=plugin_process::peer::interrupt_during_host_reply)' --no-tests fail
+```
+
 ### Startup measurements
 
-Fixture: `steel::tests::web_sdk_startup_phase_timings`, run alone with
+Run `plugin_process::tests::web_sdk_startup_phase_timings` alone with
 `cargo x test -p yinz-plugin-host -E 'test(web_sdk_startup_phase_timings)' --no-capture -j 1`.
 Every batch loads/renders the identical minimal declared-pane plugin through
-SteelPlugin: two warmups, then ten fresh worker processes. It asserts successful
+the Steel adapter with two warmups, then ten fresh worker processes. It asserts successful
 render content and complete existing phase records; no wall-time threshold is an
 automated assertion. All binaries/artifacts came from this worktree's real
 `target/`, Cargo dev/test profiles (unoptimized, debuginfo), on Linux x86_64,

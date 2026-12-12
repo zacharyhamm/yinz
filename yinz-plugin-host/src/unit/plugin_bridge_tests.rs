@@ -11372,7 +11372,7 @@ fn typed_deferred_load_publishes_only_after_successful_delivery() {
 #[test]
 fn typed_worker_ops_name_limits() {
     use crate::background_worker::tests::Observations;
-    use crate::steel::SteelPlugin;
+    use crate::plugin_process::PluginProcess;
     let names = (0..16)
         .map(|i| match i {
             0 => "a".into(),
@@ -11398,7 +11398,7 @@ fn typed_worker_ops_name_limits() {
     let valid = source(&names);
     std::fs::write(&path, &valid).unwrap();
     env.plugin_config.path = path.clone();
-    let mut steel = SteelPlugin::new(&valid, &path, env, Default::default()).unwrap();
+    let mut steel = PluginProcess::new(&valid, &path, env, Default::default()).unwrap();
     assert_eq!(steel.worker_names().unwrap(), names);
     drop(steel);
 
@@ -11448,7 +11448,7 @@ fn typed_worker_ops_name_limits() {
         test.bridge
             .plugin_executor
             .execute_for_plugin(id, move |_, _, _| {
-                tx.send(crate::steel::runtime_count()).unwrap()
+                tx.send(crate::plugin_process::runtime_count()).unwrap()
             });
         assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), 0);
     }
@@ -11467,11 +11467,11 @@ fn typed_worker_ops_name_limits() {
 #[test]
 fn describe_shape_precedes_roster_limits() {
     use crate::background_worker::tests::Observations;
-    use crate::steel::describe_observation::{observe, Event as Report};
+    use crate::plugin_process::describe_observation::{observe, Event as Report};
     let _owner = rv::direct().expect("direct owner");
     let dir = tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("roster.scm");
-    let before = crate::steel::runtime_count();
+    let before = crate::plugin_process::runtime_count();
     for (body, valid) in [
         (r#"'("z" "é" "a" "é" "z")"#, true),
         (r#"(list "" #f)"#, false),
@@ -11497,7 +11497,8 @@ fn describe_shape_precedes_roster_limits() {
             }
         });
         let mut plugin =
-            crate::steel::SteelPlugin::new(&source, &path, env, Default::default()).unwrap();
+            crate::plugin_process::PluginProcess::new(&source, &path, env, Default::default())
+                .unwrap();
         let generation = plugin.generation();
         let result = plugin.worker_names();
         if valid {
@@ -11518,7 +11519,7 @@ fn describe_shape_precedes_roster_limits() {
             received.try_iter().collect::<Vec<_>>(),
             [(client, generation, true, Report::Names)]
         );
-        assert_eq!(crate::steel::runtime_count(), before);
+        assert_eq!(crate::plugin_process::runtime_count(), before);
         spawns.no_more();
     }
 }
@@ -11956,4 +11957,309 @@ fn v1_web_capability_publication_delivery_and_pending() {
         .lock()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn live_cached_claim_order() {
+    for cached in [false, true] {
+        let mut test = TestBridge::new();
+        test.witness().watch(&[Cmd::GetPluginIds]);
+        let id = PluginId::new(1);
+        let client = ClientId::new(1);
+        let context=test.context(1,1,r#"
+        (define (load config) (yinz-command (hash "Subscribe" (list "InputReceived" "CustomMessage"))))
+        (define (update event)
+          (unless (hash-contains? event "CustomMessage") (error "filtered event reached guest"))
+          (yinz-command "GetPluginIds") #f)"#);
+        test.load(context).unwrap();
+        let plugin = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(id, Some(client))
+            .unwrap();
+        let generation = plugin.lock().unwrap().generation().unwrap();
+        let (shutdown, _) = tokio::sync::mpsc::channel(1);
+        if cached {
+            test.bridge
+                .cached_events_for_pending_plugins
+                .insert(id, vec![]);
+        }
+        let mut ids = vec![];
+        let events = [
+            Event::Timer(yinz_types::units::FractionalSeconds::new(1.)),
+            Event::InputReceived,
+            Event::CustomMessage("ok".into(), "".into()),
+        ]
+        .into_iter()
+        .map(|event| {
+            let reply = crate::test_env::queued(generation, client, event.clone());
+            ids.push(reply);
+            (client, event, Some(reply))
+        })
+        .collect();
+        let pending = crate::test_env::queued(generation, client, Event::InputReceived);
+        test.bridge
+            .plugin_replies(id, generation, events, shutdown.clone())
+            .unwrap();
+        if cached {
+            test.bridge
+                .apply_cached_events(vec![id], false, shutdown)
+                .unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        test.bridge
+            .plugin_executor
+            .execute_for_plugin(id, move |_, _, _| {
+                tx.send(ids.into_iter().all(|i| i.claim().is_none()) && pending.claim().is_some())
+                    .unwrap();
+            });
+        assert!(rx.recv_timeout(rv::default_timeout()).unwrap());
+        assert!(!plugin.lock().unwrap().is_unavailable());
+        let report = test.owner().snapshot();
+        assert_eq!(
+            report
+                .checked
+                .iter()
+                .filter(|c| c.origin.command == Cmd::GetPluginIds)
+                .count(),
+            1,
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn foreign_drop_disposes_only_retired_generation() {
+    use crate::{
+        plugin_process::{generations, PluginProcess},
+        test_env::{notification, queued, test_env},
+    };
+    let test = TestBridge::new();
+    let id = PluginId::new(1);
+    let client = ClientId::new(1);
+    let executor = &test.bridge.plugin_executor;
+    executor.register_plugin(id);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(executor.execute_for_plugin_tagged(
+        id,
+        "two generations",
+        false,
+        move |senders, _, _| {
+            let baseline = generations();
+            let make = |source| {
+                let mut env = test_env();
+                env.senders = senders.clone();
+                let mut p = PluginProcess::new(
+                    source,
+                    std::path::Path::new("instance.scm"),
+                    env,
+                    Arc::default(),
+                )
+                .unwrap();
+                p.load(&Default::default(), true).unwrap();
+                p
+            };
+            let old = make(r#"(define (render r c) "old")"#);
+            let new = make(r#"(define (render r c) "survivor")"#);
+            let mut both = baseline.clone();
+            assert!(both.insert(old.generation()));
+            assert!(both.insert(new.generation()));
+            assert_eq!(generations(), both);
+            for g in [old.generation(), new.generation()] {
+                assert!(queued(g, client, Event::InputReceived).claim().is_some());
+            }
+            tx.send((std::thread::current().id(), baseline, both, old, new))
+                .unwrap();
+        }
+    ));
+    let (owner, baseline, both, old, mut survivor) =
+        rx.recv_timeout(rv::default_timeout()).unwrap();
+    assert_ne!(owner, std::thread::current().id());
+    let retired = old.generation();
+    let live = survivor.generation();
+    drop(old);
+    let messages = test.receiver::<PluginInstruction>();
+    let deadline = Instant::now() + rv::default_timeout();
+    let (plugin, generation) = loop {
+        if let PluginInstruction::PluginDispose(plugin, generation) = messages
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .0
+        {
+            break (plugin, generation);
+        }
+    };
+    assert_eq!((plugin, generation), (id, retired));
+    assert!(
+        matches!(notification(retired,client,Event::InputReceived),PluginInstruction::PluginEvent(_,_,g,_) if g==retired)
+    );
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(
+        executor.execute_for_plugin_tagged(id, "before dispose", false, move |_, _, _| {
+            assert_eq!(owner, std::thread::current().id());
+            assert_eq!(generations(), both);
+            tx.send(()).unwrap();
+        })
+    );
+    rx.recv_timeout(rv::default_timeout()).unwrap();
+    test.bridge.plugin_dispose(plugin, generation);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(
+        executor.execute_for_plugin_tagged(id, "after dispose", false, move |_, _, _| {
+            let mut expected = baseline.clone();
+            expected.insert(live);
+            assert_eq!(generations(), expected);
+            assert!(queued(live, client, Event::InputReceived).claim().is_some());
+            assert_eq!(survivor.render(5, 40).unwrap(), b"survivor");
+            survivor.dispose_with_cleanup(true);
+            drop(survivor);
+            assert_eq!(generations(), baseline);
+            tx.send(std::thread::current().id()).unwrap();
+        })
+    );
+    assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), owner);
+    assert!(!messages
+        .try_iter()
+        .any(|(i, _)| matches!(i, PluginInstruction::PluginDispose(..))));
+    executor.unregister_plugin(id);
+}
+
+pub(super) struct WatchdogGate {
+    pub armed: tokio::sync::oneshot::Sender<Duration>,
+    pub start: tokio::sync::oneshot::Receiver<()>,
+    pub expired: tokio::sync::oneshot::Sender<()>,
+}
+static WATCHDOGS: std::sync::LazyLock<Mutex<HashMap<usize, WatchdogGate>>> =
+    std::sync::LazyLock::new(Default::default);
+pub(super) fn watchdog(cancel: &Arc<AtomicBool>) -> Option<WatchdogGate> {
+    WATCHDOGS
+        .lock()
+        .unwrap()
+        .remove(&(Arc::as_ptr(cancel) as usize))
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn active_unload_watchdog_retires_call() {
+    use crate::plugin_process::{
+        describe_observation::{self, Event as Phase},
+        peer::{removed, Gate, Trace},
+    };
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let client = ClientId::new(1);
+    let context=test.context(1,1,r#"
+        (yinz-declare-pane)
+        (define (load config) (yinz-command (hash "Subscribe" (list "BeforeClose" "InputReceived"))))
+        (define (update event) (yinz-command "GetPluginIds") #f)
+        (define (unload) (yinz-command "GetPluginIds"))"#);
+    let cancel = context.cancel.clone();
+    let path = context.plugin_config.path.canonicalize().unwrap();
+    let trace = Trace::default();
+    let gate = Gate::new(&trace, &path);
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    let (done, disposed) = crossbeam::channel::bounded(1);
+    let _hook = describe_observation::observe(&path, move |_, g, _, event| match event {
+        Phase::Interrupted => {
+            let _ = tx.try_send(g);
+        },
+        Phase::Disposed => {
+            removed(g);
+            done.send((g, std::thread::current().id())).unwrap();
+        },
+        _ => {},
+    });
+    test.load(context).unwrap();
+    let (running, subscriptions) = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin_and_subscriptions(id, client)
+        .unwrap();
+    assert!(subscriptions
+        .lock()
+        .unwrap()
+        .contains(&EventType::BeforeClose));
+    let (generation, tripped) = {
+        let plugin = running.lock().unwrap();
+        assert!(Arc::ptr_eq(&cancel, &plugin.env().cancel));
+        (
+            plugin.generation().unwrap(),
+            plugin.env().cancel_tripped.clone(),
+        )
+    };
+    assert!(!test
+        .bridge
+        .loading_plugins
+        .iter()
+        .any(|(pid, _)| *pid == id));
+    let (armed, ready) = tokio::sync::oneshot::channel();
+    let (go, start) = tokio::sync::oneshot::channel();
+    let (expired, fired) = tokio::sync::oneshot::channel();
+    assert!(WATCHDOGS
+        .lock()
+        .unwrap()
+        .insert(
+            Arc::as_ptr(&cancel) as usize,
+            WatchdogGate {
+                armed,
+                start,
+                expired
+            }
+        )
+        .is_none());
+    gate.enable();
+    let (tx, failed) = crossbeam::channel::bounded(1);
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
+        id,
+        "active update",
+        false,
+        move |_, _, _| {
+            let result = running.lock().unwrap().update(&Event::InputReceived);
+            tx.send((result.is_err(), std::thread::current().id()))
+                .unwrap();
+        }
+    ));
+    gate.wait();
+    test.bridge.unload_plugin(id).unwrap();
+    assert!(!test.bridge.plugin_map.lock().unwrap().contains(id, client));
+    let rt = yinz_bus::global_async_runtime::get_tokio_runtime();
+    let grace = rt.block_on(async {
+        tokio::time::timeout(rv::default_timeout(), ready)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(grace, Duration::from_secs(3));
+    assert!(!cancel.load(Ordering::Acquire));
+    assert!(!tripped.load(Ordering::Acquire));
+    go.send(()).unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(rv::default_timeout(), fired)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), generation);
+    assert!(tripped.load(Ordering::Acquire));
+    gate.reaped();
+    drop(gate);
+    let (error, owner) = failed.recv_timeout(rv::default_timeout()).unwrap();
+    assert!(error);
+    assert_eq!(
+        disposed.recv_timeout(rv::default_timeout()).unwrap(),
+        (generation, owner)
+    );
+    test.owner()
+        .wait(|r| r.marked(owner, "plugin unregistered"));
+    assert!(!test.bridge.plugin_executor.registered(id));
+    trace.check(
+        generation,
+        &["Describe", "DescribeNames", "Load", "Update"],
+        3,
+    );
 }

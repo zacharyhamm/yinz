@@ -26,8 +26,7 @@ pub fn run_compilation_worker() {
         yinz_plugin_authoring::limits::check_source(&request.path, &request.source)?;
         let response: Response = match request.operation {
             Operation::Check(mode) => {
-                yinz_steel::worker::confine_process()
-                    .context("limit Scheme authoring resources")?;
+                crate::steel::confine_process().context("limit Scheme authoring resources")?;
                 Ok(Output::Analysis(crate::steel::authoring::check(
                     &request.path,
                     &request.source,
@@ -36,8 +35,7 @@ pub fn run_compilation_worker() {
                 )))
             },
             Operation::Analyze => {
-                yinz_steel::worker::confine_process()
-                    .context("limit Scheme authoring resources")?;
+                crate::steel::confine_process().context("limit Scheme authoring resources")?;
                 Ok(Output::Analysis(crate::steel::authoring::check(
                     &request.path,
                     &request.source,
@@ -46,7 +44,7 @@ pub fn run_compilation_worker() {
                 )))
             },
             Operation::AgentProvider => {
-                let result = yinz_steel::worker::confine_process()
+                let result = crate::steel::confine_process()
                     .context("limit Scheme provider inspection resources")
                     .and_then(|()| {
                         crate::steel::agent_provider::inspect(&request.path, &request.source)

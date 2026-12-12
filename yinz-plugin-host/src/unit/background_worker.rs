@@ -1,7 +1,7 @@
 use super::*;
 use crate::reply_verifier as rv;
 use crate::{update_quiescence::PauseGate, PluginInstruction};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use yinz_bus::screen::ScreenInstruction;
 use yinz_runtime::channels::{self, SenderWithContext};
@@ -138,8 +138,11 @@ pub(crate) struct Task {
 
 impl Task {
     pub(crate) fn new() -> Self {
+        Self::with_parent(0)
+    }
+    fn with_parent(generation: u64) -> Self {
         let owner = rv::Owner::new();
-        let workers = Arc::new(Workers::new(0));
+        let workers = Arc::new(Workers::new(generation));
         let registry = workers.clone();
         let (release, wait) = crossbeam::channel::bounded(1);
         owner.life.handle(
@@ -160,6 +163,7 @@ impl Task {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Step {
     Spawn,
+    Capture(bool, String, String),
     Bind,
     Bound(bool),
     Job(String),
@@ -272,6 +276,7 @@ static INSTALL: LazyLock<()> = LazyLock::new(|| {
 
 type Inbox<T> = channels::Receiver<(T, yinz_types::diagnostics::ErrorContext)>;
 pub(crate) struct Live {
+    _trace: Option<crate::plugin_process::source_observation::Observation>,
     // Disconnect outstanding entry gates and resume pauses before collecting joins.
     observations: Observations,
     pub(crate) task: Task,
@@ -304,18 +309,39 @@ impl Live {
     }
 
     pub(crate) fn with_transport(source: &str, native: bool) -> Self {
+        Self::start(source, native, None)
+    }
+    fn start(
+        source: &str,
+        native: bool,
+        trace: Option<&crate::plugin_process::peer::Trace>,
+    ) -> Self {
         LazyLock::force(&INSTALL);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("worker.scm");
         std::fs::write(&path, source).unwrap();
-        let task = Task::new();
+        let task = Task::with_parent(if trace.is_some() {
+            next_generation().unwrap()
+        } else {
+            0
+        });
+        let _trace = trace.map(|t| t.observe(&path));
+        let spec = if trace.is_some() {
+            crate::plugin_process::peer::spec(&path, "host-worker")
+        } else {
+            crate::steel::spec(source.into(), &path)
+        };
         let observations = Observations::new(&path);
         let mut env = crate::test_env::test_env();
         env.owned_steel = native;
         env.plugin_config.path = path.with_file_name("configured.scm");
         env.resolved_source_path = Some(path.clone());
         let identity = env.log_identity();
-        let tag = format!("{identity} [steel:{}]", env.plugin_config.path.display());
+        let tag = format!(
+            "{identity} [{}:{}]",
+            if trace.is_some() { "fixture" } else { "steel" },
+            env.plugin_config.path.display()
+        );
         let (tx, instructions) = channels::unbounded();
         env.senders.to_plugin = Some(SenderWithContext::new(tx));
         let (tx, screen) = channels::unbounded();
@@ -329,6 +355,8 @@ impl Live {
         env.owner_client_id = actor;
         env.workers = Some(task.workers.clone());
         let mut parent = crate::test_env::test_env();
+        parent.instance_id = env.instance_id;
+        parent.permissions = env.permissions.clone();
         parent.client_id = actor;
         parent.owner_client_id = actor;
         parent.workers = env.workers.clone();
@@ -337,9 +365,7 @@ impl Live {
         task.owner.witness.watch(&[CommandType::GetPluginIds]);
         {
             let _scope = task.owner.scope();
-            task.workers
-                .spawn("task".into(), source, &path, env, None)
-                .unwrap();
+            task.workers.spawn("task".into(), spec, env, None).unwrap();
         }
         observations.spawned();
         let generation = task.workers.generations().unwrap()[0];
@@ -348,6 +374,7 @@ impl Live {
             .clone();
         Self {
             observations,
+            _trace,
             task,
             _dir: dir,
             identity,
@@ -794,7 +821,12 @@ fn v1_partial_spawn_and_stop_join_all() {
         let mut env = crate::test_env::test_env();
         env.workers = Some(task.workers.clone());
         let _scope = task.owner.scope();
-        task.workers.spawn("task".into(), source, &path, env, None)
+        task.workers.spawn(
+            "task".into(),
+            crate::steel::spec(source.into(), &path),
+            env,
+            None,
+        )
     };
     spawn().unwrap();
     obs.spawned();
@@ -812,4 +844,110 @@ fn v1_partial_spawn_and_stop_join_all() {
     drop(task);
     let report = witness.snapshot();
     assert_eq!(report.joined(report.id("worker:task")), Some(true));
+}
+
+#[test]
+fn worker_claim_order() {
+    let mut worker = Live::new(
+        r#"
+    (yinz-register-workers (hash "task" (lambda (name payload) #f)))
+    (yinz-register-worker-events (lambda (event)
+      (unless (hash-contains? event "CustomMessage") (error "filtered event reached worker"))
+      (yinz-log "entered") #f))"#,
+    );
+    worker.bind();
+    let mut ids = vec![];
+    for (client, event) in [
+        (
+            ClientId::for_attachment(2, AttachmentGeneration([3; 16])),
+            Event::PermissionRequestResult(PermissionStatus::Granted),
+        ),
+        (worker.actor, Event::InputReceived),
+        (worker.actor, Event::CustomMessage("ok".into(), "".into())),
+    ] {
+        let reply = crate::test_env::queued(worker.generation, client, event.clone());
+        ids.push(reply);
+        worker.send(Message::Event(client, event, Some(reply)));
+    }
+    let pending = crate::test_env::queued(worker.generation, worker.actor, Event::InputReceived);
+    let (tx, rx) = mpsc::channel();
+    worker.send(Message::Probe(Box::new(move || {
+        tx.send(ids.into_iter().all(|i| i.claim().is_none()) && pending.claim().is_some())
+            .unwrap();
+    })));
+    assert!(rx.recv_timeout(rv::default_timeout()).unwrap());
+    worker.turn(false, 0, 0);
+    worker.turn(false, 0, 0);
+    assert_eq!(worker.lines(), ["entered"]);
+    worker.finish(true);
+}
+
+#[test]
+fn ordinary_named_worker_binding() {
+    let trace = crate::plugin_process::peer::Trace::default();
+    let mut w = Live::start("", false, Some(&trace));
+    let g = w.generation;
+    let parent = w.task.workers.parent_generation;
+    assert_ne!(g, 0);
+    assert_ne!(parent, 0);
+    assert_ne!(parent, g);
+    assert!(w.task.workers.contains(g));
+    assert_eq!(w.task.workers.workers.lock().unwrap()["task"].generation, g);
+    w.observations
+        .next(Step::Capture(true, "eval-out".into(), "eval-log".into()));
+    let release = w.hold(Step::Bind);
+    let module = format!(
+        "{} [fixture:{}] eval-out",
+        w.identity,
+        w.observations.path.display()
+    );
+    let expected = [
+        module,
+        format!("{} eval-log", w.tag),
+        format!("{} bind-out", w.tag),
+        format!("{} bind-log", w.tag),
+    ];
+
+    let records = |worker: &Live| {
+        worker
+            .records()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(records(&w), expected[..2]);
+    trace.check(g, &[], 0);
+    release.send(()).unwrap();
+    w.observations
+        .next(Step::Capture(false, "bind-out".into(), "bind-log".into()));
+    w.bound(true);
+    assert_eq!(records(&w), expected);
+    w.post("A");
+    w.turn(true, 1, A_BYTES);
+    trace.check(g, &[], 0);
+    w.send(Message::Tick);
+    let release = w.hold(Step::Job("A".into()));
+    trace.check(g, &["Tick"], 1);
+    w.charge(A_BYTES);
+    release.send(()).unwrap();
+    w.turn(true, 0, A_BYTES);
+    trace.check(g, &["Tick", "Message"], 2);
+    w.send(Message::Tick);
+    w.idle();
+    w.observations.no_more();
+    let registry = w.task.workers.clone();
+    let instance = w.parent.instance_id;
+    let actor = w.actor;
+    let report = w.finish(true);
+    let id = report.id("worker:task");
+    assert!(report.events.iter().any(|e|matches!(e,rv::Event::Runtime(t,site) if *t==id && site.generation==Some(g) && site.parent==Some(parent) && site.instance==instance && site.actor==actor)));
+    assert!(!report.has("worker failure logged"));
+    assert!(report.marked(id, "runtime removed"));
+    assert!(report.marked(id, "worker returned"));
+    assert!(!registry.contains(g));
+    assert!(registry.generations().unwrap().is_empty());
+    assert!(
+        matches!(crate::test_env::notification(g,actor,Event::InputReceived),PluginInstruction::PluginEvent(_,_,generation,_) if generation==g)
+    );
+    trace.check(g, &["Tick", "Message", "Tick"], 3);
 }

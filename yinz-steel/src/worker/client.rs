@@ -33,6 +33,7 @@ use super::{
 };
 use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
+pub mod runner;
 mod wire;
 pub use wire::Initialization;
 use yinz_plugin_protocol::v1;
@@ -101,6 +102,7 @@ type Trace = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
 type Observer = Arc<dyn Fn(Observation) -> Instant + Send + Sync>;
 
 pub struct WorkerRuntime {
+    ordinary: bool,
     image: Option<Arc<VerifiedImage>>,
     #[cfg(any(test, feature = "test-support"))]
     owner: Option<(std::fs::File, std::fs::File)>,
@@ -172,7 +174,7 @@ impl<T, E> Outcome<T, E> {
         }
     }
 
-    fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U, E> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U, E> {
         self.map_result(|result| result.map(f))
     }
 
@@ -200,7 +202,51 @@ struct Charges {
     suffix: usize,
 }
 
+type CapturedLogs = (String, Option<(usize, Option<usize>)>);
 impl Charges {
+    fn charge_logs(&mut self, logs: Logs, limits: super::compat::Limits) -> Result<CapturedLogs> {
+        Ok(match logs {
+            Logs::Plain(raw) => {
+                self.raw += raw.len();
+                anyhow::ensure!(
+                    self.raw + self.suffix <= limits.ports.log,
+                    "oversized Steel logs"
+                );
+                (raw, None)
+            },
+            Logs::Web(mut web) => {
+                let visible = web.keep.saturating_sub(self.raw);
+                self.raw = self
+                    .raw
+                    .checked_add(web.written)
+                    .context("invalid Steel web diagnostic bounds")?;
+                anyhow::ensure!(
+                    visible >= web.raw.len()
+                        && visible - web.raw.len() <= 3
+                        && (web.keep < self.raw || web.raw.len() == web.written),
+                    "invalid Steel log offset"
+                );
+                let split = match web.suffix {
+                    Suffix::Replace(text) => {
+                        self.suffix = text.len();
+                        let split = web.raw.len();
+                        web.raw.push_str(&text);
+                        Some(split)
+                    },
+                    Suffix::Unchanged => None,
+                };
+                anyhow::ensure!(
+                    self.suffix > 0
+                        && self.raw <= limits.ports.log
+                        && web.keep <= self.raw
+                        && web.keep + self.suffix <= limits.ports.log,
+                    "invalid Steel web diagnostic bounds"
+                );
+                (web.raw, Some((web.keep, split)))
+            },
+        })
+    }
+
     fn finish(
         &mut self,
         kind: ResultKind,
@@ -259,43 +305,7 @@ impl Charges {
                     || compact_entry == (layout.encoding == Encoding::Compact)),
             "invalid Steel result framing"
         );
-        let (logs, web) = match logs {
-            Logs::Plain(raw) => {
-                self.raw += raw.len();
-                anyhow::ensure!(
-                    self.raw + self.suffix <= limits.ports.log,
-                    "oversized Steel logs"
-                );
-                (raw, None)
-            },
-            Logs::Web(mut web) => {
-                let visible = web.keep.saturating_sub(self.raw);
-                self.raw += web.written;
-                anyhow::ensure!(
-                    visible >= web.raw.len()
-                        && visible - web.raw.len() <= 3
-                        && (web.keep < self.raw || web.raw.len() == web.written),
-                    "invalid Steel log offset"
-                );
-                let split = match web.suffix {
-                    Suffix::Replace(text) => {
-                        self.suffix = text.len();
-                        let split = web.raw.len();
-                        web.raw.push_str(&text);
-                        Some(split)
-                    },
-                    Suffix::Unchanged => None,
-                };
-                anyhow::ensure!(
-                    self.suffix > 0
-                        && self.raw <= limits.ports.log
-                        && web.keep <= self.raw
-                        && web.keep + self.suffix <= limits.ports.log,
-                    "invalid Steel web diagnostic bounds"
-                );
-                (web.raw, Some((web.keep, split)))
-            },
-        };
+        let (logs, web) = self.charge_logs(logs, limits)?;
         let eval_limit = matches!(result, Arm::EvalLimit);
         if eval_limit || matches!(result, Arm::Ok(Output::Eval(_))) {
             self.display = 0;
@@ -526,15 +536,10 @@ impl WorkerRuntime {
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let (command, image) = match launch {
-            Launch::Strict(path) => (Command::new(path), None),
-            Launch::VerifiedImage(image) => (Command::new(image.checked_path()?), Some(image)),
-        };
-        let mut runtime = Self::launch_command(command, image.is_some(), cancel, host, sink)?;
-        runtime.image = image;
-        Ok(runtime)
+        runner::SteelLaunch::prepare(launch)?.start(cancel, host, sink)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn launch_command(
         mut command: Command,
         native: bool,
@@ -543,6 +548,16 @@ impl WorkerRuntime {
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         command.arg(ARG);
+        Self::launch_exact(command, native, cancel, host, sink)
+    }
+
+    fn launch_exact(
+        command: Command,
+        native: bool,
+        cancel: Cancellation,
+        host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
+        sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
         let host = Box::new(host);
         let reporter = Reporter::new(Box::new(sink));
         Self::spawn_mode(
@@ -614,6 +629,7 @@ impl WorkerRuntime {
         let mut runtime = Self {
             #[cfg(any(test, feature = "test-support"))]
             owner: None,
+            ordinary: false,
             image: None,
             #[cfg(test)]
             trace: tests::START_TRACE.take(),
@@ -937,11 +953,7 @@ impl WorkerRuntime {
         poll: bool,
         entry: Option<Entry>,
     ) -> Result<Outcome<Output, EvalError>> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.process.admit(&self.diagnostics).inspect_err(|_| {
-            self.failed = true;
-            self.diagnostics.offer();
-        })?;
+        self.admit_process()?;
         // Encoding failed before any request bytes were sent; the worker is still synchronized.
         let kind = operation.kind();
         let mut charges = self.group.unwrap_or_default();
@@ -956,7 +968,7 @@ impl WorkerRuntime {
         } else {
             Request::Next(operation)
         };
-        let exchange = if let Some(mut state) = self.wire.clone() {
+        let exchange = if let Some(state) = self.wire.clone() {
             #[cfg(test)]
             if let Some(probe) = &mut self.probe {
                 probe
@@ -966,7 +978,7 @@ impl WorkerRuntime {
             #[cfg(any(test, feature = "test-support"))]
             self.observe_stage(&request);
             self.limits.admit(&request)?;
-            let acting = entry.is_some();
+
             let id = state.next_id().inspect_err(|_| self.poison())?;
             let call = super::compat::call(
                 request,
@@ -974,13 +986,7 @@ impl WorkerRuntime {
                 id,
                 state.generation().context("runner has not initialized")?,
             )?;
-            state.call(&call)?;
-            let frame = self.stage_call(call)?;
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(observer) = &self.observer {
-                observer(Observation::Encoded);
-            }
-            self.public_exchange(state, frame, deadline, kind, &mut charges, acting)
+            return self.submit_call(state, call, deadline, kind, charges);
         } else {
             let frame = self
                 .stage(&request)
@@ -993,6 +999,42 @@ impl WorkerRuntime {
             drop(request);
             self.exchange(prelude, frame, deadline, kind, &mut charges)
         };
+        self.complete(exchange, charges)
+    }
+
+    fn admit_process(&mut self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.process.admit(&self.diagnostics).inspect_err(|_| {
+            self.failed = true;
+            self.diagnostics.offer();
+        })?;
+        Ok(())
+    }
+
+    fn submit_call(
+        &mut self,
+        mut state: v1::Session,
+        call: v1::Call,
+        deadline: Instant,
+        kind: ResultKind,
+        mut charges: Charges,
+    ) -> Result<Outcome<Output, EvalError>> {
+        let acting = call.actor.is_some();
+        state.call(&call)?;
+        let frame = self.stage_call(call)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(observer) = &self.observer {
+            observer(Observation::Encoded);
+        }
+        let exchange = self.public_exchange(state, frame, deadline, kind, &mut charges, acting);
+        self.complete(exchange, charges)
+    }
+
+    fn complete(
+        &mut self,
+        exchange: Result<Outcome<Output, EvalError>>,
+        charges: Charges,
+    ) -> Result<Outcome<Output, EvalError>> {
         match exchange {
             Ok(result) => {
                 #[cfg(any(test, feature = "test-support"))]

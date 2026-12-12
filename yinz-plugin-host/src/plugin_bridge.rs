@@ -1484,7 +1484,7 @@ impl PluginBridge {
             plugin_id,
             "plugin_dispose",
             false,
-            move |_, _, _| super::steel::dispose_generation(generation),
+            move |_, _, _| super::plugin_process::dispose_generation(generation),
         );
     }
 

@@ -681,6 +681,8 @@ impl PinnedExecutor {
 
                 // Unregister plugin and potentially shrink the pool
                 executor.unregister_plugin(plugin_id);
+                #[cfg(test)]
+                crate::reply_verifier::mark("plugin unregistered");
             },
         )
     }
@@ -716,6 +718,10 @@ impl PinnedExecutor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn registered(&self, id: PluginId) -> bool {
+        self.state.lock().unwrap().assignments.contains_key(&id)
+    }
     #[cfg(test)]
     pub fn thread_count(&self) -> usize {
         self.state

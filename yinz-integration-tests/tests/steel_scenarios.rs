@@ -1356,3 +1356,44 @@ fn steel_plugin_new_tab_returns_created_plugin_and_tab() {
 fn steel_editor_new_tab_returns_created_terminal_and_tab() {
     live_new_tab("OpenEditorPaneInNewTab", "OpenFiles");
 }
+
+#[test]
+fn actor_call_stationary_shared_redraw() {
+    let directory = tempfile::tempdir().unwrap();
+    let plugin = directory.path().join("shared-redraw.scm");
+    fs::write(&plugin,r#"
+(yinz-declare-pane)
+(define changed #f)
+(define (load config) (yinz-command (hash "Subscribe" (list "Key"))))
+(define (update event)
+  (when (hash-contains? event "Key") (set! changed #t)) changed)
+(define (render rows columns)
+  (if changed
+    (string-append "GRID-R1-C" (number->string (hash-ref (yinz-command "GetPluginIds") "client_id")) "!")
+    "GRID-READY!"))
+"#).unwrap();
+    let mut yinz=TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}\npane_frames false")
+        .with_layout(LayoutInfo::Stringified(format!("layout {{ pane; pane focus=true {{ plugin location=\"file:{}\" {{ shared true; }}; }}; }}",plugin.display())))
+        .start();
+    let terminal = yinz.expect_pty_spawn();
+    terminal.output(b"companion ready\r\n");
+    yinz.wait_until("shared pane ready", |grid| grid.contains("GRID-READY!"));
+    let other = yinz.attach_client(TERMINAL_SIZE);
+    other.wait_until("second client attached", |grid| {
+        grid.contains("companion ready")
+    });
+    other.send_stdin(b"x");
+    yinz.wait_until("first client redraw", |grid| {
+        grid.contains("GRID-R1-C1!")
+            && !grid.contains("GRID-R1-C2!")
+            && !grid.contains("GRID-READY!")
+    });
+    other.wait_until("second client redraw", |grid| {
+        grid.contains("GRID-R1-C2!")
+            && !grid.contains("GRID-R1-C1!")
+            && !grid.contains("GRID-READY!")
+    });
+    other.quit();
+    yinz.quit();
+}

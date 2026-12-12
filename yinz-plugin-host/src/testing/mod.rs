@@ -327,7 +327,7 @@ fn append_bounded(output: &mut String, text: &str) {
 }
 
 fn execute(request: Request) -> Result<Value> {
-    yinz_steel::worker::confine_process().context("limit Scheme test worker resources")?;
+    crate::steel::confine_process().context("limit Scheme test worker resources")?;
     steel::execute(request)
 }
 

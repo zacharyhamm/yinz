@@ -199,7 +199,7 @@ fn cancellation_leaves_answered_permissions_queued_for_ticks_and_events() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("permissions.scm");
     std::fs::write(&path, "(void)").unwrap();
-    let mut plugin = crate::steel::SteelPlugin::new(
+    let mut plugin = crate::plugin_process::PluginProcess::new(
         "(void)",
         &path,
         crate::test_env::test_env(),

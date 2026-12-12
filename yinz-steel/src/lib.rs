@@ -15,6 +15,7 @@ mod text;
 pub mod ui;
 mod web;
 pub mod worker;
+pub use worker::runner as runner_client;
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};

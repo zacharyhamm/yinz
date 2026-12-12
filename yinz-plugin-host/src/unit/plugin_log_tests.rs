@@ -4,8 +4,8 @@ use crate::background_worker::{
 };
 
 use super::plugins::plugin_log_lines;
+use crate::plugin_process::PluginProcess;
 use crate::reply_verifier as rv;
-use crate::steel::SteelPlugin;
 use crate::test_env::test_env;
 use std::sync::OnceLock;
 use yinz_test_support::Watched;
@@ -48,7 +48,7 @@ fn connected_repl_separates_stdout_and_queryable_diagnostics_on_success_and_fail
     let identity = env.log_identity();
     let (sender, receiver) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(sender));
-    let mut plugin = SteelPlugin::new(
+    let mut plugin = PluginProcess::new(
         "",
         &yinz_steel_builtins::asset_dir().join("repl.scm"),
         env,
@@ -213,7 +213,12 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
         let workers = &task.workers;
         let scope = task.owner.scope();
         workers
-            .spawn("task".into(), &source, &path, worker_env, None)
+            .spawn(
+                "task".into(),
+                crate::steel::spec(source.as_str().into(), &path),
+                worker_env,
+                None,
+            )
             .unwrap();
         drop(scope);
         let generation = workers.generations().unwrap()[0];
@@ -221,7 +226,7 @@ fn external_plugin_logs_are_isolated_through_cli_and_host() {
             .post("task", env.client_id, "job".into(), "".into())
             .unwrap();
         let client = env.client_id;
-        let _plugin = SteelPlugin::new(&source, &path, env, Default::default()).unwrap();
+        let _plugin = PluginProcess::new(&source, &path, env, Default::default()).unwrap();
         capture.0.wait_until_described(
             "worker log",
             rv::remaining(std::time::Duration::from_secs(20)),
@@ -446,7 +451,12 @@ fn standalone(faults: &[rv::Fault], unwind: bool) {
         {
             let _scope = task.owner.scope();
             workers
-                .spawn("task".into(), source, &path, env, None)
+                .spawn(
+                    "task".into(),
+                    crate::steel::spec(source.into(), &path),
+                    env,
+                    None,
+                )
                 .unwrap();
         }
         let generation = workers.generations().unwrap()[0];
@@ -548,7 +558,7 @@ fn records(tag: &str) -> Vec<String> {
 }
 
 struct Host {
-    plugin: SteelPlugin,
+    plugin: PluginProcess,
     tag: String,
     ticks: Inbox<crate::PluginInstruction>,
     server: Inbox<ServerInstruction>,
@@ -607,7 +617,7 @@ impl Host {
             peer.configure(&mut env, &path);
         }
         env.owned_steel = native;
-        let plugin = SteelPlugin::new(source, &path, env, Default::default()).unwrap();
+        let plugin = PluginProcess::new(source, &path, env, Default::default()).unwrap();
         Self {
             plugin,
             tag,
@@ -733,7 +743,7 @@ fn module_and_timer_diagnostics_keep_physical_source_tags() {
     );
     let source = r#"(display "init display") (yinz-log "init log") (error "init broke")"#;
     std::fs::write(&path, source).unwrap();
-    let error = SteelPlugin::new(source, &path, env, Default::default())
+    let error = PluginProcess::new(source, &path, env, Default::default())
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("init broke"));
@@ -1847,10 +1857,10 @@ impl SteelPeer {
         env
     }
 
-    fn start(&self) -> anyhow::Result<SteelPlugin> {
+    fn start(&self) -> anyhow::Result<PluginProcess> {
         let mut env = self.env();
         self.configure(&mut env, &self.root.join("main.scm"));
-        SteelPlugin::new(
+        PluginProcess::new(
             "module",
             &self.root.join("main.scm"),
             env,
@@ -2022,9 +2032,9 @@ fn stderr_records() -> Vec<String> {
 #[test]
 fn steel_stderr_before_ready() {
     let peer = SteelPeer::new("before");
-    let count = crate::steel::runtime_count();
+    let count = crate::plugin_process::runtime_count();
     decode_failure(peer.start().err().unwrap());
-    assert_eq!(crate::steel::runtime_count(), count);
+    assert_eq!(crate::plugin_process::runtime_count(), count);
     peer.reaped(&["before"]);
     let records = capture().0.get();
     let ready = records
@@ -2109,8 +2119,7 @@ fn named_worker_stderr_source() {
         workers
             .spawn(
                 WORKER_NAME.into(),
-                "module",
-                &peer.root.join("main.scm"),
+                crate::steel::spec("module".into(), &peer.root.join("main.scm")),
                 env,
                 None,
             )
@@ -2489,7 +2498,12 @@ fn actor_call_named_wire() {
     env.workers = Some(workers.clone());
     let scope = task.owner.scope();
     workers
-        .spawn(WORKER_NAME.into(), "module", &path, env, None)
+        .spawn(
+            WORKER_NAME.into(),
+            crate::steel::spec("module".into(), &path),
+            env,
+            None,
+        )
         .unwrap();
     drop(scope);
     let generation = workers.generations().unwrap()[0];
@@ -2546,7 +2560,7 @@ fn actor_call_terminal_publication() {
     web.reserve(id);
     web.begin_load(id, 608);
     env.web = web.clone();
-    let mut plugin = SteelPlugin::new("module", &path, env, Default::default()).unwrap();
+    let mut plugin = PluginProcess::new("module", &path, env, Default::default()).unwrap();
     web.publish_page(
         id,
         plugin.generation(),

@@ -1,11 +1,19 @@
 //! The session REPL accepts evaluation only from the CLI pipe transport.
-use super::*;
+use super::{PluginProcess, Value};
+use crate::plugin_process::{dispatch, Callback};
+use yinz_runtime::errors::prelude::*;
+use yinz_steel::worker::{check_output, Entry, Group, LifecycleResult, Outcome};
+use yinz_types::data::{PipeMessage, PluginCommand};
+
 use yinz_ipc::ipc::{ServerToClientMsg, MAX_IPC_FRAME_LEN};
 use yinz_types::data::PipeSource;
 use yinz_types::input::layout::RunPluginLocation;
 
-impl SteelPlugin {
-    pub(super) fn repl_pipe(
+#[cfg(test)]
+pub(crate) type ReplPoll = fn(&mut Group<'_>, Entry) -> Result<Outcome<LifecycleResult>>;
+
+impl PluginProcess {
+    pub(crate) fn repl_pipe(
         &mut self,
         message: &PipeMessage,
         access: Option<&crate::pipes::ReplDelivery>,
@@ -73,12 +81,14 @@ impl SteelPlugin {
 }
 
 impl Callback<'_> {
-    pub(super) fn evaluate(
+    pub(crate) fn evaluate(
         &mut self,
         source: &str,
         poll: impl FnOnce(&mut Group<'_>, Entry) -> Result<Outcome<LifecycleResult>>,
     ) -> Result<(Value, LifecycleResult)> {
-        let evaluation = match self.acting(|worker| worker.eval(source)) {
+        let evaluation = match self.selected(self.client, !self.entered, |worker, entry| {
+            worker.steel()?.acting(entry).eval(source)
+        }) {
             Ok(outcome) if outcome.entry_failed => {
                 // Entry failed before Eval could own display or schedule a Poll.
                 return Err(self
@@ -98,7 +108,7 @@ impl Callback<'_> {
                 }
                 outcome.result
             },
-            Err(error) if self.worker.failed() => return Err(error),
+            Err(error) if self.worker.steel()?.failed() => return Err(error),
             Err(error) => Err(error),
         };
         // Failed Eval left display for a separate Text pull. A successful
@@ -106,7 +116,9 @@ impl Callback<'_> {
         if values.is_err() && check_output(&output).is_err() {
             output.clear();
         }
-        let poll_result = match self.selected(self.client, false, poll) {
+        let poll_result = match self.selected(self.client, false, |worker, entry| {
+            poll(worker.steel()?, entry)
+        }) {
             Ok(mut outcome) => {
                 outcome.collect_logs(&mut self.logs);
                 if check_output(&outcome.output).is_ok() {
@@ -114,7 +126,7 @@ impl Callback<'_> {
                 }
                 outcome.result
             },
-            Err(error) if self.worker.failed() => return Err(error),
+            Err(error) if self.worker.steel()?.failed() => return Err(error),
             // An unsent Poll has no captures and leaves the completed Eval intact.
             Err(error) => Err(error),
         };
@@ -166,11 +178,11 @@ impl std::io::Write for ReplyBytes {
     }
 }
 
-pub(super) fn encode_reply(pipe: &str, reply: &Value) -> Result<String> {
+pub(crate) fn encode_reply(pipe: &str, reply: &Value) -> Result<String> {
     encode_bounded(pipe, reply, MAX_IPC_FRAME_LEN)
 }
 
-pub(super) fn encode_bounded(pipe: &str, reply: &Value, limit: usize) -> Result<String> {
+pub(crate) fn encode_bounded(pipe: &str, reply: &Value, limit: usize) -> Result<String> {
     let mut encoded = ReplyBytes {
         limit,
         ..Default::default()

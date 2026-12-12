@@ -95,7 +95,7 @@ impl Capture {
     }
     fn command(
         shared: &Arc<Mutex<Self>>,
-        actor: Option<yinz_steel::worker::Actor>,
+        actor: Option<yinz_plugin_protocol::v1::Actor>,
         permission_id: Option<String>,
         actual: Value,
     ) -> Result<Value> {
