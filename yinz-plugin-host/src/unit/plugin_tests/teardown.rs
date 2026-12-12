@@ -39,6 +39,23 @@ pub(super) enum Launch {
     Executor(std::thread::ThreadId),
 }
 
+pub(super) struct Setup {
+    pub owner: Owner,
+    timeout: Duration,
+}
+
+impl Setup {
+    pub fn new() -> Self {
+        // A malformed override panics. Validate it before a plugin can start
+        // without a Teardown guard to send Exit during unwind.
+        let timeout = yinz_test_support::default_timeout();
+        Self {
+            owner: Owner::new(),
+            timeout,
+        }
+    }
+}
+
 #[must_use]
 pub(super) struct Teardown {
     pub owner: Owner,
@@ -59,11 +76,11 @@ pub(super) struct Teardown {
     pub release: Option<Sender<()>>,
 }
 impl Teardown {
-    pub fn new(owner: Owner, ends: Ends) -> Self {
+    pub fn new(Setup { owner, timeout }: Setup, ends: Ends) -> Self {
         let id = ends.thread.thread().id();
         owner.life.handle("plugin", ends.thread);
         Self {
-            deadline: Instant::now() + default_timeout(),
+            deadline: Instant::now() + rv::remaining(timeout),
             real_pty: false,
             migration: None,
             launch: Launch::None,
@@ -319,6 +336,35 @@ fn exit_jobs(
 
 use super::script_harness::Harness;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+
+#[test]
+fn malformed_wait_fails_without_collection_errors() {
+    // Exercise one caller of each builder in isolation so the bad override
+    // cannot affect other tests, and inspect the captured unwind diagnostics.
+    for test in [
+        "plugin_tests::focused_pane_commands::resize_focused_pane_plugin_command",
+        "plugin_tests::mode_and_tab_commands::switch_to_mode_plugin_command",
+        "plugin_tests::open_and_session_commands::open_file_plugin_command",
+        "plugin_tests::run_and_pipe_commands::run_command_plugin_command",
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(yinz_test_support::TIMEOUT_ENV_VAR, "5s")
+            .output()
+            .expect("run plugin fixture with a malformed wait");
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{test} accepted the invalid wait");
+        assert!(
+            diagnostic.contains("YINZ_TEST_WAIT_TIMEOUT_MS must be a whole number of milliseconds")
+                && !diagnostic.contains("reply collection:"),
+            "{test} produced unexpected diagnostics: {diagnostic}"
+        );
+    }
+}
 
 fn mismatch() -> Harness {
     let mut h = Harness::new(

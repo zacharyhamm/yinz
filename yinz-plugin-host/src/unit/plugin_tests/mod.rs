@@ -343,8 +343,8 @@ fn owned_services(
     repository_data_dir: Option<PathBuf>,
     update_operation: Option<String>,
 ) -> Owned<ServerInstruction> {
-    let owner = rv::Owner::new();
-    let producer = owner.producer();
+    let setup = teardown::Setup::new();
+    let producer = setup.owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     let initiating_client_id = ClientId::new(1);
@@ -454,7 +454,7 @@ fn owned_services(
         to_plugin,
         server_receiver,
         screen_receiver,
-        teardown::Teardown::new(owner, ends),
+        teardown::Teardown::new(setup, ends),
     )
 }
 
@@ -462,8 +462,8 @@ fn owned_server(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
 ) -> Owned<ServerInstruction> {
-    let owner = rv::Owner::new();
-    let producer = owner.producer();
+    let setup = teardown::Setup::new();
+    let producer = setup.owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
@@ -556,7 +556,7 @@ fn owned_server(
         to_plugin,
         server_receiver,
         screen_receiver,
-        teardown::Teardown::new(owner, ends),
+        teardown::Teardown::new(setup, ends),
     )
 }
 
@@ -574,6 +574,8 @@ fn owned_pty_and_layout(
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
     layout: Box<yinz_types::input::layout::Layout>,
 ) -> Owned<PtyInstruction> {
+    let setup = teardown::Setup::new();
+    let producer = setup.owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     // Nothing reads this channel, so a sink drains it.
@@ -619,8 +621,6 @@ fn owned_pty_and_layout(
     let default_shell = PathBuf::from(".");
     let default_shell_action = None;
     let initiating_client_id = ClientId::new(1);
-    let owner = rv::Owner::new();
-    let producer = owner.producer();
     let executor_threads = crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(std::cell::Cell::get);
     let plugin_thread = std::thread::Builder::new()
         .name("plugin_thread".to_string())
@@ -665,7 +665,7 @@ fn owned_pty_and_layout(
         jobs: None,
         thread: plugin_thread,
     };
-    let mut teardown = teardown::Teardown::new(owner, ends);
+    let mut teardown = teardown::Teardown::new(setup, ends);
     teardown.real_pty = true;
     (to_plugin, pty_receiver, screen_receiver, teardown)
 }
@@ -674,8 +674,8 @@ fn owned_jobs(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
 ) -> Owned<BackgroundJob> {
-    let owner = rv::Owner::new();
-    let producer = owner.producer();
+    let setup = teardown::Setup::new();
+    let producer = setup.owner.producer();
     let yinz_cwd = yinz_cwd.unwrap_or_else(|| PathBuf::from("."));
     let session_env_vars = session_env_vars.unwrap_or_else(|| std::env::vars().collect());
     // Nothing reads this channel, so a sink drains it.
@@ -768,7 +768,7 @@ fn owned_jobs(
         to_plugin,
         background_jobs_receiver,
         screen_receiver,
-        teardown::Teardown::new(owner, ends),
+        teardown::Teardown::new(setup, ends),
     )
 }
 
