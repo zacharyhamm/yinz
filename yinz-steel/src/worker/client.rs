@@ -12,8 +12,9 @@ use serde_json::Value;
 use yinz_plugin_protocol::frame::{FrameError, HEADER_LEN};
 
 use super::{
+    diagnostics::{queued, Diagnostics, Drain},
     protocol::{frame_error, Operation, Output, Phase, Request, Response, STEEL_CODEC},
-    ARG, DEADLINE, MAX_ERRORS,
+    ARG, DEADLINE,
 };
 use crate::{EvalOutput, InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
@@ -119,7 +120,7 @@ pub struct WorkerRuntime {
     output: ChildStdout,
     errors: ChildStderr,
     received: Vec<u8>,
-    diagnostics: Vec<u8>,
+    diagnostics: Diagnostics,
     host: Host,
     sources: Option<crate::modules::SourceRoot>,
     #[cfg(test)]
@@ -196,7 +197,7 @@ impl WorkerRuntime {
             output,
             errors,
             received: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: Diagnostics::default(),
             host,
             sources: None,
             #[cfg(test)]
@@ -462,7 +463,7 @@ impl WorkerRuntime {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
                 Err(error) => return Err(error).context("write Steel worker request"),
             }
-            self.drain_errors()?;
+            self.drain_errors(Drain::Live)?;
         }
         Ok(())
     }
@@ -498,10 +499,14 @@ impl WorkerRuntime {
             #[cfg(test)]
             if let Some(probe) = &mut self.probe {
                 probe.read(&read);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(witness) = &mut probe.diagnostic {
+                    witness.stdout(&read, &self.errors, self.diagnostics.ordinary());
+                }
             }
             match read {
                 Ok(0) => {
-                    self.drain_errors()?;
+                    self.drain_errors(Drain::Eof)?;
                     bail!("Steel worker exited: {}", self.diagnostic());
                 },
                 Ok(count) => {
@@ -522,7 +527,7 @@ impl WorkerRuntime {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
                 Err(error) => return Err(error).context("read Steel worker response"),
             }
-            self.drain_errors()?;
+            self.drain_errors(Drain::Live)?;
             if Instant::now() >= deadline {
                 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 if let Some(guard) = &self.process.1 {
@@ -535,7 +540,7 @@ impl WorkerRuntime {
     }
 
     fn check_alive(&mut self, deadline: Instant) -> Result<()> {
-        self.drain_errors()?;
+        self.drain_errors(Drain::Live)?;
         if Instant::now() >= deadline {
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             if let Some(guard) = &self.process.1 {
@@ -545,35 +550,55 @@ impl WorkerRuntime {
             bail!("Steel worker exceeded 30 second deadline");
         }
         if let Some(status) = self.process.status()? {
+            // A final write can land between the last empty read and try_wait.
+            self.drain_errors(Drain::Status)?;
+            if let Some(cause) = self.diagnostics.terminal() {
+                bail!(
+                    "{cause}\nstderr: {}\nSteel worker exited with {status}",
+                    self.diagnostic()
+                );
+            }
             bail!("Steel worker exited with {status}: {}", self.diagnostic());
         }
         Ok(())
     }
 
     fn diagnostic(&self) -> String {
-        String::from_utf8_lossy(&self.diagnostics).into_owned()
+        String::from_utf8_lossy(self.diagnostics.ordinary()).into_owned()
     }
 
-    fn drain_errors(&mut self) -> Result<()> {
-        let mut buffer = [0; 4096];
-        // A bounded drain prevents a noisy child from starving the deadline check.
-        for _ in 0..16 {
-            #[cfg(test)]
-            if let Some(probe) = &mut self.probe {
-                probe.io.stderr_reads += 1;
-            }
-            match self.errors.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let keep = count.min(MAX_ERRORS.saturating_sub(self.diagnostics.len()));
-                    self.diagnostics.extend_from_slice(&buffer[..keep]);
-                },
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-                Err(error) => return Err(error).context("read Steel worker diagnostics"),
-            }
+    fn drain_errors(&mut self, site: Drain) -> Result<()> {
+        let available = if site == Drain::Live {
+            0
+        } else {
+            queued(&self.errors)
+        };
+        let result = self
+            .diagnostics
+            .drain(site, available, |buffer, _ordinary| {
+                #[cfg(test)]
+                if let Some(probe) = &mut self.probe {
+                    probe.io.stderr_reads += 1;
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some(witness) = &mut probe.diagnostic {
+                        return witness.read(site, &mut self.errors, buffer, _ordinary);
+                    }
+                }
+                self.errors.read(buffer)
+            });
+        // The extra post-wait read cannot supersede an observed exit.
+        if site == Drain::Status {
+            return Ok(());
         }
-        Ok(())
+        if let Some(cause) = self.diagnostics.terminal() {
+            let end = if site == Drain::Eof {
+                "\nSteel worker stdout EOF"
+            } else {
+                ""
+            };
+            bail!("{cause}\nstderr: {}{end}", self.diagnostic());
+        }
+        result.context("read Steel worker diagnostics")
     }
 
     fn poll(&mut self, deadline: Instant, writing: bool) -> Result<()> {

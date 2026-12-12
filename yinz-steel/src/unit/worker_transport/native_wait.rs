@@ -411,7 +411,9 @@ impl Guard {
         }
         assert_eq!(
             reap.flags,
-            if matches!(code, Some(36 | 38)) {
+            if matches!(code, Some(36 | 38))
+                || code == Some(23) && matches!(cause, Cause::Status | Cause::Deadline)
+            {
                 libc::WNOHANG
             } else {
                 0

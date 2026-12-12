@@ -5,6 +5,7 @@ use std::{
 };
 use yinz_plugin_protocol::frame::FrameError;
 
+use super::diagnostics::{Callback, Record};
 use super::protocol::{frame_error, FrameIo, Operation, Output, Phase, Request, Response};
 use crate::Runtime;
 
@@ -43,6 +44,8 @@ struct Transport<T> {
 
 impl<T: FrameIo> Transport<T> {
     fn exchange(&self, request: Response) -> Result<Request> {
+        #[cfg(test)]
+        self.io.entering(&request);
         let pending = self
             .failure
             .lock()
@@ -50,17 +53,19 @@ impl<T: FrameIo> Transport<T> {
             .as_ref()
             .map(|failure| failure.message);
         if let Some(message) = pending {
+            #[cfg(test)]
+            self.io.provisional(true);
             return Err(anyhow!(message));
         }
         self.io
             .write_frame(Phase::CallbackRequest, &request)
-            .map_err(|error| self.callback_error(error, Phase::CallbackRequest))?;
+            .map_err(|error| self.callback_error(error, Phase::CallbackRequest, &request))?;
         self.io
             .read_frame(Phase::CallbackReply)
-            .map_err(|error| self.callback_error(error, Phase::CallbackReply))
+            .map_err(|error| self.callback_error(error, Phase::CallbackReply, &request))
     }
 
-    fn callback_error(&self, error: FrameError, phase: Phase) -> anyhow::Error {
+    fn callback_error(&self, error: FrameError, phase: Phase, request: &Response) -> anyhow::Error {
         let message = match error {
             FrameError::ReadReserve(_) => "reserve Steel worker frame payload buffer",
             FrameError::EncodeReserve(_) => "reserve Steel worker frame encoding buffer",
@@ -75,15 +80,31 @@ impl<T: FrameIo> Transport<T> {
             .failure
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let first_message = first
-            .get_or_insert(CallbackFailure {
-                phase,
-                error,
-                message,
-            })
-            .message;
+        if let Some(saved) = first.as_ref() {
+            return anyhow!(saved.message);
+        }
+        *first = Some(CallbackFailure {
+            phase,
+            error,
+            message,
+        });
+        let record = match (phase, first.as_ref().map(|f| &f.error)) {
+            (Phase::CallbackRequest, Some(FrameError::EncodeReserve(cause))) => match request {
+                Response::HostCall(_) => Some(Record::new(Callback::Host, cause)),
+                Response::ResolverRequest(_) => Some(Record::new(Callback::Resolver, cause)),
+                Response::SourceRequest { .. } => Some(Record::new(Callback::Source, cause)),
+                Response::Finished(_) => None,
+            },
+            _ => None,
+        };
         drop(first);
-        anyhow!(first_message)
+        // A handler can run forever once this error becomes catchable.
+        if let Some(record) = record {
+            self.io.publish(record.bytes());
+        }
+        #[cfg(test)]
+        self.io.provisional(false);
+        anyhow!(message)
     }
 }
 
@@ -111,6 +132,8 @@ fn run(io: impl FrameIo) -> Result<()> {
             _ => Err(anyhow!("expected Steel plugin location reply")),
         }
     })?;
+    #[cfg(test)]
+    transport.io.setup(&mut runtime);
     transport
         .io
         .write_frame(Phase::Ready, &Response::Finished(Ok(Output::Ready)))

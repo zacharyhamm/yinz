@@ -74,6 +74,8 @@ pub(super) struct Probe {
     last_poll: Option<PollObservation>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     on_block: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) diagnostic: Option<diagnostics::Observation>,
     pub(super) io: PipeActivity,
     pub(super) call_sent: Option<PipeActivity>,
     pub(super) receive_size: Option<FrameSize>,
@@ -731,6 +733,9 @@ fn worker_malformed_response_consumes_one_buffered_frame() {
     assert_recovery(&mut worker, pid);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "worker_transport/diagnostics.rs"]
+mod diagnostics;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "worker_transport/native_bootstrap.rs"]
 mod native_bootstrap;

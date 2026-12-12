@@ -97,6 +97,9 @@ struct Script {
     writes: Vec<(Phase, usize)>,
     flushes: Vec<Phase>,
     reserve_fault: Option<Phase>,
+    later_growth: bool,
+    publication: Option<(String, bool)>,
+    events: Vec<&'static str>,
     reserve_hits: Vec<(Phase, usize)>,
     reply_reservations: Vec<usize>,
     cap_request: bool,
@@ -118,6 +121,9 @@ impl Fixture {
             writes: Vec::new(),
             flushes: Vec::new(),
             reserve_fault: None,
+            later_growth: false,
+            publication: None,
+            events: Vec::new(),
             reserve_hits: Vec::new(),
             reply_reservations: Vec::new(),
             cap_request: false,
@@ -166,6 +172,26 @@ impl FrameIo for Fixture {
         self
     }
 
+    fn entering(&self, _: &Response) {
+        self.lock().events.push("enter");
+    }
+
+    fn publish(&self, bytes: &[u8]) -> bool {
+        let mut script = self.lock();
+        let (record, success) = script.publication.take().expect("unexpected publication");
+        assert_eq!(bytes, record.as_bytes());
+        script
+            .events
+            .push(if success { "published" } else { "failed" });
+        success
+    }
+
+    fn provisional(&self, pending: bool) {
+        self.lock()
+            .events
+            .push(if pending { "suppressed" } else { "provisional" });
+    }
+
     fn codec(&self, phase: Phase) -> FrameCodec {
         let mut script = self.lock();
         script.phase = phase;
@@ -186,7 +212,7 @@ impl FrameIo for Fixture {
         if phase == Phase::CallbackReply {
             script.reply_reservations.push(size);
         }
-        if script.reserve_fault == Some(phase) {
+        if script.reserve_fault == Some(phase) && (!script.later_growth || !bytes.is_empty()) {
             script.reserve_fault = None;
             script.reserve_hits.push((phase, size));
             return Err(capacity_overflow());
@@ -230,7 +256,9 @@ impl FrameIo for Fixture {
             Err(error) => Execution::Error(format!("{error:#}")),
             _ => return,
         };
-        self.lock().executions.push(observed);
+        let mut script = self.lock();
+        script.events.push("executed");
+        script.executions.push(observed);
     }
 }
 
@@ -539,6 +567,20 @@ impl Callback {
 }
 
 fn callback_reserve(callback: Callback, phase: Phase) {
+    callback_fault(callback, phase, false, true);
+    if phase == Phase::CallbackRequest {
+        callback_fault(callback, phase, true, true);
+    }
+}
+
+#[test]
+fn callback_encode_reserve_publication_failure() {
+    for callback in Callback::ALL {
+        callback_fault(callback, Phase::CallbackRequest, true, false);
+    }
+}
+
+fn callback_fault(callback: Callback, phase: Phase, later: bool, success: bool) {
     let expected = if phase == Phase::CallbackReply {
         "reserve Steel worker frame payload buffer"
     } else {
@@ -561,8 +603,30 @@ fn callback_reserve(callback: Callback, phase: Phase) {
     steps.push(eval("99", None));
     let fixture = Fixture::new(steps);
     fixture.lock().reserve_fault = Some(phase);
+    fixture.lock().later_growth = later;
+    let mut events = vec!["enter"];
+    if phase == Phase::CallbackRequest {
+        let kind = match callback {
+            Callback::Host => "HostCall",
+            Callback::Resolver => "ResolverRequest",
+            Callback::Source => "SourceRequest",
+        };
+        let record = format!(
+            "\x1eYINZ-STEEL/1 CallbackRequest {kind} EncodeReserve TryReserveError {}\x1f\n",
+            capacity_overflow()
+        );
+        fixture.lock().publication = Some((record, success));
+        events.push(if success { "published" } else { "failed" });
+    }
+    events.push("provisional");
+    if callback != Callback::Source {
+        events.extend(["enter", "suppressed"]);
+    }
+    events.push("executed");
     assert_reserve(&fixture.run(), phase);
     let script = fixture.lock();
+    assert_eq!(script.events, events);
+    assert!(script.publication.is_none());
     if phase == Phase::CallbackReply {
         assert_eq!(script.reserve_hits, [(phase, callback.reply().len())]);
         assert_eq!(script.reply_reservations, [callback.reply().len()]);
@@ -583,7 +647,11 @@ fn callback_reserve(callback: Callback, phase: Phase) {
             matches!(script.steps.get(1), Some(Step::Input { phase: Phase::Call, bytes, .. }) if bytes.position() == 0)
         );
     } else {
-        assert_eq!(script.reserve_hits, [(phase, 4)]);
+        assert_eq!(script.reserve_hits.len(), 1);
+        assert_eq!(script.reserve_hits[0].0, phase);
+        if !later {
+            assert_eq!(script.reserve_hits[0].1, 4);
+        }
         assert_eq!(script.flushes, [Phase::Ready]);
         assert!(script
             .writes

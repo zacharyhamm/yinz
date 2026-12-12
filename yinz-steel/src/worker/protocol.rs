@@ -117,6 +117,23 @@ pub(super) trait FrameIo: Send + Sync + 'static {
     fn input(&self) -> impl Read + '_;
     fn output(&self) -> impl Write + '_;
 
+    fn publish(&self, bytes: &[u8]) -> bool {
+        super::diagnostics::publish(
+            bytes,
+            #[cfg(test)]
+            &mut Default::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn setup(&self, _runtime: &mut crate::Runtime) {}
+
+    #[cfg(test)]
+    fn entering(&self, _request: &Response) {}
+
+    #[cfg(test)]
+    fn provisional(&self, _pending: bool) {}
+
     fn read_frame<T: DeserializeOwned>(&self, _phase: Phase) -> std::result::Result<T, FrameError> {
         #[cfg(not(test))]
         let result = STEEL_CODEC.read_json(&mut self.input());

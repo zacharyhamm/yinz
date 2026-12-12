@@ -270,6 +270,33 @@ reservation failure with its original typed cause before staging any `Finished`.
 A failed reservation for a callback reply leaves the body unread, so the child
 retires before reading another `Call`.
 
+For Steel only, if the first reservation failure occurs while encoding a
+callback request, the worker also writes a diagnostic to its dedicated stderr
+pipe before returning a catchable error to Scheme. The record starts with RS
+(0x1e), then `YINZ-STEEL/1 CallbackRequest <kind> EncodeReserve TryReserveError <detail>`,
+then US LF (0x1f 0x0a). The kind is `HostCall`, `ResolverRequest` or
+`SourceRequest`. The detail is 1–256 printable ASCII bytes from the allocation
+error, with `detail unavailable` as a fallback. The worker uses stack storage
+and attempts one whole nonblocking write at a time, with at most four attempts
+and a total poll budget of 100 ms. Delivery is best effort. A broken or full
+pipe leaves the original error in the worker and the normal parent deadline
+in effect.
+
+The parent scans even after retaining the first 64 KiB of ordinary stderr.
+Incomplete and invalid records count as ordinary bytes. The first complete
+record takes precedence over ordinary diagnostics and triggers retirement
+through the existing process owner, even if the guest never returns. Only an
+observed exit or stdout EOF adds that evidence to the diagnostic. Cleanup
+does not supply the cause.
+
+Live drains make at most 16 reads of up to 4096 bytes. Without a record,
+the deadline check still precedes the child status check. After observing
+exit or stdout EOF, the parent drains again without waiting for pipe closure.
+It reads up to the larger of 64 KiB and the queued byte count at that point
+(64 KiB if unavailable), allowing up to 16 interruptions. A final read error
+cannot replace an observed status or complete record. Otherwise live and EOF
+read errors propagate.
+
 On Linux and macOS, enable the `process-supervisor` Cargo feature on
 `yinz-plugin-protocol` to use its `supervisor` module (#512). The module owns
 the direct child and its original process group, spawns a supplied command and

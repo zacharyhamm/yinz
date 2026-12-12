@@ -245,7 +245,7 @@ pub(super) struct Witness {
 }
 
 impl Witness {
-    fn send(&self, file: &File, until: u64) {
+    pub(super) fn send(&self, file: &File, until: u64) {
         let [a, b, c] = self.image;
         let mut record = [
             self.nonce,
@@ -318,10 +318,18 @@ pub(super) fn channels(
 
 impl Launch {
     pub fn start(self) -> (WorkerRuntime, File, Witness) {
+        self.start_with(None)
+    }
+
+    pub fn start_with(self, case: Option<diagnostics::Case>) -> (WorkerRuntime, File, Witness) {
         #[cfg(target_os = "linux")]
         let mut command = Command::new("/proc/self/exe");
         #[cfg(target_os = "macos")]
         let mut command = Command::new(artifact());
+        command.env(
+            "YINZ_STEEL_DIAGNOSTIC_CASE",
+            serde_json::to_string(&case).unwrap(),
+        );
         let null = File::options().write(true).open("/dev/null").unwrap();
         let wire = null.try_clone().unwrap();
         let (input, ack, saved, sink) = (
@@ -511,6 +519,11 @@ fn ordinary_worker() {
             }
         }
     });
+    if let Some(case) =
+        serde_json::from_str(&env::var("YINZ_STEEL_DIAGNOSTIC_CASE").unwrap()).unwrap()
+    {
+        diagnostics::peer(case, wire, ack, identity, gate, until);
+    }
     server::run_fixture(Wire {
         wire,
         ack,
