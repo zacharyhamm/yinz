@@ -1,0 +1,107 @@
+use crate::delivery::Delivery;
+use crate::migration::{PtyRequest, ScreenRequest};
+use crate::pty::PtyInstruction;
+use crate::screen::{OverrideTabCleanup, ScreenInstruction};
+use crate::thread_bus::ThreadSenders;
+use crate::ClientId;
+use std::time::Instant;
+use yinz_runtime::channels::{unbounded, Shutdown};
+use yinz_types::agent::report::{AgentReport, AgentReportState};
+use yinz_types::data::PaneId;
+use yinz_types::input::layout::TiledPaneLayout;
+use yinz_types::internal_ids::{ProcessId, TabId, TerminalId};
+
+fn report() -> AgentReport {
+    AgentReport {
+        report_id: "00000000-0000-4000-8000-000000000001".into(),
+        pane_id: PaneId::Terminal(TerminalId::new(1)),
+        state: AgentReportState::Clear,
+        event: None,
+        trace: false,
+        process_id: ProcessId::new(42),
+        kind: "claude".into(),
+    }
+}
+
+/// One of each screen instruction whose producer acts on a failed delivery.
+fn required_screen_instructions() -> Vec<ScreenInstruction> {
+    let client = ClientId::new(1);
+    vec![
+        ScreenInstruction::SessionMigration(ScreenRequest::ReadersPaused {
+            operation: "update".into(),
+            result: Ok(vec![]),
+        }),
+        ScreenInstruction::ConfirmTerminalPlacement(TerminalId::new(1), 0),
+        ScreenInstruction::ApplyLayout(
+            TiledPaneLayout::default(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            Default::default(),
+            TabId::new(0),
+            false,
+            client,
+            None,
+            None,
+        ),
+        ScreenInstruction::OverrideLayoutComplete(
+            vec![],
+            vec![],
+            OverrideTabCleanup::default(),
+            false,
+            false,
+            client,
+            None,
+        ),
+        ScreenInstruction::SaveSession(client, None),
+        ScreenInstruction::AgentReport(report(), Instant::now()),
+    ]
+}
+
+#[test]
+fn delivery_follows_the_instruction_type_for_every_producer() {
+    for instruction in required_screen_instructions() {
+        let label: &'static str = (&instruction).into();
+        assert_eq!(instruction.delivery(), Delivery::Required, "{label}");
+    }
+    for instruction in [
+        ScreenInstruction::Render,
+        ScreenInstruction::Exit,
+        ScreenInstruction::RemoveClient(ClientId::new(1)),
+    ] {
+        let label: &'static str = (&instruction).into();
+        assert_eq!(instruction.delivery(), Delivery::BestEffort, "{label}");
+    }
+    assert_eq!(
+        PtyInstruction::SessionMigration(PtyRequest::Resume).delivery(),
+        Delivery::Required
+    );
+    assert_eq!(PtyInstruction::Exit.delivery(), Delivery::BestEffort);
+}
+
+#[test]
+fn required_instructions_report_a_lost_delivery_during_shutdown() {
+    let shutdown = Shutdown::default();
+    let (screen, screen_receiver) = unbounded();
+    let (pty, pty_receiver) = unbounded();
+    let senders = ThreadSenders {
+        to_screen: Some(shutdown.sender(screen)),
+        to_pty: Some(shutdown.sender(pty)),
+        ..Default::default()
+    };
+    shutdown.begin();
+    drop(screen_receiver);
+    drop(pty_receiver);
+
+    for instruction in required_screen_instructions() {
+        let label: &'static str = (&instruction).into();
+        assert!(senders.send_to_screen(instruction).is_err(), "{label}");
+    }
+    assert!(senders
+        .send_to_pty(PtyInstruction::SessionMigration(PtyRequest::Resume))
+        .is_err());
+    // Best-effort instructions are lost quietly once the session is shutting down.
+    senders.send_to_screen(ScreenInstruction::Render).unwrap();
+    senders.send_to_pty(PtyInstruction::Exit).unwrap();
+}

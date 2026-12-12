@@ -152,13 +152,11 @@ fn enqueue_agent_report(
     if *sealed {
         return Ok(Enqueued::Sealed);
     }
-    // Acknowledgement requires a successful enqueue, even during shutdown.
+    // AgentReport is a required delivery: the client is acknowledged only after the enqueue
+    // succeeds, even during shutdown.
     senders
-        .to_screen
-        .as_ref()
-        .context("no screen queue for report")?
-        .send_required(ScreenInstruction::AgentReport(report, accepted_at))
-        .map_err(|_| anyhow!("screen report queue closed"))?;
+        .send_to_screen(ScreenInstruction::AgentReport(report, accepted_at))
+        .context("screen report queue closed")?;
     Ok(Enqueued::Queued)
 }
 

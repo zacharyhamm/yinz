@@ -8,6 +8,10 @@
 //! runtime.
 
 #[cfg(test)]
+#[path = "./unit/delivery_tests.rs"]
+mod delivery_tests;
+
+#[cfg(test)]
 #[path = "./unit/instruction_label_tests.rs"]
 mod instruction_label_tests;
 
@@ -16,6 +20,7 @@ mod instruction_label_tests;
 mod pty_exit_tests;
 
 pub mod background_jobs;
+pub mod delivery;
 pub mod frame_color_override;
 pub mod global_async_runtime;
 pub mod loading_indication;

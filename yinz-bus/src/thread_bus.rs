@@ -1,9 +1,9 @@
 //! Definitions and helpers for sending and receiving messages between threads.
 
 use crate::{
-    background_jobs::BackgroundJob, os_input_output::ServerOsApi, plugins::PluginInstruction,
-    pty::PtyInstruction, pty_writer::PtyWriteInstruction, screen::ScreenInstruction, ClientId,
-    ServerInstruction,
+    background_jobs::BackgroundJob, delivery::Delivery, os_input_output::ServerOsApi,
+    plugins::PluginInstruction, pty::PtyInstruction, pty_writer::PtyWriteInstruction,
+    screen::ScreenInstruction, ClientId, ServerInstruction,
 };
 use std::path::Path;
 use yinz_config::config::Config;
@@ -239,15 +239,9 @@ impl ThreadSenders {
             .to_screen
             .as_ref()
             .context("failed to get screen sender")?;
-        match instruction {
-            // Layout handoffs need failure cleanup; save requests must not acknowledge
-            // success when the screen never received them.
-            ScreenInstruction::SessionMigration(..)
-            | ScreenInstruction::ConfirmTerminalPlacement(..)
-            | ScreenInstruction::ApplyLayout(..)
-            | ScreenInstruction::OverrideLayoutComplete(..)
-            | ScreenInstruction::SaveSession(..) => sender.send_required(instruction),
-            _ => sender.send(instruction),
+        match instruction.delivery() {
+            Delivery::Required => sender.send_required(instruction),
+            Delivery::BestEffort => sender.send(instruction),
         }
         .to_anyhow()
         .context("failed to send message to screen")
@@ -255,12 +249,9 @@ impl ThreadSenders {
 
     pub fn send_to_pty(&self, instruction: PtyInstruction) -> Result<()> {
         let sender = self.to_pty.as_ref().context("failed to get pty sender")?;
-        match instruction {
-            // A failed handoff must let the spawn worker tear down its terminals.
-            PtyInstruction::SessionMigration(_) | PtyInstruction::SpawnResolved(_) => {
-                sender.send_required(instruction)
-            },
-            _ => sender.send(instruction),
+        match instruction.delivery() {
+            Delivery::Required => sender.send_required(instruction),
+            Delivery::BestEffort => sender.send(instruction),
         }
         .to_anyhow()
         .context("failed to send message to pty")
