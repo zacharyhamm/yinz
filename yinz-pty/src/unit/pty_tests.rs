@@ -2146,6 +2146,33 @@ fn invalid_remote_agent_reports_are_rejected_without_queueing() {
     }
 }
 
+/// An agent report is required delivery for the client router's acknowledgement, but the remote
+/// hook path acknowledges nothing: once the session is shutting down, a report the exited screen
+/// cannot receive is dropped as a best-effort send would be, while a lost report outside shutdown
+/// is still an error.
+#[test]
+fn remote_agent_reports_lost_during_shutdown_are_dropped_quietly() {
+    let (mut pty, _, plugin_rx, _screen_rx) =
+        remote_pane(TerminalId::new(7), RemoteStatus::default());
+    let json = serde_json::json!({
+        "hook_event_name": "SessionStart", "session_id": "parent", "source": "startup",
+    })
+    .to_string();
+    let shutdown = Shutdown::default();
+    let (sender, receiver) = channels::unbounded();
+    drop(receiver);
+    pty.bus.senders.to_screen = Some(shutdown.sender(sender));
+
+    let error =
+        handle_remote_agent_report(&pty.bus.senders, TerminalId::new(7), "codex", json.clone())
+            .unwrap_err();
+    assert_eq!(error.to_string(), "failed to queue remote agent report");
+
+    shutdown.begin();
+    handle_remote_agent_report(&pty.bus.senders, TerminalId::new(7), "codex", json).unwrap();
+    assert!(plugin_rx.try_recv().is_err());
+}
+
 /// The whole point of Phase 3: argv the broker read on its own machine reaches
 /// the same event a local pane's argv would. Agent classification is pure string
 /// matching over that argv, so this is what makes a remote agent detectable at

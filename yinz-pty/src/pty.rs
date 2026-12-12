@@ -262,25 +262,39 @@ fn handle_remote_agent_report(
         accepted_at,
         Some(senders.context()?.paths.agent_environment().report_log()),
     );
-    senders
-        .send_to_screen(ScreenInstruction::AgentReport(
-            AgentReport {
-                report_id: trace.report_id,
-                pane_id: PaneId::Terminal(terminal_id),
-                state,
-                event: Some(agent::AgentEvent::from_hook(
-                    kind,
-                    terminal_id,
-                    &event,
-                    json,
-                )),
-                trace: trace.enabled,
-                process_id: trace.process_id,
-                kind: kind.to_owned(),
-            },
-            accepted_at,
-        ))
-        .context("failed to queue remote agent report")
+    let queued = senders.send_to_screen(ScreenInstruction::AgentReport(
+        AgentReport {
+            report_id: trace.report_id,
+            pane_id: PaneId::Terminal(terminal_id),
+            state,
+            event: Some(agent::AgentEvent::from_hook(
+                kind,
+                terminal_id,
+                &event,
+                json,
+            )),
+            trace: trace.enabled,
+            process_id: trace.process_id,
+            kind: kind.to_owned(),
+        },
+        accepted_at,
+    ));
+    match queued {
+        // An agent report is delivered as required so the client router acknowledges a report
+        // only once it is queued. This producer acknowledges nothing and cleans up nothing, so a
+        // report that arrives after the screen has exited during shutdown is dropped quietly, as
+        // a best-effort instruction would be. A lost report outside shutdown is still an error.
+        Err(_)
+            if senders
+                .to_screen
+                .as_ref()
+                .is_some_and(|sender| sender.is_shutting_down()) =>
+        {
+            log::debug!("dropped a remote agent report from pane {terminal_id} during shutdown");
+            Ok(())
+        },
+        queued => queued.context("failed to queue remote agent report"),
+    }
 }
 
 /// A spawn worker could not hand its result back to the pty thread, so the pane it
