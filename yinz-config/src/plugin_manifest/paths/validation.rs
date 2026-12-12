@@ -1,4 +1,4 @@
-//! Point-in-time named confirmation. Only a link handoff keeps a live directory.
+//! Point-in-time named confirmation. All validation handles are temporary.
 use super::*;
 use std::{collections::HashMap, os::fd::IntoRawFd, ptr::NonNull};
 use ManifestPathStep as Step;
@@ -26,6 +26,16 @@ pub enum ValidationSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidationOperation {
     WholeStat,
+    QualificationOpen,
+    QualificationHeldStat,
+    LinkRead,
+    LinkRecheck,
+    RestartOpen,
+    RestartHeldStat,
+    PushTarget,
+    TargetComponent,
+    Resume,
+    Replay,
     BaseHeldStat,
     RootHeldStat,
     ForwardNamedStat,
@@ -81,7 +91,14 @@ pub enum ManifestJoinKind {
     TerminalParent,
 }
 
-/// Position in the original walk, counting directory transitions from zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkComparison {
+    RetryPrefix,
+    Repeated,
+    Closing,
+}
+
+/// Position in the original walk, counting links and directory transitions from zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginalPosition {
     pub index: usize,
@@ -103,7 +120,7 @@ pub struct ManifestPathDiagnostic {
     pub statx_errno: Option<i32>,
     pub scoped: Vec<ScopedAttempt>,
     pub position: usize,
-    /// First search-only ascent, before any candidate name recovery.
+    /// Search-only ancestry witness, separate from candidate name recovery.
     pub ancestry_witness: bool,
     /// Distinguishes the recovered-base walk from the endpoint walk.
     pub recovered_prefix: bool,
@@ -122,6 +139,11 @@ pub struct ManifestPathDiagnostic {
     pub expected: Option<Tuple>,
     pub observed: Option<Tuple>,
     pub comparison: Option<ManifestJoinKind>,
+    pub link_comparison: Option<LinkComparison>,
+    pub expected_target: Option<ManifestLinkTarget>,
+    pub observed_target: Option<ManifestLinkTarget>,
+    /// Range within the active target at a component work cutoff.
+    pub target_range: Option<Range<usize>>,
 }
 
 impl fmt::Display for ManifestPathDiagnostic {
@@ -231,6 +253,7 @@ pub enum ManifestValidationOutcome<'fd> {
     Lookup,
     OriginalError(Box<ManifestPathDiagnostic>),
     Nonregular,
+    /// Reserved for compatibility. Ordinary links are resolved during validation.
     LinkHandoff {
         named: Tuple,
         role: ManifestPathLinkRole,
@@ -345,6 +368,10 @@ impl Site {
             expected: None,
             observed: None,
             comparison: None,
+            link_comparison: None,
+            expected_target: None,
+            observed_target: None,
+            target_range: None,
         }
     }
 
@@ -357,6 +384,8 @@ impl Site {
 
     fn io(&self, errno: i32) -> Box<Self> {
         let lost = match self.operation {
+            Op::LinkRead => matches!(errno, libc::ENOENT | libc::EINVAL | libc::ENOTDIR),
+            Op::LinkRecheck => errno == libc::ENOENT,
             Op::ForwardSearchOpen => matches!(errno, libc::ENOENT | libc::ENOTDIR),
             Op::ForwardNamedStat | Op::TerminalNamedStat | Op::EntryNamedStat => {
                 errno == libc::ENOENT && self.named.is_some()
@@ -423,6 +452,8 @@ pub(in super::super) trait Observations {
     }
     fn comparison(&self, _site: &Site) {}
     #[cfg(test)]
+    fn payment(&self, _site: &Site, _cost: usize, _paid: bool) {}
+    #[cfg(test)]
     fn adoption_error(&self, _site: &Site, _fd: RawFd) -> Option<i32> {
         None
     }
@@ -437,27 +468,39 @@ pub(in super::super) trait Observations {
     fn adopted(&self, _fd: RawFd, _stream_fd: RawFd) {}
     fn release(&self, _fd: RawFd, _stream: bool, _before: bool) {}
 }
-struct Native;
+#[cfg(test)]
+use super::super::path_tests::links;
+pub(in super::super) struct Native;
 impl Observations for Native {
+    #[cfg(test)]
+    fn payment(&self, site: &Site, cost: usize, paid: bool) {
+        links::payment(site, cost, paid);
+    }
+    #[cfg(test)]
+    fn comparison(&self, site: &Site) {
+        links::comparison(site);
+    }
     #[cfg(test)]
     fn read(&self, _site: &Site) -> Option<Result<Option<CString>, i32>> {
         audit::read();
-        None
+        links::read(_site)
     }
     #[cfg(test)]
     fn adopted(&self, fd: RawFd, stream: RawFd) {
         assert_eq!(fd, stream);
         audit::stream(fd, true);
+        links::adopted(fd);
     }
     #[cfg(test)]
     fn release(&self, fd: RawFd, stream: bool, before: bool) {
+        links::closing(fd, before);
         if stream && !before {
             audit::stream(fd, false);
         }
     }
     #[cfg(test)]
     fn dispatch(&self, site: &Site, request: Request<'_>) -> NativeResult {
-        audit::dispatch(Some(site), request)
+        links::dispatch(site, request).unwrap_or_else(|| audit::dispatch(Some(site), request))
     }
 }
 
@@ -470,20 +513,39 @@ struct Proof<'a> {
 
 impl<'a> Proof<'a> {
     fn charge(&mut self, site: &Site, cost: usize) -> ProofResult<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(cost)
-            .ok_or_else(|| site.stop(Reason::Exhausted))?;
+        let next = self.remaining.checked_sub(cost);
+        #[cfg(test)]
+        self.observations.payment(site, cost, next.is_some());
+        self.remaining = next.ok_or_else(|| site.stop(Reason::Exhausted))?;
         Ok(())
     }
 
-    fn request(&mut self, site: &Site, request: Request<'_>) -> ProofResult<Reply> {
+    fn request(&mut self, site: &Site, mut request: Request<'_>) -> ProofResult<Reply> {
+        if site.side == Original {
+            use ManifestPathPhase::*;
+            request.phase = match site.operation {
+                Op::BaseHeldStat => Some(BaseHeldStat),
+                Op::ForwardNamedStat => Some(ForwardNamedStat),
+                Op::ForwardSearchOpen => Some(ForwardSearchOpen),
+                Op::ForwardHeldStat => Some(ForwardHeldStat),
+                Op::ParentSearchOpen => Some(ParentSearchOpen),
+                Op::ParentHeldStat => Some(ParentHeldStat),
+                Op::TerminalNamedStat => Some(TerminalNamedStat),
+                _ => None,
+            };
+        }
         // Reserve cleanup before each possible acquisition. An original
         // entry comparison and its stat are indivisible, even on failure.
         let hit = site.operation == Op::EntryNamedStat && site.original.is_some();
         let reply = native::acquire(request, |attempt| {
-            let reserve = matches!(attempt.call, Call::OpenAt { .. } | Call::Scoped(_)) || hit;
-            self.charge(site, 1 + usize::from(reserve)).ok()?;
+            let extra = match attempt.call {
+                Call::OpenAt { .. } | Call::Scoped(_) => 1,
+                #[cfg(target_os = "linux")]
+                Call::Qualify(_) => 1,
+                Call::ReadLink { capacity, .. } => capacity.div_ceil(64),
+                _ => usize::from(hit),
+            };
+            self.charge(site, 1 + extra).ok()?;
             let result = self.observations.dispatch(site, attempt);
             if hit {
                 self.observations.comparison(site);
@@ -553,7 +615,11 @@ impl<'a> Proof<'a> {
         .map(Reply::metadata)
     }
 
-    fn open(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<OwnedFd> {
+    fn open(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<Owner> {
+        self.open_fd(site, fd, call).map(Owner::new)
+    }
+
+    fn open_fd(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<OwnedFd> {
         if site.side == Rooted
             && site.operation == Op::ForwardSearchOpen
             && let Call::OpenAt { name, .. } = call
@@ -624,7 +690,7 @@ impl<'a> Proof<'a> {
 
     fn stream(&mut self, site: &mut Site, parent: BorrowedFd<'_>) -> ProofResult<Stream<'a>> {
         site.operation = Op::ReadableOpen;
-        let fd = self.open(
+        let fd = self.open_fd(
             site,
             parent,
             Call::OpenAt {
@@ -676,6 +742,41 @@ impl<'a> Proof<'a> {
             .read(site)
             .unwrap_or_else(|| stream.native_read())
             .map_err(|e| site.io(e))
+    }
+}
+
+// Keep validation-only owners separate from discovery's public handoff.
+// In tests bracket the actual close so even immediate fd reuse is observable.
+struct Owner(Option<OwnedFd>);
+impl Owner {
+    fn new(fd: OwnedFd) -> Self {
+        Self(Some(fd))
+    }
+}
+impl AsFd for Owner {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_ref().expect("live owner").as_fd()
+    }
+}
+#[cfg(test)]
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let fd = self.as_fd().as_raw_fd();
+        audit::closing(fd, true);
+        drop(self.0.take());
+        audit::closing(fd, false);
+    }
+}
+enum Cursor<'a> {
+    Base(BorrowedFd<'a>),
+    Reached(Owner),
+}
+impl AsFd for Cursor<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Base(fd) => *fd,
+            Self::Reached(owner) => owner.as_fd(),
+        }
     }
 }
 
@@ -777,16 +878,18 @@ pub(in super::super) fn ascent_fixture(
         joins: Vec::new(),
         scoped: Vec::new(),
     }
-    .ascend(base, &records, root)
+    .ascend(base, &records, root, None)
 }
 
 #[derive(Default)]
 struct Originals {
     base: Option<Tuple>,
     directories: HashMap<ObjectKey, (Option<OriginalPosition>, Tuple)>,
-    bindings: HashMap<ObjectKey, HashMap<CString, Occurrences>>,
+    bindings: HashMap<ObjectKey, HashMap<Arc<CStr>, Occurrences>>,
     parents: HashMap<ObjectKey, Occurrences>,
     predecessors: Vec<Tuple>,
+    targets: HashMap<(ObjectKey, Arc<CStr>), (OriginalPosition, ManifestLinkTarget)>,
+    restart: Option<Tuple>,
 }
 
 impl Originals {
@@ -821,7 +924,7 @@ impl Originals {
         if let Some((first, expected)) = occurrences.first() {
             let mut repeat = site.clone();
             repeat.related = Some(first.clone());
-            if site.operation != Op::ParentHeldStat {
+            if site.operation != Op::ParentHeldStat && expected.file_type == libc::S_IFDIR {
                 // A prior name could only be passed after a matching held stat.
                 repeat.original_held = Some(*expected);
             }
@@ -862,7 +965,7 @@ impl Originals {
                 self.directory(site, reply)?;
             },
             Op::ForwardNamedStat | Op::TerminalNamedStat => {
-                let key = position.component.as_c_str().to_owned();
+                let key = position.component.name.clone();
                 let bindings = self
                     .bindings
                     .entry(from.object())
@@ -921,67 +1024,421 @@ impl ManifestOriginalRoute {
         match self.steps.get(index) {
             Some(Step::Forward { held, .. }) => *held,
             Some(Step::Parent { to, .. }) => *to,
+            Some(Step::Link { named, .. }) => *named,
             None => self.named,
         }
     }
 
     fn arrival(&self, site: &Site, root: Tuple) -> ProofResult<Option<usize>> {
-        for i in (0..=self.steps.len()).rev() {
-            let seen = if i == 0 {
-                self.base
-            } else {
-                self.expected(i - 1)
+        for (i, step) in self.steps.iter().enumerate().rev() {
+            let seen = match step {
+                Step::Link { restart: None, .. } => continue,
+                Step::Link {
+                    restart: Some(held),
+                    ..
+                } => return Ok(site.candidate(*held, root)?.then_some(i + 1)),
+                _ => self.expected(i),
             };
             if site.candidate(seen, root)? {
-                return Ok(Some(i));
+                return Ok(Some(i + 1));
             }
         }
-        Ok(None)
+        Ok(site.candidate(self.base, root)?.then_some(0))
+    }
+
+    fn linked(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::Link { .. }))
+    }
+
+    // Compare the actual cursor before touching the binding. The terminal is
+    // separate, so neither an early end nor an extra step can alias its index.
+    fn replay(&self, site: &mut Site, last: bool) -> ProofResult<()> {
+        let (name, parent, terminal) = match self.steps.get(site.position) {
+            Some(Step::Forward { name, from, .. } | Step::Parent { name, from, .. }) => {
+                (name, *from, false)
+            },
+            Some(Step::Link {
+                name, from, role, ..
+            }) => (name, *from, *role == ManifestPathLinkRole::Terminal),
+            None if site.position == self.steps.len() => {
+                (&self.terminal, self.terminal_parent, true)
+            },
+            None => return Err(site.stop(Reason::Changed)),
+        };
+        let actual = &site
+            .original
+            .as_ref()
+            .expect("original component")
+            .component;
+        // The target was compared before expansion. Rechecking its entire
+        // buffer here for every component would make a long target quadratic.
+        if actual.origin != name.origin
+            || actual.range != name.range
+            || actual.declaration != name.declaration
+            || actual.name != name.name
+            || terminal != last
+        {
+            return Err(site.stop(Reason::Changed));
+        }
+        site.check(parent, site.from.expect("live cursor"))?;
+        site.expected = Some(self.expected(site.position));
+        Ok(())
+    }
+}
+
+// Only suspended sources with an outstanding directory obligation are stacked.
+// Offsets advance monotonically. The directory cursor is never stacked.
+#[derive(Default)]
+struct Source {
+    span: Span,
+    link: Option<(OriginalPosition, ManifestLinkTarget)>,
+}
+impl Source {
+    fn bytes<'a>(&'a self, path: &'a CStr) -> &'a [u8] {
+        self.link
+            .as_ref()
+            .map_or(path.to_bytes(), |(_, t)| t.as_bytes())
     }
 }
 
 impl Proof<'_> {
-    fn original<'fd>(
+    #[cfg(target_os = "linux")]
+    fn qualify(
         &mut self,
-        base: BorrowedFd<'fd>,
+        mut site: Site,
+        base: BorrowedFd<'_>,
+        path: &CStr,
+        selection: Tuple,
+    ) -> ProofResult<()> {
+        site.operation = Op::QualificationOpen;
+        site.expected = Some(selection);
+        let Reply::Qualified(fd) = self.request(
+            &site,
+            Request {
+                fd: base.as_raw_fd(),
+                phase: None,
+                call: Call::Qualify(path),
+            },
+        )?
+        else {
+            unreachable!("qualification reply")
+        };
+        let owner = Owner::new(fd);
+        site.operation = Op::QualificationHeldStat;
+        let held = self.stat(&site, owner.as_fd(), Call::Stat)?;
+        self.compare(&mut site, selection, held)
+    }
+
+    fn compare_target(
+        &mut self,
+        mut site: Site,
+        kind: LinkComparison,
+        old: &ManifestLinkTarget,
+        new: &ManifestLinkTarget,
+    ) -> ProofResult<()> {
+        site.link_comparison = Some(kind);
+        site.expected_target = Some(old.clone());
+        site.observed_target = Some(new.clone());
+        site.native = Some(NativeOperation::Readlinkat);
+        self.charge(&site, old.as_bytes().len().div_ceil(64))?;
+        self.observations.comparison(&site);
+        let agrees = if kind == LinkComparison::RetryPrefix {
+            new.as_bytes().starts_with(old.as_bytes())
+        } else {
+            new == old
+        };
+        if agrees {
+            Ok(())
+        } else {
+            Err(site.stop(Reason::Changed))
+        }
+    }
+
+    fn link_target(
+        &mut self,
+        mut site: Site,
+        parent: BorrowedFd<'_>,
+        records: &mut Originals,
+        replay: Option<&ManifestOriginalRoute>,
+    ) -> ProofResult<ManifestLinkTarget> {
+        let original = site.original.clone().expect("link occurrence");
+        let from = site.from.expect("link parent");
+        let name = original.component.as_c_str();
+        let named = site.named.expect("link binding");
+        site.operation = Op::LinkRead;
+        site.expected = Some(named);
+        let mut capacity = 256;
+        let mut prefix = None;
+        let target = loop {
+            let Reply::Link(bytes) = self.request(
+                &site,
+                Request {
+                    fd: parent.as_raw_fd(),
+                    phase: None,
+                    call: Call::ReadLink { name, capacity },
+                },
+            )?
+            else {
+                unreachable!("link read reply")
+            };
+            if let Some(previous) = &prefix {
+                self.compare_target(site.clone(), LinkComparison::RetryPrefix, previous, &bytes)?;
+            }
+            if bytes.as_bytes().len() < capacity {
+                break bytes;
+            }
+            prefix = Some(bytes);
+            capacity = capacity
+                .checked_mul(2)
+                .filter(|n| *n <= isize::MAX as usize)
+                .ok_or_else(|| site.stop(Reason::Exhausted))?;
+        };
+        if target.as_bytes().is_empty() {
+            return Err(site.stop(Reason::Changed));
+        }
+        site.operation = Op::LinkRecheck;
+        site.check(named, self.stat(&site, parent, no_follow(name))?)?;
+        site.operation = Op::LinkRead;
+        if let Some(route) = replay {
+            let Some(Step::Link { target: old, .. }) = route.steps.get(site.position) else {
+                return Err(site.stop(Reason::Changed));
+            };
+            self.compare_target(site, LinkComparison::Closing, old, &target)?;
+        } else {
+            let key = (from.object(), original.component.name.clone());
+            if let Some((prior, old)) = records.targets.get(&key) {
+                site.related = Some(prior.clone());
+                self.compare_target(site, LinkComparison::Repeated, old, &target)?;
+            } else {
+                records.targets.insert(key, (original, target.clone()));
+            }
+        }
+        Ok(target)
+    }
+
+    fn restart(
+        &mut self,
+        site: &mut Site,
+        fd: BorrowedFd<'_>,
+        records: &mut Originals,
+    ) -> ProofResult<(Owner, Tuple)> {
+        site.operation = Op::RestartOpen;
+        site.expected = records.restart;
+        let owner = self.open(site, fd, search(c"/"))?;
+        site.operation = Op::RestartHeldStat;
+        let held = self.stat(site, owner.as_fd(), Call::Stat)?;
+        if let Some(prior) = records.restart {
+            site.check(prior, held)?;
+        }
+        if site.stage == Initial {
+            records.directory(site, held)?;
+            records.restart = Some(held);
+            records.predecessors.clear();
+        }
+        Ok((owner, held))
+    }
+
+    fn original(
+        &mut self,
+        base: BorrowedFd<'_>,
         path: &CStr,
         selection: Tuple,
         records: &mut Originals,
         replay: Option<&ManifestOriginalRoute>,
-    ) -> ProofResult<ManifestPathOutcome<'fd>> {
+    ) -> ProofResult<ManifestOriginalRoute> {
         let stage = if replay.is_some() { Closing } else { Initial };
-        walk(base, path, selection, |request, at| {
-            let op = request.phase.expect("original phase").into();
-            let mut site = Site::new(stage, Original, op, at.position);
-            site.from = at.from;
-            site.named = at.named;
-            if let Some(name) = at.name {
-                site.name = Some(name.as_c_str().to_owned());
-                site.original = Some(OriginalPosition {
-                    index: at.position,
-                    component: name.clone(),
-                });
+        let mut start = Site::new(stage, Original, Op::BaseHeldStat, 0);
+        start.expected = records.base;
+        let base_held = self.stat(&start, base, Call::Stat)?;
+        if let Some(route) = replay {
+            start.check(route.base, base_held)?;
+        } else {
+            records.record(self, &mut start, base_held, selection)?;
+        }
+        let mut cursor = Cursor::Base(base);
+        let mut current = base_held;
+        let mut steps = Vec::new();
+        let mut source = Source::default();
+        let mut pending = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut qualified = false;
+        loop {
+            let mut site = Site::new(stage, Original, Op::TargetComponent, steps.len());
+            site.from = Some(current);
+            if let Some((position, _)) = &source.link {
+                site.original = Some(position.clone());
             }
+            let range = match &source.link {
+                Some((_, target)) => source.span.next(target.as_bytes()),
+                None => source.span.next(path.to_bytes()),
+            };
+            let Some(range) = range else {
+                site.operation = Op::Resume;
+                let Some(previous) = pending.pop() else {
+                    return Err(site.stop(Reason::Changed));
+                };
+                self.charge(&site, 1)?;
+                source = previous;
+                continue;
+            };
+            let bytes = source.bytes(path);
+            let last = range.end == bytes.len() && pending.is_empty();
+            let part = &bytes[range.clone()];
+            if let Some((_, target)) = &source.link {
+                site.observed_target = Some(target.clone());
+                site.target_range = Some(range.clone());
+                self.charge(&site, 1)?;
+                site.observed_target = None;
+                site.target_range = None;
+            }
+            if part == b"." {
+                continue;
+            }
+            let mut name =
+                ManifestPathComponent::from_bytes(part, range.clone()).ok_or_else(|| {
+                    site.observed_target = source.link.as_ref().map(|(_, t)| t.clone());
+                    site.target_range = Some(range);
+                    site.stop(Reason::Changed)
+                })?;
+            if let Some((position, target)) = &source.link {
+                name.target = Some(target.clone());
+                name.origin = ManifestPathOrigin::Link(position.index);
+                name.declaration = position.component.declaration_range();
+            }
+            site.name = Some(name.as_c_str().to_owned());
+            site.original = Some(OriginalPosition {
+                index: steps.len(),
+                component: name.clone(),
+            });
+            let from = current;
+            let parent = part == b"..";
             if let Some(route) = replay {
-                site.expected = Some(if at.name.is_none() {
-                    route.base
-                } else {
-                    route.expected(at.position)
-                });
-                if matches!(op, Op::ForwardNamedStat | Op::TerminalNamedStat) {
-                    site.named = site.expected;
+                site.operation = Op::Replay;
+                if source.link.is_some() {
+                    self.charge(&site, 1)?;
                 }
+                route.replay(&mut site, last)?;
             }
-            let reply = self.request(&site, request)?;
-            if let Reply::Metadata(tuple) = &reply {
+            if !parent {
+                site.operation = if last {
+                    Op::TerminalNamedStat
+                } else {
+                    Op::ForwardNamedStat
+                };
+                site.named = site.expected;
+                let named = self
+                    .stat(&site, cursor.as_fd(), no_follow(name.as_c_str()))
+                    .map_err(|mut error| {
+                        // A repeated name can disappear before its second
+                        // successful observation, including on a detour.
+                        if stage == Initial
+                            && error.errno == Some(libc::ENOENT)
+                            && let Some((prior, binding)) = records
+                                .bindings
+                                .get(&from.object())
+                                .and_then(|names| names.get(name.as_c_str()))
+                                .and_then(|history| history.first())
+                        {
+                            error.related = Some(prior.clone());
+                            error.named = Some(*binding);
+                            error.reason = Reason::LostBinding;
+                        }
+                        error
+                    })?;
                 if let Some(expected) = site.expected {
-                    site.check(expected, *tuple)?;
+                    site.check(expected, named)?;
                 } else {
-                    records.record(self, &mut site, *tuple, selection)?;
+                    records.record(self, &mut site, named, selection)?;
+                }
+                site.named = Some(named);
+                if named.file_type == libc::S_IFLNK {
+                    #[cfg(target_os = "linux")]
+                    if !qualified {
+                        self.qualify(site.clone(), base, path, selection)?;
+                        qualified = true;
+                    }
+                    let target = self.link_target(site.clone(), cursor.as_fd(), records, replay)?;
+                    site.operation = Op::PushTarget;
+                    site.observed_target = Some(target.clone());
+                    // One push plus a linear scan, CString validation and
+                    // copy, shared component storage and diagnostic spelling.
+                    // Closing also compares each component with Initial.
+                    let blocks = target.as_bytes().len().div_ceil(64);
+                    self.charge(&site, 1 + blocks * (5 + usize::from(replay.is_some())))?;
+                    let restart = if target.as_bytes().starts_with(b"/") {
+                        let (owner, held) = self.restart(&mut site, cursor.as_fd(), records)?;
+                        cursor = Cursor::Reached(owner);
+                        current = held;
+                        Some(held)
+                    } else {
+                        None
+                    };
+                    let role = if last {
+                        ManifestPathLinkRole::Terminal
+                    } else {
+                        ManifestPathLinkRole::Intermediate
+                    };
+                    steps.push(Step::Link {
+                        name,
+                        from,
+                        named,
+                        role,
+                        target: target.clone(),
+                        restart,
+                    });
+                    if source.span.offset < source.bytes(path).len() {
+                        pending.push(source);
+                    }
+                    source = Source {
+                        span: Span::default(),
+                        link: Some((site.original.expect("link"), target)),
+                    };
+                    continue;
+                }
+                if last {
+                    return Ok(ManifestOriginalRoute {
+                        base: base_held,
+                        steps,
+                        terminal_parent: current,
+                        terminal: name,
+                        named,
+                    });
                 }
             }
-            Ok(reply)
-        })
+            site.operation = if parent {
+                Op::ParentSearchOpen
+            } else {
+                Op::ForwardSearchOpen
+            };
+            let owner = self.open(&site, cursor.as_fd(), search(name.as_c_str()))?;
+            site.operation = if parent {
+                Op::ParentHeldStat
+            } else {
+                Op::ForwardHeldStat
+            };
+            current = self.stat(&site, owner.as_fd(), Call::Stat)?;
+            if let Some(expected) = site.expected {
+                site.check(expected, current)?;
+            } else {
+                records.record(self, &mut site, current, selection)?;
+            }
+            steps.push(match site.named {
+                Some(named) => Step::Forward {
+                    name,
+                    from,
+                    named,
+                    held: current,
+                },
+                None => Step::Parent {
+                    name,
+                    from,
+                    to: current,
+                },
+            });
+            cursor = Cursor::Reached(owner);
+        }
     }
 
     fn ascend(
@@ -989,21 +1446,47 @@ impl Proof<'_> {
         base: BorrowedFd<'_>,
         records: &Originals,
         root: Tuple,
+        replay: Option<&[ManifestParentRelation]>,
     ) -> ProofResult<Vec<ManifestParentRelation>> {
-        let mut cursor = ManifestPathParent::BorrowedBase(base);
-        let mut site = Site::new(Initial, Recovery, Op::BaseHeldStat, 0);
+        let stage = if replay.is_some() { Closing } else { Initial };
+        let mut cursor = Cursor::Base(base);
+        let mut site = Site::new(stage, Recovery, Op::BaseHeldStat, 0);
         site.ancestry_witness = true;
-        let mut child = self.stat(&site, base, Call::Stat)?;
-        site.check(records.base.expect("observed base"), child)?;
+        let mut child = if let Some(restart) = records.restart {
+            site.operation = Op::RestartOpen;
+            site.name = Some(c"/".to_owned());
+            let fresh = self.open(&site, base, search(c"/"))?;
+            site.operation = Op::RestartHeldStat;
+            let held = self.stat(&site, fresh.as_fd(), Call::Stat)?;
+            site.check(restart, held)?;
+            cursor = Cursor::Reached(fresh);
+            held
+        } else {
+            let held = self.stat(&site, base, Call::Stat)?;
+            site.check(records.base.expect("observed base"), held)?;
+            held
+        };
         let mut ancestry = Vec::new();
         loop {
-            let mut site = Site::new(Initial, Recovery, Op::ParentSearchOpen, ancestry.len());
+            let mut site = Site::new(stage, Recovery, Op::ParentSearchOpen, ancestry.len());
             site.ancestry_witness = true;
             site.from = Some(child);
             site.name = Some(c"..".to_owned());
             let up = self.open(&site, cursor.as_fd(), search(c".."))?;
             site.operation = Op::ParentHeldStat;
             let parent = self.stat(&site, up.as_fd(), Call::Stat)?;
+            if let Some(prior) = replay {
+                let Some(hop) = prior.get(site.position) else {
+                    return Err(site.stop(Reason::Changed));
+                };
+                site.check(hop.child, child)?;
+                self.compare(&mut site, hop.parent, parent)?;
+            }
+            if let Some(restart) = records.restart {
+                // This witness starts at a newly held /. Its parent must be
+                // itself, even if an unrelated directory could reach root.
+                site.check(restart, parent)?;
+            }
             if let Some(hops) = records.parents.get(&child.object()) {
                 for (hop, expected) in hops {
                     site.original = Some(hop.clone());
@@ -1018,9 +1501,12 @@ impl Proof<'_> {
             ancestry.push(ManifestParentRelation { child, parent });
             records.corroborate(&site, parent)?;
             if site.candidate(root, parent)? || site.candidate(child, parent)? {
+                if replay.is_some_and(|prior| prior.len() != ancestry.len()) {
+                    return Err(site.stop(Reason::Changed));
+                }
                 return Ok(ancestry);
             }
-            cursor = ManifestPathParent::OwnedReached(up);
+            cursor = Cursor::Reached(up);
             child = parent;
         }
     }
@@ -1031,7 +1517,7 @@ impl Proof<'_> {
         records: &Originals,
         route: &mut ManifestPathProof,
     ) -> ProofResult<()> {
-        let mut cursor = ManifestPathParent::BorrowedBase(base);
+        let mut cursor = Cursor::Base(base);
         let site = Site::new(Initial, Recovery, Op::BaseHeldStat, 0);
         let mut child = self.stat(&site, base, Call::Stat)?;
         site.check(route.original.base, child)?;
@@ -1051,7 +1537,7 @@ impl Proof<'_> {
                 name,
                 original: None,
             });
-            cursor = ManifestPathParent::OwnedReached(up);
+            cursor = Cursor::Reached(up);
             child = parent;
         }
         let kind = ManifestJoinKind::RecoveredRoot;
@@ -1169,6 +1655,7 @@ impl Proof<'_> {
             .skip(route.arrival.unwrap_or(0))
         {
             match step {
+                Step::Link { .. } => {},
                 Step::Forward {
                     name, from, held, ..
                 } => route.endpoint.push(ManifestDirectoryEdge {
@@ -1213,7 +1700,7 @@ impl Proof<'_> {
         stage: ValidationStage,
         prefix: bool,
     ) -> ProofResult<()> {
-        let mut cursor = ManifestPathParent::BorrowedBase(root);
+        let mut cursor = Cursor::Base(root);
         let mut parent = route.root;
         let edges = if prefix {
             &route.recovered
@@ -1246,7 +1733,7 @@ impl Proof<'_> {
                 site.check(edge.parent, observed)?;
                 self.join(site, ManifestJoinKind::RecoveredParent, parent, observed)?;
             }
-            cursor = ManifestPathParent::OwnedReached(reached);
+            cursor = Cursor::Reached(reached);
             parent = held;
         }
         if prefix {
@@ -1285,7 +1772,13 @@ impl Proof<'_> {
         let index = route.arrival.unwrap_or(route.ancestry.len());
         let expected = match route.arrival {
             Some(0) => route.original.base,
-            Some(i) => route.original.expected(i - 1),
+            Some(i) => match &route.original.steps[i - 1] {
+                Step::Link {
+                    restart: Some(held),
+                    ..
+                } => *held,
+                _ => route.original.expected(i - 1),
+            },
             None => route.ancestry.last().expect("witnessed root").parent,
         };
         self.join(
@@ -1321,42 +1814,7 @@ impl Proof<'_> {
             return Ok(Nonregular);
         };
         let mut records = Originals::default();
-        let original = match self.original(base, path, selection, &mut records, None)? {
-            ManifestPathOutcome::Regular {
-                steps, name, named, ..
-            } => {
-                let base = records.base.expect("original base");
-                let terminal_parent = match steps.last() {
-                    Some(Step::Forward { held, .. }) => *held,
-                    Some(Step::Parent { to, .. }) => *to,
-                    None => base,
-                };
-                ManifestOriginalRoute {
-                    steps,
-                    base,
-                    terminal: name,
-                    named,
-                    terminal_parent,
-                }
-            },
-            ManifestPathOutcome::LinkHandoff {
-                named,
-                role,
-                name,
-                steps,
-                parent,
-                ..
-            } => {
-                return Ok(LinkHandoff {
-                    named,
-                    role,
-                    name,
-                    steps,
-                    parent,
-                })
-            },
-            _ => unreachable!("component walk after regular selection"),
-        };
+        let original = self.original(base, path, selection, &mut records, None)?;
         let root_stat = Site::new(Initial, Rooted, Op::RootHeldStat, 0);
         let held = self.stat(&root_stat, root, Call::Stat)?;
         if base.as_raw_fd() == root.as_raw_fd() {
@@ -1374,47 +1832,74 @@ impl Proof<'_> {
             joins: Vec::new(),
             scoped: Vec::new(),
         };
+        let mut self_parent = false;
         if arrival.is_none() {
-            route.ancestry = self.ascend(base, &records, held)?;
-            if !root_stat.candidate(held, route.ancestry.last().expect("nonempty ascent").parent)? {
-                return Ok(Outside {
-                    root: held,
-                    original: Box::new(route.original),
-                    witness: ManifestOutsideWitness::SelfParent {
-                        ancestry: route.ancestry,
-                    },
-                    joins: std::mem::take(&mut self.joins),
-                });
+            route.ancestry = self.ascend(base, &records, held, None)?;
+            self_parent = !root_stat
+                .candidate(held, route.ancestry.last().expect("nonempty ascent").parent)?;
+            if !self_parent {
+                self.recover(base, &records, &mut route)?;
             }
-            self.recover(base, &records, &mut route)?;
         }
-        self.root_join(&route, Initial, held)?;
-        if let Some(departure) = self.endpoint(&mut route)? {
+        let mut departure = None;
+        if !self_parent {
+            self.root_join(&route, Initial, held)?;
+            departure = self.endpoint(&mut route)?;
+            if departure.is_none() {
+                self.rooted(root, &route, Initial)?;
+            }
+        }
+        let outside = self_parent || departure.is_some();
+        if !outside || route.original.linked() {
+            let mut whole = Site::new(Closing, Original, Op::WholeStat, 0);
+            whole.expected = Some(selection);
+            whole.check(
+                selection,
+                self.selection(&whole, base, path, initial)?
+                    .expect("closing checks even a nonregular result"),
+            )?;
+            let repeated =
+                self.original(base, path, selection, &mut records, Some(&route.original))?;
+            let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
+            let observed = self.stat(&closing, root, Call::Stat)?;
+            closing.check(held, observed)?;
+            if repeated.arrival(&closing, observed)? != arrival {
+                return Err(closing.stop(Reason::Changed));
+            }
+            if self_parent {
+                self.ascend(base, &records, observed, Some(&route.ancestry))?;
+            } else {
+                self.root_join(&route, Closing, observed)?;
+                if let Some(index) = departure {
+                    // Recompute from the actual Closing movements. The public
+                    // Outside witness retains the Initial chronology.
+                    let initial = std::mem::replace(&mut route.original, repeated);
+                    if self.endpoint(&mut route)? != Some(index) {
+                        return Err(closing.stop(Reason::Changed));
+                    }
+                    route.original = initial;
+                } else {
+                    self.rooted(root, &route, Closing)?;
+                }
+            }
+        }
+        if outside {
+            let witness = match departure {
+                Some(departure) => ManifestOutsideWitness::Departure {
+                    arrival: arrival.ok_or_else(|| root_stat.stop(Reason::Changed))?,
+                    departure,
+                },
+                None => ManifestOutsideWitness::SelfParent {
+                    ancestry: route.ancestry,
+                },
+            };
             return Ok(Outside {
                 root: held,
                 original: Box::new(route.original),
-                witness: ManifestOutsideWitness::Departure {
-                    arrival: arrival.expect("departure from visited root"),
-                    departure,
-                },
+                witness,
                 joins: std::mem::take(&mut self.joins),
             });
         }
-        self.rooted(root, &route, Initial)?;
-
-        let mut whole = Site::new(Closing, Original, Op::WholeStat, 0);
-        whole.expected = Some(selection);
-        whole.check(
-            selection,
-            self.selection(&whole, base, path, initial)?
-                .expect("closing checks even a nonregular result"),
-        )?;
-        self.original(base, path, selection, &mut records, Some(&route.original))?;
-        let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
-        let observed = self.stat(&closing, root, Call::Stat)?;
-        closing.check(held, observed)?;
-        self.root_join(&route, Closing, observed)?;
-        self.rooted(root, &route, Closing)?;
         route.joins = std::mem::take(&mut self.joins);
         route.scoped = std::mem::take(&mut self.scoped);
         Ok(Confirmed(Box::new(route)))
@@ -1423,13 +1908,13 @@ impl Proof<'_> {
 
 /// Confirm an existing named regular file at validation time. Supply the selected
 /// manifest directory in both roles for local declarations, or a separately held
-/// repository root for Git. No file content is opened. Only an initial link
-/// handoff borrows or owns a descriptor. Launch requires fresh resolution.
+/// repository root for Git. No file content is opened. Ordinary links are resolved from their
+/// live parent. No validation descriptor escapes. Launch requires fresh resolution.
 ///
 /// Each observation requires the native evidence described by
 /// [super::discover_manifest_path]. The 65,536-unit budget includes every
 /// native attempt, including supplemental calls and ordinary retries of
-/// unsupported scoped opens. At most three additional directory descriptors
+/// unsupported scoped opens. At most three additional descriptors
 /// are live. Closing repeats the original selection and both named walks.
 /// Missing or incomparable evidence is insufficient, while disagreement
 /// between comparable observations contradicts the proof.

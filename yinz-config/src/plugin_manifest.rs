@@ -17,10 +17,11 @@ mod text;
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use paths::{
-    discover_manifest_path, native::*, validation::*, ManifestPathAdmissionError,
-    ManifestPathAuxiliaryError, ManifestPathComponent, ManifestPathDeclaration,
-    ManifestPathDiscovery, ManifestPathField, ManifestPathLinkRole, ManifestPathOutcome,
-    ManifestPathParent, ManifestPathPhase, ManifestPathStep, NativePathMetadata,
+    discover_manifest_path, native::*, validation::*, ManifestLinkTarget,
+    ManifestPathAdmissionError, ManifestPathAuxiliaryError, ManifestPathComponent,
+    ManifestPathDeclaration, ManifestPathDiscovery, ManifestPathField, ManifestPathLinkRole,
+    ManifestPathOrigin, ManifestPathOutcome, ManifestPathParent, ManifestPathPhase,
+    ManifestPathStep, NativePathMetadata,
 };
 
 /// Inclusive limit on the decoded UTF-8 bytes of one path or program declaration.

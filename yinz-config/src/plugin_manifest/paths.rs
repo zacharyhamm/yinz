@@ -9,6 +9,7 @@ use std::{
     ops::Range,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
+    sync::Arc,
 };
 
 pub(super) mod native;
@@ -172,20 +173,37 @@ impl fmt::Display for ManifestPathAdmissionError<'_> {
 
 impl std::error::Error for ManifestPathAdmissionError<'_> {}
 
-/// A native component and its half-open byte range in the original decoded spelling.
+/// The source of a native component's byte range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestPathOrigin {
+    Declaration,
+    /// Zero-based position of the supplying Link in the original chronology.
+    Link(usize),
+}
+
+/// A native component with byte offsets into its own source, which need not be UTF-8.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ManifestPathComponent {
-    name: CString,
+    name: Arc<CStr>,
     range: Range<usize>,
+    origin: ManifestPathOrigin,
+    declaration: Range<usize>,
+    target: Option<ManifestLinkTarget>,
 }
 
 impl ManifestPathComponent {
     pub(super) fn new(bytes: &[u8], range: Range<usize>) -> Self {
-        Self {
-            // The bytes came from the non-NUL portion of a CStr.
-            name: CString::new(bytes).expect("native path component contains no NUL"),
+        Self::from_bytes(bytes, range).expect("admitted C string")
+    }
+
+    fn from_bytes(bytes: &[u8], range: Range<usize>) -> Option<Self> {
+        Some(Self {
+            origin: ManifestPathOrigin::Declaration,
+            declaration: range.clone(),
+            target: None,
+            name: CString::new(bytes).ok()?.into(),
             range,
-        }
+        })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -196,6 +214,21 @@ impl ManifestPathComponent {
         &self.name
     }
 
+    pub fn origin(&self) -> ManifestPathOrigin {
+        self.origin
+    }
+
+    /// The outermost component in the decoded declaration.
+    pub fn declaration_range(&self) -> Range<usize> {
+        self.declaration.clone()
+    }
+
+    /// Raw bytes for a link-sourced range, also available on a refusal
+    /// without retaining the entire chronology.
+    pub fn source_target(&self) -> Option<&[u8]> {
+        self.target.as_ref().map(ManifestLinkTarget::as_bytes)
+    }
+
     pub fn range(&self) -> Range<usize> {
         self.range.clone()
     }
@@ -204,6 +237,7 @@ impl ManifestPathComponent {
 impl fmt::Debug for ManifestPathComponent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManifestPathComponent")
+            .field("origin", &self.origin)
             .field("range", &self.range)
             .finish()
     }
@@ -218,9 +252,34 @@ pub struct NativePathMetadata {
     pub attachment: NativeAttachment,
 }
 
-/// A directory transition in the order it was encountered in the original operand.
+/// Immutable native link bytes. Formatting never dumps the raw path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManifestLinkTarget(pub(super) Arc<Vec<u8>>);
+
+impl ManifestLinkTarget {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ManifestLinkTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "link target ({} bytes)", self.0.len())
+    }
+}
+
+/// One original occurrence. Discovery stops before recording a link.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ManifestPathStep {
+    Link {
+        name: ManifestPathComponent,
+        from: NativePathMetadata,
+        named: NativePathMetadata,
+        role: ManifestPathLinkRole,
+        target: ManifestLinkTarget,
+        /// Held / for an absolute target. Relative links leave the cursor in place.
+        restart: Option<NativePathMetadata>,
+    },
     Forward {
         name: ManifestPathComponent,
         from: NativePathMetadata,
@@ -563,7 +622,7 @@ pub(super) fn discover_relative_with<'a>(
         },
     };
     let mut directories = std::collections::HashMap::new();
-    walk(base, path, selected, |request, site| {
+    discover_components(base, path, selected, |request, site| {
         let phase = request.phase.expect("component operation");
         let expected = if phase == ManifestPathPhase::TerminalNamedStat {
             Some(selected)
@@ -660,16 +719,33 @@ pub(super) fn discover_relative_with<'a>(
     .unwrap_or_else(|outcome| outcome)
 }
 
-// Both policies see each result before the next operation or link handoff.
+// Split one immutable source without normalizing it or looking ahead into a
+// suspended suffix. A trailing separator always imposes directory semantics.
+#[derive(Default)]
+struct Span {
+    offset: usize,
+}
+
+impl Span {
+    fn next(&mut self, source: &[u8]) -> Option<Range<usize>> {
+        while source.get(self.offset) == Some(&b'/') {
+            self.offset += 1;
+        }
+        let start = self.offset;
+        while self.offset < source.len() && source[self.offset] != b'/' {
+            self.offset += 1;
+        }
+        (start < self.offset).then_some(start..self.offset)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WalkSite<'a> {
-    position: usize,
     name: Option<&'a ManifestPathComponent>,
-    from: Option<NativePathMetadata>,
     named: Option<NativePathMetadata>,
 }
 
-fn walk<'a, E>(
+fn discover_components<'a, E>(
     base: BorrowedFd<'a>,
     path: &CStr,
     initial_selection: NativePathMetadata,
@@ -684,29 +760,24 @@ fn walk<'a, E>(
             call: Call::Stat,
         },
         WalkSite {
-            position: 0,
             name: None,
-            from: None,
             named: None,
         },
     )?
     .metadata();
     let mut steps = Vec::new();
 
-    let mut start = 0;
-    for bytes in path.to_bytes().split(|byte| *byte == b'/') {
-        let range = start..start + bytes.len();
-        start = range.end + 1;
+    let mut span = Span::default();
+    while let Some(range) = span.next(path.to_bytes()) {
+        let bytes = &path.to_bytes()[range.clone()];
         let last = range.end == path.to_bytes().len();
-        if !last && matches!(bytes, b"" | b".") {
+        if !last && bytes == b"." {
             continue;
         }
         let name = ManifestPathComponent::new(bytes, range);
         let from = current;
         let mut site = WalkSite {
-            position: steps.len(),
             name: Some(&name),
-            from: Some(from),
             named: None,
         };
         let fd = parent.as_fd().as_raw_fd();
@@ -820,6 +891,12 @@ pub(super) enum Call<'a> {
         name: &'a CStr,
         flags: i32,
     },
+    ReadLink {
+        name: &'a CStr,
+        capacity: usize,
+    },
+    #[cfg(target_os = "linux")]
+    Qualify(&'a CStr),
     Scoped(&'a CStr),
     #[cfg(target_os = "linux")]
     Fallback(&'a CStr),
@@ -838,6 +915,9 @@ pub(super) struct Request<'a> {
 pub(super) enum Reply {
     Metadata(NativePathMetadata),
     Directory(OwnedFd),
+    Link(ManifestLinkTarget),
+    #[cfg(target_os = "linux")]
+    Qualified(OwnedFd),
     #[cfg(target_os = "linux")]
     Partial(PartialStatx),
     #[cfg(target_os = "macos")]

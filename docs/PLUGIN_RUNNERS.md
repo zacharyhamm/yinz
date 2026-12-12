@@ -1141,9 +1141,42 @@ macOS. Pass the declaration, the held selected manifest directory and the held
 containment root, in that order. For local plugins pass the same descriptor
 twice. For Git plugins keep the selected directory as the lookup base and pass
 the separately pinned repository root last. The validator shares discovery's
-admission, lookup bypass, original selection and initial link handoffs. It
-never opens the terminal for content. An admitted `ManifestPathValidation`
-retains the declaration and any successful initial selection.
+admission, lookup bypass and original selection. An admitted
+`ManifestPathValidation` retains the declaration and any successful initial
+selection. No validation handle escapes, and the validator never reads file
+content.
+
+#517 resolves ordinary intermediate and terminal links after a regular
+selection. Discovery still stops at the first link. Validation records a
+`ManifestPathStep::Link` at each occurrence with its role, actual parent,
+no-follow binding, raw target and, for absolute targets, the held identity
+of `/`. A component's `origin()` identifies the declaration or the supplying
+link's zero-based step index. Its `range()` indexes bytes in that source.
+`source_target()` retains the native bytes even on a diagnostic, and
+`declaration_range()` gives the outer declaration component. Targets need
+not be UTF-8.
+
+The walk reads a single name with `readlinkat` from its live parent and
+checks the binding again. A full 256-byte buffer requires a fresh read at
+twice the capacity, repeated until the result fits with room to spare.
+Every retry must match the entire preceding prefix. A repeat of a link in
+one parent must agree on both binding and complete text. The walk pauses
+the remaining suffix while traversing each target in native order. Relative
+links start at their parent. Absolute targets restart at a fresh search
+handle for `/`. Separators, dots and parent hops retain their directory
+requirements through each resumption. The validator never passes a flattened
+expansion to the kernel or uses procfs to reconstruct a path.
+
+On Linux the first link in **each** original walk requires one independent
+`openat2` from the borrowed manifest directory on the untouched declaration.
+It uses `O_PATH | O_CLOEXEC`, zero mode and only `RESOLVE_NO_MAGICLINKS`.
+A held empty-name `statx` must corroborate the entire selected regular tuple
+before expansion. The handle is released immediately. Unavailability of
+either operation yields `Insufficient` with the original field, operation
+and cause. There is no ordinary retry for this required open. The optional
+rooted directory opens described below have their own retry policy. On
+macOS the original followed lookup and the named and held observations
+below supply the native evidence.
 
 #518 requires platform attachment evidence during discovery, initial
 validation and closing. A known nonregular initial type still takes
@@ -1182,11 +1215,15 @@ device or inode yields `Contradiction` immediately, even on a discarded
 detour. On agreement, the validator keeps every position and continues with
 the usual opens and held checks.
 
-The last observed arrival at the root determines the suffix to walk from it.
-A subsequent departure through its parent can establish `Outside`. When the
-original route never visits the root, a search-only ascent from the selected
-directory checks every overlapping parent observation before deciding where
-to stop. A native self-parent reached short of the root establishes a
+The last actual arrival at the root since the final absolute restart (or
+since the base if none) determines the suffix to walk from it. Link names
+and cancelled edges do not appear in the downward route. The original
+chronology retains every detour. An absolute restart without a subsequent
+root visit requires a fresh search handle for `/` and its self-parent hop.
+A departure through the containment root's parent after the last arrival
+can establish `Outside`. When there is no absolute restart or root visit,
+a search-only ascent from the selected directory checks every overlapping
+parent observation before deciding where to stop. A native self-parent reached short of the root establishes a
 separate `Outside` witness. Only an ascent that reaches the root needs
 directory enumeration. A second ascent
 checks the same relations and recovers exact native names one component at
@@ -1197,6 +1234,12 @@ separate comparison during the original walk, ascent and name recovery.
 A matching entry stat reserves its first comparison even if the stat fails.
 An unrelated entry that disappeared can be skipped while a match remains
 possible.
+
+With links, both forms of `Outside` require a closing pass. It repeats the
+untouched selection, qualification where applicable, original names, link
+bindings and bytes, exact terminal parent and name, and held root. It also
+rechecks the departure or every ascent hop through the same self-parent.
+Link-free outside results still finish in the initial pass.
 
 `Confirmed` requires independent traversal from the held root and a closing
 repeat of the unchanged original selection, original walk, recovered prefix,
@@ -1219,13 +1262,17 @@ Both open paths require fresh held corroboration. The proof or refusal
 retains scoped attempts by stage, route and position, including each
 original errno independently of subsequent failures.
 
-The proof uses at most three additional directory descriptors and one
+The proof uses at most three additional descriptors in total, including
+transient qualification owners. Discovery uses at most two. Validation has one
 65,536-unit allowance independent of admission. Native attempts, including
 supplemental queries, retries, stream adoption and each directory read,
 and positional comparisons consume work. Each possible acquisition reserves
-its release before dispatch. Exhaustion yields
-`Insufficient`. Confirmation describes the observations at validation time.
-Launch re-resolves the path under #406.
+its release before dispatch. A link read prepays one attempt plus one unit
+per started 64 bytes of capacity. Target scans, copies and comparisons
+also pay by 64-byte blocks. Target components including dots, span pushes,
+resumptions and replay share the same allowance across both passes.
+Exhaustion yields `Insufficient`. Confirmation describes the observations
+at validation time. Launch re-resolves the path under #406.
 
 These observations describe what each native operation saw at that instant.
 The held manifest directory supplies the lookup base, which can be inside a
@@ -1239,6 +1286,11 @@ printable character. Controls, invalid bytes and clipped excerpts are escaped.
 Successful views omit argv and the component chronology from formatting, and
 the original declarations and observations remain available through the API.
 
+Original whole-operand failures, including `ENOENT`, retain their exact
+native cause. A closing error preserves the initial selection. Separate
+missing or dangling diagnosis belongs to #590. These checks do not
+authorize generated outputs (#514) or classify opaque aliases (#510).
+
 #### Native attachment checks
 
 Run the ordinary path tests and downstream consumer on both platforms.
@@ -1249,16 +1301,29 @@ cargo x test -- -p yinz-config --lib -E 'test(/^plugin_manifest::path_tests::/)'
 cargo x test -- -p yinz-session --lib -E 'test(/discover_manifest_path_public_api$/)' --no-tests fail
 ```
 
-Run the strict Linux case on a host with mount evidence.
+The `ordinary_link_` tests cover native ordering, exact hard-link names,
+retry boundaries, detached conflicts, work cutoffs and descriptor release.
+Set `YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1` to require the applicable native
+capabilities and effective permissions. Run the ignored Linux tests separately
+with mount evidence, working `openat2` and Bubblewrap for the procfs check.
+
+```sh
+cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_ordinary_links$/)' --no-tests fail --no-capture
+cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_links_without_proc$/)' --no-tests fail --no-capture
+```
+
+The independent Linux attachment check also requires mount evidence.
 
 ```sh
 cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_linux_attachment$/)' --no-tests fail --no-capture
 ```
 
-For #418, keep the native macOS audit open until both checks run with the
-temporary fixtures on APFS. Record the exact tested commit and host.
+Run the ordinary link check on APFS. For #418, keep the native macOS audit
+open until both independent attachment and scoped fallback checks run on
+APFS. Record the exact tested commit and host.
 
 ```sh
+cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_darwin_ordinary_links$/)' --no-tests fail --no-capture
 cargo x test -- -p yinz-config --lib --run-ignored only -E 'test(/^plugin_manifest::path_tests::strict_darwin_apfs_attachment$/)' --no-tests fail --no-capture
 cargo x test -- -p yinz-config --lib -E 'test(/^plugin_manifest::path_tests::darwin_scoped_enotsup$/)' --no-tests fail --no-capture
 ```

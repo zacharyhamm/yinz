@@ -3,6 +3,9 @@ use super::super::paths::native;
 #[cfg(target_os = "linux")]
 use super::super::PartialStatx;
 use super::super::{discover_manifest_path, validate_manifest_path};
+#[cfg(target_os = "linux")]
+pub(in super::super) use super::links::qualification;
+pub(in super::super) use super::links::{closing, link_read};
 use super::*;
 use NativeAttachment::*;
 
@@ -61,7 +64,7 @@ pub(super) fn attachment(
 pub(super) fn attachment(
     fd: RawFd,
     name: Option<&CStr>,
-    _flags: i32,
+    flags: i32,
     kind: libc::mode_t,
 ) -> NativeAttachment {
     if kind != libc::S_IFDIR {
@@ -71,7 +74,14 @@ pub(super) fn attachment(
     let rc = match name {
         None => unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) },
         Some(n) if fd == libc::AT_FDCWD => unsafe { libc::statfs(n.as_ptr(), stat.as_mut_ptr()) },
-        Some(n) => return held(open_at(fd, n, SEARCH).unwrap().as_raw_fd()).attachment,
+        Some(n) => {
+            let search = if flags == 0 {
+                SEARCH & !libc::O_NOFOLLOW
+            } else {
+                SEARCH
+            };
+            return held(open_at(fd, n, search).unwrap().as_raw_fd()).attachment;
+        },
     };
     if rc != 0 {
         return Object;
@@ -200,6 +210,9 @@ impl Recorder {
                 flags == NOFOLLOW
                     && (directory(name) || matches!(name.to_bytes(), b"my-plugin" | b"plugin.py"))
             },
+            Call::ReadLink { .. } => false,
+            #[cfg(target_os = "linux")]
+            Call::Qualify(_) => false,
             Call::Scoped(name) => directory(name),
             Call::OpenAt { name, flags } => {
                 (flags == SEARCH && (name == c".." || directory(name)))
@@ -364,6 +377,7 @@ pub(in super::super) fn scoped(
     flags: u64,
     resolve: u64,
 ) -> Result<(), i32> {
+    super::links::scoped(fd, name, flags, resolve)?;
     recording(|log| {
         let call = log.calls.last_mut().unwrap();
         assert_eq!(call.request.fd, fd);
@@ -396,6 +410,7 @@ pub(in super::super) fn request_mask(
     flags: i32,
     mask: u32,
 ) -> Result<u32, i32> {
+    super::links::statx_request(fd, name, flags, mask);
     recording(|log| {
         let i = log.calls.len() - 1;
         let call = &mut log.calls[i];
@@ -423,6 +438,7 @@ pub(in super::super) fn request_mask(
 
 #[cfg(target_os = "linux")]
 pub(in super::super) fn statx(st: &mut libc::statx) {
+    super::links::statx_reply(st);
     recording(|log| {
         let call = log.calls.last_mut().unwrap();
         call.raw = Some((st.stx_mask, st.stx_mnt_id));
@@ -1538,7 +1554,7 @@ fn control_is_target(call: &Record, tree: &Fixtures) -> bool {
         )
 }
 
-fn filesystem_name(fd: RawFd) -> String {
+pub(super) fn filesystem_name(fd: RawFd) -> String {
     let mut stat = MaybeUninit::<libc::statfs>::zeroed();
     assert_eq!(unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) }, 0);
     let stat = unsafe { stat.assume_init() };

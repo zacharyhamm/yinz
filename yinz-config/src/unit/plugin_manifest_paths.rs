@@ -1,5 +1,7 @@
 #[path = "plugin_manifest_native.rs"]
 pub(super) mod audit;
+#[path = "plugin_manifest_links.rs"]
+pub(super) mod links;
 use super::{
     parse_manifest,
     paths::{
@@ -104,6 +106,9 @@ enum CallRecord {
     StatAt(CString, i32),
     Stat,
     OpenAt(CString, i32),
+    ReadLink(CString, usize),
+    #[cfg(target_os = "linux")]
+    Qualify(CString),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +123,9 @@ impl From<Request<'_>> for RequestRecord {
         let call = match value.call {
             Call::StatAt { name, flags } => CallRecord::StatAt(name.to_owned(), flags),
             Call::Stat => CallRecord::Stat,
+            Call::ReadLink { name, capacity } => CallRecord::ReadLink(name.to_owned(), capacity),
+            #[cfg(target_os = "linux")]
+            Call::Qualify(name) => CallRecord::Qualify(name.to_owned()),
             Call::Scoped(name) => CallRecord::OpenAt(name.to_owned(), SEARCH),
             #[cfg(target_os = "linux")]
             Call::Fallback(name) => CallRecord::StatAt(name.to_owned(), 0),
@@ -1606,6 +1614,7 @@ fn isolated(case: &str, test: impl FnOnce(Census)) {
         "{full_case} child status {}\n{stdout}\n{stderr}",
         output.status,
     );
+    links::completed(case, &stderr);
     print!("{stdout}");
     eprint!("{stderr}");
 }
@@ -3182,6 +3191,9 @@ impl Observations for Monitor<'_> {
                 assert_eq!(self.active.borrow()[&request.fd], current);
             },
             Call::Stat => {},
+            Call::ReadLink { .. } => panic!("link read in plain control"),
+            #[cfg(target_os = "linux")]
+            Call::Qualify(_) => panic!("qualification in plain control"),
             Call::Scoped(n) => {
                 assert_eq!((site.side, site.operation), (Rooted, Op::ForwardSearchOpen));
                 assert_eq!(Some(n), name);
@@ -3659,6 +3671,7 @@ fn assert_original_walk(
                 ]
                 .as_slice(),
             ),
+            Step::Link { .. } => panic!("link in plain control"),
             Step::Parent { name, to, .. } => (
                 name,
                 to,
@@ -3921,6 +3934,7 @@ fn check_original(run: &Run<'_>, steps: &[Step], checks: &[OriginalCheck]) {
             Step::Forward {
                 name, from, held, ..
             } => (name, from, held, Op::ForwardNamedStat),
+            Step::Link { .. } => panic!("link in plain control"),
             Step::Parent { name, from, to } => (name, from, to, Op::ParentHeldStat),
         };
         (
@@ -4230,6 +4244,7 @@ fn changed_repeat(
     };
     let expected = match &original.steps[current.index] {
         Step::Forward { held, .. } => *held,
+        Step::Link { .. } => panic!("link in plain control"),
         Step::Parent { to, .. } => *to,
     };
     assert_eq!(raw, object_stat(expected));
@@ -6109,4 +6124,51 @@ fn attachment_changes_on_directory_relations() {
         assert_eq!(d.name.as_deref(), Some(c"tools"));
         assert_eq!((d.expected, d.observed), (Some(nested), Some(flip(nested))));
     });
+}
+
+#[test]
+fn ordinary_link_full_buffer() {
+    isolated("ordinary_link_full_buffer", |_| {
+        links::portable(|| links::full(false))
+    });
+}
+#[test]
+fn ordinary_link_routes() {
+    isolated("ordinary_link_routes", |_| links::portable(links::routes));
+}
+#[test]
+fn ordinary_link_conflicts() {
+    isolated("ordinary_link_conflicts", |_| {
+        links::portable(links::conflicts)
+    });
+}
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires mount evidence and openat2"]
+fn strict_linux_ordinary_links() {
+    links::strict_child("strict_linux_ordinary_links", false);
+}
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Bubblewrap, mount evidence and openat2"]
+fn strict_linux_links_without_proc() {
+    links::strict_child("strict_linux_links_without_proc", true);
+}
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires APFS"]
+fn strict_darwin_ordinary_links() {
+    links::strict_child("strict_darwin_ordinary_links", false);
+}
+#[test]
+fn ordinary_link_length() {
+    isolated("ordinary_link_length", |_| links::portable(links::length));
+}
+#[test]
+fn ordinary_link_errors() {
+    isolated("ordinary_link_errors", |_| links::portable(links::errors));
+}
+#[test]
+fn ordinary_link_bounds() {
+    isolated("ordinary_link_bounds", |_| links::portable(links::bounds));
 }

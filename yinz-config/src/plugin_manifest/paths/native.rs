@@ -69,6 +69,8 @@ pub enum NativeOperation {
     Fstatfs,
     OpenAt,
     ScopedOpen,
+    Readlinkat,
+    QualificationOpen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,9 @@ impl Call<'_> {
             Self::Filesystem => Fstatfs,
             Self::OpenAt { .. } => OpenAt,
             Self::Scoped(_) => ScopedOpen,
+            Self::ReadLink { .. } => Readlinkat,
+            #[cfg(target_os = "linux")]
+            Self::Qualify(_) => QualificationOpen,
         }
     }
 }
@@ -250,6 +255,38 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
     let status = match request.call {
         Call::OpenAt { name, flags } => return open(fd, name, flags, false),
         Call::Scoped(name) => return open(fd, name, SEARCH_FLAGS, true),
+        Call::ReadLink { name, capacity } => {
+            let mut bytes = vec![0u8; capacity];
+            // SAFETY: the single name is terminated and the prepaid buffer is
+            // writable for capacity bytes. readlinkat does not append a NUL.
+            let count =
+                unsafe { libc::readlinkat(fd, name.as_ptr(), bytes.as_mut_ptr().cast(), capacity) };
+            if count < 0 {
+                return Err(errno());
+            }
+            bytes.truncate(count as usize);
+            #[cfg(test)]
+            audit::link_read(fd, name, capacity, &bytes);
+            return Ok(Reply::Link(ManifestLinkTarget(Arc::new(bytes))));
+        },
+        #[cfg(target_os = "linux")]
+        Call::Qualify(name) => {
+            // SAFETY: use the kernel ABI size and zero all reserved fields.
+            let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+            how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+            how.resolve = libc::RESOLVE_NO_MAGICLINKS;
+            let size = size_of_val(&how);
+            #[cfg(test)]
+            audit::qualification(fd, name, &how, size)?;
+            // SAFETY: the original operand and how remain live through openat2.
+            let raw =
+                unsafe { libc::syscall(libc::SYS_openat2, fd, name.as_ptr(), &how, size) as RawFd };
+            if raw < 0 {
+                return Err(errno());
+            }
+            // SAFETY: successful openat2 returns a fresh owned descriptor.
+            return Ok(Reply::Qualified(unsafe { OwnedFd::from_raw_fd(raw) }));
+        },
         #[cfg(target_os = "linux")]
         Call::StatAt { name, flags } => return statx(fd, name, flags),
         #[cfg(target_os = "linux")]

@@ -52,8 +52,8 @@ fn discover_manifest_path_public_api() {
         discover_manifest_path, validate_manifest_path, ManifestCommand, ManifestJoinKind,
         ManifestPathAdmissionError, ManifestPathAdmissionReason, ManifestPathComponent,
         ManifestPathDeclaration as Declaration, ManifestPathField as Field,
-        ManifestPathLinkRole as Link, ManifestPathOutcome as Outcome, ManifestPathParent,
-        ManifestPathPhase, ManifestPathStep as Step, ManifestPathValidation,
+        ManifestPathLinkRole as Link, ManifestPathOrigin, ManifestPathOutcome as Outcome,
+        ManifestPathParent, ManifestPathPhase, ManifestPathStep as Step, ManifestPathValidation,
         ManifestValidationOutcome as Verdict, NativeAttachment, NativeOperation,
         NativePathMetadata, ValidationOperation, ValidationReason, ValidationSide, ValidationStage,
     };
@@ -81,6 +81,43 @@ fn discover_manifest_path_public_api() {
         let Verdict::Insufficient(d) = &v.outcome else {
             return false;
         };
+        assert_ne!(
+            std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+            Ok("1"),
+            "{d}"
+        );
+        #[cfg(target_os = "linux")]
+        if d.operation == ValidationOperation::QualificationOpen {
+            let Outcome::LinkHandoff {
+                name,
+                steps,
+                named,
+                initial_selection,
+                ..
+            } = discover_manifest_path(v.declaration, base.as_fd())
+                .unwrap()
+                .outcome
+            else {
+                panic!("{d}")
+            };
+            assert_eq!(
+                (d.stage, d.side, d.position),
+                (
+                    ValidationStage::Initial,
+                    ValidationSide::Original,
+                    steps.len()
+                )
+            );
+            assert_eq!(d.native, Some(NativeOperation::QualificationOpen));
+            assert_eq!(d.reason, ValidationReason::Native);
+            assert!(matches!(d.errno, Some(38 | 22 | 95 | 1 | 13)));
+            assert_eq!(d.named, Some(named));
+            assert_eq!(d.original.as_ref().unwrap().component, name);
+            assert_eq!(v.initial_selection, Some(initial_selection));
+            assert_native(initial_selection, witness);
+            eprintln!("required qualification unavailable {d}");
+            return false; // Still exercise the live discovery handoff below.
+        }
         assert_eq!(
             (d.stage, d.side, d.position),
             (ValidationStage::Initial, ValidationSide::Original, 0)
@@ -250,6 +287,7 @@ fn discover_manifest_path_public_api() {
                     assert_native(*held, after);
                     name
                 },
+                Step::Link { .. } => panic!("discovery crossed a link"),
                 Step::Parent { name, from, to } => {
                     assert_eq!(*bytes, b"..");
                     assert_native(*from, before);
@@ -603,24 +641,50 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         if unavailable(&validation, &tools_fd, &selected) {
             continue;
         }
-        let Verdict::LinkHandoff {
-            named,
-            name,
-            role,
-            steps,
-            parent,
-        } = validation.outcome
-        else {
-            panic!("{validation}")
-        };
-        assert_eq!(role, link_role);
-        assert_component(&name, spelling, range.clone(), name_bytes);
-        assert_native(validation.initial_selection.unwrap(), &selected);
-        assert_native(named, &fs::symlink_metadata(&link_path).unwrap());
-        assert_walk(&steps, spelling, &tools_stat, regular_walk);
-        assert!(matches!(parent, ManifestPathParent::OwnedReached(_)));
-        assert_eq!(identity(&live_stat(&parent)), identity(&nested_stat));
-        drop(parent);
+        if let Verdict::Confirmed(proof) = &validation.outcome {
+            let route = &proof.original;
+            let Step::Link {
+                named,
+                name,
+                role,
+                from,
+                target,
+                restart,
+            } = &route.steps[3]
+            else {
+                panic!("{validation}")
+            };
+            assert_eq!(*role, link_role);
+            assert_eq!(*restart, None);
+            assert_native(*from, &nested_stat);
+            assert_component(name, spelling, range.clone(), name_bytes);
+            assert_native(validation.initial_selection.unwrap(), &selected);
+            assert_native(*named, &fs::symlink_metadata(&link_path).unwrap());
+            assert_walk(&route.steps[..3], spelling, &tools_stat, regular_walk);
+            assert_eq!(
+                target.as_bytes(),
+                fs::read_link(&link_path)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+            );
+            assert_native(route.terminal_parent, &shared_stat);
+            assert_native(route.named, &selected);
+            assert_eq!(route.terminal.as_bytes(), b"name");
+            assert_eq!(
+                route.terminal.origin(),
+                if role == &Link::Terminal {
+                    ManifestPathOrigin::Link(3)
+                } else {
+                    ManifestPathOrigin::Declaration
+                }
+            );
+        } else {
+            assert!(
+                matches!(&validation.outcome,Verdict::Insufficient(d) if d.operation == ValidationOperation::QualificationOpen),
+                "{validation}"
+            );
+        }
         let result = discover_manifest_path(declaration, tools_fd.as_fd()).unwrap();
         let original = result.declaration();
         declaration_matches(original, field, field_name, spelling, args);
@@ -662,15 +726,33 @@ build "cargo" "build" "--release" "--bin" "my-plugin"
         &tools_fd,
         &fs::metadata(tools.join("plugin.py")).unwrap(),
     ) {
-        let Verdict::LinkHandoff {
+        if let Verdict::Confirmed(proof) = &link.outcome {
+            assert_native(proof.original.terminal_parent, &tools_stat);
+            assert_eq!(proof.original.terminal.as_bytes(), b"plugin.py");
+            assert!(matches!(
+                &proof.original.steps[..],
+                [Step::Link {
+                    role: Link::Terminal,
+                    ..
+                }]
+            ));
+        } else {
+            assert!(
+                matches!(&link.outcome,Verdict::Insufficient(d) if d.operation == ValidationOperation::QualificationOpen),
+                "{link}"
+            );
+        }
+        let discovery = discover_manifest_path(link.declaration, tools_fd.as_fd()).unwrap();
+        let Outcome::LinkHandoff {
             role: Link::Terminal,
             name,
             steps,
             parent: ManifestPathParent::BorrowedBase(fd),
             named,
-        } = &link.outcome
+            ..
+        } = &discovery.outcome
         else {
-            panic!("{link}")
+            panic!("{discovery}")
         };
         assert_eq!(fd.as_raw_fd(), tools_fd.as_raw_fd());
         assert!(steps.is_empty());
