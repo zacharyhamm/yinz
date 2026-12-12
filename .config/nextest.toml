@@ -172,6 +172,17 @@ priority = 100
 filter = 'test(=plugin_tests::compact_bar::compact_bar_wasm_deno_markers_nested_hints_and_themes) | test(=plugin_tests::tab_bar::tab_bar_wasm_deno_mouse_ranges_and_breadcrumbs)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The builtin agent-exit Scheme suites load the agent-exit plugin afresh for each of their 12 unit
+# and 5 integration cases, and the integration cases drive real git and shell processes. They
+# take about 20 seconds at moderate load, twice the next-longest builtin suite, and both crossed
+# the 60-second kill in full plugin-host runs on a saturated machine (load 30 to 80 on 32 cores)
+# while every builtin suite ran 2 to 3 times slower. Each case keeps its own 30-second runner
+# timeout, so a stuck case still fails with its report before this kill.
+[[profile.unit.overrides]]
+filter = 'package(=yinz-plugin-host) & (test(=testing::steel::tests::scheme_builtin_agent_exit_unit) | test(=testing::steel::tests::scheme_builtin_agent_exit_integration))'
+priority = 50
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 # Text/JSON parity checks every target spelling through separate strict compiler workers.
 [[profile.unit.overrides]]
 filter = 'binary(portable_cli) & test(=plugin_check_targets_have_text_json_parity)'
