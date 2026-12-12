@@ -124,6 +124,7 @@ members = [
     "yinz-plugin-host",
     "yinz-plugin-authoring",
     "yinz-plugin-protocol",
+    "yinz-plugin-sdk",
     "yinz-process",
     "yinz-process-api",
     "yinz-codex",

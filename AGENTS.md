@@ -169,6 +169,7 @@ first attempt.
 | `yinz-routing/` | Action dispatch and completion waits |
 | `yinz-plugin-host/` | Steel plugin workers, host functions, events, pipes, jobs |
 | `yinz-steel/` | Sandboxed Scheme evaluator and plugin SDK |
+| `yinz-plugin-sdk/` | Rust parent plugin hooks, public v1 stdio runner and in-memory testing host |
 | `yinz-plugin-authoring/` | V8-free plugin checks and writes; compilation-worker protocol and client |
 | `yinz-process/` | Pane supervisors, local/remote protocols, SSH |
 | `yinz-codex/` | Codex conversation-to-pane binding for `yinz agent codex` |

@@ -7551,6 +7551,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yinz-plugin-sdk"
+version = "0.1.2-alpha.40"
+dependencies = [
+ "yinz-plugin-protocol",
+ "yinz-types",
+]
+
+[[package]]
 name = "yinz-plugin-types"
 version = "0.1.2-alpha.40"
 dependencies = [

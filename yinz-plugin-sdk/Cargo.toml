@@ -1,0 +1,23 @@
+[package]
+name = "yinz-plugin-sdk"
+description = "Synchronous Rust plugins for Yinz protocol 1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+yinz-plugin-protocol = { path = "../yinz-plugin-protocol", default-features = false }
+yinz-types = { path = "../yinz-types", default-features = false }
+
+[features]
+test-support = []
+
+[[bin]]
+name = "sdk_runner"
+path = "src/unit/sdk_runner.rs"
+required-features = ["test-support"]
+test = false
+bench = false

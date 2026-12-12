@@ -1,4 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "v1_conformance/sdk.rs"]
+mod sdk;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     io::Read,
@@ -23,6 +25,7 @@ struct Hooks {
     stderr: Vec<u8>,
     expire: bool,
     expired: bool,
+    waiting: Option<sdk::Waiting>,
 }
 impl SteelHooks for Hooks {
     fn live(&mut self, pipe: DiagnosticPipe<'_>) -> Result<()> {
@@ -36,6 +39,11 @@ impl SteelHooks for Hooks {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
+        }
+        if self.stderr == b"waiting!"
+            && let Some(waiting) = &mut self.waiting
+        {
+            self.expired = waiting.trigger()?;
         }
         Ok(())
     }
@@ -66,6 +74,9 @@ impl Peer {
     fn new(mode: &str) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_v1_runner"));
         command.arg(mode);
+        Self::spawn(command)
+    }
+    fn spawn(command: Command) -> Self {
         let (io, owner) = FrameExchange::spawn_steel_compatible(command, CODEC)
             .unwrap()
             .attach()
@@ -124,29 +135,7 @@ impl Peer {
         let context = hello.diagnostic(&serde_json::to_vec(&RunnerMessage::Ready(r.clone()))?);
         let mut s = Session::negotiate(&hello, r).context(context)?;
         assert!(!s.ready().supports("unknown"));
-        let init = Initialize {
-            exchange_id: 2,
-            plugin: Plugin {
-                id: 3,
-                generation: 7,
-                location: RunPluginLocation::File("/entry".into()),
-            },
-            role: if worker {
-                Role::Worker(Worker {
-                    name: "jobs".into(),
-                })
-            } else {
-                Role::Parent
-            },
-            entry: Some("/entry".into()),
-            root: "/".into(),
-            server: ServerMetadata {
-                binary: "yinz".into(),
-                session: None,
-                incarnation: None,
-            },
-            runner: Json::Null,
-        };
+        let init = initialize(worker);
         s.initialize(&init)?;
         self.deadline = Instant::now() + Duration::from_secs(30);
         self.send(HostMessage::Initialize(init))?;
@@ -158,8 +147,6 @@ impl Peer {
         Ok(f)
     }
     fn call(&mut self, operation: Operation) -> Result<Finished> {
-        self.deadline = Instant::now() + Duration::from_secs(30);
-        let mut s = self.state.clone().context("retired runner")?;
         let actor = (!matches!(
             operation,
             Operation::DescribeNames | Operation::UnloadStatus
@@ -168,38 +155,54 @@ impl Peer {
             id: 1,
             generation: None,
         });
+        self.turn(operation, actor, Entry::Enter, Group::Start)
+    }
+    fn begin(
+        &mut self,
+        operation: Operation,
+        actor: Option<Actor>,
+        entry: Entry,
+        group: Group,
+    ) -> Result<Session> {
+        self.deadline = Instant::now() + Duration::from_secs(30);
+        let mut s = self.state.clone().context("retired runner")?;
         let c = Call {
             exchange_id: s.next_id()?,
             generation: 7,
             actor,
-            entry: Entry::Enter,
-            group: Group::Start,
+            entry,
+            group,
             operation,
         };
         s.call(&c)?;
         self.state = None;
         self.send(HostMessage::Call(c))?;
+        Ok(s)
+    }
+    fn turn(
+        &mut self,
+        operation: Operation,
+        actor: Option<Actor>,
+        entry: Entry,
+        group: Group,
+    ) -> Result<Finished> {
+        let mut s = self.begin(operation, actor.clone(), entry, group)?;
         loop {
             match self.receive()? {
                 RunnerMessage::HostCall(c) => {
                     let allowed = s.host_call(&c)?;
+                    if allowed {
+                        ensure!(
+                            c.actor == Some(actor.clone()) && c.permission_id.is_none(),
+                            "callback scope"
+                        );
+                    }
                     let reply = HostReply {
                         exchange_id: c.exchange_id,
                         next_id: s.next_id()?,
                         reply: if allowed {
                             ensure!(c.command == json!("GetPluginIds"));
-                            Ok(encode_host_reply(
-                                &CommandType::GetPluginIds,
-                                TypedReply::PluginIds(PluginIds {
-                                    plugin_id: PluginId::new(3),
-                                    yinz_pid: ProcessId::new(20),
-                                    initial_cwd: "/".into(),
-                                    client_id: ClientId::new(1),
-                                    hostname: "local".into(),
-                                    host_id: HostId::new("host7"),
-                                    max_session_name_bytes: Some(81),
-                                }),
-                            )?)
+                            Ok(encode_host_reply(&CommandType::GetPluginIds, plugin_ids())?)
                         } else {
                             Err("forbidden".into())
                         },
@@ -224,6 +227,42 @@ impl Peer {
         self.state = None;
         assert!(self.call(Operation::Tick).is_err());
     }
+}
+fn initialize(worker: bool) -> Initialize {
+    Initialize {
+        exchange_id: 2,
+        plugin: Plugin {
+            id: 3,
+            generation: 7,
+            location: RunPluginLocation::File("/entry".into()),
+        },
+        role: if worker {
+            Role::Worker(Worker {
+                name: "jobs".into(),
+            })
+        } else {
+            Role::Parent
+        },
+        entry: Some("/entry".into()),
+        root: "/".into(),
+        server: ServerMetadata {
+            binary: "yinz".into(),
+            session: None,
+            incarnation: None,
+        },
+        runner: Json::Null,
+    }
+}
+fn plugin_ids() -> TypedReply {
+    TypedReply::PluginIds(PluginIds {
+        plugin_id: PluginId::new(3),
+        yinz_pid: ProcessId::new(20),
+        initial_cwd: "/".into(),
+        client_id: ClientId::new(1),
+        hostname: "local".into(),
+        host_id: HostId::new("host7"),
+        max_session_name_bytes: Some(81),
+    })
 }
 fn render() -> Operation {
     Operation::Render(Render {

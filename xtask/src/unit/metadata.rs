@@ -734,6 +734,7 @@ fn v1_runner_is_test_only() {
     let metadata = get_cargo_metadata(&sh).unwrap();
     for (package, name, kind) in [
         ("yinz-plugin-protocol", "v1_runner", "bin"),
+        ("yinz-plugin-sdk", "sdk_runner", "bin"),
         ("yinz-steel", "steel_history", "example"),
     ] {
         let pkg = metadata["packages"]
@@ -767,4 +768,76 @@ fn v1_runner_is_test_only() {
     assert!(!tree.lines().any(|l| (l.contains("yinz-steel v")
         || l.contains("yinz-plugin-protocol v"))
         && l.contains("test-support")));
+}
+
+fn sdk_edges(deps: &[Value]) -> bool {
+    deps.len() == 2
+        && ["yinz-plugin-protocol", "yinz-types"].iter().all(|name| {
+            deps.iter().any(|d| {
+                d["name"] == *name
+                    && d["path"].as_str().map(Path::new)
+                        == Some(crate::project_root().join(name).as_path())
+                    && ["kind", "target", "rename", "source", "registry"]
+                        .iter()
+                        .all(|k| d[*k].is_null())
+                    && d["optional"] == false
+                    && d["uses_default_features"] == false
+                    && d["features"] == json!([])
+            })
+        })
+}
+
+#[test]
+fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo().unwrap();
+    let root = "yinz-plugin-sdk";
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    let sdk = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == root)
+        .unwrap();
+    assert_eq!(sdk["features"], json!({"test-support":[]}));
+    let deps = sdk["dependencies"].as_array().unwrap();
+    assert!(sdk_edges(deps), "{deps:?}");
+    let mut extra = deps.clone();
+    extra.push(json!({"name":"external","kind":"dev"}));
+    assert!(!sdk_edges(&extra));
+    extra.pop();
+    extra[0]["features"] = json!(["process-supervisor"]);
+    assert!(!sdk_edges(&extra));
+
+    let fmt = "{p}\t{f}";
+    for (edges, flags) in [
+        ("normal,build", &[][..]),
+        (
+            "normal,build,dev",
+            &["--target", "all", "--features", "test-support"][..],
+        ),
+    ] {
+        let tree = cmd!(sh,"{cargo} tree --locked -p {root} --edges {edges} --prefix none --format {fmt} --color never").args(flags).read().unwrap();
+        validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
+        validate_resolved_graph(
+            root,
+            &tree,
+            edges,
+            &[
+                "yinz",
+                "yinz-runtime",
+                "yinz-agent-runtime",
+                "yinz-server",
+                "yinz-plugin-authoring",
+                "yinz-steel-builtins",
+            ],
+        )
+        .unwrap();
+        let protocol = tree
+            .lines()
+            .find(|line| line.starts_with("yinz-plugin-protocol "))
+            .unwrap();
+        assert_eq!(protocol.split_once('\t').map_or("", |(_, f)| f), "");
+    }
 }

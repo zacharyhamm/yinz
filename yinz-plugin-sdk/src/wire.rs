@@ -1,0 +1,223 @@
+use crate::{
+    capture::{fail, Display},
+    v1::*,
+    Error, Plugin,
+};
+use std::io::{self, Read, Write};
+
+pub(crate) trait Transport: Read + Write {
+    type Output: Display;
+    fn capture(&self, limit: usize) -> io::Result<Self::Output>;
+    fn boundary(&mut self) -> io::Result<()>;
+}
+
+fn receive(io: &mut impl Transport) -> Result<Option<HostMessage>, Error> {
+    let mut first = [0];
+    match io.read(&mut first).map_err(Error::wire)? {
+        0 => Ok(None),
+        _ => {
+            let message = CODEC
+                .read_json(&mut first.as_slice().chain(&mut *io))
+                .map_err(Error::wire)?;
+            io.boundary().map_err(Error::wire)?;
+            Ok(Some(message))
+        },
+    }
+}
+fn send(io: &mut impl Transport, frame: &[u8]) -> Result<(), Error> {
+    io.boundary()
+        .and_then(|()| io.write_all(frame))
+        .and_then(|()| io.flush())
+        .map_err(Error::wire)
+}
+
+pub(crate) struct Wire<T> {
+    pub io: T,
+    pub session: Session,
+    pub limits: PortLimits,
+    pub ceiling: u64,
+    failure: Option<Error>,
+}
+
+fn successor(current: u64, ceiling: u64) -> Option<u64> {
+    current.checked_add(1).filter(|id| *id <= ceiling)
+}
+
+impl<T: Transport> Wire<T> {
+    pub fn open<P: Plugin>(mut io: T) -> Result<(Self, Initialize), Error> {
+        let Some(HostMessage::Hello(hello)) = receive(&mut io)? else {
+            return Err(Error::wire("expected Hello"));
+        };
+        if hello.validate().map_err(Error::wire)? {
+            return Err(Error::wire("native extension unsupported"));
+        }
+        let ready = Ready {
+            exchange_id: 1,
+            version: VERSION,
+            runner: Identity {
+                name: env!("CARGO_PKG_NAME").into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+            capabilities: P::CAPABILITIES.names(),
+        };
+        let mut session = Session::negotiate(&hello, ready.clone()).map_err(Error::wire)?;
+        send(
+            &mut io,
+            &CODEC
+                .encode_json(&RunnerMessage::Ready(ready))
+                .map_err(Error::wire)?,
+        )?;
+        let Some(HostMessage::Initialize(init)) = receive(&mut io)? else {
+            return Err(Error::wire("expected Initialize"));
+        };
+        session.initialize(&init).map_err(Error::wire)?;
+        let mut wire = Self {
+            io,
+            session,
+            limits: PORTS,
+            ceiling: u64::MAX,
+            failure: None,
+        };
+        if !wire.finish(Finished::success(init.exchange_id, Value::Unit))? {
+            return Err(Error::wire("initialization failed"));
+        }
+        Ok((wire, init))
+    }
+    fn check(&self) -> Result<(), Error> {
+        match &self.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+    fn begin_exchange(&mut self) -> Result<(), Error> {
+        self.check()?;
+        self.failure = Some(Error::wire("incomplete exchange"));
+        Ok(())
+    }
+    pub fn next(&mut self) -> Result<Option<Call>, Error> {
+        self.begin_exchange()?;
+        let call = match receive(&mut self.io)? {
+            None => {
+                self.failure = None;
+                return Ok(None);
+            },
+            Some(HostMessage::Call(call)) => call,
+            _ => return Err(Error::wire("expected Call")),
+        };
+        if successor(self.session.current(), self.ceiling) != Some(call.exchange_id) {
+            return Err(Error::wire("invalid call grant"));
+        }
+        if matches!(
+            call.operation,
+            Operation::Describe(_) | Operation::DescribeNames
+        ) {
+            return Err(Error::wire("discovery unsupported"));
+        }
+        self.session.call(&call).map_err(Error::wire)?;
+        self.failure = None;
+        Ok(Some(call))
+    }
+    /// A terminal consumes the current grant, even at the ceiling. Only
+    /// staging failures can be replaced. Never retry a write or a flush.
+    pub fn finish(&mut self, finished: Finished) -> Result<bool, Error> {
+        self.begin_exchange()?;
+        let codec = FrameCodec::new(self.limits.frame);
+        let mut f = finished;
+        let mut shortened = false;
+        loop {
+            let mut staged = self.session.clone();
+            staged.finish(&mut f).map_err(Error::wire)?;
+            let success = f.value.is_ok();
+            let message = RunnerMessage::Finished(f);
+            let error = match codec.encode_json(&message) {
+                Ok(frame) => {
+                    send(&mut self.io, &frame)?;
+                    self.session = staged;
+                    self.failure = None;
+                    return Ok(success);
+                },
+                Err(e) => e,
+            };
+            let RunnerMessage::Finished(mut retry) = message else {
+                return Err(Error::wire(error));
+            };
+            // A short error keeps both captures whenever possible. Display
+            // can exceed the frame by itself after JSON escaping, whereas
+            // even a fully escaped diagnostic port fits the production cap.
+            if !shortened {
+                shortened = true;
+                fail(&mut retry, "result exceeds frame limit".into());
+            } else if retry.output != Port::default() {
+                retry.output = Port::default();
+                fail(&mut retry, "frame limit exceeded, output discarded".into());
+            } else if retry.diagnostics != Port::default() {
+                retry.diagnostics = Port::default();
+                fail(
+                    &mut retry,
+                    "frame limit exceeded, captures discarded".into(),
+                );
+            } else {
+                return Err(Error::wire(error));
+            }
+            f = retry;
+        }
+    }
+}
+
+pub(crate) trait Callback {
+    fn callback(
+        &mut self,
+        actor: &Actor,
+        command: Json,
+        permission_id: Option<String>,
+    ) -> Result<Json, Error>;
+}
+impl<T: Transport> Callback for Wire<T> {
+    fn callback(
+        &mut self,
+        actor: &Actor,
+        command: Json,
+        permission_id: Option<String>,
+    ) -> Result<Json, Error> {
+        self.check()?;
+        if !self.session.allows_host() {
+            return Err(Error::local("no callback authority"));
+        }
+        let exchange_id = self.session.current();
+        let next = successor(exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
+        let call = HostCall {
+            exchange_id,
+            actor: Some(Some(actor.clone())),
+            command,
+            permission_id,
+        };
+        let mut staged = self.session.clone();
+        if !staged.host_call(&call).map_err(Error::local)? {
+            return Err(Error::local("forbidden callback"));
+        }
+        let frame = FrameCodec::new(self.limits.frame)
+            .encode_json(&RunnerMessage::HostCall(call))
+            .map_err(Error::local)?;
+        // Even a hook which catches an error cannot write again until a
+        // complete reply has transferred ownership of the next grant.
+        self.begin_exchange()?;
+        let mut exchange = || -> Result<HostReply, Error> {
+            send(&mut self.io, &frame)?;
+            let Some(HostMessage::HostReply(reply)) = receive(&mut self.io)? else {
+                return Err(Error::wire("expected HostReply"));
+            };
+            if reply.next_id != next {
+                return Err(Error::wire("invalid reply successor"));
+            }
+            staged.reply(&reply).map_err(Error::wire)?;
+            Ok(reply)
+        };
+        let reply = exchange().inspect_err(|e| self.failure = Some(e.clone()))?;
+        self.session = staged;
+        self.failure = None;
+        reply.reply.map_err(Error::Host)
+    }
+}
+#[cfg(test)]
+#[path = "unit/wire.rs"]
+mod tests;

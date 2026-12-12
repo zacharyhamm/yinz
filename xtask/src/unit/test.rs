@@ -787,3 +787,40 @@ fn steel_startup_verdict_checks_each_case_and_limits() {
         }
     }
 }
+
+#[test]
+fn sdk_runner_opt_in() {
+    let args = [
+        "-p",
+        "yinz-plugin-protocol",
+        "--features",
+        "process-supervisor,test-support",
+        "--test",
+        "v1_conformance",
+        "-j",
+        "1",
+        "--no-tests",
+        "fail",
+    ];
+    let mut sdk = args.to_vec();
+    sdk.extend([
+        "--run-ignored",
+        "only",
+        "--retries",
+        "0",
+        "--status-level",
+        "pass",
+        "-E",
+        "test(=sdk::sdk_v1_lifecycle_one_host_call)",
+    ]);
+    assert!(filtered(&sdk));
+    assert_eq!(selection(&sdk), selection(&args));
+    assert!(super::sdk_runner_opt_in(&selection(&sdk), Some("1".into())));
+    assert!(!super::sdk_runner_opt_in(&selection(&args), None));
+    for other in [&[][..], &["-p", "yinz-plugin-sdk"][..]] {
+        assert!(!super::sdk_runner_opt_in(
+            &selection(other),
+            Some("1".into())
+        ));
+    }
+}

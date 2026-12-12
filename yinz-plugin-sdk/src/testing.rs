@@ -1,0 +1,257 @@
+//! Drive the same framed dispatcher in memory. Use [Host::output](crate::Host::output)
+//! to inspect display bytes here. Process-wide print macros still go to
+//! the test process. Call [Harness::verify] to check for unused replies.
+//!
+//! ```
+//! use yinz_plugin_sdk::{*, testing::{Harness, parent}};
+//!
+//! struct Keys;
+//! impl Plugin for Keys {
+//!     fn update(&mut self, _: Event, host: &mut Host<'_>) -> bool {
+//!         host.command(PluginCommand::Write(vec![255])).unwrap();
+//!         true
+//!     }
+//! }
+//! let mut test = Harness::start(Keys, parent())?;
+//! test.expect(PluginCommand::Write(vec![255]), TypedReply::Unit(()))?;
+//! let actor = Actor { id: 4, generation: None };
+//! let result = test.update(actor.clone(), Event::InputReceived)?;
+//! assert_eq!(result.value, Ok(v1::Value::Unit));
+//! assert!(result.render_requested);
+//! assert_eq!(test.commands()[0].call.actor, Some(Some(actor)));
+//! test.verify()?;
+//! # Ok::<(), Error>(())
+//! ```
+
+use crate::{
+    capture::Buffer,
+    dispatch::Driver,
+    protocol,
+    v1::{
+        self, Call, Entry, Finished, Group, HostMessage, Initialize, Operation, Ready,
+        RunnerMessage, CODEC,
+    },
+    wire::Transport,
+    Actor, CommandType, Error, Event, Json, Plugin, PluginCommand, TypedReply,
+};
+use std::{
+    collections::VecDeque,
+    io::{self, Read, Write},
+};
+
+/// A starting point for an exec parent. Customize before starting the harness.
+pub fn parent() -> Initialize {
+    Initialize {
+        exchange_id: 2,
+        plugin: v1::Plugin {
+            id: 1,
+            generation: 1,
+            location: v1::RunPluginLocation::File("/plugin".into()),
+        },
+        role: v1::Role::Parent,
+        root: "/".into(),
+        entry: None,
+        server: v1::ServerMetadata {
+            binary: "yinz".into(),
+            session: None,
+            incarnation: None,
+        },
+        runner: Json::Null,
+    }
+}
+
+#[derive(Debug)]
+pub struct Recorded {
+    pub generation: u64,
+    pub call: v1::HostCall,
+    /// None for commands unknown to this protocol revision.
+    pub decoded: Option<PluginCommand>,
+}
+
+pub struct Harness<P> {
+    pub(crate) driver: Driver<P, Memory>,
+}
+impl<P: Plugin> Harness<P> {
+    pub fn start(plugin: P, init: Initialize) -> Result<Self, Error> {
+        let io = Memory::new(init)?;
+        Ok(Self {
+            driver: Driver::start(plugin, io)?,
+        })
+    }
+    pub fn ready(&self) -> &Ready {
+        self.driver.wire.session.ready()
+    }
+    pub fn plugin(&self) -> &P {
+        &self.driver.plugin
+    }
+    pub fn commands(&self) -> &[Recorded] {
+        &self.driver.wire.io.commands
+    }
+    /// Includes the initialization terminal.
+    pub fn terminals(&self) -> &[Finished] {
+        &self.driver.wire.io.terminals
+    }
+
+    /// Queue one exact command and a matching typed success.
+    pub fn expect(&mut self, command: PluginCommand, reply: TypedReply) -> Result<(), Error> {
+        let kind = CommandType::from(&command);
+        self.expect_raw(
+            protocol::encode_command(command).map_err(Error::local)?,
+            Ok(protocol::encode_typed_reply(&kind, reply).map_err(Error::local)?),
+        );
+        Ok(())
+    }
+    /// Queue a bare success or host diagnostic.
+    pub fn expect_raw(&mut self, command: Json, reply: Result<Json, String>) {
+        self.driver.wire.io.script.push_back((command, reply));
+    }
+    pub fn verify(&self) -> Result<(), Error> {
+        let io = &self.driver.wire.io;
+        if io.failed {
+            return Err(Error::wire("failed harness turn"));
+        }
+        if !io.script.is_empty() {
+            return Err(Error::local(format!(
+                "{} unused scripted replies",
+                io.script.len()
+            )));
+        }
+        Ok(())
+    }
+    pub fn update(&mut self, actor: Actor, event: Event) -> Result<Finished, Error> {
+        let event = protocol::encode_event(&event).map_err(Error::local)?;
+        self.call(Some(actor), Operation::Update(v1::Event { event }))
+    }
+    pub fn call(&mut self, actor: Option<Actor>, operation: Operation) -> Result<Finished, Error> {
+        self.turn(actor, operation, Entry::Enter, Group::Start)
+    }
+    pub fn turn(
+        &mut self,
+        actor: Option<Actor>,
+        operation: Operation,
+        entry: Entry,
+        group: Group,
+    ) -> Result<Finished, Error> {
+        let wire = &mut self.driver.wire;
+        if wire.io.failed {
+            return Err(Error::wire("failed harness turn"));
+        }
+        let call = Call {
+            exchange_id: wire.session.next_id().map_err(Error::wire)?,
+            generation: self.driver.init.plugin.generation,
+            actor,
+            entry,
+            group,
+            operation,
+        };
+        wire.io.queue(HostMessage::Call(call))?;
+        wire.io.failed = true;
+        if !self.driver.step()? {
+            return Err(Error::wire("missing call"));
+        }
+        self.driver.wire.io.failed = false;
+        self.terminals()
+            .last()
+            .cloned()
+            .ok_or_else(|| Error::wire("missing terminal"))
+    }
+}
+
+pub(crate) struct Memory {
+    input: VecDeque<u8>,
+    output: Vec<u8>,
+    init: Initialize,
+    script: VecDeque<(Json, Result<Json, String>)>,
+    commands: Vec<Recorded>,
+    terminals: Vec<Finished>,
+    failed: bool,
+}
+impl Memory {
+    fn new(init: Initialize) -> Result<Self, Error> {
+        let mut io = Self {
+            input: VecDeque::new(),
+            output: vec![],
+            init,
+            script: VecDeque::new(),
+            commands: vec![],
+            terminals: vec![],
+            failed: false,
+        };
+        io.queue(HostMessage::Hello(v1::Hello::new(false)))?;
+        Ok(io)
+    }
+    fn queue(&mut self, message: HostMessage) -> Result<(), Error> {
+        self.input
+            .extend(CODEC.encode_json(&message).map_err(Error::local)?);
+        Ok(())
+    }
+}
+impl Transport for Memory {
+    type Output = Buffer;
+    fn capture(&self, limit: usize) -> io::Result<Buffer> {
+        Ok(Buffer::new(limit))
+    }
+    fn boundary(&mut self) -> io::Result<()> {
+        if !self.input.is_empty() {
+            return Err(io::Error::other("surplus input"));
+        }
+        Ok(())
+    }
+}
+impl Read for Memory {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.input.read(b)
+    }
+}
+impl Write for Memory {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.output.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let mut bytes = self.output.as_slice();
+        let message = CODEC.read_json(&mut bytes).map_err(io::Error::other)?;
+        if !bytes.is_empty() {
+            return Err(io::Error::other("extra runner frame"));
+        }
+        self.output.clear();
+        let response = match message {
+            RunnerMessage::Ready(_) => HostMessage::Initialize(self.init.clone()),
+            RunnerMessage::Finished(f) => {
+                self.terminals.push(f);
+                return Ok(());
+            },
+            RunnerMessage::HostCall(call) => {
+                let exchange_id = call.exchange_id;
+                let decoded = protocol::decode_command(call.command.clone()).ok();
+                self.commands.push(Recorded {
+                    generation: self.init.plugin.generation,
+                    call,
+                    decoded,
+                });
+                let (expected, reply) = self
+                    .script
+                    .pop_front()
+                    .ok_or_else(|| io::Error::other("unscripted command"))?;
+                if !self
+                    .commands
+                    .last()
+                    .is_some_and(|r| r.call.command == expected)
+                {
+                    return Err(io::Error::other("scripted command mismatch"));
+                }
+                let next_id = exchange_id
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("grant exhausted"))?;
+                HostMessage::HostReply(v1::HostReply {
+                    exchange_id,
+                    next_id,
+                    reply,
+                })
+            },
+        };
+        self.queue(response).map_err(io::Error::other)
+    }
+}
+#[cfg(test)]
+#[path = "unit/testing.rs"]
+mod tests;

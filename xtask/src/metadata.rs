@@ -204,6 +204,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("yinz-plugin-protocol", &["yinz-test-support", "yinz-types"]),
+    ("yinz-plugin-sdk", &["yinz-plugin-protocol", "yinz-types"]),
     (
         "yinz-plugin-authoring",
         &[
@@ -518,6 +519,7 @@ const ENGINE_FREE: &[&str] = &[
     "yinz-plugin-authoring",
     "yinz-config",
     "yinz-plugin-protocol",
+    "yinz-plugin-sdk",
 ];
 const ENGINES: &[&str] = &[
     "yinz-steel",

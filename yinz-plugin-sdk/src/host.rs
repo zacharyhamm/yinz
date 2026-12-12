@@ -1,0 +1,113 @@
+use crate::{
+    capture::Buffer, protocol, v1, wire::Callback, Actor, CommandType, Error, Json, PermissionType,
+    PluginCommand, PluginIds, TypedReply,
+};
+use std::{io::Write, path::PathBuf};
+
+/// Authority for one acting hook. All callbacks carry exactly its actor.
+pub struct Host<'a> {
+    pub(crate) actor: &'a Actor,
+    pub(crate) context: &'a v1::Initialize,
+    pub(crate) wire: &'a mut dyn Callback,
+    pub(crate) display: &'a mut dyn Write,
+    pub(crate) log: &'a mut Buffer,
+    pub(crate) redraw: bool,
+}
+impl Host<'_> {
+    /// Exact client and optional attachment supplied for this turn.
+    pub fn actor(&self) -> &Actor {
+        self.actor
+    }
+    /// Immutable instance identity, paths, server metadata and runner JSON.
+    pub fn context(&self) -> &v1::Initialize {
+        self.context
+    }
+    /// Mark this turn dirty. The host decides when to render.
+    pub fn request_render(&mut self) {
+        self.redraw = true
+    }
+    /// Write UTF-8 plugin output. The complete port is checked at hook return.
+    pub fn output(&mut self) -> &mut dyn Write {
+        self.display
+    }
+    /// Append a diagnostic line, including a trailing newline.
+    pub fn log(&mut self, text: &str) {
+        self.log.append(text.as_bytes());
+        self.log.append(b"\n");
+    }
+    /// Send an opaque bare command and preserve its success JSON.
+    pub fn raw_json(&mut self, command: Json) -> Result<Json, Error> {
+        self.wire.callback(self.actor, command, None)
+    }
+    /// Encode the typed command, leaving its success JSON untouched.
+    pub fn call_raw(&mut self, command: PluginCommand) -> Result<Json, Error> {
+        self.raw_json(protocol::encode_command(command).map_err(Error::local)?)
+    }
+    fn typed(
+        &mut self,
+        command: PluginCommand,
+        permission_id: Option<String>,
+    ) -> Result<TypedReply, Error> {
+        let kind = CommandType::from(&command);
+        let command = protocol::encode_command(command).map_err(Error::local)?;
+        let value = self.wire.callback(self.actor, command, permission_id)?;
+        protocol::decode_typed_reply(&kind, value).map_err(|e| {
+            Error::Reply(format!(
+                "expected {:?}: {e:#}",
+                protocol::reply_model(&kind)
+            ))
+        })
+    }
+    /// Send one command and validate the granted success against its model.
+    /// Host errors remain available verbatim in [Error::Host].
+    pub fn command(&mut self, command: PluginCommand) -> Result<TypedReply, Error> {
+        self.typed(command, None)
+    }
+    /// Extract one result after a single typed command.
+    pub fn call<T>(
+        &mut self,
+        command: PluginCommand,
+        extract: impl FnOnce(TypedReply) -> Option<T>,
+    ) -> Result<T, Error> {
+        extract(self.command(command)?)
+            .ok_or_else(|| Error::Reply("extractor rejected result".into()))
+    }
+    pub fn get_plugin_ids(&mut self) -> Result<PluginIds, Error> {
+        self.call(PluginCommand::GetPluginIds, |r| match r {
+            TypedReply::PluginIds(ids) => Some(ids),
+            _ => None,
+        })
+    }
+    pub fn fs_read(
+        &mut self,
+        path: impl Into<PathBuf>,
+        max_bytes: Option<usize>,
+        offset: Option<u64>,
+    ) -> Result<Vec<u8>, Error> {
+        self.call(
+            PluginCommand::FsRead {
+                path: path.into(),
+                max_bytes,
+                offset,
+            },
+            |r| match r {
+                TypedReply::FsRead(bytes) => Some(bytes),
+                _ => None,
+            },
+        )
+    }
+    /// Acknowledgement only. Match the optional private ID in permission_result.
+    pub fn request_permissions(
+        &mut self,
+        permissions: Vec<PermissionType>,
+        id: Option<String>,
+    ) -> Result<(), Error> {
+        match self.typed(PluginCommand::RequestPluginPermissions(permissions), id)? {
+            TypedReply::Unit(()) => Ok(()),
+            _ => Err(Error::Reply("expected permission acknowledgement".into())),
+        }
+    }
+}
+#[cfg(test)]
+#[path = "unit/host.rs"]
+mod tests;

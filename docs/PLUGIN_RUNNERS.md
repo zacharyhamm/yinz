@@ -10,6 +10,9 @@ their typed byte positions. Issue #458 adds the typed bare command encoder.
 Issue #398 adds engine-free model selection and typed encoding and decoding for
 every granted synchronous command success. Issue #516 connects production
 dispatch and Steel callbacks to the same command-selected models.
+The [Rust SDK](../yinz-plugin-sdk/src/lib.rs) (#410) runs a synchronous
+parent over public v1 and exposes a [session-free test host](../yinz-plugin-sdk/src/testing.rs).
+See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
 Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
 describes the current Steel runtime. The runner-author walk-through and examples
@@ -731,7 +734,8 @@ values. The public SDK writer retains its strict validation. Direct callers
 still receive `DecodedResponse`, with raw bytes for `FsRead` and JSON for
 other results. Steel compacts the file buffer at the callback boundary.
 Denied replies and errors remain separate from granted successes.
-Cross-harness observation (#513) and generated schemas (#400) remain pending.
+The host test harnesses observe granted replies across direct and queued
+paths (#513). Generated schemas remain with #400.
 
 For the listed command byte envelopes, Rust readers also accept the
 supported positional struct forms, mixed with named forms as needed. `DataRows.rows` and the initial
@@ -753,8 +757,9 @@ frame payload to 96 MiB of encoded JSON.
 
 The host uses the event writer for parent updates, named workers and replies
 drained during unload. Steel retains its existing Scheme hashes, lists and
-`json-null`, including ordinary objects that resemble markers. The runner
-transport and generated SDK schema remain with their owning issues.
+`json-null`, including ordinary objects that resemble markers. The Rust SDK
+decodes parent updates with the event reader and uses the typed success
+reader for commands. Explicit raw calls preserve opaque JSON.
 
 Frame kinds:
 
@@ -996,10 +1001,12 @@ occurrence order. Worker startup remains asynchronous. The first targeted
 CLI stream owns a configured REPL through ordinary Pipe refusal and replay.
 Eval and Close are reserved independently of Pipe. Only the owner may close.
 
-The test-only v1_runner speaks public frames using the protocol crate alone.
+The scripted v1_runner speaks public frames using the protocol crate alone.
+The separate sdk_runner exercises the same supervisor with an ordinary
+Rust Plugin and the SDK's descriptor handoff. Both peers are test-only.
 The confined steel_history example retains retired byte transcripts and
 the explicit reduced profile. Production coverage uses the separately
-retained yinz executable. Neither test endpoint is a release runner.
+retained yinz executable. These test endpoints are excluded from release builds.
 
 ## Lifecycle operations
 
@@ -1037,12 +1044,14 @@ with Cargo 1.100.0, the locked normal graph went from 164 to 81 packages for
 `yinz-tile` and from 168 to 86 for `yinz-tile-markdown`. Each count uses a
 separate `cargo tree --locked -p <package> -e normal --prefix none --format '{p}'`
 with default features and counts distinct package name and version pairs,
-including the selected package. SDK shipping in #412 follows the #206 types
-split recorded in Q3.
+including the selected package. The synchronous SDK (#410) uses the split
+types from #206. Widget helpers and Rust workers belong to #413 and #412.
 
 Reserve stdout for v1 protocol frames, each with a four-byte big-endian length
 followed by UTF-8 JSON. Put the widget strings in the `render` result's frame
-text and send diagnostics to stderr.
+text. In the Rust SDK, use `Host::log` for plugin diagnostics. Stderr is a
+separate supervisor stream. The SDK captures ordinary stdout as plugin
+output, separately from the rendered frame.
 
 - For text, tables, ribbons and lists, use `serialize_text`, `serialize_table`,
   `serialize_ribbon` and `serialize_nested_list`, or their `_with_coordinates`
@@ -2141,11 +2150,11 @@ owning issue.
 | Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
 | Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |
-| `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed (#409). Per Q3, #206 splits `yinz-types` before the Rust SDK (#412) ships. | #409, #206, #412 | **Decision** |
-| SDK distribution mechanism | — | Follows the #206 split | #206, then #412 | **Open** (default: decided after #206) |
+| `yinz-tile` depends on `yinz-runtime` | `yinz-tile` | Removed before the Rust SDK shipped | #409, #206 | **Implemented** |
+| Rust SDK distribution | `yinz-plugin-sdk` | Local path or Git revision containing the SDK | #410 | **Implemented** |
 | 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Kept as a Steel-runner extension; host answers for other runners | #419 | **Decision** |
 | Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Decision** |
-| `.test.scm` unit tests | Steel test runner | Kept Steel-only; Rust plugins use an in-memory host | #410, #411 | **Decision** |
+| `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for synchronous calls | #410 | **Implemented** |
 | `.integration.test.scm` session tests | Steel test runner | Kept for Steel; integration suites for other runners | #416 | **Decision** |
 | `yinz repl` | `steel/repl.rs`, CLI | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Decision** |

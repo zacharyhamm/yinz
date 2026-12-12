@@ -48,6 +48,17 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     } else {
         None
     };
+    let _sdk = if sdk_runner_opt_in(&selection, std::env::var_os("YINZ_TEST_BUILD_SDK_RUNNER")) {
+        cmd!(sh, "{cargo} build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support")
+            .run()
+            .context("build SDK conformance runner")?;
+        let peer = run.path().join("worker/sdk_runner");
+        std::fs::copy(crate::project_root().join("target/debug/sdk_runner"), &peer)
+            .context("retain SDK conformance runner")?;
+        Some(sh.push_env("YINZ_TEST_SDK_RUNNER", peer))
+    } else {
+        None
+    };
     let _history = if selects("yinz-steel") || selects("yinz-plugin-host") {
         cmd!(sh,"{cargo} build --locked --offline -p yinz-steel --example steel_history --features test-support").run().context("build historical Steel test worker")?;
         let history =
@@ -346,6 +357,12 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
         Selection::Workspace(selectors)
     };
     (scope, filtered)
+}
+
+fn sdk_runner_opt_in(selection: &Selection, flag: Option<OsString>) -> bool {
+    flag.as_deref() == Some(std::ffi::OsStr::new("1"))
+        && matches!(selection, Selection::Packages(packages)
+            if selected_package_names(packages) == ["yinz-plugin-protocol"])
 }
 
 fn nextest_version(sh: &Shell, cargo: &std::path::Path) -> Option<String> {
