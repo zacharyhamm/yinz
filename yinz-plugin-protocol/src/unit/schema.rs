@@ -553,8 +553,21 @@ fn plugin_schema_encoded_finished() {
     assert_eq!(text.clone().into_text(2).unwrap(), "é");
     assert!(text.clone().into_text(1).is_err());
     let mut finished = v1::Finished::success(1, v1::Value::Unit);
+    finished.busy = Some(false);
+    finished.worker_init = Some(v1::WorkerInit {
+        phase: v1::Phase::Bind,
+        eval: v1::Capture {
+            output: v1::Port::Text(String::new()),
+            diagnostics: v1::Port::Text(String::new()),
+        },
+    });
+    finished.output = v1::Port::Text("é".into());
+    finished.clone().validate_named(v1::PORTS).unwrap();
     finished.output = text;
-    assert!(finished.validate_named(v1::PORTS).is_err());
+    assert_eq!(
+        finished.validate_named(v1::PORTS).unwrap_err().to_string(),
+        "noncanonical named terminal"
+    );
 }
 
 fn compact(wire: &Value, path: &str) {
@@ -1166,6 +1179,7 @@ fn plugin_schema_event_omissions() {
 
 fn pane_omissions() {
     use yinz_types::{
+        data::PluginInfo,
         multipane::{MultipaneDirection, MultipaneId, MultipaneInfo, MultipaneSplit},
         position::CellCoordinates,
         program_status::ProgramStatusRecord,
@@ -1234,9 +1248,19 @@ fn pane_omissions() {
             prefix,
             &[("program_status", json!({"records":[],"current":null}))],
         );
+        if records && current {
+            let mut missing_current = status.clone();
+            let view = missing_current
+                .pointer_mut(&format!("{prefix}/program_status"))
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            assert!(view["records"][0].is_object());
+            assert!(view.remove("current").is_some());
+            event(&missing_current, false);
+        }
         for invalid in [
             json!({"current":null}),
-            json!({"records":[{}]}),
             json!({"records":[false],"current":null}),
         ] {
             event(
@@ -1246,6 +1270,7 @@ fn pane_omissions() {
         }
     }
     let session = SessionInfo {
+        plugins: BTreeMap::from([(PluginId::new(7), PluginInfo::default())]),
         host_id: Some(HostId::new("local")),
         web_peer_instance: Some("instance".into()),
         ..Default::default()
@@ -1260,7 +1285,15 @@ fn pane_omissions() {
             false,
         );
     }
-    for key in ["tab_history", "pane_history", "plugins"] {
+    let mut leading_zero = wire.clone();
+    let plugins = leading_zero["SessionUpdate"][0][0]["plugins"]
+        .as_object_mut()
+        .unwrap();
+    let plugin = plugins.remove("7").unwrap();
+    assert!(plugin.is_object());
+    assert!(plugins.insert("07".into(), plugin).is_none());
+    event(&leading_zero, false);
+    for key in ["tab_history", "pane_history"] {
         event(
             &insert(&wire, &format!("/SessionUpdate/0/0/{key}/07"), json!([])),
             false,
