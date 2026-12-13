@@ -12,6 +12,14 @@ use std::{
     sync::Arc,
 };
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "private directory binding awaits the #453 manifest reader"
+    )
+)]
+pub(super) mod binding;
 pub(super) mod native;
 pub(super) mod validation;
 #[cfg(test)]

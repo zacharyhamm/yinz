@@ -1,5 +1,7 @@
 #[path = "plugin_manifest_native.rs"]
 pub(super) mod audit;
+#[path = "plugin_manifest_binding.rs"]
+mod binding;
 #[path = "plugin_manifest_links.rs"]
 pub(super) mod links;
 use super::{
