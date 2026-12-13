@@ -1043,10 +1043,10 @@ impl ExpectedRun<'_> {
                 "qualify".into(),
                 Err(libc::ELOOP),
             ));
+            self.fact(Op::QualificationOpen, false);
             self.pay(Op::QualificationOpen, 2);
             self.pay(Op::QualificationOpen, 1);
             self.action(FilesystemType(h, self.s.filesystem[2]));
-            self.fact(Op::QualificationOpen, false);
         }
         let q = self.open(Op::ForwardSearchOpen, base, path, FOLLOW, dest);
         self.held(q, Op::ForwardHeldStat, text.is_some());

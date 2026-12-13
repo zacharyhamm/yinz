@@ -315,6 +315,7 @@ pub(super) fn controls() {
     File::create(path.join("team/file")).unwrap();
     let team = File::open(path.join("team")).unwrap();
     symlink("/proc/thread-self/fd", path.join("provider")).unwrap();
+    symlink("/proc/thread-self/fd", path.join("67890")).unwrap();
     symlink("detour/../provider", path.join("via")).unwrap();
     let operand = format!(".//via/{}/loop/../file", team.as_raw_fd());
     for wrapper in ["wrapper", "12345"] {
@@ -338,6 +339,35 @@ pub(super) fn controls() {
         assert!(r.closing.is_some());
     };
     success(&first);
+    // A decimal ordinary link qualifies before the actual fd jump. An
+    // ELOOP here on Closing already contradicts that first qualification.
+    let decimal = format!("./67890/{}/file", team.as_raw_fd());
+    let baseline = Script::default();
+    success(&run(&decimal, &base, LIMIT, &baseline));
+    let index = baseline
+        .calls
+        .borrow()
+        .iter()
+        .position(|(s, _)| s.stage == Closing && s.operation == Op::QualificationOpen)
+        .unwrap();
+    let changed = Script::default();
+    changed.change.set(Some(index));
+    changed.fault.set(Some(libc::ELOOP));
+    let report = run(&decimal, &base, LIMIT, &changed);
+    let stop = report.stop.unwrap();
+    assert_eq!(changed.calls.borrow().len(), index + 1);
+    assert_eq!(
+        (stop.stage, stop.operation),
+        (Closing, Op::QualificationOpen)
+    );
+    assert_eq!(stop.native, Some(NativeOperation::QualificationOpen));
+    assert_eq!(
+        (stop.reason, stop.errno),
+        (Stop::Changed, Some(libc::ELOOP))
+    );
+    assert_eq!(stop.original.unwrap().component.as_bytes(), b"67890");
+    assert_eq!(report.closing.unwrap().role, Role::ManifestParent);
+    census.restored(&before, &[]);
     for wrapper in ["wrapper", "12345"] {
         let wrapped = Script::default();
         let report = run(&format!("./{wrapper}/file"), &base, LIMIT, &wrapped);

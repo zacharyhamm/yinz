@@ -29,7 +29,7 @@ pub(crate) enum Value {
     Missing(ManifestNativeMiss),
     Target(ManifestLinkTarget),
     Qualified,
-    Jump,
+    QualificationLoop,
     Recovered(Name),
 }
 
@@ -488,6 +488,14 @@ impl<'a, 'obs> Pass<'a, 'obs> {
                 Some(self.held(&s, owner.as_fd(), None)?)
             },
             Err(e) if declared && e.errno == Some(libc::ELOOP) => {
+                // Compare the qualification itself before spending work on
+                // provider identification. ELOOP alone does not prove a jump.
+                self.record(&s, Value::QualificationLoop)
+                    .map_err(|mut stop| {
+                        stop.native = e.native;
+                        stop.errno = e.errno;
+                        stop
+                    })?;
                 // ELOOP applies to the entire expansion. Only support a
                 // decimal procfs descriptor link on this very parent mount.
                 // An ordinary wrapper may hide arbitrary cancelled edges.
@@ -511,11 +519,6 @@ impl<'a, 'obs> Pass<'a, 'obs> {
                 if kind != libc::PROC_SUPER_MAGIC {
                     return Err(e);
                 }
-                self.record(&s, Value::Jump).map_err(|mut stop| {
-                    stop.native = e.native;
-                    stop.errno = e.errno;
-                    stop
-                })?;
                 None
             },
             Err(e) => return Err(e),
