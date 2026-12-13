@@ -98,28 +98,41 @@ pub mod markdown {
     };
 }
 
+fn has_open_dropdown(form: &Form) -> bool {
+    form.fields().iter().any(|field| {
+        field.select().is_some_and(Select::is_open) || field.combo().is_some_and(Combo::is_open)
+    })
+}
+
 /// Forward keyboard and mouse events to the most recently rendered form.
 /// Deliver the whole mouse gesture including holds, hover and release.
+/// A press that only dismisses a dropdown returns [FormEvent::FocusMoved].
 /// Use [FormEvent::should_render] to request a redraw from the update hook.
 pub fn form_event(form: &mut Form, event: &Event) -> FormEvent {
     match event {
         Event::Key(key) => form.handle_key(key.clone()),
-        Event::Mouse(mouse) => form.handle_mouse(*mouse),
+        Event::Mouse(mouse) => {
+            // Tile can dismiss the list before reporting a miss on the underlying form.
+            let was_open = matches!(mouse, Mouse::LeftClick(..)) && has_open_dropdown(form);
+            let action = form.handle_mouse(*mouse);
+            if was_open && action == FormEvent::Ignored && !has_open_dropdown(form) {
+                FormEvent::FocusMoved
+            } else {
+                action
+            }
+        },
         _ => FormEvent::Ignored,
     }
 }
 
 /// Like [form_event], using the hit rectangles from [Dialog::render_buffer].
 pub fn dialog_event(dialog: &mut Dialog, event: &Event) -> FormEvent {
-    match event {
-        Event::Key(key) => dialog.handle_key(key.clone()),
-        Event::Mouse(mouse) => dialog.handle_mouse(*mouse),
-        _ => FormEvent::Ignored,
-    }
+    form_event(dialog.form_mut(), event)
 }
 
 /// Route keys to a standalone editor. For left presses, supply the prompt
-/// and one-row rectangle used to draw its [viewport]. Other events and
+/// and one-row rectangle used to draw its [viewport]. Moving the caret
+/// starts a new undo group for subsequent typing. Other events and
 /// presses outside that row return [InputAction::NoAction].
 pub fn input_event(input: &mut TextInput, event: &Event, prompt: &str, row: Rect) -> InputAction {
     match event {
@@ -130,14 +143,13 @@ pub fn input_event(input: &mut TextInput, event: &Event, prompt: &str, row: Rect
             let Some(local) = column.checked_sub(row.x).filter(|&x| x < row.columns) else {
                 return InputAction::NoAction;
             };
-            let cursor = column_to_cursor(
-                prompt,
-                input.get_text(),
-                input.get_cursor_position(),
-                row.columns,
-                local,
-            );
-            input.set_cursor_position(cursor);
+            let current = input.get_cursor_position();
+            let cursor = column_to_cursor(prompt, input.get_text(), current, row.columns, local);
+            if cursor != current {
+                // Native movement ends insert coalescing. The position setter alone does not.
+                input.move_to_start();
+                input.set_cursor_position(cursor);
+            }
             InputAction::Continue
         },
         _ => InputAction::NoAction,

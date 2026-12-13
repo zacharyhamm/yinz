@@ -585,6 +585,63 @@ fn sdk_ui_input_buttonless_hover_cancels_press() {
 }
 
 #[test]
+fn sdk_ui_input_dismiss_select_redraws_and_hides_filter_cursor() {
+    use FormEvent::*;
+    let mut form = Form::new().select("mode", "Mode", Select::new(["One", "Two"]));
+    let mut test = editor(form.clone(), (0, 0));
+    let closed = form.render_buffer_in_viewport(0, 0, 40, 8);
+    frame(&mut test, actor(1), (8, 40), None, &closed.output);
+
+    update(&mut test, key(BareKey::Enter), FocusMoved);
+    form.select_by_id_mut("mode").unwrap().open();
+    let open = form.render_buffer_in_viewport(0, 0, 40, 8);
+    assert_ne!(open.output, closed.output);
+    frame(&mut test, actor(1), (8, 40), Some((6, 0)), &open.output);
+    update(&mut test, Event::Mouse(Mouse::LeftClick(-1, 5)), Ignored);
+    assert!(test.plugin().form.overlay_rect().is_some());
+
+    let blank = Event::Mouse(Mouse::LeftClick(6, 5));
+    update(&mut test, blank.clone(), FocusMoved);
+    assert!(!test.plugin().form.select_by_id("mode").unwrap().is_open());
+    frame(&mut test, actor(1), (8, 40), None, &closed.output);
+    update(&mut test, Event::Mouse(Mouse::Release(6, 5)), Ignored);
+    update(&mut test, blank, Ignored);
+    test.verify().unwrap();
+}
+
+#[test]
+fn sdk_ui_input_dialog_dismisses_select_on_blank_press() {
+    use FormEvent::*;
+    let form = Form::new().select("mode", "Mode", Select::new(["One", "Two"]));
+    let mut dialog = Dialog::new(Text::new("Edit"), form);
+    let area = Rect::new(0, 0, 40, 12);
+    let closed = dialog.render_buffer(area);
+    assert_eq!(closed.cursor, Some(None));
+    assert_eq!(dialog_event(&mut dialog, &key(BareKey::Enter)), FocusMoved);
+    assert_eq!(dialog.render_buffer(area).cursor, Some(Some((8, 6))));
+    let blank = Event::Mouse(Mouse::LeftClick(11, 1));
+    assert_eq!(dialog_event(&mut dialog, &blank), FocusMoved);
+    assert_eq!(dialog.render_buffer(area), closed);
+    assert_eq!(dialog_event(&mut dialog, &blank), Ignored);
+}
+
+#[test]
+fn sdk_ui_input_dismisses_combo_even_without_overlay_rows() {
+    let mut form = Form::new().combo("mode", "Mode", Combo::new(["One", "Two"]));
+    assert_eq!(
+        form_event(&mut form, &key(BareKey::Enter)),
+        FormEvent::FocusMoved
+    );
+    form.render_buffer_in_viewport(2, 0, 20, 1);
+    assert!(form.combo_by_id("mode").unwrap().is_open());
+    assert!(form.overlay_rect().is_none());
+    let blank = Event::Mouse(Mouse::LeftClick(0, 0));
+    assert_eq!(form_event(&mut form, &blank), FormEvent::FocusMoved);
+    assert!(!form.combo_by_id("mode").unwrap().is_open());
+    assert!(form.is_editing());
+}
+
+#[test]
 fn sdk_ui_input_dialog() {
     use FormEvent::*;
     let mut dialog = Dialog::new(
@@ -614,6 +671,30 @@ fn sdk_ui_input_dialog() {
         dialog_event(&mut dialog, &Event::Mouse(Mouse::Release(3, 4))),
         ButtonPressed("save".into())
     );
+}
+
+#[test]
+fn sdk_ui_input_standalone_click_splits_undo_only_when_caret_moves() {
+    use InputAction::*;
+    let mut input = TextInput::empty();
+    let row = Rect::new(0, 0, 40, 1);
+    let undo = Event::Key(KeyWithModifier::new(BareKey::Char('z')).with_ctrl_modifier());
+    for (event, action) in [
+        (key(BareKey::Char('a')), Continue),
+        (Event::Mouse(Mouse::LeftClick(1, 0)), NoAction),
+        (Event::Mouse(Mouse::LeftClick(0, 1)), Continue),
+        (key(BareKey::Char('b')), Continue),
+        (Event::Mouse(Mouse::LeftClick(0, 1)), Continue),
+        (key(BareKey::Char('x')), Continue),
+    ] {
+        assert_eq!(input_event(&mut input, &event, "", row), action);
+    }
+    assert_eq!(input.get_text(), "axb");
+    assert_eq!(input_event(&mut input, &undo, "", row), Continue);
+    assert_eq!(input.get_text(), "ab");
+    assert_eq!(input.get_cursor_position(), 1);
+    assert_eq!(input_event(&mut input, &undo, "", row), Continue);
+    assert_eq!(input.get_text(), "");
 }
 
 #[test]

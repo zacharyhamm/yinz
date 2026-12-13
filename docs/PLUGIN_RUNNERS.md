@@ -1061,9 +1061,15 @@ Keep a `Form` or `Dialog` in the plugin and enable `Capabilities.render`.
 Subscribe to `EventType::Key` and `EventType::Mouse` during load. In update,
 pass the event to `form_event` or `dialog_event` and use the resulting
 `FormEvent::should_render()` for redraw. Rendering records hit rectangles.
-Forward the full gesture, including holds and release. A standalone editor
-uses `input_event` with the same prompt and one-row `Rect` used to draw its
-`viewport`. It returns an `InputAction`, including `NoAction` for missed clicks.
+Forward the full gesture, including holds and release. A press on blank space
+that closes a dropdown returns `FocusMoved` so the next frame removes the list
+and updates the cursor.
+
+A standalone editor uses `input_event` with the same prompt and one-row `Rect`
+used to draw its `viewport`. It returns an `InputAction`, including `NoAction`
+for missed clicks. A click that moves the caret starts a new undo group for
+subsequent typing.
+
 For independent clients, key state by the full `Host::actor()` including its
 attachment generation and drop just that state in `retire_client`.
 
