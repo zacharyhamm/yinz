@@ -22,6 +22,7 @@ use yinz_types::input::keybinds::Keybinds;
 use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::options::Options;
 use yinz_types::input::web::WebConfig;
+use yinz_types::pane_tabs::PaneTabDescriptor;
 use {yinz_types::input::plugins::PluginAliases, yinz_types::input::plugins::PluginsConfigError};
 
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "config.kdl";
@@ -75,6 +76,15 @@ impl Config {
     }
 }
 
+/// An attachment can inherit shared background aliases that conflict with
+/// its own overlay. The fallback belongs only to that combination of inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayTabFallback {
+    pub(crate) declarations: Vec<PaneTabDescriptor>,
+    pub(crate) conflict: Vec<PaneTabDescriptor>,
+    pub(crate) resolved: Vec<PaneTabDescriptor>,
+}
+
 /// Main configuration.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -94,7 +104,9 @@ pub struct Config {
     pub background_plugins_cleared: bool,
     /// None uses the builtin group; Some replaces it, including an empty list.
     #[serde(default)]
-    pub overlay_tab_plugins: Option<Vec<yinz_types::pane_tabs::PaneTabDescriptor>>,
+    pub overlay_tab_plugins: Option<Vec<PaneTabDescriptor>>,
+    #[serde(skip)]
+    pub overlay_tab_fallback: Option<Box<OverlayTabFallback>>,
     /// The plugin bound to each hook point. Defaults to the shipped `agent_exit` screen; see
     /// `input::hooks`.
     pub hooks: Hooks,

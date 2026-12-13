@@ -1291,12 +1291,20 @@ impl Config {
                 ConfigError::new_kdl_error(error, span.offset(), span.len())
             })?;
         }
+        if matches!(overlays, OverlayResolution::Immediate) {
+            config.discard_obsolete_attachment_tabs();
+        }
         Ok((config, layout))
     }
     /// The whole configuration as KDL text. `Err` when a keybinding or context menu item holds
     /// an action with no config spelling: the text is refused rather than written without it.
     pub fn to_string(&self, add_comments: bool) -> Result<String, ConfigError> {
-        Ok(self.to_kdl(add_comments)?.to_string())
+        let snapshot = self.attachment_snapshot()?;
+        Ok(snapshot
+            .as_ref()
+            .unwrap_or(self)
+            .to_kdl(add_comments)?
+            .to_string())
     }
 
     pub(crate) fn to_kdl(&self, add_comments: bool) -> Result<KdlDocument, ConfigError> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::OverlayTabFallback;
 use crate::kdl_parsing_error;
 use yinz_types::pane_tabs::PaneTabDescriptor;
 
@@ -67,12 +68,118 @@ impl Config {
         self.overlay_tab_plugins.clone().unwrap_or_default()
     }
 
-    pub fn resolved_overlay_tab_plugins(&self) -> Result<Vec<PaneTabDescriptor>, String> {
+    fn overlay_targets(&self, aliases: &PluginAliases) -> Vec<PaneTabDescriptor> {
         let mut tabs = self.overlay_tab_plugin_declarations();
-        let mut seen = BTreeSet::new();
         for tab in &mut tabs {
-            let name = tab.location.clone();
-            tab.populate_plugin_alias(&self.plugins);
+            tab.populate_plugin_alias(aliases);
+        }
+        tabs
+    }
+
+    /// Keep the incoming, validated targets only for the collision caused by
+    /// attaching to this session. Neither set of declarations is rewritten.
+    pub fn prepare_attachment_tabs(&mut self, shared: &PluginAliases) -> Result<(), String> {
+        let Some(tabs) = &self.overlay_tab_plugins else {
+            return Ok(());
+        };
+        if !tabs
+            .iter()
+            .any(|tab| shared.aliases.contains_key(&tab.location))
+        {
+            return Ok(());
+        }
+        let mut aliases = self.plugins.clone();
+        aliases.merge(shared.clone());
+        let conflict = self.overlay_targets(&aliases);
+        if self.validate_overlay_targets(conflict.clone()).is_err() {
+            let resolved = self.resolved_overlay_tab_plugins()?;
+            self.overlay_tab_fallback = Some(Box::new(OverlayTabFallback {
+                declarations: tabs.clone(),
+                conflict,
+                resolved,
+            }));
+        }
+        Ok(())
+    }
+
+    fn attachment_fallback(&self, targets: &[PaneTabDescriptor]) -> Option<&OverlayTabFallback> {
+        self.overlay_tab_fallback.as_deref().filter(|fallback| {
+            self.overlay_tab_plugins.as_ref() == Some(&fallback.declarations)
+                && targets == fallback.conflict
+        })
+    }
+
+    /// Once the attachment has accepted different targets, returning to the
+    /// former collision is a new invalid edit, not an attachment fallback.
+    pub(super) fn discard_obsolete_attachment_tabs(&mut self) {
+        if self.overlay_tab_fallback.is_some()
+            && self
+                .attachment_fallback(&self.overlay_targets(&self.plugins))
+                .is_none()
+        {
+            self.overlay_tab_fallback = None;
+        }
+    }
+
+    pub fn resolved_overlay_tab_plugins(&self) -> Result<Vec<PaneTabDescriptor>, String> {
+        let mut targets = self.overlay_targets(&self.plugins);
+        if let Some(fallback) = self.attachment_fallback(&targets) {
+            // A resolved URL can itself be an alias name. Validate the targets
+            // directly, without looking them up in the alias table again.
+            targets.clone_from(&fallback.resolved);
+        }
+        self.validate_overlay_targets(targets)
+    }
+
+    /// A standalone update snapshot has no attachment context. Encode only
+    /// the shadowed slots, leaving live declarations and editor inputs alone.
+    pub(super) fn attachment_snapshot(&self) -> Result<Option<Self>, ConfigError> {
+        if self.overlay_tab_fallback.is_none() {
+            return Ok(None);
+        }
+        let Some(fallback) = self.attachment_fallback(&self.overlay_targets(&self.plugins)) else {
+            return Ok(None);
+        };
+        let mut snapshot = self.clone();
+        let mut tabs = fallback.declarations.clone();
+        for (index, tab) in tabs.iter_mut().enumerate() {
+            let target = &fallback.resolved[index];
+            if target == &fallback.conflict[index] {
+                continue;
+            }
+            if !snapshot.plugins.aliases.contains_key(&target.location)
+                && target.configuration.is_empty()
+                && target.initial_cwd.is_none()
+            {
+                tab.location.clone_from(&target.location);
+                continue;
+            }
+            // A literal cannot carry alias settings or bypass a URL-shaped key.
+            let mut name = format!("overlay-tab-{index}");
+            while snapshot.plugins.aliases.contains_key(&name) {
+                name.push('_');
+            }
+            let plugin = yinz_runtime::plugin_location::run_plugin_from_url(&target.location)?
+                .with_configuration(target.configuration.clone())
+                .with_initial_cwd(target.initial_cwd.clone());
+            snapshot.plugins.aliases.insert(name.clone(), plugin);
+            tab.location = name;
+        }
+        snapshot.overlay_tab_plugins = Some(tabs);
+        snapshot.overlay_tab_fallback = None;
+        Ok(Some(snapshot))
+    }
+
+    fn validate_overlay_targets(
+        &self,
+        mut tabs: Vec<PaneTabDescriptor>,
+    ) -> Result<Vec<PaneTabDescriptor>, String> {
+        let mut seen = BTreeSet::new();
+        for (tab, declaration) in tabs
+            .iter_mut()
+            .zip(self.overlay_tab_plugins.iter().flatten())
+        {
+            let name = &declaration.location;
             let run = yinz_runtime::plugin_location::run_plugin_from_url(&tab.location)
                 .map_err(|error| format!("Invalid overlay_tab_plugins entry {name:?}: {error}"))?;
             if crate::plugins::PluginConfig::from_run_plugin(&run).is_none() {

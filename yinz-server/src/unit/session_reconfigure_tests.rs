@@ -2252,7 +2252,24 @@ plugins {{ custom location="file:/c.scm"; }}"#
         check_shadowed_client_tabs(ShadowedTabs::LiteralCompanion, true);
         check_shadowed_client_tabs(ShadowedTabs::PrivateCompanion, true);
         for all in [true, false] {
-            check_shadowed_client_tabs(ShadowedTabs::NextAttachment, all);
+            check_shadowed_client_tabs(ShadowedTabs::NextAttachment(Attachment::RunnerOnly), all);
+        }
+    }
+
+    #[test]
+    fn plugin_runners_attachment_ignores_alias_named_like_resolved_url() {
+        for all in [true, false] {
+            check_shadowed_client_tabs(ShadowedTabs::NextAttachment(Attachment::UrlAlias), all);
+        }
+    }
+
+    #[test]
+    fn plugin_runners_attachment_revalidates_changed_aliases() {
+        for all in [true, false] {
+            check_shadowed_client_tabs(
+                ShadowedTabs::NextAttachment(Attachment::ChangeAliases),
+                all,
+            );
         }
     }
 
@@ -2265,10 +2282,16 @@ plugins {{ custom location="file:/c.scm"; }}"#
         }
     }
 
+    enum Attachment {
+        RunnerOnly,
+        UrlAlias,
+        ChangeAliases,
+    }
+
     enum ShadowedTabs {
         LiteralCompanion,
         PrivateCompanion,
-        NextAttachment,
+        NextAttachment(Attachment),
         Inherited,
         Explicit,
         Editor,
@@ -2298,7 +2321,7 @@ overlay_tab_plugins { custom; "file:/other.scm"; }"#,
                 r#"overlay_tab_plugins { custom; "file:/a.scm"; }"#,
                 "",
             ),
-            PrivateCompanion | NextAttachment => (
+            PrivateCompanion | NextAttachment(_) => (
                 r#"plugins { extra location="file:/d.scm"; companion location="file:/e.scm"; }
 load_plugins { extra; }
 overlay_tab_plugins { extra; companion; }"#,
@@ -2334,7 +2357,15 @@ configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom; 
         let seed = if matches!(case, Explicit | Editor) {
             std::fs::write(f.managed(), format!("{A}\n{disk}")).unwrap();
             f.seed("")
-        } else if matches!(case, NextAttachment) {
+        } else if matches!(case, NextAttachment(Attachment::UrlAlias)) {
+            // Only the canonical URL is an alias. The writer's file:/d.scm is a literal.
+            let disk = disk.replacen(
+                "plugins {",
+                r#"plugins { "file:///d.scm" location="file:/e.scm";"#,
+                1,
+            );
+            f.seed(&format!("{A}\n{disk}\nmouse_mode false"))
+        } else if matches!(case, NextAttachment(_)) {
             f.seed(&format!("{A}\n{disk}\nmouse_mode false"))
         } else {
             f.seed(&format!("{A}\n{disk}"))
@@ -2342,7 +2373,7 @@ configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom; 
         if !session.is_empty() {
             f.apply(writer, session, false, true).unwrap();
         }
-        if matches!(case, NextAttachment) {
+        if matches!(case, NextAttachment(_)) {
             // Establish a valid attachment base before the mixed save separates
             // the disk declarations from the session's background aliases.
             f.apply(writer, "mouse_mode false", true, all).unwrap();
@@ -2391,7 +2422,7 @@ plugins {{ custom location="file:/c.scm"; }}
                 .unwrap();
                 (expected.resolved_overlay_tab_plugins().unwrap(), disk_tabs)
             },
-            PrivateCompanion | NextAttachment => {
+            PrivateCompanion | NextAttachment(_) => {
                 let mut fallback = before.clone();
                 fallback
                     .overlay_tab_plugins
@@ -2419,8 +2450,11 @@ plugins {{ custom location="file:/c.scm"; }}
             runners.get_mut("demo").unwrap().program = program.into();
             assert_eq!(first.plugin_runners, runners);
             assert_eq!(second.plugin_runners, runners);
-            if matches!(case, LiteralCompanion | PrivateCompanion | NextAttachment) {
-                let expected = if matches!(case, PrivateCompanion | NextAttachment) {
+            if matches!(
+                case,
+                LiteralCompanion | PrivateCompanion | NextAttachment(_)
+            ) {
+                let expected = if matches!(case, PrivateCompanion | NextAttachment(_)) {
                     &writer_before
                 } else {
                     &written
@@ -2481,7 +2515,7 @@ plugins {{ custom location="file:/c.scm"; }}
             f.silent();
         }
         let third = ClientId::new(3);
-        if matches!(case, NextAttachment) {
+        if matches!(case, NextAttachment(_)) {
             let expected = written.resolved_overlay_tab_plugins().unwrap();
             f.with(|s| {
                 s.senders.session.register_attachment(third);
@@ -2493,6 +2527,20 @@ plugins {{ custom location="file:/c.scm"; }}
             f.state.write().unwrap().interactive_clients.insert(third);
             let attached = f.client_config(third);
             assert_eq!(attached.resolved_overlay_tab_plugins().unwrap(), expected);
+            assert_eq!(attached.overlay_tab_plugins, written.overlay_tab_plugins);
+            if matches!(case, NextAttachment(Attachment::UrlAlias)) {
+                assert_eq!(
+                    attached.plugins.aliases["file:///d.scm"],
+                    written.plugins.aliases["companion"]
+                );
+            }
+            // The source-update inventory serializes each effective client as standalone KDL.
+            let snapshot = Config::from_kdl(&attached.to_string(false).unwrap(), None).unwrap();
+            assert_eq!(snapshot.resolved_overlay_tab_plugins().unwrap(), expected);
+            assert_eq!(
+                snapshot.plugins.aliases["extra"],
+                attached.plugins.aliases["extra"]
+            );
             assert_eq!(
                 attached.plugins.aliases["extra"],
                 writer_before.plugins.aliases["extra"]
@@ -2509,11 +2557,88 @@ plugins {{ custom location="file:/c.scm"; }}
             check("B");
             f.drain();
         }
+        if matches!(case, NextAttachment(Attachment::ChangeAliases)) {
+            // A different collision must still be refused, with no partial publication.
+            let invalid = r#"plugin_runners { demo "C"; }
+plugins { extra location="file:/g.scm"; companion location="file:/g.scm"; }"#;
+            let error = f.apply(third, invalid, false, false).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Duplicate resolved plugin"),
+                "{error:#}"
+            );
+            check("B");
+            assert_eq!(
+                f.client_config(third).plugin_runners,
+                written.plugin_runners
+            );
+            f.silent();
+            let update = r#"plugin_runners { demo "D"; }
+plugins { extra location="file:/g.scm"; companion location="file:/d.scm"; }"#;
+            f.apply(writer, update, false, true).unwrap();
+            let expected = Config::from_kdl(update, Some(written.clone())).unwrap();
+            let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+            assert_eq!(tabs[0].location, "file:///g.scm");
+            assert_eq!(tabs[1].location, "file:///d.scm");
+            for client in [other, third] {
+                let config = f.client_config(client);
+                assert_eq!(config.plugin_runners, expected.plugin_runners);
+                assert_eq!(config.resolved_overlay_tab_plugins().unwrap(), tabs);
+            }
+            let writer_after = Config::from_kdl(update, Some(writer_before.clone())).unwrap();
+            let writer_tabs = writer_after.resolved_overlay_tab_plugins().unwrap();
+            assert_eq!(
+                f.client_config(writer)
+                    .resolved_overlay_tab_plugins()
+                    .unwrap(),
+                writer_tabs
+            );
+            assert_eq!(
+                f.client_config(other).options.theme.as_deref(),
+                Some("dayfox")
+            );
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.saved_config, written);
+                assert_eq!(
+                    state
+                        .application_theme_source()
+                        .resolved_overlay_tab_plugins()
+                        .unwrap(),
+                    writer_tabs
+                );
+            });
+            assert!(f.screen.try_iter().any(|(i, _)| matches!(i,
+                ScreenInstruction::Reconfigure { client_id, config, .. }
+                    if client_id == third && config.overlay_tab_plugins == tabs
+            )));
+            use PluginInstruction::*;
+            assert!(matches!(f.messages().as_slice(),
+                [ReplacePluginRunners(table), Reconfigure { .. }, Reconfigure { .. },
+                 Reconfigure { .. }, ReconcileBackgroundPlugins { .. }] if *table == expected.plugin_runners
+            ));
+            f.drain();
+            let previous_collision = r#"plugin_runners { demo "E"; }
+plugins { extra location="file:/e.scm"; companion location="file:/e.scm"; }"#;
+            let error = f
+                .apply(third, previous_collision, false, false)
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Duplicate resolved plugin"),
+                "{error:#}"
+            );
+            assert_eq!(
+                f.client_config(third).plugin_runners,
+                expected.plugin_runners
+            );
+            f.silent();
+            return;
+        }
         f.apply(writer, r#"plugin_runners { demo "D"; }"#, false, true)
             .unwrap();
         check("D");
-        if matches!(case, NextAttachment) {
+        if matches!(case, NextAttachment(_)) {
             let attached = f.client_config(third);
+            assert_eq!(attached.overlay_tab_plugins, written.overlay_tab_plugins);
             assert_eq!(attached.plugin_runners["demo"].program, "D");
             assert_eq!(
                 attached.resolved_overlay_tab_plugins().unwrap(),
