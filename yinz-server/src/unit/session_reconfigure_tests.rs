@@ -3569,6 +3569,155 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
         }
     }
 
+    fn save_background_plugins(f: &Fixture, fragment: String, all: bool) -> Vec<PluginInstruction> {
+        if !all {
+            f.apply(CLIENT, &fragment, true, false).unwrap();
+            return f.messages();
+        }
+        // load_plugins defers completion until the host answers the list request.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        reconfigure_all_clients(
+            fragment,
+            true,
+            Some(NotificationEnd::new(tx)),
+            &f.state,
+            &f.session,
+        );
+        let mut messages = f.messages();
+        let Some(PluginInstruction::PluginRequest { request, reply, .. }) = messages.pop() else {
+            panic!("expected scheduled plugin query");
+        };
+        assert_eq!(request.operation, PluginOperation::List);
+        reply.send(Ok(scheduled_plugins())).unwrap();
+        let result = global_async_runtime::get_tokio_runtime().block_on(async {
+            tokio::time::timeout(RECONFIGURE_TEST_TIMEOUT, rx)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(result.error_message, None);
+        assert_eq!(result.exit_status, None);
+        messages
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_restores_background_alias_after_peer_disconnects() {
+        use PluginInstruction::*;
+
+        let peer = ClientId::new(2);
+        let restore = "load_plugins clear-defaults=true { helper; }\noverlay_tab_plugins {}";
+        for all in [false, true] {
+            for (alias, edit) in [
+                (r#"helper location="yinz:strider";"#, ""),
+                ("", r#"configuration_edits { remove "plugins" "helper"; }"#),
+            ] {
+                let f = Fixture::new(&[CLIENT, peer]);
+                std::fs::create_dir_all(f.managed().parent().unwrap()).unwrap();
+                std::fs::write(
+                    f.managed(),
+                    format!(
+                        "{A}\nplugins {{ helper location=\"yinz:agent-service\"; }}\n{restore}"
+                    ),
+                )
+                .unwrap();
+                let seed = f.seed("");
+                f.apply(
+                    peer,
+                    &format!(
+                        r#"load_plugins clear-defaults=true {{}}
+overlay_tab_plugins {{ "yinz:configuration"; }}
+plugins {{ unrelated location="file:/other.scm"; {alias} }}
+{edit}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+                let writer = f.client_config(CLIENT);
+                assert!(writer.background_plugins.is_empty());
+                let helper = &writer.plugins.aliases["helper"];
+                assert_eq!(helper.location.display(), "yinz:agent-service");
+                let mut expected = f.client_config(peer).plugins;
+                assert_eq!(
+                    expected
+                        .aliases
+                        .get("helper")
+                        .map(|run| run.location.display())
+                        .as_deref(),
+                    edit.is_empty().then_some("yinz:strider")
+                );
+                assert!(!writer.plugins.aliases.contains_key("unrelated"));
+                f.state.write().unwrap().remove_client(peer);
+                f.with(|s| {
+                    s.session_configuration.remove_client(peer);
+                    s.senders.session.retire_attachment(peer);
+                    assert_eq!(s.session_configuration.thread_config.plugins, expected);
+                });
+                f.drain();
+                expected.aliases.insert("helper".into(), helper.clone());
+
+                let messages = save_background_plugins(&f, format!("{B}\n{restore}"), all);
+                let [ReplacePluginRunners(table), Reconfigure {
+                    client_id: CLIENT,
+                    plugin_aliases,
+                    was_written_to_disk: true,
+                    ..
+                }, ReconcileBackgroundPlugins {
+                    plugins,
+                    client_id: CLIENT,
+                }, DetectPluginConfigChanges(detected)] = messages.as_slice()
+                else {
+                    panic!("expected a single saved settings batch");
+                };
+                assert_eq!(table["demo"].program, "B");
+                assert_eq!(plugins, &seed.resolved.background_plugins);
+                let mut declaration = plugins.first().unwrap().clone();
+                declaration.populate_run_plugin_if_needed(plugin_aliases);
+                assert_eq!(
+                    declaration.get_run_plugin().as_ref(),
+                    Some(helper),
+                    "{alias}{edit}"
+                );
+                assert_eq!(plugin_aliases, &expected);
+                assert_eq!(detected, &expected);
+                assert!(matches!(f.screen.try_recv().unwrap().0,
+                    ScreenInstruction::Reconfigure { client_id: CLIENT, config, .. }
+                    if config.plugin_aliases == expected && config.overlay_tab_plugins.is_empty()
+                ));
+                assert!(matches!(
+                    f.pty.try_recv().unwrap().0,
+                    PtyInstruction::Reconfigure {
+                        client_id: CLIENT,
+                        ..
+                    }
+                ));
+                let check = || {
+                    let live = f.client_config(CLIENT);
+                    assert_eq!(&live.background_plugins, plugins);
+                    assert_eq!(live.plugins, writer.plugins);
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        assert_eq!(state.thread_config.plugins, expected);
+                        assert_eq!(&state.thread_config.background_plugins, plugins);
+                        assert_eq!(state.saved_config.plugins, writer.plugins);
+                    });
+                    f.silent();
+                };
+                check();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                assert!(echo.requires_live_reload);
+                assert_eq!(&echo.config.background_plugins, plugins);
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                }
+            }
+        }
+    }
+
     #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";

@@ -1041,7 +1041,7 @@ impl DiskSource {
                 reconcile_shadowed_settings(live, &replayed, resolved);
             }
             reconcile_overlay(&mut save.source, resolved);
-            reconcile_client_overlays(
+            let background_aliases = reconcile_client_overlays(
                 &mut save.candidate,
                 &mut save.staged.runtime_config,
                 resolved,
@@ -1070,6 +1070,10 @@ impl DiskSource {
             // still shared if the winning aliases leave its inputs unchanged.
             let touches_tabs = overlay_identity_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
+            // The host resolves load_plugins against the delivered alias map.
+            // Restore its session dependencies before checking tabs that may
+            // use the same names, leaving unrelated thread aliases intact.
+            shared.plugins.merge(background_aliases);
             let tabs_changed = overlay_identity_changed(active, &shared);
             // A nested cwd edit on an existing alias is complete after
             // reconciliation. Validate it with the retained group once, so a
@@ -1479,9 +1483,9 @@ fn reconcile_client_overlays(
     candidate: &mut Config,
     clients: &mut HashMap<ClientId, Config>,
     disk: &Config,
-) {
+) -> PluginAliases {
     reconcile_overlay(candidate, disk);
-    let shared = BackgroundPluginConfiguration::from_config(candidate).aliases;
+    let mut shared = BackgroundPluginConfiguration::from_config(candidate).aliases;
     for live in clients.values_mut() {
         live.plugins.merge(shared.clone());
     }
@@ -1502,11 +1506,11 @@ fn reconcile_client_overlays(
     // If even restoring private dependencies cannot help, correct the
     // shared source that base_client_configuration reapplies to everyone.
     fallback.plugins.clone_from(&disk.plugins);
-    fallback.plugins.merge(shared);
+    fallback.plugins.merge(shared.clone());
     if needs_alias_repair && fallback.resolved_overlay_tab_plugins().is_err() {
         restore_overlay_aliases(candidate, disk);
         reconcile_overlay(candidate, disk);
-        let shared = BackgroundPluginConfiguration::from_config(candidate).aliases;
+        shared = BackgroundPluginConfiguration::from_config(candidate).aliases;
         for live in clients.values_mut() {
             live.plugins.merge(shared.clone());
         }
@@ -1515,6 +1519,7 @@ fn reconcile_client_overlays(
     for live in clients.values_mut() {
         reconcile_overlay(live, &fallback);
     }
+    shared
 }
 
 fn reconcile_overlay(live: &mut Config, disk: &Config) {
