@@ -1015,11 +1015,14 @@ impl DiskSource {
             // clients' own bases while layout reads are outside the lock.
             reconcile_shadowed_settings(&mut save.candidate, &replayed, resolved);
             reconcile_shadowed_settings(&mut save.source, &replayed, resolved);
+            let mut failed_replays = HashSet::new();
             for (id, live) in &mut save.staged.runtime_config {
-                if *id != save.client
-                    && let Some(applied) = self.replay(fragment, live)
-                {
-                    *live = applied;
+                if *id != save.client {
+                    if let Some(applied) = self.replay(fragment, live) {
+                        *live = applied;
+                    } else {
+                        failed_replays.insert(*id);
+                    }
                 }
                 reconcile_shadowed_settings(live, &replayed, resolved);
             }
@@ -1067,7 +1070,10 @@ impl DiskSource {
                     OverlayDelivery::ClientTabsOnly
                 },
                 Some(recovery) if needs_dependency(&recovery) => {
-                    OverlayDelivery::SharedIfSameTabs(recovery.missing_aliases)
+                    OverlayDelivery::SharedIfSameTabs {
+                        missing: recovery.missing_aliases,
+                        failed_replays,
+                    }
                 },
                 None if touches_tabs || tabs_changed => OverlayDelivery::Client,
                 _ => OverlayDelivery::Shared,
@@ -1076,7 +1082,7 @@ impl DiskSource {
                 OverlayDelivery::Shared => reconcile_overlay(&mut shared, resolved),
                 // The active targets are unchanged. Keep them for recipients
                 // with the same tabs, without repairing a potentially discarded list.
-                OverlayDelivery::SharedIfSameTabs(_) => {},
+                OverlayDelivery::SharedIfSameTabs { .. } => {},
                 OverlayDelivery::Client | OverlayDelivery::ClientTabsOnly => {
                     // The recipient supplies validated tabs and their dependencies.
                     // Drop the discarded list before editor validation so repairing
@@ -2327,7 +2333,10 @@ struct PendingSave {
 
 enum OverlayDelivery {
     Shared,
-    SharedIfSameTabs(HashSet<String>),
+    SharedIfSameTabs {
+        missing: HashSet<String>,
+        failed_replays: HashSet<ClientId>,
+    },
     Client,
     // Take the validated tabs and their dependencies, keeping other shared aliases.
     ClientTabsOnly,
@@ -2338,8 +2347,13 @@ impl OverlayDelivery {
         &mut self,
         shared: &mut Config,
         changes: &mut [thread_bus::ThreadConfigChange],
+        writer: impl FnOnce() -> Config,
     ) {
-        let Self::SharedIfSameTabs(missing) = self else {
+        let Self::SharedIfSameTabs {
+            missing,
+            failed_replays,
+        } = self
+        else {
             return;
         };
         let dependencies: Vec<_> = shared
@@ -2354,27 +2368,36 @@ impl OverlayDelivery {
         // Detection takes the first alias map and the screen retains the last.
         // Compose the group once, preferring a recipient with the same tabs and
         // all missing aliases. Client IDs break ties independently of map order.
-        if let Some(source) = changes.iter_mut().min_by_key(|change| {
-            let client = &change.config;
-            let incomplete = dependencies
-                .iter()
-                .any(|tab| !client.plugins.aliases.contains_key(&tab.location));
-            (
-                client.overlay_tab_plugins != shared.overlay_tab_plugins,
-                incomplete,
-                change.client_id,
-            )
-        }) {
+        // A failed replay can still receive shadowed settings, but its alias
+        // may predate the edit. Never use it to supply a missing dependency.
+        let source = changes
+            .iter_mut()
+            .filter(|change| !failed_replays.contains(&change.client_id))
+            .min_by_key(|change| {
+                let client = &change.config;
+                let incomplete = dependencies
+                    .iter()
+                    .any(|tab| !client.plugins.aliases.contains_key(&tab.location));
+                (
+                    client.overlay_tab_plugins != shared.overlay_tab_plugins,
+                    incomplete,
+                    change.client_id,
+                )
+            });
+        if let Some(source) = source {
             self.apply(shared, &mut source.config);
-            *self = Self::Shared;
+        } else {
+            // A cwd-only edit may leave the successful writer out of the batch.
+            self.apply(shared, &mut writer());
         }
+        *self = Self::Shared;
     }
 
     fn apply(&self, payload: &mut Config, client: &mut Config) {
         match self {
             Self::Shared => return,
             Self::Client => payload.plugins = std::mem::take(&mut client.plugins),
-            Self::SharedIfSameTabs(missing) => {
+            Self::SharedIfSameTabs { missing, .. } => {
                 if payload.overlay_tab_plugins == client.overlay_tab_plugins {
                     // A URL can still resolve literally after its alias disappears.
                     // Supply only failed dependencies before validating the group.
@@ -2555,7 +2578,9 @@ fn update_new_saved_config(
             }
             changes.push((client, state.get_client_configuration(&client)).into());
         }
-        overlays.recover_shared_aliases(&mut shared, &mut changes);
+        overlays.recover_shared_aliases(&mut shared, &mut changes, || {
+            state.get_client_configuration(&client)
+        });
         changes.retain_mut(|change| {
             let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases

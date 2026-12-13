@@ -2894,6 +2894,54 @@ configuration_edits {{
         }
     }
 
+    fn check_shared_url_deliveries(f: &Fixture, expected: &Config) {
+        let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+        let check_aliases = |aliases: &PluginAliases| {
+            assert_eq!(aliases, &expected.plugins);
+            // Alias equality ignores the working directory.
+            for (key, alias) in &expected.plugins.aliases {
+                assert_eq!(aliases.aliases[key].initial_cwd, alias.initial_cwd);
+            }
+        };
+        let mut messages = f.messages().into_iter();
+        assert!(matches!(messages.next(),
+            Some(PluginInstruction::ReplacePluginRunners(table)) if table["demo"].program == "B"
+        ));
+        let mut recipients = f.state.read().unwrap().interactive_clients.clone();
+        for (instruction, _) in f.screen.try_iter() {
+            let ScreenInstruction::Reconfigure {
+                client_id, config, ..
+            } = instruction
+            else {
+                panic!("expected a screen reconfigure");
+            };
+            assert!(recipients.remove(&client_id));
+            check_aliases(&config.plugin_aliases);
+            assert_eq!(config.overlay_tab_plugins, tabs);
+            let Some(PluginInstruction::Reconfigure {
+                client_id: recipient,
+                plugin_aliases,
+                was_written_to_disk: true,
+                ..
+            }) = messages.next()
+            else {
+                panic!("expected a saved plugin reconfigure");
+            };
+            assert_eq!(recipient, client_id);
+            check_aliases(&plugin_aliases);
+        }
+        assert!(recipients.is_empty());
+        assert!(matches!(
+            messages.next(),
+            Some(PluginInstruction::ReconcileBackgroundPlugins { .. })
+        ));
+        let Some(PluginInstruction::DetectPluginConfigChanges(detected)) = messages.next() else {
+            panic!("expected alias detection after saved reconfigures");
+        };
+        check_aliases(&detected);
+        assert!(messages.next().is_none());
+    }
+
     #[test]
     fn plugin_runners_mixed_save_shares_recovered_url_alias_across_recipients() {
         let other = ClientId::new(2);
@@ -2957,49 +3005,7 @@ configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }};
                 all,
             )
             .unwrap();
-            let check_aliases = |aliases: &PluginAliases| {
-                assert_eq!(aliases.aliases[name], expected.plugins.aliases[name]);
-                assert_eq!(aliases, &expected.plugins);
-                assert_eq!(aliases.aliases[name].initial_cwd.as_deref(), Some(project));
-            };
-            let mut messages = f.messages().into_iter();
-            assert!(matches!(messages.next(),
-                Some(PluginInstruction::ReplacePluginRunners(table)) if table["demo"].program == "B"
-            ));
-            let mut recipients = HashSet::from([CLIENT, other]);
-            for (instruction, _) in f.screen.try_iter() {
-                let ScreenInstruction::Reconfigure {
-                    client_id, config, ..
-                } = instruction
-                else {
-                    panic!("expected a screen reconfigure");
-                };
-                assert!(recipients.remove(&client_id));
-                check_aliases(&config.plugin_aliases);
-                assert_eq!(config.overlay_tab_plugins, tabs);
-                let Some(PluginInstruction::Reconfigure {
-                    client_id: recipient,
-                    plugin_aliases,
-                    was_written_to_disk: true,
-                    ..
-                }) = messages.next()
-                else {
-                    panic!("expected a saved plugin reconfigure");
-                };
-                assert_eq!(recipient, client_id);
-                check_aliases(&plugin_aliases);
-            }
-            assert!(recipients.is_empty());
-            assert!(matches!(
-                messages.next(),
-                Some(PluginInstruction::ReconcileBackgroundPlugins { .. })
-            ));
-            let Some(PluginInstruction::DetectPluginConfigChanges(detected)) = messages.next()
-            else {
-                panic!("expected alias detection after both reconfigures");
-            };
-            check_aliases(&detected);
-            assert!(messages.next().is_none());
+            check_shared_url_deliveries(&f, &expected);
             let check = || {
                 for (id, target, view) in clients {
                     let live = f.client_config(id);
@@ -3012,7 +3018,8 @@ configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }};
                 }
                 f.with(|s| {
                     let state = &s.session_configuration;
-                    check_aliases(&state.thread_config.plugins);
+                    assert_eq!(state.thread_config.plugins, expected.plugins);
+                    assert_eq!(alias_cwd(&state.thread_config, name), Some(project));
                     assert_eq!(
                         state.thread_config.resolved_overlay_tab_plugins().unwrap(),
                         tabs
@@ -3025,6 +3032,130 @@ configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }};
             check();
             f.drain();
             let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_skips_stale_alias_after_failed_peer_replay() {
+        let other = ClientId::new(2);
+        let departed = ClientId::new(3);
+        let name = "yinz:strider";
+        let project = Path::new("/project");
+        let fragment = format!(
+            r#"{B}
+mouse_mode true
+configuration_edits {{
+    set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }}
+    set "plugins" "aux" "cwd" {{ cwd "/another"; }}
+}}"#
+        );
+        for (all, save_only) in [(false, false), (true, false), (false, true)] {
+            let f = if save_only {
+                // The departed writer saves against the saved configuration.
+                // The only recipient is the peer whose replay fails.
+                Fixture::new(&[CLIENT, departed])
+            } else {
+                Fixture::new(&[CLIENT, other, departed])
+            };
+            let layers = f.dir.path().join("config.d");
+            std::fs::create_dir_all(&layers).unwrap();
+            std::fs::write(layers.join("zz.kdl"), "mouse_mode false").unwrap();
+            let seed = f.seed(&format!(
+                r#"{A}
+plugins {{
+    "yinz:strider" location="yinz:strider" {{ cwd "/old"; }}
+    aux location="file:/aux.scm" {{ cwd "/old"; }}
+}}
+overlay_tab_plugins {{ "yinz:strider"; }}"#
+            ));
+            // The all-client API stages its first interactive client. For the
+            // targeted save always put the stale alias on the lower client ID.
+            let (writer, peer) = if all {
+                let clients = f.state.read().unwrap().interactive_client_ids();
+                let mut attached = clients.into_iter().filter(|id| *id != departed);
+                (attached.next().unwrap(), attached.next().unwrap())
+            } else if save_only {
+                (departed, CLIENT)
+            } else {
+                (other, CLIENT)
+            };
+            f.apply(
+                peer,
+                r#"mouse_mode true
+configuration_edits { remove "plugins" "aux"; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.apply(
+                departed,
+                r#"plugins { unrelated location="file:/other.scm"; }
+configuration_edits { remove "plugins" "yinz:strider"; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.state.write().unwrap().remove_client(departed);
+            let mut expected = f.with(|s| {
+                s.session_configuration.remove_client(departed);
+                s.senders.session.retire_attachment(departed);
+                s.session_configuration.thread_config.as_ref().clone()
+            });
+            assert!(!expected.plugins.aliases.contains_key(name));
+            let error = f
+                .dirs()
+                .replay_saved_settings(None, &f.client_config(peer), &fragment)
+                .unwrap_err();
+            assert!(
+                error.diagnostic_message().contains("alias aux requires"),
+                "{error:?}"
+            );
+            let applied = f
+                .dirs()
+                .replay_saved_settings(None, &f.client_config(writer), &fragment)
+                .unwrap();
+            expected
+                .plugins
+                .aliases
+                .insert(name.into(), applied.plugins.aliases[name].clone());
+            expected.plugins.aliases.get_mut("aux").unwrap().initial_cwd = Some("/another".into());
+            let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+            assert_eq!(tabs[0].initial_cwd.as_deref(), Some(project));
+            f.drain();
+
+            f.apply(writer, &fragment, true, all).unwrap();
+            check_shared_url_deliveries(&f, &expected);
+            let check = || {
+                let live = f.client_config(peer);
+                assert_eq!(live.options.mouse_mode, Some(false));
+                assert!(!live.plugins.aliases.contains_key("aux"));
+                assert_eq!(alias_cwd(&live, name), Some(Path::new("/old")));
+                if !save_only {
+                    assert_eq!(alias_cwd(&f.client_config(writer), name), Some(project));
+                }
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    assert_eq!(alias_cwd(&state.saved_config, name), Some(project));
+                    assert_eq!(state.thread_config.plugins, expected.plugins);
+                    assert_eq!(alias_cwd(&state.thread_config, name), Some(project));
+                    assert_eq!(
+                        state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                        tabs
+                    );
+                });
+            };
+            check();
+            f.drain();
+            let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+            assert_eq!(alias_cwd(&echo.config, name), Some(project));
             for _ in 0..2 {
                 assert_eq!(
                     handle_disk_change(&f.session, echo.clone()).unwrap(),
