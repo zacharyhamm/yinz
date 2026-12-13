@@ -1463,6 +1463,7 @@ mod rebind_saves {
     fn disk(config: Config) -> yinz_config::config::DiskConfigChange {
         yinz_config::config::DiskConfigChange {
             read_started: std::time::Instant::now(),
+            main_revision: Default::default(),
             config,
             requires_live_reload: true,
             unchanged_managed_revision: None,
@@ -1599,6 +1600,89 @@ mod rebind_saves {
                     .expect("watcher stopped after the reply channel closed")
                     .unwrap();
             });
+        }
+    }
+
+    #[test]
+    fn plugin_runners_save_reads_transient_main() {
+        use std::fs;
+        use PluginInstruction::*;
+
+        for (restore, higher) in [(true, false), (true, true), (false, false)] {
+            let f = Fixture::new(&[CLIENT]);
+            let main = f.dir.path().join("config.kdl");
+            let seed = f.seed(A);
+            f.apply(CLIENT, r#"plugin_runners { sibling "R"; }"#, false, false)
+                .unwrap();
+            f.drain();
+            let winner = if higher { "C" } else { "B" };
+            reconfigure_target(
+                ConfigurationTarget {
+                    client_id: CLIENT,
+                    save_only: false,
+                },
+                B.into(),
+                Some(|fragment: &str| {
+                    let written = write_managed_config_fragment(&f.session, fragment)?;
+                    assert!(written.is_ok());
+                    if higher {
+                        fs::write(
+                            f.dir.path().join("config.d/zz.kdl"),
+                            r#"plugin_runners { demo "C"; }"#,
+                        )
+                        .unwrap();
+                    }
+                    // Leave the main empty across the save's own checked read.
+                    fs::File::create(&main).unwrap();
+                    Ok(written)
+                }),
+                &f.session,
+            )
+            .unwrap()
+            .unwrap();
+            let live = f.client_config(CLIENT);
+            assert_eq!(live.plugin_runners["demo"].program, winner);
+            assert_eq!(live.plugin_runners["sibling"].program, "R");
+            assert!(matches!(f.messages().as_slice(),
+                [ReplacePluginRunners(table), ConfigWritten(CLIENT)] if table == &live.plugin_runners));
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.saved_config.plugin_runners["sibling"].program, "S");
+                assert_eq!(
+                    state.confirmed_disk_runners().unwrap()["sibling"].program,
+                    "S"
+                );
+            });
+            f.silent();
+
+            if restore {
+                fs::write(&main, A).unwrap();
+            }
+            let settled = f.observe_change(seed, |c| c.plugin_runners["demo"].program == winner);
+            assert_eq!(
+                settled.config.plugin_runners.contains_key("sibling"),
+                restore
+            );
+            for first in [true, false] {
+                assert_eq!(
+                    handle_disk_change(&f.session, settled.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                if restore {
+                    assert_eq!(f.client_config(CLIENT), live);
+                } else {
+                    assert_eq!(
+                        f.client_config(CLIENT).plugin_runners,
+                        settled.config.plugin_runners
+                    );
+                    if first {
+                        assert!(matches!(f.messages().as_slice(),
+                            [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)]
+                            if table == &settled.config.plugin_runners));
+                    }
+                }
+                f.silent();
+            }
         }
     }
 
@@ -1761,6 +1845,52 @@ mod rebind_saves {
         f.silent();
         drop(reply);
         watcher.join();
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_matching_echo() {
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let seed = f.seed(&format!("default_shell \"/bin/sh\"\nmouse_mode false\n{A}"));
+        f.apply(CLIENT, &format!("{B}\nmouse_mode false"), true, false)
+            .unwrap();
+        assert!(matches!(f.messages().as_slice(),
+            [ReplacePluginRunners(table), ConfigWritten(CLIENT)] if table["demo"].program == "B"));
+        f.silent();
+        f.apply(
+            CLIENT,
+            r#"default_shell "/bin/bash"
+plugin_runners { sibling "R"; }"#,
+            false,
+            false,
+        )
+        .unwrap();
+        let live = f.client_config(CLIENT);
+        assert_eq!(
+            live.options.default_shell.as_deref(),
+            Some(Path::new("/bin/bash"))
+        );
+        assert_eq!(live.plugin_runners["sibling"].program, "R");
+        f.drain();
+
+        let written = f.dirs().observe(None).unwrap().resolved;
+        assert!(!seed.resolved.client_settings_changed(&written));
+        let echo = f.observe_change(seed, |c| *c == written);
+        assert!(echo.requires_live_reload);
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            assert_eq!(f.client_config(CLIENT), live);
+            f.with(|s| {
+                assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == Path::new("/bin/bash")));
+                assert_eq!(s.session_configuration.disk_view.as_ref(), Some(&written));
+                assert_eq!(s.session_configuration.enqueued_runners, live.plugin_runners);
+            });
+            f.silent();
+        }
     }
 
     #[test]
@@ -5533,6 +5663,7 @@ fn native_startup_dimensions_disk_publication() {
             fixture.with(|session| {
                 session.publish_disk_config(DiskConfigChange {
                     read_started: std::time::Instant::now(),
+                    main_revision: Default::default(),
                     config: disk.clone(),
                     requires_live_reload: false,
                     unchanged_managed_revision: None,
@@ -5550,6 +5681,7 @@ fn native_startup_dimensions_disk_publication() {
             for _ in 0..2 {
                 session.publish_disk_config(DiskConfigChange {
                     read_started: std::time::Instant::now(),
+                    main_revision: Default::default(),
                     config: disk.clone(),
                     requires_live_reload: true,
                     unchanged_managed_revision: revision.clone(),
@@ -5582,6 +5714,7 @@ fn native_startup_dimensions_disk_publication() {
             for _ in 0..2 {
                 session.publish_disk_config(DiskConfigChange {
                     read_started: std::time::Instant::now(),
+                    main_revision: Default::default(),
                     config: editor.clone(),
                     requires_live_reload: true,
                     unchanged_managed_revision: None,
@@ -5597,6 +5730,7 @@ fn native_startup_dimensions_disk_publication() {
         fixture.with(|session| {
             session.publish_disk_config(DiskConfigChange {
                 read_started: std::time::Instant::now(),
+                main_revision: Default::default(),
                 config: disk.clone(),
                 requires_live_reload: true,
                 unchanged_managed_revision: None,

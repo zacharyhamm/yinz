@@ -3,7 +3,7 @@ use super::*;
 use std::time::Instant;
 use yinz_config::config::{
     ConfigWatchDirs, DiskConfigChange, DiskConfigDelivery, DiskConfigObservation,
-    ManagedConfigRevision, PluginRunner, PluginRunners, WriteFailureKind,
+    MainConfigRevision, ManagedConfigRevision, PluginRunner, PluginRunners, WriteFailureKind,
 };
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
@@ -313,6 +313,8 @@ pub(crate) struct SessionConfiguration {
     disk_dirs: Option<ConfigWatchDirs>,
     // Watcher reads begun before a successful save may still be in the server queue.
     last_disk_check: Option<Instant>,
+    // Main file used to compose the last confirmed runner table.
+    runner_main: Option<MainConfigRevision>,
     // Only settings already accounted for by a save or a watcher delivery.
     disk_view: Option<Config>,
     // A save can confirm runners before the first complete settings reload.
@@ -359,6 +361,7 @@ impl SessionConfiguration {
             .to_log()
             .ok();
         self.set_saved_configuration(config);
+        self.runner_main = seed.as_ref().map(|view| view.main_revision.clone());
         self.set_disk_view(seed.as_ref().map(|view| view.resolved.clone()));
         self.disk_dirs = Some(dirs);
         seed
@@ -433,6 +436,13 @@ impl SessionConfiguration {
         !old.client_settings_changed(next)
     }
 
+    fn runner_projection(&self, config: &Config) -> bool {
+        self.disk_view.as_ref().is_some_and(|old| {
+            Self::same_disk_settings(old, config)
+                && (self.runner_echo || old.plugin_runners != config.plugin_runners)
+        })
+    }
+
     /// Replace the saved config. This never changes the session theme source: on the
     /// `--write` path `new_saved_config` is one client's effective config, attach options
     /// included. A disk reload goes through [`Self::reload_saved_config`].
@@ -490,11 +500,7 @@ impl SessionConfiguration {
             .pending_editor_reload
             .as_ref()
             .is_some_and(|expected| Self::same_disk_settings(expected, &config));
-        let projection = self.disk_view.as_ref().is_some_and(|old| {
-            Self::same_disk_settings(old, &config)
-                && (self.runner_echo || old.plugin_runners != config.plugin_runners)
-        });
-        if echo || projection {
+        if echo || self.runner_projection(&config) {
             #[cfg(test)]
             if echo {
                 self.matched_echoes += 1;
@@ -865,19 +871,24 @@ impl SessionConfiguration {
 struct DiskSource {
     dirs: ConfigWatchDirs,
     main: Option<PathBuf>,
+    runner_main: Option<MainConfigRevision>,
+    confirmed: PluginRunners,
 }
 
 impl DiskSource {
-    fn observe(&self) -> (Instant, Option<Config>) {
+    fn observe(&self) -> (Instant, Option<DiskConfigObservation>) {
         let started = Instant::now();
         let config = self
             .dirs
-            .observe(self.main.as_deref())
+            .observe_after_save(
+                self.main.as_deref(),
+                self.runner_main.as_ref(),
+                &self.confirmed,
+            )
             .map_err(|e| anyhow!("{}", e.diagnostic_message()))
             .context("checking saved configuration")
             .to_log()
-            .ok()
-            .map(|o| o.resolved);
+            .ok();
         (started, config)
     }
 }
@@ -931,6 +942,8 @@ impl SessionMetaData {
         DiskSource {
             dirs,
             main: self.config_file_path.clone(),
+            runner_main: state.runner_main.clone(),
+            confirmed: state.confirmed_disk_runners().cloned().unwrap_or_default(),
         }
     }
 
@@ -938,7 +951,8 @@ impl SessionMetaData {
         let (started, view) = self.disk_source().observe();
         staged.last_disk_check = Some(started);
         if let Some(view) = view {
-            staged.account_disk_runners(&view.plugin_runners);
+            staged.runner_main = Some(view.main_revision);
+            staged.account_disk_runners(&view.resolved.plugin_runners);
         }
         // The staged disk view contains only the bindings or paths we applied.
         // Other settings seen during the read still need their watcher delivery.
@@ -982,6 +996,7 @@ impl SessionMetaData {
                 .is_some_and(|old| old != &change.config.plugin_runners)
         {
             let previous = state.saved_config.plugin_runners.clone();
+            self.session_configuration.runner_main = Some(change.main_revision);
             let changes = if reload {
                 self.session_configuration
                     .reload_saved_config(change.config)
@@ -1718,7 +1733,7 @@ fn update_new_saved_config(
     save: PendingSave,
     definitions: PluginRunners,
     only: bool,
-    written: WriteResult<(Instant, Option<Config>)>,
+    written: WriteResult<(Instant, Option<DiskConfigObservation>)>,
 ) -> Result<()> {
     let PendingSave {
         client,
@@ -1763,6 +1778,7 @@ fn update_new_saved_config(
     // Only explicitly saved names supersede runtime overrides. Other changes on disk
     // are reconciled against the independently composed last good observation.
     let mut saved = previous.clone();
+    let mixed_runners = !only && !definitions.is_empty();
     for (name, definition) in definitions {
         state.pending_runner_saves.insert(
             name.clone(),
@@ -1773,14 +1789,21 @@ fn update_new_saved_config(
         );
         saved.insert(name, definition);
     }
-    if let Some(view) = observed {
+    let mut runner_echo = false;
+    if let Some(observation) = observed {
+        state.runner_main = Some(observation.main_revision);
+        let view = observation.resolved;
+        // Check before reconciliation advances the disk table. A mixed fragment
+        // can still change only runners on disk, even with a different live shell.
+        runner_echo = mixed_runners && state.runner_projection(&view);
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if !only {
             // The candidate may include client overrides. A disk remainder
             // already accounted for still permits a runner-only reload. An
             // independent edit absent from both views needs full delivery.
-            if SessionConfiguration::same_disk_settings(&candidate, &view)
+            if runner_echo
+                || SessionConfiguration::same_disk_settings(&candidate, &view)
                 || state
                     .disk_view
                     .as_ref()
@@ -1799,7 +1822,9 @@ fn update_new_saved_config(
         vec![]
     } else {
         state.pending_editor_reload = None;
-        state.change_saved_config(candidate)
+        let changes = state.change_saved_config(candidate);
+        state.runner_echo = runner_echo;
+        changes
     };
     state.saved_config.plugin_runners = saved;
     if changed && !changes.iter().any(|(id, _)| *id == client) {

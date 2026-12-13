@@ -1889,11 +1889,25 @@ impl Config {
     }
 }
 
+/// Main-file input for recomposing a managed save during an in-place rewrite.
+/// Like the managed revision, keep the contents out of debug output.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MainConfigRevision(std::sync::Arc<str>);
+
+impl std::fmt::Debug for MainConfigRevision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MainConfigRevision")
+            .finish_non_exhaustive()
+    }
+}
+
 /// A canonical disk reload, classified against the watcher's previous disk view.
 #[derive(Clone, Debug)]
 pub struct DiskConfigChange {
     /// Start of the settled read, before opening the main file or any layer.
     pub read_started: std::time::Instant,
+    pub main_revision: MainConfigRevision,
     pub config: Config,
     pub requires_live_reload: bool,
     // Present for an unchanged observation triggered by the managed drop-in.
@@ -1912,6 +1926,7 @@ pub enum DiskConfigDelivery {
 pub struct DiskConfigObservation {
     host_axes: [Option<u16>; 2],
     pub resolved: Config,
+    pub main_revision: MainConfigRevision,
     managed_revision: Option<ManagedConfigRevision>,
 }
 
@@ -1942,6 +1957,7 @@ impl DiskConfigHistory {
         });
         DiskConfigChange {
             read_started,
+            main_revision: next.main_revision.clone(),
             config: next.resolved.clone(),
             requires_live_reload: !startup_axes_only,
             unchanged_managed_revision: if unchanged && managed_event {
@@ -2058,6 +2074,7 @@ fn load_config_and_theme_dir(
         DiskConfigObservation {
             host_axes,
             resolved: config,
+            main_revision: MainConfigRevision(main_text.into()),
             managed_revision,
         },
         theme_dir,
@@ -2079,11 +2096,36 @@ impl ConfigWatchDirs {
             Err(e) if main.is_none() && e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(ConfigError::IoPath(e, path.into())),
         };
-        load_config_and_theme_dir(path, self, &text)
+        self.compose(path, &text)
+    }
+
+    fn compose(&self, path: &Path, text: &str) -> Result<DiskConfigObservation, ConfigError> {
+        load_config_and_theme_dir(path, self, text)
             .map(|(view, _)| view)
             .map_err(|e| match e {
                 ReloadError::Config(e) | ReloadError::SelectedLayout(e) => e,
             })
+    }
+
+    /// A single checked read can see valid but incomplete KDL. If a watched main
+    /// changed and runners disappeared, apply the current drop-ins and layout
+    /// over the last accepted main until the watcher confirms the new contents.
+    pub fn observe_after_save(
+        &self,
+        main: Option<&Path>,
+        baseline: Option<&MainConfigRevision>,
+        confirmed: &PluginRunners,
+    ) -> Result<DiskConfigObservation, ConfigError> {
+        let current = self.observe(main)?;
+        if let (Some(path), Some(previous)) = (main, baseline)
+            && previous != &current.main_revision
+            && confirmed
+                .keys()
+                .any(|name| !current.resolved.plugin_runners.contains_key(name))
+        {
+            return self.compose(path, &previous.0);
+        }
+        Ok(current)
     }
 
     pub async fn watch_seeded<F, Fut>(
@@ -2273,8 +2315,13 @@ async fn watch_config_file_changes_inner<F, Fut>(
             match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
                 Ok((observation, theme_dir)) => {
                     if seeded || disk_history.previous.is_some() {
+                        // Main text alone (e.g. a comment) isn't a change to the seed.
                         recover_on_registration |=
-                            disk_history.previous.as_ref() != Some(&observation);
+                            disk_history.previous.as_ref().is_none_or(|old| {
+                                old.host_axes != observation.host_axes
+                                    || old.resolved != observation.resolved
+                                    || old.managed_revision != observation.managed_revision
+                            });
                         seeded = false;
                     } else {
                         disk_history.previous = Some(observation);

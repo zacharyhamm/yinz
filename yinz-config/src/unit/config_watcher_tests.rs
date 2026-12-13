@@ -1264,6 +1264,44 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
 }
 
 #[test]
+fn plugin_runners_save_during_partial_main_rewrite() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let overlay = dir.path().join("config.d");
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(dir.path().into()),
+        search: ConfigSearch::empty(),
+    };
+    let observe = |main: Option<&Path>, previous: &DiskConfigObservation| {
+        dirs.observe_after_save(
+            main,
+            Some(&previous.main_revision),
+            &previous.resolved.plugin_runners,
+        )
+    };
+    fs::write(&main, "mouse_mode false").unwrap();
+    let seed = dirs.observe(Some(&main)).unwrap();
+    fs::write(&main, "mouse_mode false\nplugin_runners { sibling \"S\"; }").unwrap();
+    Config::write_managed_fragment(&overlay, r#"plugin_runners { demo "A"; }"#).unwrap();
+    let first = observe(Some(&main), &seed).unwrap();
+    assert_eq!(first.resolved.plugin_runners["sibling"].program, "S");
+
+    Config::write_managed_fragment(&overlay, r#"plugin_runners { demo "B"; }"#).unwrap();
+    fs::write(&main, "mouse_mode false").unwrap();
+    let second = observe(Some(&main), &first).unwrap();
+    assert_eq!(second.main_revision, first.main_revision);
+    assert_eq!(second.resolved.plugin_runners["sibling"].program, "S");
+    assert_eq!(second.resolved.plugin_runners["demo"].program, "B");
+    // There is no watcher to confirm a deletion for an implicit main.
+    let implicit = observe(None, &first).unwrap();
+    assert!(!implicit.resolved.plugin_runners.contains_key("sibling"));
+    fs::write(&main, "broken {").unwrap();
+    assert!(observe(Some(&main), &first).is_err());
+}
+
+#[test]
 fn plugin_runners_watcher_retry_settles_and_reclassifies() {
     use std::fs;
 
