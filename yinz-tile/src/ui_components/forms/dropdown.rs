@@ -113,6 +113,10 @@ impl Dropdown {
         self.options_revision = OptionsRevision::default();
     }
 
+    pub(super) fn revision(&self) -> &OptionsRevision {
+        &self.options_revision
+    }
+
     pub(super) fn rendered_overlay(&self) -> Option<RenderedOverlay> {
         Some(RenderedOverlay {
             rect: self.overlay_rect()?,

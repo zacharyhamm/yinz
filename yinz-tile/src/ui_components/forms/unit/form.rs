@@ -1234,6 +1234,149 @@ fn the_marker_toggles_the_list_and_the_rest_of_the_row_takes_the_caret() {
 }
 
 #[test]
+fn viewport_menu_reserves_space_only_when_the_overlay_needs_it() {
+    use FormEvent::*;
+    let mut form = Form::new()
+        .field("name", "Name", TextInput::empty())
+        .select("mode", "Mode", Select::new(["One", "Two"]));
+    assert!(form.focus_on("mode"));
+    let mut direct = form.clone();
+    let enter = key(BareKey::Enter);
+    assert_eq!(direct.handle_key(enter.clone()), FocusMoved);
+    let clipped = direct.render_buffer_in_viewport(3, 4, 40, 2);
+    assert_eq!(clipped.cursor, Some(Some((9, 5))));
+    assert_eq!(direct.overlay_rect(), None);
+
+    assert_eq!(form.handle_key_in_viewport(enter), FocusMoved);
+    let short = form.render_buffer_in_viewport(3, 4, 40, 2);
+    assert_eq!(short.cursor, Some(Some((9, 4))));
+    assert_eq!(form.overlay_rect(), Some(Rect::new(3, 5, 40, 1)));
+    assert_eq!(form.render_buffer_in_viewport(3, 4, 40, 2), short);
+    // An extra row supplied by the caller leaves both fields in place.
+    assert_eq!(
+        form.render_buffer_with_overlay(3, 4, 40, 2, 7),
+        direct.render_buffer_with_overlay(3, 4, 40, 2, 7)
+    );
+    assert_eq!(form.overlay_rect(), Some(Rect::new(3, 6, 40, 1)));
+    assert_eq!(form.render_buffer_in_viewport(3, 4, 40, 2), short);
+    assert_eq!(form.handle_key_in_viewport(key(BareKey::Esc)), FocusMoved);
+    assert_eq!(
+        form.render_buffer_in_viewport(3, 4, 40, 2).cursor,
+        Some(None)
+    );
+    assert!(form.field_row_contains(0, 3, 4));
+    assert!(form.field_row_contains(1, 3, 5));
+}
+
+#[test]
+fn viewport_menu_keeps_the_clicked_row_and_commits_after_a_wheel_redraw() {
+    use FormEvent::*;
+    for combo in [false, true] {
+        let form = Form::new().field("name", "Name", TextInput::empty());
+        let options = ["One", "Two", "Three"];
+        let (form, column) = if combo {
+            (form.combo("mode", "Mode", Combo::new(options)), 7)
+        } else {
+            (form.select("mode", "Mode", Select::new(options)), 8)
+        };
+        let mut form = form
+            .field("path", "Path", TextInput::empty())
+            .button("save", Button::new("Save"));
+        assert!(form.focus_on("save"));
+        form.render_buffer_in_viewport(0, 0, 40, 3);
+        for mouse in [Mouse::LeftClick(0, column), Mouse::Release(0, column)] {
+            assert_eq!(form.handle_mouse_in_viewport(mouse), FocusMoved);
+            form.render_buffer_in_viewport(0, 0, 40, 3);
+        }
+        assert_eq!(form.overlay_rect(), Some(Rect::new(0, 1, 40, 2)));
+        form.handle_mouse_in_viewport(Mouse::Hover(2, 2));
+        assert_eq!(
+            form.handle_mouse_in_viewport(Mouse::ScrollDown(3)),
+            FocusMoved
+        );
+        form.render_buffer_in_viewport(0, 0, 40, 3);
+        assert_eq!(
+            form.handle_mouse_in_viewport(Mouse::LeftClick(2, 2)),
+            FocusMoved
+        );
+        form.render_buffer_in_viewport(0, 0, 40, 3);
+        assert_eq!(
+            form.handle_mouse_in_viewport(Mouse::Release(2, 2)),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(form.text("mode"), "Three");
+    }
+}
+
+#[test]
+fn viewport_menu_checks_a_list_drawn_before_the_first_event() {
+    use FormEvent::*;
+    let mut select = Select::new(["One", "Two"]);
+    select.open();
+    select.handle_key(key(BareKey::Down));
+    let mut form = Form::new().select("mode", "Mode", select);
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+    form.select_by_id_mut("mode")
+        .unwrap()
+        .set_options(vec!["One".into(), "Other".into()]);
+    for _ in 0..2 {
+        assert_eq!(form.handle_key_in_viewport(key(BareKey::Enter)), FocusMoved);
+        assert_eq!(form.text("mode"), "One");
+    }
+    assert_eq!(form.handle_key_in_viewport(key(BareKey::Esc)), FocusMoved);
+    assert_eq!(form.text("mode"), "One");
+}
+
+#[test]
+fn viewport_menu_clipped_draw_cannot_confirm_a_replacement() {
+    use FormEvent::*;
+    for combo in [false, true] {
+        let options = ["One", "Two"];
+        let mut form = if combo {
+            Form::new().combo("mode", "Mode", Combo::new(options))
+        } else {
+            Form::new().select("mode", "Mode", Select::new(options))
+        };
+        let enter = key(BareKey::Enter);
+        assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+        if combo {
+            form.handle_key_in_viewport(key(BareKey::Down));
+        }
+        form.handle_key_in_viewport(key(BareKey::Down));
+        form.render_buffer_in_viewport(0, 0, 40, 3);
+        let changed = vec!["One".into(), "Other".into()];
+        if combo {
+            form.combo_by_id_mut("mode")
+                .unwrap()
+                .set_suggestions(changed);
+        } else {
+            form.select_by_id_mut("mode").unwrap().set_options(changed);
+        }
+        let mut direct = form.clone();
+        assert_eq!(
+            direct.handle_key(enter.clone()),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(direct.text("mode"), "Other");
+
+        for rows in [1, 0] {
+            form.render_buffer_in_viewport(0, 0, 40, rows);
+            assert_eq!(form.overlay_rect(), None);
+            assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+            assert_eq!(form.text("mode"), if combo { "" } else { "One" });
+            assert_eq!(form.is_editing(), combo);
+        }
+        form.render_buffer_in_viewport(0, 0, 40, 2);
+        assert_eq!(form.overlay_rect(), Some(Rect::new(0, 1, 40, 1)));
+        assert_eq!(
+            form.handle_key_in_viewport(enter),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(form.text("mode"), "Other");
+    }
+}
+
+#[test]
 fn viewport_choice_refresh_does_not_click_through_the_last_overlay() {
     use FormEvent::*;
     for combo in [false, true] {

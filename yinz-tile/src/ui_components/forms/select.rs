@@ -18,11 +18,10 @@
 //! down: [`Select::height`] is always 1, and a [`Form`](super::Form) holding one
 //! does not change size when it opens. A form that grew and shrank as the user
 //! opened a list would move the buttons out from under the pointer, and in a
-//! short pane could push them off screen entirely. For the same reason a form
-//! never *scrolls* to make room for a list either: the row the user just opened
-//! would jump to the top of the viewport, taking everything above it off screen.
-//! A list with nothing under it inside the form's own rows can still be given
-//! room the caller owns —
+//! short pane could push them off screen entirely. The direct key and mouse
+//! handlers keep the usual scroll position. The viewport handlers make room
+//! for one option if the field would otherwise occupy the last row and can
+//! move up. The caller can also lend the list space below the form with
 //! [`Form::render_in_viewport_with_overlay`](super::Form::render_in_viewport_with_overlay).
 //!
 //! The cost is that anything the plugin prints *after* `Form::render` paints

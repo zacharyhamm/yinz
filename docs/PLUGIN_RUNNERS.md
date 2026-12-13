@@ -1061,11 +1061,21 @@ Keep a `Form` or `Dialog` in the plugin and enable `Capabilities.render`.
 Subscribe to `EventType::Key` and `EventType::Mouse` during load. In update,
 pass the event to `form_event` or `dialog_event` and use the resulting
 `FormEvent::should_render()` for redraw. Rendering records hit rectangles.
-Forward the full gesture, including holds and release. Hover keeps dropdown
-rows in place. Request a redraw when `set_options` or `set_suggestions`
-changes the list. The adapters ignore clicks on the old list. A pressed checkbox,
-radio option, `Select` row or `Combo` arrow stays in place across redraws
-until release. Moving focus away or resizing the form cancels the press.
+Forward the full gesture, including holds and release. In a viewport with
+at least two rows, the adapters keep space below an open `Select` or `Combo`
+for at least one choice. Hover keeps the options in place. Forward the
+hover and wheel events together to scroll the list without selecting a value.
+
+Request a redraw when `set_options` or `set_suggestions` changes the list.
+The adapters ignore clicks on the old list. If Enter arrives before the
+refreshed choices appear, it requests a redraw with `FocusMoved` and leaves
+the highlighted choice uncommitted. Press Enter again to confirm the visible
+choice or Esc to dismiss it. Unchanged options still allow navigation and
+confirmation in one batch.
+
+A pressed checkbox, radio option, `Select` row or `Combo` arrow stays in
+place across redraws until release. Moving focus away or resizing the
+form cancels the press.
 Click the visible `Combo` arrow to toggle suggestions. Moving a text or
 `Combo` caret by clicking starts a new undo group for subsequent typing.
 A press on blank space that closes a dropdown returns `FocusMoved` so the

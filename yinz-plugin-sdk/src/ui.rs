@@ -105,11 +105,16 @@ fn has_open_dropdown(form: &Form) -> bool {
 }
 
 /// Forward keyboard and mouse events to the most recently rendered form.
+/// When at least two rows fit, an open Select or Combo has room for a choice
+/// below its field. In a shorter viewport the field itself takes priority.
 /// Deliver the whole mouse gesture including holds, hover and release.
 /// Hover keeps dropdown rows in place. Forward the host's hover before
 /// each vertical wheel event to scroll an open Select or Combo under the
 /// pointer without committing a value. Each event moves at most one page.
-/// Redraw after refreshing a list or replacing its widget. A click on the
+/// Redraw after refreshing a list or replacing its widget. Until the changed
+/// list is drawn, Enter on a highlighted choice returns [FormEvent::FocusMoved]
+/// to request a redraw. Confirm with Enter after redraw or cancel with Esc.
+/// Navigation and Enter on unchanged options can share a batch. A click on the
 /// old list cannot commit a value from the new list. Restoring a clone
 /// with rows from a different draw also disables option clicks until redraw.
 /// Pressing a suggestion keeps an active Combo in edit mode until release
@@ -122,7 +127,7 @@ fn has_open_dropdown(form: &Form) -> bool {
 /// Use [FormEvent::should_render] to request a redraw from the update hook.
 pub fn form_event(form: &mut Form, event: &Event) -> FormEvent {
     match event {
-        Event::Key(key) => form.handle_key(key.clone()),
+        Event::Key(key) => form.handle_key_in_viewport(key.clone()),
         Event::Mouse(mouse) => {
             // Tile can dismiss the list before reporting a miss on the underlying form.
             let was_open = matches!(mouse, Mouse::LeftClick(..)) && has_open_dropdown(form);

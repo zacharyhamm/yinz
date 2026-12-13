@@ -298,6 +298,9 @@ pub struct Form {
     last_viewport: Rect,
     /// Keep the covered area and hit map even if the widget is replaced.
     last_overlay: Option<RenderedOverlay>,
+    /// Options at viewport activation or the last visible draw. Keep this
+    /// across clipped draws so they cannot confirm a refreshed choice.
+    viewport_dropdown: Option<OptionsRevision>,
     first_row: usize,
     first_button: usize,
     compact_labels: bool,
@@ -353,6 +356,7 @@ impl Form {
             wheel_row: None,
             last_viewport: Rect::default(),
             last_overlay: None,
+            viewport_dropdown: None,
             first_row: 0,
             first_button: 0,
             compact_labels: false,
@@ -546,6 +550,7 @@ impl Form {
         // taking up the rows below it with a list nothing is pointing at.
         if self.focus != Some(focus) {
             self.close_open_dropdown();
+            self.viewport_dropdown = None;
         }
         // Unguarded, unlike the dropdown above: `focus_on` onto the field that
         // already has focus is a request to start over on it, not a no-op.
@@ -635,6 +640,17 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: KeyWithModifier) -> FormEvent {
+        self.viewport_dropdown = None;
+        self.route_key(key)
+    }
+
+    /// Like [Self::handle_key], keeping room for an open dropdown in a bounded
+    /// viewport. Enter requests a redraw before accepting a refreshed option.
+    pub fn handle_key_in_viewport(&mut self, key: KeyWithModifier) -> FormEvent {
+        self.with_viewport_input(|form| form.route_key(key))
+    }
+
+    fn route_key(&mut self, key: KeyWithModifier) -> FormEvent {
         self.wheel_row = None;
         if key == KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier() {
             return FormEvent::Cancel;
@@ -663,6 +679,17 @@ impl Form {
         }
         if key.bare_key == BareKey::Enter && !key.has_no_modifiers() {
             return FormEvent::Ignored;
+        }
+        if key.bare_key == BareKey::Enter
+            && let Some(revision) = &self.viewport_dropdown
+            && let Some(Focus::Field(i)) = self.focus
+            && let Some(dropdown) = self.fields[i].dropdown_mut()
+            && dropdown.is_open()
+        {
+            let list = dropdown.list_mut();
+            if list.highlighted_index().is_some() && list.revision() != revision {
+                return FormEvent::FocusMoved;
+            }
         }
         if !active && key == KeyWithModifier::new(BareKey::Esc) {
             return FormEvent::Cancel;
@@ -898,6 +925,7 @@ impl Form {
     /// and only moves the highlight so that dragging off a button visibly takes
     /// the press back.
     pub fn handle_mouse(&mut self, mouse: Mouse) -> FormEvent {
+        self.viewport_dropdown = None;
         self.route_mouse(mouse, false)
     }
 
@@ -908,7 +936,30 @@ impl Form {
     /// as an undo boundary. Use this for the whole gesture. Steel retains the
     /// original [Self::handle_mouse] rules.
     pub fn handle_mouse_in_viewport(&mut self, mouse: Mouse) -> FormEvent {
-        self.route_mouse(mouse, true)
+        self.with_viewport_input(|form| form.route_mouse(mouse, true))
+    }
+
+    fn with_viewport_input(&mut self, dispatch: impl FnOnce(&mut Self) -> FormEvent) -> FormEvent {
+        // A plugin can open and draw a list before forwarding its first event.
+        if self.viewport_dropdown.is_none()
+            && let Some(overlay) = &self.last_overlay
+            && self.open_dropdown_index().is_some()
+        {
+            self.viewport_dropdown = Some(overlay.revision.clone());
+        }
+        let event = dispatch(self);
+        // Opening and navigating an unchanged list can all happen in one batch.
+        // Only a draw that emits options may advance the revision once open.
+        if let Some(Focus::Field(i)) = self.focus
+            && let Some(dropdown) = self.fields[i].dropdown_mut()
+            && dropdown.is_open()
+        {
+            self.viewport_dropdown
+                .get_or_insert_with(|| dropdown.list_mut().revision().clone());
+        } else {
+            self.viewport_dropdown = None;
+        }
+        event
     }
 
     fn route_mouse(&mut self, mouse: Mouse, use_viewport: bool) -> FormEvent {
@@ -1385,7 +1436,7 @@ impl Form {
             }
         }
         if !matches!(self.pressed, Some(PressTarget::Row { pin_row: true, .. })) {
-            self.first_row = self.viewport_start(rows);
+            self.first_row = self.first_visible_row(viewport_rect, overlay_bottom);
         }
         self.last_viewport = viewport_rect;
         self.last_overlay = None;
@@ -1558,6 +1609,9 @@ impl Form {
                     .unwrap_or(0);
                 dropdown.render_overlay(&mut buffer, max_rows);
                 if let Some(overlay) = dropdown.list_mut().rendered_overlay() {
+                    if let Some(revision) = &mut self.viewport_dropdown {
+                        *revision = overlay.revision.clone();
+                    }
                     self.last_overlay = Some(overlay);
                 }
             }
@@ -1565,15 +1619,29 @@ impl Form {
         buffer
     }
 
-    /// The first row of the form the viewport shows: the least scroll that keeps
-    /// the focused row on screen.
-    ///
-    /// An open dropdown does not enter into it. Scrolling to make room for one
-    /// would move every other field - the row the user just opened jumps to the
-    /// top of the viewport and whatever sat above it falls off - and the list is
-    /// an overlay precisely so that nothing has to move. A dropdown with no room
-    /// under it is the caller's problem to solve with
-    /// [`render_in_viewport_with_overlay`](Self::render_in_viewport_with_overlay).
+    fn first_visible_row(&self, viewport: Rect, overlay_bottom: Option<usize>) -> usize {
+        // Direct handlers keep the usual layout. A dialog can lend the
+        // dropdown space below the form, so it needs no extra row either.
+        let rows = viewport.rows;
+        if self.viewport_dropdown.is_none()
+            || rows < 2
+            || overlay_bottom != Some(viewport.y.saturating_add(rows))
+        {
+            return self.viewport_start(rows);
+        }
+        let Some(field) = self.open_dropdown_index() else {
+            return self.viewport_start(rows);
+        };
+        // Keep a clicked row in place if a choice already fits below it.
+        let available = self.first_row..self.first_row.saturating_add(rows - 1);
+        if viewport == self.last_viewport && available.contains(&field) {
+            self.first_row
+        } else {
+            self.viewport_start(rows - 1)
+        }
+    }
+
+    /// The least scroll that keeps the focused row on screen.
     fn viewport_start(&self, rows: usize) -> usize {
         if rows == 0 {
             return 0;
