@@ -1,8 +1,9 @@
 //! Session configuration, live reconfiguration and persistence.
 use super::*;
+use std::time::Instant;
 use yinz_config::config::{
-    ConfigWatchDirs, DiskConfigObservation, ManagedConfigRevision, PluginRunner, PluginRunners,
-    WriteFailureKind,
+    ConfigWatchDirs, DiskConfigChange, DiskConfigObservation, ManagedConfigRevision, PluginRunner,
+    PluginRunners, WriteFailureKind,
 };
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
@@ -310,6 +311,8 @@ pub(crate) struct SessionConfiguration {
     runners: PluginRunners,
     enqueued_runners: PluginRunners,
     disk_dirs: Option<ConfigWatchDirs>,
+    // Watcher reads begun before a successful save may still be in the server queue.
+    last_disk_check: Option<Instant>,
     // Only settings already accounted for by a save or a watcher delivery.
     disk_view: Option<Config>,
     // A save can confirm runners before the first complete settings reload.
@@ -863,15 +866,54 @@ struct DiskSource {
 }
 
 impl DiskSource {
-    fn observe(&self) -> Option<Config> {
-        self.dirs
+    fn observe(&self) -> (Instant, Option<Config>) {
+        let started = Instant::now();
+        let config = self
+            .dirs
             .observe(self.main.as_deref())
             .map_err(|e| anyhow!("{}", e.diagnostic_message()))
             .context("checking saved configuration")
             .to_log()
             .ok()
-            .map(|o| o.resolved)
+            .map(|o| o.resolved);
+        (started, config)
     }
+}
+
+/// The watcher reads independently while the server serializes saves and deliveries.
+/// A read that overlaps a save may also contain an independent edit. Recheck the
+/// layers outside the metadata lock, including for queued reads overtaken by this one.
+pub(super) fn handle_disk_change(
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    change: DiskConfigChange,
+) -> Result<()> {
+    let refresh = with_session_mut(session_data, |session| {
+        let state = &session.session_configuration;
+        if state
+            .last_disk_check
+            .is_some_and(|check| change.read_started <= check)
+        {
+            Some((session.disk_source(), change))
+        } else {
+            session.publish_disk_config(change);
+            None
+        }
+    })?
+    .flatten();
+    if let Some((disk, change)) = refresh {
+        let (read_started, view) = disk.observe();
+        if let Some(config) = view {
+            with_session_mut(session_data, |session| {
+                session.session_configuration.last_disk_check = Some(read_started);
+                session.publish_disk_config(DiskConfigChange {
+                    read_started,
+                    config,
+                    ..change
+                });
+            })?;
+        }
+    }
+    Ok(())
 }
 
 impl SessionMetaData {
@@ -907,7 +949,9 @@ impl SessionMetaData {
     }
 
     fn account_editor_save(&self, staged: &mut SessionConfiguration) {
-        if let Some(view) = self.disk_source().observe() {
+        let (started, view) = self.disk_source().observe();
+        staged.last_disk_check = Some(started);
+        if let Some(view) = view {
             staged.account_disk_runners(&view.plugin_runners);
         }
         // The staged disk view contains only the bindings or paths we applied.
@@ -938,7 +982,7 @@ impl SessionMetaData {
             .non_fatal();
     }
 
-    pub(super) fn publish_disk_config(&mut self, change: yinz_config::config::DiskConfigChange) {
+    fn publish_disk_config(&mut self, change: DiskConfigChange) {
         let matches_axes_save = change.unchanged_managed_revision.is_some()
             && change.unchanged_managed_revision == self.session_configuration.startup_axes_save;
         let reload = change.requires_live_reload && !matches_axes_save;
@@ -1677,7 +1721,7 @@ fn update_new_saved_config(
     save: PendingSave,
     definitions: PluginRunners,
     only: bool,
-    written: WriteResult<Option<Config>>,
+    written: WriteResult<(Instant, Option<Config>)>,
 ) -> Result<()> {
     let PendingSave {
         client,
@@ -1686,7 +1730,7 @@ fn update_new_saved_config(
         changed,
         fallback,
     } = save;
-    let observed = match written {
+    let (started, observed) = match written {
         Ok(view) => view,
         Err((path, cause, kind)) => {
             let fallback = fallback.filter(|_| kind != WriteFailureKind::Validation);
@@ -1716,6 +1760,7 @@ fn update_new_saved_config(
         },
     };
     let state = &mut session.session_configuration;
+    state.last_disk_check = Some(started);
     let previous = state.saved_config.plugin_runners.clone();
     state.set_application_theme_source(source);
     // Only explicitly saved names supersede runtime overrides. Other changes on disk
@@ -1735,7 +1780,14 @@ fn update_new_saved_config(
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if !only {
-            state.set_disk_view(Some(view));
+            // A mixed save installs the client's candidate. A different disk
+            // remainder still needs full delivery even if runners change again.
+            if SessionConfiguration::same_disk_settings(&candidate, &view) {
+                state.set_disk_view(Some(view));
+            } else {
+                state.disk_view = None;
+                state.runner_only_baseline = Some(saved.clone());
+            }
         }
     }
     let mut changes = if only {

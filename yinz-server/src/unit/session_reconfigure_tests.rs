@@ -1462,10 +1462,99 @@ mod rebind_saves {
 
     fn disk(config: Config) -> yinz_config::config::DiskConfigChange {
         yinz_config::config::DiskConfigChange {
+            read_started: std::time::Instant::now(),
             config,
             requires_live_reload: true,
             unchanged_managed_revision: None,
         }
+    }
+
+    #[test]
+    fn plugin_runners_queued_binding_echo_after_successful_save() {
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let overlay = f.dir.path().join("config.d");
+        Config::write_managed_fragment(&overlay, A).unwrap();
+        let seed = f.seed("");
+        f.rebind(
+            CLIENT,
+            vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+            vec![],
+            true,
+        )
+        .unwrap();
+        f.drain();
+        f.apply(CLIENT, r#"plugin_runners { sibling "R"; }"#, false, false)
+            .unwrap();
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table)]
+            if table["demo"].program == "A" && table["sibling"].program == "R")
+        );
+        f.silent();
+
+        // Hold the watcher's successful binding read across the next successful write.
+        let held = f.observe_save(seed);
+        let after_binding = f.dirs().observe(None).unwrap();
+        assert_eq!(after_binding.resolved, held.config);
+        f.with(|s| {
+            assert_eq!(
+                s.session_configuration.pending_editor_reload.as_ref(),
+                Some(&held.config)
+            );
+        });
+        f.apply(CLIENT, B, true, false).unwrap();
+        let live = f.client_config(CLIENT);
+        assert_eq!(live.plugin_runners["demo"].program, "B");
+        assert_eq!(live.plugin_runners["sibling"].program, "R");
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(CLIENT)]
+            if table == &live.plugin_runners)
+        );
+        f.silent();
+        let current = f.observe_save(after_binding);
+        let after_save = f.dirs().observe(None).unwrap();
+        assert_eq!(after_save.resolved, current.config);
+        assert_eq!(current.config.plugin_runners["demo"].program, "B");
+        assert_eq!(current.config.plugin_runners["sibling"].program, "S");
+        for change in [&held, &held, &current, &current] {
+            handle_disk_change(&f.session, change.clone()).unwrap();
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(
+                    state.saved_config.plugin_runners,
+                    current.config.plugin_runners
+                );
+                assert_eq!(state.enqueued_runners, live.plugin_runners);
+                assert_eq!(state.disk_view.as_ref(), Some(&current.config));
+            });
+            assert_eq!(f.client_config(CLIENT), live);
+            f.silent();
+        }
+
+        // A failed recheck cannot give the held observation authority again.
+        let main = f.dir.path().join("config.kdl");
+        std::fs::write(&main, "broken {").unwrap();
+        handle_disk_change(&f.session, held.clone()).unwrap();
+        assert_eq!(f.client_config(CLIENT), live);
+        f.silent();
+        std::fs::write(&main, "").unwrap();
+
+        // The same A/S from a later layer really is a new table.
+        std::fs::write(overlay.join("zz.kdl"), A).unwrap();
+        let later = f.observe_save(after_save);
+        assert_eq!(later.config, held.config);
+        handle_disk_change(&f.session, later.clone()).unwrap();
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)]
+            if table == &later.config.plugin_runners)
+        );
+        assert_eq!(
+            f.client_config(CLIENT).plugin_runners,
+            later.config.plugin_runners
+        );
+        handle_disk_change(&f.session, later).unwrap();
+        f.silent();
     }
 
     #[test]
@@ -1476,6 +1565,7 @@ mod rebind_saves {
 
         for (origin, without_baseline) in [
             ("runner", false),
+            ("mixed", false),
             ("rebind", false),
             ("editor", false),
             ("editor", true),
@@ -1500,6 +1590,9 @@ mod rebind_saves {
             let actions = vec![Action::Quit];
             match origin {
                 "runner" => f.apply(CLIENT, B, true, false).unwrap(),
+                "mixed" => f
+                    .apply(CLIENT, &format!("{B}\nmouse_mode false"), true, false)
+                    .unwrap(),
                 "rebind" => f
                     .rebind(CLIENT, vec![(mode, chord, actions)], vec![], true)
                     .unwrap(),
@@ -1529,6 +1622,26 @@ mod rebind_saves {
                 assert!(matches!(f.messages().as_slice(),
                     [ReplacePluginRunners(table), ConfigWritten(CLIENT)] if table["demo"].program == "B"));
                 f.silent();
+            } else if origin == "mixed" {
+                assert_eq!(before.options.mouse_mode, Some(false));
+                assert!(matches!(f.messages().as_slice(), [
+                    ReplacePluginRunners(table), Reconfigure { client_id: CLIENT, was_written_to_disk: true, .. },
+                    ReconcileBackgroundPlugins { .. }, DetectPluginConfigChanges(_)
+                ] if table["demo"].program == "B"));
+                assert_eq!(f.screen_reconfigures().len(), 1);
+                assert_eq!(f.pty.try_iter().count(), 1);
+                let written = f.dirs().observe(Some(&main)).unwrap().resolved;
+                assert_eq!(
+                    written.options.default_shell.as_deref(),
+                    Some(Path::new("/bin/zsh"))
+                );
+                assert_eq!(written.plugin_runners["demo"].program, "B");
+                // A higher winner arrives after the mixed save read zsh/B, before delivery.
+                std::fs::write(
+                    f.dir.path().join("config.d/zz.kdl"),
+                    r#"plugin_runners { demo "C"; }"#,
+                )
+                .unwrap();
             } else {
                 assert_eq!(
                     bound(&before.keybinds, mode, "Ctrl Alt y"),
@@ -1564,16 +1677,21 @@ mod rebind_saves {
                 c.options.default_shell.as_deref() == Some(Path::new("/bin/zsh"))
             });
             assert!(change.requires_live_reload);
-            assert_eq!(change.config.plugin_runners, before.plugin_runners);
+            if origin == "mixed" {
+                assert_eq!(change.config.plugin_runners["demo"].program, "C");
+                assert_eq!(change.config.options.mouse_mode, Some(false));
+            } else {
+                assert_eq!(change.config.plugin_runners, before.plugin_runners);
+            }
             assert_eq!(change.config.keybinds, before.keybinds);
-            f.with(|s| s.publish_disk_config(change.clone()));
+            handle_disk_change(&f.session, change.clone()).unwrap();
             assert_eq!(
                 f.client_config(CLIENT).options.default_shell,
                 change.config.options.default_shell,
                 "{origin}"
             );
             let mut messages = f.messages().into_iter();
-            if without_baseline {
+            if without_baseline || origin == "mixed" {
                 // The real settings reload still installs the whole disk table.
                 assert!(matches!(messages.next(), Some(ReplacePluginRunners(table))
                     if table == change.config.plugin_runners));
@@ -1593,8 +1711,8 @@ mod rebind_saves {
             f.with(|s| {
                 assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == Path::new("/bin/zsh")));
                 assert_eq!(s.session_configuration.saved_config, change.config);
-                s.publish_disk_config(change);
             });
+            handle_disk_change(&f.session, change).unwrap();
             f.silent();
         }
     }
@@ -2383,8 +2501,8 @@ mod rebind_saves {
                 f.drain();
                 let views = [f.client_config(CLIENT), f.client_config(other)];
                 for count in 1..=2 {
+                    handle_disk_change(&f.session, echo.clone()).unwrap();
                     f.with(|s| {
-                        s.publish_disk_config(echo.clone());
                         assert_eq!(s.session_configuration.matched_echoes, count);
                     });
                     f.silent();
@@ -2411,7 +2529,7 @@ mod rebind_saves {
                 assert!(bytes.contains("Ctrl Alt y") && bytes.contains("sibling"));
                 let recovered = f.observe_save(post);
                 assert_eq!(recovered.config.plugin_runners["demo"].program, "B");
-                f.with(|s| s.publish_disk_config(recovered));
+                handle_disk_change(&f.session, recovered).unwrap();
                 log.extend(f.messages());
                 assert_eq!(snapshots(&log), ["B"]);
                 assert_eq!(
@@ -5144,6 +5262,7 @@ fn native_startup_dimensions_disk_publication() {
         for _ in 0..2 {
             fixture.with(|session| {
                 session.publish_disk_config(DiskConfigChange {
+                    read_started: std::time::Instant::now(),
                     config: disk.clone(),
                     requires_live_reload: false,
                     unchanged_managed_revision: None,
@@ -5160,6 +5279,7 @@ fn native_startup_dimensions_disk_publication() {
             assert!(revision.is_some());
             for _ in 0..2 {
                 session.publish_disk_config(DiskConfigChange {
+                    read_started: std::time::Instant::now(),
                     config: disk.clone(),
                     requires_live_reload: true,
                     unchanged_managed_revision: revision.clone(),
@@ -5191,6 +5311,7 @@ fn native_startup_dimensions_disk_publication() {
             session.session_configuration.pending_editor_reload = Some(expected.clone());
             for _ in 0..2 {
                 session.publish_disk_config(DiskConfigChange {
+                    read_started: std::time::Instant::now(),
                     config: editor.clone(),
                     requires_live_reload: true,
                     unchanged_managed_revision: None,
@@ -5205,6 +5326,7 @@ fn native_startup_dimensions_disk_publication() {
         disk.options.mouse_mode = Some(false);
         fixture.with(|session| {
             session.publish_disk_config(DiskConfigChange {
+                read_started: std::time::Instant::now(),
                 config: disk.clone(),
                 requires_live_reload: true,
                 unchanged_managed_revision: None,

@@ -1892,6 +1892,8 @@ impl Config {
 /// A canonical disk reload, classified against the watcher's previous disk view.
 #[derive(Clone, Debug)]
 pub struct DiskConfigChange {
+    /// Start of the settled read, before opening the main file or any layer.
+    pub read_started: std::time::Instant,
     pub config: Config,
     pub requires_live_reload: bool,
     // Present for an unchanged observation triggered by the managed drop-in.
@@ -1912,7 +1914,12 @@ struct DiskConfigHistory {
 }
 
 impl DiskConfigHistory {
-    fn observe(&mut self, next: DiskConfigObservation, managed_event: bool) -> DiskConfigChange {
+    fn observe(
+        &mut self,
+        read_started: std::time::Instant,
+        next: DiskConfigObservation,
+        managed_event: bool,
+    ) -> DiskConfigChange {
         let unchanged = self.previous.as_ref().is_some_and(|previous| {
             previous.host_axes == next.host_axes && previous.resolved == next.resolved
         });
@@ -1923,6 +1930,7 @@ impl DiskConfigHistory {
                 && (previous.host_axes != next.host_axes || (unchanged && self.startup_axes_only))
         });
         let change = DiskConfigChange {
+            read_started,
             config: next.resolved.clone(),
             requires_live_reload: !self.startup_axes_only,
             unchanged_managed_revision: if unchanged && managed_event {
@@ -2346,6 +2354,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                         if settle_at.is_some() => false,
                 }
             };
+            let read_started = std::time::Instant::now();
             let current = read_main(&config_file_path);
             if let Ok(main) = &current {
                 on_main_read(&main.text);
@@ -2393,8 +2402,12 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 };
             dependency_retry_pending = false;
             last_retry_diagnostic = None;
-            on_config_change(disk_history.observe(config, std::mem::take(&mut managed_event)))
-                .await;
+            on_config_change(disk_history.observe(
+                read_started,
+                config,
+                std::mem::take(&mut managed_event),
+            ))
+            .await;
             if theme_dir != watched_theme_dir {
                 break false;
             }

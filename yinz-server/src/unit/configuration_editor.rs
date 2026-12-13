@@ -2065,6 +2065,7 @@ fn runner_editor_case(replace: bool, selected: bool, site: bool, change: Option<
             let mut config = view();
             config.terminal.initial_columns = axes;
             s.publish_disk_config(yinz_config::config::DiskConfigChange {
+                read_started: std::time::Instant::now(),
                 config,
                 requires_live_reload: true,
                 unchanged_managed_revision: None,

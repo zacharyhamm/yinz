@@ -3253,7 +3253,7 @@ fn run_server(
                     }
                 },
                 ServerInstruction::ConfigWrittenToDisk(change) => {
-                    with_session_mut(&session_data, |session| session.publish_disk_config(change))?;
+                    configuration::handle_disk_change(&session_data, change)?;
                     notify_config_file_updated(&mut os_input, &session_state, &session_data)?;
                 },
                 ServerInstruction::RebindKeys {
