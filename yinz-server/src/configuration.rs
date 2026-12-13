@@ -961,7 +961,7 @@ struct DiskSource {
 
 enum RecoveryTarget {
     Peer,
-    Threads,
+    Threads { recover_children: bool },
 }
 
 enum TabEdit {
@@ -972,6 +972,7 @@ enum TabEdit {
 #[derive(Default)]
 struct OverlayRecovery {
     tab_edit: Option<TabEdit>,
+    tabs_replayed: bool,
     edited_cwds: HashSet<String>,
     missing_aliases: HashSet<String>,
 }
@@ -1064,12 +1065,14 @@ impl DiskSource {
             // the active thread settings preserves omitted shared choices
             // even when the last client to set them needs no update.
             let active = save.staged.thread_config.as_ref();
+            let recover_children = matches!(failed_peer_tabs, Some(TabEdit::Child));
             let (mut shared, recovery) = match self.replay(fragment, active) {
                 Some(shared) => (shared, None),
                 None => {
                     let mut shared = active.clone();
+                    let target = RecoveryTarget::Threads { recover_children };
                     let recovery = self
-                        .recover_saved_settings(fragment, &mut shared, RecoveryTarget::Threads)
+                        .recover_saved_settings(fragment, &mut shared, target)
                         .to_log()
                         .unwrap_or_default();
                     (shared, Some(recovery))
@@ -1090,10 +1093,18 @@ impl DiskSource {
             // unrelated edit. Restoring a background alias can make tabs added
             // by the session editor collide even if the remaining list resolves.
             // In that case fall through to the reconciled writer's group.
-            if recovery.is_none()
-                && matches!(failed_peer_tabs, Some(TabEdit::Child))
+            if recover_children
+                && recovery.as_ref().is_none_or(|r| r.tabs_replayed)
                 && let Ok(effective) =
                     yinz_config::editor::apply(&shared, &save.staged.editor_overrides)
+                // A URL-shaped name can resolve literally even when its alias
+                // and the settings that the save edited are still missing.
+                && recovery.as_ref().is_none_or(|r| {
+                    effective.overlay_tab_plugins.iter().flatten().all(|tab| {
+                        !r.missing_aliases.contains(&tab.location)
+                            || effective.plugins.aliases.contains_key(&tab.location)
+                    })
+                })
             {
                 return SaveScope::Mixed {
                     shared: Box::new(effective),
@@ -1239,7 +1250,7 @@ impl DiskSource {
         // the same base as it would during a successful replay.
         let section = |name: &str| match target {
             RecoveryTarget::Peer => name == "keybinds",
-            RecoveryTarget::Threads => matches!(name, "plugins" | "overlay_tab_plugins"),
+            RecoveryTarget::Threads { .. } => matches!(name, "plugins" | "overlay_tab_plugins"),
         };
         document.nodes_mut().retain_mut(|node| {
             if node.name().value() != editor::EDITS_BLOCK {
@@ -1282,16 +1293,18 @@ impl DiskSource {
                 .context("applying saved option edits")?
                 .options;
         }
-        if matches!(target, RecoveryTarget::Peer) {
+        let RecoveryTarget::Threads { recover_children } = target else {
             return Ok(OverlayRecovery {
                 tab_edit,
                 ..Default::default()
             });
-        }
+        };
         let mut missing_aliases = HashSet::new();
+        let mut tabs_replayed = false;
         if let Some(applied) = self.replay(&document.to_string(), live) {
             live.plugins = applied.plugins;
             live.overlay_tab_plugins = applied.overlay_tab_plugins;
+            tabs_replayed = true;
         } else {
             // A nested edit can require an alias the departed client removed.
             // Start resets from the declarations in this layer, then isolate
@@ -1302,6 +1315,23 @@ impl DiskSource {
             if let Some(declared) = self.replay(&document.to_string(), live) {
                 live.plugins = declared.plugins;
                 missing_aliases = self.replay_alias_edits(&mut live.plugins, &patches);
+            }
+            // An unrelated alias edit can fail on the active group too. Replay
+            // its ordered child edits separately, deferring target validation
+            // until the disk winners and background aliases are in place.
+            if recover_children {
+                let children: Vec<_> = patches
+                    .iter()
+                    .filter(|patch| matches!(patch.path.as_slice(), [root, ..] if root == "overlay_tab_plugins"))
+                    .cloned()
+                    .collect();
+                let block = editor::patches_to_kdl(&children)
+                    .map_err(|e| anyhow!("{e}"))
+                    .context("preparing saved overlay tab edits")?;
+                if let Some(applied) = self.replay(&block.to_string(), live) {
+                    live.overlay_tab_plugins = applied.overlay_tab_plugins;
+                    tabs_replayed = true;
+                }
             }
         }
         // A later reset or replacement can cancel a nested directory edit.
@@ -1324,6 +1354,7 @@ impl DiskSource {
         }
         Ok(OverlayRecovery {
             tab_edit,
+            tabs_replayed,
             edited_cwds,
             missing_aliases,
         })

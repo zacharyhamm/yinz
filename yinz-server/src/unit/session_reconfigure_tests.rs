@@ -3545,7 +3545,9 @@ configuration_edits {{
     #[test]
     fn plugin_runners_mixed_save_removes_only_the_named_shared_tab() {
         for all in [false, true] {
-            for update_peer in [false, true] {
+            for (update_peer, peer_last) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let f = Fixture::new(&[CLIENT, ClientId::new(2), ClientId::new(3)]);
                 // Exercise both a bystander and a peer needing a mouse update.
                 let mouse = if update_peer { "mouse_mode false" } else { "" };
@@ -3557,25 +3559,37 @@ plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
                 ));
                 let ids = f.state.read().unwrap().interactive_client_ids();
                 let (writer, peer, owner) = (ids[0], ids[1], ids[2]);
+                let group = r#"overlay_tab_plugins { "yinz:strider"; "yinz:configuration"; "yinz:file-finder"; }"#;
                 let remove_aux = r#"configuration_edits { remove "plugins" "aux"; }"#;
-                f.apply(peer, remove_aux, false, false).unwrap();
-                if update_peer {
-                    f.apply(peer, "mouse_mode true", false, false).unwrap();
+                let peer_mouse = if update_peer { "mouse_mode true" } else { "" };
+                // The last update determines whether the active group also lacks aux.
+                if peer_last {
+                    f.apply(owner, group, false, false).unwrap();
+                    f.apply(
+                        peer,
+                        &format!("{group}\n{peer_mouse}\n{remove_aux}"),
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                } else {
+                    f.apply(peer, &format!("{peer_mouse}\n{remove_aux}"), false, false)
+                        .unwrap();
+                    f.apply(owner, group, false, false).unwrap();
                 }
-                f.apply(
-                    owner,
-                    r#"overlay_tab_plugins { "yinz:strider"; "yinz:configuration"; "yinz:file-finder"; }"#,
-                    false,
-                    false,
-                )
-                .unwrap();
                 let tabs = |client| {
                     f.client_config(client)
                         .resolved_overlay_tab_plugins()
                         .unwrap()
                 };
+                let private_tabs = tabs(peer);
                 let mut siblings = tabs(owner);
                 assert_eq!(siblings.len(), 3);
+                if peer_last {
+                    assert_eq!(private_tabs, siblings);
+                } else {
+                    assert!(private_tabs.is_empty());
+                }
                 assert_eq!(siblings.remove(0).location, "yinz:strider");
                 let fragment = format!(
                     r#"{B}
@@ -3590,6 +3604,22 @@ configuration_edits {{
                     .replay_saved_settings(None, &f.client_config(peer), &fragment)
                     .unwrap_err();
                 assert!(error.diagnostic_message().contains("alias aux requires"));
+                f.with(|s| {
+                    let active = &s.session_configuration.thread_config;
+                    assert_eq!(active.resolved_overlay_tab_plugins().unwrap().len(), 3);
+                    let replay = f.dirs().replay_saved_settings(None, active, &fragment);
+                    if peer_last {
+                        assert!(replay
+                            .unwrap_err()
+                            .diagnostic_message()
+                            .contains("alias aux requires"));
+                    } else {
+                        assert_eq!(
+                            replay.unwrap().resolved_overlay_tab_plugins().unwrap(),
+                            siblings
+                        );
+                    }
+                });
                 f.drain();
                 f.apply(writer, &fragment, true, all).unwrap();
                 let mut recipients = HashSet::from([owner]);
@@ -3610,7 +3640,7 @@ configuration_edits {{
                 let check = || {
                     assert_eq!(tabs(owner), siblings);
                     assert!(tabs(writer).is_empty());
-                    assert!(tabs(peer).is_empty());
+                    assert_eq!(tabs(peer), private_tabs);
                     if update_peer {
                         assert_eq!(f.client_config(peer).options.mouse_mode, Some(false));
                     }
@@ -4155,24 +4185,39 @@ overlay_tab_plugins { helper; }"#,
 
     #[test]
     fn plugin_runners_mixed_save_restores_background_alias_with_session_editor_tabs() {
-        check_background_alias_with_session_editor_tabs(false, "yinz:strider");
+        check_background_alias_with_session_editor_tabs(MissingAux::Neither, "yinz:strider");
     }
 
     #[test]
     fn plugin_runners_mixed_save_keeps_session_editor_tabs_after_peer_child_replay_fails() {
-        check_background_alias_with_session_editor_tabs(true, "yinz:strider");
+        check_background_alias_with_session_editor_tabs(MissingAux::Peer, "yinz:strider");
     }
 
     #[test]
     fn plugin_runners_mixed_save_keeps_valid_shared_companion_after_peer_child_replay_fails() {
-        check_background_alias_with_session_editor_tabs(true, "yinz:file-finder");
+        check_background_alias_with_session_editor_tabs(MissingAux::Peer, "yinz:file-finder");
     }
 
-    fn check_background_alias_with_session_editor_tabs(failed_peer: bool, companion: &str) {
+    #[test]
+    fn plugin_runners_mixed_save_validates_editor_tabs_after_active_child_replay_fails() {
+        for companion in ["yinz:strider", "yinz:file-finder"] {
+            check_background_alias_with_session_editor_tabs(MissingAux::PeerAndActive, companion);
+        }
+    }
+
+    enum MissingAux {
+        Neither,
+        Peer,
+        PeerAndActive,
+    }
+
+    fn check_background_alias_with_session_editor_tabs(missing: MissingAux, companion: &str) {
         use yinz_config::editor;
         use yinz_types::configuration::{Destination, Edit, Patch};
 
         let restore = "load_plugins clear-defaults=true { helper; }";
+        let failed_peer = !matches!(missing, MissingAux::Neither);
+        let remove_aux = r#"configuration_edits { remove "plugins" "aux"; }"#;
         for all in [false, true] {
             let mut attached = vec![CLIENT, ClientId::new(2)];
             if failed_peer {
@@ -4226,13 +4271,7 @@ overlay_tab_plugins {{}}"#
             let mut fragment = format!("{B}\n{restore}");
             if failed_peer {
                 let peer = ids[1];
-                f.apply(
-                    peer,
-                    r#"configuration_edits { remove "plugins" "aux"; }"#,
-                    false,
-                    false,
-                )
-                .unwrap();
+                f.apply(peer, remove_aux, false, false).unwrap();
                 fragment.push_str(
                     r#"
 configuration_edits {
@@ -4246,6 +4285,12 @@ configuration_edits {
                     .unwrap_err();
                 assert!(error.diagnostic_message().contains("alias aux requires"));
             }
+            let active_edit = if matches!(missing, MissingAux::PeerAndActive) {
+                expected.plugins.aliases.remove("aux");
+                remove_aux
+            } else {
+                ""
+            };
             f.apply(
                 departed,
                 &format!(
@@ -4254,7 +4299,8 @@ plugins {{
     helper location="yinz:configuration"
     companion location="{companion}"
     unrelated location="file:/other.scm"
-}}"#
+}}
+{active_edit}"#
                 ),
                 false,
                 false,
@@ -4265,6 +4311,13 @@ plugins {{
                 s.session_configuration.remove_client(departed);
                 s.senders.session.retire_attachment(departed);
                 let active = &s.session_configuration.thread_config;
+                if matches!(missing, MissingAux::PeerAndActive) {
+                    let error = f
+                        .dirs()
+                        .replay_saved_settings(None, active, &fragment)
+                        .unwrap_err();
+                    assert!(error.diagnostic_message().contains("alias aux requires"));
+                }
                 let active_tabs = active.resolved_overlay_tab_plugins().unwrap();
                 assert_eq!(active_tabs[0].location, tabs[1].location);
                 assert_eq!(active_tabs[1].location, companion);
