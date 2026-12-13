@@ -2497,6 +2497,93 @@ plugins {{ tool location="file:/saved.scm"; }}"#
     }
 
     #[test]
+    fn plugin_runners_mixed_save_nested_cwd_keeps_live_alias() {
+        let nested = r#"configuration_edits { set "plugins" "tool" "cwd" { cwd "/lower"; }; }"#;
+        // A real mouse change forces delivery of the reconciled shared aliases.
+        let with_mouse = format!("mouse_mode false\n{nested}");
+        let declaration = r#"plugins { tool location="yinz:configuration" { cwd "/lower"; }; }"#;
+        for all in [false, true] {
+            for edit in [nested, with_mouse.as_str(), declaration] {
+                let f = Fixture::new(&[CLIENT]);
+                let layers = f.dir.path().join("config.d");
+                std::fs::create_dir_all(&layers).unwrap();
+                std::fs::write(
+                    layers.join("zz.kdl"),
+                    r#"configuration_edits { set "plugins" "tool" "cwd" { cwd "/winner"; }; }"#,
+                )
+                .unwrap();
+                let seed = f.seed(&format!(
+                    r#"{A}
+mouse_mode false
+overlay_tab_plugins {{}}
+plugins {{ tool location="yinz:configuration" {{ cwd "/winner"; }}; }}"#
+                ));
+                f.apply(
+                    CLIENT,
+                    r#"mouse_mode true
+plugins {
+    tool location="yinz:strider" { cwd "/winner"; view "private"; }
+    unrelated location="file:/other.scm"
+}"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let disk = seed.resolved.plugins.aliases["tool"].clone();
+                let mut expected = f.client_config(CLIENT).plugins;
+                assert_ne!(expected.aliases["tool"].location, disk.location);
+                assert_eq!(
+                    expected.aliases["tool"].configuration.inner()["view"],
+                    "private"
+                );
+                if edit == declaration {
+                    expected.aliases.insert("tool".into(), disk.clone());
+                }
+                f.drain();
+
+                f.apply(CLIENT, &format!("{B}\n{edit}"), true, all).unwrap();
+                let check_alias = |config: &Config| {
+                    assert_eq!(config.plugins.aliases["tool"], expected.aliases["tool"]);
+                    assert_eq!(alias_cwd(config, "tool"), Some(Path::new("/winner")));
+                };
+                let check = || {
+                    let live = f.client_config(CLIENT);
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    assert_eq!(live.options.mouse_mode, Some(edit != with_mouse));
+                    check_alias(&live);
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        check_alias(&state.thread_config);
+                        assert_eq!(state.saved_config.plugins.aliases["tool"], disk);
+                    });
+                };
+                check();
+                if edit == nested {
+                    assert!(matches!(f.messages().as_slice(), [
+                        PluginInstruction::ReplacePluginRunners(table),
+                        PluginInstruction::ConfigWritten(CLIENT),
+                    ] if table["demo"].program == "B"));
+                    f.silent();
+                } else {
+                    mixed_save_screen(&f, &expected);
+                    f.drain();
+                }
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                assert_eq!(echo.config.plugins.aliases["tool"], disk);
+                assert_eq!(alias_cwd(&echo.config, "tool"), Some(Path::new("/winner")));
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";
         let winner = r#"plugins { tool location="yinz:strider" { cwd "/winner"; }; }"#;

@@ -1322,9 +1322,13 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         }};
     }
     entries!(plugins, PluginAliases, aliases);
+    // RunPlugin equality skips cwd. A nested cwd edit leaves the live
+    // location and user settings intact, while declarations already replaced them.
     for (name, winner) in &disk.plugins.aliases {
-        if alias_cwd(replayed, name) != winner.initial_cwd.as_deref() {
-            live.plugins.aliases.insert(name.clone(), winner.clone());
+        if alias_cwd(replayed, name) != winner.initial_cwd.as_deref()
+            && let Some(alias) = live.plugins.aliases.get_mut(name)
+        {
+            alias.initial_cwd.clone_from(&winner.initial_cwd);
         }
     }
     entries!(env, EnvironmentVariables, inner());
