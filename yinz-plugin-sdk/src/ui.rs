@@ -109,9 +109,11 @@ fn has_open_dropdown(form: &Form) -> bool {
 /// Hover keeps dropdown rows in place. Forward the host's hover before
 /// each vertical wheel event to scroll an open Select or Combo under the
 /// pointer without committing a value. Each event moves at most one page.
-/// Redraw after changing options or suggestions. A click on the old list
-/// cannot commit a value from the new list. A pressed checkbox, radio option,
-/// Select row or Combo arrow keeps its row until release, focus loss or resize.
+/// Redraw after refreshing a list or replacing its widget. A click on the
+/// old list cannot commit a value from the new list. Pressing a suggestion
+/// keeps an active Combo in edit mode until release commits the choice.
+/// A pressed checkbox, radio option, Select row or Combo arrow keeps its
+/// row until release, focus loss or resize.
 /// Combo clicks use the visible arrow and text window. Moving an editor's
 /// caret starts a new undo group for typing.
 /// A press that only dismisses a dropdown returns [FormEvent::FocusMoved].

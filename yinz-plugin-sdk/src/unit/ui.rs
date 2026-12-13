@@ -269,16 +269,24 @@ impl Plugin for Editor {
 
     fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
         if let Event::CustomMessage(name, payload) = &event
-            && name == "refresh-mode"
+            && matches!(name.as_str(), "refresh-mode" | "replace-mode")
         {
-            let options = payload.lines().map(String::from).collect();
+            let options: Vec<_> = payload.lines().map(String::from).collect();
             if let Some(select) = self.form.select_by_id_mut("mode") {
-                select.set_options(options);
+                if name == "replace-mode" {
+                    *select = Select::new(options);
+                    select.open();
+                } else {
+                    select.set_options(options);
+                }
             } else {
-                self.form
-                    .combo_by_id_mut("mode")
-                    .unwrap()
-                    .set_suggestions(options);
+                let combo = self.form.combo_by_id_mut("mode").unwrap();
+                if name == "replace-mode" {
+                    *combo = Combo::new(options);
+                    combo.open();
+                } else {
+                    combo.set_suggestions(options);
+                }
             }
             return true;
         }
@@ -702,12 +710,7 @@ fn sdk_ui_input_wheel_browses_clipped_dropdowns_before_click_or_escape() {
                 dropdown_frame(&mut test, closed, &[], None, caret);
             } else {
                 update(&mut test, Event::Mouse(Mouse::LeftClick(3, 2)), FocusMoved);
-                let (pressed, caret) = if combo {
-                    (Text::new("Mode:  ▾").dim_range(6..), None)
-                } else {
-                    (prompt.clone(), cursor)
-                };
-                dropdown_frame(&mut test, pressed, &options[2..], Some(2), caret);
+                dropdown_frame(&mut test, prompt.clone(), &options[2..], Some(2), cursor);
                 update(
                     &mut test,
                     Event::Mouse(Mouse::Release(3, 2)),
@@ -725,53 +728,108 @@ fn sdk_ui_input_wheel_browses_clipped_dropdowns_before_click_or_escape() {
     }
 }
 
+fn stale_dropdown_click(
+    combo: bool,
+    message: &str,
+    refresh_first: bool,
+    redraw: bool,
+) -> Harness<Editor> {
+    use FormEvent::*;
+    let options = ["One", "Two"];
+    let (form, prompt, initial, value) = mode_dropdown(combo, options);
+    let mut test = editor(form, (0, 0));
+    update(&mut test, key(BareKey::Enter), FocusMoved);
+    let cursor = Some((6, 0));
+    dropdown_frame(&mut test, prompt.clone(), &options, initial, cursor);
+    let press = Event::Mouse(Mouse::LeftClick(2, 2));
+    if !refresh_first {
+        update(&mut test, press.clone(), FocusMoved);
+    }
+    let refresh = Event::CustomMessage(message.into(), "One\nOther\nTwo".into());
+    check_turn(
+        &test.update(actor(1), refresh).unwrap(),
+        Value::Unit,
+        true,
+        "",
+    );
+    if refresh_first {
+        update(&mut test, press, Ignored);
+    }
+    let draw = |test: &mut Harness<Editor>| {
+        dropdown_frame(
+            test,
+            prompt.clone(),
+            &["One", "Other", "Two"],
+            initial,
+            cursor,
+        );
+    };
+    if redraw {
+        draw(&mut test);
+    }
+    update(&mut test, Event::Mouse(Mouse::Release(2, 2)), Ignored);
+    assert_eq!(test.plugin().form.text("mode"), value);
+    assert_eq!(test.plugin().form.is_editing(), combo);
+    draw(&mut test);
+    test
+}
+
 #[test]
 fn sdk_ui_input_dropdown_refresh_rejects_stale_clicks() {
     use FormEvent::*;
-    let options = ["One", "Two"];
-    for combo in [false, true] {
-        let (form, prompt, initial, value) = mode_dropdown(combo, options);
-        for refresh_first in [false, true] {
-            for redraw in [false, true] {
-                let mut test = editor(form.clone(), (0, 0));
-                update(&mut test, key(BareKey::Enter), FocusMoved);
-                let cursor = Some((6, 0));
-                dropdown_frame(&mut test, prompt.clone(), &options, initial, cursor);
-                let press = Event::Mouse(Mouse::LeftClick(2, 2));
-                let release = Event::Mouse(Mouse::Release(2, 2));
-                if !refresh_first {
-                    update(&mut test, press.clone(), FocusMoved);
+    for message in ["replace-mode", "refresh-mode"] {
+        for combo in [false, true] {
+            for refresh_first in [false, true] {
+                for redraw in [true, false] {
+                    let mut test = stale_dropdown_click(combo, message, refresh_first, redraw);
+                    // The refreshed list stays open. A new gesture can choose Other.
+                    update(&mut test, Event::Mouse(Mouse::LeftClick(2, 2)), FocusMoved);
+                    let release = Event::Mouse(Mouse::Release(2, 2));
+                    update(&mut test, release.clone(), FieldChanged("mode".into()));
+                    assert_eq!(test.plugin().form.text("mode"), "Other");
+                    assert!(!test.plugin().form.is_editing());
+                    update(&mut test, release, Ignored);
+                    test.verify().unwrap();
                 }
-                let refresh = Event::CustomMessage("refresh-mode".into(), "One\nOther\nTwo".into());
-                check_turn(
-                    &test.update(actor(1), refresh).unwrap(),
-                    Value::Unit,
-                    true,
-                    "",
-                );
-                if refresh_first {
-                    update(&mut test, press.clone(), Ignored);
-                }
-                let draw = |test: &mut Harness<Editor>| {
-                    let (row, caret) = if combo && !refresh_first {
-                        (Text::new("Mode:  ▾").dim_range(6..), None)
-                    } else {
-                        (prompt.clone(), cursor)
-                    };
-                    dropdown_frame(test, row, &["One", "Other", "Two"], initial, caret);
-                };
-                if redraw {
-                    draw(&mut test);
-                }
-                update(&mut test, release.clone(), Ignored);
-                assert_eq!(test.plugin().form.text("mode"), value);
-                // The refreshed list stays open. A new gesture can choose Other.
-                draw(&mut test);
-                update(&mut test, press, FocusMoved);
-                update(&mut test, release, FieldChanged("mode".into()));
-                assert_eq!(test.plugin().form.text("mode"), "Other");
-                test.verify().unwrap();
             }
+        }
+    }
+}
+
+#[test]
+fn sdk_ui_input_combo_keeps_editing_after_stale_release() {
+    use FormEvent::*;
+    for refresh_first in [false, true] {
+        for redraw in [false, true] {
+            let mut test = stale_dropdown_click(true, "refresh-mode", refresh_first, redraw);
+            // A rejected gesture should leave the same editor as keyboard-only input.
+            let mut direct = Form::new().combo("mode", "Mode", Combo::new(["One", "Other", "Two"]));
+            direct.handle_key(KeyWithModifier::new(BareKey::Enter));
+            let changed = FieldChanged("mode".into());
+            for (bare, action, draft, open, caret) in [
+                (BareKey::Char('O'), changed.clone(), "O", true, Some(7)),
+                (BareKey::Char('t'), changed, "Ot", true, Some(8)),
+                (BareKey::Left, FocusMoved, "Ot", true, Some(7)),
+                (BareKey::Esc, FocusMoved, "Ot", false, Some(7)),
+                (BareKey::Esc, FocusMoved, "Ot", false, None),
+            ] {
+                direct.handle_key(KeyWithModifier::new(bare));
+                update(&mut test, key(bare), action);
+                let form = &test.plugin().form;
+                assert_eq!(form.text("mode"), draft);
+                assert_eq!(form.combo_by_id("mode").unwrap().is_open(), open);
+                assert_eq!(form.is_editing(), caret.is_some());
+                let expected = direct.render_buffer_in_viewport(0, 0, 40, 4);
+                frame(
+                    &mut test,
+                    actor(1),
+                    (4, 40),
+                    caret.map(|x| (x, 0)),
+                    &expected.output,
+                );
+            }
+            update(&mut test, key(BareKey::Esc), Cancel);
+            test.verify().unwrap();
         }
     }
 }

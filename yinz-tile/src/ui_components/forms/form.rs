@@ -13,7 +13,7 @@
 use super::button::{Button, Rect};
 use super::choice::{Checkbox, RadioGroup};
 use super::combo::{Combo, ComboAction};
-use super::dropdown::HasDropdown;
+use super::dropdown::{HasDropdown, OptionsRevision};
 use super::label::Label;
 use super::select::{Select, SelectAction};
 use super::text_input::{InputAction, TextInput};
@@ -296,8 +296,8 @@ pub struct Form {
     /// Option row sampled by the hover immediately preceding a wheel event.
     wheel_row: Option<usize>,
     last_viewport: Rect,
-    /// Keep the covered area until redraw, even if a refresh closed the list.
-    last_overlay: Option<Rect>,
+    /// Keep the covered area and list identity even if the widget is replaced.
+    last_overlay: Option<(Rect, OptionsRevision)>,
     first_row: usize,
     first_button: usize,
     compact_labels: bool,
@@ -309,7 +309,7 @@ pub struct Form {
 /// back on the same widget - the way a mis-aimed click is taken back everywhere
 /// else. The press itself still moves focus, so the row the pointer is on
 /// highlights immediately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum PressTarget {
     Button(usize),
     Row {
@@ -321,7 +321,7 @@ enum PressTarget {
         field: usize,
         option: usize,
         /// The direct mouse handler retains its original index-only matching.
-        revision: Option<u64>,
+        revision: Option<OptionsRevision>,
     },
 }
 
@@ -962,6 +962,10 @@ impl Form {
     /// remember it, without acting on it.
     fn handle_press(&mut self, x: usize, y: usize, use_viewport: bool) -> FormEvent {
         self.pressed = None;
+        let overlay = self
+            .last_overlay
+            .as_ref()
+            .filter(|(rect, _)| use_viewport && rect.contains(x, y));
 
         // The dropdown is drawn on top, so it is hit-tested first: a press that
         // lands on it belongs to it whatever is underneath.
@@ -970,23 +974,23 @@ impl Form {
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
             if let Some(option) = dropdown.option_at(x, y) {
-                let revision = if use_viewport {
-                    let Some(revision) = dropdown.list_mut().current_drawn_revision() else {
-                        return FormEvent::Ignored;
-                    };
-                    Some(revision)
-                } else {
-                    None
-                };
+                let revision = overlay.map(|(_, revision)| revision);
+                if use_viewport && revision != Some(dropdown.list_mut().options_revision()) {
+                    return FormEvent::Ignored;
+                }
                 self.pressed = Some(PressTarget::DropdownOption {
                     field: i,
                     option,
-                    revision,
+                    revision: revision.cloned(),
                 });
-                self.set_focus(Focus::Field(i));
+                // Refocusing an active Combo ends editing. Keep the caret
+                // until release actually commits a suggestion.
+                if !use_viewport || self.focus != Some(Focus::Field(i)) {
+                    self.set_focus(Focus::Field(i));
+                }
                 return FormEvent::FocusMoved;
             }
-            if !dropdown.row_contains(x, y) {
+            if overlay.is_none() && !dropdown.row_contains(x, y) {
                 // Anything off the widget dismisses the list at once - a list
                 // left open under a pointer that has already moved on is a list
                 // in the way - and then the press lands where it was aimed. A
@@ -997,8 +1001,8 @@ impl Form {
             }
         }
 
-        if use_viewport && self.last_overlay.is_some_and(|rect| rect.contains(x, y)) {
-            // A Combo can close when its suggestions disappear before the next draw.
+        if overlay.is_some() {
+            // A closed or replaced list still covers the rows below until redraw.
             return FormEvent::Ignored;
         }
 
@@ -1116,8 +1120,9 @@ impl Form {
                     return FormEvent::Ignored;
                 };
                 if dropdown.option_at(x, y) != Some(option)
-                    || (revision.is_some()
-                        && dropdown.list_mut().current_drawn_revision() != revision)
+                    || revision
+                        .as_ref()
+                        .is_some_and(|pressed| pressed != dropdown.list_mut().options_revision())
                 {
                     return FormEvent::Ignored;
                 }
@@ -1223,8 +1228,9 @@ impl Form {
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
             if use_viewport {
-                if let Some(rect) = dropdown.overlay_rect().filter(|r| r.contains(x, y))
-                    && dropdown.list_mut().current_drawn_revision().is_some()
+                if let Some((rect, revision)) = &self.last_overlay
+                    && rect.contains(x, y)
+                    && revision == dropdown.list_mut().options_revision()
                 {
                     let row = y - rect.y;
                     changed |= dropdown.list_mut().hover_row(row);
@@ -1548,7 +1554,8 @@ impl Form {
                     .unwrap_or(0);
                 dropdown.render_overlay(&mut buffer, max_rows);
                 if let Some(rect) = dropdown.overlay_rect() {
-                    self.last_overlay = Some(rect);
+                    self.last_overlay =
+                        Some((rect, dropdown.list_mut().options_revision().clone()));
                 }
             }
         }

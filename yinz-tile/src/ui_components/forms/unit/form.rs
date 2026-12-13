@@ -1311,6 +1311,73 @@ fn viewport_choice_refresh_distinguishes_new_options_from_identical_updates() {
 }
 
 #[test]
+fn viewport_dropdown_rejects_a_replacement_drawn_in_another_form() {
+    use FormEvent::*;
+    let mut form = Form::new().select("mode", "Mode", Select::new(["One", "Two"]));
+    form.handle_key(key(BareKey::Enter));
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+
+    // The replacement brings its own matching hit rectangles. Only this
+    // form's next draw can make them current for a new gesture.
+    let mut other = form.clone();
+    other
+        .select_by_id_mut("mode")
+        .unwrap()
+        .set_options(vec!["One".into(), "Other".into()]);
+    other.render_buffer_in_viewport(0, 0, 40, 3);
+    *form.select_by_id_mut("mode").unwrap() = other.select_by_id("mode").unwrap().clone();
+    let press = Mouse::LeftClick(2, 2);
+    let release = Mouse::Release(2, 2);
+    assert_eq!(form.handle_mouse_in_viewport(Mouse::Hover(2, 2)), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(press), Ignored);
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+    assert_eq!(form.handle_mouse_in_viewport(release), Ignored);
+    assert_eq!(form.text("mode"), "One");
+
+    assert_eq!(form.handle_mouse_in_viewport(press), FocusMoved);
+    let mut cloned = form.clone();
+    cloned.render_buffer_in_viewport(0, 0, 40, 3);
+    assert_eq!(
+        cloned.handle_mouse_in_viewport(release),
+        FieldChanged("mode".into())
+    );
+    assert_eq!(cloned.text("mode"), "Other");
+}
+
+#[test]
+fn viewport_dropdown_keeps_the_combo_draft_active_on_press() {
+    use FormEvent::*;
+    let mut form = Form::new().combo("mode", "Mode", Combo::new(["One", "Other"]).with_text("O"));
+    form.handle_key(key(BareKey::Enter));
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+    let mut direct = form.clone();
+    let press = Mouse::LeftClick(2, 2);
+    let release = Mouse::Release(2, 2);
+    assert_eq!(form.handle_mouse_in_viewport(press), FocusMoved);
+    assert!(form.is_editing());
+    assert_eq!(
+        form.render_buffer_in_viewport(0, 0, 40, 3).cursor,
+        Some(Some((7, 0)))
+    );
+    form.combo_by_id_mut("mode")
+        .unwrap()
+        .set_suggestions(vec!["One".into(), "Only".into()]);
+    assert_eq!(form.handle_mouse_in_viewport(release), Ignored);
+    assert!(form.is_editing());
+    assert_eq!(form.text("mode"), "O");
+
+    // Steel still uses the direct handler, including its press-time focus reset.
+    assert_eq!(direct.handle_mouse(press), FocusMoved);
+    assert!(!direct.is_editing());
+    assert_eq!(
+        direct.render_buffer_in_viewport(0, 0, 40, 3).cursor,
+        Some(None)
+    );
+    assert_eq!(direct.handle_mouse(release), FieldChanged("mode".into()));
+    assert_eq!(direct.text("mode"), "Other");
+}
+
+#[test]
 fn viewport_choice_press_cancels_on_focus_change_and_preserves_direct_mouse_rules() {
     use FormEvent::*;
     let mut form = Form::new()
