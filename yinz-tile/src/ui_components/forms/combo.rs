@@ -68,6 +68,8 @@ pub struct Combo {
     placeholder: String,
     /// The row, for hit-testing. `None` until it has been drawn.
     last_rendered: Option<Rect>,
+    /// Width used to scroll the text. Suggestions can change before the next draw.
+    last_text_columns: usize,
     /// Column of the visible arrow, excluding the space before it.
     last_arrow: Option<usize>,
 }
@@ -275,7 +277,7 @@ impl Combo {
         }
     }
 
-    pub(super) fn text_columns(&self, width: usize) -> usize {
+    fn text_columns(&self, width: usize) -> usize {
         width.saturating_sub(self.marker().width())
     }
 
@@ -323,6 +325,10 @@ impl Combo {
         column
     }
 
+    pub(super) fn rendered_text_columns(&self) -> usize {
+        self.last_text_columns
+    }
+
     pub(super) fn arrow_contains(&self, x: usize) -> bool {
         self.last_arrow == Some(x) && !self.suggestions.is_empty()
     }
@@ -357,6 +363,7 @@ impl Combo {
         typing: bool,
     ) {
         let (line, is_placeholder) = self.row_line(prompt, width);
+        self.last_text_columns = self.text_columns(width);
         // Bounded Text clips one character at a time. A short value or a
         // placeholder can leave the arrow well before the end of the row.
         self.last_arrow = line
@@ -409,6 +416,7 @@ impl Combo {
 
     pub(super) fn clear_rendered(&mut self) {
         self.last_rendered = None;
+        self.last_text_columns = 0;
         self.last_arrow = None;
         self.dropdown.clear_rendered();
     }

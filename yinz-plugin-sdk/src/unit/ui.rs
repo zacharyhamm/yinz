@@ -691,6 +691,58 @@ fn sdk_ui_input_combo_click_maps_the_scrolled_text_window() {
 }
 
 #[test]
+fn sdk_ui_input_combo_suggestion_changes_use_the_last_drawn_window() {
+    use FormEvent::*;
+    let value = "abcdefghij";
+    for (combo, replacement, label, caret, draft) in [
+        (
+            Combo::empty(),
+            vec![value.into()],
+            "Base: efghij",
+            4,
+            "abcdXefghij",
+        ),
+        (
+            Combo::new([value]),
+            vec![],
+            "Base: ghij ▾",
+            6,
+            "abcdefXghij",
+        ),
+    ] {
+        let mut form = Form::new().combo("base", "Base", combo.with_text(value));
+        let row = Text::new(label)
+            .color_range(2, 0..6)
+            .dim_range(6..)
+            .selected();
+        assert_eq!(
+            form.render_buffer_in_viewport(0, 0, 13, 5).output,
+            serialize_text_with_coordinates(&row, 0, 0, Some(13), None)
+        );
+
+        // Suggestions and the click arrive in one batch, before the next render.
+        form.combo_by_id_mut("base")
+            .unwrap()
+            .set_suggestions(replacement);
+        let press = Event::Mouse(Mouse::LeftClick(0, 6));
+        let release = Event::Mouse(Mouse::Release(0, 6));
+        assert_eq!(form_event(&mut form, &press), FocusMoved);
+        assert_eq!(form_event(&mut form, &release), Ignored);
+        let input = form.field_by_id("base").unwrap().input().unwrap();
+        assert_eq!(input.get_cursor_position(), caret, "{label}");
+        assert_eq!(
+            form.render_buffer_in_viewport(0, 0, 13, 5).cursor,
+            Some(Some((6 + caret, 0)))
+        );
+        assert_eq!(
+            form_event(&mut form, &key(BareKey::Char('X'))),
+            FieldChanged("base".into())
+        );
+        assert_eq!(form.text("base"), draft);
+    }
+}
+
+#[test]
 fn sdk_ui_input_scrolled_checkbox_survives_only_matching_releases() {
     use FormEvent::*;
     for (redraw, rows, release_row, toggle) in [

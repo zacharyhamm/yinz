@@ -993,7 +993,7 @@ impl Form {
                         self.pressed = Some(PressTarget::DropdownRow(i));
                     } else {
                         let columns = if use_viewport {
-                            combo.text_columns(rect.columns)
+                            combo.rendered_text_columns()
                         } else {
                             rect.columns
                         };
