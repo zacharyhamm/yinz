@@ -1031,27 +1031,26 @@ impl DiskSource {
             // the active thread settings preserves omitted shared choices
             // even when the last client to set them needs no update.
             let active = save.staged.thread_config.as_ref();
-            let mut recovered_tabs = false;
-            let mut shared = self.replay(fragment, active).unwrap_or_else(|| {
-                let mut shared = active.clone();
-                if let Ok((options, explicit_tabs)) =
-                    replay_thread_settings(fragment, &active.options).to_log()
-                {
-                    shared.options = options;
-                    recovered_tabs = explicit_tabs;
-                }
-                shared
-            });
+            let (mut shared, recovery) = match self.replay(fragment, active) {
+                Some(shared) => (shared, None),
+                None => {
+                    let mut shared = active.clone();
+                    let explicit_tabs = self
+                        .replay_thread_settings(fragment, &mut shared)
+                        .to_log()
+                        .unwrap_or(false);
+                    (shared, Some(explicit_tabs))
+                },
+            };
             // A change to a tab or one of its dependencies needs the validated
             // client-specific targets above, even if a later layer wins.
             let touches_tabs = overlay_inputs_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
-            let overlays = if recovered_tabs {
-                OverlayDelivery::ClientTabsOnly
-            } else if touches_tabs || overlay_inputs_changed(active, &shared) {
-                OverlayDelivery::Client
-            } else {
-                OverlayDelivery::Shared
+            let tabs_changed = touches_tabs || overlay_inputs_changed(active, &shared);
+            let overlays = match recovery {
+                Some(explicit) if explicit || tabs_changed => OverlayDelivery::ClientTabsOnly,
+                None if tabs_changed => OverlayDelivery::Client,
+                _ => OverlayDelivery::Shared,
             };
             reconcile_overlay(&mut shared, resolved);
             return SaveScope::Mixed {
@@ -1072,49 +1071,70 @@ impl DiskSource {
         }
         SaveScope::Settings
     }
-}
 
-/// A departed client's web address or layout directory can invalidate another
-/// section of a validated save. Recover options independently and remember
-/// explicit tab edits, even when they repeat the disk list. The final client
-/// view already resolves the tabs against winning aliases and editor overrides.
-fn replay_thread_settings(fragment: &str, active: &Options) -> Result<(Options, bool)> {
-    use yinz_config::editor;
+    /// A departed client's web address or layout directory can invalidate another
+    /// section of a validated save. Recover options independently and replay the
+    /// plugin sections on the active aliases before reconciling later winners.
+    fn replay_thread_settings(&self, fragment: &str, shared: &mut Config) -> Result<bool> {
+        use yinz_config::editor;
 
-    let document = fragment.parse().context("reading saved thread settings")?;
-    let options = yinz_config::kdl::options::from_kdl(&document)
-        .map_err(|e| anyhow!("{e}"))
-        .context("parsing saved thread options")?;
-    let options = active.merge(options);
-    let explicit_tabs = document.get("overlay_tab_plugins").is_some();
-    let Some(edits) = document.get(editor::EDITS_BLOCK) else {
-        return Ok((options, explicit_tabs));
-    };
-    let mut patches = editor::patches_from_kdl(edits)
-        .map_err(|e| anyhow!("{e}"))
-        .context("reading saved thread edits")?;
-    let explicit_tabs = explicit_tabs
-        || patches.iter().any(|patch| {
-            !patch.reset
-                && patch
-                    .path
-                    .first()
-                    .is_some_and(|root| root == "overlay_tab_plugins")
+        let mut document = fragment.parse().context("reading saved thread settings")?;
+        let options = yinz_config::kdl::options::from_kdl(&document)
+            .map_err(|e| anyhow!("{e}"))
+            .context("parsing saved thread options")?;
+        shared.options = shared.options.merge(options);
+        let explicit_tabs = document.get("overlay_tab_plugins").is_some();
+        let mut patches = document
+            .get(editor::EDITS_BLOCK)
+            .map(editor::patches_from_kdl)
+            .transpose()
+            .map_err(|e| anyhow!("{e}"))
+            .context("reading saved thread edits")?
+            .unwrap_or_default();
+        let explicit_tabs = explicit_tabs
+            || patches.iter().any(|patch| {
+                !patch.reset
+                    && patch
+                        .path
+                        .first()
+                        .is_some_and(|root| root == "overlay_tab_plugins")
+            });
+        // Keep the original order of sets, removals and resets. The winning tab
+        // list may be empty, but a saved alias still controls launches by name.
+        let plugin_section = |name: &str| matches!(name, "plugins" | "overlay_tab_plugins");
+        document.nodes_mut().retain(|node| {
+            plugin_section(node.name().value()) || node.name().value() == editor::EDITS_BLOCK
         });
-    let catalog = editor::catalog();
-    patches.retain(|patch| {
-        catalog
-            .iter()
-            .any(|setting| patch.path == [setting.name.as_str()])
-    });
-    let base = Config {
-        options,
-        ..Config::default()
-    };
-    editor::apply(&base, &patches)
-        .map(|config| (config.options, explicit_tabs))
-        .map_err(|e| anyhow!("{e}"))
-        .context("applying saved option edits")
+        if let Some(edits) = document.get_mut(editor::EDITS_BLOCK) {
+            edits.ensure_children().nodes_mut().retain(|edit| {
+                edit.entries()
+                    .first()
+                    .and_then(|entry| entry.value().as_string())
+                    .is_some_and(plugin_section)
+            });
+        }
+        if let Some(applied) = self.replay(&document.to_string(), shared) {
+            shared.plugins = applied.plugins;
+            shared.overlay_tab_plugins = applied.overlay_tab_plugins;
+        }
+        let catalog = editor::catalog();
+        patches.retain(|patch| {
+            catalog
+                .iter()
+                .any(|setting| patch.path == [setting.name.as_str()])
+        });
+        if !patches.is_empty() {
+            let base = Config {
+                options: shared.options.clone(),
+                ..Config::default()
+            };
+            shared.options = editor::apply(&base, &patches)
+                .map_err(|e| anyhow!("{e}"))
+                .context("applying saved option edits")?
+                .options;
+        }
+        Ok(explicit_tabs)
+    }
 }
 
 fn overlay_inputs_changed(before: &Config, after: &Config) -> bool {

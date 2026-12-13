@@ -2223,19 +2223,39 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         let empty = "overlay_tab_plugins {}";
         let named = r#"overlay_tab_plugins { custom label="Saved"; }"#;
         let edit = r#"configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom label="Saved"; }; }; }"#;
+        let saved = r#"plugins { custom location="file:/saved.scm" { cwd "/work"; }; }"#;
+        let shadowed = format!("{saved}\n{named}");
+        let alias_edit = format!(
+            r#"{named}
+configuration_edits {{
+    set "plugins" "custom" {{ custom location="file:/saved.scm" {{ cwd "/work"; }}; }}
+    set "plugins" "unrelated" {{ unrelated location="file:/temporary.scm"; }}
+    reset "plugins" "unrelated"
+}}"#
+        );
+        let later_alias = format!(
+            r#"{empty}
+plugins {{ custom location="file:/winner.scm"; }}"#
+        );
         for all in [false, true] {
-            for (disk, requested) in [(empty, empty), (named, named), (named, edit)] {
+            for (disk, requested, later) in [
+                (empty, empty, ""),
+                (named, named, ""),
+                (named, edit, ""),
+                // The winning list no longer needs custom. Its explicit edit
+                // must still reach fresh launches by name.
+                (empty, &shadowed, empty),
+                (empty, &shadowed, &later_alias),
+                (empty, &alias_edit, empty),
+            ] {
                 let peer = ClientId::new(2);
                 let f = Fixture::new(&[CLIENT, peer]);
                 // The managed document must resolve the named tab on its own.
-                Config::write_managed_fragment(
-                    &f.dir.path().join("config.d"),
-                    &format!(
-                        r#"plugins {{ custom location="file:/saved.scm" {{ cwd "/work"; }}; }}
-{disk}"#
-                    ),
-                )
-                .unwrap();
+                let layers = f.dir.path().join("config.d");
+                Config::write_managed_fragment(&layers, &format!("{saved}\n{disk}")).unwrap();
+                if !later.is_empty() {
+                    std::fs::write(layers.join("zz.kdl"), later).unwrap();
+                }
                 let seed = f.seed(&format!("{A}\n{web}\nmirror_session true"));
                 let expected = seed.resolved.resolved_overlay_tab_plugins().unwrap();
                 f.apply(CLIENT, group, false, false).unwrap();
@@ -2251,6 +2271,13 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     false,
                 )
                 .unwrap();
+                let mut aliases = f.client_config(peer).plugins;
+                if requested != empty {
+                    aliases.aliases.insert(
+                        "custom".into(),
+                        seed.resolved.plugins.aliases["custom"].clone(),
+                    );
+                }
                 f.state.write().unwrap().remove_client(peer);
                 let fragment = format!("{B}\n{web}\n{requested}");
                 f.with(|s| {
@@ -2276,6 +2303,18 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                 assert!(f.screen.is_empty());
                 assert!(!config.session_is_mirrored);
                 assert!(config.plugin_aliases.aliases.contains_key("unrelated"));
+                assert_eq!(config.plugin_aliases, aliases);
+                assert!(matches!(f.messages().as_slice(), [
+                    PluginInstruction::ReplacePluginRunners(table),
+                    PluginInstruction::Reconfigure {
+                        client_id: CLIENT,
+                        plugin_aliases,
+                        was_written_to_disk: true,
+                        ..
+                    },
+                    PluginInstruction::ReconcileBackgroundPlugins { .. },
+                    PluginInstruction::DetectPluginConfigChanges(detected),
+                ] if table["demo"].program == "B" && plugin_aliases == &aliases && detected == &aliases));
                 let check = || {
                     let live = f.client_config(CLIENT);
                     assert_eq!(live.plugin_runners["demo"].program, "B");
@@ -2283,6 +2322,8 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     assert_eq!(config.overlay_tab_plugins, expected);
                     f.with(|s| {
                         let state = &s.session_configuration;
+                        assert_eq!(state.thread_config.plugins, aliases);
+                        assert_eq!(live.plugins, state.saved_config.plugins);
                         assert_eq!(
                             state.saved_config.resolved_overlay_tab_plugins().unwrap(),
                             expected
