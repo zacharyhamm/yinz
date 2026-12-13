@@ -62,38 +62,141 @@ fn sdk_initialize_is_pure() {
         assert!(Harness::start(Loud, i).is_err())
     }
 }
-#[test]
-fn sdk_scripts_are_strict() {
-    for kind in ["missing", "mismatch", "exact"] {
-        let mut t = Harness::start(Loud, init()).unwrap();
-        assert!(t
-            .expect(PluginCommand::GetPluginIds, TypedReply::Unit(()))
-            .is_err());
-        if kind != "missing" {
-            t.expect(
-                PluginCommand::Write(if kind == "exact" { vec![] } else { vec![1] }),
-                TypedReply::Unit(()),
-            )
-            .unwrap();
-            assert!(t.verify().is_err());
-            assert!(t.verify_script().is_err());
+
+struct Writes;
+impl Plugin for Writes {
+    fn update(&mut self, _: Event, h: &mut Host<'_>) -> bool {
+        for byte in [255, 1] {
+            let _ = h.command(PluginCommand::Write(vec![byte]));
         }
-        let f = t.update(actor(1), Event::InputReceived);
-        if kind == "exact" {
-            assert_eq!(f.unwrap().value, Ok(Value::Unit));
-            t.verify().unwrap();
-        } else {
-            let expected = if kind == "missing" {
-                "unscripted command"
-            } else {
-                "scripted command mismatch"
-            };
-            assert!(f.unwrap_err().to_string().contains(expected));
-            assert!(t.verify().is_err());
-            assert!(t.verify_script().is_err());
-            assert_eq!(t.terminals().len(), 1);
+        false
+    }
+}
+
+fn assert_wire(error: Error, expected: &str) {
+    let Error::Wire(message) = error else {
+        panic!("expected wire failure, got {error:?}");
+    };
+    assert_eq!(message, expected);
+}
+
+#[test]
+fn sdk_scripts_are_strict() -> Result<(), Error> {
+    let mut t = Harness::start(Loud, init())?;
+    assert!(t
+        .expect(PluginCommand::GetPluginIds, TypedReply::Unit(()))
+        .is_err());
+    t.expect(PluginCommand::Write(vec![]), TypedReply::Unit(()))?;
+    assert!(t.verify().is_err());
+    assert!(t.verify_script().is_err());
+    assert_eq!(
+        t.update(actor(1), Event::InputReceived)?.value,
+        Ok(Value::Unit)
+    );
+    t.verify()?;
+
+    let mut t = Harness::start(Writes, parent())?;
+    for byte in [255, 1] {
+        t.expect(PluginCommand::Write(vec![byte]), TypedReply::Unit(()))?;
+    }
+    assert_eq!(
+        t.update(actor(1), Event::InputReceived)?.value,
+        Ok(Value::Unit)
+    );
+    t.verify()?;
+    t.verify_script()?;
+    Ok(())
+}
+
+#[test]
+fn sdk_script_replays_second_command_failure() -> Result<(), Error> {
+    let cases = [
+        (
+            Some(json!({"Write":[7]})),
+            "scripted command mismatch at command #2, expected Write, actual Write, arguments differ",
+        ),
+        (
+            Some(json!({"Subscribe":[]})),
+            "scripted command mismatch at command #2, expected Subscribe, actual Write",
+        ),
+        (
+            Some(json!({"private-key":"secret"})),
+            "scripted command mismatch at command #2, expected unknown raw command, actual Write",
+        ),
+        (None, "unscripted command #2, actual Write, no expectation"),
+    ];
+    for (second, diagnostic) in cases {
+        let mut t = Harness::start(Writes, parent())?;
+        t.expect(PluginCommand::Write(vec![255]), TypedReply::Unit(()))?;
+        if let Some(command) = second {
+            t.expect_raw(command, Ok(Json::Null));
+            // The mismatch must take precedence over an unused reply.
+            t.expect(PluginCommand::Write(vec![1]), TypedReply::Unit(()))?;
+        }
+        assert_wire(
+            t.update(actor(1), Event::InputReceived).unwrap_err(),
+            diagnostic,
+        );
+        for _ in 0..2 {
+            assert_wire(t.verify().unwrap_err(), diagnostic);
+            assert_wire(t.verify_script().unwrap_err(), diagnostic);
+            assert_eq!(t.commands().len(), 2);
+            assert_eq!(
+                t.commands()[0].decoded,
+                Some(PluginCommand::Write(vec![255]))
+            );
+            assert_eq!(t.commands()[1].decoded, Some(PluginCommand::Write(vec![1])));
+            assert_eq!(t.terminals(), [Finished::success(2, Value::Unit)]);
+            assert_wire(
+                t.update(actor(1), Event::InputReceived).unwrap_err(),
+                diagnostic,
+            );
+            assert_wire(t.call(Some(actor(1)), load(false)).unwrap_err(), diagnostic);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn sdk_script_counts_calls_across_turns() -> Result<(), Error> {
+    let mut t = Harness::start(Writes, parent())?;
+    for byte in [255, 1, 255, 7] {
+        t.expect(PluginCommand::Write(vec![byte]), TypedReply::Unit(()))?;
+    }
+    t.update(actor(1), Event::InputReceived)?;
+    let diagnostic =
+        "scripted command mismatch at command #4, expected Write, actual Write, arguments differ";
+    assert_wire(
+        t.update(actor(1), Event::InputReceived).unwrap_err(),
+        diagnostic,
+    );
+    assert_wire(t.verify().unwrap_err(), diagnostic);
+    assert_eq!(t.commands().len(), 4);
+    assert_eq!(t.terminals().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn sdk_verify_prioritizes_earlier_rejection_over_script_failure() -> Result<(), Error> {
+    let mut t = Harness::start(Writes, parent())?;
+    let failed = t.call(None, Operation::UnloadStatus)?;
+    assert_eq!(failed.value.unwrap_err(), "premature cleanup operation");
+    let earlier = t.verify().unwrap_err().to_string();
+    assert!(earlier.contains(&format!("exchange {} failed", failed.exchange_id)));
+    t.verify_script()?;
+    t.expect(
+        PluginCommand::Subscribe(Default::default()),
+        TypedReply::Unit(()),
+    )?;
+    let diagnostic = "scripted command mismatch at command #1, expected Subscribe, actual Write";
+    assert_wire(
+        t.update(actor(1), Event::InputReceived).unwrap_err(),
+        diagnostic,
+    );
+    assert_wire(t.verify_script().unwrap_err(), diagnostic);
+    assert_eq!(t.verify().unwrap_err().to_string(), earlier);
+    assert_eq!(t.commands().len(), 1);
+    Ok(())
 }
 
 #[test]
@@ -156,12 +259,53 @@ impl Plugin for Emit {
     }
 }
 
-fn assert_mismatch(mut t: Harness<impl Plugin>) {
-    let error = t.update(actor(1), Event::InputReceived).unwrap_err();
-    assert!(matches!(error, Error::Wire(s) if s.contains("scripted command mismatch")));
-    assert!(t.verify().is_err());
+fn assert_mismatch(mut t: Harness<impl Plugin>, detail: &str) {
+    let diagnostic = format!("scripted command mismatch at command #1, {detail}");
+    assert_wire(
+        t.update(actor(1), Event::InputReceived).unwrap_err(),
+        &diagnostic,
+    );
+    assert_wire(t.verify().unwrap_err(), &diagnostic);
     assert_eq!(t.commands().len(), 1);
     assert_eq!(t.terminals().len(), 1);
+}
+
+#[test]
+fn sdk_raw_script_diagnostics_never_include_payloads() -> Result<(), Error> {
+    let secret = "private-data".repeat(4096);
+    let unknown = json!({(secret.clone()):secret});
+    let malformed = json!({"Write":secret});
+    let write = json!({"Write":[42]});
+    for raw in [unknown, malformed, json!(secret)] {
+        let mut t = Harness::start(Emit(raw.clone()), parent())?;
+        t.expect_raw(raw.clone(), Ok(Json::Null));
+        t.update(actor(1), Event::InputReceived)?;
+        t.verify()?;
+
+        let mut t = Harness::start(Emit(write.clone()), parent())?;
+        t.expect_raw(raw.clone(), Err(secret.clone()));
+        assert_mismatch(t, "expected unknown raw command, actual Write");
+
+        let mut t = Harness::start(Emit(raw.clone()), parent())?;
+        t.expect_raw(write.clone(), Ok(Json::Null));
+        assert_mismatch(t, "expected Write, actual unknown raw command");
+
+        let mut t = Harness::start(Emit(raw.clone()), parent())?;
+        t.expect_raw(Json::Null, Ok(Json::Null));
+        assert_mismatch(
+            t,
+            "expected unknown raw command, actual unknown raw command",
+        );
+
+        let mut t = Harness::start(Emit(raw), parent())?;
+        let diagnostic = "unscripted command #1, actual unknown raw command, no expectation";
+        assert_wire(
+            t.update(actor(1), Event::InputReceived).unwrap_err(),
+            diagnostic,
+        );
+        assert_wire(t.verify_script().unwrap_err(), diagnostic);
+    }
+    Ok(())
 }
 
 #[test]
@@ -191,7 +335,7 @@ fn sdk_typed_subscriptions_require_the_scripted_operation() {
     let events = [TabUpdate, InputReceived].into();
     t.expect(PluginCommand::Unsubscribe(events), TypedReply::Unit(()))
         .unwrap();
-    assert_mismatch(t);
+    assert_mismatch(t, "expected Unsubscribe, actual Subscribe");
 }
 
 #[test]
@@ -218,11 +362,17 @@ fn sdk_typed_subscriptions_match_event_sets() {
         let different = json!({(tag): ["PaneUpdate", "InputReceived"]});
         let mut t = Harness::start(Emit(different), parent()).unwrap();
         t.expect(expected, TypedReply::Unit(())).unwrap();
-        assert_mismatch(t);
+        assert_mismatch(
+            t,
+            &format!("expected {tag}, actual {tag}, arguments differ"),
+        );
 
         let mut t = Harness::start(Emit(reversed), parent()).unwrap();
         t.expect_raw(first, Ok(Json::Null));
-        assert_mismatch(t);
+        assert_mismatch(
+            t,
+            &format!("expected {tag}, actual {tag}, arguments differ"),
+        );
     }
 }
 
@@ -232,5 +382,5 @@ fn sdk_typed_write_preserves_byte_order() {
     let mut t = Harness::start(Emit(reversed), parent()).unwrap();
     t.expect(PluginCommand::Write(vec![1, 2]), TypedReply::Unit(()))
         .unwrap();
-    assert_mismatch(t);
+    assert_mismatch(t, "expected Write, actual Write, arguments differ");
 }

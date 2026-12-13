@@ -100,8 +100,27 @@ impl ExpectedCommand {
             Self::Subscription(command) => actual.decoded.as_ref() == Some(command.as_ref()),
         }
     }
+
+    fn into_kind(self) -> Option<CommandType> {
+        match self {
+            Self::Exact(json) => protocol::decode_command(json)
+                .ok()
+                .as_ref()
+                .map(CommandType::from),
+            Self::Subscription(command) => Some(CommandType::from(command.as_ref())),
+        }
+    }
 }
 
+// Raw tags and decoder errors can contain arbitrary plugin data.
+fn kind_name(kind: Option<CommandType>) -> String {
+    kind.map_or_else(|| "unknown raw command".into(), |kind| kind.to_string())
+}
+
+/// Drive a plugin against a strict command script. Script errors number calls
+/// from one across all turns in [Self::commands]. A mismatch or missing
+/// expectation ends the exchange. Later turns and [Self::verify_script] report
+/// the same error. [Self::verify] gives earlier failed hook results priority.
 pub struct Harness<P> {
     pub(crate) driver: Driver<P, Memory>,
 }
@@ -171,9 +190,7 @@ impl<P: Plugin> Harness<P> {
     /// [Finished::value] results, including caught hook panics.
     pub fn verify_script(&self) -> Result<(), Error> {
         let io = &self.driver.wire.io;
-        if io.failed {
-            return Err(Error::wire("failed harness turn"));
-        }
+        io.check_turn()?;
         if !io.script.is_empty() {
             return Err(Error::local(format!(
                 "{} unused scripted replies",
@@ -207,9 +224,7 @@ impl<P: Plugin> Harness<P> {
         group: Group,
     ) -> Result<Finished, Error> {
         let wire = &mut self.driver.wire;
-        if wire.io.failed {
-            return Err(Error::wire("failed harness turn"));
-        }
+        wire.io.check_turn()?;
         let call = Call {
             exchange_id: wire.session.next_id().map_err(Error::wire)?,
             generation: self.driver.init.plugin.generation,
@@ -219,16 +234,21 @@ impl<P: Plugin> Harness<P> {
             operation,
         };
         wire.io.queue(HostMessage::Call(call))?;
-        wire.io.failed = true;
+        wire.io.failure = Some(TurnFailure::Incomplete);
         if !self.driver.step()? {
             return Err(Error::wire("missing call"));
         }
-        self.driver.wire.io.failed = false;
+        self.driver.wire.io.failure = None;
         self.terminals()
             .last()
             .cloned()
             .ok_or_else(|| Error::wire("missing terminal"))
     }
+}
+
+enum TurnFailure {
+    Incomplete,
+    Script(String),
 }
 
 pub(crate) struct Memory {
@@ -238,7 +258,7 @@ pub(crate) struct Memory {
     script: VecDeque<(ExpectedCommand, Result<Json, String>)>,
     commands: Vec<Recorded>,
     terminals: Vec<Finished>,
-    failed: bool,
+    failure: Option<TurnFailure>,
 }
 impl Memory {
     fn new(init: Initialize) -> Result<Self, Error> {
@@ -249,11 +269,48 @@ impl Memory {
             script: VecDeque::new(),
             commands: vec![],
             terminals: vec![],
-            failed: false,
+            failure: None,
         };
         io.queue(HostMessage::Hello(v1::Hello::new(false)))?;
         Ok(io)
     }
+    fn check_turn(&self) -> Result<(), Error> {
+        match &self.failure {
+            None => Ok(()),
+            Some(TurnFailure::Incomplete) => Err(Error::wire("failed harness turn")),
+            Some(TurnFailure::Script(message)) => Err(Error::Wire(message.clone())),
+        }
+    }
+
+    fn script_error(&mut self, expected: Option<ExpectedCommand>) -> io::Error {
+        let ordinal = self.commands.len();
+        let actual = self
+            .commands
+            .last()
+            .and_then(|r| r.decoded.as_ref())
+            .map(CommandType::from);
+        let message = if let Some(expected) = expected {
+            let expected = expected.into_kind();
+            let detail = if expected.is_some() && expected == actual {
+                ", arguments differ"
+            } else {
+                ""
+            };
+            format!(
+                "scripted command mismatch at command #{ordinal}, expected {}, actual {}{detail}",
+                kind_name(expected),
+                kind_name(actual)
+            )
+        } else {
+            format!(
+                "unscripted command #{ordinal}, actual {}, no expectation",
+                kind_name(actual)
+            )
+        };
+        self.failure = Some(TurnFailure::Script(message.clone()));
+        io::Error::other(message)
+    }
+
     fn queue(&mut self, message: HostMessage) -> Result<(), Error> {
         self.input
             .extend(CODEC.encode_json(&message).map_err(Error::local)?);
@@ -302,12 +359,11 @@ impl Write for Memory {
                     call,
                     decoded,
                 });
-                let (expected, reply) = self
-                    .script
-                    .pop_front()
-                    .ok_or_else(|| io::Error::other("unscripted command"))?;
+                let Some((expected, reply)) = self.script.pop_front() else {
+                    return Err(self.script_error(None));
+                };
                 if !self.commands.last().is_some_and(|r| expected.matches(r)) {
-                    return Err(io::Error::other("scripted command mismatch"));
+                    return Err(self.script_error(Some(expected)));
                 }
                 let next_id = exchange_id
                     .checked_add(1)
