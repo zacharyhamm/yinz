@@ -1461,11 +1461,12 @@ terminal {{ initial_columns {columns}; }}"#
 #[test]
 fn plugin_runners_watcher_layers() {
     let dir = tempfile::tempdir().unwrap();
-    let main = dir.path().join("config.kdl");
-    let overlay = dir.path().join("config.d");
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("config.kdl");
+    let overlay = root.join("config.d");
     std::fs::create_dir(&overlay).unwrap();
     let dirs = ConfigWatchDirs::Session {
-        config_dir: Some(dir.path().into()),
+        config_dir: Some(root),
         search: ConfigSearch::empty(),
     };
     assert!(dirs.observe(Some(&main)).is_err());
@@ -1481,36 +1482,63 @@ fn plugin_runners_watcher_layers() {
     )
     .unwrap();
     let watcher = Watching::start_seeded(main.clone(), dirs.clone(), Some(Some(seed)), |_| {});
-    let expect = |name: Option<&str>| {
+    let expect = |name: &str| {
         watcher.changes.wait_until("runner table", WAIT, |changes| {
             let view = changes.last()?;
-            (view.requires_live_reload
-                && view
-                    .config
-                    .plugin_runners
-                    .get("demo")
-                    .map(|d| d.program.as_str())
-                    == name)
-                .then_some(())
+            (view.requires_live_reload && view.config.plugin_runners.get("demo")?.program == name)
+                .then_some(changes.len())
         })
     };
-    expect(Some("B"));
+    expect("B");
     assert_eq!(
         watcher.changes.lock()[0].config.plugin_runners["demo"].program,
         "B"
     );
     std::fs::remove_file(later).unwrap();
-    expect(Some("lower"));
+    expect("lower");
     std::fs::remove_file(overlay.join("a.kdl")).unwrap();
-    expect(Some("A"));
+    let after_a = expect("A");
+
+    let logs = captured_config_logs();
+    let log_start = logs.lock().len();
     std::fs::write(&main, "plugin_runners {").unwrap();
-    assert!(dirs.observe(Some(&main)).is_err());
-    assert_eq!(
-        watcher.changes.lock().last().unwrap().config.plugin_runners["demo"].program,
-        "A"
+    let error = dirs
+        .observe(Some(&main))
+        .expect_err("incomplete plugin_runners block");
+    assert!(matches!(error, ConfigError::KdlError(_)), "{error:?}");
+    let diagnostic = error.diagnostic_message_for_file(&main);
+    assert!(
+        diagnostic.starts_with(&format!("{}:", main.display())),
+        "{diagnostic}"
     );
+    let expected = format!("Failed to reload config from {diagnostic}");
+    // Keep the invalid file in place until the watcher rejects its settled read.
+    logs.wait_until(
+        "watcher rejection of incomplete plugin_runners",
+        WAIT,
+        |logs| logs[log_start..].contains(&expected).then_some(()),
+    );
+
+    let before_correction = {
+        let changes = watcher.changes.lock();
+        let runners = &changes[after_a - 1].config.plugin_runners;
+        for (index, change) in changes.iter().enumerate().skip(after_a) {
+            assert_eq!(
+                &change.config.plugin_runners, runners,
+                "invalid main changed runners at publication {index}"
+            );
+        }
+        changes.len()
+    };
     std::fs::write(&main, "plugin_runners {}").unwrap();
-    expect(None);
+    watcher.changes.wait_until(
+        "live empty runner table after correction",
+        WAIT,
+        |changes| {
+            let view = changes[before_correction..].last()?;
+            (view.requires_live_reload && view.config.plugin_runners.is_empty()).then_some(())
+        },
+    );
     drop(watcher);
     let recovered = Watching::start_seeded(main, dirs, Some(None), |_| {});
     recovered
