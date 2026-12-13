@@ -867,12 +867,13 @@ impl SessionConfiguration {
     }
 }
 
-/// Owned paths so a save can reread the winning layers without borrowing the session.
+/// Owned paths and comparison state for checking a save outside the session lock.
 struct DiskSource {
     dirs: ConfigWatchDirs,
     main: Option<PathBuf>,
     runner_main: Option<MainConfigRevision>,
-    confirmed: PluginRunners,
+    previous: Option<Config>,
+    runner_only_baseline: PluginRunners,
 }
 
 impl DiskSource {
@@ -883,7 +884,9 @@ impl DiskSource {
             .observe_after_save(
                 self.main.as_deref(),
                 self.runner_main.as_ref(),
-                &self.confirmed,
+                self.previous
+                    .as_ref()
+                    .map_or(&self.runner_only_baseline, |view| &view.plugin_runners),
             )
             .map_err(|e| anyhow!("{}", e.diagnostic_message()))
             .context("checking saved configuration")
@@ -903,6 +906,23 @@ impl DiskSource {
                 .context("checking mixed save against resolved settings")
                 .to_log()
                 .is_ok_and(|applied| SessionConfiguration::same_disk_settings(&applied, resolved))
+    }
+
+    fn mixed_scope(&self, fragment: &str, candidate: &Config, resolved: &Config) -> SaveScope {
+        if !self.settings_match(fragment, candidate, resolved) {
+            return SaveScope::Mixed { shadowed: true };
+        }
+        // An in-place rewrite may temporarily omit unrelated settings. Compare
+        // the fragment with the last accounted view too, since the candidate
+        // can include unrelated client overrides.
+        if let Some(old) = &self.previous
+            && old.plugin_runners != resolved.plugin_runners
+            && !SessionConfiguration::same_disk_settings(old, resolved)
+            && self.settings_match(fragment, candidate, old)
+        {
+            return SaveScope::MixedWithPriorSettings;
+        }
+        SaveScope::Mixed { shadowed: false }
     }
 }
 
@@ -956,7 +976,8 @@ impl SessionMetaData {
             dirs,
             main: self.config_file_path.clone(),
             runner_main: state.runner_main.clone(),
-            confirmed: state.confirmed_disk_runners().cloned().unwrap_or_default(),
+            previous: state.disk_view.clone(),
+            runner_only_baseline: state.runner_only_baseline.clone().unwrap_or_default(),
         }
     }
 
@@ -1243,8 +1264,8 @@ fn reconfigure_target(
         // Parsing actions can read layouts. Keep this check outside the session lock too.
         let scope = match &written {
             _ if only => SaveScope::Runners,
-            Ok((_, Some(view))) if !definitions.is_empty() => SaveScope::Mixed {
-                shadowed: !disk.settings_match(&config, &save.candidate, &view.resolved),
+            Ok((_, Some(view))) if !definitions.is_empty() => {
+                disk.mixed_scope(&config, &save.candidate, &view.resolved)
             },
             _ => SaveScope::Settings,
         };
@@ -1753,6 +1774,7 @@ enum SaveScope {
     Runners,
     Settings,
     Mixed { shadowed: bool },
+    MixedWithPriorSettings,
 }
 
 fn update_new_saved_config(
@@ -1837,7 +1859,11 @@ fn update_new_saved_config(
         }
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
-        if !only {
+        if matches!(scope, SaveScope::MixedWithPriorSettings) {
+            // Reconciliation advanced only the runners in disk_view. A different
+            // settled shell or other settings will still require a full reload.
+            runner_echo = true;
+        } else if !only {
             // The candidate may include client overrides. A disk remainder
             // already accounted for still permits a runner-only reload. An
             // independent edit absent from both views needs full delivery.

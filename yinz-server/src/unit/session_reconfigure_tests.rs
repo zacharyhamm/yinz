@@ -1958,14 +1958,55 @@ mod rebind_saves {
 
     #[test]
     fn plugin_runners_mixed_save_matching_echo() {
+        check_mixed_save_echo(None, false);
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_during_main_rewrite() {
+        check_mixed_save_echo(Some("/bin/sh"), false);
+        check_mixed_save_echo(Some("/bin/sh"), true);
+        check_mixed_save_echo(Some("/bin/zsh"), false);
+    }
+
+    fn check_mixed_save_echo(rewritten_shell: Option<&str>, client_override: bool) {
         use PluginInstruction::*;
 
         let f = Fixture::new(&[CLIENT]);
-        let seed = f.seed(&format!("default_shell \"/bin/sh\"\nmouse_mode false\n{A}"));
-        f.apply(CLIENT, &format!("{B}\nmouse_mode false"), true, false)
+        let primary = |shell: &str| format!("default_shell \"{shell}\"\nmouse_mode false\n{A}");
+        let seed = f.seed(&primary("/bin/sh"));
+        if client_override {
+            f.apply(CLIENT, r#"default_shell "/bin/zsh""#, false, false)
+                .unwrap();
+            f.drain();
+        }
+        let mixed = format!("{B}\nmouse_mode false");
+        if let Some(shell) = rewritten_shell {
+            let main = f.dir.path().join("config.kdl");
+            reconfigure_target(
+                ConfigurationTarget {
+                    client_id: CLIENT,
+                    save_only: false,
+                },
+                mixed,
+                Some(|fragment: &str| {
+                    let written = write_managed_config_fragment(&f.session, fragment)?;
+                    assert!(written.is_ok());
+                    // Hold the main empty for the save's read, then restore it
+                    // before the watcher settles the managed write.
+                    std::fs::File::create(&main).unwrap();
+                    Ok(written)
+                }),
+                &f.session,
+            )
+            .unwrap()
             .unwrap();
+            std::fs::write(&main, primary(shell)).unwrap();
+        } else {
+            f.apply(CLIENT, &mixed, true, false).unwrap();
+        }
         assert!(matches!(f.messages().as_slice(),
-            [ReplacePluginRunners(table), ConfigWritten(CLIENT)] if table["demo"].program == "B"));
+            [ReplacePluginRunners(table), ConfigWritten(CLIENT)]
+            if table["demo"].program == "B" && table["sibling"].program == "S"));
         f.silent();
         f.apply(
             CLIENT,
@@ -1984,20 +2025,46 @@ plugin_runners { sibling "R"; }"#,
         f.drain();
 
         let written = f.dirs().observe(None).unwrap().resolved;
-        assert!(!seed.resolved.client_settings_changed(&written));
+        let independent_edit = rewritten_shell == Some("/bin/zsh");
+        assert_eq!(
+            seed.resolved.client_settings_changed(&written),
+            independent_edit
+        );
         let echo = f.observe_change(seed, |c| *c == written);
         assert!(echo.requires_live_reload);
-        for _ in 0..2 {
+        let expected = if independent_edit { &written } else { &live };
+        for first in [true, false] {
             assert_eq!(
                 handle_disk_change(&f.session, echo.clone()).unwrap(),
                 DiskConfigDelivery::Accepted
             );
-            assert_eq!(f.client_config(CLIENT), live);
+            let current = f.client_config(CLIENT);
+            assert_eq!(
+                current.options.default_shell,
+                expected.options.default_shell
+            );
+            assert_eq!(current.plugin_runners, expected.plugin_runners);
+            assert_eq!(&current, expected);
             f.with(|s| {
-                assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == Path::new("/bin/bash")));
+                assert!(
+                    matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd))
+                    if Some(&cmd.command) == expected.options.default_shell.as_ref())
+                );
                 assert_eq!(s.session_configuration.disk_view.as_ref(), Some(&written));
-                assert_eq!(s.session_configuration.enqueued_runners, live.plugin_runners);
+                assert_eq!(
+                    s.session_configuration.enqueued_runners,
+                    expected.plugin_runners
+                );
             });
+            if independent_edit && first {
+                assert!(matches!(f.messages().as_slice(), [
+                    ReplacePluginRunners(table),
+                    Reconfigure { default_shell: Some(TerminalAction::RunCommand(cmd)), .. },
+                    ReconcileBackgroundPlugins { .. }, DetectPluginConfigChanges(_)
+                ] if table == &written.plugin_runners && cmd.command == Path::new("/bin/zsh")));
+                assert_eq!(f.screen_reconfigures().len(), 1);
+                assert_eq!(f.pty.try_iter().count(), 1);
+            }
             f.silent();
         }
     }
