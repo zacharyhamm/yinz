@@ -1031,9 +1031,13 @@ impl DiskSource {
             // the active thread settings preserves omitted shared choices
             // even when the last client to set them needs no update.
             let active = save.staged.thread_config.as_ref();
-            let mut shared = self
-                .replay(fragment, active)
-                .unwrap_or_else(|| active.clone());
+            let mut shared = self.replay(fragment, active).unwrap_or_else(|| {
+                let mut shared = active.clone();
+                if let Ok(options) = replay_thread_options(fragment, &active.options).to_log() {
+                    shared.options = options;
+                }
+                shared
+            });
             // A change to a tab or one of its dependencies needs the validated
             // client-specific targets above, even if a later layer wins.
             let touches_tabs = overlay_inputs_changed(active, &shared);
@@ -1058,6 +1062,40 @@ impl DiskSource {
         }
         SaveScope::Settings
     }
+}
+
+/// A departed client's web address or layout directory can invalidate another
+/// section of a validated save. Apply explicit options independently in that
+/// case, including values that repeat the disk setting. The caller still
+/// reconciles higher-layer winners and applies live editor overrides.
+fn replay_thread_options(fragment: &str, active: &Options) -> Result<Options> {
+    use yinz_config::editor;
+
+    let document = fragment.parse().context("reading saved thread options")?;
+    let options = yinz_config::kdl::options::from_kdl(&document)
+        .map_err(|e| anyhow!("{e}"))
+        .context("parsing saved thread options")?;
+    let options = active.merge(options);
+    let Some(edits) = document.get(editor::EDITS_BLOCK) else {
+        return Ok(options);
+    };
+    let mut patches = editor::patches_from_kdl(edits)
+        .map_err(|e| anyhow!("{e}"))
+        .context("reading saved option edits")?;
+    let catalog = editor::catalog();
+    patches.retain(|patch| {
+        catalog
+            .iter()
+            .any(|setting| patch.path == [setting.name.as_str()])
+    });
+    let base = Config {
+        options,
+        ..Config::default()
+    };
+    editor::apply(&base, &patches)
+        .map(|config| config.options)
+        .map_err(|e| anyhow!("{e}"))
+        .context("applying saved option edits")
 }
 
 fn overlay_inputs_changed(before: &Config, after: &Config) -> bool {
@@ -2240,6 +2278,9 @@ fn update_new_saved_config(
             payload.plugin_runners = std::mem::take(&mut config.plugin_runners);
             payload.options.mouse_mode = config.options.mouse_mode;
             payload.options.default_mode = config.options.default_mode;
+            // The screen forwards both flags in this client's ModeUpdate.
+            payload.options.simplified_ui = config.options.simplified_ui;
+            payload.ui.pane_frames.hide_session_name = config.ui.pane_frames.hide_session_name;
             payload.background_plugins = std::mem::take(&mut config.background_plugins);
             if client_overlays {
                 payload.plugins = std::mem::take(&mut config.plugins);

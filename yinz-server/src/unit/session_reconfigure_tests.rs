@@ -2048,7 +2048,13 @@ mod rebind_saves {
                     false,
                 )
                 .unwrap();
-                f.apply(changed, "mouse_mode true", false, false).unwrap();
+                f.apply(
+                    changed,
+                    "mouse_mode true\nsimplified_ui true\nui { pane_frames { hide_session_name true; }; }",
+                    false,
+                    false,
+                )
+                .unwrap();
                 f.drain();
                 f.apply(
                     active,
@@ -2080,6 +2086,7 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                 );
                 assert!(!shared.session_is_mirrored);
                 assert_eq!(shared.overlay_tab_plugins.len(), 2);
+                assert!(!shared.simplified_ui && !shared.hide_session_name);
                 f.with(|s| s.pending_mouse_updates.clear());
                 f.drain();
 
@@ -2094,6 +2101,8 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                         let live = f.client_config(id);
                         assert_eq!(live.plugin_runners["demo"].program, program);
                         assert_eq!(live.options.mouse_mode, Some(false));
+                        assert_eq!(live.options.simplified_ui.unwrap_or(false), id == changed);
+                        assert_eq!(live.ui.pane_frames.hide_session_name, id == changed);
                         let shell = if id == active { "/bin/bash" } else { "/bin/sh" };
                         assert_eq!(
                             live.options.default_shell.as_deref(),
@@ -2109,7 +2118,17 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                     .unwrap();
                 // Even a temporary switch to mirroring would move focus before
                 // the next instruction could restore the session's settings.
-                assert_eq!(next_screen(changed), shared);
+                let delivered = next_screen(changed);
+                assert!(delivered.simplified_ui);
+                assert!(delivered.hide_session_name);
+                assert_eq!(
+                    delivered,
+                    ScreenConfig {
+                        simplified_ui: true,
+                        hide_session_name: true,
+                        ..shared.clone()
+                    }
+                );
                 let keybinds = f.client_config(changed).keybinds;
                 assert!(matches!(f.messages().as_slice(), [
                     PluginInstruction::ReplacePluginRunners(table),
@@ -2152,9 +2171,121 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                 .unwrap();
                 let config = next_screen(active);
                 assert_eq!(config.default_shell.as_deref(), Some(Path::new("/bin/sh")));
+                assert!(!config.simplified_ui && !config.hide_session_name);
                 assert_eq!(config.overlay_tab_plugins, shared.overlay_tab_plugins);
                 assert!(!config.session_is_mirrored);
             }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_honors_explicit_shell_after_peer_disconnects() {
+        for all in [false, true] {
+            check_departed_peer_shell(all, false);
+            check_departed_peer_shell(all, true);
+        }
+    }
+
+    fn check_departed_peer_shell(all: bool, layout_conflict: bool) {
+        let peer = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, peer]);
+        let (conflict, edit) = if layout_conflict {
+            let layouts = f.dir.path().join("layouts");
+            std::fs::create_dir_all(&layouts).unwrap();
+            std::fs::write(layouts.join("dev.kdl"), "layout { pane; }").unwrap();
+            (
+                format!("layout_dir {:?}", f.dir.path().join("peer-layouts")),
+                r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#,
+            )
+        } else {
+            (
+                r#"web { address "192.0.2.1"; allow_non_loopback true; }"#.to_owned(),
+                "web { allow_non_loopback false; }",
+            )
+        };
+        let seed = f.seed(&format!(
+            "{A}\ndefault_shell \"/bin/sh\"\n{edit}\nmirror_session true"
+        ));
+        let settings = if layout_conflict {
+            format!(
+                r#"configuration_edits {{ set "default_shell" {{ default_shell "/bin/sh"; }}; }}
+{edit}"#
+            )
+        } else {
+            format!("default_shell \"/bin/sh\"\n{edit}")
+        };
+        f.apply(CLIENT, r#"default_shell "/bin/bash""#, false, false)
+            .unwrap();
+        f.apply(
+            peer,
+            &format!("default_shell \"/bin/bash\"\nmirror_session false\n{conflict}"),
+            false,
+            false,
+        )
+        .unwrap();
+        f.state.write().unwrap().remove_client(peer);
+        f.with(|s| {
+            s.session_configuration.remove_client(peer);
+            s.senders.session.retire_attachment(peer);
+            let active = &s.session_configuration.thread_config;
+            assert_eq!(
+                active.options.default_shell.as_deref(),
+                Some(Path::new("/bin/bash"))
+            );
+            assert!(f
+                .dirs()
+                .replay_saved_settings(None, active, &settings)
+                .is_err());
+        });
+        f.drain();
+
+        // The departed client's web address or layout directory conflicts
+        // with the edit. Its omitted mirroring choice must survive.
+        f.apply(CLIENT, &format!("{B}\n{settings}"), true, all)
+            .unwrap();
+        let shell = Path::new("/bin/sh");
+        let check = || {
+            let live = f.client_config(CLIENT);
+            assert_eq!(live.plugin_runners["demo"].program, "B");
+            assert_eq!(live.options.default_shell.as_deref(), Some(shell));
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.saved_config.options.default_shell.as_deref(), Some(shell));
+                assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == shell));
+                assert_eq!(state.thread_config.options.mirror_session, Some(false));
+            });
+        };
+        let ScreenInstruction::Reconfigure {
+            client_id, config, ..
+        } = f.screen.try_recv().unwrap().0
+        else {
+            panic!("expected the writer's screen reconfigure");
+        };
+        assert_eq!(client_id, CLIENT);
+        assert_eq!(config.default_shell.as_deref(), Some(shell));
+        assert!(!config.session_is_mirrored);
+        assert!(f.screen.is_empty());
+        assert!(matches!(f.messages().as_slice(), [
+            PluginInstruction::ReplacePluginRunners(table),
+            PluginInstruction::Reconfigure {
+                client_id: CLIENT,
+                default_shell: Some(TerminalAction::RunCommand(cmd)),
+                was_written_to_disk: true,
+                ..
+            },
+            PluginInstruction::ReconcileBackgroundPlugins { .. },
+            PluginInstruction::DetectPluginConfigChanges(_),
+        ] if table["demo"].program == "B" && cmd.command == shell));
+        check();
+        f.drain();
+        let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            check();
+            f.silent();
         }
     }
 
