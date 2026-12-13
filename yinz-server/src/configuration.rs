@@ -1232,6 +1232,17 @@ fn overlay_identity_changed(before: &Config, after: &Config) -> bool {
         })
 }
 
+fn plugin_launch_settings_changed(before: &Config, after: &Config) -> bool {
+    // Alias equality includes the target and configuration, but not the cwd.
+    before.plugins != after.plugins
+        || after
+            .plugins
+            .aliases
+            .iter()
+            .any(|(name, alias)| alias_cwd(before, name) != alias.initial_cwd.as_deref())
+        || before.resolved_overlay_tab_plugins() != after.resolved_overlay_tab_plugins()
+}
+
 /// Undo just the changes made by replaying a mixed fragment over its disk
 /// winners. Both the writer and the application theme have their own base.
 /// Runner names are reconciled separately, including pending runtime edits.
@@ -2434,21 +2445,17 @@ fn update_new_saved_config(
         mut overlays,
     } = scope
     {
-        // Plugin identity ignores cwd. If no client update will carry the
-        // winning launch directories, deliver them once through the writer.
-        if changes.is_empty()
-            && shared.plugins.aliases.iter().any(|(name, alias)| {
-                alias_cwd(&state.thread_config, name) != alias.initial_cwd.as_deref()
-            })
-        {
-            // No client settings changed. If we need the writer's tabs, only
-            // their dependencies should override the reconciled shared aliases.
+        // Even an unchanged writer can replace a departed peer's launch settings.
+        // Compose its validated tabs with only their dependencies before deciding
+        // whether the shared settings need a delivery.
+        let has_client_changes = !changes.is_empty();
+        if !has_client_changes {
             if matches!(overlays, OverlayDelivery::Client) {
                 overlays = OverlayDelivery::ClientTabsOnly;
             }
             changes.push((client, state.get_client_configuration(&client)).into());
         }
-        for change in &mut changes {
+        changes.retain_mut(|change| {
             let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases
             // intact, including private bindings and attachment fallbacks.
@@ -2463,7 +2470,8 @@ fn update_new_saved_config(
             payload.background_plugins = std::mem::take(&mut config.background_plugins);
             overlays.apply(&mut payload, config);
             *config = payload;
-        }
+            has_client_changes || plugin_launch_settings_changed(&state.thread_config, config)
+        });
     }
     let acknowledge = changes.is_empty() && previous != state.saved_config.plugin_runners;
     session

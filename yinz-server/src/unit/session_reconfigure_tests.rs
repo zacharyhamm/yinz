@@ -2756,7 +2756,13 @@ mouse_mode false
 {web}
 plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
         );
-        for all in [false, true] {
+        // At /winner the target changes without any change in launch directories.
+        for (all, peer_cwd) in [
+            (false, "/peer"),
+            (true, "/peer"),
+            (false, "/winner"),
+            (true, "/winner"),
+        ] {
             let peer = ClientId::new(2);
             let f = Fixture::new(&[CLIENT, peer]);
             let layers = f.dir.path().join("config.d");
@@ -2784,11 +2790,13 @@ overlay_tab_plugins { tool; }"#,
             assert_ne!(writer.plugins.aliases["unrelated"], disk);
             f.apply(
                 peer,
-                r#"plugins {
-    tool location="yinz:configuration" { cwd "/peer"; }
+                &format!(
+                    r#"plugins {{
+    tool location="yinz:configuration" {{ cwd "{peer_cwd}"; }}
     unrelated location="yinz:strider"
-}
-overlay_tab_plugins { tool; "yinz:strider"; }"#,
+}}
+overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
+                ),
                 false,
                 false,
             )
@@ -2799,7 +2807,7 @@ overlay_tab_plugins { tool; "yinz:strider"; }"#,
                 s.senders.session.retire_attachment(peer);
                 // Both the peer's list and the disk list would now open Strider twice.
                 let shared = &s.session_configuration.thread_config;
-                assert_eq!(alias_cwd(shared, "tool"), Some(Path::new("/peer")));
+                assert_eq!(alias_cwd(shared, "tool"), Some(Path::new(peer_cwd)));
                 let mut replay = f
                     .dirs()
                     .replay_saved_settings(None, shared, &fragment)
@@ -2834,6 +2842,83 @@ overlay_tab_plugins { tool; "yinz:strider"; }"#,
             f.drain();
             let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
             assert_eq!(echo.config.plugins.aliases["unrelated"], disk);
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_delivers_same_cwd_alias_after_tab_collision() {
+        let tool = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
+        let fragment = format!("{B}\nplugins {{ {tool} }}");
+        for all in [false, true] {
+            let peer = ClientId::new(2);
+            let f = Fixture::new(&[CLIENT, peer]);
+            let seed = f.seed(&format!(
+                r#"{A}
+plugins {{
+    {tool}
+    unrelated location="yinz:configuration" {{ cwd "/disk"; }}
+}}
+overlay_tab_plugins {{ tool; unrelated; }}"#
+            ));
+            let writer = f.client_config(CLIENT);
+            let tabs = writer.resolved_overlay_tab_plugins().unwrap();
+            f.apply(
+                peer,
+                r#"plugins {
+    tool location="yinz:configuration" { cwd "/winner"; }
+    unrelated location="yinz:strider"
+}"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.state.write().unwrap().remove_client(peer);
+            f.with(|s| {
+                s.session_configuration.remove_client(peer);
+                s.senders.session.retire_attachment(peer);
+                let shared = &s.session_configuration.thread_config;
+                assert_eq!(shared.overlay_tab_plugins, writer.overlay_tab_plugins);
+                assert_ne!(
+                    shared.plugins.aliases["tool"],
+                    writer.plugins.aliases["tool"]
+                );
+                // Replay collides at Strider without changing either directory.
+                let replay = f
+                    .dirs()
+                    .replay_saved_settings(None, shared, &fragment)
+                    .unwrap();
+                assert!(replay.resolved_overlay_tab_plugins().is_err());
+                for name in ["tool", "unrelated"] {
+                    assert_eq!(alias_cwd(&replay, name), alias_cwd(shared, name));
+                }
+            });
+            f.drain();
+
+            f.apply(CLIENT, &fragment, true, all).unwrap();
+            let screen = mixed_save_screen(&f, &writer.plugins);
+            assert_eq!(screen.overlay_tab_plugins, tabs);
+            let check = || {
+                let live = f.client_config(CLIENT);
+                assert_eq!(live.plugin_runners["demo"].program, "B");
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    for config in [&live, &state.saved_config, state.thread_config.as_ref()] {
+                        assert_eq!(config.plugins, writer.plugins);
+                        assert_eq!(config.resolved_overlay_tab_plugins().unwrap(), tabs);
+                    }
+                });
+            };
+            check();
+            f.drain();
+            let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
             for _ in 0..2 {
                 assert_eq!(
                     handle_disk_change(&f.session, echo.clone()).unwrap(),
