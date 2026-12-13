@@ -6588,3 +6588,20 @@ fn linux_opaque_controls_receipts() {
 fn linux_opaque_controls_inventory() {
     roster::directory::inventory_control();
 }
+
+#[cfg(target_os = "linux")]
+mod linux_opaque_controls_omissions {
+    macro_rules! partitions {
+        ($($name:ident),+) => {
+            const PARTS: &[&str] = &[$(stringify!($name)),+];
+            $(
+                #[test]
+                fn $name() {
+                    let part = PARTS.iter().position(|&p| p == stringify!($name)).unwrap();
+                    super::roster::directory::omissions(part, PARTS.len());
+                }
+            )+
+        };
+    }
+    partitions!(part_0, part_1, part_2, part_3, part_4, part_5, part_6, part_7);
+}

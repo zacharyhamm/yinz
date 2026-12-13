@@ -88,12 +88,16 @@ fn inert() -> Suite {
         ];
         if i == 3 {
             s.outside = vec![
-                s.nodes["fixture"].clone(),
-                s.nodes["slash"].clone(),
-                s.nodes["slash"].clone(),
+                (0, s.nodes["fixture"].clone()),
+                (1, s.nodes["slash"].clone()),
+                (2, s.nodes["slash"].clone()),
             ]
         } else {
-            s.listing = vec![".".into(), "..".into(), "team".into(), "base".into()]
+            s.listing = [".", "..", "team", "base"]
+                .into_iter()
+                .map(String::from)
+                .enumerate()
+                .collect()
         }
         if i >= 4 {
             let team = &s.nodes["team"];
@@ -144,16 +148,19 @@ fn inert() -> Suite {
 fn wire(s: Suite) -> String {
     encode(&Preflight::Directory(Box::new(s)), &[], &[]).unwrap()
 }
-fn reject(s: &Suite, reason: &str, edit: impl FnOnce(&mut Suite)) {
+fn deficit(s: &Suite, edit: impl FnOnce(&mut Suite)) -> String {
     let mut bad = s.clone();
     edit(&mut bad);
     let direct = verify(&bad, Origin::Inert).unwrap_err();
     let received = receive(INERT, true, wire(bad).as_bytes()).unwrap_err();
-    assert!(
-        format!("{direct:#}").contains(reason),
-        "{reason}: {direct:#}"
-    );
-    assert_eq!(format!("{direct:#}"), format!("{received:#}"));
+    let message = format!("{direct:#}");
+    assert_eq!(message, format!("{received:#}"));
+    message
+}
+
+fn reject(s: &Suite, reason: &str, edit: impl FnOnce(&mut Suite)) {
+    let message = deficit(s, edit);
+    assert!(message.contains(reason), "{reason}: {message}");
 }
 
 pub(super) fn run() {
@@ -212,39 +219,6 @@ pub(super) fn run() {
         reject(&suite, "provenance", |s| {
             s.rows[i].source = Provenance::Native
         });
-        for key in r.setup.nodes.keys() {
-            let mut setup = r.setup.clone();
-            setup.nodes.remove(key);
-            assert!(prerequisites(i, &setup, 64, true).is_err(), "{key}");
-        }
-        for j in 0..r.setup.forms.len() {
-            reject(&suite, &format!("provider form {j} "), |s| {
-                let _ = s.rows[i].setup.forms.remove(j);
-            });
-        }
-        for j in 0..r.setup.scoped.len() {
-            reject(&suite, &format!("scoped {j} "), |s| {
-                let _ = s.rows[i].setup.scoped.remove(j);
-            });
-        }
-        for j in 0..r.setup.access.len() {
-            reject(&suite, &format!("effective access {j} "), |s| {
-                s.rows[i].setup.access.remove(j);
-            });
-        }
-        let expected = expectations(i, &r.setup).unwrap();
-        let mut t = r.trace.clone();
-        for j in 0..t.events.len() {
-            let old = t.events.remove(j);
-            let err = check_trace(i, &expected, &t, &r.result).unwrap_err();
-            assert!(err.to_string().contains(&format!("operation {j} ")));
-            t.events.insert(j, old);
-        }
-        for j in 0..t.work.len() {
-            let old = t.work.remove(j);
-            assert!(check_trace(i, &expected, &t, &r.result).is_err());
-            t.work.insert(j, old);
-        }
         for edit in 0..6 {
             reject(&suite, "owner, peak or stream", |s| {
                 let t = &mut s.rows[i].trace;
@@ -258,17 +232,20 @@ pub(super) fn run() {
                 }
             });
         }
-        reject(&suite, "operation 0", |s| {
-            s.rows[i].trace.events.remove(0);
-        });
-        reject(&suite, "charge 0", |s| {
-            s.rows[i].trace.work.remove(0);
-        });
-        reject(&suite, "capacity", |s| {
-            s.rows[i].setup.capacity.pop();
-        });
     }
-    reject(&suite, "mixed invocations", |s| s.rows[1].setup.pid += 1);
+    reject(
+        &suite,
+        "N-dir-existing prerequisite: missing worktree",
+        |s| {
+            s.rows[1].setup.nodes.remove("worktree");
+            s.rows.swap(0, 1);
+        },
+    );
+    reject(&suite, "N-dir-missing charge 1 ", |s| {
+        s.rows[2].trace.work.remove(1);
+        s.rows[1].setup.gid += 1;
+    });
+    reject(&suite, "mixed invocations", |s| s.rows[1].setup.gid += 1);
     reject(
         &suite,
         "effective UID is 0, run as a non-root fixture owner",
@@ -285,9 +262,6 @@ pub(super) fn run() {
         r#"NAME_MAX is 7 bytes, "existing" requires 8 bytes"#,
         |s| s.rows[1].setup.name_max = 7,
     );
-    reject(&suite, "missing provider", |s| {
-        s.rows[0].setup.nodes.remove("provider");
-    });
     reject(&suite, "order, provenance", |s| {
         s.rows[0].status = Status::Incomplete
     });
@@ -325,4 +299,55 @@ pub(super) fn run() {
             }
         }
     });
+}
+
+// Every omission round-trips the full six-case report. Partition the sweep
+// across nextest processes to keep each test within the unit timeout.
+pub(super) fn omissions(part: usize, parts: usize) {
+    let suite = inert();
+    let mut slots = (0..parts).cycle();
+    let mut selected = || slots.next().unwrap() == part;
+    for (i, r) in suite.rows.iter().enumerate() {
+        let id = &r.id;
+        for key in r.setup.nodes.keys() {
+            if !selected() {
+                continue;
+            }
+            let message = deficit(&suite, |s| {
+                s.rows[i].setup.nodes.remove(key);
+            });
+            assert_eq!(message, format!("{id} prerequisite: missing {key}"));
+        }
+        for (fd, key) in [(0, "repo"), (1, "base"), (2, "team"), (3, "provider")] {
+            if !selected() {
+                continue;
+            }
+            let message = deficit(&suite, |s| {
+                s.rows[i].setup.before.remove(&fd);
+            });
+            assert_eq!(message, format!("{id} prerequisite: {key} fd {fd}"));
+        }
+        macro_rules! omit {
+            ($section:ident, $field:ident, $label:literal) => {
+                for j in 0..r.$section.$field.len() {
+                    if !selected() {
+                        continue;
+                    }
+                    let expected = format!("{id} {} {j} ", $label);
+                    let message = deficit(&suite, |s| {
+                        let _ = s.rows[i].$section.$field.remove(j);
+                    });
+                    assert!(message.starts_with(&expected), "{expected}: {message}");
+                }
+            };
+        }
+        omit!(setup, forms, "prerequisite: provider form");
+        omit!(setup, scoped, "prerequisite: scoped");
+        omit!(setup, access, "prerequisite: effective access");
+        omit!(setup, capacity, "prerequisite: capacity");
+        omit!(setup, listing, "prerequisite: listing");
+        omit!(setup, outside, "prerequisite: outside parent");
+        omit!(trace, events, "operation");
+        omit!(trace, work, "charge");
+    }
 }

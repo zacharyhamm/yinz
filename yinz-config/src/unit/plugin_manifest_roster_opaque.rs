@@ -162,8 +162,9 @@ struct Setup {
     gid: u32,
     filesystem: [i64; 3],
     nodes: BTreeMap<String, Node>,
-    listing: Vec<String>,
-    outside: Vec<Node>,
+    // Preserve slots even for variable readdir order and repeated root observations.
+    listing: Vec<(usize, String)>,
+    outside: Vec<(usize, Node)>,
     forms: Vec<(i32, String, Result<Node, i32>)>,
     scoped: Vec<(String, Result<Object, i32>)>,
     access: Vec<Access>,
@@ -206,7 +207,8 @@ fn filesystem(path: &Path) -> i64 {
         unsafe { libc::statfs(cstr(path.as_os_str().as_bytes()).as_ptr(), st.as_mut_ptr()) },
         0
     );
-    unsafe { st.assume_init() }.f_type
+    // libc exposes f_type as unsigned on musl.
+    unsafe { st.assume_init() }.f_type as _
 }
 fn operand(i: usize, n: i32) -> String {
     let leaf = CASES[i].1;
@@ -426,14 +428,14 @@ fn measure(i: usize, path: &Path) -> (Setup, Trace, OutcomeRecord, Slots) {
             let next = open_at(cursor.as_raw_fd(), c"..", SEARCH).unwrap();
             let m = node(next.as_raw_fd(), "", libc::AT_EMPTY_PATH).unwrap();
             let same = m.object == object(held(cursor.as_raw_fd()));
-            set.outside.push(m);
+            set.outside.push((set.outside.len(), m));
             if same {
                 break;
             }
             cursor = next.into();
         }
     } else {
-        set.listing = listing(&root);
+        set.listing = listing(&root).into_iter().enumerate().collect();
     }
     let restore = Restore(&directory);
     if i >= 4 {
@@ -893,7 +895,7 @@ impl ExpectedRun<'_> {
         self.s
             .nodes
             .values()
-            .chain(&self.s.outside)
+            .chain(self.s.outside.iter().map(|(_, node)| node))
             .find(|n| n.object == h.2)
             .unwrap()
     }
@@ -1177,7 +1179,7 @@ impl ExpectedRun<'_> {
         self.trace.transfers += 1;
         self.action(Adopt(reader));
         self.held(reader, Op::ForwardHeldStat, true);
-        for name in &self.s.listing {
+        for (_, name) in &self.s.listing {
             self.pay(Op::Read, 1);
             self.pay(Op::ScanEntry, 1);
             self.pay(Op::CopyEntry, 1);
@@ -1257,8 +1259,8 @@ impl ExpectedRun<'_> {
         record.endpoint = Some((d.2, CASES[self.i].1.into(), whole.ok()));
         if self.i == 3 {
             let mut h = d;
-            for (i, m) in self.s.outside.iter().enumerate() {
-                self.position(Recovery, i, false);
+            for (i, m) in &self.s.outside {
+                self.position(Recovery, *i, false);
                 self.pay(Op::ParentHeldStat, 1);
                 let next = self.up(h, m.object);
                 record.ascent.push((h.2, next.2));
@@ -1459,11 +1461,8 @@ fn prerequisites(i: usize, s: &Setup, cap: u64, restored: bool) -> Check<()> {
         .filter(|fd| !s.before.contains_key(fd))
         .take(REQUIRED_SLOTS)
         .collect();
-    ensure!(
-        free.len() == REQUIRED_SLOTS && s.capacity == free,
-        "capacity {:?}",
-        s.capacity
-    );
+    ensure!(free.len() == REQUIRED_SLOTS, "capacity {:?}", s.capacity);
+    compare("capacity", &free, &s.capacity)?;
     let expected: Vec<_> = forms(i, s)
         .into_iter()
         .map(|(fd, path, key)| (fd, path, s.nodes.get(key).cloned().ok_or(libc::ENOENT)))
@@ -1481,29 +1480,45 @@ fn prerequisites(i: usize, s: &Setup, cap: u64, restored: bool) -> Check<()> {
     )?;
     if i == 3 {
         let mut child = obj("team");
-        ensure!(
-            s.listing.is_empty()
-                && s.outside.first() == s.nodes.get("fixture")
-                && s.outside.last() == s.nodes.get("slash"),
-            "outside route"
-        );
-        for (index, n) in s.outside.iter().enumerate() {
+        let mut self_parent = None;
+        ensure!(s.listing.is_empty(), "unexpected listing");
+        for (index, (slot, n)) in s.outside.iter().enumerate() {
+            ensure!(*slot == index, "outside parent {index} got slot {slot}");
             ensure!(
                 n.object.0 == DIR
                     && n.object != obj("repo")
                     && n.object.3 == obj("team").3
                     && n.links > 0
                     && complete_mask(n.mask)
-                    && (child == n.object) == (index + 1 == s.outside.len()),
+                    && (index != 0 || n == &s.nodes["fixture"])
+                    && (child != n.object || index + 1 == s.outside.len()),
                 "outside parent {index} {n:?}"
             );
+            if child == n.object {
+                self_parent = Some(n);
+            }
             child = n.object;
         }
+        ensure!(
+            self_parent == Some(&s.nodes["slash"]),
+            "outside parent {} missing self-parent",
+            s.outside.len()
+        );
     } else {
-        let mut listing = s.listing.clone();
+        ensure!(s.outside.is_empty(), "unexpected outside route");
+        let mut listing = Vec::new();
+        for (index, (slot, name)) in s.listing.iter().enumerate() {
+            ensure!(*slot == index, "listing {index} got slot {slot}");
+            listing.push(name.as_str());
+        }
+        ensure!(
+            listing.len() == 4,
+            "listing {} expected four entries",
+            listing.len()
+        );
         listing.sort();
         ensure!(
-            s.outside.is_empty() && listing == [".", "..", "base", "team"],
+            listing == [".", "..", "base", "team"],
             "listing {listing:?}"
         );
     }
@@ -1556,16 +1571,13 @@ pub(super) fn verify(suite: &Suite, origin: Origin) -> Check<()> {
         ensure!(pending.remove(r.id.as_str()), "extra or duplicate {}", r.id)
     }
     ensure!(pending.is_empty(), "missing cases {pending:?}");
-    let first = &suite.rows[0].setup;
-    for (i, r) in suite.rows.iter().enumerate() {
-        let id = CASES[i].0;
-        ensure!(
-            r.id == id
-                && r.source == kind
-                && r.status == Status::Complete
-                && r.operand == operand(i, r.setup.target),
-            "order, provenance or operand {id}"
-        );
+    // Verify each case on its own before checking order or comparing invocations.
+    for r in &suite.rows {
+        let id = r.id.as_str();
+        let i = CASES
+            .iter()
+            .position(|case| case.0 == id)
+            .context("unknown case")?;
         let setup = &r.setup;
         if let Origin::DirectoryChild(parent) = origin {
             ensure!(
@@ -1576,6 +1588,30 @@ pub(super) fn verify(suite: &Suite, origin: Origin) -> Check<()> {
                 "{id} wrong directory child"
             );
         }
+        prerequisites(i, &r.setup, suite.cap, true)
+            .with_context(|| format!("{id} prerequisite"))?;
+        ensure!(
+            r.after == r.setup.before && r.removed && r.restored == suite.baseline,
+            "{id} restoration"
+        );
+        let mut before = r.setup.before.clone();
+        for fd in [r.setup.base, r.setup.root, r.setup.target, r.setup.provider] {
+            before.remove(&fd);
+        }
+        ensure!(before == suite.baseline, "{id} caller inventory");
+        check_trace(i, &expectations(i, &r.setup)?, &r.trace, &r.result)?;
+    }
+    let first = &suite.rows[0].setup;
+    for (i, r) in suite.rows.iter().enumerate() {
+        let id = CASES[i].0;
+        let setup = &r.setup;
+        ensure!(
+            r.id == id
+                && r.source == kind
+                && r.status == Status::Complete
+                && r.operand == operand(i, setup.target),
+            "order, provenance or operand {id}"
+        );
         ensure!(
             (
                 setup.pid,
@@ -1594,18 +1630,6 @@ pub(super) fn verify(suite: &Suite, origin: Origin) -> Check<()> {
             ),
             "{id} mixed invocations"
         );
-        prerequisites(i, &r.setup, suite.cap, true)
-            .with_context(|| format!("{id} prerequisite"))?;
-        ensure!(
-            r.after == r.setup.before && r.removed && r.restored == suite.baseline,
-            "{id} restoration"
-        );
-        let mut before = r.setup.before.clone();
-        for fd in [r.setup.base, r.setup.root, r.setup.target, r.setup.provider] {
-            before.remove(&fd);
-        }
-        ensure!(before == suite.baseline, "{id} caller inventory");
-        check_trace(i, &expectations(i, &r.setup)?, &r.trace, &r.result)?;
     }
     Ok(())
 }
@@ -1712,6 +1736,10 @@ pub(in super::super) fn run() {
 }
 pub(in super::super) fn controls() {
     mutations::run()
+}
+
+pub(in super::super) fn omissions(part: usize, parts: usize) {
+    mutations::omissions(part, parts)
 }
 
 pub(in super::super) fn inventory_control() {
