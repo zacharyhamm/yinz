@@ -485,6 +485,7 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
             let save = PendingSave {
                 client: CLIENT,
                 candidate: config.unwrap(),
+                force_writer: changed,
                 changed,
                 source,
                 staged: session.session_configuration.clone(),
@@ -1468,6 +1469,120 @@ mod rebind_saves {
             config,
             requires_live_reload: true,
             unchanged_managed_revision: None,
+        }
+    }
+
+    #[test]
+    fn plugin_runners_watcher_delivers_new_alias_directory() {
+        use PluginInstruction::*;
+
+        for pending_editor in [false, true] {
+            let f = Fixture::new(&[CLIENT]);
+            let root = f.dir.path().canonicalize().unwrap();
+            let main = root.join("config.kdl");
+            let old = root.join("old");
+            let new = root.join("new");
+            std::fs::create_dir(&old).unwrap();
+            std::fs::create_dir(&new).unwrap();
+            let text = |runner: &str, cwd: &Path| {
+                format!(
+                    r#"{runner}
+plugins {{ tool location="yinz:strider" {{ cwd {cwd:?}; }}; }}
+overlay_tab_plugins {{ tool; }}"#
+                )
+            };
+            let mut seed = f.seed(&text(A, &old));
+            if pending_editor {
+                f.rebind(
+                    CLIENT,
+                    vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+                    vec![],
+                    true,
+                )
+                .unwrap();
+                seed = f.dirs().observe(Some(&main)).unwrap();
+                f.with(|s| {
+                    assert!(s
+                        .session_configuration
+                        .pending_editor_reload
+                        .as_ref()
+                        .unwrap()
+                        .same_settings(&seed.resolved))
+                });
+                f.drain();
+            }
+            std::fs::write(&main, text(B, &new)).unwrap();
+            let change = f.observe_change(seed.clone(), |c| {
+                c.plugin_runners["demo"].program == "B" && alias_cwd(c, "tool") == Some(&new)
+            });
+            assert!(change.requires_live_reload);
+            assert_eq!(seed.resolved.plugins, change.config.plugins);
+            assert!(seed.resolved.client_settings_changed(&change.config));
+            let check = |config: &Config| {
+                assert_eq!(alias_cwd(config, "tool"), Some(new.as_path()));
+                assert_eq!(
+                    config.resolved_overlay_tab_plugins().unwrap()[0]
+                        .initial_cwd
+                        .as_ref(),
+                    Some(&new)
+                );
+            };
+            for first in [true, false] {
+                assert_eq!(
+                    handle_disk_change(&f.session, change.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                if first {
+                    let ScreenInstruction::Reconfigure {
+                        client_id: CLIENT,
+                        config,
+                        ..
+                    } = f.screen.try_recv().unwrap().0
+                    else {
+                        panic!("expected a new overlay directory")
+                    };
+                    assert_eq!(
+                        config.overlay_tab_plugins[0].initial_cwd.as_ref(),
+                        Some(&new)
+                    );
+                    assert_eq!(
+                        config.plugin_aliases.aliases["tool"].initial_cwd.as_ref(),
+                        Some(&new)
+                    );
+                    assert!(matches!(f.messages().as_slice(), [
+                        ReplacePluginRunners(table),
+                        Reconfigure { client_id: CLIENT, plugin_aliases, was_written_to_disk: true, .. },
+                        ReconcileBackgroundPlugins { .. },
+                        DetectPluginConfigChanges(detected)
+                    ] if table == &change.config.plugin_runners
+                        && plugin_aliases.aliases["tool"].initial_cwd.as_ref() == Some(&new)
+                        && detected.aliases["tool"].initial_cwd.as_ref() == Some(&new)));
+                    assert_eq!(f.pty.try_iter().count(), 1);
+                }
+                check(&f.client_config(CLIENT));
+                check(&f.inventory());
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    assert!(state.pending_editor_reload.is_none());
+                    check(&state.saved_config);
+                    check(&state.thread_config);
+                    check(state.disk_view.as_ref().unwrap());
+                });
+                f.silent();
+            }
+            // With the same directory, only the registry and write event change.
+            let seed = f.dirs().observe(Some(&main)).unwrap();
+            std::fs::write(&main, text(A, &new)).unwrap();
+            let pure = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "A");
+            assert_eq!(
+                handle_disk_change(&f.session, pure).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            assert!(
+                matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)] if table["demo"].program == "A")
+            );
+            check(&f.client_config(CLIENT));
+            f.silent();
         }
     }
 
@@ -3192,6 +3307,81 @@ configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }};
     }
 
     #[test]
+    fn plugin_runners_mixed_save_recovers_matching_options_on_missing_peer_alias() {
+        for all in [false, true] {
+            for (option, edit) in [
+                ("mouse_mode false", ""),
+                ("", r#"set "mouse_mode" { mouse_mode false; }"#),
+            ] {
+                let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+                let seed = f.seed(&format!(
+                    r#"{A}
+mouse_mode false
+plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+                ));
+                let ids = f.state.read().unwrap().interactive_client_ids();
+                let (writer, peer) = (ids[0], ids[1]);
+                f.apply(
+                    peer,
+                    r#"mouse_mode true
+theme "dayfox"
+configuration_edits { remove "plugins" "aux"; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                f.rebind(
+                    peer,
+                    vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+                    vec![],
+                    false,
+                )
+                .unwrap();
+                let mut expected = f.client_config(peer);
+                let fragment = format!(
+                    r#"{B}
+{option}
+configuration_edits {{
+    set "plugins" "aux" "cwd" {{ cwd "/old"; }}
+    {edit}
+}}"#
+                );
+                let error = f
+                    .dirs()
+                    .replay_saved_settings(None, &expected, &fragment)
+                    .unwrap_err();
+                assert!(error.diagnostic_message().contains("alias aux requires"));
+                f.with(|s| s.pending_mouse_updates.clear());
+                f.drain();
+                f.apply(writer, &fragment, true, all).unwrap();
+                f.with(|s| assert_eq!(s.pending_mouse_updates, [(peer, false)]));
+                assert_eq!(f.screen_reconfigures(), [(peer, expected.keybinds.clone())]);
+                let written = f.dirs().observe(None).unwrap().resolved;
+                assert_eq!(written.plugin_runners["demo"].program, "B");
+                assert_eq!(written.options.mouse_mode, Some(false));
+                assert_eq!(alias_cwd(&written, "aux"), Some(Path::new("/old")));
+                expected.options.mouse_mode = Some(false);
+                expected.plugin_runners.clone_from(&written.plugin_runners);
+                let check = || {
+                    assert!(f.client_config(peer).same_settings(&expected));
+                    assert!(f.client_config(writer).same_settings(&written));
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.same_settings(&written));
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_skips_stale_alias_after_failed_peer_replay() {
         check_failed_peer_replay(None);
     }
@@ -3683,18 +3873,25 @@ overlay_tab_plugins {{ tool; unrelated; }}"#
         }
     }
 
+    enum ShellReplay {
+        MatchingWriter,
+        WebConflict,
+        LayoutConflict,
+    }
+
     #[test]
     fn plugin_runners_mixed_save_honors_explicit_shell_after_peer_disconnects() {
         for all in [false, true] {
-            check_departed_peer_shell(all, false);
-            check_departed_peer_shell(all, true);
+            check_departed_peer_shell(all, ShellReplay::MatchingWriter);
+            check_departed_peer_shell(all, ShellReplay::WebConflict);
+            check_departed_peer_shell(all, ShellReplay::LayoutConflict);
         }
     }
 
-    fn check_departed_peer_shell(all: bool, layout_conflict: bool) {
+    fn check_departed_peer_shell(all: bool, case: ShellReplay) {
         let peer = ClientId::new(2);
         let f = Fixture::new(&[CLIENT, peer]);
-        let (conflict, edit) = if layout_conflict {
+        let (conflict, edit) = if matches!(case, ShellReplay::LayoutConflict) {
             let layouts = f.dir.path().join("layouts");
             std::fs::create_dir_all(&layouts).unwrap();
             std::fs::write(layouts.join("dev.kdl"), "layout { pane; }").unwrap();
@@ -3702,16 +3899,18 @@ overlay_tab_plugins {{ tool; unrelated; }}"#
                 format!("layout_dir {:?}", f.dir.path().join("peer-layouts")),
                 r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#,
             )
-        } else {
+        } else if matches!(case, ShellReplay::WebConflict) {
             (
                 r#"web { address "192.0.2.1"; allow_non_loopback true; }"#.to_owned(),
                 "web { allow_non_loopback false; }",
             )
+        } else {
+            (String::new(), "")
         };
         let seed = f.seed(&format!(
             "{A}\ndefault_shell \"/bin/sh\"\n{edit}\nmirror_session true"
         ));
-        let settings = if layout_conflict {
+        let settings = if matches!(case, ShellReplay::LayoutConflict) {
             format!(
                 r#"configuration_edits {{ set "default_shell" {{ default_shell "/bin/sh"; }}; }}
 {edit}"#
@@ -3719,8 +3918,10 @@ overlay_tab_plugins {{ tool; unrelated; }}"#
         } else {
             format!("default_shell \"/bin/sh\"\n{edit}")
         };
-        f.apply(CLIENT, r#"default_shell "/bin/bash""#, false, false)
-            .unwrap();
+        if !matches!(case, ShellReplay::MatchingWriter) {
+            f.apply(CLIENT, r#"default_shell "/bin/bash""#, false, false)
+                .unwrap();
+        }
         f.apply(
             peer,
             &format!(
@@ -3742,15 +3943,38 @@ overlay_tab_plugins {{ "yinz:configuration"; "yinz:strider"; }}
                 active.options.default_shell.as_deref(),
                 Some(Path::new("/bin/bash"))
             );
-            assert!(f
-                .dirs()
-                .replay_saved_settings(None, active, &settings)
-                .is_err());
+            assert_eq!(
+                f.dirs()
+                    .replay_saved_settings(None, active, &settings)
+                    .is_err(),
+                !matches!(case, ShellReplay::MatchingWriter)
+            );
         });
         f.drain();
 
-        // The departed client's web address or layout directory conflicts
-        // with the edit. Its omitted mirroring choice and tabs must survive.
+        if matches!(case, ShellReplay::MatchingWriter) {
+            // Only the threads still use bash. Changing just the runner must
+            // leave those defaults alone until the explicit shell save.
+            assert_eq!(
+                f.client_config(CLIENT).options.default_shell.as_deref(),
+                Some(Path::new("/bin/sh"))
+            );
+            f.apply(CLIENT, r#"plugin_runners { demo "C"; }"#, true, all)
+                .unwrap();
+            assert!(matches!(f.messages().as_slice(), [
+                PluginInstruction::ReplacePluginRunners(table),
+                PluginInstruction::ConfigWritten(CLIENT)
+            ] if table["demo"].program == "C"));
+            f.silent();
+            f.with(|s| {
+                assert!(
+                    matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd))
+                    if cmd.command == Path::new("/bin/bash"))
+                );
+            });
+        }
+        // Keep the departed client's omitted mirroring choice and tabs,
+        // including when its web address or layout directory prevents replay.
         f.apply(CLIENT, &format!("{B}\n{settings}"), true, all)
             .unwrap();
         let shell = Path::new("/bin/sh");

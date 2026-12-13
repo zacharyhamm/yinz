@@ -56,14 +56,26 @@ pub struct PluginRunner {
 }
 
 impl Config {
+    /// Plugin identity intentionally ignores the launch directory. A configuration
+    /// comparison must also detect a new directory for future launches.
+    pub fn same_settings(&self, other: &Self) -> bool {
+        self == other
+            && self
+                .plugins
+                .aliases
+                .values()
+                .zip(other.plugins.aliases.values())
+                .all(|(left, right)| left.initial_cwd == right.initial_cwd)
+    }
+
     /// Runner definitions are published once per session, independently of client settings.
     pub fn client_settings_changed(&self, other: &Self) -> bool {
         if self.plugin_runners == other.plugin_runners {
-            return self != other;
+            return !self.same_settings(other);
         }
         let mut normalized = self.clone();
         normalized.plugin_runners.clone_from(&other.plugin_runners);
-        normalized != *other
+        !normalized.same_settings(other)
     }
 
     pub fn runner_fragment(fragment: &str) -> Result<(PluginRunners, bool), ConfigError> {
@@ -1962,7 +1974,7 @@ impl DiskConfigHistory {
         managed_event: bool,
     ) -> DiskConfigChange {
         let unchanged = self.previous.as_ref().is_some_and(|previous| {
-            previous.host_axes == next.host_axes && previous.resolved == next.resolved
+            previous.host_axes == next.host_axes && previous.resolved.same_settings(&next.resolved)
         });
         let startup_axes_only = self.previous.as_ref().is_some_and(|previous| {
             if previous.host_axes == next.host_axes {
@@ -1971,7 +1983,7 @@ impl DiskConfigHistory {
             let mut resolved = previous.resolved.clone();
             resolved.terminal.initial_columns = next.resolved.terminal.initial_columns;
             resolved.terminal.initial_rows = next.resolved.terminal.initial_rows;
-            resolved == next.resolved
+            resolved.same_settings(&next.resolved)
         });
         DiskConfigChange {
             read_started,
@@ -2375,7 +2387,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                         recover_on_registration |=
                             disk_history.previous.as_ref().is_none_or(|old| {
                                 old.host_axes != observation.host_axes
-                                    || old.resolved != observation.resolved
+                                    || !old.resolved.same_settings(&observation.resolved)
                                     || old.managed_revision != observation.managed_revision
                             });
                         seeded = false;

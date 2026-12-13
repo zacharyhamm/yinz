@@ -1422,6 +1422,43 @@ fn plugin_runners_watcher_retry_settles_and_reclassifies() {
 }
 
 #[test]
+fn plugin_runners_watcher_detects_alias_cwd_with_unchanged_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(dir.path().into()),
+        search: ConfigSearch::empty(),
+    };
+    let write = |cwd: &str, columns: u16| {
+        std::fs::write(
+            &main,
+            format!(
+                r#"plugin_runners {{ demo "A"; }}
+plugins {{ tool location="yinz:strider" {{ cwd "{cwd}"; }}; }}
+terminal {{ initial_columns {columns}; }}"#
+            ),
+        )
+        .unwrap();
+    };
+    for columns in [80, 100] {
+        write("/old", 80);
+        let seed = dirs.observe(Some(&main)).unwrap();
+        write("/new", columns);
+        let watcher = Watching::start_seeded(main.clone(), dirs.clone(), Some(Some(seed)), |_| {});
+        watcher
+            .changes
+            .wait_until("new alias cwd", WAIT, |changes| {
+                let change = changes.last()?;
+                let tool = change.config.plugins.aliases.get("tool")?;
+                (tool.initial_cwd.as_deref() == Some(Path::new("/new"))).then(|| {
+                    assert!(change.requires_live_reload);
+                    assert!(change.unchanged_managed_revision.is_none());
+                })
+            });
+    }
+}
+
+#[test]
 fn plugin_runners_watcher_layers() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("config.kdl");

@@ -432,11 +432,16 @@ impl SessionConfiguration {
         self.saved_config.plugin_runners.clone_from(disk);
     }
 
-    fn same_disk_settings(old: &Config, next: &Config) -> bool {
+    fn normalized_disk_settings(old: &Config, next: &Config) -> Config {
         let mut old = old.clone();
         old.terminal.initial_columns = next.terminal.initial_columns;
         old.terminal.initial_rows = next.terminal.initial_rows;
-        !old.client_settings_changed(next)
+        old.plugin_runners.clone_from(&next.plugin_runners);
+        old
+    }
+
+    fn same_disk_settings(old: &Config, next: &Config) -> bool {
+        Self::normalized_disk_settings(old, next).same_settings(next)
     }
 
     fn runner_projection(&self, config: &Config) -> bool {
@@ -453,7 +458,8 @@ impl SessionConfiguration {
         // Direct saved-config callers can supply the file view before layout
         // and theme resolution. Watcher echoes use the resolved view instead.
         if let Some(expected) = &self.pending_editor_reload
-            && (expected == &new_saved_config || self.saved_config == new_saved_config)
+            && (expected.same_settings(&new_saved_config)
+                || self.saved_config.same_settings(&new_saved_config))
         {
             return vec![];
         }
@@ -496,8 +502,7 @@ impl SessionConfiguration {
         config_changes
     }
 
-    /// Only runners changed on disk. Each attached client keeps its own
-    /// reconciled settings, and future saves compare against the disk view.
+    /// Keep each client's reconciled settings and use the disk view for future saves.
     fn commit_mixed_save(
         &mut self,
         saved: Config,
@@ -954,6 +959,11 @@ struct DiskSource {
     runner_only_baseline: PluginRunners,
 }
 
+enum RecoveryTarget {
+    Peer,
+    Threads,
+}
+
 #[derive(Default)]
 struct OverlayRecovery {
     explicit_tabs: bool,
@@ -998,10 +1008,9 @@ impl DiskSource {
         if !self.runner_echo && old.plugin_runners == resolved.plugin_runners {
             return SaveScope::Settings;
         }
-        let same = SessionConfiguration::same_disk_settings;
-        if same(old, resolved) {
-            // Only runners changed on disk. Replaying on the resolved view
-            // isolates settings shadowed by a later layer from live overrides.
+        if self.can_replay_mixed_save(fragment, old, resolved) {
+            // Replay on the resolved view to separate settings shadowed by a
+            // later layer from live overrides.
             let Some(replayed) = self.replay(fragment, resolved) else {
                 // Keep the existing resolved fallback if a dependency vanished
                 // after validation and we cannot compare the fragment.
@@ -1022,6 +1031,10 @@ impl DiskSource {
                     if let Some(applied) = self.replay(fragment, live) {
                         *live = applied;
                     } else {
+                        // An alias missing on this peer must not discard independent
+                        // options, even when the request repeats the disk winner.
+                        self.recover_saved_settings(fragment, live, RecoveryTarget::Peer)
+                            .non_fatal();
                         failed_replays.insert(*id);
                     }
                 }
@@ -1046,7 +1059,7 @@ impl DiskSource {
                 None => {
                     let mut shared = active.clone();
                     let recovery = self
-                        .replay_thread_settings(fragment, &mut shared)
+                        .recover_saved_settings(fragment, &mut shared, RecoveryTarget::Threads)
                         .to_log()
                         .unwrap_or_default();
                     (shared, Some(recovery))
@@ -1103,6 +1116,7 @@ impl DiskSource {
         }
         // An in-place rewrite may temporarily omit unrelated settings. Check
         // the fragment against both observations before retaining the prior one.
+        let same = SessionConfiguration::same_disk_settings;
         let matches = |view| {
             same(&save.candidate, view)
                 || self
@@ -1115,30 +1129,68 @@ impl DiskSource {
         SaveScope::Settings
     }
 
-    /// A departed client's web address or layout directory can invalidate another
-    /// section of a validated save. Recover options independently and replay the
-    /// plugin sections on the active aliases before reconciling later winners.
-    fn replay_thread_settings(
+    /// A nested cwd save must replay on each private alias. Only count directories
+    /// supplied by this fragment, leaving independent disk edits for full delivery.
+    fn can_replay_mixed_save(&self, fragment: &str, old: &Config, disk: &Config) -> bool {
+        let prior = SessionConfiguration::normalized_disk_settings(old, disk);
+        if prior != *disk {
+            return false;
+        }
+        prior.same_settings(disk)
+            || self.replay(fragment, old).is_some_and(|applied| {
+                disk.plugins.aliases.keys().all(|name| {
+                    alias_cwd(old, name) == alias_cwd(disk, name)
+                        || alias_cwd(&applied, name) == alias_cwd(disk, name)
+                })
+            })
+    }
+
+    /// Apply independent options on the recipient's own base. Only the shared
+    /// thread payload also needs recovery of individual alias dependencies.
+    fn recover_saved_settings(
         &self,
         fragment: &str,
-        shared: &mut Config,
+        live: &mut Config,
+        target: RecoveryTarget,
     ) -> Result<OverlayRecovery> {
         use yinz_config::editor;
 
-        let mut document = fragment.parse().context("reading saved thread settings")?;
+        let mut document = fragment.parse().context("reading saved settings")?;
         let options = yinz_config::kdl::options::from_kdl(&document)
             .map_err(|e| anyhow!("{e}"))
-            .context("parsing saved thread options")?;
-        shared.options = shared.options.merge(options);
-        let explicit_tabs = document.get("overlay_tab_plugins").is_some();
-        let mut patches = document
+            .context("parsing saved options")?;
+        live.options = live.options.merge(options);
+        let patches = document
             .get(editor::EDITS_BLOCK)
             .map(editor::patches_from_kdl)
             .transpose()
             .map_err(|e| anyhow!("{e}"))
-            .context("reading saved thread edits")?
+            .context("reading saved edits")?
             .unwrap_or_default();
-        let explicit_tabs = explicit_tabs
+        let catalog = editor::catalog();
+        let edits: Vec<_> = patches
+            .iter()
+            .filter(|patch| {
+                catalog
+                    .iter()
+                    .any(|setting| patch.path == [setting.name.as_str()])
+            })
+            .cloned()
+            .collect();
+        if !edits.is_empty() {
+            let base = Config {
+                options: live.options.clone(),
+                ..Config::default()
+            };
+            live.options = editor::apply(&base, &edits)
+                .map_err(|e| anyhow!("{e}"))
+                .context("applying saved option edits")?
+                .options;
+        }
+        if matches!(target, RecoveryTarget::Peer) {
+            return Ok(OverlayRecovery::default());
+        }
+        let explicit_tabs = document.get("overlay_tab_plugins").is_some()
             || patches.iter().any(|patch| {
                 !patch.reset
                     && patch
@@ -1161,9 +1213,9 @@ impl DiskSource {
             });
         }
         let mut missing_aliases = HashSet::new();
-        if let Some(applied) = self.replay(&document.to_string(), shared) {
-            shared.plugins = applied.plugins;
-            shared.overlay_tab_plugins = applied.overlay_tab_plugins;
+        if let Some(applied) = self.replay(&document.to_string(), live) {
+            live.plugins = applied.plugins;
+            live.overlay_tab_plugins = applied.overlay_tab_plugins;
         } else {
             // A nested edit can require an alias the departed client removed.
             // Start resets from the declarations in this layer, then isolate
@@ -1171,9 +1223,9 @@ impl DiskSource {
             document
                 .nodes_mut()
                 .retain(|node| node.name().value() == "plugins");
-            if let Some(declared) = self.replay(&document.to_string(), shared) {
-                shared.plugins = declared.plugins;
-                missing_aliases = self.replay_alias_edits(&mut shared.plugins, &patches);
+            if let Some(declared) = self.replay(&document.to_string(), live) {
+                live.plugins = declared.plugins;
+                missing_aliases = self.replay_alias_edits(&mut live.plugins, &patches);
             }
         }
         // A later reset or replacement can cancel a nested directory edit.
@@ -1193,22 +1245,6 @@ impl DiskSource {
                 },
                 _ => {},
             }
-        }
-        let catalog = editor::catalog();
-        patches.retain(|patch| {
-            catalog
-                .iter()
-                .any(|setting| patch.path == [setting.name.as_str()])
-        });
-        if !patches.is_empty() {
-            let base = Config {
-                options: shared.options.clone(),
-                ..Config::default()
-            };
-            shared.options = editor::apply(&base, &patches)
-                .map_err(|e| anyhow!("{e}"))
-                .context("applying saved option edits")?
-                .options;
         }
         Ok(OverlayRecovery {
             explicit_tabs,
@@ -1303,15 +1339,16 @@ fn overlay_identity_changed(before: &Config, after: &Config) -> bool {
         })
 }
 
-fn plugin_launch_settings_changed(before: &Config, after: &Config) -> bool {
-    // Alias equality includes the target and configuration, but not the cwd.
-    before.plugins != after.plugins
-        || after
-            .plugins
-            .aliases
-            .iter()
-            .any(|(name, alias)| alias_cwd(before, name) != alias.initial_cwd.as_deref())
-        || before.resolved_overlay_tab_plugins() != after.resolved_overlay_tab_plugins()
+fn shared_settings_changed(active: &Config, outgoing: &Config) -> bool {
+    // The last recipient can have different private settings from the writer.
+    // Compare the final shared payload without using those differences to force a send.
+    let mut previous = active.clone();
+    previous.keybinds.clone_from(&outgoing.keybinds);
+    previous.options.mouse_mode = outgoing.options.mouse_mode;
+    previous.options.default_mode = outgoing.options.default_mode;
+    previous.ui.pane_frames.hide_session_name = outgoing.ui.pane_frames.hide_session_name;
+    previous.plugin_runners.clone_from(&outgoing.plugin_runners);
+    !previous.same_settings(outgoing)
 }
 
 /// Undo just the changes made by replaying a mixed fragment over its disk
@@ -1784,7 +1821,7 @@ fn reconfigure_target(
             session.config_dir.as_deref(),
             &session.config_search()?,
         )?;
-        let current = session
+        let mut current = session
             .session_configuration
             .get_client_configuration(&target.client_id);
         let (candidate, changed) = result;
@@ -1799,11 +1836,16 @@ fn reconfigure_target(
                     session.config_dir.as_deref(),
                     &session.config_search()?,
                 )?;
+            // Keep the existing forced refresh for staged setting and identity
+            // changes. A directory alone can be shadowed, so let the final
+            // client and thread comparisons decide whether to deliver it.
+            current.plugin_runners.clone_from(&candidate.plugin_runners);
             let save = PendingSave {
                 client: target.client_id,
                 source,
+                force_writer: !target.save_only && current != candidate,
                 candidate,
-                changed: changed && !target.save_only,
+                changed,
                 staged,
                 apply_on_failure: !target.save_only && !defer,
             };
@@ -2350,6 +2392,7 @@ struct PendingSave {
     client: ClientId,
     candidate: Config,
     source: Config,
+    force_writer: bool,
     changed: bool,
     staged: SessionConfiguration,
     apply_on_failure: bool,
@@ -2497,6 +2540,7 @@ fn update_new_saved_config(
         client,
         mut candidate,
         source,
+        force_writer,
         changed,
         staged,
         apply_on_failure,
@@ -2605,7 +2649,7 @@ fn update_new_saved_config(
         changes
     };
     state.saved_config.plugin_runners = saved;
-    if changed && !changes.iter().any(|(id, _)| *id == client) {
+    if force_writer && !changes.iter().any(|(id, _)| *id == client) {
         changes.push((client, state.get_client_configuration(&client)));
     }
     let mut changes: Vec<_> = changes
@@ -2617,7 +2661,7 @@ fn update_new_saved_config(
         mut overlays,
     } = scope
     {
-        // Even an unchanged writer can replace a departed peer's launch settings.
+        // Even an unchanged writer can replace a departed peer's shared defaults.
         // Compose its validated tabs with only their dependencies before deciding
         // whether the shared settings need a delivery.
         let has_client_changes = !changes.is_empty();
@@ -2643,7 +2687,7 @@ fn update_new_saved_config(
             payload.background_plugins = std::mem::take(&mut config.background_plugins);
             overlays.apply(&mut payload, config);
             *config = payload;
-            has_client_changes || plugin_launch_settings_changed(&state.thread_config, config)
+            has_client_changes || shared_settings_changed(&state.thread_config, config)
         });
     }
     let acknowledge = changes.is_empty() && previous != state.saved_config.plugin_runners;
