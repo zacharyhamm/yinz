@@ -492,6 +492,36 @@ impl SessionConfiguration {
         self.recompute_effective_keybinds();
         config_changes
     }
+
+    /// Only runners changed on disk. Each attached client keeps its own
+    /// reconciled settings, and future saves compare against the disk view.
+    fn commit_mixed_save(
+        &mut self,
+        saved: Config,
+        candidate: Config,
+        clients: HashMap<ClientId, Config>,
+    ) -> Vec<(ClientId, Config)> {
+        let before: Vec<_> = self
+            .runtime_config
+            .keys()
+            .map(|id| (*id, self.get_client_configuration(id)))
+            .collect();
+        self.saved_config = saved;
+        self.background_plugins = Some(BackgroundPluginConfiguration::from_config(&candidate));
+        self.runners = candidate.plugin_runners;
+        self.runtime_config = clients;
+        self.recompute_effective_keybinds();
+        before
+            .into_iter()
+            .filter_map(|(id, previous)| {
+                let next = self.get_client_configuration(&id);
+                previous
+                    .client_settings_changed(&next)
+                    .then_some((id, next))
+            })
+            .collect()
+    }
+
     /// The config file changed on disk. Unless this is the echo of a write the session
     /// already applied (an editor or keybinding save), the disk config becomes the session
     /// theme source.
@@ -918,9 +948,6 @@ impl DiskSource {
         if same(old, resolved) {
             // Only runners changed on disk. Replaying on the resolved view
             // isolates settings shadowed by a later layer from live overrides.
-            if same(&save.candidate, resolved) {
-                return SaveScope::Mixed;
-            }
             let Some(replayed) = self.replay(fragment, resolved) else {
                 // Keep the existing resolved fallback if a dependency vanished
                 // after validation and we cannot compare the fragment.
@@ -929,12 +956,24 @@ impl DiskSource {
                     plugin_runners: std::mem::take(&mut save.candidate.plugin_runners),
                     ..resolved.clone()
                 };
-                return SaveScope::Mixed;
+                return SaveScope::MixedFallback;
             };
-            if !same(&replayed, resolved) {
-                for live in [&mut save.candidate, &mut save.source] {
-                    reconcile_shadowed_settings(live, &replayed, resolved);
+            // The writer already staged the fragment. Apply it to the other
+            // clients' own bases while layout reads are outside the lock.
+            reconcile_shadowed_settings(&mut save.candidate, &replayed, resolved);
+            reconcile_shadowed_settings(&mut save.source, &replayed, resolved);
+            let background = BackgroundPluginConfiguration::from_config(&save.candidate);
+            for (id, live) in &mut save.staged.runtime_config {
+                // A temporary alias in the fragment can conflict with this
+                // client's tabs. In that case apply the winning settings
+                // directly to the existing base.
+                if *id != save.client
+                    && let Some(applied) = self.replay(fragment, live)
+                {
+                    *live = applied;
                 }
+                live.plugins.merge(background.aliases.clone());
+                reconcile_shadowed_settings(live, &replayed, resolved);
             }
             return SaveScope::Mixed;
         }
@@ -1052,6 +1091,23 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         }};
     }
     entries!(plugins, PluginAliases, aliases);
+    // A winning alias can make two previously distinct live tabs coincide.
+    // Keep valid live declarations. If even the disk tabs conflict with a
+    // different local alias, restore just their dependencies from disk.
+    if live.resolved_overlay_tab_plugins().is_err() {
+        live.overlay_tab_plugins
+            .clone_from(&disk.overlay_tab_plugins);
+        if live.resolved_overlay_tab_plugins().is_err() {
+            for tab in live.overlay_tab_plugins.iter().flatten() {
+                let name = &tab.location;
+                if let Some(alias) = disk.plugins.aliases.get(name) {
+                    live.plugins.aliases.insert(name.clone(), alias.clone());
+                } else {
+                    live.plugins.aliases.remove(name);
+                }
+            }
+        }
+    }
     entries!(env, EnvironmentVariables, inner());
     entries!(themes, Themes, inner());
     entries!(hooks, Hooks, inner());
@@ -1365,7 +1421,8 @@ fn reconfigure_target(
                 source,
                 candidate,
                 changed: changed && !target.save_only,
-                fallback: (!target.save_only && !defer).then_some(staged),
+                staged,
+                apply_on_failure: !target.save_only && !defer,
             };
             Ok::<_, anyhow::Error>(Some((save, session.disk_source(), writer)))
         } else {
@@ -1910,13 +1967,15 @@ struct PendingSave {
     candidate: Config,
     source: Config,
     changed: bool,
-    fallback: Option<SessionConfiguration>,
+    staged: SessionConfiguration,
+    apply_on_failure: bool,
 }
 
 enum SaveScope {
     Runners,
     Settings,
     Mixed,
+    MixedFallback,
     MixedWithPriorSettings,
 }
 
@@ -1932,12 +1991,14 @@ fn update_new_saved_config(
         mut candidate,
         source,
         changed,
-        fallback,
+        staged,
+        apply_on_failure,
     } = save;
     let (started, observed) = match written {
         Ok(view) => view,
         Err((path, cause, kind)) => {
-            let fallback = fallback.filter(|_| kind != WriteFailureKind::Validation);
+            let fallback =
+                (apply_on_failure && kind != WriteFailureKind::Validation).then_some(staged);
             let outcome = if fallback.is_some() {
                 "Changes applied to the session but not saved."
             } else {
@@ -1981,10 +2042,14 @@ fn update_new_saved_config(
         saved.insert(name, definition);
     }
     let mut runner_echo = false;
+    let mut mixed_saved = None;
     if let Some(observation) = observed {
         state.runner_main = Some(observation.main_revision);
         let view = observation.resolved;
-        runner_echo = matches!(scope, SaveScope::Mixed);
+        runner_echo = matches!(scope, SaveScope::Mixed | SaveScope::MixedFallback);
+        if matches!(scope, SaveScope::Mixed) && !state.runtime_config.is_empty() {
+            mixed_saved = Some(view.clone());
+        }
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if matches!(scope, SaveScope::MixedWithPriorSettings) {
@@ -2016,7 +2081,11 @@ fn update_new_saved_config(
         vec![]
     } else {
         state.pending_editor_reload = None;
-        let changes = state.change_saved_config(candidate);
+        let changes = if let Some(disk) = mixed_saved {
+            state.commit_mixed_save(disk, candidate, staged.runtime_config)
+        } else {
+            state.change_saved_config(candidate)
+        };
         state.runner_echo = runner_echo;
         changes
     };

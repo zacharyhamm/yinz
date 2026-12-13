@@ -487,7 +487,8 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
                 candidate: config.unwrap(),
                 changed,
                 source,
-                fallback: None,
+                staged: session.session_configuration.clone(),
+                apply_on_failure: false,
             };
             let (definitions, _) = Config::runner_fragment(&fragment).unwrap();
             let disk = session.disk_source();
@@ -2065,6 +2066,185 @@ mod rebind_saves {
             instruction,
             ScreenInstruction::SetApplicationThemeConfig(_)
         )));
+    }
+
+    #[test]
+    fn plugin_runners_shadowed_save_keeps_private_bindings_until_explicit_save() {
+        let other = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, other]);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(overlay.join("zz.kdl"), "mouse_mode false").unwrap();
+        let seed = f.seed(A);
+        let mode = InputMode::Normal;
+        let chord = "Ctrl Alt y";
+        let binding = || vec![(mode, key(chord), vec![Action::Quit])];
+        assert_eq!(bound(&seed.resolved.keybinds, mode, chord), None);
+        f.rebind(CLIENT, binding(), vec![], false).unwrap();
+        // The second client has its own live choices too. The winning mouse
+        // setting changes it, so check both outgoing keymaps.
+        f.apply(other, "mouse_mode true\ntheme \"dayfox\"", false, false)
+            .unwrap();
+        f.drain();
+        f.apply(CLIENT, &format!("{B}\nmouse_mode true"), true, false)
+            .unwrap();
+        let written = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(written.plugin_runners["demo"].program, "B");
+        assert_eq!(bound(&written.keybinds, mode, chord), None);
+        let bytes = std::fs::read(f.managed()).unwrap();
+        let check = || {
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(bound(&state.saved_config.keybinds, mode, chord), None);
+                assert!(state.saved_config == written);
+                for id in [CLIENT, other] {
+                    let live = state.get_client_configuration(&id);
+                    assert_eq!(live.options.mouse_mode, Some(false));
+                    assert_eq!(live.plugin_runners, written.plugin_runners);
+                    assert_eq!(state.get_client_keybinds(&id), &live.keybinds);
+                    assert_eq!(
+                        bound(&live.keybinds, mode, chord),
+                        (id == CLIENT).then(|| vec![Action::Quit])
+                    );
+                }
+            });
+            assert_eq!(
+                f.client_config(other).options.theme.as_deref(),
+                Some("dayfox")
+            );
+        };
+        check();
+        let updates = f.screen_reconfigures();
+        assert_eq!(updates.len(), 2);
+        for id in [CLIENT, other] {
+            assert!(updates.contains(&(id, f.client_config(id).keybinds)));
+        }
+        f.drain();
+        let echo = f.observe_change(seed, |c| *c == written);
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            check();
+            f.silent();
+        }
+        assert_eq!(std::fs::read(f.managed()).unwrap(), bytes);
+        f.rebind(CLIENT, binding(), vec![], true).unwrap();
+        assert_ne!(std::fs::read(f.managed()).unwrap(), bytes);
+        assert_eq!(
+            bound(&f.reload().keybinds, mode, chord),
+            Some(vec![Action::Quit])
+        );
+        assert_eq!(
+            bound(&f.client_config(other).keybinds, mode, chord),
+            Some(vec![Action::Quit])
+        );
+    }
+
+    #[test]
+    fn plugin_runners_shadowed_save_validates_alias_and_overlay_together() {
+        for (companion, conflicting_disk_alias) in [
+            ("file:/a.scm", false),
+            ("file:/other.scm", false),
+            ("file:/a.scm", true),
+        ] {
+            let f = Fixture::new(&[CLIENT]);
+            let overlay = f.dir.path().join("config.d");
+            std::fs::create_dir_all(&overlay).unwrap();
+            std::fs::write(
+                overlay.join("zz.kdl"),
+                r#"plugins { custom location="file:/a.scm"; }"#,
+            )
+            .unwrap();
+            // The fallback tabs may themselves depend on a locally changed alias.
+            let (disk_tabs, local_alias) = if conflicting_disk_alias {
+                (
+                    r#"plugins { extra location="file:/d.scm"; }
+overlay_tab_plugins { extra; "file:/e.scm"; }"#,
+                    r#"extra location="file:/e.scm";"#,
+                )
+            } else {
+                (r#"overlay_tab_plugins { "file:/d.scm"; }"#, "")
+            };
+            let seed = f.seed(&format!("{A}\n{disk_tabs}"));
+            f.apply(
+                CLIENT,
+                &format!(
+                    r#"plugins {{ custom location="file:/b.scm"; {local_alias} }}
+overlay_tab_plugins {{ custom; "{companion}"; }}"#
+                ),
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                f.client_config(CLIENT)
+                    .resolved_overlay_tab_plugins()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            f.drain();
+            f.apply(
+                CLIENT,
+                &format!(
+                    r#"{B}
+plugins {{ custom location="file:/c.scm"; }}"#
+                ),
+                true,
+                true,
+            )
+            .unwrap();
+            let written = f.dirs().observe(None).unwrap().resolved;
+            assert_eq!(written.plugin_runners["demo"].program, "B");
+            assert_eq!(written.plugins, seed.resolved.plugins);
+            assert_eq!(
+                written.overlay_tab_plugins,
+                seed.resolved.overlay_tab_plugins
+            );
+            let mut expected = written.clone();
+            if companion != "file:/a.scm" {
+                expected = Config::from_kdl(
+                    &format!(r#"overlay_tab_plugins {{ custom; "{companion}"; }}"#),
+                    Some(expected),
+                )
+                .unwrap();
+            }
+            let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+            let check = || {
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    let writer = state.get_client_configuration(&CLIENT);
+                    for config in [&writer, state.application_theme_source()] {
+                        assert_eq!(config.plugins, written.plugins);
+                        assert_eq!(config.resolved_overlay_tab_plugins().unwrap(), tabs);
+                    }
+                    assert!(state.saved_config == written);
+                });
+            };
+            check();
+            assert!(f.screen.try_iter().any(|(i, _)| matches!(i,
+                ScreenInstruction::Reconfigure { client_id: CLIENT, config, .. } if config.overlay_tab_plugins == tabs
+            )));
+            f.drain();
+            let echo = f.observe_change(seed, |c| *c == written);
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+            f.apply(CLIENT, r#"plugin_runners { demo "D"; }"#, false, true)
+                .unwrap();
+            assert_eq!(f.client_config(CLIENT).plugin_runners["demo"].program, "D");
+            assert!(
+                matches!(f.messages().as_slice(), [PluginInstruction::ReplacePluginRunners(table)] if table["demo"].program == "D")
+            );
+            f.silent();
+        }
     }
 
     enum MixedSaveSetup {
