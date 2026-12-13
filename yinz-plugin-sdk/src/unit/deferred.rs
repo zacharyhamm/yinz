@@ -960,6 +960,56 @@ fn settle(t: &mut Screen, n: u64) {
 fn retire(a: u32) -> Op {
     Op::RetireClient(v1::Retire { client: actor(a) })
 }
+
+#[test]
+fn sdk_shared_frame_publication() {
+    struct Shared;
+    impl Plugin for Shared {
+        const CAPABILITIES: Capabilities = Frames::CAPABILITIES;
+        fn update(&mut self, _: Event, _: &mut Host<'_>) -> bool {
+            true
+        }
+        fn render_frame(&mut self, _: usize, _: usize, h: &mut Host<'_>) -> Frame {
+            Frame::Pending(
+                h.run_command(run(0), |h, result| {
+                    h.finish_frame(format!(
+                        "{}/{}",
+                        h.actor().id,
+                        result.context["yinz.sdk.request"]
+                    ))
+                })
+                .unwrap(),
+            )
+        }
+    }
+
+    let mut t = Harness::start(Shared, parent()).unwrap();
+    let a = actor(1);
+    let b = Actor { id: 2, ..actor(2) };
+    for c in [sub(RunCommandResult), run(1), run(2)] {
+        unit(&mut t, c);
+    }
+    // The host renders both recipients after each separately delivered result.
+    let draw_both = |t: &mut Harness<Shared>, expected: [Value; 2]| {
+        for (client, frame) in [&a, &b].into_iter().zip(expected) {
+            let f = t.call(Some(client.clone()), render()).unwrap();
+            assert_eq!(f.value, Ok(frame));
+            assert!(!f.render_requested);
+        }
+    };
+    draw_both(&mut t, [Value::Unchanged, Value::Unchanged]);
+    let first = Value::Frame(format!("1/{}", token(1)));
+    let second = Value::Frame(format!("2/{}", token(2)));
+    assert!(t.update(a.clone(), result(&t, 1)).unwrap().render_requested);
+    draw_both(&mut t, [first.clone(), Value::Unchanged]);
+    unit(&mut t, unsub(RunCommandResult));
+    assert!(t.update(b.clone(), result(&t, 2)).unwrap().render_requested);
+    draw_both(&mut t, [first, second]);
+    actors(&t, &[a.clone(), a, b.clone(), b]);
+    empty(&t);
+    t.verify().unwrap();
+}
+
 #[test]
 fn sdk_frame_lifetime() {
     struct Legacy(usize);
@@ -1299,6 +1349,92 @@ fn runaway(h: &mut Host<'_>) -> Result<(), Error> {
     h.defer(runaway)?;
     Ok(())
 }
+
+#[test]
+fn sdk_cancelled_tail_at_callback_limit() {
+    let mut t = test();
+    for c in [
+        sub(RunCommandResult),
+        run(1),
+        C::Write(vec![7]),
+        unsub(RunCommandResult),
+    ] {
+        unit(&mut t, c);
+    }
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    act(&mut t, actor(1), move |h| {
+        h.run_command(run(0), |h, _| mark(h, 7)).unwrap();
+        for _ in 0..4096 {
+            let count = count.clone();
+            h.defer(move |_| {
+                count.set(count.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let tail = h.defer(|_| panic!("cancelled")).unwrap();
+        h.cancel(tail).unwrap();
+    });
+    assert_eq!(calls.get(), 4096);
+    let next = t.update(actor(2), result(&t, 1)).unwrap();
+    assert_eq!(next.value, Ok(Value::Unit));
+    empty(&t);
+    t.verify().unwrap();
+}
+
+#[test]
+fn sdk_capture_failure_during_release_error() {
+    for invalid in [false, true] {
+        let mut t = test();
+        let drops = Rc::new(Cell::new(0));
+        let pending = Probe(drops.clone());
+        for c in [sub(RunCommandResult), run(1), permissions()] {
+            unit(&mut t, c);
+        }
+        act(&mut t, actor(1), move |h| {
+            h.run_command(run(0), move |h, _| {
+                if invalid {
+                    h.output().write_all(&[255]).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+            h.wait_for_permissions(vec![PermissionType::ReadApplicationState], move |_, _| {
+                drop(pending);
+                panic!("unanswered")
+            })
+            .unwrap();
+        });
+        t.expect_raw(
+            json!({"Unsubscribe":["RunCommandResult"]}),
+            Err("denied".into()),
+        );
+        let failure = t.update(actor(2), result(&t, 1)).unwrap();
+        let reason = failure.value.unwrap_err();
+        if invalid {
+            assert!(reason.contains("invalid UTF-8"));
+            assert_eq!(drops.get(), 1);
+            assert_eq!(t.driver.tasks.counts().0, 0);
+        } else {
+            assert_eq!(reason, "host: denied");
+            unit(&mut t, unsub(RunCommandResult));
+        }
+        let next = t.update(actor(2), Event::InputReceived).unwrap();
+        if invalid {
+            assert_eq!(next.value, Err("plugin quarantined".into()));
+            assert_eq!(t.plugin().events.len(), 2);
+        } else {
+            assert_eq!(next.value, Ok(Value::Unit));
+            assert_eq!(t.plugin().events.len(), 3);
+            assert_eq!(drops.get(), 0);
+        }
+        t.verify_script().unwrap();
+        drop(t);
+        assert_eq!(drops.get(), 1);
+    }
+}
+
 #[test]
 fn sdk_error_once() {
     let mut t = test();

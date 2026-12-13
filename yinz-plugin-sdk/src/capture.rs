@@ -73,14 +73,15 @@ impl Budget {
             },
         }
     }
-    pub fn publish(&mut self, display: Buffer, log: Buffer, f: &mut Finished) {
+    /// Report capture success independently of any existing terminal error.
+    pub fn publish(&mut self, display: Buffer, log: Buffer, f: &mut Finished) -> bool {
         self.display = display.remaining;
         self.log = log.remaining;
         let problem = match (
             display.publish(&mut f.output),
             log.publish(&mut f.diagnostics),
         ) {
-            (true, true) => return,
+            (true, true) => return true,
             (false, true) => "output",
             (true, false) => "diagnostics",
             (false, false) => "output and diagnostics",
@@ -89,6 +90,7 @@ impl Budget {
             f,
             format!("{problem} exceeded the group budget or contained invalid UTF-8"),
         );
+        false
     }
 }
 pub(crate) fn fail(f: &mut Finished, message: String) {

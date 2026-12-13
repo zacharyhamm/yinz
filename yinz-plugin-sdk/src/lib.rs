@@ -97,8 +97,9 @@
 //! size (or Unchanged) stands until settlement requests a redraw. A completed
 //! frame is reused. An independent redraw refreshes it, even if requested
 //! during the wait or before publication. A redraw on the settling delivery
-//! coalesces with settlement. [Host::invalidate_frame] supersedes pending
-//! work immediately. Resizing supersedes unshown work, keeping published
+//! coalesces with settlement for all recipients of a shared plugin. Use
+//! [Host::invalidate_frame] to supersede a specific frame even on that
+//! delivery. Resizing supersedes unshown work, keeping published
 //! fallbacks until the attachment retires.
 //!
 //! In [Plugin::unload], mark live command, web or timer waits with

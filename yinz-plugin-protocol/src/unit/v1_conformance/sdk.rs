@@ -826,6 +826,40 @@ fn sdk_deferred_delivery() -> Result<()> {
     p.set("over")?;
     p.draw("over", "over")?;
     p.finish();
+    // Each result requests a render for both shared attachments. Neither
+    // render may start another command or re-enter the hook.
+    let mut p = Script::start()?;
+    p.set("X")?;
+    p.step(
+        1,
+        render(),
+        vec![sub(1, RunCommandResult), request(1, 1)],
+        Value::Unchanged,
+        false,
+        "render/X",
+    )?;
+    p.step(
+        2,
+        render(),
+        vec![request(2, 2)],
+        Value::Unchanged,
+        false,
+        "render/X",
+    )?;
+    p.step(1, result(1), vec![], Value::Unit, true, "update/")?;
+    p.draw("X", "")?;
+    p.step(2, render(), vec![], Value::Unchanged, false, "")?;
+    p.step(
+        2,
+        result(2),
+        vec![unsub(2, RunCommandResult)],
+        Value::Unit,
+        true,
+        "update/",
+    )?;
+    p.draw("X", "")?;
+    p.step(2, render(), vec![], Value::Frame("X".into()), false, "")?;
+    p.finish();
     // Each batch has exactly the Render grants below. Nothing supplies an
     // extra Tick between settlement and publication.
     for sequence in 0..3 {

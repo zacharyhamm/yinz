@@ -71,7 +71,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             }
             self.dispatch(call, &mut state, &mut f, &mut display, &mut log)
         }));
-        let entered = match result {
+        let quarantine_on_failure = match result {
             Ok(Ok(())) => true,
             Ok(Err(reason)) => {
                 fail(&mut f, format!("{reason:.1024}"));
@@ -84,12 +84,12 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             },
         };
         f.exchange_id = self.wire.session.current();
-        budget.publish(display.drain().map_err(Error::wire)?, log, &mut f);
+        let captured = budget.publish(display.drain().map_err(Error::wire)?, log, &mut f);
         let published = self.wire.finish(f)?;
         if published {
             self.tasks.publish();
             self.state = state;
-        } else if entered {
+        } else if quarantine_on_failure || !captured {
             self.state.phase = Phase::Quarantined;
             self.discard_tasks();
         }

@@ -797,7 +797,6 @@ struct History {
     candidate: Option<String>,
     reusable: bool,
     dirty: bool,
-    settled: bool,
 }
 pub(crate) enum Rendered {
     Immediate(String),
@@ -853,7 +852,12 @@ impl Tasks {
             .clone()
             .map_or(Value::Unchanged, Value::Frame)
     }
-    fn complete(&mut self, id: u64, completion: Completion, result: &mut Result<(), Error>) {
+    fn complete(
+        &mut self,
+        id: u64,
+        completion: Completion,
+        result: &mut Result<(), Error>,
+    ) -> bool {
         if let Some(history) = self.frames.get_mut(&completion.key)
             && history.pending == Some(id)
         {
@@ -861,13 +865,13 @@ impl Tasks {
             if result.is_ok() {
                 if let Some(text) = completion.text {
                     history.candidate = Some(text);
-                    history.settled = true;
                     history.reusable = true;
-                } else {
-                    *result = Err(Error::local("missing finish_frame"));
+                    return true;
                 }
+                *result = Err(Error::local("missing finish_frame"));
             }
         }
+        false
     }
 }
 
@@ -960,9 +964,11 @@ impl Host<'_> {
     }
     pub(crate) fn drain(&mut self) -> Result<bool, Error> {
         let mut remaining = MAX_READY;
+        let mut settled = false;
         while let Some(id) = self.tasks.ready.pop_front() {
             self.wire.check()?;
-            if remaining == 0 {
+            // Revoked IDs can trail the last permitted callback in the FIFO.
+            if remaining == 0 && self.tasks.live.contains_key(&id) {
                 self.tasks
                     .report(Error::local("ready callback limit exceeded"));
                 self.tasks.revoke(id);
@@ -997,18 +1003,18 @@ impl Host<'_> {
             let mut result = (task.action)(&mut scoped, input);
             self.redraw |= scoped.redraw;
             if let Some(completion) = scoped.frame {
-                self.tasks.complete(id, completion, &mut result);
+                settled |= self.tasks.complete(id, completion, &mut result);
             }
             if let Err(error) = result {
                 self.tasks.report(error);
             }
         }
-        let mut settled = false;
-        for history in self.tasks.frames.values_mut() {
-            if std::mem::take(&mut history.settled) {
-                settled = true;
-            } else {
-                history.dirty |= self.redraw;
+        // The host redraws all shared recipients together. A redraw accompanying
+        // settlement must not restart a sibling's frame. Keep any earlier demand
+        // and explicit per-key invalidations intact.
+        if self.redraw && !settled {
+            for history in self.tasks.frames.values_mut() {
+                history.dirty = true;
             }
         }
         if let Err(error) = self.reconcile() {
