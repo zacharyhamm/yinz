@@ -1705,6 +1705,12 @@ fn set_hook_is_a_hooks_fragment() {
     assert!(set_hook("agent_exit", "file:quote\"d.scm").unwrap()[0]
         .to_string()
         .contains("Reconfigure"));
+    assert_eq!(
+        set_hook("agent_exit", "file:old.lua").unwrap_err(),
+        "the config fragment does not parse: Failed to parse hook plugin: \
+         Failed to parse plugin location file:old.lua: \
+         Lua plugins are no longer supported (file:old.lua); migrate to Steel Scheme"
+    );
     let refused = set_hook("on_coffee", "file:x.scm").unwrap_err();
     assert!(refused.contains("agent_exit"), "{refused}");
     // Every point the config knows, the CLI accepts - and the near miss is refused.

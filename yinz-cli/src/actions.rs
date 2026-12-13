@@ -725,13 +725,23 @@ pub fn actions_from_cli(
                     kdl
                 },
             };
-            Ok(vec![reconfigure_action(fragment, write, config)?])
+            Ok(vec![reconfigure_action(
+                fragment,
+                FragmentOrigin::User,
+                write,
+                config,
+            )?])
         },
         CliAction::SetHook { point, url, write } => {
             use std::str::FromStr;
             let point = yinz_types::input::hooks::HookPoint::from_str(&point)?;
             let fragment = format!("hooks {{\n    {} {}\n}}\n", point, kdl_string(&url));
-            Ok(vec![reconfigure_action(fragment, write, config)?])
+            Ok(vec![reconfigure_action(
+                fragment,
+                FragmentOrigin::SetHook,
+                write,
+                config,
+            )?])
         },
         CliAction::Wait(_) => Err("waits require a subscribing CLI client".into()),
         CliAction::Operations(command) => Ok(vec![command.action(&mut std::io::stdin())?]),
@@ -962,15 +972,24 @@ fn reconfigure_error_position(fragment: &str, error: &ConfigError) -> Option<(us
     Some((line, column))
 }
 
+enum FragmentOrigin {
+    User,
+    SetHook,
+}
+
 fn reconfigure_action(
     fragment: String,
+    origin: FragmentOrigin,
     write_to_disk: bool,
     config: Option<Config>,
 ) -> Result<Action, String> {
     let base = config.unwrap_or_default();
     Config::from_kdl(&fragment, Some(base)).map_err(|e| {
+        let position = match origin {
+            FragmentOrigin::User => reconfigure_error_position(&fragment, &e),
+            FragmentOrigin::SetHook => None,
+        };
         // KdlError's Display is a fixed headline; its message names the entry.
-        let position = reconfigure_error_position(&fragment, &e);
         let detail = yinz_config::editor::validation_error(e);
         let message = format!("the config fragment does not parse: {detail}");
         match position {
