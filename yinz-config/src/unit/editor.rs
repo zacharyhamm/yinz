@@ -41,6 +41,104 @@ fn ambiguous_collection_edits_leave_repeated_entries_unchanged() {
     }
 }
 
+fn alias_config(entries: &str) -> Config {
+    Config::from_kdl(&format!("plugins {{ {entries} }}"), None).unwrap()
+}
+
+fn remove_alias(key: &str) -> Patch {
+    Patch {
+        path: vec!["plugins".into(), key.into()],
+        node: None,
+        reset: false,
+    }
+}
+
+#[test]
+fn plugin_alias_identity_control() {
+    let ordinary = alias_config(r#"custom location="yinz:strider";"#);
+    let nodes = document(&ordinary).unwrap();
+    let custom = find_node(&nodes, &["plugins".into(), "custom".into()]).unwrap();
+    assert_eq!(node_key(custom), "custom");
+
+    for name in ["bind", "unbind"] {
+        let key = format!("{name}:[]");
+        let remove = remove_alias(&key);
+        let bare = format!(r#"{name} location="yinz:strider";"#);
+        let quoted = format!(r#""{key}" location="yinz:configuration";"#);
+        let nodes = document(&alias_config(&bare)).unwrap();
+        let alias = find_node(&nodes, &remove.path).unwrap();
+        assert_eq!(alias.name, name);
+        assert!(alias.arguments.is_empty());
+        assert_eq!(node_key(alias), key);
+        assert!(find_node(&nodes, &["plugins".into(), name.into()]).is_none());
+
+        let literal = alias_config(&quoted);
+        let nodes = document(&literal).unwrap();
+        let alias = find_node(&nodes, &remove.path).unwrap();
+        assert_eq!(alias.name, key);
+        assert_eq!(node_key(alias), key);
+        let removed = apply(&literal, std::slice::from_ref(&remove)).unwrap();
+        assert!(!removed.plugins.aliases.contains_key(&key));
+
+        let both = alias_config(&format!("{bare} {quoted}"));
+        assert_ne!(
+            both.plugins.aliases[name].location,
+            both.plugins.aliases[&key].location
+        );
+        let original = document(&both).unwrap();
+        for edit in [
+            remove,
+            patch(&["plugins", &key, "location"], json!("yinz:strider")),
+        ] {
+            let mut nodes = original.clone();
+            assert_eq!(
+                patch_document(&mut nodes, &edit).unwrap_err(),
+                "Edit the ordered parent collection instead"
+            );
+            assert_eq!(nodes, original);
+            assert!(apply(&both, &[edit]).is_err());
+        }
+    }
+}
+
+#[test]
+fn plugin_alias_replay_control() {
+    for name in ["bind", "unbind"] {
+        let base = Config::default();
+        let unrelated = patch(&["plugins", "custom", "location"], json!("yinz:strider"));
+        let custom = r#"custom location="yinz:strider";"#;
+        let write = |arg: &str, location: &str| Patch {
+            path: vec!["plugins".into(), format!(r#"{name}:["{arg}"]"#)],
+            node: Some(Node {
+                name: name.into(),
+                arguments: vec![json!(arg)],
+                properties: [("location".into(), json!(location))].into(),
+                children: vec![],
+            }),
+            reset: false,
+        };
+        // The editor distinguishes the arguments until KDL collapses the literal names.
+        let a = write("a", "yinz:strider");
+        let b = write("b", "yinz:configuration");
+        for (first, last, winner) in [
+            (a.clone(), b.clone(), "yinz:configuration"),
+            (b, a, "yinz:strider"),
+        ] {
+            let result = apply(&base, &[first, unrelated.clone(), last]).unwrap();
+            let expected = alias_config(&format!(r#"{name} location="{winner}"; {custom}"#));
+            assert_eq!(result.plugins.aliases, expected.plugins.aliases);
+        }
+
+        let create = patch(&["plugins", name, "location"], json!("yinz:configuration"));
+        let created = apply(&base, std::slice::from_ref(&create)).unwrap();
+        let expected = alias_config(&format!(r#"{name} location="yinz:configuration";"#));
+        assert_eq!(created.plugins.aliases, expected.plugins.aliases);
+        let remove = remove_alias(&format!("{name}:[]"));
+        let result = apply(&base, &[create, unrelated, remove]).unwrap();
+        assert_eq!(result.plugins.aliases, alias_config(custom).plugins.aliases);
+    }
+}
+
 #[test]
 fn catalog_covers_and_validates_every_option() {
     let fields = serde_json::to_value(yinz_types::input::options::Options::default()).unwrap();

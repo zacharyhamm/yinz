@@ -4753,6 +4753,79 @@ overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
     }
 
     #[test]
+    fn mixed_save_custom_alias_delivery_control() {
+        let custom = r#"custom location="yinz:strider" { cwd "/custom"; };"#;
+        let fragment = format!("{B}\nplugins {{ {custom} }}");
+        for all in [false, true] {
+            let peer = ClientId::new(2);
+            let f = Fixture::new(&[CLIENT, peer]);
+            let seed = f.seed(&format!(
+                r#"{A}
+plugins {{
+    {custom}
+    unrelated location="yinz:configuration" {{ cwd "/other"; }}
+}}"#
+            ));
+            let old = seed.resolved.clone();
+            let writer = f.client_config(CLIENT);
+            assert!(writer.same_settings(&old));
+            assert_eq!(old.plugin_runners["demo"].program, "A");
+            assert_eq!(old.plugin_runners["sibling"].program, "S");
+            for name in ["bind", "unbind", "bind:[]", "unbind:[]"] {
+                assert!(!old.plugins.aliases.contains_key(name));
+            }
+
+            // Only the departed peer's custom location should force a shared delivery.
+            let mut stale = writer.clone();
+            let peer_location = writer.plugins.aliases["unrelated"].location.clone();
+            assert_ne!(peer_location, writer.plugins.aliases["custom"].location);
+            stale.plugins.aliases.get_mut("custom").unwrap().location = peer_location;
+            f.apply(
+                peer,
+                r#"plugins { custom location="yinz:configuration" { cwd "/custom"; }; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.state.write().unwrap().remove_client(peer);
+            f.with(|s| {
+                s.session_configuration.remove_client(peer);
+                s.senders.session.retire_attachment(peer);
+                assert!(s.session_configuration.thread_config.same_settings(&stale));
+            });
+            assert!(f.client_config(CLIENT).same_settings(&writer));
+            f.drain();
+
+            f.apply(CLIENT, &fragment, true, all).unwrap();
+            mixed_save_screen(&f, &writer.plugins);
+            let check = || {
+                let live = f.client_config(CLIENT);
+                assert!(!writer.client_settings_changed(&live));
+                assert_eq!(live.plugin_runners["demo"].program, "B");
+                assert_eq!(live.plugin_runners["sibling"].program, "S");
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    assert!(state.thread_config.same_settings(&live));
+                    assert!(state.saved_config.same_settings(&live));
+                });
+            };
+            check();
+            f.drain();
+            let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+            assert_eq!(echo.config.plugin_runners["sibling"].program, "S");
+            assert!(SessionConfiguration::same_disk_settings(&old, &echo.config));
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_delivers_same_cwd_alias_after_tab_collision() {
         let tool = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
         let fragment = format!("{B}\nplugins {{ {tool} }}");
