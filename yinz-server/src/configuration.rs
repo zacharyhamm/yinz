@@ -1056,14 +1056,16 @@ impl DiskSource {
                 })
             };
             let overlays = match recovery {
-                Some(explicit) if explicit || tabs_changed || cwd_changed() => {
-                    OverlayDelivery::ClientTabsOnly
-                },
+                Some(explicit) if explicit || tabs_changed => OverlayDelivery::ClientTabsOnly,
+                Some(_) if cwd_changed() => OverlayDelivery::SharedIfSameTabs,
                 None if touches_tabs || tabs_changed => OverlayDelivery::Client,
                 _ => OverlayDelivery::Shared,
             };
             match overlays {
                 OverlayDelivery::Shared => reconcile_overlay(&mut shared, resolved),
+                // The active targets are unchanged. Keep them for recipients
+                // with the same tabs, without repairing a potentially discarded list.
+                OverlayDelivery::SharedIfSameTabs => {},
                 OverlayDelivery::Client | OverlayDelivery::ClientTabsOnly => {
                     // The recipient supplies validated tabs and their dependencies.
                     // Drop the discarded list before editor validation so repairing
@@ -2286,6 +2288,7 @@ struct PendingSave {
 
 enum OverlayDelivery {
     Shared,
+    SharedIfSameTabs,
     Client,
     // Take the validated tabs and their dependencies, keeping other shared aliases.
     ClientTabsOnly,
@@ -2295,8 +2298,18 @@ impl OverlayDelivery {
     fn apply(&self, payload: &mut Config, client: &mut Config) {
         match self {
             Self::Shared => return,
+            // With matching declarations, the reconciled aliases already
+            // supply the new cwd and preserve the active target and settings.
+            Self::SharedIfSameTabs
+                if payload.overlay_tab_plugins == client.overlay_tab_plugins
+                    && payload.resolved_overlay_tab_plugins().is_ok() =>
+            {
+                return;
+            },
             Self::Client => payload.plugins = std::mem::take(&mut client.plugins),
-            Self::ClientTabsOnly => restore_overlay_aliases(payload, client),
+            Self::SharedIfSameTabs | Self::ClientTabsOnly => {
+                restore_overlay_aliases(payload, client)
+            },
         }
         payload.overlay_tab_plugins = client.overlay_tab_plugins.take();
         payload.overlay_tab_fallback = client.overlay_tab_fallback.take();

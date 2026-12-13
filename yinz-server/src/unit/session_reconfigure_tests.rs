@@ -2627,6 +2627,113 @@ plugins {{
     }
 
     #[test]
+    fn plugin_runners_mixed_save_recovers_nested_cwd_without_promoting_private_alias() {
+        let web = "web { allow_non_loopback false; }";
+        for all in [false, true] {
+            for mouse in ["mouse_mode false", ""] {
+                let peer = ClientId::new(2);
+                let f = Fixture::new(&[CLIENT, peer]);
+                let seed = f.seed(&format!(
+                    r#"{A}
+mouse_mode false
+{web}
+plugins {{ tool location="yinz:strider" {{ cwd "/winner"; }}; }}
+overlay_tab_plugins {{ tool label="Files"; }}"#
+                ));
+                f.apply(
+                    CLIENT,
+                    r#"mouse_mode true
+plugins { tool location="yinz:configuration" { cwd "/winner"; view "private"; }; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let writer = f.client_config(CLIENT);
+                assert_eq!(
+                    writer.resolved_overlay_tab_plugins().unwrap()[0].location,
+                    "yinz:configuration"
+                );
+                f.apply(
+                    peer,
+                    r#"plugins {
+    tool location="yinz:strider" { cwd "/peer"; view "active"; }
+    unrelated location="file:/other.scm"
+}
+web { address "192.0.2.1"; allow_non_loopback true; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let fragment = format!(
+                    r#"{B}
+{mouse}
+{web}
+configuration_edits {{ set "plugins" "tool" "cwd" {{ cwd "/winner"; }}; }}"#
+                );
+                f.state.write().unwrap().remove_client(peer);
+                let mut expected = f.with(|s| {
+                    s.session_configuration.remove_client(peer);
+                    s.senders.session.retire_attachment(peer);
+                    let active = &s.session_configuration.thread_config;
+                    assert_eq!(active.overlay_tab_plugins, writer.overlay_tab_plugins);
+                    assert_eq!(alias_cwd(active, "tool"), Some(Path::new("/peer")));
+                    assert!(f
+                        .dirs()
+                        .replay_saved_settings(None, active, &fragment)
+                        .is_err());
+                    active.as_ref().clone()
+                });
+                let tool = expected.plugins.aliases.get_mut("tool").unwrap();
+                tool.initial_cwd = Some("/winner".into());
+                let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+                assert_eq!(tabs[0].location, "yinz:strider");
+                assert_eq!(tabs[0].configuration["view"], "active");
+                assert_eq!(tabs[0].initial_cwd.as_deref(), Some(Path::new("/winner")));
+                f.drain();
+
+                f.apply(CLIENT, &fragment, true, all).unwrap();
+                let screen = mixed_save_screen(&f, &expected.plugins);
+                assert_eq!(screen.overlay_tab_plugins, tabs);
+                let saved_tabs = seed.resolved.resolved_overlay_tab_plugins().unwrap();
+                let check = || {
+                    let live = f.client_config(CLIENT);
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    assert_eq!(live.options.mouse_mode, Some(mouse.is_empty()));
+                    assert_eq!(live.plugins, writer.plugins);
+                    assert_eq!(alias_cwd(&live, "tool"), Some(Path::new("/winner")));
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        assert_eq!(
+                            state.saved_config.resolved_overlay_tab_plugins().unwrap(),
+                            saved_tabs
+                        );
+                        assert_eq!(state.thread_config.plugins, expected.plugins);
+                        assert_eq!(
+                            alias_cwd(&state.thread_config, "tool"),
+                            Some(Path::new("/winner"))
+                        );
+                        assert_eq!(
+                            state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                            tabs
+                        );
+                    });
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";
         let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
