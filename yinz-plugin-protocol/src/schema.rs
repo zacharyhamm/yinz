@@ -6,7 +6,12 @@ use schemars::{
     SchemaGenerator,
 };
 use serde_json::{json, Value};
-use std::{borrow::Cow, fs, path::Path};
+use std::{
+    borrow::Cow,
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
 mod commands;
 pub(crate) mod docs;
@@ -99,6 +104,39 @@ pub(crate) fn render(document: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// The guide can contain uncommitted prose. Never truncate it to update the tables.
+pub(crate) fn replace_guide(
+    guide: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<()> {
+    let guide = guide.canonicalize().context("resolve guide")?;
+    let permissions = fs::metadata(&guide)
+        .context("read guide permissions")?
+        .permissions();
+    let staged = guide.with_added_extension(format!("{}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(&staged)
+        .with_context(|| format!("create {}", staged.display()))?;
+    let result = (|| {
+        write(&mut file).context("write staged guide")?;
+        file.set_permissions(permissions)
+            .context("preserve guide permissions")?;
+        file.sync_all().context("sync staged guide")?;
+        drop(file);
+        fs::rename(&staged, &guide).context("replace guide")
+    })();
+    if result.is_err()
+        && let Err(cleanup) = fs::remove_file(&staged)
+    {
+        return result.context(format!("could not remove {}: {cleanup}", staged.display()));
+    }
+    result
+}
+
 pub(crate) fn update(path: &Path, guide: &Path, check: bool) -> Result<()> {
     let document = document()?;
     let bytes = render(&document)?;
@@ -139,7 +177,8 @@ pub(crate) fn update(path: &Path, guide: &Path, check: bool) -> Result<()> {
         fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
     if !changed.is_empty() {
-        fs::write(guide, updated).with_context(|| format!("write {}", guide.display()))?;
+        replace_guide(guide, |file| file.write_all(updated.as_bytes()))
+            .with_context(|| format!("write {}", guide.display()))?;
     }
     Ok(())
 }

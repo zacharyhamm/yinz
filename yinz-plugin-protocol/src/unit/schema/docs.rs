@@ -48,6 +48,57 @@ fn rows_follow_schema_and_reject_unknown_shapes() {
 }
 
 #[test]
+fn failed_guide_write_preserves_handwritten_prose() {
+    use std::io::{self, Write};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let guide = tmp.path().join("guide.md");
+    let updated = format!("{GUIDE}\nHandwritten note after the generated tables.\n");
+    let original = updated.replacen("Timer: number | null;", "Timer: number;", 1);
+    assert_ne!(original, updated);
+    fs::write(&guide, &original).unwrap();
+
+    let error = schema::replace_guide(&guide, |file| {
+        file.write_all(&updated.as_bytes()[..updated.len() / 2])?;
+        Err(io::ErrorKind::FileTooLarge.into())
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(fs::read_to_string(&guide).unwrap(), original);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn guide_replacement_preserves_permissions_and_respects_existing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guide = tmp.path().join("guide.md");
+    let path = tmp.path().join("schema.json");
+    let stale = GUIDE.replacen("Timer: number | null;", "Timer: number;", 1);
+    fs::write(&guide, &stale).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&guide, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let permissions = fs::metadata(&guide).unwrap().permissions();
+    let occupied = guide.with_added_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&occupied, "unrelated").unwrap();
+    let error = schema::update(&path, &guide, false).unwrap_err();
+    assert!(error.to_string().contains("guide.md"));
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "unrelated");
+    assert_eq!(fs::read_to_string(&guide).unwrap(), stale);
+
+    fs::remove_file(occupied).unwrap();
+    schema::update(&path, &guide, false).unwrap();
+    assert_eq!(fs::read_to_string(&guide).unwrap(), GUIDE);
+    assert_eq!(fs::metadata(&guide).unwrap().permissions(), permissions);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn table_drift_and_damaged_markers_are_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let guide = tmp.path().join("guide.md");
