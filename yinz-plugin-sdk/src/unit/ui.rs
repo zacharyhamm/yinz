@@ -851,6 +851,59 @@ fn sdk_ui_input_dropdown_refresh_requires_a_visible_choice_before_enter() {
     }
 }
 
+#[test]
+fn sdk_ui_input_combo_reopened_before_redraw_checks_the_visible_suggestions() {
+    use FormEvent::*;
+    let options = ["One", "Two"];
+    let (form, prompt, _, _) = mode_dropdown(true, options);
+    let cursor = Some((6, 0));
+    let refreshed = ["Other", "Two"];
+    for (dismiss, message, choices) in [
+        (
+            Event::CustomMessage("refresh-mode".into(), String::new()),
+            "refresh-mode",
+            refreshed,
+        ),
+        (key(BareKey::Esc), "replace-mode", refreshed),
+        (key(BareKey::Esc), "refresh-mode", options),
+    ] {
+        let mut test = editor(form.clone(), (0, 0));
+        update(&mut test, key(BareKey::Enter), FocusMoved);
+        dropdown_frame(&mut test, prompt.clone(), &options, None, cursor);
+
+        // The host can deliver the whole batch before drawing any requested frame.
+        check_turn(
+            &test.update(actor(1), dismiss).unwrap(),
+            Value::Unit,
+            true,
+            "",
+        );
+        assert!(!has_open_dropdown(&test.plugin().form));
+        assert!(test.plugin().form.is_editing());
+        let refresh = Event::CustomMessage(message.into(), choices.join("\n"));
+        check_turn(
+            &test.update(actor(1), refresh).unwrap(),
+            Value::Unit,
+            true,
+            "",
+        );
+        update(&mut test, key(BareKey::Down), FocusMoved);
+        if choices != options {
+            update(&mut test, key(BareKey::Enter), FocusMoved);
+            assert_eq!(test.plugin().form.text("mode"), "");
+            assert!(has_open_dropdown(&test.plugin().form));
+            assert!(test.plugin().form.is_editing());
+            dropdown_frame(&mut test, prompt.clone(), &choices, Some(0), cursor);
+        }
+        update(&mut test, key(BareKey::Enter), FieldChanged("mode".into()));
+        assert_eq!(test.plugin().form.text("mode"), choices[0]);
+        assert!(!has_open_dropdown(&test.plugin().form));
+        assert!(!test.plugin().form.is_editing());
+        let closed = Text::new(format!("Mode: {} ▾", choices[0])).dim_range(6..);
+        dropdown_frame(&mut test, closed, &[], None, None);
+    }
+}
+
 fn preopened_mode(combo: bool) -> Form {
     let options = ["One", "Two"];
     if combo {

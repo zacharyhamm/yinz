@@ -298,8 +298,8 @@ pub struct Form {
     last_viewport: Rect,
     /// Keep the covered area and hit map even if the widget is replaced.
     last_overlay: Option<RenderedOverlay>,
-    /// Options at viewport activation or the last visible draw, even before
-    /// the first input. A clipped draw clears hit targets but keeps this.
+    /// Options at viewport activation or the last visible draw. Keep this
+    /// through clipped draws and temporary closures during a Combo edit.
     dropdown_revision: Option<OptionsRevision>,
     /// Only viewport input opts into scrolling to make room for a choice.
     reserve_dropdown_row: bool,
@@ -949,13 +949,9 @@ impl Form {
     }
 
     fn with_viewport_input(&mut self, dispatch: impl FnOnce(&mut Self) -> FormEvent) -> FormEvent {
-        // The plugin can close the widget directly between events.
-        if self.dropdown_revision.is_some() && self.open_dropdown_index().is_none() {
-            self.reset_dropdown_tracking();
-        }
         let event = dispatch(self);
-        // Opening and navigating an unchanged list can all happen in one batch.
-        // Only a draw that emits options may advance the revision once open.
+        // Empty suggestions can close a Combo and Down can reopen it in the
+        // same batch. Update layout immediately, but keep the visible revision.
         if let Some(Focus::Field(i)) = self.focus
             && let Some(dropdown) = self.fields[i].dropdown_mut()
             && dropdown.is_open()
@@ -964,7 +960,7 @@ impl Form {
             self.dropdown_revision
                 .get_or_insert_with(|| dropdown.list_mut().revision().clone());
         } else {
-            self.reset_dropdown_tracking();
+            self.reserve_dropdown_row = false;
         }
         event
     }
@@ -1604,6 +1600,12 @@ impl Form {
         }
 
         // 3. The dropdown last, so it lands on top of the rows it covers.
+        // A drawn dismissal ends the interaction only after editing ends.
+        // An open but clipped list also keeps its last visible revision.
+        if self.dropdown_revision.is_some() && !self.editing && self.open_dropdown_index().is_none()
+        {
+            self.reset_dropdown_tracking();
+        }
         for field in self.fields.iter_mut() {
             if let Some(dropdown) = field.dropdown_mut() {
                 let max_rows = dropdown

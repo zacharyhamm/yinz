@@ -1372,6 +1372,96 @@ fn preopened_dropdown_keeps_its_revision_without_changing_direct_layout() {
 }
 
 #[test]
+fn viewport_combo_reopened_before_redraw_preserves_the_draft_until_confirmation() {
+    use FormEvent::*;
+    let combo = Combo::new(["One", "Two"]).with_text("o");
+    let mut drawn = Form::new().combo("mode", "Mode", combo);
+    let enter = key(BareKey::Enter);
+    assert_eq!(drawn.handle_key_in_viewport(enter.clone()), FocusMoved);
+    drawn.render_buffer_in_viewport(0, 0, 40, 4);
+    assert_eq!(drawn.overlay_rect(), Some(Rect::new(0, 1, 40, 2)));
+
+    for (explicit_open, first, draw_closed) in [
+        (false, "Other", false),
+        (false, "Other", true),
+        (true, "Other", false),
+        (true, "One", false),
+    ] {
+        let mut form = drawn.clone();
+        if explicit_open {
+            assert_eq!(form.handle_key_in_viewport(key(BareKey::Esc)), FocusMoved);
+        } else {
+            form.combo_by_id_mut("mode")
+                .unwrap()
+                .set_suggestions(vec![]);
+        }
+        if draw_closed {
+            form.render_buffer_in_viewport(0, 0, 40, 4);
+            assert_eq!(form.overlay_rect(), None);
+        }
+        let combo = form.combo_by_id_mut("mode").unwrap();
+        assert!(!combo.is_open());
+        combo.set_suggestions(vec![first.into(), "Two".into()]);
+        if explicit_open {
+            combo.open();
+        }
+        assert_eq!(form.handle_key_in_viewport(key(BareKey::Down)), FocusMoved);
+        assert_eq!(
+            form.combo_by_id("mode").unwrap().highlighted_suggestion(),
+            Some(first)
+        );
+        let mut direct = form.clone();
+        assert_eq!(
+            direct.handle_key(enter.clone()),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(direct.text("mode"), first);
+
+        if first != "One" {
+            assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+            assert_eq!(form.text("mode"), "o");
+            assert!(form.is_editing());
+            assert!(form.combo_by_id("mode").unwrap().is_open());
+            form.render_buffer_in_viewport(0, 0, 40, 1);
+            assert_eq!(form.overlay_rect(), None);
+            assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+            let frame = form.render_buffer_in_viewport(0, 0, 40, 4);
+            assert_eq!(frame.cursor, Some(Some((7, 0))));
+        }
+        assert_eq!(
+            form.handle_key_in_viewport(enter.clone()),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(form.text("mode"), first);
+        assert!(!form.is_editing());
+    }
+}
+
+#[test]
+fn viewport_combo_reopened_after_leaving_edit_mode_starts_a_new_interaction() {
+    use FormEvent::*;
+    let mut form = Form::new().combo("mode", "Mode", Combo::new(["One", "Two"]));
+    let enter = key(BareKey::Enter);
+    assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+    form.render_buffer_in_viewport(0, 0, 40, 4);
+    assert_eq!(form.handle_key_in_viewport(key(BareKey::Esc)), FocusMoved);
+    assert_eq!(form.handle_key_in_viewport(key(BareKey::Esc)), FocusMoved);
+    assert!(!form.is_editing());
+    form.render_buffer_in_viewport(0, 0, 40, 4);
+    assert_eq!(form.overlay_rect(), None);
+    form.combo_by_id_mut("mode")
+        .unwrap()
+        .set_suggestions(vec!["Other".into()]);
+    assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+    assert_eq!(form.handle_key_in_viewport(key(BareKey::Down)), FocusMoved);
+    assert_eq!(
+        form.handle_key_in_viewport(enter),
+        FieldChanged("mode".into())
+    );
+    assert_eq!(form.text("mode"), "Other");
+}
+
+#[test]
 fn viewport_menu_clipped_draw_cannot_confirm_a_replacement() {
     use FormEvent::*;
     for combo in [false, true] {
