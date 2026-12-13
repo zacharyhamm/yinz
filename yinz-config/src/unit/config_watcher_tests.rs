@@ -1302,6 +1302,59 @@ fn plugin_runners_save_during_partial_main_rewrite() {
 }
 
 #[test]
+fn plugin_runners_save_keeps_current_layout_winners() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let old = dir.path().join("old.kdl");
+    let new = dir.path().join("new.kdl");
+    let overlay = dir.path().join("config.d");
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(dir.path().into()),
+        search: ConfigSearch::empty(),
+    };
+    fs::write(&old, "layout { pane; }").unwrap();
+    fs::write(&new, "layout { pane; }\nplugin_runners { extra \"new\"; }").unwrap();
+    fs::write(
+        &main,
+        format!(
+            "default_layout \"{}\"\nplugin_runners {{ sibling \"S\"; }}",
+            old.display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(&overlay).unwrap();
+    fs::write(overlay.join("zz.kdl"), r#"plugin_runners { demo "C"; }"#).unwrap();
+    let seed = dirs.observe(Some(&main)).unwrap();
+    fs::write(&main, format!("default_layout \"{}\"", new.display())).unwrap();
+    Config::write_managed_fragment(&overlay, r#"plugin_runners { demo "B"; }"#).unwrap();
+    let current = dirs.observe(Some(&main)).unwrap();
+    assert_eq!(current.resolved.plugin_runners["demo"].program, "C");
+    assert_eq!(current.resolved.plugin_runners["extra"].program, "new");
+    let mut expected = current.resolved;
+    expected.plugin_runners.insert(
+        "sibling".into(),
+        seed.resolved.plugin_runners["sibling"].clone(),
+    );
+    for retired in [false, true] {
+        if retired {
+            fs::remove_file(&old).unwrap();
+        }
+        let view = dirs
+            .observe_after_save(
+                Some(&main),
+                Some(&seed.main_revision),
+                &seed.resolved.plugin_runners,
+            )
+            .unwrap();
+        assert_eq!(view.resolved.plugin_runners, expected.plugin_runners);
+        assert!(!view.resolved.client_settings_changed(&expected));
+        assert_eq!(view.main_revision, seed.main_revision);
+    }
+}
+
+#[test]
 fn plugin_runners_watcher_retry_settles_and_reclassifies() {
     use std::fs;
 

@@ -2107,25 +2107,62 @@ impl ConfigWatchDirs {
             })
     }
 
-    /// A single checked read can see valid but incomplete KDL. If a watched main
-    /// changed and runners disappeared, apply the current drop-ins and layout
-    /// over the last accepted main until the watcher confirms the new contents.
+    /// A single checked read can see valid but incomplete KDL. Keep the current
+    /// layers' winners and defer suspected main-file removals to the watcher.
     pub fn observe_after_save(
         &self,
         main: Option<&Path>,
         baseline: Option<&MainConfigRevision>,
         confirmed: &PluginRunners,
     ) -> Result<DiskConfigObservation, ConfigError> {
-        let current = self.observe(main)?;
+        let mut current = self.observe(main)?;
         if let (Some(path), Some(previous)) = (main, baseline)
             && previous != &current.main_revision
             && confirmed
                 .keys()
                 .any(|name| !current.resolved.plugin_runners.contains_key(name))
         {
-            return self.compose(path, &previous.0);
+            // Replaying the previous main can distinguish a removed drop-in
+            // from a truncated main. Its layout may already be gone, though.
+            // In that case retain only the missing names at their last known
+            // values. Keep the comparison revision across intervening saves.
+            let replay = self.compose(path, &previous.0);
+            let fallback = match &replay {
+                Ok(view) => &view.resolved.plugin_runners,
+                Err(_) => confirmed,
+            };
+            for name in confirmed.keys() {
+                if !current.resolved.plugin_runners.contains_key(name)
+                    && let Some(value) = fallback.get(name)
+                {
+                    current
+                        .resolved
+                        .plugin_runners
+                        .insert(name.clone(), value.clone());
+                    current.main_revision.clone_from(previous);
+                }
+            }
         }
         Ok(current)
+    }
+
+    /// Replay explicit settings against their resolved winners, independently
+    /// of any client overrides included in a runtime save candidate.
+    pub fn apply_saved_fragment(
+        &self,
+        main: Option<&Path>,
+        resolved: &Config,
+        fragment: &str,
+    ) -> Result<Config, ConfigError> {
+        let layers = self.layers();
+        let layout_dir = home::get_layout_dir(layers.clone());
+        Config::from_kdl_with(
+            fragment,
+            Some(resolved.clone()),
+            ConfigRead::Checked,
+            layout_dir.as_deref(),
+        )?
+        .resolve_repositories_in(main, self.repository_dir(layers.as_deref()))
     }
 
     pub async fn watch_seeded<F, Fut>(

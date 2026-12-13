@@ -891,6 +891,19 @@ impl DiskSource {
             .ok();
         (started, config)
     }
+
+    // Replaying the fragment on disk excludes unrelated client overrides from
+    // the comparison. If replay fails we can still use the resolved settings.
+    fn settings_match(&self, fragment: &str, candidate: &Config, resolved: &Config) -> bool {
+        SessionConfiguration::same_disk_settings(candidate, resolved)
+            || self
+                .dirs
+                .apply_saved_fragment(self.main.as_deref(), resolved, fragment)
+                .map_err(|e| anyhow!("{}", e.diagnostic_message()))
+                .context("checking mixed save against resolved settings")
+                .to_log()
+                .is_ok_and(|applied| SessionConfiguration::same_disk_settings(&applied, resolved))
+    }
 }
 
 /// The server serializes saves and deliveries. A queued read overtaken by a save
@@ -1227,8 +1240,16 @@ fn reconfigure_target(
         // managed validation, persistence and checked reread.
         let (definitions, only) = Config::runner_fragment(&config).map_err(|e| anyhow!("{e}"))?;
         let written = writer(&config)?.map(|_| disk.observe());
+        // Parsing actions can read layouts. Keep this check outside the session lock too.
+        let scope = match &written {
+            _ if only => SaveScope::Runners,
+            Ok((_, Some(view))) if !definitions.is_empty() => SaveScope::Mixed {
+                shadowed: !disk.settings_match(&config, &save.candidate, &view.resolved),
+            },
+            _ => SaveScope::Settings,
+        };
         with_session_mut(session_data, |session| {
-            update_new_saved_config(session, save, definitions, only, written)
+            update_new_saved_config(session, save, definitions, scope, written)
         })?
         .context("session is unavailable")??;
     }
@@ -1728,17 +1749,23 @@ struct PendingSave {
     fallback: Option<SessionConfiguration>,
 }
 
+enum SaveScope {
+    Runners,
+    Settings,
+    Mixed { shadowed: bool },
+}
+
 fn update_new_saved_config(
     session: &mut SessionMetaData,
     save: PendingSave,
     definitions: PluginRunners,
-    only: bool,
+    scope: SaveScope,
     written: WriteResult<(Instant, Option<DiskConfigObservation>)>,
 ) -> Result<()> {
     let PendingSave {
         client,
         mut candidate,
-        source,
+        mut source,
         changed,
         fallback,
     } = save;
@@ -1774,11 +1801,10 @@ fn update_new_saved_config(
     let state = &mut session.session_configuration;
     state.last_disk_check = Some(started);
     let previous = state.saved_config.plugin_runners.clone();
-    state.set_application_theme_source(source);
     // Only explicitly saved names supersede runtime overrides. Other changes on disk
     // are reconciled against the independently composed last good observation.
     let mut saved = previous.clone();
-    let mixed_runners = !only && !definitions.is_empty();
+    let only = matches!(scope, SaveScope::Runners);
     for (name, definition) in definitions {
         state.pending_runner_saves.insert(
             name.clone(),
@@ -1795,7 +1821,20 @@ fn update_new_saved_config(
         let view = observation.resolved;
         // Check before reconciliation advances the disk table. A mixed fragment
         // can still change only runners on disk, even with a different live shell.
-        runner_echo = mixed_runners && state.runner_projection(&view);
+        if let SaveScope::Mixed { shadowed } = scope
+            && state.runner_projection(&view)
+        {
+            // Apply any settings won by a later layer now, before suppressing
+            // the echo. A delayed full reload would discard newer live edits.
+            if shadowed {
+                source = view.clone();
+                candidate = Config {
+                    plugin_runners: candidate.plugin_runners,
+                    ..view.clone()
+                };
+            }
+            runner_echo = true;
+        }
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if !only {
@@ -1816,6 +1855,7 @@ fn update_new_saved_config(
             }
         }
     }
+    state.set_application_theme_source(source);
     let mut changes = if only {
         state.install_runners(candidate.plugin_runners);
         state.runner_echo = true;

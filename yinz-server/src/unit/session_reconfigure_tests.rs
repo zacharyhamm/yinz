@@ -489,14 +489,14 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
                 source,
                 fallback: None,
             };
-            let (definitions, only) = Config::runner_fragment(&fragment).unwrap();
+            let (definitions, _) = Config::runner_fragment(&fragment).unwrap();
             let disk = session.disk_source();
             let session = Arc::new(RwLock::new(Some(session)));
             let written = write_managed_config_fragment(&session, &fragment)
                 .unwrap()
                 .map(|_| disk.observe());
             with_session_mut(&session, |session| {
-                update_new_saved_config(session, save, definitions, only, written)
+                update_new_saved_config(session, save, definitions, SaveScope::Settings, written)
             })
             .unwrap()
             .unwrap()
@@ -1687,6 +1687,63 @@ mod rebind_saves {
     }
 
     #[test]
+    fn plugin_runners_save_with_retired_main_layout() {
+        use std::fs;
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let layout = f.dir.path().join("retired.kdl");
+        fs::write(&layout, "layout { pane; }").unwrap();
+        let overlay = f.dir.path().join("config.d");
+        fs::create_dir_all(&overlay).unwrap();
+        fs::write(overlay.join("zz.kdl"), r#"plugin_runners { demo "C"; }"#).unwrap();
+        let seed = f.seed(&format!(
+            "default_layout \"{}\"\nplugin_runners {{ sibling \"S\"; }}",
+            layout.display()
+        ));
+        f.apply(CLIENT, r#"plugin_runners { sibling "R"; }"#, false, false)
+            .unwrap();
+        let live = f.client_config(CLIENT);
+        assert_eq!(live.plugin_runners["demo"].program, "C");
+        f.drain();
+
+        fs::write(f.dir.path().join("config.kdl"), "").unwrap();
+        fs::remove_file(layout).unwrap();
+        // Also save again before settlement. Neither read confirms the removal.
+        for _ in 0..2 {
+            f.apply(CLIENT, B, true, false).unwrap();
+            assert_eq!(f.client_config(CLIENT).plugin_runners, live.plugin_runners);
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(
+                    state.saved_config.plugin_runners,
+                    seed.resolved.plugin_runners
+                );
+                assert_eq!(state.enqueued_runners, live.plugin_runners);
+                assert!(state.pending_runner_saves.is_empty());
+            });
+            f.silent();
+        }
+
+        let settled = f.observe_change(seed, |c| !c.plugin_runners.contains_key("sibling"));
+        assert_eq!(settled.config.plugin_runners["demo"].program, "C");
+        for first in [true, false] {
+            assert_eq!(
+                handle_disk_change(&f.session, settled.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            let winners = &settled.config.plugin_runners;
+            assert_eq!(&f.client_config(CLIENT).plugin_runners, winners);
+            let messages = f.messages();
+            let replacements = messages.iter().filter_map(|message| match message {
+                ReplacePluginRunners(table) => Some(table),
+                _ => None,
+            });
+            assert!(replacements.eq(first.then_some(winners)));
+        }
+    }
+
+    #[test]
     fn plugin_runners_queued_save_during_in_place_rewrite() {
         use std::fs;
         use PluginInstruction::*;
@@ -1845,6 +1902,58 @@ mod rebind_saves {
         f.silent();
         drop(reply);
         watcher.join();
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_shadowed_setting() {
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(overlay.join("zz.kdl"), r#"default_shell "/bin/sh""#).unwrap();
+        let seed = f.seed(A);
+        f.apply(
+            CLIENT,
+            &format!("{B}\ndefault_shell \"/bin/bash\""),
+            true,
+            true,
+        )
+        .unwrap();
+        let winner = Path::new("/bin/sh");
+        let written = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(written.options.default_shell.as_deref(), Some(winner));
+        assert_eq!(written.plugin_runners["demo"].program, "B");
+        assert!(matches!(f.messages().as_slice(), [
+            ReplacePluginRunners(table),
+            Reconfigure { default_shell: Some(TerminalAction::RunCommand(cmd)), was_written_to_disk: true, .. },
+            ReconcileBackgroundPlugins { .. }, DetectPluginConfigChanges(_)
+        ] if table == &written.plugin_runners && cmd.command == winner));
+        f.with(|s| {
+            assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == winner));
+        });
+        f.drain();
+
+        // A later runtime choice must survive even the first matching delivery.
+        f.apply(CLIENT, "mouse_mode false", false, false).unwrap();
+        f.drain();
+        let echo = f.observe_change(seed, |c| *c == written);
+        assert!(echo.requires_live_reload);
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            let live = f.client_config(CLIENT);
+            assert_eq!(live.options.mouse_mode, Some(false));
+            assert_eq!(live.options.default_shell.as_deref(), Some(winner));
+            assert_eq!(live.plugin_runners, written.plugin_runners);
+            f.with(|s| {
+                assert_eq!(s.session_configuration.saved_config.options.default_shell.as_deref(), Some(winner));
+                assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == winner));
+            });
+            f.silent();
+        }
     }
 
     #[test]
