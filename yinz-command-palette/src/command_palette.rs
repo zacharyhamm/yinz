@@ -2577,7 +2577,7 @@ impl CommandPalette {
     fn footer_help(&self, layout: &CommandPaletteLayout, width: usize) -> String {
         let form = self.frame.form();
         let help = if self.frame.busy {
-            "Working…  Esc Cancel"
+            "Working…  Esc cancels"
         } else if form.is_some_and(|f| f.confirmation) {
             "↑↓ Select  Enter Choose  PgUp/PgDn Details  Esc Back"
         } else if self.frame.metadata.is_some() && form.is_none() {

@@ -274,7 +274,7 @@ fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
     });
     assert!(footer(&palette, &narrower).contains("↑ 0 above"));
     palette.frame.busy = true;
-    assert!(footer(&palette, &layout).contains("Working…  Esc Cancel"));
+    assert!(footer(&palette, &layout).contains("Working…  Esc cancels"));
     assert!(!footer(&palette, &layout).contains("above"));
     palette.set_error("Validation error".into());
     assert!(footer(&palette, &layout).contains("Validation error"));
@@ -712,6 +712,47 @@ fn forms_edit_navigate_preserve_search_and_only_submit_from_button() {
     assert_eq!(palette.frame.form().unwrap().selected, 0);
     key(&mut palette, BareKey::Esc);
     assert_eq!(palette.frame.input.get_text(), "new");
+}
+
+#[test]
+fn plugin_close_shows_cancel_only_when_the_confirmation_accepts_keys() {
+    let surface = Viewport {
+        cols: 160,
+        rows: 24,
+        ..Default::default()
+    };
+    let mut palette = CommandPalette::default();
+    palette.push_view(1, "Close plugin…".into());
+    palette.set_sections(vec![section(
+        "Close plugin…",
+        vec![entry("2", "[plugin_2] fixture.scm", EntryKind::Plugin)],
+    )]);
+    palette.set_busy(true);
+    // The builtin integration test waits for "Cancel". A busy picker ignores
+    // Down, so a reply between Down and Enter would send Enter to Cancel.
+    let busy = render_at(&mut palette, surface).join("\n");
+    assert!(busy.contains("Working…"));
+    assert!(!busy.contains("Cancel"), "{busy}");
+
+    palette.set_busy(false);
+    palette.push_view(2, "Close plugin 2?".into());
+    palette.open_form(Form::new(
+        "close".into(),
+        "Close plugin 2?".into(),
+        vec![],
+        "Close plugin",
+        true,
+    ));
+    let ready = render_at(&mut palette, surface).join("\n");
+    assert!(ready.contains("Cancel"), "{ready}");
+    key(&mut palette, BareKey::Down);
+    assert_eq!(
+        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+        Outcome::Submit {
+            id: "close".into(),
+            values: vec![]
+        }
+    );
 }
 
 #[test]

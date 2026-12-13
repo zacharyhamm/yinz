@@ -2140,7 +2140,7 @@ fn session_palette_confirms_killing_others_and_deleting_their_saved_state() {
     });
     source.send_stdin(b"\x1b[B\r");
     source.wait_until("deletion acknowledged", |s| {
-        // The pending view replaces Esc Back with Working… Esc Cancel before deletion runs.
+        // The pending view replaces Esc Back with Working… before deletion runs.
         !s.contains("Esc Close") && !s.contains("Esc Back") && !s.contains("Working…")
     });
     assert!(!saved.exists());
