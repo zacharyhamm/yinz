@@ -2,6 +2,12 @@
 //! to inspect display bytes here. Process-wide print macros still go to
 //! the test process.
 //!
+//! The clock starts frozen. [Harness::advance] changes monotonic time only.
+//! Script subscription and timeout acknowledgements with [Harness::expect],
+//! then deliver [Event::Timer] with [Harness::update]. For command results,
+//! echo the context or ID from [Harness::commands]. A callback error appears
+//! on the next delivery, so include that grant in a negative test.
+//!
 //! A delivered turn returns a [Finished] even when the hook panics. Use
 //! `?` on each delivery and finish a positive test with [Harness::verify]
 //! to check every result and the script. For an expected failure, assert
@@ -102,9 +108,14 @@ pub struct Harness<P> {
 impl<P: Plugin> Harness<P> {
     pub fn start(plugin: P, init: Initialize) -> Result<Self, Error> {
         let io = Memory::new(init)?;
-        Ok(Self {
-            driver: Driver::start(plugin, io)?,
-        })
+        let mut driver = Driver::start(plugin, io)?;
+        driver.tasks.freeze();
+        Ok(Self { driver })
+    }
+    /// The Harness clock starts frozen. Advancing it never runs callbacks.
+    /// Deliver a Timer update explicitly to wake due waits.
+    pub fn advance(&mut self, by: std::time::Duration) -> Result<(), Error> {
+        self.driver.tasks.advance(by)
     }
     pub fn ready(&self) -> &Ready {
         self.driver.wire.session.ready()

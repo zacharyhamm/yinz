@@ -3,7 +3,7 @@
 See the [crate documentation](src/lib.rs) for a complete plugin and a
 Git revision recipe. The [standalone consumer](src/unit/consumer) uses a
 local path with a separate lockfile. The [harness](src/testing.rs) drives
-the same synchronous dispatcher without starting a session.
+the same dispatcher and callback queue without starting a session.
 
 ## Offline checks
 
@@ -31,7 +31,8 @@ matching PASS. Run the scripted v1 control separately.
 
 ```sh
 set -e
-for name in sdk_v1_lifecycle_one_host_call sdk_attachment_cleanup \
+for name in sdk_deferred_delivery sdk_deferred_cleanup \
+    sdk_v1_lifecycle_one_host_call sdk_attachment_cleanup \
     sdk_stdout_stray_output sdk_panic_after_reply sdk_inherited_stdio_cleanup \
     sdk_setup_and_bad_input sdk_deadline_kills_waiting_hook sdk_interrupt_reaps_runner
 do
@@ -44,13 +45,19 @@ cargo x test -- -p yinz-plugin-protocol --features process-supervisor,test-suppo
     --test v1_conformance -j 1 --no-tests fail
 ```
 
+The deferred delivery selection checks typed replies, attachment scope,
+private permission outcomes and frame publication. The cleanup selection
+checks timer delivery, one-shot diagnostics and unload with an open picker.
+Both use an inert public v1 peer with scripted grants.
+
 ## Normal dependencies
 
 Measured with Cargo and rustc 1.100.0 on `x86_64-unknown-linux-gnu` with
 default features. The locked graph has 51 distinct name/version pairs
 including the root. Paths below use `<workspace>` for the checkout.
 The two direct dependencies enable no features. The protocol supervisor
-and both fixture binaries are outside this graph.
+and both fixture binaries are outside this graph. Rechecked for #411 with
+the same toolchain and target. The normalized output matches #410 exactly.
 
 ```text
 $ env CARGO_NET_OFFLINE=true cargo tree --locked -p yinz-plugin-sdk -e normal

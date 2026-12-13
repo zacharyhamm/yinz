@@ -10,8 +10,9 @@ their typed byte positions. Issue #458 adds the typed bare command encoder.
 Issue #398 adds engine-free model selection and typed encoding and decoding for
 every granted synchronous command success. Issue #516 connects production
 dispatch and Steel callbacks to the same command-selected models.
-The [Rust SDK](../yinz-plugin-sdk/src/lib.rs) (#410) runs a synchronous
-parent over public v1 and exposes a [session-free test host](../yinz-plugin-sdk/src/testing.rs).
+The [Rust SDK](../yinz-plugin-sdk/src/lib.rs) (#410, #411) runs a public v1
+parent with synchronous hooks and optional owned callbacks. Its
+[session-free test host](../yinz-plugin-sdk/src/testing.rs) uses the same driver.
 See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
 Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
@@ -846,6 +847,15 @@ always travels by value. The split costs at most 201,328,712 bytes.
 
 ## Call model
 
+**Implemented (#411)** · In Rust, ordinary hooks see the delivery before
+matched callbacks run under their original actors. Command and web results
+echo a reserved context entry. Picker and private permission completions use
+separate request IDs. Timers retain confirmed host sleeps through early
+hints. A returned callback error is reported once on the next Call, which
+skips guest entry. The host may dispose instead. Only explicitly marked
+command, web and timer waits delay unload. The host can interrupt before
+Cancel. See the [Rust SDK contract](../yinz-plugin-sdk/src/lib.rs).
+
 **Decision** (Q4): the protocol is strictly host-driven, for parent and worker
 roles alike. A runner writes a frame only while a call is in flight: zero or more
 `HostCall` frames, then exactly one `Finished`. Between calls a runner cannot wake
@@ -1045,7 +1055,7 @@ with Cargo 1.100.0, the locked normal graph went from 164 to 81 packages for
 `yinz-tile` and from 168 to 86 for `yinz-tile-markdown`. Each count uses a
 separate `cargo tree --locked -p <package> -e normal --prefix none --format '{p}'`
 with default features and counts distinct package name and version pairs,
-including the selected package. The synchronous SDK (#410) uses the split
+including the selected package. The Rust SDK (#410) uses the split
 types from #206. Widget helpers and Rust workers belong to #413 and #412.
 
 Reserve stdout for v1 protocol frames, each with a four-byte big-endian length
@@ -1097,6 +1107,14 @@ size, or "unchanged" when no frame has settled. A frame that settles after the
 that settles it: the `update` that delivers its reply or `Timer` event, or a
 `pipe`, `palette`, `web`, `permission-result` or `tick`. The host then calls
 `render` again for that client and size.
+
+**Implemented (#411)** · Rust parents can override `Plugin::render_frame`.
+The SDK binds a fresh pending task to the exact attachment and size, drains
+callbacks and returns a same-call completion immediately. Later completion
+requests redraw. Independent redraw requests survive batching and refresh
+the key after pending work settles. Resize preserves published fallbacks.
+Retirement releases all sizes for the attachment. The default `render`
+hook has no frame cache.
 
 *Today* Steel's `Render` drains continuations and returns the accepted frame.
 If a deferred frame settles during that drain, the SDK leaves its dirty bit
@@ -2155,7 +2173,7 @@ owning issue.
 | Rust SDK distribution | `yinz-plugin-sdk` | Local path or Git revision containing the SDK | #410 | **Implemented** |
 | 80 native bindings, `yinz-ui-call`, `yinz-ui-pure` | `yinz-steel/src/ui/` | Kept as a Steel-runner extension; host answers for other runners | #419 | **Decision** |
 | Compilation-worker tooling (`yinz plugins check`, `format`, `write`, `edit`) | `yinz-plugin-authoring` | Kept as a Steel-runner extension; manifest check and listing for other runners | #414 | **Decision** |
-| `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for synchronous calls | #410 | **Implemented** |
+| `.test.scm` unit tests | Steel test runner | Steel-only. Rust plugins use `testing::Harness` for hooks and deferred work | #410, #411 | **Implemented** |
 | `.integration.test.scm` session tests | Steel test runner | Kept for Steel; integration suites for other runners | #416 | **Decision** |
 | `yinz repl` | `steel/repl.rs`, CLI | Only Eval remains behind `eval`. Value and Invoke are internal | #397, #401 | **Decision** |
 | `confine_process` | `yinz-steel/src/worker/server.rs` | Kept as a Steel-runner extension; host descriptor closing at spawn for other runners | #404 | **Decision** |

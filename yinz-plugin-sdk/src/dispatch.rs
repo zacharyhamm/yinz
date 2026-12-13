@@ -1,6 +1,7 @@
 use crate::v1::{Actor, Call, Finished, Initialize, Operation, Status, Value, CODEC, PORTS};
 use crate::{
     capture::{fail, Budget, Buffer, Display},
+    deferred::{Rendered, Tasks},
     protocol,
     wire::{Transport, Wire},
     Error, Host, Plugin,
@@ -33,6 +34,7 @@ pub(crate) struct Driver<P, T> {
     pub init: Initialize,
     pub budget: Budget,
     state: Lifecycle,
+    pub tasks: Tasks,
 }
 
 impl<P: Plugin, T: Transport> Driver<P, T> {
@@ -41,6 +43,7 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         Ok(Self {
             plugin,
             wire,
+            tasks: Tasks::new(init.plugin.generation)?,
             init,
             budget: Budget::full(PORTS),
             state: Lifecycle::default(),
@@ -49,6 +52,10 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
 
     /// Process one grant. False means idle EOF.
     pub fn step(&mut self) -> Result<bool, Error> {
+        self.turn().inspect_err(|_| self.discard_tasks())
+    }
+
+    fn turn(&mut self) -> Result<bool, Error> {
         let Some(call) = self.wire.next()? else {
             return Ok(false);
         };
@@ -58,6 +65,10 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         let mut log = Buffer::new(budget.log);
         let mut display = self.wire.io.capture(budget.display).map_err(Error::wire)?;
         let result = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(diagnostic) = self.tasks.diagnostic.take() {
+                self.tasks.skip(call.operation);
+                return Err(diagnostic);
+            }
             self.dispatch(call, &mut state, &mut f, &mut display, &mut log)
         }));
         let entered = match result {
@@ -68,18 +79,29 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             },
             Err(payload) => {
                 fail(&mut f, panic_message(payload));
+                self.discard_tasks();
                 true
             },
         };
         f.exchange_id = self.wire.session.current();
         budget.publish(display.drain().map_err(Error::wire)?, log, &mut f);
-        if self.wire.finish(f)? {
+        let published = self.wire.finish(f)?;
+        if published {
+            self.tasks.publish();
             self.state = state;
         } else if entered {
             self.state.phase = Phase::Quarantined;
+            self.discard_tasks();
         }
         self.budget = budget;
         Ok(true)
+    }
+
+    fn discard_tasks(&mut self) {
+        // Captures can have guest destructors, including during quarantine.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.tasks.clear())) {
+            std::mem::forget(payload);
+        }
     }
 
     // Semantic rejections must precede guest entry. The protocol already
@@ -99,8 +121,11 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
         match (&state.phase, &op) {
             (Quarantined, _) => return Err("plugin quarantined".into()),
             (Unloading(actor) | Finished(actor), UnloadStatus) => {
-                f.value = Ok(Value::Status(Status { finished: true }));
-                state.phase = Finished(actor.clone());
+                let finished = self.tasks.finished();
+                f.value = Ok(Value::Status(Status { finished }));
+                if finished {
+                    state.phase = Finished(actor.clone());
+                }
                 return Ok(());
             },
             (Cancelled, UnloadStatus) => {
@@ -109,7 +134,6 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             },
             (Finished(actor), Cancel) if Some(actor) == call.actor.as_ref() => {
                 state.phase = Cancelled;
-                return Ok(());
             },
             (Active, UnloadStatus | Cancel) => return Err("premature cleanup operation".into()),
             (Active, Load(_)) if state.loaded => return Err("duplicate load".into()),
@@ -117,11 +141,18 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             _ => return Err("invalid operation during cleanup".into()),
         }
         if let RetireClient(retire) = op {
+            self.tasks.retire(&retire.client);
             self.plugin.retire_client(retire.client);
             return Ok(());
         }
         let actor = call.actor.ok_or("missing acting client")?;
+        let loading = matches!(op, Load(_));
+        let mut cached = None;
+        self.tasks.begin();
         let mut host = Host {
+            tasks: &mut self.tasks,
+            frame: None,
+            cleanup: matches!(op, Unload),
             actor: &actor,
             context: &self.init,
             wire: &mut self.wire,
@@ -149,13 +180,13 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                     &mut host,
                 );
                 state.loaded = true;
-                host.redraw |= load.initial_render;
-                state.redraw = host.redraw;
+                f.render_requested = load.initial_render;
             },
             Update(event) => {
                 let event = protocol::decode_event(event.event)
                     .map_err(|e| format!("invalid event: {e:#}"))?;
-                f.render_requested = self.plugin.update(event, &mut host);
+                host.tasks.event(&event);
+                host.redraw |= self.plugin.update(event, &mut host);
             },
             Pipe(delivery) => {
                 let bytes = CODEC
@@ -164,17 +195,24 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                 let message = CODEC
                     .read_json(&mut bytes.as_slice())
                     .map_err(|e| format!("invalid pipe: {e}"))?;
-                f.render_requested = self.plugin.pipe(message, &mut host);
+                host.redraw |= self.plugin.pipe(message, &mut host);
             },
             Web(web) => self.plugin.web(web.request, &mut host),
             Palette(delivery) => self.plugin.palette(delivery.message, &mut host),
-            PermissionResult(permission) => self.plugin.permission_result(permission, &mut host),
-            Render(size) => {
-                f.value = Ok(Value::Frame(self.plugin.render(
-                    size.rows,
-                    size.columns,
-                    &mut host,
-                )))
+            PermissionResult(permission) => {
+                host.tasks.permission(&permission);
+                self.plugin.permission_result(permission, &mut host);
+            },
+            Render(size) => match host.render(&mut self.plugin, size.rows, size.columns) {
+                Rendered::Immediate(text) => f.value = Ok(Value::Frame(text)),
+                Rendered::Cached(key) => cached = Some(key),
+            },
+            Cancel => {
+                if let Err(error) = host.final_release() {
+                    // Revocation is irreversible. Never retry a failed Cancel.
+                    fail(f, format!("{error:.1024}"));
+                }
+                return Ok(());
             },
             Tick => f.render_requested = std::mem::take(&mut state.redraw),
             Unload => {
@@ -184,7 +222,22 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
             },
             _ => return Err("unsupported operation".into()),
         }
-        f.render_requested |= host.redraw;
+        let settled = match host.drain() {
+            Ok(settled) => settled,
+            Err(error) if loading || host.cleanup => {
+                // A failed entry cannot safely replay a one-shot lifecycle hook.
+                fail(f, format!("{error:.1024}"));
+                return Ok(());
+            },
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(key) = cached {
+            f.value = Ok(host.tasks.select(key));
+        }
+        f.render_requested |= host.redraw || settled;
+        if loading {
+            state.redraw = f.render_requested;
+        }
         f.loaded = state.loaded;
         Ok(())
     }

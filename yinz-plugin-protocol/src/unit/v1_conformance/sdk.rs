@@ -528,3 +528,445 @@ fn sdk_setup_and_bad_input() -> Result<()> {
     }
     Ok(())
 }
+
+// This peer owns every grant and reply. A script step checks one entire
+// terminal at the final grant, including empty ports on pure operations.
+mod script {
+    use super::*;
+    use yinz_plugin_protocol::{encode_command, encode_event};
+    use yinz_types::{
+        data::{Event as E, EventType, PermissionType, PluginCommand as C},
+        pick::{PickCommand, PickKind, PickOptions},
+        units::FractionalSeconds,
+    };
+    pub(super) struct Ack(pub u8, pub C, pub Option<String>);
+    pub(super) fn ack(a: u8, c: C) -> Ack {
+        Ack(a, c, None)
+    }
+    pub(super) fn sub(a: u8, e: EventType) -> Ack {
+        ack(a, C::Subscribe([e].into()))
+    }
+    pub(super) fn unsub(a: u8, e: EventType) -> Ack {
+        ack(a, C::Unsubscribe([e].into()))
+    }
+    pub(super) fn write(a: u8, n: u8) -> Ack {
+        ack(a, C::Write(vec![n]))
+    }
+    pub(super) fn token(n: u8) -> String {
+        format!("yinz.sdk:7:{n}")
+    }
+    pub(super) fn request(a: u8, n: u8) -> Ack {
+        ack(
+            a,
+            C::RunCommand(
+                vec!["inert".into()],
+                Default::default(),
+                "/".into(),
+                [("yinz.sdk.request".into(), token(n))].into(),
+                None,
+                None,
+            ),
+        )
+    }
+    pub(super) fn pick(a: u8, n: u8) -> Ack {
+        ack(
+            a,
+            C::Pick(PickCommand::Start {
+                request_id: token(n),
+                options: PickOptions {
+                    kind: PickKind::File,
+                    roots: None,
+                    extensions: None,
+                    hidden: None,
+                    timeout_ms: None,
+                },
+            }),
+        )
+    }
+    pub(super) fn permit(n: u8) -> Ack {
+        Ack(
+            1,
+            C::RequestPluginPermissions(vec![PermissionType::ReadApplicationState]),
+            Some(token(n)),
+        )
+    }
+    pub(super) fn event(e: E) -> Operation {
+        Operation::Update(Event {
+            event: encode_event(&e).unwrap(),
+        })
+    }
+    pub(super) fn message(tag: &str, text: &str) -> Operation {
+        event(E::CustomMessage(tag.into(), text.into()))
+    }
+    pub(super) fn result(n: u8) -> Operation {
+        event(E::RunCommandResult(
+            Some(0),
+            vec![255],
+            vec![],
+            [("yinz.sdk.request".into(), token(n))].into(),
+        ))
+    }
+    pub(super) fn timer() -> Operation {
+        event(E::Timer(FractionalSeconds::new(0.0)))
+    }
+    pub(super) fn arm() -> Ack {
+        ack(1, C::SetTimeout(FractionalSeconds::new(0.0)))
+    }
+    pub(super) fn ordinary() -> Operation {
+        event(E::PermissionRequestResult(PermissionStatus::Granted))
+    }
+    pub(super) struct Script(Peer);
+    impl Script {
+        pub(super) fn start() -> Result<Self> {
+            let mut p = start("deferred")?;
+            assert_eq!(
+                p.turn(load(), Some(actor(1)), Entry::Enter, Group::Start)?,
+                success(3, Value::Unit, true)
+            );
+            Ok(Self(p))
+        }
+        pub(super) fn step(
+            &mut self,
+            a: u8,
+            op: Operation,
+            commands: Vec<Ack>,
+            value: Value,
+            dirty: bool,
+            output: &str,
+        ) -> Result<()> {
+            let entry = if matches!(
+                op,
+                Operation::Cancel | Operation::PermissionResult(_) | Operation::Tick
+            ) {
+                Entry::Restore
+            } else {
+                Entry::Enter
+            };
+            let group = if matches!(op, Operation::Unload | Operation::Render(_)) {
+                Group::Start
+            } else {
+                Group::Continue
+            };
+            let mut s = self.0.begin(op, (a != 0).then(|| actor(a)), entry, group)?;
+            for Ack(owner, command, permission_id) in commands {
+                let RunnerMessage::HostCall(c) = self.0.receive()? else {
+                    bail!("expected {command:?}")
+                };
+                let kind = CommandType::from(&command);
+                assert_eq!(
+                    c,
+                    HostCall {
+                        exchange_id: s.current(),
+                        actor: Some(Some(actor(owner))),
+                        permission_id,
+                        command: encode_command(command)?
+                    }
+                );
+                assert!(s.host_call(&c)?);
+                let value = if kind == CommandType::Pick {
+                    TypedReply::Pick(None)
+                } else {
+                    TypedReply::Unit(())
+                };
+                let reply = HostReply {
+                    exchange_id: c.exchange_id,
+                    next_id: s.next_id()?,
+                    reply: Ok(encode_host_reply(&kind, value)?),
+                };
+                s.reply(&reply)?;
+                self.0.send(HostMessage::HostReply(reply))?;
+            }
+            let message = self.0.receive()?;
+            let RunnerMessage::Finished(mut f) = message else {
+                bail!("unexpected {message:?}")
+            };
+            s.finish(&mut f)?;
+            assert_eq!(
+                f,
+                Finished {
+                    output: Port::Text(output.into()),
+                    ..success(s.current(), value, dirty)
+                }
+            );
+            self.0.state = Some(s);
+            Ok(())
+        }
+        pub(super) fn set(&mut self, text: &str) -> Result<()> {
+            self.step(1, message("render", text), vec![], Value::Unit, true, "")
+        }
+        pub(super) fn draw(&mut self, text: &str, hook: &str) -> Result<()> {
+            let output = if hook.is_empty() {
+                String::new()
+            } else {
+                format!("render/{hook}")
+            };
+            self.step(
+                1,
+                render(),
+                vec![],
+                Value::Frame(text.into()),
+                matches!(hook, "now" | "over"),
+                &output,
+            )
+        }
+        pub(super) fn pending(&mut self, n: u8, label: &str) -> Result<()> {
+            self.step(
+                1,
+                render(),
+                vec![sub(1, EventType::RunCommandResult), request(1, n)],
+                Value::Frame("F".into()),
+                false,
+                &format!("render/{label}"),
+            )
+        }
+        pub(super) fn settle(&mut self, n: u8) -> Result<()> {
+            self.step(
+                2,
+                result(n),
+                vec![unsub(1, EventType::RunCommandResult)],
+                Value::Unit,
+                true,
+                "update/",
+            )
+        }
+        pub(super) fn failed_tick(&mut self) -> Result<()> {
+            let id = self.0.state.as_ref().unwrap().next_id()?;
+            let f = self.0.turn(
+                Operation::Tick,
+                Some(actor(2)),
+                Entry::Restore,
+                Group::Continue,
+            )?;
+            assert_eq!(
+                f,
+                Finished {
+                    value: Err("SDK: once".into()),
+                    ..Finished::success(id, Value::Unit)
+                }
+            );
+            Ok(())
+        }
+        pub(super) fn finish(mut self) {
+            assert!(self.0.hooks.stderr.is_empty());
+            self.0.retire();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires retained SDK runner"]
+fn sdk_deferred_delivery() -> Result<()> {
+    use script::*;
+    use yinz_types::data::EventType::RunCommandResult;
+    let mut p = Script::start()?;
+    p.step(
+        1,
+        message("run", "1"),
+        vec![sub(1, RunCommandResult), request(1, 1)],
+        Value::Unit,
+        false,
+        "",
+    )?;
+    p.step(
+        2,
+        message("run", "2"),
+        vec![request(2, 2)],
+        Value::Unit,
+        false,
+        "",
+    )?;
+    p.step(
+        1,
+        result(2),
+        vec![write(2, 2), write(2, 12)],
+        Value::Unit,
+        true,
+        "update/",
+    )?;
+    p.step(
+        2,
+        result(1),
+        vec![write(1, 1), write(1, 11), unsub(1, RunCommandResult)],
+        Value::Unit,
+        true,
+        "update/",
+    )?;
+    p.step(
+        1,
+        message("permissions", ""),
+        (5..=8).map(permit).collect(),
+        Value::Unit,
+        false,
+        "",
+    )?;
+    p.step(2, ordinary(), vec![], Value::Unit, false, "ordinary")?;
+    for (id, outcome) in [
+        (5, Ok(PermissionStatus::Granted)),
+        (6, Ok(PermissionStatus::Denied)),
+        (7, Err("failed".into())),
+    ] {
+        let text = format!("private/{outcome:?}");
+        p.step(
+            2,
+            Operation::PermissionResult(Permission {
+                id: token(id),
+                outcome,
+            }),
+            vec![write(1, 20)],
+            Value::Unit,
+            false,
+            &text,
+        )?;
+    }
+    p.finish();
+    let mut p = Script::start()?;
+    p.draw("now", "now")?;
+    p.set("F")?;
+    p.draw("F", "F")?;
+    p.set("over")?;
+    p.draw("over", "over")?;
+    p.finish();
+    // Each batch has exactly the Render grants below. Nothing supplies an
+    // extra Tick between settlement and publication.
+    for sequence in 0..3 {
+        let mut p = Script::start()?;
+        p.set("F")?;
+        p.draw("F", "F")?;
+        p.set("X")?;
+        p.pending(1, "X")?;
+        if sequence == 2 {
+            p.step(2, message("refresh", "Y"), vec![], Value::Unit, true, "")?;
+            p.draw("F", "")?;
+        }
+        p.settle(1)?;
+        match sequence {
+            0 => {
+                p.draw("X", "")?;
+                p.draw("X", "")?;
+            },
+            1 => {
+                p.set("ready-Y")?;
+                p.draw("ready-Y", "ready-Y")?;
+            },
+            _ => {
+                p.pending(2, "Y")?;
+                p.settle(2)?;
+                p.draw("Y", "")?;
+                p.draw("Y", "")?;
+            },
+        }
+        p.step(
+            0,
+            Operation::RetireClient(Retire { client: actor(1) }),
+            vec![],
+            Value::Unit,
+            false,
+            "",
+        )?;
+        let n = if sequence == 2 { 3 } else { 2 };
+        p.set("X")?;
+        p.step(
+            1,
+            render(),
+            vec![sub(1, RunCommandResult), request(1, n)],
+            Value::Unchanged,
+            false,
+            "render/X",
+        )?;
+        p.step(
+            0,
+            Operation::RetireClient(Retire { client: actor(1) }),
+            vec![],
+            Value::Unit,
+            false,
+            "",
+        )?;
+        p.step(
+            2,
+            result(n),
+            vec![unsub(1, RunCommandResult)],
+            Value::Unit,
+            true,
+            "update/",
+        )?;
+        p.finish();
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires retained SDK runner"]
+fn sdk_deferred_cleanup() -> Result<()> {
+    use script::*;
+    use yinz_types::data::EventType::{PickResult, RunCommandResult, Timer};
+    let mut p = Script::start()?;
+    p.step(
+        1,
+        message("sleep", ""),
+        vec![sub(1, Timer), arm()],
+        Value::Unit,
+        false,
+        "",
+    )?;
+    p.step(
+        2,
+        timer(),
+        vec![write(1, 30), unsub(1, Timer)],
+        Value::Unit,
+        false,
+        "timer",
+    )?;
+    p.step(2, timer(), vec![], Value::Unit, false, "timer")?;
+    p.step(1, message("fail", ""), vec![], Value::Unit, false, "")?;
+    p.failed_tick()?;
+    p.step(2, Operation::Tick, vec![], Value::Unit, true, "")?;
+    p.step(2, Operation::Tick, vec![], Value::Unit, false, "")?;
+    p.finish();
+    let mut p = Script::start()?;
+    p.step(
+        1,
+        message("pick", ""),
+        vec![sub(1, PickResult), pick(1, 1)],
+        Value::Unit,
+        false,
+        "",
+    )?;
+    p.step(
+        2,
+        message("cleanup", ""),
+        vec![sub(2, RunCommandResult), request(2, 2)],
+        Value::Unit,
+        false,
+        "",
+    )?;
+    p.step(1, Operation::Unload, vec![], Value::Unit, false, "marked")?;
+    for _ in 0..2 {
+        p.step(
+            0,
+            Operation::UnloadStatus,
+            vec![],
+            Value::Status(Status { finished: false }),
+            false,
+            "",
+        )?;
+    }
+    p.step(
+        2,
+        result(2),
+        vec![write(2, 40), unsub(2, RunCommandResult)],
+        Value::Unit,
+        true,
+        "update/command/drop-command",
+    )?;
+    p.step(0, Operation::UnloadStatus, vec![], status(), false, "")?;
+    p.step(
+        1,
+        Operation::Cancel,
+        vec![unsub(1, PickResult)],
+        Value::Unit,
+        false,
+        "drop-pick",
+    )?;
+    p.finish();
+    Ok(())
+}

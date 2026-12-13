@@ -164,40 +164,79 @@ impl<T: Transport> Wire<T> {
     }
 }
 
+/// The payload can be staged before its subscription. The session still
+/// validates the actual grant at send time, after the subscription reply.
+pub(crate) struct Prepared {
+    call: HostCall,
+    frame: Vec<u8>,
+}
+
 pub(crate) trait Callback {
-    fn callback(
-        &mut self,
+    fn check(&self) -> Result<(), Error>;
+    fn frame_limit(&self) -> usize;
+    fn prepare(
+        &self,
         actor: &Actor,
         command: Json,
         permission_id: Option<String>,
-    ) -> Result<Json, Error>;
-}
-impl<T: Transport> Callback for Wire<T> {
+        after_subscription: bool,
+    ) -> Result<Prepared, Error>;
+    fn exchange(&mut self, prepared: Prepared) -> Result<Json, Error>;
     fn callback(
         &mut self,
         actor: &Actor,
         command: Json,
         permission_id: Option<String>,
     ) -> Result<Json, Error> {
+        let prepared = self.prepare(actor, command, permission_id, false)?;
+        self.exchange(prepared)
+    }
+}
+impl<T: Transport> Callback for Wire<T> {
+    fn check(&self) -> Result<(), Error> {
+        Wire::check(self)
+    }
+    fn frame_limit(&self) -> usize {
+        self.limits.frame
+    }
+    fn prepare(
+        &self,
+        actor: &Actor,
+        command: Json,
+        permission_id: Option<String>,
+        after_subscription: bool,
+    ) -> Result<Prepared, Error> {
         self.check()?;
         if !self.session.allows_host() {
             return Err(Error::local("no callback authority"));
         }
-        let exchange_id = self.session.current();
-        let next = successor(exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
-        let call = HostCall {
+        let mut exchange_id = self.session.current();
+        if after_subscription {
+            exchange_id = successor(exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
+        }
+        successor(exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
+        let message = RunnerMessage::HostCall(HostCall {
             exchange_id,
             actor: Some(Some(actor.clone())),
             command,
             permission_id,
+        });
+        let frame = FrameCodec::new(self.limits.frame)
+            .encode_json(&message)
+            .map_err(Error::local)?;
+        let RunnerMessage::HostCall(call) = message else {
+            return Err(Error::local("expected HostCall"));
         };
+        Ok(Prepared { call, frame })
+    }
+    fn exchange(&mut self, Prepared { call, frame }: Prepared) -> Result<Json, Error> {
+        self.check()?;
+        let next = successor(call.exchange_id, self.ceiling).ok_or(Error::GrantExhausted)?;
         let mut staged = self.session.clone();
         if !staged.host_call(&call).map_err(Error::local)? {
             return Err(Error::local("forbidden callback"));
         }
-        let frame = FrameCodec::new(self.limits.frame)
-            .encode_json(&RunnerMessage::HostCall(call))
-            .map_err(Error::local)?;
+        drop(call);
         // Even a hook which catches an error cannot write again until a
         // complete reply has transferred ownership of the next grant.
         self.begin_exchange()?;

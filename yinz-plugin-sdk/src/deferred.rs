@@ -1,0 +1,1059 @@
+//! The driver owns callbacks. The ready queue holds only identities so an ordinary
+//! hook or an earlier callback can still revoke a matched delivery.
+use crate::{
+    protocol,
+    types::{
+        data::EventType,
+        pick::{PickCommand, PickOptions},
+        units::FractionalSeconds,
+    },
+    v1::{Operation, Value},
+    Actor, CommandType, Error, Event, Frame, Host, Json, Permission, PermissionStatus,
+    PermissionType, PluginCommand as Command, TypedReply,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+const KEY: &str = "yinz.sdk.request";
+const PREFIX: &str = "yinz.sdk:";
+const MAX_READY: usize = 4096;
+
+/// An opaque cancellation handle, valid only in its originating driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskId {
+    driver: u64,
+    serial: u64,
+}
+
+#[derive(Debug)]
+pub struct CommandResult {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub context: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub struct WebResult {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+    pub context: BTreeMap<String, String>,
+}
+
+type Action = Box<dyn FnOnce(&mut Host<'_>, Input) -> Result<(), Error>>;
+enum Input {
+    Wake,
+    Run(CommandResult),
+    Web(WebResult),
+    Pick(Result<Option<String>, String>),
+    Permission(Result<PermissionStatus, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Defer,
+    Run,
+    Web,
+    Pick,
+    Permission,
+    Sleep { deadline: Instant, armed: bool },
+}
+impl Wait {
+    fn event(self) -> Option<EventType> {
+        Some(match self {
+            Self::Run => EventType::RunCommandResult,
+            Self::Web => EventType::WebRequestResult,
+            Self::Pick => EventType::PickResult,
+            Self::Sleep { .. } => EventType::Timer,
+            _ => return None,
+        })
+    }
+}
+
+struct Task {
+    actor: Actor,
+    wait: Wait,
+    action: Action,
+    input: Option<Input>,
+    cleanup: bool,
+    frame: Option<Key>,
+}
+
+struct Interest {
+    actor: Actor,
+    explicit: bool,
+    count: usize,
+    // A host error may follow a set mutation. Only a confirmed state
+    // can cover a new send, even when a previous waiter still exists.
+    confirmed: Option<bool>,
+    failed: bool,
+}
+impl Interest {
+    fn new(actor: &Actor) -> Self {
+        Self {
+            actor: actor.clone(),
+            explicit: false,
+            count: 0,
+            confirmed: Some(false),
+            failed: false,
+        }
+    }
+    fn wanted(&self) -> bool {
+        self.explicit || self.count != 0
+    }
+}
+
+const EVENTS: [EventType; 4] = [
+    EventType::RunCommandResult,
+    EventType::WebRequestResult,
+    EventType::PickResult,
+    EventType::Timer,
+];
+
+pub(crate) struct Tasks {
+    driver: u64,
+    prefix: String,
+    serial: u64,
+    live: BTreeMap<u64, Task>,
+    ready: VecDeque<u64>,
+    deadlines: BTreeSet<(Instant, u64)>,
+    interests: HashMap<EventType, Interest>,
+    cancel_picks: Vec<(Actor, String)>,
+    clock: Option<Instant>,
+    frames: BTreeMap<Key, History>,
+    publishing: Option<Key>,
+    pub diagnostic: Option<String>,
+}
+
+impl Tasks {
+    pub fn new(generation: u64) -> Result<Self, Error> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let driver = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::local("driver identities exhausted"))?;
+        Ok(Self {
+            driver,
+            prefix: format!("{PREFIX}{generation}:"),
+            serial: 0,
+            live: BTreeMap::new(),
+            ready: VecDeque::new(),
+            deadlines: BTreeSet::new(),
+            interests: HashMap::new(),
+            cancel_picks: vec![],
+            clock: None,
+            frames: BTreeMap::new(),
+            publishing: None,
+            diagnostic: None,
+        })
+    }
+    fn reserve(&mut self) -> Result<TaskId, Error> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or_else(|| Error::local("task identities exhausted"))?;
+        Ok(TaskId {
+            driver: self.driver,
+            serial: self.serial,
+        })
+    }
+    fn check(&self, id: TaskId) -> Result<u64, Error> {
+        if id.driver != self.driver {
+            return Err(Error::local("foreign task"));
+        }
+        Ok(id.serial)
+    }
+    fn token(&self, serial: u64) -> String {
+        format!("{}{serial}", self.prefix)
+    }
+    fn lookup(&self, token: &str, wait: Wait) -> Option<u64> {
+        let id = token.strip_prefix(&self.prefix)?.parse().ok()?;
+        let task = self.live.get(&id)?;
+        (task.wait == wait && self.token(id) == token).then_some(id)
+    }
+    fn queue(&mut self, id: u64, input: Input) {
+        if let Some(task) = self.live.get_mut(&id) {
+            task.input = Some(input);
+            self.ready.push_back(id);
+        }
+    }
+    fn take(&mut self, id: u64) -> Option<Task> {
+        let task = self.live.remove(&id)?;
+        if let Wait::Sleep { deadline, .. } = task.wait {
+            self.deadlines.remove(&(deadline, id));
+        }
+        if let Some(event) = task.wait.event()
+            && let Some(interest) = self.interests.get_mut(&event)
+        {
+            interest.count -= 1;
+            interest.actor = task.actor.clone();
+        }
+        Some(task)
+    }
+    fn revoke(&mut self, id: u64) {
+        if let Some(task) = self.take(id) {
+            if task.wait == Wait::Pick && task.input.is_none() {
+                self.cancel_picks.push((task.actor, self.token(id)));
+            }
+            if let Some(key) = task.frame
+                && let Some(history) = self.frames.get_mut(&key)
+                && history.pending == Some(id)
+            {
+                history.pending = None;
+            }
+        }
+    }
+    pub fn finished(&self) -> bool {
+        !self.live.values().any(|t| t.cleanup)
+    }
+    pub fn clear(&mut self) {
+        self.ready.clear();
+        self.frames.clear();
+        self.publishing = None;
+        self.cancel_picks.clear();
+        self.diagnostic = None;
+        while let Some((&id, _)) = self.live.first_key_value() {
+            self.take(id);
+        }
+    }
+    fn report(&mut self, error: Error) {
+        let message = self.diagnostic.get_or_insert_with(String::new);
+        if message.len() < 1024 {
+            if !message.is_empty() {
+                message.push_str(", ");
+            }
+            let detail = error.to_string();
+            let remaining = 1024usize.saturating_sub(message.len());
+            message.push_str(&detail[..detail.floor_char_boundary(remaining.min(detail.len()))]);
+            message.truncate(1024);
+        }
+    }
+    pub fn begin(&mut self) {
+        for i in self.interests.values_mut() {
+            i.failed = false;
+        }
+    }
+}
+
+impl Host<'_> {
+    /// All public command paths meet here, before projecting a typed reply.
+    pub(crate) fn direct(
+        &mut self,
+        mut command: Json,
+        permission: Option<String>,
+    ) -> Result<Json, Error> {
+        if permission.as_deref().is_some_and(|s| s.starts_with(PREFIX)) {
+            return Err(Error::local("reserved permission id"));
+        }
+        let recognized = [
+            "Subscribe",
+            "Unsubscribe",
+            "RunCommand",
+            "WebRequest",
+            "Pick",
+        ]
+        .iter()
+        .any(|tag| command.get(tag).is_some());
+        let decoded = recognized
+            .then(|| protocol::decode_command(command.clone()).ok())
+            .flatten();
+        let (subscribe, events) = match decoded {
+            Some(Command::Subscribe(events)) => (true, events),
+            Some(Command::Unsubscribe(events)) => (false, events),
+            Some(
+                Command::RunCommand(_, _, _, context, ..)
+                | Command::WebRequest(_, _, _, _, context, ..),
+            ) if context.contains_key(KEY) => return Err(Error::local("reserved request context")),
+            Some(Command::Pick(PickCommand::Start { request_id, .. }))
+                if request_id.starts_with(PREFIX) =>
+            {
+                return Err(Error::local("reserved picker id"))
+            },
+            _ => return self.wire.callback(self.actor, command, permission),
+        };
+        if !subscribe && let Some(list) = command["Unsubscribe"].as_array_mut() {
+            // Filter the original list, including alternate representations
+            // of unit variants understood by the command decoder.
+            if events
+                .iter()
+                .any(|e| self.tasks.interests.get(e).is_some_and(|i| i.count > 0))
+            {
+                list.retain(|v| {
+                    let Ok(Command::Unsubscribe(single)) =
+                        protocol::decode_command(crate::json!({"Unsubscribe":[v]}))
+                    else {
+                        return true;
+                    };
+                    !single
+                        .iter()
+                        .any(|e| self.tasks.interests.get(e).is_some_and(|i| i.count > 0))
+                });
+            }
+        }
+        let result = self.wire.callback(self.actor, command, permission);
+        for event in EVENTS.into_iter().filter(|e| events.contains(e)) {
+            let i = self
+                .tasks
+                .interests
+                .entry(event)
+                .or_insert_with(|| Interest::new(self.actor));
+            if result.is_ok() {
+                i.explicit = subscribe;
+                if subscribe || i.count == 0 {
+                    i.confirmed = Some(subscribe);
+                }
+            } else if matches!(result, Err(Error::Host(_))) && (subscribe || i.count == 0) {
+                i.confirmed = None;
+                i.failed = true;
+                i.actor = self.actor.clone();
+            }
+        }
+        result
+    }
+
+    fn send(&mut self, actor: &Actor, command: Command) -> Result<(), Error> {
+        let kind = CommandType::from(&command);
+        let command = protocol::encode_command(command).map_err(Error::local)?;
+        let value = self.wire.callback(actor, command, None)?;
+        Self::ack(kind, value)
+    }
+    fn ack(kind: CommandType, value: Json) -> Result<(), Error> {
+        let reply = protocol::decode_typed_reply(&kind, value)
+            .map_err(|e| Error::Reply(format!("{e:#}")))?;
+        match (kind, reply) {
+            (CommandType::Pick, TypedReply::Pick(None)) | (_, TypedReply::Unit(())) => Ok(()),
+            _ => Err(Error::Reply("unexpected acknowledgement".into())),
+        }
+    }
+
+    fn membership(&mut self, event: EventType, actor: &Actor, wanted: bool) -> Result<(), Error> {
+        let i = self
+            .tasks
+            .interests
+            .entry(event)
+            .or_insert_with(|| Interest::new(actor));
+        if i.confirmed == Some(wanted) {
+            return Ok(());
+        }
+        if i.failed {
+            return Err(Error::local("subscription unconfirmed"));
+        }
+        let result = self.send(
+            actor,
+            if wanted {
+                Command::Subscribe([event].into())
+            } else {
+                Command::Unsubscribe([event].into())
+            },
+        );
+        if let Some(i) = self.tasks.interests.get_mut(&event) {
+            i.actor = actor.clone();
+            if result.is_ok() {
+                i.confirmed = Some(wanted);
+            } else if matches!(result, Err(Error::Host(_) | Error::Reply(_))) {
+                i.confirmed = None;
+                i.failed = true;
+            }
+        }
+        result
+    }
+    fn register(&mut self, id: TaskId, wait: Wait, action: Action) -> TaskId {
+        if let Some(e) = wait.event()
+            && let Some(i) = self.tasks.interests.get_mut(&e)
+        {
+            i.count += 1;
+        }
+        if let Wait::Sleep { deadline, .. } = wait {
+            self.tasks.deadlines.insert((deadline, id.serial));
+        }
+        self.tasks.live.insert(
+            id.serial,
+            Task {
+                wait,
+                action,
+                actor: self.actor.clone(),
+                cleanup: false,
+                frame: None,
+                input: None,
+            },
+        );
+        id
+    }
+    fn start(
+        &mut self,
+        id: TaskId,
+        wait: Wait,
+        command: Command,
+        action: Action,
+    ) -> Result<TaskId, Error> {
+        let kind = CommandType::from(&command);
+        let command = protocol::encode_command(command).map_err(Error::local)?;
+        let permission = (wait == Wait::Permission).then(|| self.tasks.token(id.serial));
+        let subscribe = wait.event().is_some_and(|e| {
+            self.tasks
+                .interests
+                .get(&e)
+                .is_none_or(|i| i.confirmed != Some(true))
+        });
+        let prepared = self
+            .wire
+            .prepare(self.actor, command, permission, subscribe)?;
+        if let Some(event) = wait.event() {
+            self.membership(event, self.actor, true)?;
+        }
+        if let Err(err) = self
+            .wire
+            .exchange(prepared)
+            .and_then(|value| Self::ack(kind, value))
+        {
+            if wait == Wait::Pick && matches!(err, Error::Host(_) | Error::Reply(_)) {
+                self.tasks
+                    .cancel_picks
+                    .push((self.actor.clone(), self.tasks.token(id.serial)));
+            }
+            return Err(err);
+        }
+        Ok(self.register(id, wait, action))
+    }
+    /// Run once after the hook and earlier ready callbacks in this turn.
+    pub fn defer(
+        &mut self,
+        f: impl FnOnce(&mut Host<'_>) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        let id = self.tasks.reserve()?;
+        self.register(id, Wait::Defer, Box::new(move |h, _| f(h)));
+        self.tasks.queue(id.serial, Input::Wake);
+        Ok(id)
+    }
+    /// Start a nonempty RunCommand and wait for its final result, ignoring output chunks.
+    pub fn run_command(
+        &mut self,
+        mut command: Command,
+        f: impl FnOnce(&mut Host<'_>, CommandResult) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        let Command::RunCommand(argv, _, _, context, ..) = &mut command else {
+            return Err(Error::local("expected RunCommand"));
+        };
+        if argv.is_empty() {
+            return Err(Error::local("empty RunCommand argv"));
+        }
+        let id = self.request_id(context)?;
+        self.start(
+            id,
+            Wait::Run,
+            command,
+            Box::new(move |h, input| {
+                let Input::Run(result) = input else {
+                    return Err(Error::local("expected command result"));
+                };
+                f(h, result)
+            }),
+        )
+    }
+    /// Start a WebRequest. For a stream only the leading result completes the wait.
+    pub fn web_request(
+        &mut self,
+        mut command: Command,
+        f: impl FnOnce(&mut Host<'_>, WebResult) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        let Command::WebRequest(_, _, _, _, context, ..) = &mut command else {
+            return Err(Error::local("expected WebRequest"));
+        };
+        let id = self.request_id(context)?;
+        self.start(
+            id,
+            Wait::Web,
+            command,
+            Box::new(move |h, input| {
+                let Input::Web(result) = input else {
+                    return Err(Error::local("expected web result"));
+                };
+                f(h, result)
+            }),
+        )
+    }
+    fn request_id(&mut self, context: &mut BTreeMap<String, String>) -> Result<TaskId, Error> {
+        if context.contains_key(KEY) {
+            return Err(Error::local("reserved request context"));
+        }
+        let id = self.tasks.reserve()?;
+        context.insert(KEY.into(), self.tasks.token(id.serial));
+        Ok(id)
+    }
+    /// Start a picker without an automatic deadline. Any supplied timeout_ms
+    /// is refused locally. The host only uses Cancel.timeout to select an
+    /// error reason. Use [Self::cancel] to stop waiting explicitly.
+    pub fn pick(
+        &mut self,
+        options: PickOptions,
+        f: impl FnOnce(&mut Host<'_>, Result<Option<String>, String>) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        if options.timeout_ms.is_some() {
+            return Err(Error::local("unsupported PickOptions.timeout_ms"));
+        }
+        options.validate().map_err(Error::Local)?;
+        let id = self.tasks.reserve()?;
+        let request_id = self.tasks.token(id.serial);
+        self.start(
+            id,
+            Wait::Pick,
+            Command::Pick(PickCommand::Start {
+                request_id,
+                options,
+            }),
+            Box::new(move |h, input| {
+                let Input::Pick(result) = input else {
+                    return Err(Error::local("expected pick result"));
+                };
+                f(h, result)
+            }),
+        )
+    }
+    /// Wait for a private permission outcome. Ordinary broadcasts never complete it.
+    pub fn wait_for_permissions(
+        &mut self,
+        permissions: Vec<PermissionType>,
+        f: impl FnOnce(&mut Host<'_>, Result<PermissionStatus, String>) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        let id = self.tasks.reserve()?;
+        self.start(
+            id,
+            Wait::Permission,
+            Command::RequestPluginPermissions(permissions),
+            Box::new(move |h, input| {
+                let Input::Permission(result) = input else {
+                    return Err(Error::local("expected permission outcome"));
+                };
+                f(h, result)
+            }),
+        )
+    }
+    /// Revoke a pending or queued callback. Already dispatched work may continue.
+    pub fn cancel(&mut self, id: TaskId) -> Result<(), Error> {
+        self.tasks.revoke(self.tasks.check(id)?);
+        self.flush_picks()
+    }
+    fn flush_picks(&mut self) -> Result<(), Error> {
+        let mut result = Ok(());
+        for (actor, request_id) in std::mem::take(&mut self.tasks.cancel_picks) {
+            self.wire.check()?;
+            let cancel = Command::Pick(PickCommand::Cancel {
+                request_id,
+                timeout: false,
+            });
+            result = result.and(self.send(&actor, cancel));
+        }
+        result
+    }
+    /// During unload or a marked callback, delay completion for a live
+    /// command, web request or timer. Other wait kinds cannot hold grace.
+    pub fn await_unload(&mut self, id: TaskId) -> Result<(), Error> {
+        if !self.cleanup {
+            return Err(Error::local("outside unload"));
+        }
+        let id = self.tasks.check(id)?;
+        let task = self
+            .tasks
+            .live
+            .get_mut(&id)
+            .ok_or_else(|| Error::local("inactive task"))?;
+        match task.wait {
+            Wait::Run | Wait::Web | Wait::Sleep { .. } => task.cleanup = true,
+            Wait::Pick => return Err(Error::local("picker cannot delay unload")),
+            _ => {
+                return Err(Error::local(
+                    "only command, web and timer waits can delay unload",
+                ))
+            },
+        }
+        Ok(())
+    }
+}
+
+// SetTimeout has no token. An earlier hint cannot consume another
+// registration's confirmed sleep, even if both actors are identical.
+fn seconds(duration: Duration) -> Result<FractionalSeconds, Error> {
+    let mut value = duration.as_secs_f64();
+    while Duration::try_from_secs_f64(value).map_err(Error::local)? < duration {
+        value = value.next_up();
+    }
+    Ok(FractionalSeconds::new(value))
+}
+
+impl Tasks {
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
+    }
+    pub fn freeze(&mut self) {
+        self.clock = Some(Instant::now());
+    }
+    pub fn advance(&mut self, by: Duration) -> Result<(), Error> {
+        self.clock = Some(
+            self.now()
+                .checked_add(by)
+                .ok_or_else(|| Error::local("clock overflow"))?,
+        );
+        Ok(())
+    }
+    fn head(&self) -> Option<(Instant, u64, bool)> {
+        let &(deadline, id) = self.deadlines.first()?;
+        let armed = matches!(self.live[&id].wait, Wait::Sleep { armed: true, .. });
+        Some((deadline, id, armed))
+    }
+    fn timers(&mut self, skipped: bool) {
+        let now = self.now();
+        if skipped {
+            // The host consumed this hint. Keep the due registrations in
+            // deadline order, but require a new wake on the next acting turn.
+            for &(_, id) in self.deadlines.range(..=(now, u64::MAX)) {
+                if let Some(Task {
+                    wait: Wait::Sleep { armed, .. },
+                    ..
+                }) = self.live.get_mut(&id)
+                {
+                    *armed = false;
+                }
+            }
+            return;
+        }
+        // Remove due deadlines before guest entry. A new timer registered
+        // by the hook can never piggyback on an already delivered hint.
+        while let Some(&(deadline, id)) = self.deadlines.first()
+            && deadline <= now
+        {
+            self.deadlines.pop_first();
+            self.queue(id, Input::Wake);
+        }
+    }
+    pub fn event(&mut self, e: &Event) {
+        match e {
+            Event::Timer(_) => self.timers(false),
+            Event::RunCommandResult(exit_code, stdout, stderr, context) => {
+                if let Some(id) = context
+                    .get(KEY)
+                    .and_then(|token| self.lookup(token, Wait::Run))
+                {
+                    self.queue(
+                        id,
+                        Input::Run(CommandResult {
+                            exit_code: *exit_code,
+                            stdout: stdout.clone(),
+                            stderr: stderr.clone(),
+                            context: context.clone(),
+                        }),
+                    );
+                }
+            },
+            Event::WebRequestResult(status, headers, body, context) => {
+                if let Some(id) = context
+                    .get(KEY)
+                    .and_then(|token| self.lookup(token, Wait::Web))
+                {
+                    self.queue(
+                        id,
+                        Input::Web(WebResult {
+                            status: *status,
+                            headers: headers.clone(),
+                            body: body.clone(),
+                            context: context.clone(),
+                        }),
+                    );
+                }
+            },
+            Event::PickResult(result) => {
+                if let Some(id) = self.lookup(&result.request_id, Wait::Pick) {
+                    self.queue(id, Input::Pick(result.result.clone()));
+                }
+            },
+            _ => {},
+        }
+    }
+    pub fn permission(&mut self, p: &Permission) {
+        if let Some(id) = self.lookup(&p.id, Wait::Permission) {
+            self.queue(id, Input::Permission(p.outcome.clone()));
+        }
+    }
+    pub fn skip(&mut self, operation: Operation) {
+        match operation {
+            Operation::Update(update) => {
+                if let Ok(e) = protocol::decode_event(update.event) {
+                    if matches!(e, Event::Timer(_)) {
+                        self.timers(true);
+                    } else {
+                        self.event(&e);
+                    }
+                }
+            },
+            Operation::PermissionResult(p) => self.permission(&p),
+            Operation::RetireClient(r) => self.retire(&r.client),
+            _ => {},
+        }
+        while let Some(id) = self.ready.pop_front() {
+            self.revoke(id);
+        }
+    }
+}
+
+impl Host<'_> {
+    /// Wait for a host Timer at or after the monotonic deadline. Even a
+    /// zero duration needs an event. Ties follow registration order.
+    pub fn sleep(
+        &mut self,
+        duration: Duration,
+        f: impl FnOnce(&mut Host<'_>) -> Result<(), Error> + 'static,
+    ) -> Result<TaskId, Error> {
+        let deadline = self
+            .tasks
+            .now()
+            .checked_add(duration)
+            .ok_or_else(|| Error::local("timer overflow"))?;
+        let delay = seconds(duration)?;
+        let id = self.tasks.reserve()?;
+        let armed = self.tasks.head().is_none_or(|(head, ..)| deadline < head);
+        let wait = Wait::Sleep { deadline, armed };
+        let action: Action = Box::new(move |h, _| f(h));
+        if armed {
+            self.start(id, wait, Command::SetTimeout(delay), action)
+        } else {
+            self.membership(EventType::Timer, self.actor, true)?;
+            Ok(self.register(id, wait, action))
+        }
+    }
+    fn arm(&mut self, actor: &Actor, deadline: Instant) -> Result<(), Error> {
+        let remaining = deadline.saturating_duration_since(self.tasks.now());
+        self.send(actor, Command::SetTimeout(seconds(remaining)?))
+    }
+    fn rearm(&mut self) -> Result<(), Error> {
+        if let Some((deadline, id, false)) = self.tasks.head() {
+            let actor = self.tasks.live[&id].actor.clone();
+            if let Err(e) = self.arm(&actor, deadline) {
+                let unsupported: Vec<_> = self
+                    .tasks
+                    .live
+                    .iter()
+                    .filter_map(|(&id, t)| {
+                        matches!(t.wait, Wait::Sleep { armed: false, .. }).then_some(id)
+                    })
+                    .collect();
+                for id in unsupported {
+                    self.tasks.revoke(id);
+                }
+                return Err(e);
+            }
+            if let Some(t) = self.tasks.live.get_mut(&id) {
+                t.wait = Wait::Sleep {
+                    deadline,
+                    armed: true,
+                };
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn final_release(&mut self) -> Result<(), Error> {
+        self.tasks.clear();
+        // No new interest or per-request cancellation during terminal cleanup.
+        self.tasks.interests.retain(|_, i| !i.explicit);
+        self.reconcile()
+    }
+    fn reconcile(&mut self) -> Result<(), Error> {
+        let mut result = self.flush_picks();
+        self.wire.check()?;
+        result = result.and(self.rearm());
+        for e in EVENTS {
+            self.wire.check()?;
+            if let Some(i) = self.tasks.interests.get(&e)
+                && !i.failed
+                && i.confirmed != Some(i.wanted())
+            {
+                result = result.and(self.membership(e, &i.actor.clone(), i.wanted()));
+            }
+        }
+        self.tasks
+            .interests
+            .retain(|_, i| i.wanted() || i.confirmed != Some(false));
+        result
+    }
+}
+
+// Ready text and successful completions stay provisional until the terminal
+// has been encoded, written and flushed. A fallback is always a published frame.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Key(u32, Option<String>, usize, usize);
+impl Key {
+    fn new(actor: &Actor, rows: usize, columns: usize) -> Self {
+        Self(actor.id, actor.generation.clone(), rows, columns)
+    }
+    fn belongs(&self, actor: &Actor) -> bool {
+        self.0 == actor.id && self.1 == actor.generation
+    }
+}
+#[derive(Default)]
+struct History {
+    accepted: Option<String>,
+    pending: Option<u64>,
+    candidate: Option<String>,
+    reusable: bool,
+    dirty: bool,
+    settled: bool,
+}
+pub(crate) enum Rendered {
+    Immediate(String),
+    Cached(Key),
+}
+pub(crate) struct Completion {
+    key: Key,
+    text: Option<String>,
+}
+
+impl Tasks {
+    fn invalidate(&mut self, key: &Key) {
+        if let Some(history) = self.frames.get_mut(key) {
+            history.candidate = None;
+            history.reusable = false;
+            history.dirty = true;
+            if let Some(id) = history.pending.take() {
+                self.revoke(id);
+            }
+        }
+    }
+    pub fn retire(&mut self, actor: &Actor) {
+        let mut ids = vec![];
+        self.frames.retain(|key, history| {
+            if !key.belongs(actor) {
+                return true;
+            }
+            ids.extend(history.pending);
+            false
+        });
+        for id in ids {
+            self.revoke(id);
+        }
+    }
+    pub fn publish(&mut self) {
+        if let Some(key) = self.publishing.take()
+            && let Some(history) = self.frames.get_mut(&key)
+            && let Some(text) = history.candidate.take()
+        {
+            history.accepted = Some(text);
+        }
+    }
+    pub fn select(&mut self, key: Key) -> Value {
+        let Some(history) = self.frames.get(&key) else {
+            return Value::Unchanged;
+        };
+        if let Some(text) = &history.candidate {
+            self.publishing = Some(key);
+            return Value::Frame(text.clone());
+        }
+        history
+            .accepted
+            .clone()
+            .map_or(Value::Unchanged, Value::Frame)
+    }
+    fn complete(&mut self, id: u64, completion: Completion, result: &mut Result<(), Error>) {
+        if let Some(history) = self.frames.get_mut(&completion.key)
+            && history.pending == Some(id)
+        {
+            history.pending = None;
+            if result.is_ok() {
+                if let Some(text) = completion.text {
+                    history.candidate = Some(text);
+                    history.settled = true;
+                    history.reusable = true;
+                } else {
+                    *result = Err(Error::local("missing finish_frame"));
+                }
+            }
+        }
+    }
+}
+
+impl Host<'_> {
+    /// Finish the frame bound to this callback, once. Returning Err discards it.
+    pub fn finish_frame(&mut self, text: impl Into<String>) -> Result<(), Error> {
+        let Some(completion) = &mut self.frame else {
+            return Err(Error::local("outside frame callback"));
+        };
+        if completion.text.is_some() {
+            return Err(Error::local("frame already finished"));
+        }
+        let text = text.into();
+        if text.len() > self.wire.frame_limit() {
+            return Err(Error::local("frame exceeds limit"));
+        }
+        completion.text = Some(text);
+        Ok(())
+    }
+    /// Supersede this attachment's pending or completed frame at this size.
+    pub fn invalidate_frame(&mut self, rows: usize, columns: usize) {
+        self.tasks.invalidate(&Key::new(self.actor, rows, columns));
+        self.request_render();
+    }
+    pub(crate) fn render(
+        &mut self,
+        plugin: &mut impl crate::Plugin,
+        rows: usize,
+        columns: usize,
+    ) -> Rendered {
+        let key = Key::new(self.actor, rows, columns);
+        let obsolete: Vec<_> = self
+            .tasks
+            .frames
+            .iter()
+            .filter(|(k, v)| {
+                k.belongs(self.actor)
+                    && **k != key
+                    && (v.pending.is_some() || v.candidate.is_some())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for old in obsolete {
+            self.tasks.invalidate(&old);
+        }
+        if let Some(history) = self.tasks.frames.get_mut(&key) {
+            if history.pending.is_some() || (history.reusable && !history.dirty) {
+                return Rendered::Cached(key);
+            }
+            history.dirty = false;
+            history.candidate = None;
+            history.reusable = false;
+        }
+        let before = self.tasks.serial;
+        match plugin.render_frame(rows, columns, self) {
+            Frame::Synchronous(text) => {
+                self.tasks.frames.remove(&key);
+                return Rendered::Immediate(text);
+            },
+            Frame::Ready(text) => {
+                self.tasks.frames.entry(key.clone()).or_default().candidate = Some(text)
+            },
+            Frame::Pending(id) => {
+                if self.tasks.check(id).is_ok()
+                    && id.serial > before
+                    && let Some(task) = self.tasks.live.get_mut(&id.serial)
+                    && task.actor == *self.actor
+                {
+                    task.frame = Some(key.clone());
+                    self.tasks.frames.entry(key.clone()).or_default().pending = Some(id.serial);
+                } else {
+                    let fresh: Vec<_> = self
+                        .tasks
+                        .live
+                        .range((
+                            std::ops::Bound::Excluded(before),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in fresh {
+                        self.tasks.revoke(id);
+                    }
+                    self.tasks
+                        .report(Error::local("expected fresh render task"));
+                }
+            },
+        }
+        Rendered::Cached(key)
+    }
+    pub(crate) fn drain(&mut self) -> Result<bool, Error> {
+        let mut remaining = MAX_READY;
+        while let Some(id) = self.tasks.ready.pop_front() {
+            self.wire.check()?;
+            if remaining == 0 {
+                self.tasks
+                    .report(Error::local("ready callback limit exceeded"));
+                self.tasks.revoke(id);
+                while let Some(id) = self.tasks.ready.pop_front() {
+                    self.tasks.revoke(id);
+                }
+                break;
+            }
+            let Some(task) = self.tasks.take(id) else {
+                continue;
+            };
+            let Some(input) = task.input else {
+                continue;
+            };
+            if let Some(key) = &task.frame
+                && self.tasks.frames.get(key).and_then(|h| h.pending) != Some(id)
+            {
+                continue;
+            }
+            remaining -= 1;
+            let mut scoped = Host {
+                actor: &task.actor,
+                context: self.context,
+                wire: self.wire,
+                display: self.display,
+                log: self.log,
+                tasks: self.tasks,
+                cleanup: task.cleanup,
+                redraw: false,
+                frame: task.frame.map(|key| Completion { key, text: None }),
+            };
+            let mut result = (task.action)(&mut scoped, input);
+            self.redraw |= scoped.redraw;
+            if let Some(completion) = scoped.frame {
+                self.tasks.complete(id, completion, &mut result);
+            }
+            if let Err(error) = result {
+                self.tasks.report(error);
+            }
+        }
+        let mut settled = false;
+        for history in self.tasks.frames.values_mut() {
+            if std::mem::take(&mut history.settled) {
+                settled = true;
+            } else {
+                history.dirty |= self.redraw;
+            }
+        }
+        if let Err(error) = self.reconcile() {
+            // Never replace a continuation's successful settling terminal
+            // with a second failure while releasing its subscription.
+            if self.tasks.diagnostic.is_some() {
+                self.tasks.report(error);
+            } else {
+                return Err(error);
+            }
+        }
+        Ok(settled)
+    }
+}
+
+#[cfg(test)]
+impl Tasks {
+    pub fn counts(&self) -> (usize, usize, usize, usize, usize) {
+        assert_eq!(
+            self.deadlines.len(),
+            self.live
+                .values()
+                .filter(|t| matches!(t.wait, Wait::Sleep { .. }) && t.input.is_none())
+                .count()
+        );
+        (
+            self.live.len(),
+            self.ready.len(),
+            self.interests.len(),
+            self.live
+                .values()
+                .filter(|t| matches!(t.wait, Wait::Sleep { armed: true, .. }))
+                .count(),
+            self.live.values().filter(|t| t.cleanup).count(),
+        )
+    }
+    pub fn storage(&self) -> (usize, usize) {
+        (
+            self.frames.len(),
+            self.frames
+                .values()
+                .flat_map(|h| [&h.accepted, &h.candidate])
+                .flatten()
+                .map(String::len)
+                .sum(),
+        )
+    }
+}

@@ -1,4 +1,4 @@
-//! Synchronous Rust parent plugins for Yinz protocol 1.
+//! Host-driven Rust parent plugins for Yinz protocol 1.
 //!
 //! A standalone executable needs just this dependency during development.
 //! Adjust the path to your checkout.
@@ -58,13 +58,66 @@
 //!
 //! On Load, either `initial_render` or [Host::request_render] sets the
 //! redraw flag for both Load and the first subsequent Tick. Only the host
-//! schedules ticks and renders. Unload is
-//! synchronous. Claimed updates can arrive before the first unload status.
-//! A hook panic (with unwinding enabled) or a failed capture fails the call
-//! and prevents further guest entry. The supervisor handles aborts and hangs.
-//! See [testing] for session-free tests.
+//! schedules ticks and renders. Starting work does not delay Load.
+//!
+//! # Continuing inside a host call
+//!
+//! [Host::defer] queues a one-shot callback for the end of this call.
+//! [Host::run_command], [Host::web_request], [Host::pick], [Host::sleep]
+//! and [Host::wait_for_permissions] wait for later deliveries. Move owned
+//! data into callbacks. An `Rc<RefCell<_>>` can share state with the plugin.
+//! The SDK snapshots matches before the ordinary hook and drains live
+//! callbacks afterwards, including nested work, in queue order. Each gets
+//! a fresh Host with the initiating attachment, even on another client's
+//! delivery. No task runs between calls. A turn runs up to 4096 callbacks,
+//! then cancels excess ready work and records a failure.
+//!
+//! SDK waits share subscriptions with explicit typed and raw commands.
+//! Unsubscribe removes explicit interest while outstanding waits retain
+//! coverage. Reserve the context key `yinz.sdk.request` and the picker and
+//! permission ID prefix `yinz.sdk:` for the SDK. The ordinary event and
+//! typed results keep the echoed context. Only private permission results
+//! settle permission waits. A successful acknowledgement cannot guarantee
+//! an event. [Host::cancel] revokes a pending or queued callback and sends
+//! cancellation for an open picker. Other host work may continue.
+//!
+//! The waiting helpers reject empty command vectors and any picker
+//! `timeout_ms`, even zero. Direct calls keep their original semantics.
+//! The host schedules no picker deadline. Cancel explicitly if needed.
+//! Timer events have no identity. The SDK uses monotonic deadlines and
+//! retains confirmed sleeps through early hints, arming the earliest
+//! uncovered head. Test with [testing::Harness::advance] and a Timer event.
+//!
+//! # Rendering and cleanup
+//!
+//! Ordinary [Plugin::render] retains no frames. Override [Plugin::render_frame]
+//! to return [Frame::Ready] or [Frame::Pending]. Bind a fresh task and call
+//! [Host::finish_frame] in its callback. A completion during Render is visible
+//! immediately. Otherwise the last published frame for this attachment and
+//! size (or Unchanged) stands until settlement requests a redraw. A completed
+//! frame is reused. An independent redraw refreshes it, even if requested
+//! during the wait or before publication. A redraw on the settling delivery
+//! coalesces with settlement. [Host::invalidate_frame] supersedes pending
+//! work immediately. Resizing supersedes unshown work, keeping published
+//! fallbacks until the attachment retires.
+//!
+//! In [Plugin::unload], mark live command, web or timer waits with
+//! [Host::await_unload]. Marked callbacks may extend the chain. Only these
+//! dependencies delay completion. Other work can still receive updates
+//! until cleanup finishes. The host owns the grace deadline and can
+//! interrupt without a final Cancel. Picker and private permission replies
+//! may be unavailable during cleanup.
+//!
+//! A callback returning Err leaves its delivery successful and reports a
+//! bounded diagnostic once on the next Call, before any hook. That delivery
+//! is skipped and never replayed. A later legal call can continue if the
+//! host keeps the connection. No report is guaranteed after disposal.
+//! A hook or callback panic (with unwinding enabled) or failed capture
+//! prevents further guest entry. Transport failures end the exchange.
+//! The supervisor handles aborts and hangs. See [testing] for session-free tests.
 
 mod capture;
+mod deferred;
 mod dispatch;
 mod host;
 mod plugin;
@@ -73,8 +126,9 @@ mod stdio;
 pub mod testing;
 mod wire;
 
+pub use deferred::{CommandResult, TaskId, WebResult};
 pub use host::Host;
-pub use plugin::{Capabilities, Plugin};
+pub use plugin::{Capabilities, Frame, Plugin};
 pub use v1::{json, Actor, Json, Permission, PermissionStatus};
 pub use yinz_plugin_protocol::{self as protocol, reply_model, v1, ReplyModel, TypedReply};
 pub use yinz_types::{
@@ -136,6 +190,9 @@ pub fn run(plugin: impl Plugin) -> Result<(), Error> {
     }
 }
 
+#[cfg(test)]
+#[path = "unit/deferred.rs"]
+mod deferred_tests;
 #[cfg(test)]
 #[path = "unit/lifecycle.rs"]
 mod lifecycle;

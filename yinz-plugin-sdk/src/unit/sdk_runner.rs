@@ -12,7 +12,12 @@ mod native {
         sync::mpsc,
         time::Duration,
     };
-    use yinz_plugin_sdk::{run, Actor, Capabilities, Event, Host, Plugin};
+    use yinz_plugin_sdk::{
+        run,
+        types::pick::{PickKind, PickOptions},
+        Actor, Capabilities, Error, Event, Frame, Host, PermissionType, Plugin, PluginCommand as C,
+        TaskId,
+    };
     unsafe extern "C" {
         fn alarm(seconds: u32) -> u32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -83,6 +88,142 @@ mod native {
         }
     }
 
+    struct Deferred<'a> {
+        frame: &'a mut String,
+        picker: Option<TaskId>,
+        command: Option<TaskId>,
+    }
+    struct Marker(&'static str);
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            print!("{}", self.0);
+        }
+    }
+    fn request() -> C {
+        C::RunCommand(
+            vec!["inert".into()],
+            Default::default(),
+            "/".into(),
+            Default::default(),
+            None,
+            None,
+        )
+    }
+    fn write(h: &mut Host<'_>, n: u8) -> Result<(), Error> {
+        h.command(C::Write(vec![n]))?;
+        Ok(())
+    }
+    impl Plugin for Deferred<'_> {
+        const CAPABILITIES: Capabilities = Capabilities {
+            render: true,
+            ..Capabilities::NONE
+        };
+        fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+            match event {
+                Event::CustomMessage(tag, value) => match tag.as_str() {
+                    "render" | "refresh" => {
+                        *self.frame = value;
+                        if tag == "refresh" {
+                            h.request_render();
+                        } else {
+                            return true;
+                        }
+                    },
+                    "run" => {
+                        let label = value.parse::<u8>().unwrap();
+                        h.run_command(request(), move |h, result| {
+                            assert_eq!(result.stdout, [255]);
+                            write(h, label)?;
+                            h.defer(move |h| write(h, label + 10))?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    },
+                    "permissions" => {
+                        for _ in 0..4 {
+                            h.wait_for_permissions(
+                                vec![PermissionType::ReadApplicationState],
+                                |h, result| {
+                                    print!("{result:?}");
+                                    write(h, 20)
+                                },
+                            )
+                            .unwrap();
+                        }
+                    },
+                    "sleep" => {
+                        h.sleep(Duration::ZERO, |h| write(h, 30)).unwrap();
+                    },
+                    "fail" => {
+                        h.defer(|_| Err(Error::Local("once".into()))).unwrap();
+                    },
+                    "pick" => {
+                        let marker = Marker("drop-pick");
+                        self.picker = Some(
+                            h.pick(
+                                PickOptions {
+                                    kind: PickKind::File,
+                                    roots: None,
+                                    extensions: None,
+                                    hidden: None,
+                                    timeout_ms: None,
+                                },
+                                move |_, _| {
+                                    print!("invoked-picker");
+                                    drop(marker);
+                                    Ok(())
+                                },
+                            )
+                            .unwrap(),
+                        );
+                    },
+                    "cleanup" => {
+                        let marker = Marker("drop-command");
+                        self.command = Some(
+                            h.run_command(request(), move |h, _| {
+                                print!("command/");
+                                drop(marker);
+                                write(h, 40)
+                            })
+                            .unwrap(),
+                        );
+                    },
+                    _ => panic!("unexpected message"),
+                },
+                Event::RunCommandResult(..) => {
+                    print!("update/");
+                    return true;
+                },
+                Event::Timer(_) => print!("timer"),
+                Event::PermissionRequestResult(_) => print!("ordinary"),
+                _ => panic!("unexpected event"),
+            }
+            false
+        }
+        fn permission_result(&mut self, _: yinz_plugin_sdk::Permission, _: &mut Host<'_>) {
+            print!("private/");
+        }
+        fn render_frame(&mut self, _: usize, _: usize, h: &mut Host<'_>) -> Frame {
+            let text = self.frame.clone();
+            print!("render/{text}");
+            match text.as_str() {
+                "now" | "over" => Frame::Pending(h.defer(move |h| h.finish_frame(text)).unwrap()),
+                "X" | "Y" => Frame::Pending(
+                    h.run_command(request(), move |h, _| h.finish_frame(text))
+                        .unwrap(),
+                ),
+                _ => Frame::Ready(text),
+            }
+        }
+        fn unload(&mut self, h: &mut Host<'_>) {
+            assert!(
+                matches!(h.await_unload(self.picker.unwrap()),Err(Error::Local(message)) if message.contains("picker"))
+            );
+            h.await_unload(self.command.unwrap()).unwrap();
+            print!("marked");
+        }
+    }
+
     fn helper() -> io::Result<()> {
         for slot in env::args().skip(2) {
             let fd = slot.parse::<i32>().unwrap();
@@ -105,6 +246,15 @@ mod native {
         // SAFETY: this single-use test executable owns its lifetime timer.
         unsafe { alarm(45) };
         let mode = env::args().nth(1).unwrap();
+        if mode == "deferred" {
+            let mut frame = String::from("now");
+            run(Deferred {
+                frame: &mut frame,
+                picker: None,
+                command: None,
+            })?;
+            return Ok(());
+        }
         if mode == "helper" {
             return Ok(helper()?);
         }

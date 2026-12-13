@@ -1,4 +1,4 @@
-use crate::{Actor, Event, Host, Json, Permission, PipeMessage};
+use crate::{Actor, Event, Host, Json, Permission, PipeMessage, TaskId};
 use std::collections::BTreeMap;
 
 /// Optional deliveries advertised in Ready. Each flag defaults to false.
@@ -30,6 +30,16 @@ impl Capabilities {
     }
 }
 
+/// A render hook may opt into per-attachment, per-size frame retention.
+pub enum Frame {
+    /// Display immediately without retaining any history.
+    Synchronous(String),
+    /// Display and remember this fallback. Call the hook again on the next render.
+    Ready(String),
+    /// Bind a task just created in this hook. Its callback must call [Host::finish_frame].
+    Pending(TaskId),
+}
+
 /// A single mutable instance receives synchronous calls. Deliveries may
 /// precede load. Returning true requests a render on this delivery.
 pub trait Plugin {
@@ -51,11 +61,16 @@ pub trait Plugin {
     fn render(&mut self, _rows: usize, _columns: usize, _host: &mut Host<'_>) -> String {
         String::new()
     }
+    /// Override to use deferred frames. Pending work coalesces repeated renders.
+    /// A completed frame is reused until a redraw or explicit invalidation.
+    fn render_frame(&mut self, rows: usize, columns: usize, host: &mut Host<'_>) -> Frame {
+        Frame::Synchronous(self.render(rows, columns, host))
+    }
     /// Private completion, independent of ordinary permission events.
     fn permission_result(&mut self, _permission: Permission, _host: &mut Host<'_>) {}
     /// Release only this attachment's state. This turn has no command authority.
     fn retire_client(&mut self, _client: Actor) {}
-    /// Synchronous cleanup, even when load was never called. No cleanup
+    /// Start cleanup even before load. See [Host::await_unload]. No cleanup
     /// hook is guaranteed on EOF, transport failure or a guest panic.
     fn unload(&mut self, _host: &mut Host<'_>) {}
 }

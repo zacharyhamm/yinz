@@ -12,6 +12,9 @@ pub struct Host<'a> {
     pub(crate) display: &'a mut dyn Write,
     pub(crate) log: &'a mut Buffer,
     pub(crate) redraw: bool,
+    pub(crate) tasks: &'a mut crate::deferred::Tasks,
+    pub(crate) cleanup: bool,
+    pub(crate) frame: Option<crate::deferred::Completion>,
 }
 impl Host<'_> {
     /// Exact client and optional attachment supplied for this turn.
@@ -37,7 +40,7 @@ impl Host<'_> {
     }
     /// Send an opaque bare command and preserve its success JSON.
     pub fn raw_json(&mut self, command: Json) -> Result<Json, Error> {
-        self.wire.callback(self.actor, command, None)
+        self.direct(command, None)
     }
     /// Encode the typed command, leaving its success JSON untouched.
     pub fn call_raw(&mut self, command: PluginCommand) -> Result<Json, Error> {
@@ -50,7 +53,7 @@ impl Host<'_> {
     ) -> Result<TypedReply, Error> {
         let kind = CommandType::from(&command);
         let command = protocol::encode_command(command).map_err(Error::local)?;
-        let value = self.wire.callback(self.actor, command, permission_id)?;
+        let value = self.direct(command, permission_id)?;
         protocol::decode_typed_reply(&kind, value).map_err(|e| {
             Error::Reply(format!(
                 "expected {:?}: {e:#}",
