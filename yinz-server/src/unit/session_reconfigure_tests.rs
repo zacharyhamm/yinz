@@ -3575,6 +3575,7 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
         let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
         let tabs = r#"overlay_tab_plugins { tool; "yinz:configuration"; }"#;
         let private = r#"plugins { unrelated location="file:/private.scm"; }"#;
+        let private_cwd = r#"plugins { tool location="yinz:strider" { cwd "/private"; }; }"#;
         let peer_view = r#"cwd "/peer"; view "peer";"#;
         let fragment = format!(
             r#"{B}
@@ -3587,23 +3588,26 @@ plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
             // tabs even at the same URL. Successful replay also checks the view.
             let conflict = r#"web { address "192.0.2.1"; allow_non_loopback true; }"#;
             let mouse = "mouse_mode true";
-            for (peer_settings, peer_web, label, writer_edit) in [
-                (r#"cwd "/winner";"#, conflict, "Active", mouse),
-                (r#"cwd "/peer";"#, conflict, "tool", mouse),
-                (r#"cwd "/winner";"#, "", "Active", mouse),
+            for (peer_settings, peer_web, label, writer_edit, private_sibling) in [
+                (r#"cwd "/winner";"#, conflict, "Active", mouse, false),
+                (r#"cwd "/peer";"#, conflict, "tool", mouse, false),
+                (r#"cwd "/winner";"#, "", "Active", mouse, false),
                 // The writer already has /winner. Only the threads need the new cwd.
-                (r#"cwd "/peer";"#, "", "Active", ""),
+                (r#"cwd "/peer";"#, "", "Active", "", false),
                 // Clearing the peer's view selects the writer's tabs. The writer
-                // must neither remove the unrelated alias nor redirect it.
-                (peer_view, "", "tool", ""),
-                (peer_view, "", "tool", private),
+                // must neither remove nor redirect the unrelated alias, including
+                // when the writer itself needs a directory correction.
+                (peer_view, "", "tool", "", false),
+                (peer_view, "", "tool", "", true),
+                (peer_view, "", "tool", private_cwd, false),
+                (peer_view, "", "tool", private_cwd, true),
             ] {
                 let peer = ClientId::new(2);
                 let f = Fixture::new(&[CLIENT, peer]);
                 let layers = f.dir.path().join("config.d");
                 std::fs::create_dir_all(&layers).unwrap();
                 std::fs::write(layers.join("zz.kdl"), format!("plugins {{ {winner} }}")).unwrap();
-                let sibling = if writer_edit == private {
+                let sibling = if private_sibling {
                     r#"unrelated location="file:/other.scm";"#
                 } else {
                     ""
@@ -3614,7 +3618,16 @@ plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
                 if !writer_edit.is_empty() {
                     f.apply(CLIENT, writer_edit, false, false).unwrap();
                 }
+                if private_sibling {
+                    f.apply(CLIENT, private, false, false).unwrap();
+                }
                 let writer = f.client_config(CLIENT);
+                let initial = if writer_edit == private_cwd {
+                    "/private"
+                } else {
+                    "/winner"
+                };
+                assert_eq!(alias_cwd(&writer, "tool"), Some(Path::new(initial)));
                 f.apply(
                     peer,
                     &format!(
@@ -3632,7 +3645,7 @@ overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
                 let mut aliases = f.client_config(peer).plugins;
                 assert_eq!(
                     writer.plugins.aliases.contains_key("unrelated"),
-                    writer_edit == private
+                    private_sibling
                 );
                 assert_ne!(
                     writer.plugins.aliases.get("unrelated"),

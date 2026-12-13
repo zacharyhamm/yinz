@@ -1093,7 +1093,7 @@ impl DiskSource {
                         failed_replays,
                     }
                 },
-                None if touches_tabs || tabs_changed => OverlayDelivery::Client,
+                None if touches_tabs || tabs_changed => OverlayDelivery::ClientTabsOnly,
                 _ => OverlayDelivery::Shared,
             };
             match overlays {
@@ -1101,7 +1101,7 @@ impl DiskSource {
                 // Recover missing dependencies on the active group before
                 // considering a recipient's validated tabs as a fallback.
                 OverlayDelivery::SharedIfSameTabs { .. } => {},
-                OverlayDelivery::Client | OverlayDelivery::ClientTabsOnly => {
+                OverlayDelivery::ClientTabsOnly => {
                     // The recipient supplies validated tabs and their dependencies.
                     // Drop the discarded list before editor validation so repairing
                     // it cannot replace unrelated live aliases with disk values.
@@ -2404,8 +2404,8 @@ enum OverlayDelivery {
         missing: HashSet<String>,
         failed_replays: HashSet<ClientId>,
     },
-    Client,
-    // Take the validated tabs and their dependencies, keeping other shared aliases.
+    // Replay already applied explicit aliases to the shared map. Take only the
+    // validated tabs and their dependencies, even when the client needs an update.
     ClientTabsOnly,
 }
 
@@ -2502,7 +2502,6 @@ impl OverlayDelivery {
     fn apply(&self, payload: &mut Config, client: &mut Config) {
         match self {
             Self::Shared => return,
-            Self::Client => payload.plugins = std::mem::take(&mut client.plugins),
             Self::SharedIfSameTabs { .. } => {
                 if payload.overlay_tab_plugins == client.overlay_tab_plugins
                     && payload.resolved_overlay_tab_plugins().is_ok()
@@ -2666,9 +2665,6 @@ fn update_new_saved_config(
         // whether the shared settings need a delivery.
         let has_client_changes = !changes.is_empty();
         if !has_client_changes {
-            if matches!(overlays, OverlayDelivery::Client) {
-                overlays = OverlayDelivery::ClientTabsOnly;
-            }
             changes.push((client, state.get_client_configuration(&client)).into());
         }
         overlays.recover_shared_aliases(&mut shared, &changes, client, state);
