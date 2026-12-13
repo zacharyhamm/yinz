@@ -1560,6 +1560,48 @@ mod rebind_saves {
         f.silent();
     }
 
+    struct SaveWatcher {
+        server: channels::Receiver<(ServerInstruction, yinz_types::diagnostics::ErrorContext)>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SaveWatcher {
+        fn start(f: &Fixture, seed: DiskConfigObservation) -> Self {
+            let (sender, server) = channels::unbounded();
+            let task =
+                global_async_runtime::get_tokio_runtime().spawn(report_changes_in_config_file(
+                    f.dir.path().join("config.kdl"),
+                    f.dirs(),
+                    Some(seed),
+                    SenderWithContext::new(sender),
+                ));
+            Self { server, task }
+        }
+
+        fn receive(
+            &self,
+        ) -> (
+            DiskConfigChange,
+            tokio::sync::mpsc::UnboundedSender<DiskConfigDelivery>,
+        ) {
+            let (ServerInstruction::ConfigWrittenToDisk { change, reply }, _) =
+                self.server.recv_timeout(RECONFIGURE_TEST_TIMEOUT).unwrap()
+            else {
+                panic!("expected a watcher delivery");
+            };
+            (change, reply)
+        }
+
+        fn join(self) {
+            global_async_runtime::get_tokio_runtime().block_on(async {
+                tokio::time::timeout(RECONFIGURE_TEST_TIMEOUT, self.task)
+                    .await
+                    .expect("watcher stopped after the reply channel closed")
+                    .unwrap();
+            });
+        }
+    }
+
     #[test]
     fn plugin_runners_queued_save_during_in_place_rewrite() {
         use std::fs;
@@ -1586,23 +1628,8 @@ mod rebind_saves {
         );
         f.silent();
 
-        let (sender, server) = channels::unbounded();
-        let runtime = global_async_runtime::get_tokio_runtime();
-        let task = runtime.spawn(report_changes_in_config_file(
-            main.clone(),
-            f.dirs(),
-            Some(seed),
-            SenderWithContext::new(sender),
-        ));
-        let receive = || {
-            let (ServerInstruction::ConfigWrittenToDisk { change, reply }, _) =
-                server.recv_timeout(RECONFIGURE_TEST_TIMEOUT).unwrap()
-            else {
-                panic!("expected a watcher delivery");
-            };
-            (change, reply)
-        };
-        let (held, reply) = receive();
+        let watcher = SaveWatcher::start(&f, seed);
+        let (held, reply) = watcher.receive();
         assert!(held.requires_live_reload);
         assert_eq!(held.config, saved);
         f.apply(CLIENT, B, true, false).unwrap();
@@ -1618,7 +1645,7 @@ mod rebind_saves {
         fs::write(&main, sibling).unwrap();
         reply.send(delivery).unwrap();
 
-        let (fresh, reply) = receive();
+        let (fresh, reply) = watcher.receive();
         assert_eq!(fresh.config, saved);
         assert!(fresh.requires_live_reload);
         for _ in 0..2 {
@@ -1636,12 +1663,104 @@ mod rebind_saves {
             f.silent();
         }
         drop(reply);
-        runtime.block_on(async {
-            tokio::time::timeout(RECONFIGURE_TEST_TIMEOUT, task)
-                .await
-                .expect("watcher stopped after the reply channel closed")
-                .unwrap();
+        watcher.join();
+    }
+
+    #[test]
+    fn plugin_runners_queued_save_retry_with_startup_dimensions() {
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let seed = f.seed(A);
+        let original = seed.resolved.plugin_runners.clone();
+        f.apply(CLIENT, B, true, false).unwrap();
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(CLIENT)]
+            if table["demo"].program == "B")
+        );
+        let watcher = SaveWatcher::start(&f, seed);
+        let (held, reply) = watcher.receive();
+        assert!(held.requires_live_reload);
+        assert_eq!(held.config.plugin_runners["demo"].program, "B");
+        f.apply(CLIENT, B, true, false).unwrap();
+        f.with(|s| {
+            let state = &s.session_configuration;
+            assert_eq!(state.disk_view.as_ref(), Some(&held.config));
+            assert!(state.pending_runner_saves.is_empty());
         });
+
+        // The server confirmed B, but the watcher still compares against A.
+        // Restore A in a higher layer before releasing the overtaken delivery.
+        std::fs::write(
+            f.dir.path().join("config.d/zz.kdl"),
+            format!("{A}\nterminal {{ initial_columns 100; }}"),
+        )
+        .unwrap();
+        let delivery = handle_disk_change(&f.session, held).unwrap();
+        assert_eq!(delivery, DiskConfigDelivery::Retry);
+        assert_eq!(f.client_config(CLIENT).plugin_runners["demo"].program, "B");
+        f.silent();
+        reply.send(delivery).unwrap();
+
+        let (fresh, reply) = watcher.receive();
+        assert!(!fresh.requires_live_reload);
+        assert_eq!(fresh.config.terminal.initial_columns, Some(100));
+        assert_eq!(fresh.config.plugin_runners, original);
+        for first in [true, false] {
+            assert_eq!(
+                handle_disk_change(&f.session, fresh.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            let live = f.client_config(CLIENT);
+            assert_eq!(live.plugin_runners, original);
+            assert_eq!(live.terminal.initial_columns, None);
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.disk_view.as_ref().unwrap().plugin_runners, original);
+                assert_eq!(state.saved_config.plugin_runners, original);
+                assert_eq!(state.enqueued_runners, original);
+            });
+            if first {
+                assert!(
+                    matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)]
+                    if table == &original)
+                );
+            }
+            f.silent();
+        }
+
+        // Now only the dimensions change. A new runtime override must survive.
+        f.apply(
+            CLIENT,
+            r#"plugin_runners { demo "runtime"; }"#,
+            false,
+            false,
+        )
+        .unwrap();
+        let overridden = f.client_config(CLIENT);
+        assert_eq!(overridden.plugin_runners["demo"].program, "runtime");
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table)]
+            if table == &overridden.plugin_runners)
+        );
+        std::fs::write(
+            f.dir.path().join("config.kdl"),
+            format!("{A}\nterminal {{ initial_rows 41; }}"),
+        )
+        .unwrap();
+        reply.send(DiskConfigDelivery::Accepted).unwrap();
+        let (axes, reply) = watcher.receive();
+        assert!(!axes.requires_live_reload);
+        assert_eq!(axes.config.terminal.initial_rows, Some(41));
+        assert_eq!(axes.config.plugin_runners, original);
+        assert_eq!(
+            handle_disk_change(&f.session, axes).unwrap(),
+            DiskConfigDelivery::Accepted
+        );
+        assert_eq!(f.client_config(CLIENT), overridden);
+        f.silent();
+        drop(reply);
+        watcher.join();
     }
 
     #[test]

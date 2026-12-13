@@ -376,14 +376,16 @@ impl SessionConfiguration {
         }
     }
 
-    fn reconcile_disk_runners(&mut self, disk: &PluginRunners, live: &mut PluginRunners) {
-        let saved = std::mem::take(&mut self.pending_runner_saves);
-        let baseline = self
-            .disk_view
+    fn confirmed_disk_runners(&self) -> Option<&PluginRunners> {
+        self.disk_view
             .as_ref()
             .map(|view| &view.plugin_runners)
-            .or(self.runner_only_baseline.as_ref());
-        let independently_changed = baseline.is_none_or(|old| {
+            .or(self.runner_only_baseline.as_ref())
+    }
+
+    fn reconcile_disk_runners(&mut self, disk: &PluginRunners, live: &mut PluginRunners) {
+        let saved = std::mem::take(&mut self.pending_runner_saves);
+        let independently_changed = self.confirmed_disk_runners().is_none_or(|old| {
             old.keys().chain(disk.keys()).any(|name| {
                 let observed = disk.get(name);
                 // After a runtime edit, only the last confirmed winner and the
@@ -967,20 +969,23 @@ impl SessionMetaData {
     }
 
     fn publish_disk_config(&mut self, change: DiskConfigChange) {
+        let state = &self.session_configuration;
         let matches_axes_save = change.unchanged_managed_revision.is_some()
-            && change.unchanged_managed_revision == self.session_configuration.startup_axes_save;
+            && change.unchanged_managed_revision == state.startup_axes_save;
         let reload = change.requires_live_reload && !matches_axes_save;
-        if reload || !self.session_configuration.pending_runner_saves.is_empty() {
-            let previous = self
-                .session_configuration
-                .saved_config
-                .plugin_runners
-                .clone();
+        // A retry compares startup dimensions against the watcher's last accepted
+        // read. A save may already have confirmed a different runner table here.
+        if reload
+            || !state.pending_runner_saves.is_empty()
+            || state
+                .confirmed_disk_runners()
+                .is_some_and(|old| old != &change.config.plugin_runners)
+        {
+            let previous = state.saved_config.plugin_runners.clone();
             let changes = if reload {
                 self.session_configuration
                     .reload_saved_config(change.config)
             } else {
-                // Even a startup-only observation can confirm a shadowed runner save.
                 self.session_configuration
                     .account_disk_runners(&change.config.plugin_runners);
                 vec![]
