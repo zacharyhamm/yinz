@@ -295,6 +295,13 @@ impl BackgroundPluginConfiguration {
     }
 }
 
+/// A later runtime edit supersedes only the live part of an unconfirmed save.
+#[derive(Debug, Clone, Copy)]
+enum PendingRunnerSave {
+    Live,
+    Superseded,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionConfiguration {
     /// Fallback for plugin workers when the first opening read site layers and saves per user.
@@ -304,8 +311,10 @@ pub(crate) struct SessionConfiguration {
     disk_dirs: Option<ConfigWatchDirs>,
     // Only settings already accounted for by a save or a watcher delivery.
     disk_view: Option<Config>,
+    // A save can confirm runners before the first complete settings reload.
+    runner_only_baseline: Option<PluginRunners>,
     // Successfully written names awaiting a complete read of the winning layers.
-    pending_runner_saves: HashSet<String>,
+    pending_runner_saves: HashMap<String, PendingRunnerSave>,
     runner_echo: bool,
     #[cfg(test)]
     matched_echoes: usize,
@@ -346,9 +355,14 @@ impl SessionConfiguration {
             .to_log()
             .ok();
         self.set_saved_configuration(config);
-        self.disk_view = seed.as_ref().map(|view| view.resolved.clone());
+        self.set_disk_view(seed.as_ref().map(|view| view.resolved.clone()));
         self.disk_dirs = Some(dirs);
         seed
+    }
+
+    fn set_disk_view(&mut self, view: Option<Config>) {
+        self.disk_view = view;
+        self.runner_only_baseline = None;
     }
 
     fn install_runners(&mut self, runners: PluginRunners) {
@@ -360,18 +374,25 @@ impl SessionConfiguration {
 
     fn reconcile_disk_runners(&mut self, disk: &PluginRunners, live: &mut PluginRunners) {
         let saved = std::mem::take(&mut self.pending_runner_saves);
-        let independently_changed = self.disk_view.as_ref().is_none_or(|old| {
-            old.plugin_runners
-                .keys()
+        let baseline = self
+            .disk_view
+            .as_ref()
+            .map(|view| &view.plugin_runners)
+            .or(self.runner_only_baseline.as_ref());
+        let independently_changed = baseline.is_none_or(|old| {
+            old.keys()
                 .chain(disk.keys())
-                .any(|name| !saved.contains(name) && old.plugin_runners.get(name) != disk.get(name))
+                .any(|name| !saved.contains_key(name) && old.get(name) != disk.get(name))
         });
         if independently_changed {
             live.clone_from(disk);
         } else {
             // A later layer can shadow a save, leaving the disk value unchanged.
             // Reconcile just those names so unrelated runtime overrides survive.
-            for name in saved {
+            for (name, pending) in saved {
+                if matches!(pending, PendingRunnerSave::Superseded) {
+                    continue;
+                }
                 if let Some(value) = disk.get(&name) {
                     live.insert(name, value.clone());
                 } else {
@@ -381,6 +402,8 @@ impl SessionConfiguration {
         }
         if let Some(view) = &mut self.disk_view {
             view.plugin_runners.clone_from(disk);
+        } else {
+            self.runner_only_baseline = Some(disk.clone());
         }
     }
 
@@ -469,14 +492,14 @@ impl SessionConfiguration {
                 expected.plugin_runners.clone_from(&config.plugin_runners);
             }
             self.runner_echo = true;
-            self.disk_view = Some(config);
+            self.set_disk_view(Some(config));
             return vec![];
         }
         // This is a real non-echo disk change, even if the result happens
         // to equal the saved configuration before layout resolution.
         self.pending_editor_reload = None;
         self.pending_runner_saves.clear();
-        self.disk_view = Some(config.clone());
+        self.set_disk_view(Some(config.clone()));
         self.application_theme_source = Some(config.clone());
         self.change_saved_config(config)
     }
@@ -643,11 +666,15 @@ impl SessionConfiguration {
                 })
                 .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))?;
         validate_background_plugins(&new_config)?;
+        let (definitions, only) =
+            Config::runner_fragment(&stringified_config).map_err(|e| anyhow!("{e}"))?;
+        for name in definitions.keys() {
+            if let Some(pending) = self.pending_runner_saves.get_mut(name) {
+                *pending = PendingRunnerSave::Superseded;
+            }
+        }
         self.install_runners(new_config.plugin_runners.clone());
-        if Config::runner_fragment(&stringified_config)
-            .map_err(|e| anyhow!("{e}"))?
-            .1
-        {
+        if only {
             return Ok((Some(self.get_client_configuration(client_id)), false));
         }
         self.background_plugins = Some(BackgroundPluginConfiguration::from_config(&new_config));
@@ -1640,15 +1667,17 @@ fn update_new_saved_config(
     // Only explicitly saved names supersede runtime overrides. Other changes on disk
     // are reconciled against the independently composed last good observation.
     let mut saved = previous.clone();
-    state
-        .pending_runner_saves
-        .extend(definitions.keys().cloned());
-    saved.extend(definitions);
+    for (name, definition) in definitions {
+        state
+            .pending_runner_saves
+            .insert(name.clone(), PendingRunnerSave::Live);
+        saved.insert(name, definition);
+    }
     if let Some(view) = observed {
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if !only {
-            state.disk_view = Some(view);
+            state.set_disk_view(Some(view));
         }
     }
     let mut changes = if only {

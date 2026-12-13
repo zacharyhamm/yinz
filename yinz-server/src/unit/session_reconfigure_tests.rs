@@ -1471,11 +1471,17 @@ mod rebind_saves {
         use yinz_types::configuration::{Destination, Edit};
         use PluginInstruction::*;
 
-        for origin in ["runner", "rebind", "editor", "editor without baseline"] {
+        for (origin, without_baseline) in [
+            ("runner", false),
+            ("rebind", false),
+            ("editor", false),
+            ("editor", true),
+            ("runner", true),
+        ] {
             let f = Fixture::new(&[CLIENT]);
             let seed = f.seed(&format!("default_shell \"/bin/sh\"\n{A}"));
             let main = f.dir.path().join("config.kdl");
-            if origin == "editor without baseline" {
+            if without_baseline {
                 std::fs::write(&main, "broken {").unwrap();
                 f.with(|s| {
                     assert!(s
@@ -1527,6 +1533,30 @@ mod rebind_saves {
                 );
                 f.drain();
             }
+            if without_baseline {
+                // Both kinds of save have now observed the winning runners, but
+                // the independent shell edit still awaits its first delivery.
+                f.apply(CLIENT, r#"plugin_runners { sibling "R"; }"#, false, false)
+                    .unwrap();
+                let live = f.client_config(CLIENT).plugin_runners;
+                assert_eq!(live["sibling"].program, "R");
+                assert!(matches!(f.messages().as_slice(),
+                    [ReplacePluginRunners(table)] if table == &live));
+                let same = if origin == "runner" {
+                    B
+                } else {
+                    r#"plugin_runners { demo "A"; }"#
+                };
+                f.apply(CLIENT, same, true, false).unwrap();
+                f.silent();
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    assert_eq!(state.saved_config.plugin_runners, before.plugin_runners);
+                    assert_eq!(state.enqueued_runners, live);
+                });
+                assert_eq!(f.client_config(CLIENT).plugin_runners, live);
+                assert_eq!(f.inventory().plugin_runners, live);
+            }
             let change = f.observe_change(seed, |c| {
                 c.options.default_shell.as_deref() == Some(Path::new("/bin/zsh"))
             });
@@ -1539,7 +1569,13 @@ mod rebind_saves {
                 change.config.options.default_shell,
                 "{origin}"
             );
-            assert!(matches!(f.messages().as_slice(), [
+            let mut messages = f.messages().into_iter();
+            if without_baseline {
+                // The real settings reload still installs the whole disk table.
+                assert!(matches!(messages.next(), Some(ReplacePluginRunners(table))
+                    if table == change.config.plugin_runners));
+            }
+            assert!(matches!(messages.as_slice(), [
                 Reconfigure { client_id: CLIENT, default_shell: Some(TerminalAction::RunCommand(cmd)), was_written_to_disk: true, .. },
                 ReconcileBackgroundPlugins { client_id: CLIENT, .. }, DetectPluginConfigChanges(_)
             ] if cmd.command == Path::new("/bin/zsh")));
@@ -1563,7 +1599,8 @@ mod rebind_saves {
     #[test]
     fn plugin_runners_save_unobserved_winner() {
         use PluginInstruction::*;
-        for restored in ["", "terminal { initial_columns 101; }"] {
+        let axes = "terminal { initial_columns 101; }";
+        for (restored, superseded) in [("", false), (axes, false), ("", true), (axes, true)] {
             let f = Fixture::new(&[CLIENT]);
             let overlay = f.dir.path().join("config.d");
             std::fs::create_dir_all(&overlay).unwrap();
@@ -1587,6 +1624,15 @@ mod rebind_saves {
                     if table["demo"].program == "B" && table["sibling"].program == "runtime"
             ));
             f.silent();
+            if superseded {
+                f.apply(CLIENT, r#"plugin_runners { demo "R"; }"#, false, false)
+                    .unwrap();
+                assert!(
+                    matches!(f.messages().as_slice(), [ReplacePluginRunners(table)]
+                    if table["demo"].program == "R" && table["sibling"].program == "runtime")
+                );
+                f.silent();
+            }
             std::fs::write(&main, restored).unwrap();
             let expected = f.dirs().observe(Some(&main)).unwrap().resolved;
             if restored.is_empty() {
@@ -1596,11 +1642,17 @@ mod rebind_saves {
             assert_eq!(recovered.requires_live_reload, restored.is_empty());
             f.with(|s| s.publish_disk_config(recovered.clone()));
             let live = f.client_config(CLIENT).plugin_runners;
-            assert_eq!(live["demo"].program, "A");
+            assert_eq!(live["demo"].program, if superseded { "R" } else { "A" });
             assert_eq!(live["sibling"].program, "runtime");
+            let mut messages = f.messages().into_iter();
+            if !superseded {
+                assert!(
+                    matches!(messages.next(), Some(ReplacePluginRunners(table)) if table == live)
+                );
+            }
             assert!(matches!(
-                f.messages().as_slice(),
-                [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)] if table == &live
+                messages.as_slice(),
+                [ConfigWritten(ClientId::NONE)]
             ));
             f.with(|s| {
                 assert_eq!(
