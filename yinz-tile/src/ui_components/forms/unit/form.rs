@@ -1328,6 +1328,50 @@ fn viewport_menu_checks_a_list_drawn_before_the_first_event() {
 }
 
 #[test]
+fn preopened_dropdown_keeps_its_revision_without_changing_direct_layout() {
+    use FormEvent::*;
+    let mut form = Form::new()
+        .field("name", "Name", TextInput::empty())
+        .select("mode", "Mode", Select::new(["One", "Two"]));
+    assert!(form.focus_on("mode"));
+    let select = form.select_by_id_mut("mode").unwrap();
+    select.open();
+    select.handle_key(key(BareKey::Down));
+    form.render_buffer_in_viewport(0, 0, 40, 4);
+    assert_eq!(form.overlay_rect(), Some(Rect::new(0, 2, 40, 2)));
+    // Drawing alone must not opt direct callers into scrolling the field up.
+    let clipped = form.render_buffer_in_viewport(0, 0, 40, 2);
+    assert_eq!(clipped.cursor, Some(Some((6, 1))));
+    assert_eq!(form.overlay_rect(), None);
+    form.render_buffer_in_viewport(0, 0, 0, 0);
+    let enter = key(BareKey::Enter);
+    let mut unchanged = form.clone();
+    assert_eq!(
+        unchanged.handle_key_in_viewport(enter.clone()),
+        FieldChanged("mode".into())
+    );
+    assert_eq!(unchanged.text("mode"), "Two");
+    form.select_by_id_mut("mode")
+        .unwrap()
+        .set_options(vec!["One".into(), "Other".into()]);
+    let mut direct = form.clone();
+    assert_eq!(
+        direct.handle_key(enter.clone()),
+        FieldChanged("mode".into())
+    );
+    assert_eq!(direct.text("mode"), "Other");
+    assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+    assert_eq!(form.text("mode"), "One");
+    form.render_buffer_in_viewport(0, 0, 40, 2);
+    assert_eq!(form.overlay_rect(), Some(Rect::new(0, 1, 40, 1)));
+    assert_eq!(
+        form.handle_key_in_viewport(enter),
+        FieldChanged("mode".into())
+    );
+    assert_eq!(form.text("mode"), "Other");
+}
+
+#[test]
 fn viewport_menu_clipped_draw_cannot_confirm_a_replacement() {
     use FormEvent::*;
     for combo in [false, true] {

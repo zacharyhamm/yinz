@@ -851,6 +851,108 @@ fn sdk_ui_input_dropdown_refresh_requires_a_visible_choice_before_enter() {
     }
 }
 
+fn preopened_mode(combo: bool) -> Form {
+    let options = ["One", "Two"];
+    if combo {
+        let mut widget = Combo::new(options);
+        widget.open();
+        widget.handle_key(KeyWithModifier::new(BareKey::Up));
+        Form::new().combo("mode", "Mode", widget)
+    } else {
+        let mut widget = Select::new(options);
+        widget.open();
+        Form::new().select("mode", "Mode", widget)
+    }
+}
+
+#[test]
+fn sdk_ui_input_preopened_dropdown_waits_for_visible_refresh_after_resize() {
+    use FormEvent::*;
+    for combo in [false, true] {
+        let (prompt, index, refreshed) = if combo {
+            (
+                Text::new("Mode:  ▾").dim_range(6..),
+                1,
+                ["One", "Other", "Two"],
+            )
+        } else {
+            (Text::new("Mode: "), 0, ["Other", "One", "Two"])
+        };
+        let form = preopened_mode(combo);
+        let value = form.text("mode").to_owned();
+        // Opening the widget directly does not put the Combo into edit mode.
+        let cursor = (!combo).then_some((6, 0));
+        let mut test = editor(form, (0, 0));
+        dropdown_frame(
+            &mut test,
+            prompt.clone(),
+            &["One", "Two"],
+            Some(index),
+            cursor,
+        );
+        let row = serialize_text_with_coordinates(
+            &prompt.clone().color_range(2, 0..6).selected(),
+            0,
+            0,
+            Some(40),
+            None,
+        );
+        frame(&mut test, actor(1), (1, 40), cursor, &row);
+        assert!(test.plugin().form.overlay_rect().is_none());
+        let refresh = Event::CustomMessage("refresh-mode".into(), refreshed.join("\n"));
+        check_turn(
+            &test.update(actor(1), refresh).unwrap(),
+            Value::Unit,
+            true,
+            "",
+        );
+        // Enter is the first event forwarded to the form, before the batch redraw.
+        update(&mut test, key(BareKey::Enter), FocusMoved);
+        assert_eq!(test.plugin().form.text("mode"), value);
+        assert!(has_open_dropdown(&test.plugin().form));
+        frame(&mut test, actor(1), (1, 40), cursor, &row);
+        update(&mut test, key(BareKey::Enter), FocusMoved);
+        assert_eq!(test.plugin().form.text("mode"), value);
+        dropdown_frame(&mut test, prompt, &refreshed, Some(index), cursor);
+        update(&mut test, key(BareKey::Enter), FieldChanged("mode".into()));
+        assert_eq!(test.plugin().form.text("mode"), "Other");
+        assert!(!has_open_dropdown(&test.plugin().form));
+        test.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_ui_input_preopened_dialog_can_cancel_a_refresh_while_clipped() {
+    use FormEvent::*;
+    for combo in [false, true] {
+        let mut dialog = Dialog::new(Text::new("Edit"), preopened_mode(combo));
+        let value = dialog.form().text("mode").to_owned();
+        dialog.render_buffer(Rect::new(0, 0, 40, 5));
+        assert!(dialog.form().overlay_rect().is_some());
+        dialog.render_buffer(Rect::new(0, 0, 40, 2));
+        assert!(dialog.form().overlay_rect().is_none());
+        let choices = vec!["Two".into(), "One".into()];
+        if combo {
+            dialog
+                .form_mut()
+                .combo_by_id_mut("mode")
+                .unwrap()
+                .set_suggestions(choices);
+        } else {
+            dialog
+                .form_mut()
+                .select_by_id_mut("mode")
+                .unwrap()
+                .set_options(choices);
+        }
+        assert_eq!(dialog_event(&mut dialog, &key(BareKey::Enter)), FocusMoved);
+        assert!(has_open_dropdown(dialog.form()));
+        assert_eq!(dialog_event(&mut dialog, &key(BareKey::Esc)), FocusMoved);
+        assert!(!has_open_dropdown(dialog.form()));
+        assert_eq!(dialog.form().text("mode"), value);
+    }
+}
+
 #[test]
 fn sdk_ui_input_dropdown_unchanged_options_allow_batched_navigation_and_enter() {
     use FormEvent::*;

@@ -298,9 +298,11 @@ pub struct Form {
     last_viewport: Rect,
     /// Keep the covered area and hit map even if the widget is replaced.
     last_overlay: Option<RenderedOverlay>,
-    /// Options at viewport activation or the last visible draw. Keep this
-    /// across clipped draws so they cannot confirm a refreshed choice.
-    viewport_dropdown: Option<OptionsRevision>,
+    /// Options at viewport activation or the last visible draw, even before
+    /// the first input. A clipped draw clears hit targets but keeps this.
+    dropdown_revision: Option<OptionsRevision>,
+    /// Only viewport input opts into scrolling to make room for a choice.
+    reserve_dropdown_row: bool,
     first_row: usize,
     first_button: usize,
     compact_labels: bool,
@@ -356,7 +358,8 @@ impl Form {
             wheel_row: None,
             last_viewport: Rect::default(),
             last_overlay: None,
-            viewport_dropdown: None,
+            dropdown_revision: None,
+            reserve_dropdown_row: false,
             first_row: 0,
             first_button: 0,
             compact_labels: false,
@@ -550,7 +553,7 @@ impl Form {
         // taking up the rows below it with a list nothing is pointing at.
         if self.focus != Some(focus) {
             self.close_open_dropdown();
-            self.viewport_dropdown = None;
+            self.reset_dropdown_tracking();
         }
         // Unguarded, unlike the dropdown above: `focus_on` onto the field that
         // already has focus is a request to start over on it, not a no-op.
@@ -640,17 +643,17 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: KeyWithModifier) -> FormEvent {
-        self.viewport_dropdown = None;
-        self.route_key(key)
+        self.reserve_dropdown_row = false;
+        self.route_key(key, false)
     }
 
     /// Like [Self::handle_key], keeping room for an open dropdown in a bounded
     /// viewport. Enter requests a redraw before accepting a refreshed option.
     pub fn handle_key_in_viewport(&mut self, key: KeyWithModifier) -> FormEvent {
-        self.with_viewport_input(|form| form.route_key(key))
+        self.with_viewport_input(|form| form.route_key(key, true))
     }
 
-    fn route_key(&mut self, key: KeyWithModifier) -> FormEvent {
+    fn route_key(&mut self, key: KeyWithModifier, use_viewport: bool) -> FormEvent {
         self.wheel_row = None;
         if key == KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier() {
             return FormEvent::Cancel;
@@ -680,8 +683,9 @@ impl Form {
         if key.bare_key == BareKey::Enter && !key.has_no_modifiers() {
             return FormEvent::Ignored;
         }
-        if key.bare_key == BareKey::Enter
-            && let Some(revision) = &self.viewport_dropdown
+        if use_viewport
+            && key.bare_key == BareKey::Enter
+            && let Some(revision) = &self.dropdown_revision
             && let Some(Focus::Field(i)) = self.focus
             && let Some(dropdown) = self.fields[i].dropdown_mut()
             && dropdown.is_open()
@@ -925,7 +929,7 @@ impl Form {
     /// and only moves the highlight so that dragging off a button visibly takes
     /// the press back.
     pub fn handle_mouse(&mut self, mouse: Mouse) -> FormEvent {
-        self.viewport_dropdown = None;
+        self.reserve_dropdown_row = false;
         self.route_mouse(mouse, false)
     }
 
@@ -939,13 +943,15 @@ impl Form {
         self.with_viewport_input(|form| form.route_mouse(mouse, true))
     }
 
+    fn reset_dropdown_tracking(&mut self) {
+        self.dropdown_revision = None;
+        self.reserve_dropdown_row = false;
+    }
+
     fn with_viewport_input(&mut self, dispatch: impl FnOnce(&mut Self) -> FormEvent) -> FormEvent {
-        // A plugin can open and draw a list before forwarding its first event.
-        if self.viewport_dropdown.is_none()
-            && let Some(overlay) = &self.last_overlay
-            && self.open_dropdown_index().is_some()
-        {
-            self.viewport_dropdown = Some(overlay.revision.clone());
+        // The plugin can close the widget directly between events.
+        if self.dropdown_revision.is_some() && self.open_dropdown_index().is_none() {
+            self.reset_dropdown_tracking();
         }
         let event = dispatch(self);
         // Opening and navigating an unchanged list can all happen in one batch.
@@ -954,10 +960,11 @@ impl Form {
             && let Some(dropdown) = self.fields[i].dropdown_mut()
             && dropdown.is_open()
         {
-            self.viewport_dropdown
+            self.reserve_dropdown_row = true;
+            self.dropdown_revision
                 .get_or_insert_with(|| dropdown.list_mut().revision().clone());
         } else {
-            self.viewport_dropdown = None;
+            self.reset_dropdown_tracking();
         }
         event
     }
@@ -1609,9 +1616,7 @@ impl Form {
                     .unwrap_or(0);
                 dropdown.render_overlay(&mut buffer, max_rows);
                 if let Some(overlay) = dropdown.list_mut().rendered_overlay() {
-                    if let Some(revision) = &mut self.viewport_dropdown {
-                        *revision = overlay.revision.clone();
-                    }
+                    self.dropdown_revision = Some(overlay.revision.clone());
                     self.last_overlay = Some(overlay);
                 }
             }
@@ -1623,7 +1628,7 @@ impl Form {
         // Direct handlers keep the usual layout. A dialog can lend the
         // dropdown space below the form, so it needs no extra row either.
         let rows = viewport.rows;
-        if self.viewport_dropdown.is_none()
+        if !self.reserve_dropdown_row
             || rows < 2
             || overlay_bottom != Some(viewport.y.saturating_add(rows))
         {
