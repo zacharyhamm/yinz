@@ -1031,10 +1031,14 @@ impl DiskSource {
             // the active thread settings preserves omitted shared choices
             // even when the last client to set them needs no update.
             let active = save.staged.thread_config.as_ref();
+            let mut recovered_tabs = false;
             let mut shared = self.replay(fragment, active).unwrap_or_else(|| {
                 let mut shared = active.clone();
-                if let Ok(options) = replay_thread_options(fragment, &active.options).to_log() {
+                if let Ok((options, explicit_tabs)) =
+                    replay_thread_settings(fragment, &active.options).to_log()
+                {
                     shared.options = options;
+                    recovered_tabs = explicit_tabs;
                 }
                 shared
             });
@@ -1042,11 +1046,17 @@ impl DiskSource {
             // client-specific targets above, even if a later layer wins.
             let touches_tabs = overlay_inputs_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
-            let client_overlays = touches_tabs || overlay_inputs_changed(active, &shared);
+            let overlays = if recovered_tabs {
+                OverlayDelivery::ClientTabsOnly
+            } else if touches_tabs || overlay_inputs_changed(active, &shared) {
+                OverlayDelivery::Client
+            } else {
+                OverlayDelivery::Shared
+            };
             reconcile_overlay(&mut shared, resolved);
             return SaveScope::Mixed {
                 shared: Box::new(save.staged.apply_editor_overrides(shared)),
-                client_overlays,
+                overlays,
             };
         }
         // An in-place rewrite may temporarily omit unrelated settings. Check
@@ -1065,23 +1075,32 @@ impl DiskSource {
 }
 
 /// A departed client's web address or layout directory can invalidate another
-/// section of a validated save. Apply explicit options independently in that
-/// case, including values that repeat the disk setting. The caller still
-/// reconciles higher-layer winners and applies live editor overrides.
-fn replay_thread_options(fragment: &str, active: &Options) -> Result<Options> {
+/// section of a validated save. Recover options independently and remember
+/// explicit tab edits, even when they repeat the disk list. The final client
+/// view already resolves the tabs against winning aliases and editor overrides.
+fn replay_thread_settings(fragment: &str, active: &Options) -> Result<(Options, bool)> {
     use yinz_config::editor;
 
-    let document = fragment.parse().context("reading saved thread options")?;
+    let document = fragment.parse().context("reading saved thread settings")?;
     let options = yinz_config::kdl::options::from_kdl(&document)
         .map_err(|e| anyhow!("{e}"))
         .context("parsing saved thread options")?;
     let options = active.merge(options);
+    let explicit_tabs = document.get("overlay_tab_plugins").is_some();
     let Some(edits) = document.get(editor::EDITS_BLOCK) else {
-        return Ok(options);
+        return Ok((options, explicit_tabs));
     };
     let mut patches = editor::patches_from_kdl(edits)
         .map_err(|e| anyhow!("{e}"))
-        .context("reading saved option edits")?;
+        .context("reading saved thread edits")?;
+    let explicit_tabs = explicit_tabs
+        || patches.iter().any(|patch| {
+            !patch.reset
+                && patch
+                    .path
+                    .first()
+                    .is_some_and(|root| root == "overlay_tab_plugins")
+        });
     let catalog = editor::catalog();
     patches.retain(|patch| {
         catalog
@@ -1093,7 +1112,7 @@ fn replay_thread_options(fragment: &str, active: &Options) -> Result<Options> {
         ..Config::default()
     };
     editor::apply(&base, &patches)
-        .map(|config| config.options)
+        .map(|config| (config.options, explicit_tabs))
         .map_err(|e| anyhow!("{e}"))
         .context("applying saved option edits")
 }
@@ -1272,10 +1291,10 @@ fn reconcile_overlay(live: &mut Config, disk: &Config) {
     }
 }
 
-fn restore_overlay_aliases(live: &mut Config, disk: &Config) {
-    for tab in disk.overlay_tab_plugins.iter().flatten() {
+fn restore_overlay_aliases(live: &mut Config, source: &Config) {
+    for tab in source.overlay_tab_plugins.iter().flatten() {
         let name = &tab.location;
-        if let Some(alias) = disk.plugins.aliases.get(name) {
+        if let Some(alias) = source.plugins.aliases.get(name) {
             live.plugins.aliases.insert(name.clone(), alias.clone());
         } else {
             live.plugins.aliases.remove(name);
@@ -2137,12 +2156,31 @@ struct PendingSave {
     apply_on_failure: bool,
 }
 
+enum OverlayDelivery {
+    Shared,
+    Client,
+    // A failed replay can recover explicit tabs without replacing unrelated aliases.
+    ClientTabsOnly,
+}
+
+impl OverlayDelivery {
+    fn apply(&self, payload: &mut Config, client: &mut Config) {
+        match self {
+            Self::Shared => return,
+            Self::Client => payload.plugins = std::mem::take(&mut client.plugins),
+            Self::ClientTabsOnly => restore_overlay_aliases(payload, client),
+        }
+        payload.overlay_tab_plugins = client.overlay_tab_plugins.take();
+        payload.overlay_tab_fallback = client.overlay_tab_fallback.take();
+    }
+}
+
 enum SaveScope {
     Runners,
     Settings,
     Mixed {
         shared: Box<Config>,
-        client_overlays: bool,
+        overlays: OverlayDelivery,
     },
     MixedFallback,
     MixedWithPriorSettings,
@@ -2274,11 +2312,7 @@ fn update_new_saved_config(
         .into_iter()
         .map(thread_bus::ThreadConfigChange::from)
         .collect();
-    if let SaveScope::Mixed {
-        shared,
-        client_overlays,
-    } = scope
-    {
+    if let SaveScope::Mixed { shared, overlays } = scope {
         for change in &mut changes {
             let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases
@@ -2292,11 +2326,7 @@ fn update_new_saved_config(
             // ThreadConfigChange already carries the recipient's mode preference.
             payload.ui.pane_frames.hide_session_name = config.ui.pane_frames.hide_session_name;
             payload.background_plugins = std::mem::take(&mut config.background_plugins);
-            if client_overlays {
-                payload.plugins = std::mem::take(&mut config.plugins);
-                payload.overlay_tab_plugins = config.overlay_tab_plugins.take();
-                payload.overlay_tab_fallback = config.overlay_tab_fallback.take();
-            }
+            overlays.apply(&mut payload, config);
             *config = payload;
         }
     }

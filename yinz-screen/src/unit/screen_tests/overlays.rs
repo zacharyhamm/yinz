@@ -8148,6 +8148,29 @@ fn configured_overlay_coalesces_launches_selects_unloaded_tabs_and_survives_relo
 }
 
 #[test]
+fn configured_overlay_reset_routes_fresh_launches_to_individual_panes() {
+    let (mut screen, _events, ptys) = configured_overlay_screen();
+    new_tab(&mut screen, 1, TabId::new(0));
+    let empty = Config::from_kdl("overlay_tab_plugins {}", None).unwrap();
+    screen
+        .reconfigure(
+            ScreenConfig::from_config(&empty),
+            Keybinds::default(),
+            CLIENT_1,
+        )
+        .unwrap();
+
+    for location in ["yinz:configuration", "yinz:strider"] {
+        launch_configured_overlay(&mut screen, location, CLIENT_1);
+        assert!(screen.core.pending_overlay_tabs.is_none());
+        assert!(ptys.try_iter().any(|(event, _)| matches!(
+            event, PtyInstruction::FillPluginCwd(request)
+                if request.run == configured_overlay_run(location)
+        )));
+    }
+}
+
+#[test]
 fn configured_overlay_load_failure_releases_pending_launch_and_retry_reuses_slots() {
     let (mut screen, events, ptys) = configured_overlay_screen();
     new_tab(&mut screen, 1, TabId::new(0));

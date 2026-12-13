@@ -2217,6 +2217,102 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
     }
 
     #[test]
+    fn plugin_runners_mixed_save_replaces_overlay_after_peer_disconnects() {
+        let group = r#"overlay_tab_plugins { "yinz:configuration"; "yinz:strider"; }"#;
+        let web = "web { allow_non_loopback false; }";
+        let empty = "overlay_tab_plugins {}";
+        let named = r#"overlay_tab_plugins { custom label="Saved"; }"#;
+        let edit = r#"configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom label="Saved"; }; }; }"#;
+        for all in [false, true] {
+            for (disk, requested) in [(empty, empty), (named, named), (named, edit)] {
+                let peer = ClientId::new(2);
+                let f = Fixture::new(&[CLIENT, peer]);
+                // The managed document must resolve the named tab on its own.
+                Config::write_managed_fragment(
+                    &f.dir.path().join("config.d"),
+                    &format!(
+                        r#"plugins {{ custom location="file:/saved.scm" {{ cwd "/work"; }}; }}
+{disk}"#
+                    ),
+                )
+                .unwrap();
+                let seed = f.seed(&format!("{A}\n{web}\nmirror_session true"));
+                let expected = seed.resolved.resolved_overlay_tab_plugins().unwrap();
+                f.apply(CLIENT, group, false, false).unwrap();
+                f.apply(
+                    peer,
+                    &format!(
+                        r#"{group}
+mirror_session false
+plugins {{ custom location="file:/peer.scm"; unrelated location="file:/other.scm"; }}
+web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+                f.state.write().unwrap().remove_client(peer);
+                let fragment = format!("{B}\n{web}\n{requested}");
+                f.with(|s| {
+                    s.session_configuration.remove_client(peer);
+                    s.senders.session.retire_attachment(peer);
+                    let active = &s.session_configuration.thread_config;
+                    assert_eq!(active.resolved_overlay_tab_plugins().unwrap().len(), 2);
+                    assert!(f
+                        .dirs()
+                        .replay_saved_settings(None, active, &fragment)
+                        .is_err());
+                });
+                f.drain();
+
+                f.apply(CLIENT, &fragment, true, all).unwrap();
+                let ScreenInstruction::Reconfigure {
+                    client_id, config, ..
+                } = f.screen.try_recv().unwrap().0
+                else {
+                    panic!("expected the writer's screen reconfigure");
+                };
+                assert_eq!(client_id, CLIENT);
+                assert!(f.screen.is_empty());
+                assert!(!config.session_is_mirrored);
+                assert!(config.plugin_aliases.aliases.contains_key("unrelated"));
+                let check = || {
+                    let live = f.client_config(CLIENT);
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), expected);
+                    assert_eq!(config.overlay_tab_plugins, expected);
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        assert_eq!(
+                            state.saved_config.resolved_overlay_tab_plugins().unwrap(),
+                            expected
+                        );
+                        assert_eq!(
+                            state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                            expected
+                        );
+                    });
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                assert_eq!(
+                    echo.config.resolved_overlay_tab_plugins().unwrap(),
+                    expected
+                );
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_honors_explicit_shell_after_peer_disconnects() {
         for all in [false, true] {
             check_departed_peer_shell(all, false);
@@ -2256,7 +2352,12 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
             .unwrap();
         f.apply(
             peer,
-            &format!("default_shell \"/bin/bash\"\nmirror_session false\n{conflict}"),
+            &format!(
+                r#"default_shell "/bin/bash"
+mirror_session false
+overlay_tab_plugins {{ "yinz:configuration"; "yinz:strider"; }}
+{conflict}"#
+            ),
             false,
             false,
         )
@@ -2278,7 +2379,7 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         f.drain();
 
         // The departed client's web address or layout directory conflicts
-        // with the edit. Its omitted mirroring choice must survive.
+        // with the edit. Its omitted mirroring choice and tabs must survive.
         f.apply(CLIENT, &format!("{B}\n{settings}"), true, all)
             .unwrap();
         let shell = Path::new("/bin/sh");
@@ -2302,6 +2403,7 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         assert_eq!(client_id, CLIENT);
         assert_eq!(config.default_shell.as_deref(), Some(shell));
         assert!(!config.session_is_mirrored);
+        assert_eq!(config.overlay_tab_plugins.len(), 2);
         assert!(f.screen.is_empty());
         assert!(matches!(f.messages().as_slice(), [
             PluginInstruction::ReplacePluginRunners(table),
