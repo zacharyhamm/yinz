@@ -252,7 +252,6 @@ impl SessionMetaData {
                 ));
             }
             staged.materialize_application_theme_source();
-            staged.pending_editor_reload = Some(saved.clone());
             staged.saved_config = saved;
             // The watcher's reload of this write is suppressed, so the session theme source
             // takes the saved values here, like every runtime config.
@@ -261,6 +260,7 @@ impl SessionMetaData {
                 .values_mut()
                 .chain(staged.detached_runtime_config.iter_mut())
                 .chain(staged.application_theme_source.iter_mut())
+                .chain(staged.disk_view.iter_mut())
             {
                 *config = editor::apply(config, &saved_patches)?;
             }

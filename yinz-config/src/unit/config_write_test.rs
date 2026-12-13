@@ -584,6 +584,35 @@ mod first_run {
 }
 
 #[test]
+fn plugin_runners_managed_raw_values() {
+    let raw = r###"plugin_runners {
+        demo "tool" r##"before"# // tail"##
+        sibling r##"program"# // tail"##
+        custom "tool" {
+            env {
+                MODE r##"value"# // tail"##
+            }
+        }
+    }"###;
+    let expected = Config::from_kdl(raw, None).unwrap().plugin_runners;
+    assert_eq!(expected["demo"].args, ["before\"# // tail"]);
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join(super::CONFIG_OVERLAY_DIR_NAME);
+    let path = Config::write_managed_fragment(&overlay, raw).unwrap();
+    let read = || {
+        Config::from_kdl(&fs::read_to_string(&path).unwrap(), None)
+            .unwrap()
+            .plugin_runners
+    };
+    assert_eq!(read(), expected);
+
+    // An existing managed file can still contain the original raw literals.
+    fs::write(&path, raw).unwrap();
+    Config::write_managed_fragment(&overlay, "mouse_mode false").unwrap();
+    assert_eq!(read(), expected);
+}
+
+#[test]
 fn plugin_runners_managed_validation() {
     use super::WriteFailureKind::*;
     use crate::editor::{keybinding_edits, KeybindingChange};

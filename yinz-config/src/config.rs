@@ -556,7 +556,7 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
     // Parsed final nodes may omit a terminator; appended entries must still be valid KDL.
     managed.fmt();
     if let Some(root) = managed.get_mut("plugin_runners") {
-        crate::kdl::runners::quote_names(root);
+        crate::kdl::runners::quote_strings(root);
     }
 }
 

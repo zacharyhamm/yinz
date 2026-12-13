@@ -1401,6 +1401,17 @@ mod rebind_saves {
             &self,
             previous: DiskConfigObservation,
         ) -> yinz_config::config::DiskConfigChange {
+            let change = self.observe_change(previous, |config| {
+                bound(&config.keybinds, InputMode::Normal, "Ctrl Alt y") == Some(vec![Action::Quit])
+            });
+            assert!(change.requires_live_reload);
+            change
+        }
+        fn observe_change(
+            &self,
+            previous: DiskConfigObservation,
+            matches: impl Fn(&Config) -> bool,
+        ) -> yinz_config::config::DiskConfigChange {
             let changes = yinz_test_support::Watched::new(None);
             let received = changes.clone();
             let main = self.dir.path().join("config.kdl");
@@ -1411,17 +1422,11 @@ mod rebind_saves {
                 async {}
             }));
             let change =
-                changes.wait_until("settled managed binding", Duration::from_secs(15), |c| {
-                    c.as_ref()
-                        .filter(|c| {
-                            bound(&c.config.keybinds, InputMode::Normal, "Ctrl Alt y")
-                                == Some(vec![Action::Quit])
-                        })
-                        .cloned()
+                changes.wait_until("settled managed change", Duration::from_secs(15), |c| {
+                    c.as_ref().filter(|c| matches(&c.config)).cloned()
                 });
             task.abort();
             assert!(runtime.block_on(task).unwrap_err().is_cancelled());
-            assert!(change.requires_live_reload);
             change
         }
         fn inventory(&self) -> Config {
@@ -1457,6 +1462,157 @@ mod rebind_saves {
             config,
             requires_live_reload: true,
             unchanged_managed_revision: None,
+        }
+    }
+
+    #[test]
+    fn plugin_runners_save_coalesced_settings() {
+        use yinz_config::editor::{keybinding_patches, KeybindingChange};
+        use yinz_types::configuration::{Destination, Edit};
+        use PluginInstruction::*;
+
+        for origin in ["runner", "rebind", "editor", "editor without baseline"] {
+            let f = Fixture::new(&[CLIENT]);
+            let seed = f.seed(&format!("default_shell \"/bin/sh\"\n{A}"));
+            let main = f.dir.path().join("config.kdl");
+            if origin == "editor without baseline" {
+                std::fs::write(&main, "broken {").unwrap();
+                f.with(|s| {
+                    assert!(s
+                        .session_configuration
+                        .initialize_config(seed.resolved.clone(), f.dirs(), Some(&main))
+                        .is_none());
+                });
+            }
+            // The main file changes before the save, with no intervening watcher delivery.
+            std::fs::write(&main, format!("default_shell \"/bin/zsh\"\n{A}")).unwrap();
+            let mode = InputMode::Normal;
+            let chord = key("Ctrl Alt y");
+            let actions = vec![Action::Quit];
+            match origin {
+                "runner" => f.apply(CLIENT, B, true, false).unwrap(),
+                "rebind" => f
+                    .rebind(CLIENT, vec![(mode, chord, actions)], vec![], true)
+                    .unwrap(),
+                _ => f.with(|s| {
+                    let revision = s.configuration_editor(None).unwrap().revision;
+                    let patches = keybinding_patches(&[KeybindingChange {
+                        mode,
+                        key: chord,
+                        actions: Some(actions),
+                    }])
+                    .unwrap();
+                    s.configuration_editor(Some(Edit {
+                        destination: Destination::Permanent,
+                        revision,
+                        patches,
+                        reset: vec![],
+                    }))
+                    .unwrap();
+                }),
+            }
+            let before = f.client_config(CLIENT);
+            assert_eq!(
+                before.options.default_shell.as_deref(),
+                Some(Path::new("/bin/sh"))
+            );
+            if origin == "runner" {
+                assert!(matches!(f.messages().as_slice(),
+                    [ReplacePluginRunners(table), ConfigWritten(CLIENT)] if table["demo"].program == "B"));
+                f.silent();
+            } else {
+                assert_eq!(
+                    bound(&before.keybinds, mode, "Ctrl Alt y"),
+                    Some(vec![Action::Quit])
+                );
+                f.drain();
+            }
+            let change = f.observe_change(seed, |c| {
+                c.options.default_shell.as_deref() == Some(Path::new("/bin/zsh"))
+            });
+            assert!(change.requires_live_reload);
+            assert_eq!(change.config.plugin_runners, before.plugin_runners);
+            assert_eq!(change.config.keybinds, before.keybinds);
+            f.with(|s| s.publish_disk_config(change.clone()));
+            assert_eq!(
+                f.client_config(CLIENT).options.default_shell,
+                change.config.options.default_shell,
+                "{origin}"
+            );
+            assert!(matches!(f.messages().as_slice(), [
+                Reconfigure { client_id: CLIENT, default_shell: Some(TerminalAction::RunCommand(cmd)), was_written_to_disk: true, .. },
+                ReconcileBackgroundPlugins { client_id: CLIENT, .. }, DetectPluginConfigChanges(_)
+            ] if cmd.command == Path::new("/bin/zsh")));
+            assert_eq!(f.screen_reconfigures().len(), 1);
+            assert!(matches!(
+                f.pty.try_recv().unwrap().0,
+                PtyInstruction::Reconfigure {
+                    client_id: CLIENT,
+                    ..
+                }
+            ));
+            f.with(|s| {
+                assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == Path::new("/bin/zsh")));
+                assert_eq!(s.session_configuration.saved_config, change.config);
+                s.publish_disk_config(change);
+            });
+            f.silent();
+        }
+    }
+
+    #[test]
+    fn plugin_runners_save_unobserved_winner() {
+        use PluginInstruction::*;
+        for restored in ["", "terminal { initial_columns 101; }"] {
+            let f = Fixture::new(&[CLIENT]);
+            let overlay = f.dir.path().join("config.d");
+            std::fs::create_dir_all(&overlay).unwrap();
+            std::fs::write(overlay.join("zz.kdl"), A).unwrap();
+            let seed = f.seed("");
+            f.apply(
+                CLIENT,
+                r#"plugin_runners { sibling "runtime"; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.drain();
+            let main = f.dir.path().join("config.kdl");
+            std::fs::write(&main, "broken {").unwrap();
+            assert!(f.dirs().observe(Some(&main)).is_err());
+            f.apply(CLIENT, B, true, false).unwrap();
+            assert!(matches!(
+                f.messages().as_slice(),
+                [ReplacePluginRunners(table), ConfigWritten(CLIENT)]
+                    if table["demo"].program == "B" && table["sibling"].program == "runtime"
+            ));
+            f.silent();
+            std::fs::write(&main, restored).unwrap();
+            let expected = f.dirs().observe(Some(&main)).unwrap().resolved;
+            if restored.is_empty() {
+                assert_eq!(expected, seed.resolved);
+            }
+            let recovered = f.observe_change(seed.clone(), |c| *c == expected);
+            assert_eq!(recovered.requires_live_reload, restored.is_empty());
+            f.with(|s| s.publish_disk_config(recovered.clone()));
+            let live = f.client_config(CLIENT).plugin_runners;
+            assert_eq!(live["demo"].program, "A");
+            assert_eq!(live["sibling"].program, "runtime");
+            assert!(matches!(
+                f.messages().as_slice(),
+                [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)] if table == &live
+            ));
+            f.with(|s| {
+                assert_eq!(
+                    s.session_configuration.saved_config.plugin_runners,
+                    seed.resolved.plugin_runners
+                );
+                assert_eq!(s.session_configuration.enqueued_runners, live);
+                s.publish_disk_config(recovered);
+            });
+            assert_eq!(f.inventory().plugin_runners, live);
+            assert_eq!(f.client_config(CLIENT).terminal, seed.resolved.terminal);
+            f.silent();
         }
     }
 

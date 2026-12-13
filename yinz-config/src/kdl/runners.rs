@@ -110,15 +110,22 @@ pub(super) fn to_kdl(table: &PluginRunners) -> KdlNode {
         }
         root.ensure_children().nodes_mut().push(node);
     }
-    quote_names(&mut root);
+    quote_strings(&mut root);
     root
 }
 
-// kdl v1 may format a decoded name such as "true" as an unquoted keyword.
-pub(crate) fn quote_names(root: &mut KdlNode) {
+// kdl v1 can emit bare keyword names and choose a raw string delimiter
+// that occurs inside the decoded value. Use escaped strings for both.
+pub(crate) fn quote_strings(root: &mut KdlNode) {
     fn quote(node: &mut KdlNode) {
         let repr = KdlValue::String(node.name().value().to_owned()).to_string();
         node.name_mut().set_repr(repr);
+        for entry in node.entries_mut() {
+            let value = entry.value_mut();
+            if let KdlValue::RawString(raw) = value {
+                *value = KdlValue::String(std::mem::take(raw));
+            }
+        }
     }
     if let Some(children) = root.children_mut() {
         for runner in children.nodes_mut() {

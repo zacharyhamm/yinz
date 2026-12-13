@@ -302,7 +302,10 @@ pub(crate) struct SessionConfiguration {
     runners: PluginRunners,
     enqueued_runners: PluginRunners,
     disk_dirs: Option<ConfigWatchDirs>,
+    // Only settings already accounted for by a save or a watcher delivery.
     disk_view: Option<Config>,
+    // Successfully written names awaiting a complete read of the winning layers.
+    pending_runner_saves: HashSet<String>,
     runner_echo: bool,
     #[cfg(test)]
     matched_echoes: usize,
@@ -355,19 +358,37 @@ impl SessionConfiguration {
         }
     }
 
-    fn account_disk_runners(&mut self, view: &Config) -> bool {
-        let changed = self
-            .disk_view
-            .as_ref()
-            .is_none_or(|old| old.plugin_runners != view.plugin_runners);
-        self.disk_view = Some(view.clone());
-        self.saved_config
-            .plugin_runners
-            .clone_from(&view.plugin_runners);
-        if changed {
-            self.install_runners(view.plugin_runners.clone());
+    fn reconcile_disk_runners(&mut self, disk: &PluginRunners, live: &mut PluginRunners) {
+        let saved = std::mem::take(&mut self.pending_runner_saves);
+        let independently_changed = self.disk_view.as_ref().is_none_or(|old| {
+            old.plugin_runners
+                .keys()
+                .chain(disk.keys())
+                .any(|name| !saved.contains(name) && old.plugin_runners.get(name) != disk.get(name))
+        });
+        if independently_changed {
+            live.clone_from(disk);
+        } else {
+            // A later layer can shadow a save, leaving the disk value unchanged.
+            // Reconcile just those names so unrelated runtime overrides survive.
+            for name in saved {
+                if let Some(value) = disk.get(&name) {
+                    live.insert(name, value.clone());
+                } else {
+                    live.remove(&name);
+                }
+            }
         }
-        changed
+        if let Some(view) = &mut self.disk_view {
+            view.plugin_runners.clone_from(disk);
+        }
+    }
+
+    fn account_disk_runners(&mut self, disk: &PluginRunners) {
+        let mut live = self.runners.clone();
+        self.reconcile_disk_runners(disk, &mut live);
+        self.install_runners(live);
+        self.saved_config.plugin_runners.clone_from(disk);
     }
 
     fn same_disk_settings(old: &Config, next: &Config) -> bool {
@@ -443,16 +464,18 @@ impl SessionConfiguration {
             if echo {
                 self.matched_echoes += 1;
             }
-            self.account_disk_runners(&config);
+            self.account_disk_runners(&config.plugin_runners);
             if let Some(expected) = self.pending_editor_reload.as_mut().filter(|_| echo) {
                 expected.plugin_runners.clone_from(&config.plugin_runners);
             }
             self.runner_echo = true;
+            self.disk_view = Some(config);
             return vec![];
         }
         // This is a real non-echo disk change, even if the result happens
         // to equal the saved configuration before layout resolution.
         self.pending_editor_reload = None;
+        self.pending_runner_saves.clear();
         self.disk_view = Some(config.clone());
         self.application_theme_source = Some(config.clone());
         self.change_saved_config(config)
@@ -690,8 +713,8 @@ impl SessionConfiguration {
     /// Mark the keybindings a save wrote as saved. `saved` is the saved config with `changes`
     /// applied the way the loader applies them, so it equals what the file now loads. Every
     /// client's and the detached runtime config get the same bindings; their other runtime
-    /// settings are kept, unsaved. Like the configuration editor's permanent save, this arms
-    /// `pending_editor_reload`, so the watcher's reload of this same write changes nothing.
+    /// settings are kept, unsaved. Apply the same bindings to the disk comparison so the
+    /// caller can recognize the watcher's echo without hiding other edits.
     /// Returns the clients whose effective configuration changed, or [`ClientId::NONE`] when no
     /// client is attached and the session-wide configuration changed.
     fn commit_saved_keybinds(
@@ -711,6 +734,7 @@ impl SessionConfiguration {
             .runtime_config
             .values_mut()
             .chain(self.detached_runtime_config.iter_mut())
+            .chain(self.disk_view.iter_mut())
         {
             for change in changes {
                 let bindings = config.keybinds.0.entry(change.mode).or_default();
@@ -728,7 +752,6 @@ impl SessionConfiguration {
             }
         }
         self.materialize_application_theme_source();
-        self.pending_editor_reload = Some(saved.clone());
         self.saved_config = saved;
         self.recompute_effective_keybinds();
         clients
@@ -835,10 +858,18 @@ impl SessionMetaData {
 
     fn account_editor_save(&self, staged: &mut SessionConfiguration) {
         if let Some(view) = self.observe_disk() {
-            staged.account_disk_runners(&view);
-            staged.pending_editor_reload = Some(view);
-            staged.runner_echo = false;
+            staged.account_disk_runners(&view.plugin_runners);
         }
+        // The staged disk view contains only the bindings or paths we applied.
+        // Other settings seen during the read still need their watcher delivery.
+        // With an unknown startup baseline, let the first complete reload through.
+        staged.pending_editor_reload = staged.disk_view.clone().or_else(|| {
+            staged
+                .disk_dirs
+                .is_none()
+                .then(|| staged.saved_config.clone())
+        });
+        staged.runner_echo = false;
     }
 
     fn publish_runners(&mut self) -> Result<()> {
@@ -860,15 +891,22 @@ impl SessionMetaData {
     pub(super) fn publish_disk_config(&mut self, change: yinz_config::config::DiskConfigChange) {
         let matches_axes_save = change.unchanged_managed_revision.is_some()
             && change.unchanged_managed_revision == self.session_configuration.startup_axes_save;
-        if change.requires_live_reload && !matches_axes_save {
+        let reload = change.requires_live_reload && !matches_axes_save;
+        if reload || !self.session_configuration.pending_runner_saves.is_empty() {
             let previous = self
                 .session_configuration
                 .saved_config
                 .plugin_runners
                 .clone();
-            let changes = self
-                .session_configuration
-                .reload_saved_config(change.config);
+            let changes = if reload {
+                self.session_configuration
+                    .reload_saved_config(change.config)
+            } else {
+                // Even a startup-only observation can confirm a shadowed runner save.
+                self.session_configuration
+                    .account_disk_runners(&change.config.plugin_runners);
+                vec![]
+            };
             let acknowledge = changes.is_empty()
                 && previous != self.session_configuration.saved_config.plugin_runners;
             if self
@@ -1602,28 +1640,16 @@ fn update_new_saved_config(
     // Only explicitly saved names supersede runtime overrides. Other changes on disk
     // are reconciled against the independently composed last good observation.
     let mut saved = previous.clone();
-    saved.extend(definitions.clone());
+    state
+        .pending_runner_saves
+        .extend(definitions.keys().cloned());
+    saved.extend(definitions);
     if let Some(view) = observed {
-        let independently_changed = state.disk_view.as_ref().is_none_or(|old| {
-            old.plugin_runners
-                .keys()
-                .chain(view.plugin_runners.keys())
-                .any(|name| {
-                    !definitions.contains_key(name)
-                        && old.plugin_runners.get(name) != view.plugin_runners.get(name)
-                })
-        });
-        if independently_changed {
-            candidate.plugin_runners.clone_from(&view.plugin_runners);
-        } else {
-            for name in definitions.keys() {
-                if let Some(value) = view.plugin_runners.get(name) {
-                    candidate.plugin_runners.insert(name.clone(), value.clone());
-                }
-            }
-        }
+        state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
-        state.disk_view = Some(view);
+        if !only {
+            state.disk_view = Some(view);
+        }
     }
     let mut changes = if only {
         state.install_runners(candidate.plugin_runners);
