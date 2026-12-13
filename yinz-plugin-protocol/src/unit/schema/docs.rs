@@ -8,6 +8,14 @@ fn rows_follow_schema_and_reject_unknown_shapes() {
         (0, "Timer: number | null;"),
         (0, "ProjectProvidersChanged: Wire<\"ProjectProvider\">[];"),
         (
+            0,
+            r#"PickResult: { request_id: string; result: { Ok: string | null } | { Err: string } }; // Wire<"PickResult">"#,
+        ),
+        (
+            0,
+            "CellPixelSizeChanged: { height: Integer; width: Integer } | null;",
+        ),
+        (
             1,
             "FsRead: { max_bytes: Integer | null; offset: Integer | null; path: string };",
         ),
@@ -18,12 +26,48 @@ fn rows_follow_schema_and_reject_unknown_shapes() {
         (1, "GetClientTimezone: { client_id?: Integer };"),
         (1, "SetTabProjects: Record<DecimalKey, string>;"),
         (1, "GetPluginIds: undefined;"),
+        (
+            1,
+            r#"RequestPluginPermissions: Wire<"PermissionType">[]; // SDK Permission"#,
+        ),
         (2, "FsRead: CompactBytes;"),
+        (
+            2,
+            r#"GetPaneInfo: PaneInfo | null; // Wire<"ReplyPaneInfo">"#,
+        ),
+        (2, r#"GetTabInfo: TabInfo | null; // Wire<"ReplyTabInfo">"#),
+        (
+            2,
+            r#"GetPaneScrollback: PaneContents | null; // Wire<"ReplyScrollback">"#,
+        ),
+        (
+            2,
+            r#"GetSessionInventory: Wire<"Inventory">; // SDK SessionInventory"#,
+        ),
+        (
+            2,
+            r#"Pick: { cwd: string; options: Wire<"PickOptions"> } | null; // Wire<"ReplyPick">"#,
+        ),
+        (
+            2,
+            r#"UpdateMultipane: MultipaneInfo; // Wire<"ReplyMultipane">"#,
+        ),
         (2, "Write: null;"),
         (2, "OpenFile: { Terminal: Integer } | null;"),
         (2, "RestartAgentPane: { command: [string, ...string[]];"),
     ] {
         assert!(tables[table].contains(row), "{row}");
+    }
+    for alias in tables
+        .iter()
+        .flat_map(|table| table.lines())
+        .filter_map(|line| line.split_once("// SDK ").map(|(_, name)| name))
+    {
+        assert!(
+            GUIDE.contains(&format!("interface {alias} {{"))
+                || GUIDE.contains(&format!("type {alias} =")),
+            "missing bundled SDK declaration for {alias}"
+        );
     }
     let path = doc["definitions"]["PluginCommand"]["oneOf"]
         .as_array()
@@ -45,6 +89,24 @@ fn rows_follow_schema_and_reject_unknown_shapes() {
             assert!(result.is_err());
         }
     }
+}
+
+#[test]
+fn bundled_shapes_follow_references_and_reply_bounds() {
+    let mut doc = schema::document().unwrap();
+    let defs = &mut doc["definitions"];
+    defs["Result_of_Nullable_string_or_string"]["oneOf"][0]["properties"]["Ok"] =
+        json!({"type":"boolean"});
+    let base = &mut defs["ReplyPaneInfo"]["allOf"][0];
+    *base = base["anyOf"][0].take();
+    let [events, _, replies] = schema::docs::tables(&doc).unwrap();
+    assert!(events.contains("result: { Ok: boolean } | { Err: string }"));
+    assert!(replies.contains(r#"GetPaneInfo: PaneInfo; // Wire<"ReplyPaneInfo">"#));
+
+    // A type constraint can remove null, unlike the supported field bounds.
+    doc["definitions"]["ReplyTabInfo"]["allOf"][1]["type"] = json!("object");
+    let error = schema::docs::tables(&doc).unwrap_err();
+    assert!(error.to_string().contains("CommandReplies.GetTabInfo"));
 }
 
 #[test]

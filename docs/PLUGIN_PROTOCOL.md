@@ -120,7 +120,7 @@ interface EventPayloads {
   AgentEvent: Wire<"AgentEvent">;
   AgentProvidersChanged: Wire<"AgentProvider">[];
   AvailableLayoutInfo: [Wire<"LayoutInfo">[], Wire<"LayoutWithError">[]];
-  CellPixelSizeChanged: Wire<"SizeInPixels"> | null;
+  CellPixelSizeChanged: { height: Integer; width: Integer } | null; // Wire<"SizeInPixels">
   ClientTimezoneChanged: { client_id: Integer; timezone: string | null };
   CommandChanged: [Wire<"PaneId">, string[], boolean, Integer[]];
   CommandPaneExited: [Integer, Integer | null, Record<string, string>];
@@ -140,7 +140,7 @@ interface EventPayloads {
   FileSystemRead: ([string, Wire<"FileMetadata"> | null])[];
   FileSystemUpdate: ([string, Wire<"FileMetadata"> | null])[];
   HighlightClicked: { context: Record<string, string>; matched_string: string; pane_id: Wire<"PaneId">; pattern: string };
-  HintText: Record<DecimalKey, Wire<"StyledText">>;
+  HintText: Record<DecimalKey, { indices: Integer[][]; text: string }>; // Wire<"StyledText">
   Hook: { payload: Wire<"HookPayload">; point: Wire<"HookPoint"> };
   HostFolderChanged: string;
   HostTerminalThemeChanged: "Dark" | "Light";
@@ -161,7 +161,7 @@ interface EventPayloads {
   PaneUpdate: Wire<"PaneManifest">;
   PastedText: string;
   PermissionRequestResult: "Granted" | "Denied";
-  PickResult: Wire<"PickResult">;
+  PickResult: { request_id: string; result: { Ok: string | null } | { Err: string } }; // Wire<"PickResult">
   PluginConfigurationChanged: Record<string, string>;
   PluginDataChanged: { rows: Wire<"DataRows">; truncated: boolean; watch_id: Integer };
   ProjectProvidersChanged: Wire<"ProjectProvider">[];
@@ -242,7 +242,7 @@ interface CommandArgs {
   DataApply: { mutations: Wire<"Mutation">[]; namespace: string | null };
   DataCatalog: { namespace: string | null };
   DataCount: { request: Wire<"FetchRequest"> };
-  DataDefineEntity: { allow_destructive: boolean; def: Wire<"CommandEntityDef">; namespace: string | null };
+  DataDefineEntity: { allow_destructive: boolean; def: Wire<"CommandEntityDef">; namespace: string | null }; // SDK EntityDef
   DataFetch: { request: Wire<"FetchRequest"> };
   DataUnwatch: { watch_id: Integer };
   DataWatch: { mode: Wire<"WatchMode">; request: Wire<"FetchRequest"> };
@@ -308,7 +308,7 @@ interface CommandArgs {
   GoToTab: Integer;
   GoToTabName: string;
   GoToTabWithId: Integer;
-  GrantPluginPermissions: { permissions: Wire<"PermissionType">[]; plugin_url: string };
+  GrantPluginPermissions: { permissions: Wire<"PermissionType">[]; plugin_url: string }; // SDK Permission
   GroupAndUngroupPanes: [Wire<"PaneId">[], Wire<"PaneId">[], boolean];
   HideFloatingPanes: { tab_id: Integer | null };
   HidePaneWithId: Wire<"PaneId">;
@@ -404,7 +404,7 @@ interface CommandArgs {
   ReplaceMultipaneChild: Wire<"ReplaceMultipaneChild">;
   ReplacePaneWithExistingPane: [Wire<"PaneId">, Wire<"PaneId">, boolean];
   ReportPanic: string;
-  RequestPluginPermissions: Wire<"PermissionType">[];
+  RequestPluginPermissions: Wire<"PermissionType">[]; // SDK Permission
   RerunCommandPane: Integer;
   Resize: "Increase" | "Decrease";
   ResizePaneIdWithDirection: [Wire<"ResizeStrategy">, Wire<"PaneId">];
@@ -413,7 +413,7 @@ interface CommandArgs {
   ResolveProject: { directory: string };
   RestartAgentPane: { context: Record<string, string>; pane_id: Wire<"PaneId">; prompt: string | null; session: "resume" | "fresh" };
   RevealPaneWithId: [Wire<"PaneId">, string | null];
-  RunAction: [Wire<"RunAction">, Record<string, string>];
+  RunAction: [Wire<"RunAction">, Record<string, string>]; // SDK Action
   RunCommand: [string[], Record<string, string>, string, Record<string, string>, Integer | null, boolean | null];
   RunCommandInPane: { command: Wire<"CommandToRun">; context: Record<string, string>; keep_scrollback: boolean; pane_id: Wire<"PaneId"> };
   SaveLayout: { layout_kdl: string; layout_name: string; overwrite: boolean };
@@ -429,7 +429,7 @@ interface CommandArgs {
   ScrollUpInPaneId: Wire<"PaneId">;
   SendSigintToPaneId: Wire<"PaneId">;
   SendSigkillToPaneId: Wire<"PaneId">;
-  SetContextMenu: { items: Wire<"CommandMenuItem">[]; request_id: Integer };
+  SetContextMenu: { items: Wire<"CommandMenuItem">[]; request_id: Integer }; // SDK ContextMenuItem
   SetFloatingPanePinned: [Wire<"PaneId">, boolean];
   SetPaneAgent: { agent: Wire<"AgentInfo"> | null; pane_id: Wire<"PaneId"> };
   SetPaneAgentActivity: { expected: Wire<"AgentInfo">; pane_id: Wire<"PaneId">; state: Wire<"AgentState"> };
@@ -457,7 +457,7 @@ interface CommandArgs {
   Subscribe: Wire<"EventType">[];
   SubscribePaneOutput: Record<string, string> | null;
   SwitchSession: Wire<"ConnectToSession">;
-  SwitchSessionDestination: Wire<"SwitchRequest">;
+  SwitchSessionDestination: Wire<"SwitchRequest">; // SDK SessionSwitchRequest
   SwitchTabTo: Integer;
   SwitchTabToId: Integer;
   SwitchToMode: Wire<"InputMode">;
@@ -525,7 +525,7 @@ interface CommandReplies {
   CloseTerminalPane: null;
   CommandPalette: null;
   CopyToClipboard: null;
-  CreateMultipane: Wire<"ReplyNullableMultipane">;
+  CreateMultipane: MultipaneInfo | null; // Wire<"ReplyNullableMultipane">
   CurrentSessionLastSavedTime: Integer | null;
   DataApply: Wire<"ApplyReport">;
   DataCatalog: Wire<"DataEntityInfo">[];
@@ -542,7 +542,7 @@ interface CommandReplies {
   Detach: null;
   DisconnectOtherClients: null;
   DumpLayout: string;
-  DumpSessionLayout: Wire<"DumpSessionLayout">;
+  DumpSessionLayout: { layout: string; metadata: Wire<"LayoutMetadata"> | null }; // Wire<"DumpSessionLayout">
   EditConfiguration: Wire<"ConfigurationSnapshot">;
   EditLayout: boolean;
   EditScrollback: null;
@@ -565,30 +565,30 @@ interface CommandReplies {
   FsRename: boolean;
   FsWrite: boolean;
   GenerateRandomName: string;
-  GetAgentProviders: Wire<"ReplyAgentProviders">;
-  GetCellPixelSize: Wire<"ReplyCellPixelSize">;
+  GetAgentProviders: AgentProvider[]; // Wire<"ReplyAgentProviders">
+  GetCellPixelSize: { height: Integer; width: Integer } | null; // Wire<"ReplyCellPixelSize">
   GetClientTimezone: string | null;
   GetDisconnectTargets: Integer[];
-  GetFocusedPaneInfo: Wire<"FocusedPaneInfo">;
+  GetFocusedPaneInfo: { pane_id: Wire<"PaneId">; tab_id: Integer }; // Wire<"FocusedPaneInfo">
   GetLayoutDir: string;
   GetLocalTime: string;
   GetLocalUtcOffset: Integer | null;
   GetPaneCwd: string;
   GetPaneGitProbe: Wire<"PaneGitProbe"> | null;
-  GetPaneInfo: Wire<"ReplyPaneInfo">;
+  GetPaneInfo: PaneInfo | null; // Wire<"ReplyPaneInfo">
   GetPanePid: Integer;
   GetPaneRunningCommand: string[];
-  GetPaneScrollback: Wire<"ReplyScrollback">;
+  GetPaneScrollback: PaneContents | null; // Wire<"ReplyScrollback">
   GetPluginAliasConfiguration: Record<string, string>;
   GetPluginIds: Wire<"PluginIds">;
   GetPluginIdsForUrl: Integer[];
   GetPluginIdsForUrlWithConfiguration: Integer[];
-  GetPluginInfo: Wire<"PluginInstanceInfo"> | null;
+  GetPluginInfo: Wire<"PluginInstanceInfo"> | null; // SDK PluginInfo
   GetProjectProviders: Wire<"ProjectProvider">[];
   GetSessionEnvironmentVariables: Record<string, string>;
-  GetSessionInventory: Wire<"Inventory">;
-  GetSessionList: Wire<"ReplySessionList">;
-  GetTabInfo: Wire<"ReplyTabInfo">;
+  GetSessionInventory: Wire<"Inventory">; // SDK SessionInventory
+  GetSessionList: SessionListSnapshot; // Wire<"ReplySessionList">
+  GetTabInfo: TabInfo | null; // Wire<"ReplyTabInfo">
   GetUserPluginDir: string;
   GetYinzVersion: string;
   GoToNextTab: null;
@@ -633,14 +633,14 @@ interface CommandReplies {
   OpenCommandPaneFloating: { Terminal: Integer } | null;
   OpenCommandPaneFloatingNearPlugin: { Terminal: Integer } | null;
   OpenCommandPaneInGitCheckoutNearPlugin: { Terminal: Integer };
-  OpenCommandPaneInNewTab: Wire<"OpenPaneInNewTabResponse"> | null;
+  OpenCommandPaneInNewTab: Wire<"OpenPaneInNewTabResponse"> | null; // SDK PaneInNewTab
   OpenCommandPaneInPlace: { Terminal: Integer } | null;
   OpenCommandPaneInPlaceOfPaneId: { Terminal: Integer } | null;
   OpenCommandPaneInPlaceOfPlugin: { Terminal: Integer } | null;
   OpenCommandPaneNearPlugin: { Terminal: Integer } | null;
   OpenCommandPaneOverlay: { Terminal: Integer } | null;
   OpenEditPaneInPlaceOfPaneId: { Terminal: Integer } | null;
-  OpenEditorPaneInNewTab: Wire<"OpenPaneInNewTabResponse">;
+  OpenEditorPaneInNewTab: Wire<"OpenPaneInNewTabResponse">; // SDK PaneInNewTab
   OpenFile: { Terminal: Integer } | null;
   OpenFileFloating: { Terminal: Integer } | null;
   OpenFileFloatingNearPlugin: { Terminal: Integer } | null;
@@ -648,7 +648,7 @@ interface CommandReplies {
   OpenFileInPlaceOfPlugin: { Terminal: Integer } | null;
   OpenFileNearPlugin: { Terminal: Integer } | null;
   OpenPluginPaneFloating: { Plugin: Integer } | null;
-  OpenPluginPaneInNewTab: Wire<"OpenPaneInNewTabResponse">;
+  OpenPluginPaneInNewTab: Wire<"OpenPaneInNewTabResponse">; // SDK PaneInNewTab
   OpenPluginPaneInPlaceOfPaneId: { Plugin: Integer };
   OpenTerminal: { Terminal: Integer } | null;
   OpenTerminalFloating: { Terminal: Integer } | null;
@@ -664,7 +664,7 @@ interface CommandReplies {
   PageScrollUpInPaneId: null;
   PaneTabs: Wire<"PaneTabsInfo"> | null;
   ParseLayout: Wire<"LayoutMetadata">;
-  Pick: Wire<"ReplyPick">;
+  Pick: { cwd: string; options: Wire<"PickOptions"> } | null; // Wire<"ReplyPick">
   PostMessageTo: null;
   PostMessageToPlugin: null;
   PreviousSwapLayout: null;
@@ -675,7 +675,7 @@ interface CommandReplies {
   ReadPluginLog: string;
   RebindKeys: null;
   Reconfigure: null;
-  RegisterAgentProvider: Wire<"ReplyAgentProviders">;
+  RegisterAgentProvider: AgentProvider[]; // Wire<"ReplyAgentProviders">
   RegisterDefaultKeybindings: null;
   RegisterProjectProvider: Wire<"ProjectProvider">[];
   ReloadPlugin: null;
@@ -687,7 +687,7 @@ interface CommandReplies {
   RenameTab: null;
   RenameTabWithId: null;
   RenameTerminalPane: null;
-  ReplaceMultipaneChild: Wire<"ReplyNullableMultipane">;
+  ReplaceMultipaneChild: MultipaneInfo | null; // Wire<"ReplyNullableMultipane">
   ReplacePaneWithExistingPane: null;
   ReportPanic: null;
   RequestPluginPermissions: null;
@@ -696,7 +696,7 @@ interface CommandReplies {
   ResizePaneIdWithDirection: null;
   ResizeWithDirection: null;
   ResolveNotification: null;
-  ResolveProject: Wire<"ReplyResolvedProject">;
+  ResolveProject: ResolvedProject | null; // Wire<"ReplyResolvedProject">
   RestartAgentPane: { command: [string, ...string[]]; pane_id: { Terminal: Integer }; session_id: string | null };
   RevealPaneWithId: null;
   RunAction: null;
@@ -743,7 +743,7 @@ interface CommandReplies {
   Subscribe: null;
   SubscribePaneOutput: null;
   SwitchSession: null;
-  SwitchSessionDestination: Wire<"ClientReply">;
+  SwitchSessionDestination: Wire<"ClientReply">; // SDK SessionSwitchReply
   SwitchTabTo: null;
   SwitchTabToId: null;
   SwitchToMode: null;
@@ -762,7 +762,7 @@ interface CommandReplies {
   UndoRenamePane: null;
   UndoRenameTab: null;
   Unsubscribe: null;
-  UpdateMultipane: Wire<"ReplyMultipane">;
+  UpdateMultipane: MultipaneInfo; // Wire<"ReplyMultipane">
   UpdateYinz: null;
   UpdateYinzFromSource: null;
   UpdateYinzPrerelease: null;

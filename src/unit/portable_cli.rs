@@ -65,10 +65,24 @@ fn plugins_docs_protocol_matches_committed_document() {
     )
     .unwrap();
     assert!(content.ends_with('\n'));
-    assert_eq!(
-        success(output),
-        json!({"section":"protocol","content":content})
-    );
+    let response = success(output);
+    assert_eq!(response, json!({"section":"protocol","content":content}));
+
+    // A plugin author without the schema can still handle a missing target
+    // and correlate a picker completion with the original request.
+    let bundled = response["content"].as_str().unwrap();
+    for detail in [
+        "GetPaneInfo: PaneInfo | null;",
+        "interface PaneInfo {",
+        "GetTabInfo: TabInfo | null;",
+        "interface TabInfo {",
+        "PickResult: { request_id: string; result: { Ok: string | null } | { Err: string } };",
+    ] {
+        assert!(
+            bundled.contains(detail),
+            "missing from bundled docs: {detail}"
+        );
+    }
 }
 
 fn failure(out: Output, expected: &str) {

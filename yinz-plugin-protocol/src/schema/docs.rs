@@ -77,16 +77,102 @@ fn check_refs(defs: &Value, node: &Value) -> Result<()> {
     Ok(())
 }
 
-// Expand the lookup one level, then keep complex named definitions (including
-// recursive Action and Node) as links to their exact writer shapes.
-fn notation(defs: &Value, body: &Value) -> Result<String> {
+#[derive(Default)]
+struct RowNotes {
+    reply: Option<String>,
+    expanded: Vec<String>,
+    sdk: Vec<String>,
+}
+
+// Keep the precise schema links beside shapes that can be read offline.
+fn row(defs: &Value, tag: &str, body: &Value, reply: Option<&str>) -> Result<String> {
+    let mut notes = RowNotes::default();
+    let body = if let (Some(model), Some(parts)) = (reply, body.get("allOf")) {
+        // replies::restrict adds field or item bounds to the original shape.
+        // Neither keyword rejects null. Do not assume that of other overlays.
+        let parts = parts.as_array().context("expected reply intersection")?;
+        ensure!(
+            body.as_object().is_some_and(|o| o.len() == 1)
+                && parts.len() == 2
+                && parts[1].as_object().is_some_and(|bounds| bounds.len() == 1
+                    && (bounds.contains_key("properties") || bounds.contains_key("items"))),
+            "unsupported reply intersection for {model}"
+        );
+        notes.reply = Some(format!(r#"Wire<"{model}">"#));
+        &parts[0]
+    } else {
+        body
+    };
+    let shape = notation(defs, body, &mut notes)?;
+    let mut line = format!("  {tag}: {shape};");
+    // A single link to the outer definition covers its nested fields.
+    let wire = notes.reply.or_else(|| notes.expanded.into_iter().next());
+    let links = wire.into_iter().chain(notes.sdk).collect::<Vec<_>>();
+    if !links.is_empty() {
+        line.push_str(" // ");
+        line.push_str(&links.join(", "));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+fn notation(defs: &Value, body: &Value, notes: &mut RowNotes) -> Result<String> {
     if body == true {
         return Ok("JsonValue".into());
     }
     if let Some(r) = body.get("$ref") {
         let (name, target) = resolve(defs, r)?;
+        let wire = format!(r#"Wire<"{name}">"#);
+        // These short records lack a matching declaration in the bundled guide.
+        // Expand each at most once per row, keeping recursive references finite.
+        let picker_result = defs["PickResult"]["properties"]["result"].get("$ref") == Some(r);
+        if (picker_result
+            || matches!(
+                name,
+                "PickResult"
+                    | "PickRequest"
+                    | "SizeInPixels"
+                    | "StyledText"
+                    | "FocusedPaneInfo"
+                    | "DumpSessionLayout"
+            ))
+            && !notes.expanded.contains(&wire)
+        {
+            notes.expanded.push(wire);
+            return notation(defs, target, notes);
+        }
+        // Point to differently named SDK examples without substituting reader
+        // aliases for the canonical writer (notably RunAction's byte fields).
+        let sdk = match name {
+            "ClientReply" => Some("SessionSwitchReply"),
+            "CommandEntityDef" => Some("EntityDef"),
+            "CommandMenuItem" => Some("ContextMenuItem"),
+            "Inventory" => Some("SessionInventory"),
+            "OpenPaneInNewTabResponse" => Some("PaneInNewTab"),
+            "PermissionType" => Some("Permission"),
+            "PluginInstanceInfo" => Some("PluginInfo"),
+            "RunAction" => Some("Action"),
+            "SwitchRequest" => Some("SessionSwitchRequest"),
+            _ => None,
+        };
+        if let Some(alias) = sdk {
+            notes.sdk.push(format!("SDK {alias}"));
+        }
         return Ok(match name {
             "CompactBytes" => "CompactBytes".into(),
+            // When the full reply is linked, use the guide's local record name
+            // for the base shape. Its standalone schema lacks the reply bounds.
+            "PaneInfo"
+            | "TabInfo"
+            | "PaneContents"
+            | "MultipaneInfo"
+            | "ResolvedProject"
+            | "AgentProvider"
+            | "SessionListSnapshot"
+                if notes.reply.is_some() =>
+            {
+                name.into()
+            },
             _ if matches!(
                 target["type"].as_str(),
                 Some("boolean" | "integer" | "number" | "string")
@@ -96,12 +182,12 @@ fn notation(defs: &Value, body: &Value) -> Result<String> {
             {
                 primitive(target)?
             },
-            _ => format!("Wire<\"{name}\">"),
+            _ => wire,
         });
     }
     if let Some(parts) = body["allOf"].as_array() {
         ensure!(parts.len() == 1, "unsupported intersection");
-        return notation(defs, &parts[0]);
+        return notation(defs, &parts[0], notes);
     }
     if let Some(parts) = body["anyOf"]
         .as_array()
@@ -110,7 +196,7 @@ fn notation(defs: &Value, body: &Value) -> Result<String> {
         ensure!(!parts.is_empty(), "empty union");
         return Ok(parts
             .iter()
-            .map(|v| notation(defs, v))
+            .map(|v| notation(defs, v, notes))
             .collect::<Result<Vec<_>>>()?
             .join(" | "));
     }
@@ -121,7 +207,7 @@ fn notation(defs: &Value, body: &Value) -> Result<String> {
         );
         let mut inner = body.clone();
         inner["type"] = types[0].clone();
-        return Ok(format!("{} | null", notation(defs, &inner)?));
+        return Ok(format!("{} | null", notation(defs, &inner, notes)?));
     }
     match body["type"].as_str() {
         Some("array") => {
@@ -132,11 +218,11 @@ fn notation(defs: &Value, body: &Value) -> Result<String> {
                 );
                 let items = tuple
                     .iter()
-                    .map(|v| notation(defs, v))
+                    .map(|v| notation(defs, v, notes))
                     .collect::<Result<Vec<_>>>()?;
                 return Ok(format!("[{}]", items.join(", ")));
             }
-            let item = notation(defs, &body["items"])?;
+            let item = notation(defs, &body["items"], notes)?;
             Ok(if body["minItems"] == 1 {
                 format!("[{item}, ...{item}[]]")
             } else if item.contains(" | ") {
@@ -158,7 +244,10 @@ fn notation(defs: &Value, body: &Value) -> Result<String> {
                     } else {
                         "?"
                     };
-                    entries.push(format!("{key}{optional}: {}", notation(defs, value)?));
+                    entries.push(format!(
+                        "{key}{optional}: {}",
+                        notation(defs, value, notes)?
+                    ));
                 }
                 return Ok(format!("{{ {} }}", entries.join("; ")));
             }
@@ -185,7 +274,7 @@ fn notation(defs: &Value, body: &Value) -> Result<String> {
                 };
                 (key, &body["additionalProperties"])
             };
-            Ok(format!("Record<{key}, {}>", notation(defs, value)?))
+            Ok(format!("Record<{key}, {}>", notation(defs, value, notes)?))
         },
         _ => primitive(body),
     }
@@ -238,19 +327,17 @@ pub(crate) fn tables(document: &Value) -> Result<[String; 3]> {
             ),
             _ => {},
         }
-        let shape = body
-            .map(|v| notation(defs, v))
-            .transpose()
-            .with_context(|| format!("CommandArgs.{tag}"))?
-            .unwrap_or_else(|| "undefined".into());
-        args.push_str(&format!("  {tag}: {shape};\n"));
-        let (model, value) = resolve(defs, &replies[tag]["$ref"])?;
-        let shape = if value.get("allOf").is_some() {
-            format!("Wire<\"{model}\">")
+        if let Some(body) = body {
+            args.push_str(
+                &row(defs, tag, body, None).with_context(|| format!("CommandArgs.{tag}"))?,
+            );
         } else {
-            notation(defs, value).with_context(|| format!("CommandReplies.{tag}"))?
-        };
-        results.push_str(&format!("  {tag}: {shape};\n"));
+            args.push_str(&format!("  {tag}: undefined;\n"));
+        }
+        let (model, value) = resolve(defs, &replies[tag]["$ref"])?;
+        results.push_str(
+            &row(defs, tag, value, Some(model)).with_context(|| format!("CommandReplies.{tag}"))?,
+        );
     }
     args.push_str("}\n");
     results.push_str("}\n");
@@ -258,8 +345,9 @@ pub(crate) fn tables(document: &Value) -> Result<[String; 3]> {
     let mut units = Vec::new();
     for (tag, body) in events {
         if let Some(body) = body {
-            let shape = notation(defs, body).with_context(|| format!("EventPayloads.{tag}"))?;
-            payloads.push_str(&format!("  {tag}: {shape};\n"));
+            payloads.push_str(
+                &row(defs, tag, body, None).with_context(|| format!("EventPayloads.{tag}"))?,
+            );
         } else {
             units.push(json!(tag).to_string());
         }
