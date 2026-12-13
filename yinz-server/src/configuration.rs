@@ -1088,6 +1088,26 @@ impl DiskSource {
             // Restore its session dependencies before checking tabs that may
             // use the same names, leaving unrelated thread aliases intact.
             shared.plugins.merge(background_aliases);
+            // A child edit can keep tabs that don't use an independently
+            // edited alias. Supply its missing base from the disk winner
+            // before applying session overrides. Repeating an unchanged cwd
+            // must not undo a live removal.
+            if recover_children
+                && let Some(recovery) = &recovery
+                && recovery.tabs_replayed
+            {
+                for name in recovery.missing_aliases.intersection(&recovery.edited_cwds) {
+                    if let Some(alias) = resolved.plugins.aliases.get(name)
+                        && alias_cwd(old, name) != alias.initial_cwd.as_deref()
+                    {
+                        shared
+                            .plugins
+                            .aliases
+                            .entry(name.clone())
+                            .or_insert_with(|| alias.clone());
+                    }
+                }
+            }
             let tabs_changed = overlay_identity_changed(active, &shared);
             // Keep a child edit's surviving siblings when a peer failed an
             // unrelated edit. Restoring a background alias can make tabs added
