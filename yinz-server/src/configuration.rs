@@ -330,6 +330,9 @@ pub(crate) struct SessionConfiguration {
     editor_effective: HashMap<ClientId, Config>,
     runtime_config: HashMap<ClientId, Config>, // if present, overrides the saved_config
     detached_runtime_config: Option<Config>,
+    // The threads apply shared defaults from the last reconfigure, even if
+    // that client later disconnects or is absent from the next batch.
+    thread_config: Arc<Config>,
     effective_keybinds: HashMap<ClientId, Keybinds>,
     plugin_default_keybinds: BTreeMap<PluginId, Keybinds>,
     background_plugins: Option<BackgroundPluginConfiguration>,
@@ -560,9 +563,10 @@ impl SessionConfiguration {
         self.recompute_effective_keybinds();
         self.initialize_application_theme(self.saved_config.clone());
     }
-    /// Start the session theme source from `source` (the creating client's merged config),
-    /// which is what the screen resolved its initial baseline from, so nothing is sent.
+    /// The creating client's merged config supplies both the initial thread
+    /// defaults and the independent application theme. Nothing is sent here.
     pub fn initialize_application_theme(&mut self, source: Config) {
+        self.thread_config = Arc::new(source.clone());
         self.application_theme_source = Some(source);
         self.published_application_theme = Some(self.application_theme_configuration());
     }
@@ -1019,7 +1023,27 @@ impl DiskSource {
                 &mut save.staged.runtime_config,
                 resolved,
             );
-            return SaveScope::Mixed;
+            if save.staged.runtime_config.is_empty() {
+                // A detached save still requires the full saved replacement.
+                return SaveScope::MixedFallback;
+            }
+            // A peer may need only a mouse or keymap update. Replaying on
+            // the active thread settings preserves omitted shared choices
+            // even when the last client to set them needs no update.
+            let active = save.staged.thread_config.as_ref();
+            let mut shared = self
+                .replay(fragment, active)
+                .unwrap_or_else(|| active.clone());
+            // A change to a tab or one of its dependencies needs the validated
+            // client-specific targets above, even if a later layer wins.
+            let touches_tabs = overlay_inputs_changed(active, &shared);
+            reconcile_shadowed_settings(&mut shared, &replayed, resolved);
+            let client_overlays = touches_tabs || overlay_inputs_changed(active, &shared);
+            reconcile_overlay(&mut shared, resolved);
+            return SaveScope::Mixed {
+                shared: Box::new(save.staged.apply_editor_overrides(shared)),
+                client_overlays,
+            };
         }
         // An in-place rewrite may temporarily omit unrelated settings. Check
         // the fragment against both observations before retaining the prior one.
@@ -1034,6 +1058,13 @@ impl DiskSource {
         }
         SaveScope::Settings
     }
+}
+
+fn overlay_inputs_changed(before: &Config, after: &Config) -> bool {
+    before.overlay_tab_plugins != after.overlay_tab_plugins
+        || before.overlay_tab_plugins.iter().flatten().any(|tab| {
+            before.plugins.aliases.get(&tab.location) != after.plugins.aliases.get(&tab.location)
+        })
 }
 
 /// Undo just the changes made by replaying a mixed fragment over its disk
@@ -1384,6 +1415,7 @@ impl SessionMetaData {
         }
         if let Some((_, last_config)) = effective_changes.last() {
             self.default_shell = thread_bus::default_shell_action(&last_config.options);
+            self.session_configuration.thread_config = Arc::new(last_config.clone());
         }
         self.publish_application_theme();
         self.senders.reconfigure_threads(
@@ -2065,7 +2097,10 @@ struct PendingSave {
 enum SaveScope {
     Runners,
     Settings,
-    Mixed,
+    Mixed {
+        shared: Box<Config>,
+        client_overlays: bool,
+    },
     MixedFallback,
     MixedWithPriorSettings,
 }
@@ -2145,8 +2180,8 @@ fn update_new_saved_config(
     if let Some(observation) = observed {
         state.runner_main = Some(observation.main_revision);
         let view = observation.resolved;
-        runner_echo = matches!(scope, SaveScope::Mixed | SaveScope::MixedFallback);
-        if matches!(scope, SaveScope::Mixed) && !state.runtime_config.is_empty() {
+        runner_echo = matches!(scope, SaveScope::Mixed { .. } | SaveScope::MixedFallback);
+        if matches!(scope, SaveScope::Mixed { .. }) {
             mixed_saved = Some(view.clone());
         }
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
@@ -2191,6 +2226,28 @@ fn update_new_saved_config(
     state.saved_config.plugin_runners = saved;
     if changed && !changes.iter().any(|(id, _)| *id == client) {
         changes.push((client, state.get_client_configuration(&client)));
+    }
+    if let SaveScope::Mixed {
+        shared,
+        client_overlays,
+    } = scope
+    {
+        for (_, config) in &mut changes {
+            // Merge only for delivery. Keep the saved and live client bases
+            // intact, including private bindings and attachment fallbacks.
+            let mut payload = (*shared).clone();
+            payload.keybinds = std::mem::take(&mut config.keybinds);
+            payload.plugin_runners = std::mem::take(&mut config.plugin_runners);
+            payload.options.mouse_mode = config.options.mouse_mode;
+            payload.options.default_mode = config.options.default_mode;
+            payload.background_plugins = std::mem::take(&mut config.background_plugins);
+            if client_overlays {
+                payload.plugins = std::mem::take(&mut config.plugins);
+                payload.overlay_tab_plugins = config.overlay_tab_plugins.take();
+                payload.overlay_tab_fallback = config.overlay_tab_fallback.take();
+            }
+            *config = payload;
+        }
     }
     let acknowledge = changes.is_empty() && previous != state.saved_config.plugin_runners;
     session

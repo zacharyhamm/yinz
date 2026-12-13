@@ -2025,6 +2025,140 @@ mod rebind_saves {
     }
 
     #[test]
+    fn plugin_runners_mixed_save_preserves_active_thread_settings() {
+        for all in [false, true] {
+            for writer_active in [true, false] {
+                let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+                let clients = f.state.read().unwrap().interactive_client_ids();
+                let (writer, peer) = (clients[0], clients[1]);
+                let seed = f.seed(&format!(
+                    "{A}\ndefault_shell \"/bin/sh\"\nmouse_mode false\nmirror_session true\noverlay_tab_plugins {{}}"
+                ));
+                let (active, changed) = if writer_active {
+                    (writer, peer)
+                } else {
+                    (peer, writer)
+                };
+                let mode = InputMode::Normal;
+                let chord = "Ctrl Alt y";
+                f.rebind(
+                    active,
+                    vec![(mode, key(chord), vec![Action::Quit])],
+                    vec![],
+                    false,
+                )
+                .unwrap();
+                f.apply(changed, "mouse_mode true", false, false).unwrap();
+                f.drain();
+                f.apply(
+                    active,
+                    r#"default_shell "/bin/bash"
+mirror_session false
+overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let next_screen = |expected| {
+                    let ScreenInstruction::Reconfigure {
+                        client_id,
+                        keybinds,
+                        config,
+                    } = f.screen.try_recv().unwrap().0
+                    else {
+                        panic!("expected a screen reconfigure");
+                    };
+                    assert_eq!(client_id, expected);
+                    assert_eq!(keybinds, f.client_config(expected).keybinds);
+                    assert!(f.screen.is_empty());
+                    config
+                };
+                let shared = next_screen(active);
+                assert_eq!(
+                    shared.default_shell.as_deref(),
+                    Some(Path::new("/bin/bash"))
+                );
+                assert!(!shared.session_is_mirrored);
+                assert_eq!(shared.overlay_tab_plugins.len(), 2);
+                f.with(|s| s.pending_mouse_updates.clear());
+                f.drain();
+
+                let check = |program: &str| {
+                    f.with(|s| {
+                        assert!(
+                            matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd))
+                            if cmd.command == Path::new("/bin/bash"))
+                        );
+                    });
+                    for id in [writer, peer] {
+                        let live = f.client_config(id);
+                        assert_eq!(live.plugin_runners["demo"].program, program);
+                        assert_eq!(live.options.mouse_mode, Some(false));
+                        let shell = if id == active { "/bin/bash" } else { "/bin/sh" };
+                        assert_eq!(
+                            live.options.default_shell.as_deref(),
+                            Some(Path::new(shell))
+                        );
+                        assert_eq!(
+                            bound(&live.keybinds, mode, chord),
+                            (id == active).then(|| vec![Action::Quit])
+                        );
+                    }
+                };
+                f.apply(writer, &format!("{B}\nmouse_mode false"), true, all)
+                    .unwrap();
+                // Even a temporary switch to mirroring would move focus before
+                // the next instruction could restore the session's settings.
+                assert_eq!(next_screen(changed), shared);
+                let keybinds = f.client_config(changed).keybinds;
+                assert!(matches!(f.messages().as_slice(), [
+                    PluginInstruction::ReplacePluginRunners(table),
+                    PluginInstruction::Reconfigure {
+                        client_id,
+                        keybinds: Some(keys),
+                        default_shell: Some(TerminalAction::RunCommand(cmd)),
+                        was_written_to_disk: true,
+                        ..
+                    },
+                    PluginInstruction::ReconcileBackgroundPlugins { .. },
+                    PluginInstruction::DetectPluginConfigChanges(_),
+                ] if table["demo"].program == "B" && *client_id == changed
+                    && keys == &keybinds && cmd.command == Path::new("/bin/bash")));
+                f.with(|s| assert_eq!(s.pending_mouse_updates, [(changed, false)]));
+                check("B");
+                f.drain();
+                f.apply(writer, r#"plugin_runners { demo "C"; }"#, true, all)
+                    .unwrap();
+                check("C");
+                assert!(f.screen.is_empty());
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "C");
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check("C");
+                    f.silent();
+                }
+                // An explicit setting still replaces the active value, even
+                // when it repeats the disk value. Omitted tabs stay active.
+                f.apply(
+                    writer,
+                    &format!("{B}\ndefault_shell \"/bin/sh\""),
+                    true,
+                    all,
+                )
+                .unwrap();
+                let config = next_screen(active);
+                assert_eq!(config.default_shell.as_deref(), Some(Path::new("/bin/sh")));
+                assert_eq!(config.overlay_tab_plugins, shared.overlay_tab_plugins);
+                assert!(!config.session_is_mirrored);
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_preserves_client_and_session_values_separately() {
         let f = Fixture::new(&[CLIENT]);
         let overlay = f.dir.path().join("config.d");
