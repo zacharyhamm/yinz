@@ -2247,6 +2247,160 @@ plugins {{ custom location="file:/c.scm"; }}"#
         }
     }
 
+    #[test]
+    fn plugin_runners_shadowed_save_shared_alias_and_client_tabs() {
+        check_shadowed_client_tabs(true, true);
+    }
+
+    #[test]
+    fn plugin_runners_shadowed_save_explicit_mouse_survives_alias_replay() {
+        for all in [true, false] {
+            check_shadowed_client_tabs(false, all);
+        }
+    }
+
+    fn check_shadowed_client_tabs(shared_alias: bool, all: bool) {
+        let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+        let clients = f.state.read().unwrap().interactive_client_ids();
+        let (writer, other) = (clients[0], clients[1]);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("zz.kdl"),
+            r#"plugins { custom location="file:/a.scm"; }"#,
+        )
+        .unwrap();
+        let disk = if shared_alias {
+            r#"plugins { extra location="file:/d.scm"; }
+load_plugins { extra; }
+overlay_tab_plugins { extra; "file:/e.scm"; }"#
+        } else {
+            r#"mouse_mode false
+overlay_tab_plugins { "file:/d.scm"; }"#
+        };
+        let seed = f.seed(&format!("{A}\n{disk}"));
+        // One client conflicts with the final winner, or only with the
+        // intermediate alias that the managed fragment tries to install.
+        let (private, setting) = if shared_alias {
+            f.apply(
+                writer,
+                r#"plugins { custom location="file:/b.scm"; extra location="file:/e.scm"; }
+overlay_tab_plugins { custom; "file:/other.scm"; }"#,
+                false,
+                true,
+            )
+            .unwrap();
+            (r#"overlay_tab_plugins { custom; "file:/a.scm"; }"#, "")
+        } else {
+            (
+                r#"mouse_mode true
+overlay_tab_plugins { custom; "file:/c.scm"; }"#,
+                "mouse_mode false",
+            )
+        };
+        f.apply(other, &format!("{private}\ntheme \"dayfox\""), false, false)
+            .unwrap();
+        let before = f.client_config(other);
+        let private_tabs = before.resolved_overlay_tab_plugins().unwrap();
+        assert_eq!(private_tabs.len(), 2);
+        f.with(|s| s.pending_mouse_updates.clear());
+        f.drain();
+        f.apply(
+            writer,
+            &format!(
+                r#"{B}
+plugins {{ custom location="file:/c.scm"; }}
+{setting}"#
+            ),
+            true,
+            all,
+        )
+        .unwrap();
+        let written = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(written.plugin_runners["demo"].program, "B");
+        assert_eq!(written.plugins, seed.resolved.plugins);
+        let disk_tabs = written.resolved_overlay_tab_plugins().unwrap();
+        let (writer_tabs, other_tabs) = if shared_alias {
+            let expected = Config::from_kdl(
+                r#"overlay_tab_plugins { custom; "file:/other.scm"; }"#,
+                Some(written.clone()),
+            )
+            .unwrap();
+            (expected.resolved_overlay_tab_plugins().unwrap(), disk_tabs)
+        } else {
+            (disk_tabs, private_tabs)
+        };
+        let check = || {
+            let first = f.client_config(writer);
+            let second = f.client_config(other);
+            assert_eq!(first.resolved_overlay_tab_plugins().unwrap(), writer_tabs);
+            assert_eq!(second.resolved_overlay_tab_plugins().unwrap(), other_tabs);
+            assert_eq!(second.options.theme.as_deref(), Some("dayfox"));
+            assert_eq!(first.plugin_runners, written.plugin_runners);
+            assert_eq!(second.plugin_runners, written.plugin_runners);
+            if shared_alias {
+                assert_eq!(
+                    first.plugins.aliases["extra"],
+                    second.plugins.aliases["extra"]
+                );
+            } else {
+                assert_eq!(second.options.mouse_mode, Some(false));
+            }
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.saved_config, written);
+                assert_eq!(
+                    state
+                        .application_theme_source()
+                        .resolved_overlay_tab_plugins()
+                        .unwrap(),
+                    writer_tabs
+                );
+            });
+        };
+        check();
+        if !shared_alias {
+            f.with(|s| {
+                assert_eq!(s.pending_mouse_updates.len(), 2);
+                for id in [writer, other] {
+                    assert!(s.pending_mouse_updates.contains(&(id, false)));
+                }
+            });
+        }
+        let updates: Vec<_> = f
+            .screen
+            .try_iter()
+            .filter_map(|(i, _)| match i {
+                ScreenInstruction::Reconfigure {
+                    client_id, config, ..
+                } => Some((client_id, config.overlay_tab_plugins)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updates.len(), 2);
+        assert!(updates.contains(&(writer, writer_tabs.clone())));
+        assert!(updates.contains(&(other, other_tabs.clone())));
+        f.drain();
+        let echo = f.observe_change(seed, |c| *c == written);
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            check();
+            f.silent();
+        }
+        f.apply(writer, r#"plugin_runners { demo "D"; }"#, false, true)
+            .unwrap();
+        for id in [writer, other] {
+            assert_eq!(f.client_config(id).plugin_runners["demo"].program, "D");
+        }
+        assert!(matches!(f.messages().as_slice(),
+            [PluginInstruction::ReplacePluginRunners(table)] if table["demo"].program == "D"
+        ));
+        f.silent();
+    }
+
     enum MixedSaveSetup {
         Initial,
         ClientOverride,

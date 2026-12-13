@@ -935,6 +935,20 @@ impl DiskSource {
             .ok()
     }
 
+    // Inherited tabs depend on the final aliases. A losing alias can make
+    // them invalid during replay and hide unrelated explicit settings, even
+    // settings that repeat the disk value. Keep an explicit tab replacement
+    // (including an empty list) and check the combination after reconciliation.
+    fn replay_mixed(&self, fragment: &str, base: &Config) -> Option<Config> {
+        let mut base = base.clone();
+        let inherited = base.overlay_tab_plugins.take();
+        let mut applied = self.replay(fragment, &base)?;
+        if applied.overlay_tab_plugins.is_none() {
+            applied.overlay_tab_plugins = inherited;
+        }
+        Some(applied)
+    }
+
     fn mixed_scope(&self, fragment: &str, save: &mut PendingSave, resolved: &Config) -> SaveScope {
         let Some(old) = &self.previous else {
             return SaveScope::Settings;
@@ -948,7 +962,7 @@ impl DiskSource {
         if same(old, resolved) {
             // Only runners changed on disk. Replaying on the resolved view
             // isolates settings shadowed by a later layer from live overrides.
-            let Some(replayed) = self.replay(fragment, resolved) else {
+            let Some(replayed) = self.replay_mixed(fragment, resolved) else {
                 // Keep the existing resolved fallback if a dependency vanished
                 // after validation and we cannot compare the fragment.
                 save.source = resolved.clone();
@@ -962,19 +976,20 @@ impl DiskSource {
             // clients' own bases while layout reads are outside the lock.
             reconcile_shadowed_settings(&mut save.candidate, &replayed, resolved);
             reconcile_shadowed_settings(&mut save.source, &replayed, resolved);
-            let background = BackgroundPluginConfiguration::from_config(&save.candidate);
             for (id, live) in &mut save.staged.runtime_config {
-                // A temporary alias in the fragment can conflict with this
-                // client's tabs. In that case apply the winning settings
-                // directly to the existing base.
                 if *id != save.client
-                    && let Some(applied) = self.replay(fragment, live)
+                    && let Some(applied) = self.replay_mixed(fragment, live)
                 {
                     *live = applied;
                 }
-                live.plugins.merge(background.aliases.clone());
                 reconcile_shadowed_settings(live, &replayed, resolved);
             }
+            reconcile_overlay(&mut save.source, resolved);
+            reconcile_client_overlays(
+                &mut save.candidate,
+                &mut save.staged.runtime_config,
+                resolved,
+            );
             return SaveScope::Mixed;
         }
         // An in-place rewrite may temporarily omit unrelated settings. Check
@@ -1091,23 +1106,6 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         }};
     }
     entries!(plugins, PluginAliases, aliases);
-    // A winning alias can make two previously distinct live tabs coincide.
-    // Keep valid live declarations. If even the disk tabs conflict with a
-    // different local alias, restore just their dependencies from disk.
-    if live.resolved_overlay_tab_plugins().is_err() {
-        live.overlay_tab_plugins
-            .clone_from(&disk.overlay_tab_plugins);
-        if live.resolved_overlay_tab_plugins().is_err() {
-            for tab in live.overlay_tab_plugins.iter().flatten() {
-                let name = &tab.location;
-                if let Some(alias) = disk.plugins.aliases.get(name) {
-                    live.plugins.aliases.insert(name.clone(), alias.clone());
-                } else {
-                    live.plugins.aliases.remove(name);
-                }
-            }
-        }
-    }
     entries!(env, EnvironmentVariables, inner());
     entries!(themes, Themes, inner());
     entries!(hooks, Hooks, inner());
@@ -1120,6 +1118,68 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
             bindings.insert(change.key, actions);
         } else {
             bindings.remove(&change.key);
+        }
+    }
+}
+
+fn reconcile_client_overlays(
+    candidate: &mut Config,
+    clients: &mut HashMap<ClientId, Config>,
+    disk: &Config,
+) {
+    reconcile_overlay(candidate, disk);
+    let shared = BackgroundPluginConfiguration::from_config(candidate).aliases;
+    for live in clients.values_mut() {
+        live.plugins.merge(shared.clone());
+    }
+    if clients
+        .values()
+        .all(|c| c.resolved_overlay_tab_plugins().is_ok())
+    {
+        return;
+    }
+
+    // A client can need the disk tabs while the writer's own tabs are
+    // valid. Test the fallback with the same aliases base_client_configuration
+    // will reapply. If those conflict, restore the dependencies at their
+    // shared source and recheck everyone, including the writer.
+    let mut fallback = Config {
+        plugins: disk.plugins.clone(),
+        overlay_tab_plugins: disk.overlay_tab_plugins.clone(),
+        ..Default::default()
+    };
+    fallback.plugins.merge(shared);
+    if fallback.resolved_overlay_tab_plugins().is_err() {
+        restore_overlay_aliases(candidate, disk);
+        reconcile_overlay(candidate, disk);
+        let shared = BackgroundPluginConfiguration::from_config(candidate).aliases;
+        for live in clients.values_mut() {
+            live.plugins.merge(shared.clone());
+        }
+        fallback.plugins.clone_from(&disk.plugins);
+    }
+    for live in clients.values_mut() {
+        reconcile_overlay(live, &fallback);
+    }
+}
+
+fn reconcile_overlay(live: &mut Config, disk: &Config) {
+    if live.resolved_overlay_tab_plugins().is_err() {
+        live.overlay_tab_plugins
+            .clone_from(&disk.overlay_tab_plugins);
+        if live.resolved_overlay_tab_plugins().is_err() {
+            restore_overlay_aliases(live, disk);
+        }
+    }
+}
+
+fn restore_overlay_aliases(live: &mut Config, disk: &Config) {
+    for tab in disk.overlay_tab_plugins.iter().flatten() {
+        let name = &tab.location;
+        if let Some(alias) = disk.plugins.aliases.get(name) {
+            live.plugins.aliases.insert(name.clone(), alias.clone());
+        } else {
+            live.plugins.aliases.remove(name);
         }
     }
 }
