@@ -2747,6 +2747,105 @@ overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
     }
 
     #[test]
+    fn plugin_runners_mixed_save_recovers_winning_alias_cwd_after_tab_collision() {
+        let web = "web { allow_non_loopback false; }";
+        let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
+        let fragment = format!(
+            r#"{B}
+mouse_mode false
+{web}
+plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
+        );
+        for all in [false, true] {
+            let peer = ClientId::new(2);
+            let f = Fixture::new(&[CLIENT, peer]);
+            let layers = f.dir.path().join("config.d");
+            std::fs::create_dir_all(&layers).unwrap();
+            std::fs::write(layers.join("zz.kdl"), format!("plugins {{ {winner} }}")).unwrap();
+            let seed = f.seed(&format!(
+                r#"{A}
+mouse_mode false
+{web}
+plugins {{ {winner} unrelated location="yinz:configuration"; }}
+overlay_tab_plugins {{ tool; unrelated; }}"#
+            ));
+            f.apply(
+                CLIENT,
+                r#"plugins { unrelated location="yinz:strider"; }
+overlay_tab_plugins { tool; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            let writer = f.client_config(CLIENT);
+            let tabs = writer.resolved_overlay_tab_plugins().unwrap();
+            assert_eq!(tabs[0].initial_cwd.as_deref(), Some(Path::new("/winner")));
+            let disk = seed.resolved.plugins.aliases["unrelated"].clone();
+            assert_ne!(writer.plugins.aliases["unrelated"], disk);
+            f.apply(
+                peer,
+                r#"plugins {
+    tool location="yinz:configuration" { cwd "/peer"; }
+    unrelated location="yinz:strider"
+}
+overlay_tab_plugins { tool; "yinz:strider"; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.state.write().unwrap().remove_client(peer);
+            f.with(|s| {
+                s.session_configuration.remove_client(peer);
+                s.senders.session.retire_attachment(peer);
+                // Both the peer's list and the disk list would now open Strider twice.
+                let shared = &s.session_configuration.thread_config;
+                assert_eq!(alias_cwd(shared, "tool"), Some(Path::new("/peer")));
+                let mut replay = f
+                    .dirs()
+                    .replay_saved_settings(None, shared, &fragment)
+                    .unwrap();
+                assert_eq!(replay.plugins, writer.plugins);
+                assert!(replay.resolved_overlay_tab_plugins().is_err());
+                replay
+                    .overlay_tab_plugins
+                    .clone_from(&seed.resolved.overlay_tab_plugins);
+                assert!(replay.resolved_overlay_tab_plugins().is_err());
+            });
+            f.drain();
+
+            f.apply(CLIENT, &fragment, true, all).unwrap();
+            let screen = mixed_save_screen(&f, &writer.plugins);
+            assert_eq!(screen.overlay_tab_plugins, tabs);
+            let check = || {
+                let live = f.client_config(CLIENT);
+                assert_eq!(live.plugins, writer.plugins);
+                assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), tabs);
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    assert_eq!(state.saved_config.plugins.aliases["unrelated"], disk);
+                    assert_eq!(state.thread_config.plugins, writer.plugins);
+                    assert_eq!(
+                        state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                        tabs
+                    );
+                });
+            };
+            check();
+            f.drain();
+            let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+            assert_eq!(echo.config.plugins.aliases["unrelated"], disk);
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_honors_explicit_shell_after_peer_disconnects() {
         for all in [false, true] {
             check_departed_peer_shell(all, false);

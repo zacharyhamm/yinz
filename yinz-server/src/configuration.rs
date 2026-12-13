@@ -1062,7 +1062,16 @@ impl DiskSource {
                 None if touches_tabs || tabs_changed => OverlayDelivery::Client,
                 _ => OverlayDelivery::Shared,
             };
-            reconcile_overlay(&mut shared, resolved);
+            match overlays {
+                OverlayDelivery::Shared => reconcile_overlay(&mut shared, resolved),
+                OverlayDelivery::Client | OverlayDelivery::ClientTabsOnly => {
+                    // The recipient supplies validated tabs and their dependencies.
+                    // Drop the discarded list before editor validation so repairing
+                    // it cannot replace unrelated live aliases with disk values.
+                    shared.overlay_tab_plugins = None;
+                    shared.overlay_tab_fallback = None;
+                },
+            }
             return SaveScope::Mixed {
                 shared: Box::new(save.staged.apply_editor_overrides(shared)),
                 overlays,
