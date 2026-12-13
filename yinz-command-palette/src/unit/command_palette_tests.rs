@@ -274,7 +274,7 @@ fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
     });
     assert!(footer(&palette, &narrower).contains("↑ 0 above"));
     palette.frame.busy = true;
-    assert!(footer(&palette, &layout).contains("Working…  Esc cancels"));
+    assert!(footer(&palette, &layout).contains("Working…  Esc stops waiting"));
     assert!(!footer(&palette, &layout).contains("above"));
     palette.set_error("Validation error".into());
     assert!(footer(&palette, &layout).contains("Validation error"));
@@ -731,7 +731,7 @@ fn plugin_close_shows_cancel_only_when_the_confirmation_accepts_keys() {
     // The builtin integration test waits for "Cancel". A busy picker ignores
     // Down, so a reply between Down and Enter would send Enter to Cancel.
     let busy = render_at(&mut palette, surface).join("\n");
-    assert!(busy.contains("Working…"));
+    assert!(busy.contains("Working…  Esc stops waiting"), "{busy}");
     assert!(!busy.contains("Cancel"), "{busy}");
 
     palette.set_busy(false);
@@ -753,6 +753,42 @@ fn plugin_close_shows_cancel_only_when_the_confirmation_accepts_keys() {
             values: vec![]
         }
     );
+}
+
+#[test]
+fn submitted_plugin_confirmation_offers_to_stop_waiting() {
+    let mut palette = CommandPalette::default();
+    palette.push_view(1, "Delete all saved sessions…".into());
+    palette.open_form(Form::new(
+        "delete".into(),
+        "Delete saved sessions: first, second".into(),
+        vec![],
+        "Delete saved sessions",
+        true,
+    ));
+    key(&mut palette, BareKey::Down);
+    assert_eq!(
+        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+        Outcome::Submit {
+            id: "delete".into(),
+            values: vec![]
+        }
+    );
+
+    // The provider may already be deleting sessions when Esc ends the wait.
+    palette.set_busy(true);
+    let layout = palette.layout(Viewport {
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    });
+    assert!(footer(&palette, &layout).contains("Working…  Esc stops waiting"));
+    key(&mut palette, BareKey::Enter);
+    assert_eq!(
+        palette.handle_key(KeyWithModifier::new(BareKey::Esc)),
+        Outcome::Cancel
+    );
+    assert!(palette.frame.form().is_some());
 }
 
 #[test]
