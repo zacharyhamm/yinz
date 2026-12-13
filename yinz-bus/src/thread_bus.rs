@@ -41,6 +41,24 @@ mod tests;
 
 pub use crate::plugin_replies::{PluginReplies, PluginReplyId};
 
+/// The recipient's mode can use different glyphs from the shared screen.
+/// Capture its preference before applying any session-wide defaults.
+pub struct ThreadConfigChange {
+    pub client_id: ClientId,
+    pub config: Config,
+    pub client_simplified_ui: Option<bool>,
+}
+
+impl From<(ClientId, Config)> for ThreadConfigChange {
+    fn from((client_id, config): (ClientId, Config)) -> Self {
+        Self {
+            client_id,
+            client_simplified_ui: config.options.simplified_ui,
+            config,
+        }
+    }
+}
+
 /// A container for senders to the different threads in yinz on the server side
 #[derive(Default, Clone)]
 pub struct ThreadSenders {
@@ -320,14 +338,12 @@ impl ThreadSenders {
     /// which unset layout and user-plugin directories are re-derived.
     pub fn reconfigure_threads(
         &self,
-        config_changes: Vec<(ClientId, Config)>,
+        config_changes: Vec<impl Into<ThreadConfigChange>>,
         config_dir: Option<&Path>,
         site_plugin_dir: Option<&Path>,
         was_written_to_disk: bool,
     ) {
-        let background = config_changes
-            .first()
-            .map(|(client, config)| (*client, config.background_plugins.clone()));
+        let mut background = None;
         let mut new_plugin_config = None;
         // Without a context nothing is discovered: only explicit directories are re-derived.
         let search = self
@@ -336,14 +352,20 @@ impl ThreadSenders {
             .context("re-deriving configured directories")
             .to_log()
             .unwrap_or_default();
-        for (client_id, new_config) in config_changes {
+        for change in config_changes {
+            let ThreadConfigChange {
+                client_id,
+                config: new_config,
+                client_simplified_ui,
+            } = change.into();
+            background.get_or_insert_with(|| (client_id, new_config.background_plugins.clone()));
             new_plugin_config.get_or_insert_with(|| new_config.plugins.clone());
             let default_shell = default_shell_action(&new_config.options);
             let layout_dir = search.layout_dir_or_default(
                 new_config.options.layout_dir.clone(),
                 config_dir.map(Path::to_path_buf),
             );
-            let mut screen_config = ScreenConfig::from_config(&new_config);
+            let mut screen_config = ScreenConfig::for_client(&new_config, client_simplified_ui);
             screen_config.layout_dir = layout_dir.clone();
             self.send_to_screen(ScreenInstruction::Reconfigure {
                 client_id,

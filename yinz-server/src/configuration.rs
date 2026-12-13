@@ -1437,27 +1437,32 @@ impl SessionMetaData {
 
     fn try_propagate_configuration_changes(
         &mut self,
-        config_changes: Vec<(ClientId, Config)>,
+        config_changes: Vec<impl Into<thread_bus::ThreadConfigChange>>,
         config_was_written_to_disk: bool,
     ) -> Result<()> {
         self.publish_runners()?;
-        let mut effective_changes = Vec::with_capacity(config_changes.len());
-        for (client_id, new_config) in config_changes {
-            self.locked_escapes.remove(&client_id);
-            let new_config = self.session_configuration.with_plugin_defaults(new_config);
-            if client_id != ClientId::NONE {
-                self.pending_mouse_updates
-                    .push((client_id, new_config.options.mouse_mode.unwrap_or(true)));
+        let mut changes = Vec::with_capacity(config_changes.len());
+        for change in config_changes {
+            let mut change = change.into();
+            self.locked_escapes.remove(&change.client_id);
+            change.config = self
+                .session_configuration
+                .with_plugin_defaults(change.config);
+            if change.client_id != ClientId::NONE {
+                self.pending_mouse_updates.push((
+                    change.client_id,
+                    change.config.options.mouse_mode.unwrap_or(true),
+                ));
             }
-            effective_changes.push((client_id, new_config));
+            changes.push(change);
         }
-        if let Some((_, last_config)) = effective_changes.last() {
-            self.default_shell = thread_bus::default_shell_action(&last_config.options);
-            self.session_configuration.thread_config = Arc::new(last_config.clone());
+        if let Some(last) = changes.last() {
+            self.default_shell = thread_bus::default_shell_action(&last.config.options);
+            self.session_configuration.thread_config = Arc::new(last.config.clone());
         }
         self.publish_application_theme();
         self.senders.reconfigure_threads(
-            effective_changes,
+            changes,
             self.config_dir.as_deref(),
             self.session_configuration.site_plugin_dir.as_deref(),
             config_was_written_to_disk,
@@ -2265,12 +2270,17 @@ fn update_new_saved_config(
     if changed && !changes.iter().any(|(id, _)| *id == client) {
         changes.push((client, state.get_client_configuration(&client)));
     }
+    let mut changes: Vec<_> = changes
+        .into_iter()
+        .map(thread_bus::ThreadConfigChange::from)
+        .collect();
     if let SaveScope::Mixed {
         shared,
         client_overlays,
     } = scope
     {
-        for (_, config) in &mut changes {
+        for change in &mut changes {
+            let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases
             // intact, including private bindings and attachment fallbacks.
             let mut payload = (*shared).clone();
@@ -2278,8 +2288,8 @@ fn update_new_saved_config(
             payload.plugin_runners = std::mem::take(&mut config.plugin_runners);
             payload.options.mouse_mode = config.options.mouse_mode;
             payload.options.default_mode = config.options.default_mode;
-            // The screen forwards both flags in this client's ModeUpdate.
-            payload.options.simplified_ui = config.options.simplified_ui;
+            // Keep shared simplified_ui for the palette, tabs and subsequent saves.
+            // ThreadConfigChange already carries the recipient's mode preference.
             payload.ui.pane_frames.hide_session_name = config.ui.pane_frames.hide_session_name;
             payload.background_plugins = std::mem::take(&mut config.background_plugins);
             if client_overlays {

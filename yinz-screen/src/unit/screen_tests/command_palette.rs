@@ -768,6 +768,97 @@ fn palette_paste_resize_and_outside_click_repaint_without_changing_focus() {
 }
 
 #[test]
+fn mixed_save_keeps_shared_palette_arrows_and_peer_mode() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use crate::thread_bus::ThreadConfigChange;
+    use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
+
+    for simplified in [true, false] {
+        let peer = ClientId::new(2);
+        let plugin = PluginId::new(77);
+        let (mut screen, capture) = create_new_screen_with_theme_capture(SIZE);
+        let owners = screen.core.bus.senders.session.clone();
+        owners.register_attachment(CLIENT);
+        owners.register_attachment(peer);
+        new_tab(&mut screen, 1, TabId::new(0));
+        screen.add_client(peer).unwrap();
+        add_pane_to_tab(&mut screen, TabId::new(0), PaneId::Plugin(plugin), false);
+        let (tx, rx) = channels::unbounded();
+        let senders = ThreadSenders {
+            context: Some(test_context()),
+            to_screen: Some(SenderWithContext::new(tx)),
+            ..ThreadSenders::sink()
+        };
+        let mut state = EventLoopState::default();
+        let mut deliver = |screen: &mut Screen, change: ThreadConfigChange, saved| {
+            senders.reconfigure_threads(vec![change], None, None, saved);
+            let instruction = rx.try_recv().unwrap().0;
+            assert!(process_instruction(screen, &mut state, instruction)
+                .unwrap()
+                .is_continue());
+        };
+        let mut active = Config::default();
+        active.options.simplified_ui = Some(simplified);
+        deliver(&mut screen, (CLIENT, active).into(), false);
+        capture.drain_plugin_updates();
+
+        // Only the peer's mouse setting changed. The server keeps the active
+        // rendering defaults while forwarding the peer's own mode preference.
+        let mut recipient = Config::default();
+        recipient.options.simplified_ui = Some(!simplified);
+        recipient.options.mouse_mode = Some(false);
+        recipient.ui.pane_frames.hide_session_name = true;
+        let mut change = ThreadConfigChange::from((peer, recipient));
+        change.config.options.simplified_ui = Some(simplified);
+        deliver(&mut screen, change, true);
+        let modes: Vec<_> = capture
+            .drain_plugin_updates()
+            .into_iter()
+            .filter_map(|(id, client, event)| match event {
+                Event::ModeUpdate(info) if id == Some(plugin) && client == Some(peer) => Some(info),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes.len(), 1);
+        // ModeInfo's legacy arrow_fonts capability is inverted.
+        assert_eq!(modes[0].capabilities.arrow_fonts, !simplified);
+        assert!(modes[0].style.hide_session_name);
+        assert_eq!(
+            screen.core.default_mode_info.capabilities.arrow_fonts,
+            simplified
+        );
+
+        screen.get_active_tab_mut(CLIENT).unwrap().set_pane_agent(
+            PaneId::Terminal(TerminalId::new(1)),
+            Some(AgentInfo {
+                kind: "codex".into(),
+                state: AgentState::Waiting,
+                source: AgentSource::Reported,
+                detail: None,
+                waiting_on: Some("permission".into()),
+                wait_reason: None,
+                wait_needs_a_person: true,
+                cwd: None,
+                session_id: None,
+                run_id: None,
+            }),
+        );
+        let renders = screen_wired_to_server(&mut screen);
+        let mut grid = grid_for_render_snapshot(SIZE);
+        palette_search(&mut screen, "provider:codex");
+        palette_key(&mut screen, BareKey::Enter);
+        render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+        let button = grid
+            .as_character_lines()
+            .iter()
+            .map(|cells| cells.iter().map(|cell| cell.character).collect::<String>())
+            .find(|line| line.contains(" Focus "))
+            .expect("agent info has a Focus button");
+        assert_eq!(button.contains('\u{e0b0}'), !simplified, "{button}");
+    }
+}
+
+#[test]
 fn palette_focus_click_captures_release_before_terminal_mouse_reporting() {
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
 

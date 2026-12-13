@@ -99,6 +99,9 @@ pub struct ScreenConfig {
     pub max_agent_width: usize,
     pub tab_groups: bool,
     pub simplified_ui: bool,
+    /// On reload, override only the recipient's ModeUpdate when its preference
+    /// differs from the shared palette and pane rendering setting.
+    pub client_simplified_ui_override: Option<bool>,
     pub pane_animations: bool,
     pub background_opacity: u8,
     pub styled_underlines: bool,
@@ -157,7 +160,15 @@ pub struct ScreenConfig {
 impl ScreenConfig {
     /// Resolve `config` for the screen. The one place an unset option gets its default.
     pub fn from_config(config: &Config) -> Self {
+        Self::for_client(config, config.options.simplified_ui)
+    }
+
+    /// Resolve the screen and recipient preferences independently. An unset
+    /// client option still means the normal UI, even on a simplified screen.
+    pub fn for_client(config: &Config, client_simplified_ui: Option<bool>) -> Self {
         let options: &Options = &config.options;
+        let simplified_ui = options.simplified_ui.unwrap_or(false);
+        let client_simplified_ui = client_simplified_ui.unwrap_or(false);
         let host_theme = |name: &Option<String>, which: &str| -> Option<Styling> {
             let styling = name
                 .as_ref()
@@ -202,7 +213,9 @@ impl ScreenConfig {
             pane_frame_style: PaneFrameStyle::from_options(options),
             max_agent_width: options.max_agent_width.unwrap_or(0),
             tab_groups: options.tab_groups.unwrap_or(true),
-            simplified_ui: options.simplified_ui.unwrap_or(false),
+            simplified_ui,
+            client_simplified_ui_override: (client_simplified_ui != simplified_ui)
+                .then_some(client_simplified_ui),
             pane_animations: options.pane_animations.unwrap_or(true),
             background_opacity: options
                 .background_opacity

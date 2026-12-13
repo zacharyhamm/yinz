@@ -87,6 +87,7 @@ impl Screen {
             max_agent_width,
             tab_groups,
             simplified_ui,
+            client_simplified_ui_override,
             pane_animations,
             styled_underlines,
             background_opacity,
@@ -295,7 +296,7 @@ impl Screen {
             mode_info.update_keybinds(keybinds);
             mode_info.update_default_mode(new_default_mode);
             mode_info.update_theme(theme);
-            mode_info.update_arrow_fonts(should_support_arrow_fonts);
+            mode_info.update_arrow_fonts(!client_simplified_ui_override.unwrap_or(simplified_ui));
             mode_info.update_hide_session_name(hide_session_name);
             for tab in self.core.tabs.values_mut() {
                 tab.change_mode_info(mode_info.clone(), client_id);

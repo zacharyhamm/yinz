@@ -52,6 +52,7 @@ fn every_field_changed() -> ScreenConfig {
         max_agent_width: 100,
         tab_groups: false,
         simplified_ui: true,
+        client_simplified_ui_override: Some(false),
         pane_animations: false,
         styled_underlines: false,
         background_opacity: 40,
@@ -157,6 +158,7 @@ fn a_reload_applies_every_field_of_the_screen_config() {
         max_agent_width,
         tab_groups,
         simplified_ui,
+        client_simplified_ui_override,
         pane_animations,
         styled_underlines,
         background_opacity,
@@ -248,6 +250,10 @@ fn a_reload_applies_every_field_of_the_screen_config() {
     );
     assert_eq!(screen.tab_groups_enabled(), tab_groups);
     assert_eq!(screen.core.arrow_fonts, !simplified_ui);
+    assert_eq!(
+        screen.core.mode_info[&client_id].capabilities.arrow_fonts,
+        client_simplified_ui_override.unwrap()
+    );
     assert_eq!(screen.core.pane_animations, pane_animations);
     assert_eq!(screen.core.styled_underlines, styled_underlines);
     assert_eq!(screen.core.background_opacity, background_opacity);

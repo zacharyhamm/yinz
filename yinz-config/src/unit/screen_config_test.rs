@@ -125,6 +125,7 @@ fn defaults_match_the_documented_fallbacks() {
         max_agent_width,
         tab_groups,
         simplified_ui,
+        client_simplified_ui_override,
         pane_animations,
         styled_underlines,
         background_opacity,
@@ -185,6 +186,7 @@ fn defaults_match_the_documented_fallbacks() {
     assert_eq!(max_agent_width, 0);
     assert!(tab_groups);
     assert!(!simplified_ui);
+    assert_eq!(client_simplified_ui_override, None);
     assert!(pane_animations);
     assert!(styled_underlines);
     assert_eq!(background_opacity, 85);
@@ -256,6 +258,7 @@ fn every_option_reaches_its_field() {
         max_agent_width,
         tab_groups,
         simplified_ui,
+        client_simplified_ui_override,
         pane_animations,
         styled_underlines,
         background_opacity,
@@ -316,6 +319,7 @@ fn every_option_reaches_its_field() {
     assert_eq!(max_agent_width, 100);
     assert!(!tab_groups);
     assert!(simplified_ui);
+    assert_eq!(client_simplified_ui_override, None);
     assert!(!pane_animations);
     assert!(!styled_underlines);
     assert_eq!(background_opacity, 40);

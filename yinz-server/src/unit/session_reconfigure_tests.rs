@@ -2027,7 +2027,9 @@ mod rebind_saves {
     #[test]
     fn plugin_runners_mixed_save_preserves_active_thread_settings() {
         for all in [false, true] {
-            for writer_active in [true, false] {
+            for (writer_active, simplified) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
                 let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
                 let clients = f.state.read().unwrap().interactive_client_ids();
                 let (writer, peer) = (clients[0], clients[1]);
@@ -2048,9 +2050,18 @@ mod rebind_saves {
                     false,
                 )
                 .unwrap();
+                // Leave the normal UI implicit to cover an unset preference
+                // on either side of the mixed save.
+                let (active_ui, changed_ui) = if simplified {
+                    ("simplified_ui true", "")
+                } else {
+                    ("", "simplified_ui true")
+                };
                 f.apply(
                     changed,
-                    "mouse_mode true\nsimplified_ui true\nui { pane_frames { hide_session_name true; }; }",
+                    &format!(
+                        "mouse_mode true\n{changed_ui}\nui {{ pane_frames {{ hide_session_name true; }}; }}"
+                    ),
                     false,
                     false,
                 )
@@ -2058,13 +2069,23 @@ mod rebind_saves {
                 f.drain();
                 f.apply(
                     active,
-                    r#"default_shell "/bin/bash"
+                    &format!(
+                        r#"default_shell "/bin/bash"
+{active_ui}
 mirror_session false
-overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
+overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
+                    ),
                     false,
                     false,
                 )
                 .unwrap();
+                let client_ui = |id| {
+                    if id == active {
+                        simplified
+                    } else {
+                        !simplified
+                    }
+                };
                 let next_screen = |expected| {
                     let ScreenInstruction::Reconfigure {
                         client_id,
@@ -2075,6 +2096,12 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                         panic!("expected a screen reconfigure");
                     };
                     assert_eq!(client_id, expected);
+                    assert_eq!(
+                        config
+                            .client_simplified_ui_override
+                            .unwrap_or(config.simplified_ui),
+                        client_ui(expected)
+                    );
                     assert_eq!(keybinds, f.client_config(expected).keybinds);
                     assert!(f.screen.is_empty());
                     config
@@ -2086,12 +2113,22 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                 );
                 assert!(!shared.session_is_mirrored);
                 assert_eq!(shared.overlay_tab_plugins.len(), 2);
-                assert!(!shared.simplified_ui && !shared.hide_session_name);
+                assert_eq!(shared.simplified_ui, simplified);
+                assert!(!shared.hide_session_name);
                 f.with(|s| s.pending_mouse_updates.clear());
                 f.drain();
 
                 let check = |program: &str| {
                     f.with(|s| {
+                        assert_eq!(
+                            s.session_configuration
+                                .thread_config
+                                .options
+                                .simplified_ui
+                                .unwrap_or(false),
+                            shared.simplified_ui,
+                            "a peer update must retain the shared arrow font setting"
+                        );
                         assert!(
                             matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd))
                             if cmd.command == Path::new("/bin/bash"))
@@ -2101,7 +2138,7 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                         let live = f.client_config(id);
                         assert_eq!(live.plugin_runners["demo"].program, program);
                         assert_eq!(live.options.mouse_mode, Some(false));
-                        assert_eq!(live.options.simplified_ui.unwrap_or(false), id == changed);
+                        assert_eq!(live.options.simplified_ui.unwrap_or(false), client_ui(id));
                         assert_eq!(live.ui.pane_frames.hide_session_name, id == changed);
                         let shell = if id == active { "/bin/bash" } else { "/bin/sh" };
                         assert_eq!(
@@ -2119,12 +2156,12 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                 // Even a temporary switch to mirroring would move focus before
                 // the next instruction could restore the session's settings.
                 let delivered = next_screen(changed);
-                assert!(delivered.simplified_ui);
+                assert_eq!(delivered.simplified_ui, simplified);
                 assert!(delivered.hide_session_name);
                 assert_eq!(
                     delivered,
                     ScreenConfig {
-                        simplified_ui: true,
+                        client_simplified_ui_override: Some(!simplified),
                         hide_session_name: true,
                         ..shared.clone()
                     }
@@ -2171,7 +2208,8 @@ overlay_tab_plugins { "file:/one.scm"; "file:/two.scm"; }"#,
                 .unwrap();
                 let config = next_screen(active);
                 assert_eq!(config.default_shell.as_deref(), Some(Path::new("/bin/sh")));
-                assert!(!config.simplified_ui && !config.hide_session_name);
+                assert_eq!(config.simplified_ui, simplified);
+                assert!(!config.hide_session_name);
                 assert_eq!(config.overlay_tab_plugins, shared.overlay_tab_plugins);
                 assert!(!config.session_is_mirrored);
             }

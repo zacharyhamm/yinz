@@ -1388,6 +1388,7 @@ impl Screen {
             max_agent_width,
             tab_groups,
             simplified_ui,
+            client_simplified_ui_override: _, // Reload only. Startup receives the initial ModeInfo.
             pane_animations,
             styled_underlines,
             background_opacity,
