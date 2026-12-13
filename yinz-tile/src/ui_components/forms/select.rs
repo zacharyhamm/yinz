@@ -393,13 +393,6 @@ impl Select {
         self.dropdown.option_at(x, y)
     }
 
-    /// Move the highlight to an option, by its index in the full list.
-    ///
-    /// Returns whether the highlight moved, so a hover can skip a render.
-    pub(super) fn highlight_option(&mut self, index: usize) -> bool {
-        self.dropdown.highlight_option(index)
-    }
-
     /// Choose the option a click landed on and close.
     pub(super) fn commit_option(&mut self, index: usize) -> bool {
         if index >= self.options.len() {
@@ -437,8 +430,8 @@ impl HasDropdown for Select {
         Select::option_at(self, x, y)
     }
 
-    fn highlight_option(&mut self, index: usize) -> bool {
-        Select::highlight_option(self, index)
+    fn highlight_option(&mut self, index: usize, keep_window: bool) -> bool {
+        self.dropdown.hover_option(index, keep_window)
     }
 
     fn commit_option(&mut self, index: usize) -> bool {

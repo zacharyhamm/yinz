@@ -1234,6 +1234,57 @@ fn the_marker_toggles_the_list_and_the_rest_of_the_row_takes_the_caret() {
 }
 
 #[test]
+fn viewport_mouse_pins_a_scrolled_combo_until_keyboard_navigation() {
+    let combo = Combo::new(["One", "Two", "Three", "Four", "Five"]);
+    let mut form = Form::new().combo("mode", "Mode", combo);
+    form.handle_key(key(BareKey::Enter));
+    for _ in 0..3 {
+        form.handle_key(key(BareKey::Down));
+    }
+    let draw = |form: &mut Form| {
+        form.render_buffer_in_viewport(0, 0, 40, 4);
+        let combo = form.combo_by_id("mode").unwrap();
+        [1, 2, 3].map(|row| combo.option_at(2, row))
+    };
+    let middle = [Some(1), Some(2), Some(3)];
+    assert_eq!(draw(&mut form), middle);
+    let mut original = form.clone();
+    let hover = Mouse::Hover(1, 2);
+    assert_eq!(form.handle_mouse_in_viewport(hover), FormEvent::FocusMoved);
+    assert_eq!(draw(&mut form), middle);
+    assert_eq!(
+        form.combo_by_id("mode").unwrap().highlighted_suggestion(),
+        Some("Two")
+    );
+    form.handle_key(key(BareKey::Down));
+    form.handle_key(key(BareKey::Down));
+    assert_eq!(draw(&mut form), [Some(2), Some(3), Some(4)]);
+    // The direct handler used by Steel still centers on every highlight.
+    assert_eq!(original.handle_mouse(hover), FormEvent::FocusMoved);
+    assert_eq!(draw(&mut original), [Some(0), Some(1), Some(2)]);
+}
+
+#[test]
+fn viewport_mouse_tracks_a_wide_placeholder_and_requires_arrow_release() {
+    let combo = Combo::new(["main"]).placeholder("日本");
+    let mut form = Form::new().combo("base", "Base", combo);
+    // Base: 日本 ▾ starts at x=3, so the arrow is at 3 + 6 + 4 + 1.
+    form.render_buffer_in_viewport(3, 2, 40, 4);
+    for (column, expected) in [(13, FormEvent::Ignored), (14, FormEvent::FocusMoved)] {
+        assert_eq!(
+            form.handle_mouse_in_viewport(Mouse::LeftClick(2, 14)),
+            FormEvent::FocusMoved
+        );
+        form.render_buffer_in_viewport(3, 2, 40, 4);
+        assert_eq!(
+            form.handle_mouse_in_viewport(Mouse::Release(2, column)),
+            expected
+        );
+        assert_eq!(form.combo_by_id("base").unwrap().is_open(), column == 14);
+    }
+}
+
+#[test]
 fn a_combo_accepts_a_suggestion_and_ends_editing() {
     let mut form = a_form_with_a_combo();
     form.focus_on("model");

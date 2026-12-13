@@ -293,6 +293,8 @@ pub struct Form {
     radio_active: bool,
     editing: bool,
     pressed: Option<PressTarget>,
+    last_viewport: Rect,
+    first_row: usize,
     first_button: usize,
     compact_labels: bool,
 }
@@ -306,12 +308,16 @@ pub struct Form {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PressTarget {
     Button(usize),
-    Checkbox(usize),
+    Checkbox {
+        field: usize,
+        pin_row: bool,
+    },
     /// Field index and the option under the pointer.
     Radio(usize, usize),
     /// The row of a widget with a list: released on it, a closed list opens and
     /// an open one closes again.
     DropdownRow(usize),
+    ComboArrow(usize),
     /// Field index and the option in the open dropdown.
     DropdownOption(usize, usize),
 }
@@ -333,6 +339,8 @@ impl Form {
             radio_active: false,
             editing: false,
             pressed: None,
+            last_viewport: Rect::default(),
+            first_row: 0,
             first_button: 0,
             compact_labels: false,
         }
@@ -866,19 +874,31 @@ impl Form {
     /// and only moves the highlight so that dragging off a button visibly takes
     /// the press back.
     pub fn handle_mouse(&mut self, mouse: Mouse) -> FormEvent {
+        self.route_mouse(mouse, false)
+    }
+
+    /// Route a gesture against the rendered viewport, including across redraws.
+    /// Keep hovered options and pressed checkboxes in place, hit the visible
+    /// combo arrow, and treat caret movement as an undo boundary. Use this for
+    /// the whole gesture. Steel retains the original [Self::handle_mouse] rules.
+    pub fn handle_mouse_in_viewport(&mut self, mouse: Mouse) -> FormEvent {
+        self.route_mouse(mouse, true)
+    }
+
+    fn route_mouse(&mut self, mouse: Mouse, use_viewport: bool) -> FormEvent {
         match mouse {
             Mouse::LeftClick(line, column) => {
                 if line < 0 {
                     self.pressed = None;
                     return FormEvent::Ignored;
                 }
-                self.handle_press(column, line as usize)
+                self.handle_press(column, line as usize, use_viewport)
             },
             Mouse::Hold(line, column) => {
                 if line < 0 {
                     return self.clear_hover();
                 }
-                self.handle_hover(column, line as usize)
+                self.handle_hover(column, line as usize, use_viewport)
             },
             Mouse::Release(line, column) => {
                 if line < 0 {
@@ -895,7 +915,7 @@ impl Form {
                 if line < 0 {
                     return self.clear_hover();
                 }
-                self.handle_hover(column, line as usize)
+                self.handle_hover(column, line as usize, use_viewport)
             },
             _ => FormEvent::Ignored,
         }
@@ -903,7 +923,7 @@ impl Form {
 
     /// The button going down: move focus to whatever is under the pointer and
     /// remember it, without acting on it.
-    fn handle_press(&mut self, x: usize, y: usize) -> FormEvent {
+    fn handle_press(&mut self, x: usize, y: usize, use_viewport: bool) -> FormEvent {
         self.pressed = None;
 
         // The dropdown is drawn on top, so it is hit-tested first: a press that
@@ -945,42 +965,47 @@ impl Form {
             }
             let field = &mut self.fields[i];
             let prompt = field.prompt(rect.columns, self.compact_labels);
+            let place_caret = |input: &mut TextInput, columns| {
+                let current = input.get_cursor_position();
+                let cursor =
+                    column_to_cursor(&prompt, input.get_text(), current, columns, x - rect.x);
+                if use_viewport && cursor != current {
+                    // Native movement ends insert grouping without pushing an undo entry.
+                    input.move_to_start();
+                }
+                input.set_cursor_position(cursor);
+            };
             match &mut field.widget {
                 // Put the cursor where the press landed, not just at the end —
                 // clicking into the middle of a word and typing at the end of
                 // it is exactly the sort of thing that makes a field feel
                 // broken. Text is the one widget with nothing to activate, so
                 // this is all a press on it ever does.
-                Widget::Text(input) => {
-                    let cursor = column_to_cursor(
-                        &prompt,
-                        input.get_text(),
-                        input.get_cursor_position(),
-                        rect.columns,
-                        x - rect.x,
-                    );
-                    input.set_cursor_position(cursor);
-                },
+                Widget::Text(input) => place_caret(input, rect.columns),
                 Widget::Select(_) => self.pressed = Some(PressTarget::DropdownRow(i)),
                 // A combo is a text field with a marker on the end: the marker
                 // is the control, and the rest of the row is text to put the
                 // caret in.
                 Widget::Combo(combo) => {
-                    if combo.marker_contains(x) {
+                    if use_viewport && combo.arrow_contains(x) {
+                        self.pressed = Some(PressTarget::ComboArrow(i));
+                    } else if !use_viewport && combo.marker_contains(x) {
                         self.pressed = Some(PressTarget::DropdownRow(i));
                     } else {
-                        let input = combo.input_mut();
-                        let cursor = column_to_cursor(
-                            &prompt,
-                            input.get_text(),
-                            input.get_cursor_position(),
-                            rect.columns,
-                            x - rect.x,
-                        );
-                        input.set_cursor_position(cursor);
+                        let columns = if use_viewport {
+                            combo.text_columns(rect.columns)
+                        } else {
+                            rect.columns
+                        };
+                        place_caret(combo.input_mut(), columns);
                     }
                 },
-                Widget::Checkbox(_) => self.pressed = Some(PressTarget::Checkbox(i)),
+                Widget::Checkbox(_) => {
+                    self.pressed = Some(PressTarget::Checkbox {
+                        field: i,
+                        pin_row: use_viewport,
+                    });
+                },
                 Widget::Radio(radio) => {
                     if let Some(option) = radio.option_at(x, y) {
                         self.pressed = Some(PressTarget::Radio(i, option));
@@ -1021,7 +1046,7 @@ impl Form {
                 }
                 FormEvent::ButtonPressed(id.clone())
             },
-            PressTarget::Checkbox(i) => {
+            PressTarget::Checkbox { field: i, .. } => {
                 if !self.field_row_contains(i, x, y) {
                     return FormEvent::Ignored;
                 }
@@ -1049,7 +1074,14 @@ impl Form {
                     FormEvent::Ignored
                 }
             },
-            PressTarget::DropdownRow(i) => {
+            PressTarget::DropdownRow(i) | PressTarget::ComboArrow(i) => {
+                if matches!(pressed, PressTarget::ComboArrow(_))
+                    && !self.fields[i]
+                        .combo()
+                        .is_some_and(|combo| combo.arrow_contains(x))
+                {
+                    return FormEvent::Ignored;
+                }
                 let on_row = self.field_row_contains(i, x, y);
                 let Some(dropdown) = self.fields.get_mut(i).and_then(Field::dropdown_mut) else {
                     return FormEvent::Ignored;
@@ -1111,7 +1143,7 @@ impl Form {
             .position(|field| field.dropdown().map(|d| d.is_open()).unwrap_or(false))
     }
 
-    fn handle_hover(&mut self, x: usize, y: usize) -> FormEvent {
+    fn handle_hover(&mut self, x: usize, y: usize, use_viewport: bool) -> FormEvent {
         let mut changed = false;
         if let Some(i) = self.open_dropdown_index() {
             let dropdown = self.fields[i]
@@ -1120,7 +1152,7 @@ impl Form {
             if let Some(option) = dropdown.option_at(x, y) {
                 // Moving the pointer down the list moves the highlight, so
                 // clicking and pressing Enter pick the same row.
-                changed |= dropdown.highlight_option(option);
+                changed |= dropdown.highlight_option(option, use_viewport);
             }
         }
         for (_, button) in self.buttons.iter_mut() {
@@ -1254,9 +1286,26 @@ impl Form {
         overlay_bottom: Option<usize>,
     ) -> RenderBuffer {
         let mut buffer = RenderBuffer::default();
-        // `render` asks for every row it has, so this is 0 there: the scroll and
-        // the overlay's bottom edge are separate questions.
-        let start = self.viewport_start(rows);
+        // Focusing a visible checkbox must not scroll it away from a pending
+        // release. A changed viewport invalidates the press even if the same
+        // coordinates happen to hit the checkbox again.
+        let viewport_rect = Rect::new(x, y, width, rows);
+        if let Some(PressTarget::Checkbox {
+            field,
+            pin_row: true,
+        }) = self.pressed
+            && (viewport_rect != self.last_viewport || self.focus != Some(Focus::Field(field)))
+        {
+            self.pressed = None;
+        }
+        if !matches!(
+            self.pressed,
+            Some(PressTarget::Checkbox { pin_row: true, .. })
+        ) {
+            self.first_row = self.viewport_start(rows);
+        }
+        self.last_viewport = viewport_rect;
+        let start = self.first_row;
         let end = start.saturating_add(rows).min(self.height());
 
         for field in &mut self.fields {

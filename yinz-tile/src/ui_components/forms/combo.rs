@@ -37,7 +37,7 @@ use super::Rect;
 use super::RenderBuffer;
 use crate::prelude::*;
 use crate::ui_components::Text;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Drawn at the right of a combo that has suggestions to offer, so a row with a
 /// list behind it does not look like a plain text field.
@@ -68,6 +68,8 @@ pub struct Combo {
     placeholder: String,
     /// The row, for hit-testing. `None` until it has been drawn.
     last_rendered: Option<Rect>,
+    /// Column of the visible arrow, excluding the space before it.
+    last_arrow: Option<usize>,
 }
 
 impl Combo {
@@ -265,17 +267,25 @@ impl Combo {
         self.dropdown.overlay_rect()
     }
 
+    fn marker(&self) -> &'static str {
+        if self.suggestions.is_empty() {
+            ""
+        } else {
+            CLOSED_MARKER
+        }
+    }
+
+    pub(super) fn text_columns(&self, width: usize) -> usize {
+        width.saturating_sub(self.marker().width())
+    }
+
     /// The line the row draws, e.g. `"Model: opus ▾"`.
     ///
     /// The marker is only there when there is a list behind the field; a combo
     /// whose suggestions have not arrived yet is a text field and says so.
     fn row_line(&self, prompt: &str, width: usize) -> (String, bool) {
-        let marker = if self.suggestions.is_empty() {
-            ""
-        } else {
-            CLOSED_MARKER
-        };
-        let room = width.saturating_sub(marker.width());
+        let marker = self.marker();
+        let room = self.text_columns(width);
         if self.input.get_text().is_empty() && !self.placeholder.is_empty() {
             let value_room = room.saturating_sub(prompt.width());
             return (
@@ -303,11 +313,7 @@ impl Combo {
     /// Always somewhere: unlike a collapsed [`Select`](super::Select), a combo is
     /// a field you type into whether its list is open or not.
     pub(super) fn cursor_column(&self, prompt: &str, width: usize) -> usize {
-        let room = width.saturating_sub(if self.suggestions.is_empty() {
-            0
-        } else {
-            CLOSED_MARKER.width()
-        });
+        let room = self.text_columns(width);
         let (_, column) = viewport(
             prompt,
             self.input.get_text(),
@@ -317,7 +323,11 @@ impl Combo {
         column
     }
 
-    /// The columns the marker occupies, as an offset from the row's left edge.
+    pub(super) fn arrow_contains(&self, x: usize) -> bool {
+        self.last_arrow == Some(x) && !self.suggestions.is_empty()
+    }
+
+    /// The original right-edge hit area used by Form::handle_mouse.
     ///
     /// A press there toggles the list rather than placing the caret — the one
     /// part of the row that is a control rather than text.
@@ -347,6 +357,20 @@ impl Combo {
         typing: bool,
     ) {
         let (line, is_placeholder) = self.row_line(prompt, width);
+        // Bounded Text clips one character at a time. A short value or a
+        // placeholder can leave the arrow well before the end of the row.
+        self.last_arrow = line
+            .strip_suffix(CLOSED_MARKER)
+            .filter(|_| !self.suggestions.is_empty())
+            .map(|prefix| {
+                prefix
+                    .chars()
+                    .filter_map(UnicodeWidthChar::width)
+                    .sum::<usize>()
+                    + 1
+            })
+            .filter(|&column| column < width)
+            .map(|column| x + column);
         let prompt_len = prompt.chars().count().min(line.chars().count());
         let mut text = Text::new(&line).color_range(2, 0..prompt_len);
         if is_placeholder {
@@ -385,6 +409,7 @@ impl Combo {
 
     pub(super) fn clear_rendered(&mut self) {
         self.last_rendered = None;
+        self.last_arrow = None;
         self.dropdown.clear_rendered();
     }
 
@@ -400,10 +425,6 @@ impl Combo {
 
     pub(super) fn option_at(&self, x: usize, y: usize) -> Option<usize> {
         self.dropdown.option_at(x, y)
-    }
-
-    pub(super) fn highlight_option(&mut self, index: usize) -> bool {
-        self.dropdown.highlight_option(index)
     }
 }
 
@@ -433,8 +454,8 @@ impl HasDropdown for Combo {
         Combo::option_at(self, x, y)
     }
 
-    fn highlight_option(&mut self, index: usize) -> bool {
-        Combo::highlight_option(self, index)
+    fn highlight_option(&mut self, index: usize, keep_window: bool) -> bool {
+        self.dropdown.hover_option(index, keep_window)
     }
 
     fn commit_option(&mut self, index: usize) -> bool {

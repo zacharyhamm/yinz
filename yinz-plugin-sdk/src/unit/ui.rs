@@ -585,6 +585,202 @@ fn sdk_ui_input_buttonless_hover_cancels_press() {
 }
 
 #[test]
+fn sdk_ui_input_clipped_dropdown_keeps_hovered_row_for_click_and_enter() {
+    use FormEvent::*;
+    let options = ["One", "Two", "Three", "Four", "Five"];
+    let draw = |test: &mut Harness<Editor>, highlighted| {
+        let prompt = Text::new("Mode: ").color_range(2, 0..6).selected();
+        let mut expected = serialize_text_with_coordinates(&prompt, 0, 0, Some(40), None);
+        for (i, option) in options[..3].iter().enumerate() {
+            let mut row = Text::new(format!("{option:<40}"));
+            if i == highlighted {
+                row = row.selected();
+            }
+            expected += &serialize_text_with_coordinates(&row, 0, i + 1, Some(40), None);
+        }
+        frame(test, actor(1), (4, 40), Some((6, 0)), &expected);
+    };
+    for click in [true, false] {
+        let form = Form::new().select("mode", "Mode", Select::new(options));
+        let mut test = editor(form, (0, 0));
+        update(&mut test, key(BareKey::Enter), FocusMoved);
+        draw(&mut test, 0);
+        update(&mut test, Event::Mouse(Mouse::Hover(3, 2)), FocusMoved);
+        draw(&mut test, 2);
+        let commit = if click {
+            update(&mut test, Event::Mouse(Mouse::LeftClick(3, 2)), FocusMoved);
+            draw(&mut test, 2);
+            Event::Mouse(Mouse::Release(3, 2))
+        } else {
+            key(BareKey::Enter)
+        };
+        update(&mut test, commit, FieldChanged("mode".into()));
+        assert_eq!(test.plugin().form.text("mode"), "Three");
+        test.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_ui_input_combo_clicks_the_drawn_arrow_only() {
+    use FormEvent::*;
+    let mut form = Form::new().combo("base", "Base", Combo::new(["main"]).with_text("main"));
+    let label = Text::new("Base: main ▾")
+        .color_range(2, 0..6)
+        .dim_range(6..)
+        .selected();
+    assert_eq!(
+        form.render_buffer_in_viewport(0, 0, 40, 5).output,
+        serialize_text_with_coordinates(&label, 0, 0, Some(40), None)
+    );
+    for (column, action, open) in [
+        (11, FocusMoved, true),
+        (11, FocusMoved, false),
+        (39, Ignored, false),
+    ] {
+        let press = Event::Mouse(Mouse::LeftClick(0, column));
+        assert_eq!(form_event(&mut form, &press), FocusMoved);
+        assert_eq!(
+            form.render_buffer_in_viewport(0, 0, 40, 5).cursor,
+            Some(Some((10, 0)))
+        );
+        let release = Event::Mouse(Mouse::Release(0, column));
+        assert_eq!(form_event(&mut form, &release), action);
+        assert_eq!(form.combo_by_id("base").unwrap().is_open(), open);
+        assert_eq!(
+            form.render_buffer_in_viewport(0, 0, 40, 5)
+                .output
+                .contains("ytext;0/1/"),
+            open
+        );
+    }
+}
+
+#[test]
+fn sdk_ui_input_combo_click_maps_the_scrolled_text_window() {
+    let combo = Combo::new(["main"]).with_text("abcdefghij");
+    let mut form = Form::new().combo("base", "Base", combo);
+    let label = Text::new("Base: ghij ▾")
+        .color_range(2, 0..6)
+        .dim_range(6..)
+        .selected();
+    assert_eq!(
+        form.render_buffer_in_viewport(2, 1, 13, 5).output,
+        serialize_text_with_coordinates(&label, 2, 1, Some(13), None)
+    );
+    let press = Event::Mouse(Mouse::LeftClick(1, 8));
+    assert_eq!(form_event(&mut form, &press), FormEvent::FocusMoved);
+    assert_eq!(
+        form.field_by_id("base")
+            .unwrap()
+            .input()
+            .unwrap()
+            .get_cursor_position(),
+        6
+    );
+    assert_eq!(
+        form.render_buffer_in_viewport(2, 1, 13, 5).cursor,
+        Some(Some((12, 1)))
+    );
+    let release = Event::Mouse(Mouse::Release(1, 8));
+    assert_eq!(form_event(&mut form, &release), FormEvent::Ignored);
+    assert_eq!(
+        form_event(&mut form, &key(BareKey::Char('X'))),
+        FormEvent::FieldChanged("base".into())
+    );
+    assert_eq!(form.text("base"), "abcdefXghij");
+}
+
+#[test]
+fn sdk_ui_input_scrolled_checkbox_survives_only_matching_releases() {
+    use FormEvent::*;
+    for (redraw, rows, release_row, toggle) in [
+        (false, 2, 0, true),
+        (true, 2, 0, true),
+        (true, 2, 1, false),
+        (true, 1, 0, false),
+    ] {
+        let mut form = name()
+            .checkbox("active", "Active", Checkbox::new(false))
+            .button("save", Button::new("Save"));
+        let mut test = editor(form.clone(), (0, 0));
+        for _ in 0..2 {
+            update(&mut test, key(BareKey::Tab), FocusMoved);
+        }
+        assert!(form.focus_on("save"));
+        let initial = form.render_buffer_in_viewport(0, 0, 40, 2);
+        frame(&mut test, actor(1), (2, 40), None, &initial.output);
+        update(&mut test, Event::Mouse(Mouse::LeftClick(0, 9)), FocusMoved);
+        assert_eq!(test.plugin().form.focused_id(), Some("active"));
+        assert!(!test.plugin().form.checked("active"));
+        if redraw {
+            // The visible slice starts with Active even after focus leaves Save.
+            let mut visible = Form::new()
+                .checkbox("active", "Active", Checkbox::new(false))
+                .button("save", Button::new("Save"));
+            let pressed = visible.render_buffer_in_viewport(0, 0, 40, rows);
+            frame(&mut test, actor(1), (rows, 40), None, &pressed.output);
+        }
+        let release = Event::Mouse(Mouse::Release(release_row, 9));
+        let expected = if toggle {
+            FieldChanged("active".into())
+        } else {
+            Ignored
+        };
+        update(&mut test, release.clone(), expected);
+        update(&mut test, release, Ignored);
+        assert_eq!(test.plugin().form.checked("active"), toggle);
+        test.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_ui_input_embedded_caret_click_splits_undo_only_on_movement() {
+    use FormEvent::*;
+    let ctrl = |c| Event::Key(KeyWithModifier::new(BareKey::Char(c)).with_ctrl_modifier());
+    let text = Form::new().field("name", "Name", TextInput::empty());
+    let combo = Form::new().combo("name", "Name", Combo::new(["other"]));
+    let mut dialog = Dialog::new(Text::new("Edit"), text.clone());
+    let mut forms = [text, combo];
+    let area = Rect::new(0, 0, 40, 12);
+    let changed = FieldChanged("name".into());
+    for (event, action, draft, caret) in [
+        (key(BareKey::Char('a')), changed.clone(), "a", 1),
+        (Event::Mouse(Mouse::LeftClick(1, 7)), Ignored, "a", 1),
+        (Event::Mouse(Mouse::LeftClick(0, 7)), FocusMoved, "a", 1),
+        (Event::Mouse(Mouse::Release(0, 7)), Ignored, "a", 1),
+        (key(BareKey::Char('b')), changed.clone(), "ab", 2),
+        (Event::Mouse(Mouse::LeftClick(0, 7)), FocusMoved, "ab", 1),
+        (Event::Mouse(Mouse::Release(0, 7)), Ignored, "ab", 1),
+        (key(BareKey::Char('x')), changed.clone(), "axb", 2),
+        (ctrl('z'), changed.clone(), "ab", 1),
+        (ctrl('y'), changed.clone(), "axb", 2),
+        (ctrl('z'), changed.clone(), "ab", 1),
+        (ctrl('z'), changed, "", 0),
+    ] {
+        for form in &mut forms {
+            assert_eq!(form_event(form, &event), action);
+            assert_eq!(form.text("name"), draft);
+            assert_eq!(
+                form.render_buffer_in_viewport(0, 0, 40, 2).cursor,
+                Some(Some((6 + caret, 0)))
+            );
+        }
+        // The centered dialog puts its form at (2, 6).
+        let event = match event {
+            Event::Mouse(Mouse::LeftClick(y, x)) => Event::Mouse(Mouse::LeftClick(y + 6, x + 2)),
+            Event::Mouse(Mouse::Release(y, x)) => Event::Mouse(Mouse::Release(y + 6, x + 2)),
+            other => other,
+        };
+        assert_eq!(dialog_event(&mut dialog, &event), action);
+        assert_eq!(dialog.form().text("name"), draft);
+        assert_eq!(
+            dialog.render_buffer(area).cursor,
+            Some(Some((8 + caret, 6)))
+        );
+    }
+}
+
+#[test]
 fn sdk_ui_input_dismiss_select_redraws_and_hides_filter_cursor() {
     use FormEvent::*;
     let mut form = Form::new().select("mode", "Mode", Select::new(["One", "Two"]));

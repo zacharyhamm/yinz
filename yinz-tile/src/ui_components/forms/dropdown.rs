@@ -44,7 +44,7 @@ pub(super) trait HasDropdown {
     fn option_at(&self, x: usize, y: usize) -> Option<usize>;
     /// Move the highlight to an option by its index in the full list. Returns
     /// whether it moved, so a hover can skip a render.
-    fn highlight_option(&mut self, index: usize) -> bool;
+    fn highlight_option(&mut self, index: usize, keep_window: bool) -> bool;
     /// Take the option a click landed on and close.
     fn commit_option(&mut self, index: usize) -> bool;
     fn overlay_rect(&self) -> Option<Rect>;
@@ -61,6 +61,10 @@ pub(super) struct Dropdown {
     max_visible_options: usize,
     /// The option rows currently on screen, as `(option index, rectangle)`.
     last_option_rects: Vec<(usize, Rect)>,
+    /// Match positions drawn last time. Pointer motion can change the
+    /// highlight without changing which options are under the pointer.
+    window: std::ops::Range<usize>,
+    keep_window: bool,
 }
 
 impl Default for Dropdown {
@@ -70,6 +74,8 @@ impl Default for Dropdown {
             highlighted: None,
             max_visible_options: DEFAULT_MAX_VISIBLE_OPTIONS,
             last_option_rects: vec![],
+            window: 0..0,
+            keep_window: false,
         }
     }
 }
@@ -115,6 +121,8 @@ impl Dropdown {
     /// Narrowing the filter can leave the highlight past the end of what is
     /// left; clamping is what keeps Enter from committing nothing.
     pub(super) fn refilter(&mut self, options: &[String], query: &str) {
+        self.keep_window = false;
+        self.window = 0..0;
         self.matches = fuzzy_filter(options, query);
         self.highlighted = match self.highlighted {
             _ if self.matches.is_empty() => None,
@@ -134,6 +142,7 @@ impl Dropdown {
     /// Move the highlight one row, wrapping. From nothing it lands on the first
     /// row going forward and the last going backward.
     pub(super) fn move_highlight(&mut self, forward: bool) {
+        self.keep_window = false;
         let count = self.matches.len();
         if count == 0 {
             return;
@@ -148,6 +157,8 @@ impl Dropdown {
 
     /// Forget the matches and the highlight. Called when a list closes.
     pub(super) fn clear(&mut self) {
+        self.keep_window = false;
+        self.window = 0..0;
         self.matches.clear();
         self.highlighted = None;
         self.last_option_rects.clear();
@@ -175,6 +186,11 @@ impl Dropdown {
             .map(|(index, _)| *index)
     }
 
+    pub(super) fn hover_option(&mut self, index: usize, keep_window: bool) -> bool {
+        self.keep_window = keep_window;
+        self.highlight_option(index)
+    }
+
     pub(super) fn highlight_option(&mut self, index: usize) -> bool {
         match self.position_of(index) {
             Some(position) if Some(position) != self.highlighted => {
@@ -195,13 +211,14 @@ impl Dropdown {
         max_rows: usize,
     ) {
         self.last_option_rects.clear();
-        if max_rows == 0 {
-            return;
-        }
         let visible_rows = self.max_visible_options.min(max_rows);
-        let (start, _, end) = list_window(self.matches.len(), visible_rows, self.highlighted);
+        if !self.keep_window || self.window.len() != visible_rows.min(self.matches.len()) {
+            let (start, _, end) = list_window(self.matches.len(), visible_rows, self.highlighted);
+            self.window = start..end;
+            self.keep_window = false;
+        }
 
-        for (offset, position) in (start..end).enumerate() {
+        for (offset, position) in self.window.clone().enumerate() {
             let Some(matched) = self.matches.get(position) else {
                 continue;
             };

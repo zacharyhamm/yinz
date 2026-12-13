@@ -106,6 +106,9 @@ fn has_open_dropdown(form: &Form) -> bool {
 
 /// Forward keyboard and mouse events to the most recently rendered form.
 /// Deliver the whole mouse gesture including holds, hover and release.
+/// Hover keeps dropdown rows in place. A checkbox press keeps its row
+/// until release or resize. Combo clicks use the visible arrow and text
+/// window. Moving an editor's caret starts a new undo group for typing.
 /// A press that only dismisses a dropdown returns [FormEvent::FocusMoved].
 /// Use [FormEvent::should_render] to request a redraw from the update hook.
 pub fn form_event(form: &mut Form, event: &Event) -> FormEvent {
@@ -114,7 +117,7 @@ pub fn form_event(form: &mut Form, event: &Event) -> FormEvent {
         Event::Mouse(mouse) => {
             // Tile can dismiss the list before reporting a miss on the underlying form.
             let was_open = matches!(mouse, Mouse::LeftClick(..)) && has_open_dropdown(form);
-            let action = form.handle_mouse(*mouse);
+            let action = form.handle_mouse_in_viewport(*mouse);
             if was_open && action == FormEvent::Ignored && !has_open_dropdown(form) {
                 FormEvent::FocusMoved
             } else {
