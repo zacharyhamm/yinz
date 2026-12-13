@@ -92,16 +92,22 @@ impl Config {
         aliases.merge(shared.clone());
         let conflict = self.overlay_targets(&aliases);
         if self.validate_overlay_targets(conflict.clone()).is_err() {
-            // Duplicate detection depends on location, not cwd or configuration.
-            // Keep only the displaced targets so other aliases retain live settings.
-            let shadowed = self
-                .resolved_overlay_tab_plugins()?
+            // A saved client may already have displaced tabs whose aliases are
+            // no longer shared. Compare the incoming effective locations before
+            // URL normalization and keep live settings for unchanged locations.
+            let mut targets = self.effective_overlay_targets();
+            let mut displaced = Vec::new();
+            for (index, (target, merged)) in targets.iter_mut().zip(&conflict).enumerate() {
+                if target.location == merged.location {
+                    target.clone_from(merged);
+                } else {
+                    displaced.push(index);
+                }
+            }
+            let validated = self.validate_overlay_targets(targets)?;
+            let shadowed = displaced
                 .into_iter()
-                .enumerate()
-                .filter(|(index, target)| {
-                    shared.aliases.contains_key(&tabs[*index].location)
-                        && target.location != conflict[*index].location
-                })
+                .map(|index| (index, validated[index].clone()))
                 .collect();
             self.overlay_tab_fallback = Some(Box::new(OverlayTabFallback {
                 declarations: tabs.clone(),
@@ -134,7 +140,7 @@ impl Config {
         }
     }
 
-    pub fn resolved_overlay_tab_plugins(&self) -> Result<Vec<PaneTabDescriptor>, String> {
+    fn effective_overlay_targets(&self) -> Vec<PaneTabDescriptor> {
         let mut targets = self.overlay_targets(&self.plugins);
         if let Some(fallback) = self.attachment_fallback(&targets) {
             // A resolved URL can itself be an alias name. Validate the targets
@@ -143,7 +149,11 @@ impl Config {
                 targets[index].clone_from(target);
             }
         }
-        self.validate_overlay_targets(targets)
+        targets
+    }
+
+    pub fn resolved_overlay_tab_plugins(&self) -> Result<Vec<PaneTabDescriptor>, String> {
+        self.validate_overlay_targets(self.effective_overlay_targets())
     }
 
     /// A standalone update snapshot has no attachment context. Encode only

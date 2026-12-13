@@ -2257,6 +2257,13 @@ plugins {{ custom location="file:/c.scm"; }}"#
     }
 
     #[test]
+    fn plugin_runners_reattachment_keeps_inherited_tab() {
+        for all in [true, false] {
+            check_shadowed_client_tabs(ShadowedTabs::NextAttachment(Attachment::Reattach), all);
+        }
+    }
+
+    #[test]
     fn plugin_runners_attachment_ignores_alias_named_like_resolved_url() {
         for all in [true, false] {
             check_shadowed_client_tabs(ShadowedTabs::NextAttachment(Attachment::UrlAlias), all);
@@ -2294,6 +2301,7 @@ plugins {{ custom location="file:/c.scm"; }}"#
 
     enum Attachment {
         RunnerOnly,
+        Reattach,
         UrlAlias,
         ChangeAliases,
         SharedSettings,
@@ -2525,17 +2533,20 @@ plugins {{ custom location="file:/c.scm"; }}
             check("B");
             f.silent();
         }
+        let attach = |id| {
+            f.with(|s| {
+                s.senders.session.register_attachment(id);
+                let state = &mut s.session_configuration;
+                state.set_client_runtime_configuration(id, state.saved_config.clone());
+                let config = state.get_client_configuration(&id);
+                s.propagate_configuration_changes(vec![(id, config)], false);
+            });
+            f.state.write().unwrap().interactive_clients.insert(id);
+        };
         let third = ClientId::new(3);
         if matches!(case, NextAttachment(_)) {
             let expected = written.resolved_overlay_tab_plugins().unwrap();
-            f.with(|s| {
-                s.senders.session.register_attachment(third);
-                let state = &mut s.session_configuration;
-                state.set_client_runtime_configuration(third, state.saved_config.clone());
-                let config = state.get_client_configuration(&third);
-                s.propagate_configuration_changes(vec![(third, config)], false);
-            });
-            f.state.write().unwrap().interactive_clients.insert(third);
+            attach(third);
             let attached = f.client_config(third);
             assert_eq!(attached.resolved_overlay_tab_plugins().unwrap(), expected);
             assert_eq!(attached.overlay_tab_plugins, written.overlay_tab_plugins);
@@ -2567,6 +2578,44 @@ plugins {{ custom location="file:/c.scm"; }}
             )));
             check("B");
             f.drain();
+        }
+        if matches!(case, NextAttachment(Attachment::Reattach)) {
+            // Save the third client's fallback, then stop sharing the displaced
+            // alias. The saved aliases still collide when only companion is shared.
+            f.apply(third, "mouse_mode false", true, false).unwrap();
+            f.apply(
+                third,
+                "load_plugins clear-defaults=true { companion; }",
+                false,
+                false,
+            )
+            .unwrap();
+            f.drain();
+            let fourth = ClientId::new(4);
+            attach(fourth);
+            let expected = written.resolved_overlay_tab_plugins().unwrap();
+            let check_clients = |program: &str| {
+                for id in [writer, other, third, fourth] {
+                    let live = f.client_config(id);
+                    assert_eq!(live.overlay_tab_plugins, written.overlay_tab_plugins);
+                    assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), expected);
+                    assert_eq!(live.plugin_runners["demo"].program, program);
+                }
+            };
+            check_clients("B");
+            assert!(f.screen.try_iter().any(|(i, _)| matches!(i,
+                ScreenInstruction::Reconfigure { client_id, config, .. }
+                    if client_id == fourth && config.overlay_tab_plugins == expected
+            )));
+            f.drain();
+            f.apply(writer, r#"plugin_runners { demo "D"; }"#, false, true)
+                .unwrap();
+            check_clients("D");
+            assert!(matches!(f.messages().as_slice(),
+                [PluginInstruction::ReplacePluginRunners(table)] if table["demo"].program == "D"
+            ));
+            f.silent();
+            return;
         }
         if matches!(case, NextAttachment(Attachment::SharedSettings)) {
             check_shared_alias_settings(&f, writer, other, third, &written);
