@@ -98,11 +98,20 @@
 //! frame is reused. An independent redraw refreshes it, even if requested
 //! during the wait or before publication. When a frame settles, redraws
 //! from the ordinary hook and the frame callback coalesce across all
-//! recipients of a shared plugin. If a separate, non-frame callback calls
-//! [Host::request_render] on the same delivery, it refreshes every frame
-//! that did not settle on that delivery. Use [Host::invalidate_frame] to
-//! supersede a specific frame immediately. Resizing supersedes unshown
-//! work, keeping published fallbacks until the attachment retires.
+//! recipients of a shared plugin. A separate callback calling
+//! [Host::request_render] refreshes even frames that settled earlier in
+//! the same call. Frames that settle after that request can satisfy it.
+//! Use [Host::invalidate_frame] to supersede a specific frame immediately.
+//! Resizing supersedes unshown work, keeping published fallbacks until
+//! the attachment retires.
+//!
+//! Keep interactive pickers independent of frame size. Start [Host::pick]
+//! from [Plugin::update] when the user asks to browse. Record the pending
+//! selection for that attachment and render its status at each size. In
+//! the callback, store the selection, dismissal or error and call
+//! [Host::request_render]. Binding the picker itself to [Frame::Pending]
+//! cancels it on resize. A replacement can fail as busy while the host
+//! closes the original overlay.
 //!
 //! In [Plugin::unload], mark live command, web or timer waits with
 //! [Host::await_unload]. Marked callbacks may extend the chain. Only these

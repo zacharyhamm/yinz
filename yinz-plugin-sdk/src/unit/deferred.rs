@@ -138,7 +138,7 @@ fn echo(t: &Harness<impl Plugin>, n: u64) -> BTreeMap<String, String> {
 fn result(t: &Harness<impl Plugin>, n: u64) -> Event {
     Event::RunCommandResult(Some(7), vec![255], vec![0], echo(t, n))
 }
-fn picked(t: &Test, n: u64, r: Result<Option<String>, String>) -> Event {
+fn picked(t: &Harness<impl Plugin>, n: u64, r: Result<Option<String>, String>) -> Event {
     let request_id = t
         .commands()
         .iter()
@@ -1016,12 +1016,15 @@ fn sdk_batched_timer_redraw() {
     struct Shared {
         revision: Rc<Cell<u8>>,
         hooks: Vec<u32>,
+        change_at: u64,
     }
     impl Plugin for Shared {
         const CAPABILITIES: Capabilities = Frames::CAPABILITIES;
         fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
             let revision = self.revision.clone();
-            h.sleep(Duration::from_secs(2), move |h| {
+            let owner = h.actor().clone();
+            h.sleep(Duration::from_secs(self.change_at), move |h| {
+                assert_eq!(h.actor(), &owner);
                 revision.set(1);
                 h.request_render();
                 Ok(())
@@ -1033,9 +1036,13 @@ fn sdk_batched_timer_redraw() {
             self.hooks.push(client);
             let revision = self.revision.get();
             if client == 1 && revision == 0 {
+                let revision = self.revision.clone();
                 return Frame::Pending(
-                    h.sleep(Duration::from_secs(1), |h| h.finish_frame("A0"))
-                        .unwrap(),
+                    h.sleep(Duration::from_secs(1), move |h| {
+                        assert_eq!(h.actor(), &actor(1));
+                        h.finish_frame(format!("A{}", revision.get()))
+                    })
+                    .unwrap(),
                 );
             }
             let name = if client == 1 { "A" } else { "B" };
@@ -1046,14 +1053,25 @@ fn sdk_batched_timer_redraw() {
         }
     }
 
-    for split in [true, false] {
-        let mut t = Harness::start(Shared::default(), parent()).unwrap();
+    // With tied deadlines the change registered at Load runs before A settles.
+    for (change_at, split) in [(2, true), (2, false), (1, false)] {
+        let mut t = Harness::start(
+            Shared {
+                change_at,
+                ..Shared::default()
+            },
+            parent(),
+        )
+        .unwrap();
         let a = actor(1);
         let b = Actor { id: 2, ..actor(2) };
-        for c in [sub(Timer), arm(2), arm(1), unsub(Timer)] {
-            unit(&mut t, c);
+        unit(&mut t, sub(Timer));
+        unit(&mut t, arm(change_at));
+        if change_at == 2 {
+            unit(&mut t, arm(1));
         }
-        t.call(Some(a.clone()), load(false)).unwrap();
+        unit(&mut t, unsub(Timer));
+        t.call(Some(b.clone()), load(false)).unwrap();
         let draw = |t: &mut Harness<Shared>, client: &Actor| {
             let f = t.call(Some(client.clone()), render()).unwrap();
             f.value.unwrap()
@@ -1070,16 +1088,86 @@ fn sdk_batched_timer_redraw() {
         t.advance(Duration::from_secs(1)).unwrap();
         assert!(t.update(a.clone(), timer()).unwrap().render_requested);
         assert_eq!(t.plugin().revision.get(), 1);
-        // Only the combined wake settles A on this delivery. B must refresh
-        // on the first shared pass in either case, then reuse the new frame.
-        let first = if split { "A1" } else { "A0" };
-        assert_eq!(draw(&mut t, &a), Value::Frame(first.into()));
+        // Both recipients see the latest revision on the first shared pass.
+        assert_eq!(draw(&mut t, &a), Value::Frame("A1".into()));
         assert_eq!(draw(&mut t, &b), Value::Frame("B1".into()));
         assert!(!t.update(a.clone(), timer()).unwrap().render_requested);
+        assert_eq!(draw(&mut t, &a), Value::Frame("A1".into()));
         assert_eq!(draw(&mut t, &b), Value::Frame("B1".into()));
-        let expected: &[u32] = if split { &[1, 2, 1, 2] } else { &[1, 2, 2] };
-        assert_eq!(t.plugin().hooks, expected);
-        actors(&t, &vec![a; 4]);
+        if change_at == 2 {
+            assert_eq!(t.plugin().hooks, [1, 2, 1, 2]);
+            actors(&t, &[b.clone(), b.clone(), a, b]);
+        } else {
+            assert_eq!(t.plugin().hooks, [1, 2, 2]);
+            actors(&t, &[b.clone(), b, a]);
+        }
+        empty(&t);
+        t.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_picker_survives_resize() {
+    use crate::types::data::{BareKey, KeyWithModifier};
+
+    #[derive(Default)]
+    struct Browser {
+        status: Rc<RefCell<String>>,
+    }
+    impl Plugin for Browser {
+        const CAPABILITIES: Capabilities = Frames::CAPABILITIES;
+        fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+            if event != Event::Key(KeyWithModifier::new(BareKey::Char('o'))) {
+                return false;
+            }
+            let status = self.status.clone();
+            h.pick(options(None), move |h, result| {
+                assert_eq!(h.actor(), &actor(1));
+                *status.borrow_mut() = match result {
+                    Ok(Some(path)) => path,
+                    Ok(None) => "Dismissed".into(),
+                    Err(message) => message,
+                };
+                h.request_render();
+                Ok(())
+            })
+            .unwrap();
+            *self.status.borrow_mut() = "Browsing".into();
+            true
+        }
+        fn render_frame(&mut self, _: usize, columns: usize, h: &mut Host<'_>) -> Frame {
+            let text = format!("{columns} {}", self.status.borrow());
+            Frame::Pending(h.defer(move |h| h.finish_frame(text)).unwrap())
+        }
+    }
+
+    for (result, expected) in [
+        (Ok(Some("file".into())), "file"),
+        (Ok(None), "Dismissed"),
+        (Err("Unavailable".into()), "Unavailable"),
+    ] {
+        let mut t = Harness::start(Browser::default(), parent()).unwrap();
+        unit(&mut t, sub(PickResult));
+        t.expect(pick(1), TypedReply::Pick(None)).unwrap();
+        let open = Event::Key(KeyWithModifier::new(BareKey::Char('o')));
+        assert!(t.update(actor(1), open).unwrap().render_requested);
+        let draw = |t: &mut Harness<Browser>, columns, status| {
+            let size = v1::Render { rows: 10, columns };
+            let f = t.call(Some(actor(1)), Op::Render(size)).unwrap();
+            assert_eq!(f.value, Ok(Value::Frame(format!("{columns} {status}"))));
+        };
+        for columns in [80, 80, 81] {
+            draw(&mut t, columns, "Browsing");
+            assert_eq!(t.commands().len(), 2);
+        }
+        let reply = picked(&t, 1, result);
+        unit(&mut t, unsub(PickResult));
+        assert!(t.update(actor(2), reply.clone()).unwrap().render_requested);
+        assert!(!t.update(actor(2), reply).unwrap().render_requested);
+        for columns in [81, 81, 80] {
+            draw(&mut t, columns, expected);
+        }
+        actors(&t, &[actor(1), actor(1), actor(1)]);
         empty(&t);
         t.verify().unwrap();
     }

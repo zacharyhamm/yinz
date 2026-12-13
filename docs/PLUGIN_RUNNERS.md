@@ -1111,8 +1111,12 @@ that settles it: the `update` that delivers its reply or `Timer` event, or a
 **Implemented (#411)** · Rust parents can override `Plugin::render_frame`.
 The SDK binds a fresh pending task to the exact attachment and size, drains
 callbacks and returns a same-call completion immediately. Later completion
-requests redraw. Independent redraw requests survive batching and refresh
-the key after pending work settles. Resize preserves published fallbacks.
+requests redraw. A redraw from an independent callback refreshes even a
+frame completed earlier in the same call. The ordinary hook's redraw still
+coalesces with frame completion across shared recipients.
+Resize preserves published fallbacks and cancels size-bound work. Start
+interactive pickers on user input and render their status from plugin
+state so resizing leaves the overlay open.
 Retirement releases all sizes for the attachment. The default `render`
 hook has no frame cache.
 

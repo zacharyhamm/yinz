@@ -486,6 +486,10 @@ impl Host<'_> {
     /// Start a picker without an automatic deadline. Any supplied timeout_ms
     /// is refused locally. The host only uses Cancel.timeout to select an
     /// error reason. Use [Self::cancel] to stop waiting explicitly.
+    ///
+    /// To keep the overlay open through resizes, start the pick on user input
+    /// and keep its handle separate from [Frame::Pending]. Save the result
+    /// in the callback and call [Self::request_render].
     pub fn pick(
         &mut self,
         options: PickOptions,
@@ -964,8 +968,9 @@ impl Host<'_> {
     }
     pub(crate) fn drain(&mut self) -> Result<bool, Error> {
         let mut remaining = MAX_READY;
-        let mut settled = BTreeSet::new();
+        let mut settled = false;
         let mut independent_redraw = false;
+        let mut refreshed = BTreeSet::new();
         while let Some(id) = self.tasks.ready.pop_front() {
             self.wire.check()?;
             // Revoked IDs can trail the last permitted callback in the FIFO.
@@ -1005,21 +1010,26 @@ impl Host<'_> {
             self.redraw |= scoped.redraw;
             if let Some(completion) = scoped.frame {
                 if let Some(key) = self.tasks.complete(id, completion, &mut result) {
-                    settled.insert(key);
+                    settled = true;
+                    if independent_redraw {
+                        refreshed.insert(key);
+                    }
                 }
-            } else {
-                independent_redraw |= scoped.redraw;
+            } else if scoped.redraw {
+                // Only completions after the latest independent change can
+                // satisfy it, even when one Timer delivers all the callbacks.
+                independent_redraw = true;
+                refreshed.clear();
             }
             if let Err(error) = result {
                 self.tasks.report(error);
             }
         }
         // Coalesce the ordinary hook's settlement redraw across shared recipients.
-        // A separate callback can request a refresh on the same Timer delivery.
         // Keep earlier demand even for keys that just settled.
-        if independent_redraw || (self.redraw && settled.is_empty()) {
+        if independent_redraw || (self.redraw && !settled) {
             for (key, history) in &mut self.tasks.frames {
-                history.dirty |= !settled.contains(key);
+                history.dirty |= !refreshed.contains(key);
             }
         }
         if let Err(error) = self.reconcile() {
@@ -1031,7 +1041,7 @@ impl Host<'_> {
                 return Err(error);
             }
         }
-        Ok(!settled.is_empty())
+        Ok(settled)
     }
 }
 
