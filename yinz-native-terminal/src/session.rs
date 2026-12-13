@@ -1393,6 +1393,9 @@ impl OpeningWrites {
     }
 }
 
+/// Allow the server writer to drain its queued Exit after it retires the client router.
+const FRAME_ACK_EXIT_GRACE: Duration = Duration::from_secs(1);
+
 fn capture_headless(
     connection: &mut Connection,
     args: &TerminalArgs,
@@ -1401,10 +1404,11 @@ fn capture_headless(
     let size = args.opening_size();
     let mut state = TerminalState::new(size.rows, size.cols);
     let mut recorder = Recorder::new(args.record.as_deref());
-    let finish = args
+    let mut finish = args
         .duration_secs
         .map(|seconds| started + Duration::from_secs(seconds));
     let mut last_frame = None;
+    let mut failed_ack = None;
     let mut writes = OpeningWrites::named(connection.named_startup);
     let mut handshake = Handshake::default();
     let opening_deadline = started + OPENING_TIMEOUT;
@@ -1415,7 +1419,7 @@ fn capture_headless(
             finish.map_or(opening_deadline, |end| end.min(opening_deadline))
         };
         if Instant::now() >= deadline {
-            if let Some(error) = writes.take() {
+            if let Some(error) = failed_ack.or_else(|| writes.take()) {
                 return Err(error);
             }
             if last_frame.is_none() {
@@ -1435,7 +1439,7 @@ fn capture_headless(
                 connection.name
             ),
             IpcRecv::Eof => {
-                return Err(writes.take().unwrap_or_else(|| {
+                return Err(failed_ack.or_else(|| writes.take()).unwrap_or_else(|| {
                     anyhow!(
                         "native session {:?} closed the IPC stream before Exit",
                         connection.name
@@ -1464,7 +1468,7 @@ fn capture_headless(
                 },
             }
             match message {
-                ServerToClientMsg::RenderFrame { frame } => {
+                ServerToClientMsg::RenderFrame { frame } if failed_ack.is_none() => {
                     if last_frame.is_none() {
                         writes = Default::default();
                         handshake.begin_frames(&mut state)?;
@@ -1475,11 +1479,20 @@ fn capture_headless(
                     recorder.frame(&frame)?;
                     last_frame = Some(applied.seq);
                     connection.indexed = false;
-                    send(
+                    if let Err(error) = send(
                         &connection.sender,
                         ClientToServerMsg::RenderFrameAck { seq: applied.seq },
                         connection.write_timeout.map(|bound| Instant::now() + bound),
-                    )?;
+                    ) {
+                        if !error.is::<SendFailed>() {
+                            return Err(error);
+                        }
+                        // KillSession closes the server's read half before its writer
+                        // finishes. Keep reading this attachment, but never write again.
+                        failed_ack = Some(error);
+                        let until = Instant::now() + FRAME_ACK_EXIT_GRACE;
+                        finish = Some(finish.map_or(until, |end| end.min(until)));
+                    }
                 },
                 ServerToClientMsg::Exit {
                     exit_reason: yinz_ipc::ipc::ExitReason::Error(message),
@@ -1501,6 +1514,7 @@ fn capture_headless(
                         .attachment_end(&connection.name, &exit_reason);
                     return Err(recorder.before_first_repaint(&reason));
                 },
+                ServerToClientMsg::Exit { .. } if failed_ack.is_some() => return Ok(()),
                 ServerToClientMsg::Exit { .. } => break,
                 ServerToClientMsg::ConfigFileUpdated if args.record.is_some() => {
                     log::info!("native recording received ConfigFileUpdated");

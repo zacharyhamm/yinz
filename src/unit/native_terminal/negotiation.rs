@@ -1049,6 +1049,100 @@ fn render_negotiation_headless_reports_why_capture_ended_before_repaint() {
 }
 
 #[test]
+fn headless_frame_ack_failure_waits_for_the_attachments_exit() {
+    enum Ending {
+        Exit(ExitReason),
+        Eof,
+        Silent,
+    }
+
+    let fixture = NativeFixture::new();
+    let (proxy, listener) = scripted_listener(SESSION);
+    let owner = [0x22; 16];
+    for (index, ending) in [
+        Ending::Exit(ExitReason::Normal),
+        Ending::Exit(ExitReason::NormalDetached),
+        Ending::Exit(ExitReason::Error("session failed during shutdown".into())),
+        Ending::Eof,
+        Ending::Silent,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let capture = proxy.path().join(format!("shutdown-{index}.frames"));
+        let (child, mut peer) =
+            scripted_attachment(&fixture, proxy.path(), &listener, SESSION, &capture, "60");
+        write_packet(
+            &mut peer,
+            &advertisement_with_generation(Some(caps::REVISION), Some(owner.to_vec())),
+        );
+        let Client::NativeRenderRequest(caps::Request::Offer(offer)) =
+            client_message(&read_packet(&mut peer))
+        else {
+            panic!("expected native offer")
+        };
+        // As in remove_client, retire the router while the writer still has
+        // output to drain. The offer succeeded and the next ACK must fail.
+        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        let mut send = |tag: &[u8], message: Server| {
+            let mut packet = wire::ServerToClientMsg::from(message);
+            packet.attachment_generation = Some(tag.to_vec());
+            write_packet(&mut peer, &packet.encode_to_vec());
+        };
+        send(
+            &owner,
+            Server::NativeRenderResult(caps::Decision::Selected(offer.select(None).unwrap())),
+        );
+
+        let mut frame = yinz_types::structured_render::FrameBuilder::new(80, 24, 1);
+        frame.set_full_repaint(true);
+        let frame = frame.finish();
+        let mut expected = (frame.len() as u32).to_le_bytes().to_vec();
+        expected.extend_from_slice(&frame);
+        send(&owner, Server::RenderFrame { frame });
+        // Drain queued frames without resuming capture or retrying the failed ACK.
+        send(
+            &owner,
+            Server::RenderFrame {
+                frame: yinz_types::structured_render::FrameBuilder::new(80, 24, 2).finish(),
+            },
+        );
+        // A stale exit cannot settle the failed write on this attachment.
+        send(
+            &[0x11; 16],
+            Server::Exit {
+                exit_reason: ExitReason::Normal,
+            },
+        );
+        match &ending {
+            Ending::Exit(reason) => send(
+                &owner,
+                Server::Exit {
+                    exit_reason: reason.clone(),
+                },
+            ),
+            Ending::Eof => peer.shutdown(std::net::Shutdown::Write).unwrap(),
+            Ending::Silent => {},
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(fs::read(capture).unwrap(), expected);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match ending {
+            Ending::Exit(ExitReason::Error(reason)) => {
+                assert!(!output.status.success());
+                assert!(stderr.contains(&reason), "{stderr}");
+            },
+            Ending::Exit(_) => assert_success(output),
+            Ending::Eof | Ending::Silent => {
+                assert!(!output.status.success());
+                assert!(stderr.contains("send native client message"), "{stderr}");
+                assert!(!stderr.contains("IPC sender is closed"), "{stderr}");
+            },
+        }
+    }
+}
+
+#[test]
 fn render_negotiation_headless_switch_reports_capture_boundary() {
     let fixture = NativeFixture::new();
     let (proxy, listener) = scripted_listener(SESSION);
