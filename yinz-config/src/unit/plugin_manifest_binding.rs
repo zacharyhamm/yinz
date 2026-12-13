@@ -43,8 +43,8 @@ fn sources() -> Vec<Source> {
             return sources;
         }
         if available(
-            fs::read_link(format!("/proc/self/fd/{fd}")).is_ok(),
-            "self procfs",
+            fs::read_link(format!("/proc/thread-self/fd/{fd}")).is_ok(),
+            "calling thread procfs",
         ) {
             sources.push(PRIMARY);
         }
@@ -118,7 +118,7 @@ impl Calls {
                                 libc::FD_CLOEXEC
                             );
                             #[cfg(target_os = "linux")]
-                            if name == c"/proc/self/fd" {
+                            if name == c"/proc/thread-self/fd" {
                                 assert_eq!(source, PRIMARY);
                                 return Ok(());
                             }
@@ -462,14 +462,17 @@ fn ordinary_missing_and_outside() {
         let repo = t.dir.path().join("repo");
         let sibling = t.dir.path().join("repo-other");
         fs::create_dir(&sibling).unwrap();
-        symlink("../branch", repo.join("escape")).unwrap();
+        let escape = repo.join("escape");
+        let branch = t.dir.path().join("branch");
+        symlink("../branch", &escape).unwrap();
         let before = census.inventory();
-        for dir in [sibling, repo.join("escape")] {
+        // Darwin's held attachment belongs to the directory reached via the link.
+        for (dir, target) in [(&sibling, &sibling), (&escape, &branch)] {
             let path = dir.join("plugin.kdl");
             let failure = refused(bind(&path, Mode::Git(&repo)));
             verify_pass(
                 &failure.pass,
-                &Witness::new(&dir),
+                &Witness::new(target),
                 Some(&Witness::new(&repo)),
                 Some(Relation::Outside),
             );
@@ -606,7 +609,9 @@ fn completion_native_failures() {
                         return Ok(());
                     };
                     let matches = match fault {
-                        Lost => matches!(call, Call::OpenAt {name,..} if name != c"/proc/self/fd"),
+                        Lost => {
+                            matches!(call, Call::OpenAt { flags, .. } if flags & libc::O_NOFOLLOW == 0)
+                        },
                         Detached => call == Call::Liveness,
                         Identity => call == Call::Stat,
                         Search => matches!(call, Call::StatAt { .. }) && fd != libc::AT_FDCWD,
@@ -1333,6 +1338,69 @@ fn ordinary_initial_disagreement() {
             witness.directory(role.fresh.as_ref().unwrap());
         }
         census.restored(&baseline, &[]);
+        t.dir.close().unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_proc_thread_table() {
+    fixture("binding::ordinary_proc_thread_table", |census, routes| {
+        if !routes.contains(&PRIMARY) {
+            return;
+        }
+        let t = Layout::new();
+        let repo = Witness::new(&t.dir.path().join("repo"));
+        let tools = Witness::new(&repo.path.join("tools"));
+        let branch = Witness::new(&t.dir.path().join("branch"));
+        let other = Witness::new(&branch.path.join("tools"));
+        let selected = other.path.join("plugin.kdl");
+        let before = census.inventory();
+        // Reserve the next held/fresh parent and pin slots in the leader's
+        // table. Its paths would put either selection under repo.
+        let controls = [&t.tools, &t.tools, &t.repo, &t.repo].map(|f| f.try_clone().unwrap());
+        let slots = controls.each_ref().map(AsRawFd::as_raw_fd);
+        let leader = census.inventory();
+        let census = std::thread::spawn(move || {
+            // SAFETY: detach only this thread's descriptor table.
+            if !available(
+                unsafe { libc::unshare(libc::CLONE_FILES) } == 0,
+                "private fd table",
+            ) {
+                return census;
+            }
+            for (fd, expected) in slots.into_iter().zip([&tools, &tools, &repo, &repo]) {
+                // SAFETY: unshare gave us a separate copy of each owned
+                // control. The original File stays live in the leader.
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                assert_eq!(
+                    fs::read_link(format!("/proc/self/fd/{fd}")).unwrap(),
+                    expected.path
+                );
+            }
+            let baseline = census.inventory();
+            let (probe, calls) = Calls::trace(PRIMARY);
+            let failed = refused(probe.bind(&selected, Mode::Git(&repo.path)));
+            assert_eq!(failed.source, PRIMARY);
+            assert_eq!(calls.lock().unwrap().links, slots);
+            verify_pass(&failed.pass, &other, Some(&repo), Some(Relation::Outside));
+            census.restored(&baseline, &slots);
+            stationary(
+                &census,
+                PRIMARY,
+                &selected,
+                Some(&branch.path),
+                &other,
+                Some(&branch),
+                Some(Relation::Descendant),
+            );
+            census
+        })
+        .join()
+        .unwrap();
+        census.restored(&leader, &[]);
+        drop(controls);
+        census.restored(&before, &slots);
         t.dir.close().unwrap();
     });
 }

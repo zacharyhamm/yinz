@@ -479,7 +479,9 @@ impl Probe {
             .call(
                 libc::AT_FDCWD,
                 Call::OpenAt {
-                    name: c"/proc/self/fd",
+                    // After unshare(CLONE_FILES), /proc/self/fd can name
+                    // unrelated descriptors in the thread group leader.
+                    name: c"/proc/thread-self/fd",
                     flags: FLAGS | libc::O_NOFOLLOW,
                 },
             )?
