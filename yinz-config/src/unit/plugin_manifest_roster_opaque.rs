@@ -1376,8 +1376,18 @@ fn prerequisites(i: usize, s: &Setup, cap: u64, restored: bool) -> Check<()> {
         s.filesystem
     );
     ensure!(
-        s.uid != 0 && s.pid != 0 && s.tid != 0 && s.name_max >= CASES[i].1.len(),
-        "identity or name capacity"
+        s.uid != 0,
+        "effective UID is {}, run as a non-root fixture owner",
+        s.uid
+    );
+    ensure!(s.pid != 0, "process ID {} must be nonzero", s.pid);
+    ensure!(s.tid != 0, "thread ID {} must be nonzero", s.tid);
+    let name = CASES[i].1;
+    ensure!(
+        s.name_max >= name.len(),
+        "NAME_MAX is {} bytes, {name:?} requires {} bytes",
+        s.name_max,
+        name.len()
     );
     let required = layout(i, s);
     let count = required.len() + 2;

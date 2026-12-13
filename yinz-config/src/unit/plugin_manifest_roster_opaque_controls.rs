@@ -269,6 +269,22 @@ pub(super) fn run() {
         });
     }
     reject(&suite, "mixed invocations", |s| s.rows[1].setup.pid += 1);
+    reject(
+        &suite,
+        "effective UID is 0, run as a non-root fixture owner",
+        |s| s.rows[0].setup.uid = 0,
+    );
+    reject(&suite, "process ID 0 must be nonzero", |s| {
+        s.rows[0].setup.pid = 0
+    });
+    reject(&suite, "thread ID 0 must be nonzero", |s| {
+        s.rows[0].setup.tid = 0
+    });
+    reject(
+        &suite,
+        r#"NAME_MAX is 7 bytes, "existing" requires 8 bytes"#,
+        |s| s.rows[1].setup.name_max = 7,
+    );
     reject(&suite, "missing provider", |s| {
         s.rows[0].setup.nodes.remove("provider");
     });
