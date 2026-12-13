@@ -1345,6 +1345,48 @@ fn viewport_dropdown_rejects_a_replacement_drawn_in_another_form() {
 }
 
 #[test]
+fn viewport_restored_clone_cannot_supply_hits_from_another_filter() {
+    use FormEvent::*;
+    let combo = Combo::new(["One", "Two", "Three", "Four"]);
+    let mut form = Form::new().combo("mode", "Mode", combo);
+    form.handle_key(key(BareKey::Enter));
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+    let saved = form.combo_by_id("mode").unwrap().clone();
+    assert_eq!(saved.option_at(2, 2), Some(1));
+    let press = Mouse::LeftClick(2, 2);
+    let release = Mouse::Release(2, 2);
+    assert_eq!(form.handle_mouse_in_viewport(press), FocusMoved);
+
+    // Same options and revision, but the second row now shows Three.
+    form.handle_key(key(BareKey::Char('T')));
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+    assert_eq!(form.combo_by_id("mode").unwrap().option_at(2, 2), Some(2));
+    let mut wheel = form.clone();
+    assert_eq!(
+        wheel.handle_mouse_in_viewport(Mouse::Hover(1, 2)),
+        FocusMoved
+    );
+    *wheel.combo_by_id_mut("mode").unwrap() = saved.clone();
+    assert_eq!(
+        wheel.handle_mouse_in_viewport(Mouse::ScrollDown(1)),
+        Ignored
+    );
+
+    *form.combo_by_id_mut("mode").unwrap() = saved;
+    assert_eq!(form.handle_mouse_in_viewport(release), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(Mouse::Hover(2, 2)), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(press), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(release), Ignored);
+    assert_eq!(form.text("mode"), "");
+    assert!(form.is_editing());
+
+    // Steel's direct handler continues to use the widget's own rectangles.
+    assert_eq!(form.handle_mouse(press), FocusMoved);
+    assert_eq!(form.handle_mouse(release), FieldChanged("mode".into()));
+    assert_eq!(form.text("mode"), "Two");
+}
+
+#[test]
 fn viewport_dropdown_keeps_the_combo_draft_active_on_press() {
     use FormEvent::*;
     let mut form = Form::new().combo("mode", "Mode", Combo::new(["One", "Other"]).with_text("O"));

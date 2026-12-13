@@ -63,6 +63,21 @@ impl PartialEq for OptionsRevision {
     }
 }
 
+/// A widget cloned after a list refresh can have the new options and the
+/// previous draw's row indices. Share the exact hit map with the drawing form.
+#[derive(Debug, Clone)]
+pub(super) struct RenderedOverlay {
+    pub(super) rect: Rect,
+    pub(super) revision: OptionsRevision,
+    rows: Arc<Vec<(usize, Rect)>>,
+}
+
+impl RenderedOverlay {
+    pub(super) fn matches(&self, list: &Dropdown) -> bool {
+        self.revision == list.options_revision && Arc::ptr_eq(&self.rows, &list.last_option_rects)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Dropdown {
     /// Options matching the filter, best first. Only meaningful while open.
@@ -72,7 +87,7 @@ pub(super) struct Dropdown {
     highlighted: Option<usize>,
     max_visible_options: usize,
     /// The option rows currently on screen, as `(option index, rectangle)`.
-    last_option_rects: Vec<(usize, Rect)>,
+    last_option_rects: Arc<Vec<(usize, Rect)>>,
     options_revision: OptionsRevision,
     /// Visible match positions, including wheel movement pending a redraw.
     window: std::ops::Range<usize>,
@@ -85,7 +100,7 @@ impl Default for Dropdown {
             matches: vec![],
             highlighted: None,
             max_visible_options: DEFAULT_MAX_VISIBLE_OPTIONS,
-            last_option_rects: vec![],
+            last_option_rects: Arc::default(),
             options_revision: OptionsRevision::default(),
             window: 0..0,
             keep_window: false,
@@ -98,8 +113,12 @@ impl Dropdown {
         self.options_revision = OptionsRevision::default();
     }
 
-    pub(super) fn options_revision(&self) -> &OptionsRevision {
-        &self.options_revision
+    pub(super) fn rendered_overlay(&self) -> Option<RenderedOverlay> {
+        Some(RenderedOverlay {
+            rect: self.overlay_rect()?,
+            revision: self.options_revision.clone(),
+            rows: self.last_option_rects.clone(),
+        })
     }
 
     pub(super) fn set_max_visible_options(&mut self, rows: usize) {
@@ -182,11 +201,16 @@ impl Dropdown {
         self.window = 0..0;
         self.matches.clear();
         self.highlighted = None;
-        self.last_option_rects.clear();
+        self.clear_rendered();
     }
 
     pub(super) fn clear_rendered(&mut self) {
-        self.last_option_rects.clear();
+        // Reuse storage between draws unless a form or clone still holds the map.
+        if let Some(rows) = Arc::get_mut(&mut self.last_option_rects) {
+            rows.clear();
+        } else {
+            self.last_option_rects = Arc::default();
+        }
     }
 
     /// The area an open dropdown covers, or `None` when it drew no rows.
@@ -262,7 +286,8 @@ impl Dropdown {
         row: Rect,
         max_rows: usize,
     ) {
-        self.last_option_rects.clear();
+        let rects = Arc::make_mut(&mut self.last_option_rects);
+        rects.clear();
         let visible_rows = self.max_visible_options.min(max_rows);
         if !self.keep_window || self.window.len() != visible_rows.min(self.matches.len()) {
             let (start, _, end) = list_window(self.matches.len(), visible_rows, self.highlighted);
@@ -297,8 +322,7 @@ impl Dropdown {
                 text = text.selected();
             }
             buffer.text(text, row.x, y, Some(row.columns), None);
-            self.last_option_rects
-                .push((matched.index, Rect::new(row.x, y, row.columns, 1)));
+            rects.push((matched.index, Rect::new(row.x, y, row.columns, 1)));
         }
     }
 }

@@ -13,7 +13,7 @@
 use super::button::{Button, Rect};
 use super::choice::{Checkbox, RadioGroup};
 use super::combo::{Combo, ComboAction};
-use super::dropdown::{HasDropdown, OptionsRevision};
+use super::dropdown::{HasDropdown, OptionsRevision, RenderedOverlay};
 use super::label::Label;
 use super::select::{Select, SelectAction};
 use super::text_input::{InputAction, TextInput};
@@ -296,8 +296,8 @@ pub struct Form {
     /// Option row sampled by the hover immediately preceding a wheel event.
     wheel_row: Option<usize>,
     last_viewport: Rect,
-    /// Keep the covered area and list identity even if the widget is replaced.
-    last_overlay: Option<(Rect, OptionsRevision)>,
+    /// Keep the covered area and hit map even if the widget is replaced.
+    last_overlay: Option<RenderedOverlay>,
     first_row: usize,
     first_button: usize,
     compact_labels: bool,
@@ -947,6 +947,8 @@ impl Form {
                     && let Some(Focus::Field(i)) = self.focus
                     && let Some(dropdown) = self.fields[i].dropdown_mut()
                     && dropdown.is_open()
+                    && let Some(overlay) = &self.last_overlay
+                    && overlay.matches(dropdown.list_mut())
                     && dropdown.list_mut().scroll(row, lines, down)
                 {
                     FormEvent::FocusMoved
@@ -965,7 +967,7 @@ impl Form {
         let overlay = self
             .last_overlay
             .as_ref()
-            .filter(|(rect, _)| use_viewport && rect.contains(x, y));
+            .filter(|overlay| use_viewport && overlay.rect.contains(x, y));
 
         // The dropdown is drawn on top, so it is hit-tested first: a press that
         // lands on it belongs to it whatever is underneath.
@@ -974,14 +976,13 @@ impl Form {
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
             if let Some(option) = dropdown.option_at(x, y) {
-                let revision = overlay.map(|(_, revision)| revision);
-                if use_viewport && revision != Some(dropdown.list_mut().options_revision()) {
+                if use_viewport && !overlay.is_some_and(|draw| draw.matches(dropdown.list_mut())) {
                     return FormEvent::Ignored;
                 }
                 self.pressed = Some(PressTarget::DropdownOption {
                     field: i,
                     option,
-                    revision: revision.cloned(),
+                    revision: overlay.map(|draw| draw.revision.clone()),
                 });
                 // Refocusing an active Combo ends editing. Keep the caret
                 // until release actually commits a suggestion.
@@ -1119,11 +1120,14 @@ impl Form {
                 let Some(dropdown) = field.dropdown_mut() else {
                     return FormEvent::Ignored;
                 };
-                if dropdown.option_at(x, y) != Some(option)
-                    || revision
-                        .as_ref()
-                        .is_some_and(|pressed| pressed != dropdown.list_mut().options_revision())
+                if let Some(pressed) = revision
+                    && !self.last_overlay.as_ref().is_some_and(|draw| {
+                        draw.revision == pressed && draw.matches(dropdown.list_mut())
+                    })
                 {
+                    return FormEvent::Ignored;
+                }
+                if dropdown.option_at(x, y) != Some(option) {
                     return FormEvent::Ignored;
                 }
                 dropdown.commit_option(option);
@@ -1228,11 +1232,11 @@ impl Form {
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
             if use_viewport {
-                if let Some((rect, revision)) = &self.last_overlay
-                    && rect.contains(x, y)
-                    && revision == dropdown.list_mut().options_revision()
+                if let Some(overlay) = &self.last_overlay
+                    && overlay.rect.contains(x, y)
+                    && overlay.matches(dropdown.list_mut())
                 {
-                    let row = y - rect.y;
+                    let row = y - overlay.rect.y;
                     changed |= dropdown.list_mut().hover_row(row);
                     self.wheel_row = buttonless.then_some(row);
                 }
@@ -1553,9 +1557,8 @@ impl Form {
                     })
                     .unwrap_or(0);
                 dropdown.render_overlay(&mut buffer, max_rows);
-                if let Some(rect) = dropdown.overlay_rect() {
-                    self.last_overlay =
-                        Some((rect, dropdown.list_mut().options_revision().clone()));
+                if let Some(overlay) = dropdown.list_mut().rendered_overlay() {
+                    self.last_overlay = Some(overlay);
                 }
             }
         }

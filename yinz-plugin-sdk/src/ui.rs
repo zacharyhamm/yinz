@@ -110,8 +110,10 @@ fn has_open_dropdown(form: &Form) -> bool {
 /// each vertical wheel event to scroll an open Select or Combo under the
 /// pointer without committing a value. Each event moves at most one page.
 /// Redraw after refreshing a list or replacing its widget. A click on the
-/// old list cannot commit a value from the new list. Pressing a suggestion
-/// keeps an active Combo in edit mode until release commits the choice.
+/// old list cannot commit a value from the new list. Restoring a clone
+/// with rows from a different draw also disables option clicks until redraw.
+/// Pressing a suggestion keeps an active Combo in edit mode until release
+/// commits the choice.
 /// A pressed checkbox, radio option, Select row or Combo arrow keeps its
 /// row until release, focus loss or resize.
 /// Combo clicks use the visible arrow and text window. Moving an editor's

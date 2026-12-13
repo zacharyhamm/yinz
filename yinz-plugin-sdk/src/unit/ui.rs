@@ -246,6 +246,7 @@ fn sdk_markdown_styled_unicode_lines() {
 // belongs to the current render, even if another attachment edited it.
 struct Editor {
     form: Form,
+    saved_mode: Option<Field>,
     origin: (usize, usize),
     action: FormEvent,
     hovered: bool,
@@ -268,8 +269,22 @@ impl Plugin for Editor {
     }
 
     fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
+        if let Event::CustomMessage(name, _) = &event
+            && name == "restore-mode"
+        {
+            let saved = self.saved_mode.take().unwrap();
+            if let Some(select) = saved.select() {
+                *self.form.select_by_id_mut("mode").unwrap() = select.clone();
+            } else {
+                *self.form.combo_by_id_mut("mode").unwrap() = saved.combo().unwrap().clone();
+            }
+            return true;
+        }
         if let Event::CustomMessage(name, payload) = &event
-            && matches!(name.as_str(), "refresh-mode" | "replace-mode")
+            && matches!(
+                name.as_str(),
+                "refresh-mode" | "replace-mode" | "refresh-and-save"
+            )
         {
             let options: Vec<_> = payload.lines().map(String::from).collect();
             if let Some(select) = self.form.select_by_id_mut("mode") {
@@ -287,6 +302,9 @@ impl Plugin for Editor {
                 } else {
                     combo.set_suggestions(options);
                 }
+            }
+            if name == "refresh-and-save" {
+                self.saved_mode = self.form.field_by_id("mode").cloned();
             }
             return true;
         }
@@ -321,6 +339,7 @@ impl Plugin for Editor {
 fn editor(form: Form, origin: (usize, usize)) -> Harness<Editor> {
     let plugin = Editor {
         form,
+        saved_mode: None,
         origin,
         action: FormEvent::Ignored,
         hovered: false,
@@ -793,6 +812,75 @@ fn sdk_ui_input_dropdown_refresh_rejects_stale_clicks() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn sdk_ui_input_dropdown_refresh_restoring_a_pre_draw_clone_rejects_stale_hits() {
+    use FormEvent::*;
+    for combo in [false, true] {
+        let (form, _, _, _) = mode_dropdown(combo, ["One", "Two"]);
+        let mut test = editor(form, (0, 0));
+        update(&mut test, key(BareKey::Enter), FocusMoved);
+        let typed = if combo {
+            FieldChanged("mode".into())
+        } else {
+            FocusMoved
+        };
+        update(&mut test, key(BareKey::Char('T')), typed);
+
+        let draw = |test: &mut Harness<Editor>| {
+            let prompt = if combo {
+                Text::new("Mode: T ▾").color_range(0, 6..)
+            } else {
+                Text::new("Mode: T")
+            };
+            let mut row = Text::new(format!("{:<40}", "Two")).color_indices(3, vec![0]);
+            if !combo {
+                row = row.selected();
+            }
+            let expected = serialize_text_with_coordinates(
+                &prompt.color_range(2, 0..6).selected(),
+                0,
+                0,
+                Some(40),
+                None,
+            ) + &serialize_text_with_coordinates(&row, 0, 1, Some(40), None);
+            frame(test, actor(1), (4, 40), Some((7, 0)), &expected);
+        };
+        draw(&mut test);
+        // Two moves from index 1 to 2 without changing a single displayed byte.
+        let refresh = Event::CustomMessage("refresh-and-save".into(), "One\nBlue\nTwo".into());
+        check_turn(
+            &test.update(actor(1), refresh).unwrap(),
+            Value::Unit,
+            true,
+            "",
+        );
+        draw(&mut test);
+        let restore = Event::CustomMessage("restore-mode".into(), String::new());
+        check_turn(
+            &test.update(actor(1), restore).unwrap(),
+            Value::Unit,
+            true,
+            "",
+        );
+        let press = Event::Mouse(Mouse::LeftClick(1, 2));
+        let release = Event::Mouse(Mouse::Release(1, 2));
+        update(&mut test, press.clone(), Ignored);
+        update(&mut test, release.clone(), Ignored);
+        assert_eq!(
+            test.plugin().form.text("mode"),
+            if combo { "T" } else { "One" }
+        );
+        assert_eq!(test.plugin().form.is_editing(), combo);
+        draw(&mut test);
+        update(&mut test, press, FocusMoved);
+        draw(&mut test);
+        update(&mut test, release.clone(), FieldChanged("mode".into()));
+        assert_eq!(test.plugin().form.text("mode"), "Two");
+        update(&mut test, release, Ignored);
+        test.verify().unwrap();
     }
 }
 
