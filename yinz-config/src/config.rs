@@ -1495,7 +1495,13 @@ impl Config {
         mode: ConfigRead,
         layout_dir: Option<&Path>,
     ) -> Result<(Config, LayoutSelections), ConfigError> {
-        match Config::parse_config_layer(&kdl_config, default_config, mode, layout_dir) {
+        match Config::parse_config_layer(
+            &kdl_config,
+            default_config,
+            mode,
+            layout_dir,
+            crate::kdl::OverlayResolution::Immediate,
+        ) {
             Ok(layer) => Ok(layer),
             Err(ConfigError::KdlDeserializationError(kdl_error)) => {
                 let error_message = match kdl_error.kind {
@@ -2146,9 +2152,9 @@ impl ConfigWatchDirs {
         Ok(current)
     }
 
-    /// Replay explicit settings against their resolved winners, independently
-    /// of any client overrides included in a runtime save candidate.
-    pub fn apply_saved_fragment(
+    /// Replay an already validated save against a disk or client base. The
+    /// caller must resolve overlay declarations after restoring winning aliases.
+    pub fn replay_saved_settings(
         &self,
         main: Option<&Path>,
         resolved: &Config,
@@ -2156,13 +2162,14 @@ impl ConfigWatchDirs {
     ) -> Result<Config, ConfigError> {
         let layers = self.layers();
         let layout_dir = home::get_layout_dir(layers.clone());
-        Config::from_kdl_with(
+        let (settings, _) = Config::parse_config_layer(
             fragment,
             Some(resolved.clone()),
             ConfigRead::Checked,
             layout_dir.as_deref(),
-        )?
-        .resolve_repositories_in(main, self.repository_dir(layers.as_deref()))
+            crate::kdl::OverlayResolution::AfterReplay,
+        )?;
+        settings.resolve_repositories_in(main, self.repository_dir(layers.as_deref()))
     }
 
     pub async fn watch_seeded<F, Fut>(

@@ -1288,6 +1288,36 @@ fn plugin_runners_parse_roundtrip() {
 }
 
 #[test]
+fn plugin_runners_replay_defers_only_overlay_resolution() {
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: None,
+        search: ConfigSearch::empty(),
+    };
+    let base = Config::from_kdl(
+        r#"plugins { custom location="file:/a.scm"; companion location="file:/c.scm"; }
+overlay_tab_plugins { custom; }"#,
+        None,
+    )
+    .unwrap();
+    let fragment = r#"plugin_runners { demo "B"; }
+plugins { custom location="file:/c.scm"; }
+mouse_mode false"#;
+    let explicit = format!("{fragment}\noverlay_tab_plugins {{ custom; companion; }}");
+    assert!(Config::from_kdl(&explicit, Some(base.clone())).is_err());
+    let mut replay = dirs.replay_saved_settings(None, &base, &explicit).unwrap();
+    assert_eq!(replay.options.mouse_mode, Some(false));
+    assert!(replay.resolved_overlay_tab_plugins().is_err());
+    replay.plugins = base.plugins.clone();
+    assert_eq!(replay.resolved_overlay_tab_plugins().unwrap().len(), 2);
+
+    let empty = format!("{fragment}\noverlay_tab_plugins {{}}");
+    let replay = dirs.replay_saved_settings(None, &base, &empty).unwrap();
+    assert_eq!(replay.overlay_tab_plugins, Some(vec![]));
+    let malformed = format!("{fragment}\noverlay_tab_plugins {{ custom label=1; }}");
+    assert!(dirs.replay_saved_settings(None, &base, &malformed).is_err());
+}
+
+#[test]
 fn plugin_runners_invalid_layer() {
     for bad in [
         r#"steel "x""#,

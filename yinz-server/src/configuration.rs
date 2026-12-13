@@ -928,25 +928,11 @@ impl DiskSource {
 
     fn replay(&self, fragment: &str, resolved: &Config) -> Option<Config> {
         self.dirs
-            .apply_saved_fragment(self.main.as_deref(), resolved, fragment)
+            .replay_saved_settings(self.main.as_deref(), resolved, fragment)
             .map_err(|e| anyhow!("{}", e.diagnostic_message()))
             .context("checking mixed save against resolved settings")
             .to_log()
             .ok()
-    }
-
-    // Inherited tabs depend on the final aliases. A losing alias can make
-    // them invalid during replay and hide unrelated explicit settings, even
-    // settings that repeat the disk value. Keep an explicit tab replacement
-    // (including an empty list) and check the combination after reconciliation.
-    fn replay_mixed(&self, fragment: &str, base: &Config) -> Option<Config> {
-        let mut base = base.clone();
-        let inherited = base.overlay_tab_plugins.take();
-        let mut applied = self.replay(fragment, &base)?;
-        if applied.overlay_tab_plugins.is_none() {
-            applied.overlay_tab_plugins = inherited;
-        }
-        Some(applied)
     }
 
     fn mixed_scope(&self, fragment: &str, save: &mut PendingSave, resolved: &Config) -> SaveScope {
@@ -962,7 +948,7 @@ impl DiskSource {
         if same(old, resolved) {
             // Only runners changed on disk. Replaying on the resolved view
             // isolates settings shadowed by a later layer from live overrides.
-            let Some(replayed) = self.replay_mixed(fragment, resolved) else {
+            let Some(replayed) = self.replay(fragment, resolved) else {
                 // Keep the existing resolved fallback if a dependency vanished
                 // after validation and we cannot compare the fragment.
                 save.source = resolved.clone();
@@ -978,7 +964,7 @@ impl DiskSource {
             reconcile_shadowed_settings(&mut save.source, &replayed, resolved);
             for (id, live) in &mut save.staged.runtime_config {
                 if *id != save.client
-                    && let Some(applied) = self.replay_mixed(fragment, live)
+                    && let Some(applied) = self.replay(fragment, live)
                 {
                     *live = applied;
                 }
@@ -1132,24 +1118,25 @@ fn reconcile_client_overlays(
     for live in clients.values_mut() {
         live.plugins.merge(shared.clone());
     }
-    if clients
-        .values()
-        .all(|c| c.resolved_overlay_tab_plugins().is_ok())
-    {
-        return;
-    }
-
-    // A client can need the disk tabs while the writer's own tabs are
-    // valid. Test the fallback with the same aliases base_client_configuration
-    // will reapply. If those conflict, restore the dependencies at their
-    // shared source and recheck everyone, including the writer.
+    // Disk declarations can work with a client's private aliases even when
+    // the corresponding disk aliases would collide with a shared plugin.
+    // Keep the original declarations until we know the final shared aliases.
     let mut fallback = Config {
-        plugins: disk.plugins.clone(),
         overlay_tab_plugins: disk.overlay_tab_plugins.clone(),
         ..Default::default()
     };
+    let needs_alias_repair = clients.values().any(|live| {
+        if live.resolved_overlay_tab_plugins().is_ok() {
+            return false;
+        }
+        fallback.plugins.clone_from(&live.plugins);
+        fallback.resolved_overlay_tab_plugins().is_err()
+    });
+    // If even restoring private dependencies cannot help, correct the
+    // shared source that base_client_configuration reapplies to everyone.
+    fallback.plugins.clone_from(&disk.plugins);
     fallback.plugins.merge(shared);
-    if fallback.resolved_overlay_tab_plugins().is_err() {
+    if needs_alias_repair && fallback.resolved_overlay_tab_plugins().is_err() {
         restore_overlay_aliases(candidate, disk);
         reconcile_overlay(candidate, disk);
         let shared = BackgroundPluginConfiguration::from_config(candidate).aliases;

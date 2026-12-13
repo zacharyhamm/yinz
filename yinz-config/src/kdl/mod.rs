@@ -1121,6 +1121,11 @@ fn terminal_settings(document: &KdlDocument) -> Result<Option<TerminalConfig>, C
         .transpose()
 }
 
+pub(crate) enum OverlayResolution {
+    Immediate,
+    AfterReplay,
+}
+
 impl Config {
     /// Read the terminal settings explicitly present in a fragment, before merging.
     pub fn terminal_settings_from_kdl(
@@ -1161,8 +1166,14 @@ impl Config {
         mode: ConfigRead,
         layout_dir: Option<&Path>,
     ) -> Result<Config, ConfigError> {
-        Self::parse_config_layer(kdl_config, base_config, mode, layout_dir)
-            .map(|(config, _)| config)
+        Self::parse_config_layer(
+            kdl_config,
+            base_config,
+            mode,
+            layout_dir,
+            OverlayResolution::Immediate,
+        )
+        .map(|(config, _)| config)
     }
 
     /// Track explicit layout selections, including a selection that repeats an inherited value.
@@ -1171,6 +1182,7 @@ impl Config {
         base_config: Option<Config>,
         mode: ConfigRead,
         layout_dir: Option<&Path>,
+        overlays: OverlayResolution,
     ) -> Result<(Config, LayoutSelections), ConfigError> {
         let mut config = base_config.unwrap_or_default();
         let kdl_config: KdlDocument = kdl_config.parse()?;
@@ -1253,6 +1265,12 @@ impl Config {
             let config_env = environment_variables_from_kdl(env_config)?;
             config.env = config.env.merge(config_env);
         }
+        // During replay even explicit declarations can refer to aliases that
+        // will lose to a later layer. Keep them out of intermediate validation.
+        let deferred_tabs = match overlays {
+            OverlayResolution::Immediate => None,
+            OverlayResolution::AfterReplay => config.overlay_tab_plugins.take(),
+        };
         if let Some(edits) = single_top_level_block(&kdl_config, crate::editor::EDITS_BLOCK)? {
             let patches = crate::editor::patches_from_kdl(edits)?;
             // A reset restores the value from before the edits block, including any setting
@@ -1276,6 +1294,9 @@ impl Config {
                 .unwrap_or_else(|| kdl_config.span());
             ConfigError::new_kdl_error(error, span.offset(), span.len())
         })?;
+        if config.overlay_tab_plugins.is_none() {
+            config.overlay_tab_plugins = deferred_tabs;
+        }
         Ok((config, layout))
     }
     /// The whole configuration as KDL text. `Err` when a keybinding or context menu item holds
