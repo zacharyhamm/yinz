@@ -1,7 +1,8 @@
 //! Session configuration, live reconfiguration and persistence.
 use super::*;
 use yinz_config::config::{
-    ConfigWatchDirs, DiskConfigObservation, ManagedConfigRevision, PluginRunners, WriteFailureKind,
+    ConfigWatchDirs, DiskConfigObservation, ManagedConfigRevision, PluginRunner, PluginRunners,
+    WriteFailureKind,
 };
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
@@ -296,10 +297,10 @@ impl BackgroundPluginConfiguration {
 }
 
 /// A later runtime edit supersedes only the live part of an unconfirmed save.
-#[derive(Debug, Clone, Copy)]
-enum PendingRunnerSave {
-    Live,
-    Superseded,
+#[derive(Debug, Clone)]
+struct PendingRunnerSave {
+    written: PluginRunner,
+    superseded: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -380,9 +381,15 @@ impl SessionConfiguration {
             .map(|view| &view.plugin_runners)
             .or(self.runner_only_baseline.as_ref());
         let independently_changed = baseline.is_none_or(|old| {
-            old.keys()
-                .chain(disk.keys())
-                .any(|name| !saved.contains_key(name) && old.get(name) != disk.get(name))
+            old.keys().chain(disk.keys()).any(|name| {
+                let observed = disk.get(name);
+                // After a runtime edit, only the last confirmed winner and the
+                // provisional write are echoes. A third value or removal is new.
+                old.get(name) != observed
+                    && saved.get(name).is_none_or(|pending| {
+                        pending.superseded && observed != Some(&pending.written)
+                    })
+            })
         });
         if independently_changed {
             live.clone_from(disk);
@@ -390,7 +397,7 @@ impl SessionConfiguration {
             // A later layer can shadow a save, leaving the disk value unchanged.
             // Reconcile just those names so unrelated runtime overrides survive.
             for (name, pending) in saved {
-                if matches!(pending, PendingRunnerSave::Superseded) {
+                if pending.superseded {
                     continue;
                 }
                 if let Some(value) = disk.get(&name) {
@@ -670,7 +677,7 @@ impl SessionConfiguration {
             Config::runner_fragment(&stringified_config).map_err(|e| anyhow!("{e}"))?;
         for name in definitions.keys() {
             if let Some(pending) = self.pending_runner_saves.get_mut(name) {
-                *pending = PendingRunnerSave::Superseded;
+                pending.superseded = true;
             }
         }
         self.install_runners(new_config.plugin_runners.clone());
@@ -1668,9 +1675,13 @@ fn update_new_saved_config(
     // are reconciled against the independently composed last good observation.
     let mut saved = previous.clone();
     for (name, definition) in definitions {
-        state
-            .pending_runner_saves
-            .insert(name.clone(), PendingRunnerSave::Live);
+        state.pending_runner_saves.insert(
+            name.clone(),
+            PendingRunnerSave {
+                written: definition.clone(),
+                superseded: false,
+            },
+        );
         saved.insert(name, definition);
     }
     if let Some(view) = observed {

@@ -1599,12 +1599,28 @@ mod rebind_saves {
     #[test]
     fn plugin_runners_save_unobserved_winner() {
         use PluginInstruction::*;
+        enum Winner {
+            Original,
+            Written,
+            Replaced,
+            Removed,
+        }
         let axes = "terminal { initial_columns 101; }";
-        for (restored, superseded) in [("", false), (axes, false), ("", true), (axes, true)] {
+        let sibling_only = r#"plugin_runners { sibling "S"; }"#;
+        for (restored, superseded, winner) in [
+            ("", false, Winner::Original),
+            (axes, false, Winner::Original),
+            ("", true, Winner::Original),
+            (axes, true, Winner::Original),
+            ("", true, Winner::Written),
+            ("", true, Winner::Replaced),
+            ("", true, Winner::Removed),
+        ] {
             let f = Fixture::new(&[CLIENT]);
             let overlay = f.dir.path().join("config.d");
             std::fs::create_dir_all(&overlay).unwrap();
-            std::fs::write(overlay.join("zz.kdl"), A).unwrap();
+            let higher = overlay.join("zz.kdl");
+            std::fs::write(&higher, A).unwrap();
             let seed = f.seed("");
             f.apply(
                 CLIENT,
@@ -1633,32 +1649,58 @@ mod rebind_saves {
                 );
                 f.silent();
             }
+            // Keep the disk sibling fixed so only demo can trigger a new table.
+            let demo = match winner {
+                Winner::Original => Some("A"),
+                Winner::Written => {
+                    std::fs::write(higher, sibling_only).unwrap();
+                    Some("B")
+                },
+                Winner::Replaced => {
+                    std::fs::write(higher, r#"plugin_runners { demo "C"; sibling "S"; }"#).unwrap();
+                    Some("C")
+                },
+                Winner::Removed => {
+                    std::fs::write(higher, sibling_only).unwrap();
+                    std::fs::remove_file(f.managed()).unwrap();
+                    None
+                },
+            };
             std::fs::write(&main, restored).unwrap();
             let expected = f.dirs().observe(Some(&main)).unwrap().resolved;
-            if restored.is_empty() {
+            if restored.is_empty() && matches!(winner, Winner::Original) {
                 assert_eq!(expected, seed.resolved);
             }
+            let saved = &expected.plugin_runners;
+            assert_eq!(saved["sibling"].program, "S");
+            assert_eq!(saved.get("demo").map(|r| r.program.as_str()), demo);
             let recovered = f.observe_change(seed.clone(), |c| *c == expected);
             assert_eq!(recovered.requires_live_reload, restored.is_empty());
             f.with(|s| s.publish_disk_config(recovered.clone()));
             let live = f.client_config(CLIENT).plugin_runners;
-            assert_eq!(live["demo"].program, if superseded { "R" } else { "A" });
-            assert_eq!(live["sibling"].program, "runtime");
+            let independent = matches!(winner, Winner::Replaced | Winner::Removed);
+            if independent {
+                assert_eq!(&live, saved);
+            } else {
+                assert_eq!(live["demo"].program, if superseded { "R" } else { "A" });
+                assert_eq!(live["sibling"].program, "runtime");
+            }
             let mut messages = f.messages().into_iter();
-            if !superseded {
+            if !superseded || independent {
                 assert!(
                     matches!(messages.next(), Some(ReplacePluginRunners(table)) if table == live)
                 );
             }
-            assert!(matches!(
-                messages.as_slice(),
-                [ConfigWritten(ClientId::NONE)]
-            ));
+            if matches!(winner, Winner::Written) {
+                assert!(messages.as_slice().is_empty());
+            } else {
+                assert!(matches!(
+                    messages.as_slice(),
+                    [ConfigWritten(ClientId::NONE)]
+                ));
+            }
             f.with(|s| {
-                assert_eq!(
-                    s.session_configuration.saved_config.plugin_runners,
-                    seed.resolved.plugin_runners
-                );
+                assert_eq!(&s.session_configuration.saved_config.plugin_runners, saved);
                 assert_eq!(s.session_configuration.enqueued_runners, live);
                 s.publish_disk_config(recovered);
             });
