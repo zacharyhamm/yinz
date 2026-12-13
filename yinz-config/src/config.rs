@@ -81,8 +81,8 @@ impl Config {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayTabFallback {
     pub(crate) declarations: Vec<PaneTabDescriptor>,
-    pub(crate) conflict: Vec<PaneTabDescriptor>,
-    pub(crate) resolved: Vec<PaneTabDescriptor>,
+    pub(crate) conflict_locations: Vec<String>,
+    pub(crate) shadowed: BTreeMap<usize, PaneTabDescriptor>,
 }
 
 /// Main configuration.

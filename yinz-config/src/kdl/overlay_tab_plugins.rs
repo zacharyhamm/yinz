@@ -92,11 +92,21 @@ impl Config {
         aliases.merge(shared.clone());
         let conflict = self.overlay_targets(&aliases);
         if self.validate_overlay_targets(conflict.clone()).is_err() {
-            let resolved = self.resolved_overlay_tab_plugins()?;
+            // Duplicate detection depends on location, not cwd or configuration.
+            // Keep only the displaced targets so other aliases retain live settings.
+            let shadowed = self
+                .resolved_overlay_tab_plugins()?
+                .into_iter()
+                .enumerate()
+                .filter(|(index, target)| {
+                    shared.aliases.contains_key(&tabs[*index].location)
+                        && target.location != conflict[*index].location
+                })
+                .collect();
             self.overlay_tab_fallback = Some(Box::new(OverlayTabFallback {
                 declarations: tabs.clone(),
-                conflict,
-                resolved,
+                conflict_locations: conflict.into_iter().map(|tab| tab.location).collect(),
+                shadowed,
             }));
         }
         Ok(())
@@ -105,13 +115,16 @@ impl Config {
     fn attachment_fallback(&self, targets: &[PaneTabDescriptor]) -> Option<&OverlayTabFallback> {
         self.overlay_tab_fallback.as_deref().filter(|fallback| {
             self.overlay_tab_plugins.as_ref() == Some(&fallback.declarations)
-                && targets == fallback.conflict
+                && targets
+                    .iter()
+                    .map(|tab| &tab.location)
+                    .eq(&fallback.conflict_locations)
         })
     }
 
     /// Once the attachment has accepted different targets, returning to the
     /// former collision is a new invalid edit, not an attachment fallback.
-    pub(super) fn discard_obsolete_attachment_tabs(&mut self) {
+    pub fn discard_obsolete_attachment_tabs(&mut self) {
         if self.overlay_tab_fallback.is_some()
             && self
                 .attachment_fallback(&self.overlay_targets(&self.plugins))
@@ -126,7 +139,9 @@ impl Config {
         if let Some(fallback) = self.attachment_fallback(&targets) {
             // A resolved URL can itself be an alias name. Validate the targets
             // directly, without looking them up in the alias table again.
-            targets.clone_from(&fallback.resolved);
+            for (&index, target) in &fallback.shadowed {
+                targets[index].clone_from(target);
+            }
         }
         self.validate_overlay_targets(targets)
     }
@@ -142,11 +157,8 @@ impl Config {
         };
         let mut snapshot = self.clone();
         let mut tabs = fallback.declarations.clone();
-        for (index, tab) in tabs.iter_mut().enumerate() {
-            let target = &fallback.resolved[index];
-            if target == &fallback.conflict[index] {
-                continue;
-            }
+        for (&index, target) in &fallback.shadowed {
+            let tab = &mut tabs[index];
             if !snapshot.plugins.aliases.contains_key(&target.location)
                 && target.configuration.is_empty()
                 && target.initial_cwd.is_none()

@@ -706,6 +706,38 @@ impl SessionConfiguration {
         }
         config
     }
+
+    /// A targeted edit can change background aliases for clients whose own
+    /// fragments were never parsed. Check the bases used by the next edit as
+    /// well as the views with editor overrides before installing the stage.
+    fn validate_shared_tabs(&mut self, previous: &Self) -> Result<()> {
+        if self.background_plugins.as_ref().map(|bg| &bg.aliases)
+            == previous.background_plugins.as_ref().map(|bg| &bg.aliases)
+        {
+            return Ok(());
+        }
+        let clients: Vec<_> = self.runtime_config.keys().copied().collect();
+        for id in clients {
+            let mut base = self.base_client_configuration(&id);
+            base.resolved_overlay_tab_plugins()
+                .map_err(|error| anyhow!("{error}"))
+                .with_context(|| format!("checking overlay tabs for client {id}"))?;
+            base.discard_obsolete_attachment_tabs();
+            if let Some(live) = self.runtime_config.get_mut(&id) {
+                live.overlay_tab_fallback
+                    .clone_from(&base.overlay_tab_fallback);
+            }
+            let effective = if self.editor_overrides.is_empty() {
+                base
+            } else {
+                yinz_config::editor::apply(&base, &self.editor_overrides)
+                    .map_err(|error| anyhow!("{error}"))
+                    .with_context(|| format!("checking overlay overrides for client {id}"))?
+            };
+            self.editor_effective.insert(id, effective);
+        }
+        Ok(())
+    }
     pub fn reconfigure_runtime_config(
         &mut self,
         client_id: &ClientId,
@@ -1484,6 +1516,7 @@ fn reconfigure_target(
             };
             Ok::<_, anyhow::Error>(Some((save, session.disk_source(), writer)))
         } else {
+            staged.validate_shared_tabs(&session.session_configuration)?;
             validate_unsaved_native_settings(
                 &current,
                 &staged.get_client_configuration(&target.client_id),
@@ -2054,9 +2087,17 @@ fn update_new_saved_config(
     } = save;
     let (started, observed) = match written {
         Ok(view) => view,
-        Err((path, cause, kind)) => {
-            let fallback =
+        Err((path, mut cause, kind)) => {
+            // A successful save reconciles or replaces the other clients' settings.
+            // An I/O fallback installs just the targeted edit, like an unsaved request.
+            let mut fallback =
                 (apply_on_failure && kind != WriteFailureKind::Validation).then_some(staged);
+            if let Some(candidate) = &mut fallback
+                && let Err(error) = candidate.validate_shared_tabs(&session.session_configuration)
+            {
+                cause = format!("{cause}. {error:#}");
+                fallback = None;
+            }
             let outcome = if fallback.is_some() {
                 "Changes applied to the session but not saved."
             } else {

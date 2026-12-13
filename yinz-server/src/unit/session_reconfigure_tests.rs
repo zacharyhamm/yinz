@@ -2274,6 +2274,16 @@ plugins {{ custom location="file:/c.scm"; }}"#
     }
 
     #[test]
+    fn plugin_runners_attachment_shared_alias_settings() {
+        for all in [true, false] {
+            check_shadowed_client_tabs(
+                ShadowedTabs::NextAttachment(Attachment::SharedSettings),
+                all,
+            );
+        }
+    }
+
+    #[test]
     fn plugin_runners_shadowed_save_explicit_mouse_survives_alias_replay() {
         for all in [true, false] {
             check_shadowed_client_tabs(ShadowedTabs::Inherited, all);
@@ -2286,6 +2296,7 @@ plugins {{ custom location="file:/c.scm"; }}"#
         RunnerOnly,
         UrlAlias,
         ChangeAliases,
+        SharedSettings,
     }
 
     enum ShadowedTabs {
@@ -2557,6 +2568,10 @@ plugins {{ custom location="file:/c.scm"; }}
             check("B");
             f.drain();
         }
+        if matches!(case, NextAttachment(Attachment::SharedSettings)) {
+            check_shared_alias_settings(&f, writer, other, third, &written);
+            return;
+        }
         if matches!(case, NextAttachment(Attachment::ChangeAliases)) {
             // A different collision must still be refused, with no partial publication.
             let invalid = r#"plugin_runners { demo "C"; }
@@ -2648,6 +2663,135 @@ plugins { extra location="file:/e.scm"; companion location="file:/e.scm"; }"#;
         assert!(matches!(f.messages().as_slice(),
             [PluginInstruction::ReplacePluginRunners(table)] if table["demo"].program == "D"
         ));
+        f.silent();
+    }
+
+    fn check_shared_alias_settings(
+        f: &Fixture,
+        writer: ClientId,
+        other: ClientId,
+        third: ClientId,
+        written: &Config,
+    ) {
+        // Only the writer edits the shared alias. Its new cwd belongs to e,
+        // not to the third client's validated fallback d.
+        let edit = r#"plugins { extra location="file:/e.scm" { cwd "/work"; }; }"#;
+        let expected_writer = Config::from_kdl(edit, Some(f.client_config(writer))).unwrap();
+        let expected_other = Config::from_kdl(edit, Some(f.client_config(other))).unwrap();
+        f.apply(writer, edit, false, false).unwrap();
+        let check_tabs = |program: &str| {
+            for (id, expected) in [
+                (writer, &expected_writer),
+                (other, &expected_other),
+                (third, written),
+            ] {
+                let live = f.client_config(id);
+                assert_eq!(live.plugin_runners["demo"].program, program);
+                assert_eq!(live.overlay_tab_plugins, expected.overlay_tab_plugins);
+                assert_eq!(
+                    live.plugins.aliases["extra"],
+                    expected_writer.plugins.aliases["extra"]
+                );
+                assert_eq!(
+                    live.resolved_overlay_tab_plugins().unwrap(),
+                    expected.resolved_overlay_tab_plugins().unwrap()
+                );
+            }
+            assert_eq!(
+                f.client_config(other).options.theme.as_deref(),
+                Some("dayfox")
+            );
+            f.with(|s| assert_eq!(&s.session_configuration.saved_config, written));
+        };
+        check_tabs("B");
+        f.drain();
+        // Pointing at the other client's private companion is a new collision.
+        // The writer alone would accept it. Reject the entire staged edit.
+        let invalid = r#"plugin_runners { demo "C"; }
+plugins { extra location="file:/f.scm"; }"#;
+        let error = f.apply(writer, invalid, false, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Duplicate resolved plugin"),
+            "{error:#}"
+        );
+        check_tabs("B");
+        f.silent();
+        // A failed save must not install that same invalid runtime fallback.
+        let error = reconfigure_target(
+            ConfigurationTarget {
+                client_id: writer,
+                save_only: false,
+            },
+            invalid.into(),
+            Some(|_: &str| {
+                Ok(Err((
+                    Some(f.managed()),
+                    "write failed".into(),
+                    WriteFailureKind::OutputIo,
+                )))
+            }),
+            &f.session,
+        )
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("Changes refused")
+                && reason.contains("write failed")
+                && reason.contains("Duplicate resolved plugin"),
+            "{reason}"
+        );
+        assert!(matches!(
+            f.messages().as_slice(),
+            [PluginInstruction::FailedToWriteConfigToDisk { .. }]
+        ));
+        check_tabs("B");
+        f.silent();
+
+        f.apply(writer, r#"plugin_runners { demo "D"; }"#, false, true)
+            .unwrap();
+        check_tabs("D");
+        assert!(matches!(f.messages().as_slice(),
+            [PluginInstruction::ReplacePluginRunners(table)] if table["demo"].program == "D"
+        ));
+        f.silent();
+        // A companion edit keeps its new settings even while extra is shadowed.
+        let companion = r#"plugins { companion location="file:/e.scm" { setting "new"; }; }"#;
+        f.apply(third, companion, false, false).unwrap();
+        let live = f.client_config(third);
+        let expected = Config::from_kdl(companion, Some(written.clone()))
+            .unwrap()
+            .resolved_overlay_tab_plugins()
+            .unwrap();
+        assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), expected);
+        let snapshot = Config::from_kdl(&live.to_string(false).unwrap(), None).unwrap();
+        assert_eq!(snapshot.resolved_overlay_tab_plugins().unwrap(), expected);
+        f.drain();
+
+        // Once a targeted edit removes the collision, the old fallback is spent.
+        f.apply(
+            writer,
+            r#"plugins { extra location="file:/g.scm"; }"#,
+            false,
+            false,
+        )
+        .unwrap();
+        let tabs = f
+            .client_config(third)
+            .resolved_overlay_tab_plugins()
+            .unwrap();
+        assert_eq!(tabs[0].location, "file:///g.scm");
+        f.drain();
+        let error = f.apply(writer, edit, false, false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Duplicate resolved plugin"),
+            "{error:#}"
+        );
+        assert_eq!(
+            f.client_config(third)
+                .resolved_overlay_tab_plugins()
+                .unwrap(),
+            tabs
+        );
         f.silent();
     }
 
