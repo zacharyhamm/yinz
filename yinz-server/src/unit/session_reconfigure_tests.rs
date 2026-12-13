@@ -2216,6 +2216,31 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         }
     }
 
+    fn mixed_save_screen(f: &Fixture, aliases: &PluginAliases) -> ScreenConfig {
+        let ScreenInstruction::Reconfigure {
+            client_id, config, ..
+        } = f.screen.try_recv().unwrap().0
+        else {
+            panic!("expected the writer's screen reconfigure");
+        };
+        assert_eq!(client_id, CLIENT);
+        assert!(f.screen.is_empty());
+        assert!(config.plugin_aliases.aliases.contains_key("unrelated"));
+        assert_eq!(&config.plugin_aliases, aliases);
+        assert!(matches!(f.messages().as_slice(), [
+            PluginInstruction::ReplacePluginRunners(table),
+            PluginInstruction::Reconfigure {
+                client_id: CLIENT,
+                plugin_aliases,
+                was_written_to_disk: true,
+                ..
+            },
+            PluginInstruction::ReconcileBackgroundPlugins { .. },
+            PluginInstruction::DetectPluginConfigChanges(detected),
+        ] if table["demo"].program == "B" && plugin_aliases == aliases && detected == aliases));
+        config
+    }
+
     #[test]
     fn plugin_runners_mixed_save_replaces_overlay_after_peer_disconnects() {
         let group = r#"overlay_tab_plugins { "yinz:configuration"; "yinz:strider"; }"#;
@@ -2224,19 +2249,36 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         let named = r#"overlay_tab_plugins { custom label="Saved"; }"#;
         let edit = r#"configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom label="Saved"; }; }; }"#;
         let saved = r#"plugins { custom location="file:/saved.scm" { cwd "/work"; }; }"#;
+        let with_helper = r#"plugins {
+    custom location="file:/saved.scm" { cwd "/work"; }
+    helper location="file:/help.scm" { cwd "/work"; }
+}"#;
         let shadowed = format!("{saved}\n{named}");
-        let alias_edit = format!(
-            r#"{named}
+        let alias_edit = |extra: &str| {
+            format!(
+                r#"{named}
 configuration_edits {{
+    {extra}
     set "plugins" "custom" {{ custom location="file:/saved.scm" {{ cwd "/work"; }}; }}
     set "plugins" "unrelated" {{ unrelated location="file:/temporary.scm"; }}
     reset "plugins" "unrelated"
 }}"#
-        );
+            )
+        };
         let later_alias = format!(
             r#"{empty}
 plugins {{ custom location="file:/winner.scm"; }}"#
         );
+        let missing_helper = format!(
+            r#"{shadowed}
+configuration_edits {{ set "plugins" "helper" "cwd" {{ cwd "/work"; }}; }}"#
+        );
+        let edited_with_helper = alias_edit(
+            r#"remove "plugins"
+    reset "plugins"
+    set "plugins" "helper" "cwd" { cwd "/work"; }"#,
+        );
+        let alias_edit = alias_edit("");
         for all in [false, true] {
             for (disk, requested, later) in [
                 (empty, empty, ""),
@@ -2247,16 +2289,22 @@ plugins {{ custom location="file:/winner.scm"; }}"#
                 (empty, &shadowed, empty),
                 (empty, &shadowed, &later_alias),
                 (empty, &alias_edit, empty),
+                // Editing a missing sibling cannot erase an independent alias.
+                (empty, &missing_helper, empty),
+                (empty, &missing_helper, &later_alias),
+                (empty, &edited_with_helper, empty),
             ] {
                 let peer = ClientId::new(2);
                 let f = Fixture::new(&[CLIENT, peer]);
                 // The managed document must resolve the named tab on its own.
                 let layers = f.dir.path().join("config.d");
-                Config::write_managed_fragment(&layers, &format!("{saved}\n{disk}")).unwrap();
+                Config::write_managed_fragment(&layers, &format!("{with_helper}\n{disk}")).unwrap();
                 if !later.is_empty() {
                     std::fs::write(layers.join("zz.kdl"), later).unwrap();
                 }
-                let seed = f.seed(&format!("{A}\n{web}\nmirror_session true"));
+                // A root reset removes the managed declarations. The nested
+                // helper edit must still be valid on the underlying layer.
+                let seed = f.seed(&format!("{A}\n{web}\n{with_helper}\nmirror_session true"));
                 let expected = seed.resolved.resolved_overlay_tab_plugins().unwrap();
                 f.apply(CLIENT, group, false, false).unwrap();
                 f.apply(
@@ -2265,6 +2313,7 @@ plugins {{ custom location="file:/winner.scm"; }}"#
                         r#"{group}
 mirror_session false
 plugins {{ custom location="file:/peer.scm"; unrelated location="file:/other.scm"; }}
+configuration_edits {{ remove "plugins" "helper"; }}
 web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     ),
                     false,
@@ -2272,6 +2321,7 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                 )
                 .unwrap();
                 let mut aliases = f.client_config(peer).plugins;
+                assert!(!aliases.aliases.contains_key("helper"));
                 if requested != empty {
                     aliases.aliases.insert(
                         "custom".into(),
@@ -2293,28 +2343,8 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                 f.drain();
 
                 f.apply(CLIENT, &fragment, true, all).unwrap();
-                let ScreenInstruction::Reconfigure {
-                    client_id, config, ..
-                } = f.screen.try_recv().unwrap().0
-                else {
-                    panic!("expected the writer's screen reconfigure");
-                };
-                assert_eq!(client_id, CLIENT);
-                assert!(f.screen.is_empty());
+                let config = mixed_save_screen(&f, &aliases);
                 assert!(!config.session_is_mirrored);
-                assert!(config.plugin_aliases.aliases.contains_key("unrelated"));
-                assert_eq!(config.plugin_aliases, aliases);
-                assert!(matches!(f.messages().as_slice(), [
-                    PluginInstruction::ReplacePluginRunners(table),
-                    PluginInstruction::Reconfigure {
-                        client_id: CLIENT,
-                        plugin_aliases,
-                        was_written_to_disk: true,
-                        ..
-                    },
-                    PluginInstruction::ReconcileBackgroundPlugins { .. },
-                    PluginInstruction::DetectPluginConfigChanges(detected),
-                ] if table["demo"].program == "B" && plugin_aliases == &aliases && detected == &aliases));
                 let check = || {
                     let live = f.client_config(CLIENT);
                     assert_eq!(live.plugin_runners["demo"].program, "B");
@@ -2341,6 +2371,112 @@ web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
                     echo.config.resolved_overlay_tab_plugins().unwrap(),
                     expected
                 );
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_losing_alias_preserves_omitted_tabs() {
+        let web = "web { allow_non_loopback false; }";
+        for all in [false, true] {
+            for (writer_tabs, peer_tool) in [
+                ("unrelated;", ""),
+                ("", ""),
+                // A genuine change to a dependency still uses the validated client tabs.
+                ("unrelated;", r#"tool location="file:/peer.scm";"#),
+            ] {
+                let peer = ClientId::new(2);
+                let f = Fixture::new(&[CLIENT, peer]);
+                let layers = f.dir.path().join("config.d");
+                std::fs::create_dir_all(&layers).unwrap();
+                std::fs::write(
+                    layers.join("zz.kdl"),
+                    r#"plugins { tool location="file:/winner.scm"; }"#,
+                )
+                .unwrap();
+                let seed = f.seed(&format!(
+                    "{A}\n{web}\nmouse_mode false\noverlay_tab_plugins {{}}"
+                ));
+                f.apply(
+                    CLIENT,
+                    &format!(
+                        r#"mouse_mode true
+plugins {{ unrelated location="file:/private.scm"; }}
+overlay_tab_plugins {{ {writer_tabs} }}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+                let writer = f.client_config(CLIENT);
+                f.apply(
+                    peer,
+                    &format!(
+                        r#"plugins {{ unrelated location="file:/active.scm"; {peer_tool} }}
+overlay_tab_plugins {{ tool; "yinz:strider"; }}
+web {{ address "192.0.2.1"; allow_non_loopback true; }}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+                let active = f.client_config(peer);
+                assert_eq!(active.resolved_overlay_tab_plugins().unwrap().len(), 2);
+                assert_ne!(
+                    active.plugins.aliases["unrelated"],
+                    writer.plugins.aliases["unrelated"]
+                );
+                let expected = if peer_tool.is_empty() {
+                    &active
+                } else {
+                    &writer
+                };
+                let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+                let fragment = format!(
+                    r#"{B}
+mouse_mode false
+{web}
+plugins {{ tool location="file:/saved.scm"; }}"#
+                );
+                f.state.write().unwrap().remove_client(peer);
+                f.with(|s| {
+                    s.session_configuration.remove_client(peer);
+                    s.senders.session.retire_attachment(peer);
+                    let shared = &s.session_configuration.thread_config;
+                    assert_eq!(shared.plugins, active.plugins);
+                    assert!(f
+                        .dirs()
+                        .replay_saved_settings(None, shared, &fragment)
+                        .is_err());
+                });
+                f.drain();
+
+                f.apply(CLIENT, &fragment, true, all).unwrap();
+                let config = mixed_save_screen(&f, &expected.plugins);
+                assert_eq!(config.overlay_tab_plugins, tabs);
+                let check = || {
+                    let live = f.client_config(CLIENT);
+                    assert_eq!(live.options.mouse_mode, Some(false));
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    assert_eq!(live.plugins, writer.plugins);
+                    assert_eq!(live.overlay_tab_plugins, writer.overlay_tab_plugins);
+                    f.with(|s| {
+                        let shared = &s.session_configuration.thread_config;
+                        assert_eq!(shared.plugins, expected.plugins);
+                        assert_eq!(shared.resolved_overlay_tab_plugins().unwrap(), tabs);
+                    });
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
                 for _ in 0..2 {
                     assert_eq!(
                         handle_disk_change(&f.session, echo.clone()).unwrap(),

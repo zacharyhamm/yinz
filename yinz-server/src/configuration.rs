@@ -1042,14 +1042,15 @@ impl DiskSource {
                     (shared, Some(explicit_tabs))
                 },
             };
-            // A change to a tab or one of its dependencies needs the validated
-            // client-specific targets above, even if a later layer wins.
+            // A successful replay also tracks intermediate changes for clients
+            // with different dependencies. During recovery an omitted group is
+            // still shared if the winning aliases leave its inputs unchanged.
             let touches_tabs = overlay_inputs_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
-            let tabs_changed = touches_tabs || overlay_inputs_changed(active, &shared);
+            let tabs_changed = overlay_inputs_changed(active, &shared);
             let overlays = match recovery {
                 Some(explicit) if explicit || tabs_changed => OverlayDelivery::ClientTabsOnly,
-                None if tabs_changed => OverlayDelivery::Client,
+                None if touches_tabs || tabs_changed => OverlayDelivery::Client,
                 _ => OverlayDelivery::Shared,
             };
             reconcile_overlay(&mut shared, resolved);
@@ -1116,6 +1117,17 @@ impl DiskSource {
         if let Some(applied) = self.replay(&document.to_string(), shared) {
             shared.plugins = applied.plugins;
             shared.overlay_tab_plugins = applied.overlay_tab_plugins;
+        } else {
+            // A nested edit can require an alias the departed client removed.
+            // Start resets from the declarations in this layer, then isolate
+            // edits by name so one invalid alias cannot discard its siblings.
+            document
+                .nodes_mut()
+                .retain(|node| node.name().value() == "plugins");
+            if let Some(declared) = self.replay(&document.to_string(), shared) {
+                shared.plugins = declared.plugins;
+                self.replay_alias_edits(&mut shared.plugins, &patches);
+            }
         }
         let catalog = editor::catalog();
         patches.retain(|patch| {
@@ -1134,6 +1146,58 @@ impl DiskSource {
                 .options;
         }
         Ok(explicit_tabs)
+    }
+
+    fn replay_alias_edits(
+        &self,
+        plugins: &mut PluginAliases,
+        patches: &[yinz_types::configuration::Patch],
+    ) {
+        let edits: Vec<_> = patches
+            .iter()
+            .filter(|patch| patch.path.first().is_some_and(|root| root == "plugins"))
+            .collect();
+        let mut names = std::collections::BTreeSet::new();
+        for edit in &edits {
+            if let Some(name) = edit.path.get(1) {
+                names.insert(name.clone());
+            } else {
+                // Replacing the entire block can also delete existing aliases.
+                names.extend(plugins.aliases.keys().cloned());
+                if let Some(block) = &edit.node {
+                    names.extend(block.children.iter().map(|alias| alias.name.clone()));
+                }
+            }
+        }
+        for name in names {
+            let mut base = Config::default();
+            if let Some(alias) = plugins.aliases.get(&name) {
+                base.plugins.aliases.insert(name.clone(), alias.clone());
+            }
+            let mut batch = vec![];
+            for &edit in &edits {
+                if edit.path.get(1).is_some_and(|target| *target != name) {
+                    continue;
+                }
+                let mut patch = edit.clone();
+                if patch.path.len() == 1
+                    && let Some(block) = &mut patch.node
+                {
+                    block.children.retain(|alias| alias.name == name);
+                }
+                batch.push(patch);
+            }
+            let block = yinz_config::editor::patches_to_kdl(&batch)
+                .map_err(|e| anyhow!("{e}"))
+                .with_context(|| format!("preparing saved edits for alias {name}"))
+                .to_log();
+            if let Ok(block) = block
+                && let Some(applied) = self.replay(&block.to_string(), &base)
+            {
+                plugins.aliases.remove(&name);
+                plugins.merge(applied.plugins);
+            }
+        }
     }
 }
 
