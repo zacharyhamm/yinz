@@ -7,6 +7,7 @@ fn make_plugin_url_path_safe(url: String) -> String {
 
 #[derive(Debug, Clone)]
 pub struct LoadingContext {
+    pub(crate) runner: Arc<dyn crate::runner::Runner>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     #[cfg(test)]
@@ -25,7 +26,7 @@ pub struct LoadingContext {
     /// The entry source the prepare step read, which the loader evaluates, with the pane
     /// declaration the step scanned in it: the loader checks the evaluated module against the
     /// scan of the very source it evaluated.
-    pub(crate) prefetched_source: Option<crate::plugin_loader::ScriptSource>,
+    pub(crate) prefetched_source: Option<crate::runner::PreparedEntry>,
     pub(crate) prefetched_declaration: Option<bool>,
     pub pick_request: Option<yinz_types::pick::PickRequest>,
     pub pick_cancelled: Option<Arc<AtomicBool>>,
@@ -239,22 +240,24 @@ impl LoadingContext {
         {
             return Ok(true);
         }
-        let selected = script_source(
+        let entry = self.runner.read_entry(
             &self.plugin_config,
             [
                 self.user_plugin_dir.as_deref(),
                 self.site_plugin_dir.as_deref(),
-            ]
-            .into_iter()
-            .flatten(),
+            ],
             &self.yinz_data_dir,
         )?;
-        let declaration = yinz_steel::manifest::readable_pane_declaration(&selected.source)
-            .context("reading the plugin's pane declaration")
+        let selected = self
+            .runner
+            .prepare(entry, true)
             .with_context(|| crate::plugin_loader::script_start_error(&self.plugin_config))?;
+        let declared = selected.declaration.as_ref().map(|declaration| {
+            declaration.applies(self.plugin_config.initial_userspace_configuration.inner())
+        });
         self.prefetched_source = Some(selected);
         // Preserve reload slots; answer new launches now so evaluation cannot block their opener.
-        let Some(declaration) = declaration else {
+        let Some(declared) = declared else {
             if !ticket.reload {
                 let mut panes = self.panes.lock().unwrap();
                 let (prepared, effects) = panes.declare(self.plugin_id, ticket.load_id, true);
@@ -263,8 +266,6 @@ impl LoadingContext {
             }
             return Ok(true);
         };
-        let declared =
-            declaration.applies(self.plugin_config.initial_userspace_configuration.inner());
         let prepared = {
             let mut panes = self.panes.lock().unwrap();
             let (prepared, effects) = if ticket.reload {
@@ -351,6 +352,7 @@ impl LoadingContext {
         }
 
         Ok(LoadingContext {
+            runner: plugin_bridge.runner.clone(),
             #[cfg(test)]
             owned_steel: false,
             #[cfg(test)]

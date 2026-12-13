@@ -1,6 +1,7 @@
 //! Steel source resolution, executable provenance and optional extensions.
 pub(crate) mod agent_provider;
 pub(crate) mod authoring;
+pub(crate) mod preparation;
 pub(crate) mod repl;
 mod workers;
 use crate::plugin_map::PluginEnv;
@@ -42,7 +43,18 @@ impl PluginProcess {
     }
 }
 
-pub(crate) struct Spec(Arc<str>);
+pub(crate) struct Spec {
+    source: Arc<str>,
+    #[cfg(test)]
+    pub(crate) serial: Option<usize>,
+}
+
+#[cfg(test)]
+impl Spec {
+    pub(crate) fn observation(&self) -> (Option<usize>, std::sync::Weak<str>) {
+        (self.serial, Arc::downgrade(&self.source))
+    }
+}
 
 pub(crate) fn spec(source: Arc<str>, path: &Path) -> RunnerSpec {
     RunnerSpec {
@@ -50,7 +62,11 @@ pub(crate) fn spec(source: Arc<str>, path: &Path) -> RunnerSpec {
         label: "steel",
         required: &[],
         reserved_pipe: Some(PluginProcess::repl_pipe),
-        recipe: Recipe::Steel(Spec(source)),
+        recipe: Recipe::Steel(Spec {
+            source,
+            #[cfg(test)]
+            serial: None,
+        }),
     }
 }
 
@@ -91,7 +107,7 @@ impl Spec {
         };
 
         Ok(Module {
-            source: self.0,
+            source: self.source,
             source_path,
             sources,
         })

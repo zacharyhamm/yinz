@@ -28,6 +28,10 @@ pub(crate) fn run(
     else {
         return Ok(());
     };
+    #[cfg(test)]
+    preparation_observation::record(path, || {
+        preparation_observation::Event::Bound(generation, name.to_owned())
+    });
     let mut busy = binding.busy;
     #[cfg(test)]
     observe(path, Step::Bound(busy));

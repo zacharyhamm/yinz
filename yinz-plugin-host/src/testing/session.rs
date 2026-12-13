@@ -433,7 +433,7 @@ impl Controller {
 
     pub(super) fn copy_plugin(
         &self,
-        sources: &mut yinz_steel::modules::SourceRoot,
+        sources: &mut crate::steel::preparation::SourceRoot,
         destination: &str,
     ) -> Result<String> {
         let destination = Path::new(destination);
@@ -449,7 +449,7 @@ impl Controller {
             .canonicalize()
             .context("resolve disposable session root")?
             .join("home");
-        let entry = sources.copy_to(&home, destination)?;
+        let entry = crate::steel::preparation::copy_to(sources, &home, destination)?;
         let root = home.join(destination);
         Ok(yinz_types::input::git_plugin::GitPlugin {
             repo: root

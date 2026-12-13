@@ -56,15 +56,18 @@ no fallback to another data directory. Loading, checking, and
 provider inspection must use the same source resolver. Preserve source filenames
 and line numbers through deferred failures.
 
-One exception: the plugin bridge scans an entrypoint in-process for its pane
-declaration (`yinz_steel::manifest::pane_declaration`) before scheduling the
-load. The scan has its own reader and never uses Steel's: Steel's lexer interns
-every literal into process-global tables that are never freed, and is
-superlinear on some literals. Keep the scan linear, non-interning and free of
+The bridge asks the runner to prepare the entry before scheduling a load.
+Steel scans it in-process with `yinz_steel::manifest::readable_pane_declaration`.
+The scan uses its own reader. Steel's lexer interns every literal into
+process-global tables that are never freed and is superlinear on some
+literals. Keep the scan linear, non-interning and free of
 `steel` imports outside its tests. Source it cannot read reports no declaration
-error, so that evaluation reports the real error; it declares only what the
-complete forms before the bad text declare. A caller that compares declarations
-uses `readable_pane_declaration` and skips the comparison for such source.
+error, so evaluation reports the real error. An unknown declaration keeps
+a reload's slot and gives a new launch a provisional pane. Never compare a
+complete-prefix guess from `pane_declaration` during live preparation.
+A ticket shares the scanned entry and publication lock across initial clients.
+A later attachment reads again and checks the effective declaration when the
+ledger has a scan.
 
 Module initialization has no host-command authority. Provider inspection runs in
 a bounded compilation worker, reads the `agent-provider` descriptor, validates

@@ -2,10 +2,10 @@
 
 use std::path::Path;
 use yinz_runtime::errors::prelude::*;
-use yinz_steel::manifest::PaneDeclaration;
 use yinz_types::authoring::{OutlineEntry, OutlineKind, PluginCheckMode, PluginCheckReport};
 use yinz_types::data::PermissionType;
 use yinz_types::own_pane::{own_pane_refusal, UNCONDITIONAL_OWN_PANE_COMMANDS};
+use yinz_types::pane_declaration::PaneDeclaration;
 use yinz_types::plugin_data::{validate_namespace, RESERVED_ATTR_NAMES, SHARED_NAMESPACE_PREFIX};
 
 pub(crate) fn check(

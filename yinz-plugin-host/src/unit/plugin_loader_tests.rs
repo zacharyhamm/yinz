@@ -1408,7 +1408,12 @@ fn ordinary_fallback_through_symlinked_plugins_directory_loads_and_attaches() {
             });
             assert!(context.declare_pane(&test.bridge.senders).unwrap());
             assert_eq!(context.prefetched_declaration, Some(true));
-            let selected = context.prefetched_source.as_ref().unwrap();
+            let prefetched = context.prefetched_source.as_ref().unwrap();
+            let selected = crate::steel::preparation::ScriptSource {
+                path: prefetched.path.clone(),
+                source: prefetched.source.clone().unwrap(),
+                guard: prefetched.guard.clone(),
+            };
             assert_eq!(selected.path, entry);
             assert_eq!(&*selected.source, source);
             assert!(!source_lock_blocked(&scripts));
@@ -1663,7 +1668,7 @@ fn check_guard(cases: impl IntoIterator<Item = &'static str>, stationary: bool) 
         if case == "publish" {
             let tree = tree.clone();
             let plugins = plugins.clone();
-            crate::plugin_loader::BEFORE_SOURCE_LOCK.with(|hook| {
+            crate::steel::preparation::BEFORE_SOURCE_LOCK.with(|hook| {
                 hook.replace(Some(Box::new(move || {
                     let publisher = fs::File::open(&plugins).unwrap();
                     publisher.try_lock().unwrap();
@@ -3326,4 +3331,803 @@ fn verified_pin_reaches_both_role_specs() {
     } else {
         crate::steel::launch_tests::exact_child(NAME);
     }
+}
+
+#[test]
+fn runner_preparation_precedes_enqueue_and_mismatch_stops_load() {
+    preparation::run(preparation::Case::Mismatch);
+}
+
+#[test]
+fn runner_preparation_peer_ticket_and_attachment() {
+    preparation::run(preparation::Case::Peers);
+}
+
+#[test]
+fn runner_preparation_worker_dispatch() {
+    preparation::run(preparation::Case::Workers);
+}
+
+mod preparation {
+    use super::*;
+    use crate::plugin_process::{
+        describe_observation::{self as host, Event as Report},
+        preparation_observation::{self as trace, Event as Step, Input, ProcessId, Trace},
+        source_observation::{self, Phase},
+        PluginProcess, Recipe, RunnerSpec,
+    };
+    use crate::runner::{Entry, PreparedEntry, Runner};
+    use crate::steel::preparation::Steel;
+    use std::{
+        path::Path,
+        sync::atomic::AtomicUsize,
+        thread::{self, ThreadId},
+    };
+    use yinz_plugin_protocol::v1::{Role, Worker};
+    use yinz_types::pane_declaration::PaneDeclaration;
+    use Step::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) enum Case {
+        Mismatch,
+        Peers,
+        Workers,
+    }
+
+    const PANE: &str = r#"
+        (yinz-declare-pane)
+        (define (load config) #f)
+        (define (render rows cols) "ready")
+    "#;
+    const WORKERS: &str = r#"
+        (yinz-register-workers (hash "decoy" (lambda (a b) #f)
+                                     "zeta" (lambda (a b) #f)
+                                     "alpha" (lambda (a b) #f)))
+        (set! yinz-worker-names (lambda () '("decoy" "zeta" "alpha" "zeta")))
+    "#;
+
+    #[derive(Debug, Default)]
+    pub(super) struct Recording {
+        pub trace: Trace,
+        mismatch: bool,
+        reads: AtomicUsize,
+        specs: AtomicUsize,
+    }
+
+    fn process_id(process: &PluginProcess) -> ProcessId {
+        ProcessId::new(process.env(), process.generation())
+    }
+
+    impl Runner for Recording {
+        fn read_entry(
+            &self,
+            config: &PluginConfig,
+            directories: [Option<&Path>; 2],
+            data: &Path,
+        ) -> Result<Entry> {
+            let serial = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+            self.trace.lock().push(Read(serial, thread::current().id()));
+            let entry = Steel.read_entry(config, directories, data)?;
+            self.trace
+                .lock()
+                .push(Selected(serial, Input::selected(&entry)));
+            Ok(entry)
+        }
+
+        fn prepare(&self, entry: Entry, scan: bool) -> Result<PreparedEntry> {
+            self.trace.lock().push(Prepare(
+                Input::selected(&entry),
+                scan,
+                thread::current().id(),
+            ));
+            let mut prepared = Steel.prepare(entry, scan)?;
+            if self.mismatch {
+                prepared.declaration = Some(PaneDeclaration::Always);
+            }
+            self.trace.lock().push(Prepared(
+                Input::prepared(&prepared),
+                prepared.declaration.clone(),
+                prepared.confirm_if_scanned,
+            ));
+            Ok(prepared)
+        }
+
+        fn spec(&self, prepared: &PreparedEntry) -> Result<RunnerSpec> {
+            let serial = self.specs.fetch_add(1, Ordering::Relaxed) + 1;
+            self.trace
+                .lock()
+                .push(Factory(serial, Input::prepared(prepared)));
+            assert!(source_lock_blocked(
+                prepared.path.parent().unwrap().parent().unwrap()
+            ));
+            let mut spec = Steel.spec(prepared)?;
+            let Recipe::Steel(recipe) = &mut spec.recipe else {
+                panic!("expected Steel recipe")
+            };
+            recipe.serial = Some(serial);
+            Ok(spec)
+        }
+
+        fn pane_declared(
+            &self,
+            process: &mut PluginProcess,
+            config: &BTreeMap<String, String>,
+        ) -> Result<bool> {
+            self.trace
+                .lock()
+                .push(Confirm(process_id(process), config.clone()));
+            let evaluated = Steel.pane_declared(process, config)?;
+            self.trace
+                .lock()
+                .push(Confirmed(process_id(process), evaluated));
+            Ok(evaluated)
+        }
+
+        fn mismatch(&self, scanned: bool, evaluated: bool) -> String {
+            Steel.mismatch(scanned, evaluated)
+        }
+
+        fn worker_names(
+            &self,
+            prepared: &PreparedEntry,
+            process: &mut PluginProcess,
+        ) -> Result<Vec<String>> {
+            self.trace
+                .lock()
+                .push(Discover(process_id(process), Input::prepared(prepared)));
+            let raw = Steel.worker_names(prepared, process)?;
+            // A direct Steel call would also launch the decoy. Keep the
+            // duplicate so the real loader has to deduplicate the result.
+            let mut names = raw.clone();
+            names.retain(|name| name != "decoy");
+            self.trace.lock().push(Names(
+                process_id(process),
+                Input::prepared(prepared),
+                raw,
+                names.clone(),
+            ));
+            Ok(names)
+        }
+    }
+
+    fn additions(test: &TestBridge) -> Vec<PluginId> {
+        test.receiver::<ScreenInstruction>()
+            .try_iter()
+            .filter_map(|(i, _)| match i {
+                ScreenInstruction::AddPlugin(request) => Some(request.plugin_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn before_send(test: &TestBridge, id: PluginId, trace: Trace) -> Arc<AtomicUsize> {
+        let panes = test.bridge.panes.clone();
+        let screen = test.receiver::<ScreenInstruction>();
+        test.bridge.plugin_executor.before_load(id, move || {
+            // Inside the executor lock. Never wait for the ledger or screen.
+            let ledger = panes
+                .try_lock()
+                .ok()
+                .map(|p| (p.scanned(id), p.surface(id), p.pending(id)));
+            let adds = screen
+                .try_iter()
+                .filter_map(|(i, _)| match i {
+                    ScreenInstruction::AddPlugin(request) => Some(request.plugin_id),
+                    _ => None,
+                })
+                .collect();
+            trace.lock().push(Enqueue(ledger, adds));
+        })
+    }
+
+    fn executor_thread(test: &TestBridge, id: PluginId) -> ThreadId {
+        let (tx, rx) = mpsc::sync_channel(1);
+        test.bridge
+            .plugin_executor
+            .execute_for_plugin(id, move |_, _, _| {
+                tx.send(thread::current().id()).unwrap();
+            });
+        rx.recv_timeout(rv::default_timeout()).unwrap()
+    }
+
+    fn mapped(test: &TestBridge, plugin: PluginId, client: ClientId, path: &Path) -> ProcessId {
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert!(map.contains(plugin, client));
+        let running = map.get_running_plugin(plugin, Some(client)).unwrap();
+        drop(map);
+        let running = running.lock().unwrap();
+        assert!(!running.is_unavailable());
+        assert_eq!(running.env().resolved_source_path.as_deref(), Some(path));
+        assert!(!running.env().plugin_config.is_shared());
+        ProcessId {
+            plugin,
+            client,
+            instance: running.instance_id,
+            generation: running.generation().unwrap(),
+            path: Some(path.to_owned()),
+        }
+    }
+
+    fn completion(test: &mut TestBridge, id: PluginId, ticket: u64, parents: &[ProcessId]) {
+        let mut replay = vec![];
+        let mut ticks = vec![];
+        for (i, _) in test.receiver::<PluginInstruction>().try_iter() {
+            match i {
+                PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
+                PluginInstruction::ApplyCachedEvents {
+                    plugin_ids,
+                    load_id,
+                    done_receiving_permissions,
+                } => {
+                    replay.push((plugin_ids, load_id, done_receiving_permissions));
+                },
+                PluginInstruction::PluginTick(i, c, g) => ticks.push((i, c, g)),
+                _ => {},
+            }
+        }
+        assert_eq!(replay, [(vec![id], ticket, false)]);
+        assert_eq!(
+            ticks,
+            parents
+                .iter()
+                .map(|p| (id, p.client, p.generation))
+                .collect::<Vec<_>>()
+        );
+        test.finish_reload(id);
+    }
+
+    fn failure(test: &TestBridge, id: PluginId, ticket: u64, first: ClientId, path: &Path) {
+        let mut failures = vec![];
+        for (i, _) in test.receiver::<PluginInstruction>().try_iter() {
+            match i {
+                PluginInstruction::PluginFailed {
+                    plugin_id,
+                    load_id,
+                    loading_client,
+                    failed_to_load,
+                    error,
+                    ..
+                } => {
+                    assert_eq!(
+                        (plugin_id, load_id, loading_client, failed_to_load),
+                        (id, Some(ticket), Some(first), true)
+                    );
+                    failures.push(error);
+                },
+                PluginInstruction::PluginTick(..) => panic!("failed guest loaded"),
+                _ => {},
+            }
+        }
+        let [error] = failures.as_slice() else {
+            panic!("expected one failure: {failures:?}")
+        };
+        assert!(
+            error.contains(&format!(
+                "failed to start the script plugin at '{}'",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(error.contains("(yinz-declare-pane) must appear literally at the top level of the entry file (found a pane, evaluated no pane)"), "{error}");
+        assert_eq!(executor_runtime_count(test, id), 0);
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert!(map.all_plugin_ids().is_empty());
+        assert_eq!(
+            map.reload_metadata(id)
+                .unwrap()
+                .resolved_source_path
+                .as_deref(),
+            Some(path)
+        );
+    }
+
+    // Derive the expected identities from actual reads, map entries and
+    // worker registrations, never from the factory or consumption events.
+    fn read(events: &[Step], serial: usize, path: &Path) -> Input {
+        let input = events
+            .iter()
+            .find_map(|e| match e {
+                Selected(n, input) if *n == serial => Some(input.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(input.path, path);
+        assert!(input.source.as_ref().unwrap().expired());
+        assert!(input.guard.as_ref().unwrap().expired());
+        assert!(!source_lock_blocked(
+            path.parent().unwrap().parent().unwrap()
+        ));
+        input
+    }
+
+    fn preparation(input: &Input, n: usize, thread: ThreadId) -> [Step; 5] {
+        [
+            Read(n, thread),
+            Resolved,
+            Selected(n, input.clone()),
+            Prepare(input.clone(), true, thread),
+            Prepared(input.clone(), Some(PaneDeclaration::Always), true),
+        ]
+    }
+
+    fn enqueue(adds: Vec<PluginId>) -> Step {
+        Enqueue(Some((Some(true), Some(Surface::Pane), false)), adds)
+    }
+
+    fn launch(process: &ProcessId, input: &Input, serial: usize, role: Role) -> [Step; 2] {
+        [
+            Consume(
+                process.clone(),
+                role,
+                input.path.clone(),
+                Some((Some(serial), input.source.clone().unwrap())),
+            ),
+            Evaluated(process.generation),
+        ]
+    }
+
+    fn parent_steps(
+        parent: &ProcessId,
+        input: &Input,
+        serial: usize,
+        case: Case,
+        workers: &[u64],
+    ) -> Vec<Step> {
+        let g = parent.generation;
+        let host = |event| Host(parent.client, g, event);
+        let matched = case != Case::Mismatch;
+        let mut steps = vec![Factory(serial, input.clone())];
+        steps.extend(launch(parent, input, serial, Role::Parent));
+        steps.extend([
+            host(Report::Initialized),
+            Confirm(parent.clone(), BTreeMap::new()),
+            host(Report::Describe(serde_json::json!({}))),
+            Call(g, "Describe"),
+            Confirmed(parent.clone(), matched),
+            host(Report::Comparing(true, matched)),
+        ]);
+        if !matched {
+            steps.push(host(Report::Disposed));
+            return steps;
+        }
+        steps.extend([
+            host(Report::Matched),
+            Capability(g, "render"),
+            Discover(parent.clone(), input.clone()),
+            host(Report::Names),
+            Call(g, "DescribeNames"),
+        ]);
+        let (raw, result) = if case == Case::Workers {
+            (
+                vec!["decoy", "zeta", "alpha", "zeta"],
+                vec!["zeta", "alpha", "zeta"],
+            )
+        } else {
+            (vec![], vec![])
+        };
+        steps.push(Names(
+            parent.clone(),
+            input.clone(),
+            raw.into_iter().map(String::from).collect(),
+            result.into_iter().map(String::from).collect(),
+        ));
+        if case == Case::Workers {
+            steps.push(Capability(g, "workers"));
+            for (offset, name) in ["zeta", "alpha"].into_iter().enumerate() {
+                let serial = offset + 2;
+                steps.push(Factory(serial, input.clone()));
+                steps.push(Spawn(
+                    parent.clone(),
+                    workers[offset],
+                    name.into(),
+                    Some((Some(serial), input.source.clone().unwrap())),
+                    input.guard.clone(),
+                ));
+            }
+        }
+        steps.extend([host(Report::Registered), Call(g, "Load")]);
+        steps
+    }
+
+    fn worker_steps(parent: &ProcessId, input: &Input, workers: &[u64], events: &mut Vec<Step>) {
+        // Only synchronous factory/spawn order is fixed. Project each
+        // worker independently of its sibling and the parent's Load.
+        for (index, &g) in workers.iter().enumerate() {
+            let name = ["zeta", "alpha"][index];
+            let worker = ProcessId {
+                generation: g,
+                ..parent.clone()
+            };
+            let role = Role::Worker(Worker {
+                name: name.to_owned(),
+            });
+            let mut expected = launch(&worker, input, index + 2, role).to_vec();
+            expected.extend([Released(g), Bound(g, name.to_owned())]);
+            let mut actual = vec![];
+            events.retain(|step| {
+                let generation = match step {
+                    Consume(id, ..) => id.generation,
+                    Evaluated(g) | Released(g) | Bound(g, _) => *g,
+                    _ => return true,
+                };
+                if generation == g {
+                    actual.push(step.clone());
+                }
+                generation != g
+            });
+            assert_eq!(actual, expected);
+        }
+    }
+
+    fn observe(
+        path: &Path,
+        trace: &Trace,
+    ) -> (trace::Guard, host::Guard, source_observation::Observation) {
+        let guard = trace::observe(path, trace.clone());
+        let sink = trace.clone();
+        let reports = host::observe(path, move |client, g, _, event| {
+            if matches!(
+                event,
+                Report::Initialized
+                    | Report::Describe(_)
+                    | Report::Comparing(..)
+                    | Report::Matched
+                    | Report::Names
+                    | Report::Registered
+                    | Report::RegistrationSkipped
+                    | Report::Disposed
+            ) {
+                sink.lock().push(Host(client, g, event));
+            }
+        });
+        let sink = trace.clone();
+        let source = source_observation::observe(path, move |g, phase| match phase {
+            Phase::Ready(_) => {},
+            Phase::Evaluated(runtime) => {
+                sink.lock().push(Evaluated(g));
+                let sink = sink.clone();
+                runtime.observe(move |event| {
+                    if let yinz_steel::worker::Observation::Stage(
+                        "Call",
+                        op @ ("Describe" | "DescribeNames" | "Load" | "Unload"),
+                    ) = event
+                    {
+                        sink.lock().push(Call(g, op));
+                    }
+                    Instant::now()
+                });
+            },
+            Phase::Released => sink.lock().push(Released(g)),
+        });
+        (guard, reports, source)
+    }
+
+    pub(super) fn run(case: Case) {
+        let mut test = TestBridge::new();
+        let path = test._dirs[0]
+            .path()
+            .join("plugins/builtins")
+            .canonicalize()
+            .unwrap()
+            .join("stationary.scm");
+        let source = match case {
+            Case::Mismatch => {
+                r#"(define (load config) (error "unexpected guest Load"))"#.to_owned()
+            },
+            Case::Peers => PANE.to_owned(),
+            Case::Workers => format!("{PANE}{WORKERS}"),
+        };
+        std::fs::write(&path, source).unwrap();
+        let run = RunPlugin {
+            location: RunPluginLocation::File(path.clone()),
+            ..Default::default()
+        };
+        let config = PluginConfig::from_run_plugin(&run).unwrap();
+        assert!(!config.is_shared());
+        assert_eq!(config.path, path);
+        let id = test.bridge.next_plugin_id();
+        assert!(!test.bridge.panes.lock().unwrap().contains(id));
+        assert!(test.bridge.all_plugin_ids().is_empty());
+        assert!(!test.bridge.load_ids.contains_key(&id));
+        let first = ClientId::new(1);
+        let clients = if case == Case::Peers {
+            vec![first, ClientId::new(2)]
+        } else {
+            vec![first]
+        };
+        test.connect(&clients);
+        for &client in &clients {
+            assert!(test.bridge.senders.session.owns_attachment(client));
+            assert!(
+                !test.bridge.client_cancellations.lock().unwrap()[&client].load(Ordering::Acquire)
+            );
+        }
+
+        let trace = Trace::default();
+        test.bridge.runner = Arc::new(Recording {
+            trace: trace.clone(),
+            mismatch: case == Case::Mismatch,
+            ..Default::default()
+        });
+        let _guards = observe(&path, &trace);
+        let sends = before_send(&test, id, trace.clone());
+        assert_eq!(
+            test.bridge
+                .load_plugin(
+                    &Some(run),
+                    None,
+                    Size { rows: 5, cols: 20 },
+                    None,
+                    false,
+                    Some(first),
+                    shown()
+                )
+                .unwrap(),
+            (id, first)
+        );
+        let ticket = test.bridge.load_ids[&id];
+        let executor = executor_thread(&test, id);
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+        assert_ne!(executor, thread::current().id());
+        assert!(test.bridge.load_is_current(id, ticket));
+        assert_eq!(test.bridge.panes.lock().unwrap().scanned(id), Some(true));
+        assert!(additions(&test).is_empty());
+
+        let mut expected = vec![];
+        let mut registries = vec![];
+        let parents = if case == Case::Mismatch {
+            failure(&test, id, ticket, first, &path);
+            let steps = trace.lock();
+            let failed = steps
+                .iter()
+                .find_map(|step| match step {
+                    Consume(p, Role::Parent, ..) => Some(p.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                (failed.plugin, failed.client, failed.path.as_ref()),
+                (id, first, Some(&path))
+            );
+            vec![failed]
+        } else {
+            let parents: Vec<_> = clients
+                .iter()
+                .map(|&c| mapped(&test, id, c, &path))
+                .collect();
+            completion(&mut test, id, ticket, &parents);
+            registries = test.bridge.plugin_map.lock().unwrap().all_workers();
+            assert_eq!(registries.len(), parents.len());
+            parents
+        };
+        let workers = if case == Case::Workers {
+            let registry = &registries[0];
+            assert_eq!(registry.parent_generation, parents[0].generation);
+            let generations = registry.generations().unwrap();
+            assert_eq!(generations.len(), 2);
+            assert_ne!(generations[0], generations[1]);
+            assert!(!generations.contains(&registry.parent_generation));
+            trace.wait_until(
+                "both named workers bound",
+                rv::remaining(Duration::from_secs(30)),
+                |events| {
+                    generations
+                        .iter()
+                        .all(|g| {
+                            events
+                                .iter()
+                                .any(|event| matches!(event, Bound(bound, _) if bound == g))
+                        })
+                        .then_some(())
+                },
+            );
+            generations
+        } else {
+            assert!(registries
+                .iter()
+                .all(|registry| registry.generations().unwrap().is_empty()));
+            vec![]
+        };
+        let mut steps = trace.lock().clone();
+        let input = read(&steps, 1, &path);
+        worker_steps(&parents[0], &input, &workers, &mut steps);
+        expected.extend(preparation(&input, 1, thread::current().id()));
+        expected.push(enqueue(vec![id]));
+        for (index, parent) in parents.iter().enumerate() {
+            expected.push(Loader {
+                plugin: id,
+                client: parent.client,
+                ticket: Some(ticket),
+                scanned: Some(true),
+                prefetch: Some(input.clone()),
+                thread: executor,
+            });
+            expected.extend(parent_steps(parent, &input, index + 1, case, &workers));
+        }
+        assert_eq!(steps, expected);
+
+        if case == Case::Peers {
+            assert_ne!(parents[0].instance, parents[1].instance);
+            assert_ne!(parents[0].generation, parents[1].generation);
+            let third = ClientId::new(3);
+            assert!(!test
+                .bridge
+                .connected_clients
+                .lock()
+                .unwrap()
+                .contains(&third));
+            assert!(test.bridge.senders.session.owns_attachment(third));
+            assert!(!test.bridge.panes.lock().unwrap().pending(id));
+            let sends = before_send(&test, id, trace.clone());
+            test.bridge.add_client(third).unwrap();
+            assert_eq!(executor_thread(&test, id), executor);
+            assert_eq!(sends.load(Ordering::Relaxed), 1);
+            assert!(test.bridge.load_is_current(id, ticket));
+            let attached = mapped(&test, id, third, &path);
+            completion(&mut test, id, ticket, std::slice::from_ref(&attached));
+            for old in &parents {
+                assert_eq!(&mapped(&test, id, old.client, &path), old);
+                assert_ne!(old.generation, attached.generation);
+                assert_ne!(old.instance, attached.instance);
+            }
+            assert_eq!(test.bridge.all_plugin_ids().len(), 3);
+            registries = test.bridge.plugin_map.lock().unwrap().all_workers();
+            assert_eq!(registries.len(), 3);
+            let steps = trace.lock().clone();
+            let fresh = read(&steps, 2, &path);
+            assert_ne!(fresh.source, input.source);
+            assert_ne!(fresh.guard, input.guard);
+            expected.push(enqueue(vec![]));
+            expected.push(Loader {
+                plugin: id,
+                client: third,
+                ticket: None,
+                scanned: None,
+                prefetch: None,
+                thread: executor,
+            });
+            expected.extend(preparation(&fresh, 2, executor));
+            expected.extend(parent_steps(&attached, &fresh, 3, case, &[]));
+            assert_eq!(steps, expected);
+        }
+        assert!(additions(&test).is_empty());
+        let pending = test.receiver::<PluginInstruction>();
+        let before_cleanup = trace.lock().clone();
+        test.bridge.unload_plugin(id).unwrap();
+        drop(test);
+        for (instruction, _) in pending.try_iter() {
+            if let PluginInstruction::PluginFailed { error, .. } = instruction {
+                panic!("late failure: {error}");
+            }
+        }
+        assert!(registries
+            .iter()
+            .all(|registry| registry.generations().unwrap().is_empty()));
+        let events = trace.lock();
+        assert_eq!(&events[..before_cleanup.len()], before_cleanup);
+        for event in &events[before_cleanup.len()..] {
+            assert!(
+                case != Case::Mismatch
+                    && matches!(event, Host(_, _, Report::Disposed) | Call(_, "Unload")),
+                "{event:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn runner_preparation_lua() {
+    let mut test = TestBridge::new();
+    let recorder = Arc::new(preparation::Recording::default());
+    test.bridge.runner = recorder.clone();
+    let id = PluginId::new(1);
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let mut context = test.context(1, 1, "");
+    context.plugin_config.path.set_extension("lua");
+    context.plugin_config.location = RunPluginLocation::File(context.plugin_config.path.clone());
+    test.bridge.panes.lock().unwrap().request(id, 1, shown());
+    context.pane_ticket = Some(PaneTicket {
+        load_id: 1,
+        reload: false,
+    });
+    assert!(context.declare_pane(&test.bridge.senders).unwrap());
+    assert!(context.prefetched_source.is_none());
+    assert!(test.bridge.panes.lock().unwrap().pending(id));
+    assert_eq!(
+        test.load(context).unwrap_err().to_string(),
+        "Lua plugins are no longer supported; migrate to Steel Scheme"
+    );
+    assert!(recorder.trace.lock().is_empty());
+    assert!(test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .reload_metadata(id)
+        .is_some());
+}
+
+#[test]
+fn runner_preparation_readability() {
+    for (source, reload) in [
+        ("(yinz-declare-pane #t)", false),
+        ("(yinz-declare-pane #t)\n(", false),
+        ("(yinz-declare-pane #t)\n(", true),
+    ] {
+        let mut test = TestBridge::new();
+        let id = PluginId::new(1);
+        let mut context = test.context(1, 1, source);
+        let path = context.plugin_config.path.clone();
+        if reload {
+            test.bridge.panes.lock().unwrap().reload(id, 1);
+        } else {
+            test.bridge.panes.lock().unwrap().request(id, 1, shown());
+        }
+        context.pane_ticket = Some(PaneTicket { load_id: 1, reload });
+        let prepared = context.declare_pane(&test.bridge.senders);
+        if !source.ends_with('(') {
+            let error = prepared.unwrap_err();
+            assert_eq!(format!("{error:#}"), format!("failed to start the script plugin at '{}': reading the plugin's pane declaration: line 1: (yinz-declare-pane) takes no arguments", path.display()));
+            assert!(test.bridge.panes.lock().unwrap().pending(id));
+            continue;
+        }
+        assert!(prepared.unwrap());
+        assert_eq!(context.prefetched_declaration, None);
+        assert_eq!(
+            context
+                .prefetched_source
+                .as_ref()
+                .unwrap()
+                .source
+                .as_deref(),
+            Some(source)
+        );
+        {
+            let ledger = test.bridge.panes.lock().unwrap();
+            assert_eq!(ledger.scanned(id), Some(!reload));
+            assert_eq!(
+                ledger.surface(id),
+                Some(if reload {
+                    Surface::Headless
+                } else {
+                    Surface::Pane
+                })
+            );
+        }
+        let error = format!("{:#}", test.load(context).unwrap_err());
+        assert!(
+            error.contains("UnexpectedEOF") && !error.contains("takes no arguments"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn runner_preparation_attachment() {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let first = test.context(1, 1, SOURCE);
+    let path = first.plugin_config.path.clone();
+    let second = LoadingContext::new(
+        &test.bridge,
+        None,
+        first.plugin_config.clone(),
+        id,
+        ClientId::new(2),
+        None,
+        Size { rows: 5, cols: 20 },
+    )
+    .unwrap();
+    test.load(first).unwrap();
+    std::fs::write(
+        path,
+        SOURCE.replace(
+            "(yinz-declare-pane)",
+            r#"(yinz-declare-pane-unless "mode" "hidden")"#,
+        ),
+    )
+    .unwrap();
+    test.load(second).unwrap();
+    assert_eq!(test.bridge.all_plugin_ids().len(), 2);
 }

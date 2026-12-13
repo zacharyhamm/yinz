@@ -13,6 +13,7 @@ pub mod animation;
 pub mod cli;
 pub mod diagnostics;
 pub mod envs;
+pub mod pane_declaration;
 pub mod text;
 pub mod text_input;
 pub mod ui_components;

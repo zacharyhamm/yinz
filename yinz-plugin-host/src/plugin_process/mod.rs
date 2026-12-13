@@ -87,7 +87,7 @@ impl Drop for ActiveScope {
 #[cfg(test)]
 use describe_observation::{Event as Report, Probe};
 #[cfg(test)]
-pub(crate) use tests::{describe_observation, source_observation};
+pub(crate) use tests::{describe_observation, preparation_observation, source_observation};
 
 #[cfg(test)]
 use crate::steel::repl::ReplPoll;
@@ -437,6 +437,8 @@ impl PluginProcess {
             .resolved_source_path
             .clone()
             .unwrap_or_else(|| path.clone());
+        #[cfg(test)]
+        let stamp = preparation_observation::stamp(&recipe);
         let (module, launch, role) = recipe.prepare(&path, &env, worker)?;
         env.generation = Some(generation);
         env.workers
@@ -517,6 +519,15 @@ impl PluginProcess {
         if env.cancel.load(Ordering::Acquire) || client_cancel.load(Ordering::Acquire) {
             bail!(CANCELLED_BY_HOST)
         }
+        #[cfg(test)]
+        preparation_observation::record(&source_path, || {
+            preparation_observation::Event::Consume(
+                preparation_observation::ProcessId::new(&env, initialization.plugin.generation),
+                initialization.role.clone(),
+                path.clone(),
+                stamp,
+            )
+        });
         let interrupt = runtime.interruption_handle();
         let watcher = {
             #[cfg(test)]

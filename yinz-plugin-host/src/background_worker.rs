@@ -135,6 +135,19 @@ impl Workers {
         #[cfg(test)]
         tests::observe(&spec.path, tests::Step::Spawn);
         let generation = next_generation()?;
+        #[cfg(test)]
+        {
+            use crate::plugin_process::preparation_observation as trace;
+            trace::record(&spec.path, || {
+                trace::Event::Spawn(
+                    trace::ProcessId::new(&env, self.parent_generation),
+                    generation,
+                    name.clone(),
+                    trace::stamp(&spec.recipe),
+                    source_guard.as_ref().map(trace::Allocation::of),
+                )
+            });
+        }
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();

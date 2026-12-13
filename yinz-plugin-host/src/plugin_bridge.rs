@@ -8,7 +8,7 @@ use crate::pipes::{
     apply_pipe_message_to_plugin, pipes_to_block_or_unblock, report_pipe_changes, PendingPipes,
     PipeOutcomes,
 };
-use crate::plugin_loader::{script_source, PluginLoader};
+use crate::plugin_loader::PluginLoader;
 use crate::plugin_map::{
     AtomicEvent, PluginConfiguration, PluginEnv, PluginMap, RunningPlugin, RunningPluginEntry,
     Subscriptions,
@@ -112,6 +112,7 @@ mod permission_requests;
 pub(crate) mod picker;
 
 pub struct PluginBridge {
+    runner: Arc<dyn crate::runner::Runner>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) web: crate::web_host::WebHost,
@@ -321,6 +322,7 @@ impl PluginBridge {
             &connected_clients,
         ));
         Ok(PluginBridge {
+            runner: Arc::new(crate::steel::preparation::Steel),
             worker_image: None,
             web: Default::default(),
             permission_requests: BTreeMap::new(),

@@ -2147,7 +2147,7 @@ owning issue.
 | Typed synchronous success models and SDK codec | `yinz-plugin-protocol/src/reply_models.rs`, `reply.rs` | Select and project bare successes for every command | #398 | **Implemented** |
 | Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
 | Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
-| Pre-load pane scan | `yinz-steel/src/manifest.rs`, plugin bridge | Kept as a Steel-runner extension; the manifest `pane` field for other runners | #402 | **Decision** |
+| Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest preparation follows separately. | #402, #406 | **Implemented** for Steel |
 | Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
 | Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |

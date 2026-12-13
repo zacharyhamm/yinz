@@ -1,11 +1,12 @@
 use crate::plugin_bridge::LoadingContext;
 use crate::plugin_map::{PluginEnv, PluginMap, RunningPlugin, CANCELLED_BY_HOST};
 use crate::plugin_panes::Surface;
+use crate::runner::{Entry, PreparedEntry, Runner};
 use crate::{ClientId, PluginId};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -18,7 +19,7 @@ use yinz_types::{internal_ids::TabId, pane_size::Size};
 use {
     yinz_config::plugins::PluginConfig, yinz_types::data::InputMode,
     yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
-    yinz_types::input::layout::RunPluginLocation, yinz_types::input::plugins::PluginAliases,
+    yinz_types::input::plugins::PluginAliases,
 };
 
 fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir: &PathBuf) {
@@ -32,31 +33,6 @@ fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir:
     }
 }
 
-/// Keep the selected entry and its publication lock together through prefetch,
-/// client cloning and each asynchronous named worker's first evaluation.
-#[derive(Clone, Debug)]
-pub(crate) struct ScriptSource {
-    pub(crate) path: PathBuf,
-    pub(crate) source: Arc<str>,
-    guard: Option<Arc<fs::File>>,
-}
-
-impl ScriptSource {
-    fn installed(path: PathBuf, guard: Option<Arc<fs::File>>) -> Result<Self> {
-        let source = yinz_steel::modules::SourceRoot::file(&path, None)?.read_entry()?;
-        Ok(Self {
-            path,
-            source: source.into(),
-            guard,
-        })
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static BEFORE_SOURCE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
-
 pub(crate) fn script_start_error(config: &PluginConfig) -> String {
     format!(
         "failed to start the script plugin at '{}'",
@@ -64,140 +40,13 @@ pub(crate) fn script_start_error(config: &PluginConfig) -> String {
     )
 }
 
-pub(crate) fn script_source<'a>(
-    plugin_config: &'a PluginConfig,
-    directories: impl IntoIterator<Item = &'a Path>,
-    data_dir: &Path,
-) -> Result<ScriptSource> {
-    use yinz_steel_builtins::{builtin_path, source_read_guard};
-
-    // Initial lock and missing-builtin diagnostics precede the loader's
-    // startup context. Only the subsequent lookup and read get that context.
-    let initial = match &plugin_config.location {
-        RunPluginLocation::Yinz(tag) if plugin_config.is_builtin() => {
-            let tag = tag.to_string();
-            let path = builtin_path(data_dir, &tag)?;
-            let guard = source_read_guard(&path)?.map(Arc::new);
-            return builtin_path(data_dir, &tag)
-                .and_then(|path| ScriptSource::installed(path, guard))
-                .with_context(|| script_start_error(plugin_config));
-        },
-        RunPluginLocation::File(path) => source_read_guard(path)?.map(Arc::new),
-        _ => None,
-    };
-    resolve_script_source(plugin_config, directories, initial)
-        .with_context(|| script_start_error(plugin_config))
-}
-
-fn resolve_script_source<'a>(
-    plugin_config: &'a PluginConfig,
-    directories: impl IntoIterator<Item = &'a Path>,
-    direct_guard: Option<Arc<fs::File>>,
-) -> Result<ScriptSource> {
-    use yinz_steel_builtins::{source_path, source_read_guard};
-
-    // A direct installed URL may only exist in the session's retained tree.
-    if let RunPluginLocation::File(path) = &plugin_config.location {
-        let retained = source_path(path)?;
-        if &retained != path {
-            return ScriptSource::installed(retained, direct_guard);
-        }
-    }
-
-    let directories: Vec<_> = directories.into_iter().collect();
-    let (path, source) = plugin_config.resolve_source_in(directories.iter().copied())?;
-    let canonical = path
-        .canonicalize()
-        .context("resolve selected plugin entrypoint")?;
-    if let Some(guard) = direct_guard
-        && path == canonical
-        && matches!(&plugin_config.location, RunPluginLocation::File(declared) if declared == &path)
-    {
-        return Ok(ScriptSource {
-            path,
-            source: source.into(),
-            guard: Some(guard),
-        });
-    }
-
-    // A relative URL can land in a different installation, including via
-    // a directory symlink. Discovery bytes cannot cross a publication.
-    #[cfg(test)]
-    BEFORE_SOURCE_LOCK.with(|hook| {
-        if let Some(before) = hook.take() {
-            before();
-        }
-    });
-    // A symlinked user directory can spell plugins/builtins while pointing
-    // at ordinary files. Only use that spelling for a retained generation.
-    let lock = match source_read_guard(&canonical)? {
-        None if path != canonical && source_path(&path)? != path => source_read_guard(&path)?,
-        lock => lock,
-    };
-    let Some(lock) = lock else {
-        return Ok(ScriptSource {
-            path: canonical,
-            source: source.into(),
-            guard: None,
-        });
-    };
-    drop(source);
-    let guard = Some(Arc::new(lock));
-    let recheck = || -> Result<()> {
-        anyhow::ensure!(
-            path.canonicalize()
-                .context("recheck installed plugin entrypoint")?
-                == canonical,
-            "installed plugin selection changed during lookup"
-        );
-        Ok(())
-    };
-    recheck()?;
-    let retained = source_path(&path)?;
-    if retained != path {
-        return ScriptSource::installed(retained, guard);
-    }
-    if path != canonical {
-        let retained = source_path(&canonical)?;
-        if retained != canonical {
-            // The alias resolves to the installed file for permissions, reload and
-            // diagnostics. Steel maps that path to this same snapshot for imports.
-            return Ok(ScriptSource {
-                path: canonical,
-                ..ScriptSource::installed(retained, guard)?
-            });
-        }
-    }
-    let (checked, source) = plugin_config.resolve_source_in(directories)?;
-    anyhow::ensure!(
-        checked == path,
-        "installed plugin selection changed during lookup"
-    );
-    recheck()?;
-    Ok(ScriptSource {
-        path: canonical,
-        source: source.into(),
-        guard,
-    })
-}
-
 /// What a pane declaration amounts to, in the words of the errors below.
-fn describe_pane(declared: bool) -> &'static str {
+pub(crate) fn describe_pane(declared: bool) -> &'static str {
     if declared {
         "a pane"
     } else {
         "no pane"
     }
-}
-
-/// The load error for a module whose evaluated declaration differs from the scan of its source.
-pub(crate) fn pane_declaration_mismatch(scanned: bool, evaluated: bool) -> String {
-    format!(
-        "(yinz-declare-pane) must appear literally at the top level of the entry file (found {}, \
-         evaluated {})",
-        describe_pane(scanned),
-        describe_pane(evaluated)
-    )
 }
 
 /// The error for an instance whose entry file no longer declares what its plugin was loaded
@@ -212,6 +61,7 @@ fn pane_declaration_changed(loaded: bool, declared: bool) -> String {
 }
 
 pub struct PluginLoader {
+    runner: Arc<dyn Runner>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     #[cfg(test)]
@@ -226,7 +76,7 @@ pub struct PluginLoader {
     /// The entry source the prepare step read for the pane declaration, so the module
     /// evaluated is the one that was scanned. Shared rather than copied: the load evaluates it
     /// once for every connected client.
-    prefetched_source: Option<ScriptSource>,
+    prefetched_source: Option<PreparedEntry>,
     /// The pane declaration the prepare step scanned in `prefetched_source`.
     prefetched_declaration: Option<bool>,
     pick_request: Option<yinz_types::pick::PickRequest>,
@@ -294,6 +144,7 @@ impl PluginLoader {
             paths: loading_context.paths.clone(),
             web: loading_context.web.clone(),
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
+            runner: loading_context.runner,
             panes: loading_context.panes,
             prefetched_source: loading_context.prefetched_source,
             prefetched_declaration: loading_context.prefetched_declaration,
@@ -402,31 +253,39 @@ impl PluginLoader {
         // A load, and the instances it clones for the other clients, evaluate the source its
         // declaration was scanned from. An instance for a client attaching to a running plugin
         // reads the entry again, as it always has, so that it runs what is on disk.
-        let ScriptSource {
-            path,
-            source,
-            guard,
-        } = match &self.prefetched_source {
-            Some(selected) => selected.clone(),
+        #[cfg(test)]
+        {
+            use crate::plugin_process::preparation_observation as trace;
+            trace::record(&self.plugin_config.path, || trace::Event::Loader {
+                plugin: self.plugin_id,
+                client: self.client_id,
+                ticket: self.load_id,
+                scanned: self.prefetched_declaration,
+                prefetch: self.prefetched_source.as_ref().map(trace::Input::prepared),
+                thread: std::thread::current().id(),
+            });
+        }
+        let fresh;
+        let prepared = match &self.prefetched_source {
+            Some(selected) => selected,
             None => {
-                let selected = script_source(
+                let entry = self.runner.read_entry(
                     &self.plugin_config,
                     [
                         self.user_plugin_dir.as_deref(),
                         self.site_plugin_dir.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten(),
+                    ],
                     &self.yinz_data_dir,
                 )?;
-                self.check_declaration_unchanged(&selected.source)
+                fresh = self
+                    .check_declaration_unchanged(entry)
                     .with_context(err_context)?;
-                selected
+                &fresh
             },
         };
 
         let mut plugin_env = self.create_plugin_env();
-        plugin_env.resolved_source_path = Some(path.clone());
+        plugin_env.resolved_source_path = Some(prepared.path.clone());
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             anyhow::ensure!(
@@ -448,7 +307,7 @@ impl PluginLoader {
                 self.client_cancel.clone()
             };
             let mut process = match super::plugin_process::PluginProcess::start(
-                crate::steel::spec(source.clone(), &path),
+                self.runner.spec(prepared).with_context(err_context)?,
                 plugin_env,
                 client_cancel,
             ) {
@@ -462,17 +321,21 @@ impl PluginLoader {
             process
                 .probe
                 .record(crate::plugin_process::describe_observation::Event::Initialized);
-            if let Err(error) = self.check_pane_declaration(&mut process) {
+            if let Err(error) = self.check_pane_declaration(prepared, &mut process) {
                 process.dispose_with_cleanup(false);
                 return Err(error).with_context(err_context);
             }
             let workers_started = (|| -> Result<()> {
                 if process.env().surface != Surface::Headless {
                     process.env().require_capability("render")?;
+                    #[cfg(test)]
+                    crate::plugin_process::preparation_observation::capability(&process, "render");
                 }
-                let names = process.worker_names()?;
+                let names = self.runner.worker_names(prepared, &mut process)?;
                 if !names.is_empty() {
                     process.env().require_capability("workers")?;
+                    #[cfg(test)]
+                    crate::plugin_process::preparation_observation::capability(&process, "workers");
                 }
                 let mut seen = std::collections::HashSet::new();
                 for name in names {
@@ -482,9 +345,9 @@ impl PluginLoader {
                     if let Some(workers) = &process.env().workers {
                         workers.spawn(
                             name,
-                            crate::steel::spec(source.clone(), &path),
+                            self.runner.spec(prepared)?,
                             self.worker_env(process.env()),
-                            guard.clone(),
+                            prepared.guard.clone(),
                         )?;
                     }
                 }
@@ -533,12 +396,15 @@ impl PluginLoader {
                     configuration.apply_to(&mut plugin.lock().unwrap());
                 }
             }
-            plugin_map.insert(
+            let previous = plugin_map.insert(
                 self.plugin_id,
                 self.client_id,
                 plugin.clone(),
                 subscriptions,
-            )
+            );
+            #[cfg(test)]
+            registration.record(crate::plugin_process::describe_observation::Event::Registered);
+            previous
         };
         if let Some((previous, _)) = previous {
             previous.lock().unwrap().dispose();
@@ -589,21 +455,17 @@ impl PluginLoader {
     ///
     /// An entry Steel cannot read is left to evaluation, which names its syntax error: what such
     /// source declares is only a guess, and a mismatch of the guess would hide that error.
-    fn check_declaration_unchanged(&self, source: &str) -> Result<()> {
-        let Some(loaded) = self.panes.lock().unwrap().scanned(self.plugin_id) else {
-            return Ok(());
-        };
-        let Some(declaration) = yinz_steel::manifest::readable_pane_declaration(source)
-            .context("reading the plugin's pane declaration")?
-        else {
-            return Ok(());
-        };
-        let declared =
-            declaration.applies(self.plugin_config.initial_userspace_configuration.inner());
-        if declared != loaded {
-            bail!("{}", pane_declaration_changed(loaded, declared));
+    fn check_declaration_unchanged(&self, entry: Entry) -> Result<PreparedEntry> {
+        let loaded = self.panes.lock().unwrap().scanned(self.plugin_id);
+        let prepared = self.runner.prepare(entry, loaded.is_some())?;
+        if let (Some(loaded), Some(declaration)) = (loaded, &prepared.declaration) {
+            let declared =
+                declaration.applies(self.plugin_config.initial_userspace_configuration.inner());
+            if declared != loaded {
+                bail!("{}", pane_declaration_changed(loaded, declared));
+            }
         }
-        Ok(())
+        Ok(prepared)
     }
 
     /// The evaluated module must declare what the prepare step's scan found: a declaration
@@ -615,22 +477,28 @@ impl PluginLoader {
     /// plugin's.
     fn check_pane_declaration(
         &self,
+        prepared: &PreparedEntry,
         process: &mut super::plugin_process::PluginProcess,
     ) -> Result<()> {
+        if !prepared.confirm_if_scanned {
+            return Ok(());
+        }
         let scanned = self
             .prefetched_declaration
             .or_else(|| self.panes.lock().unwrap().scanned(self.plugin_id));
         let Some(scanned) = scanned else {
             return Ok(());
         };
-        let evaluated =
-            process.pane_declared(self.plugin_config.initial_userspace_configuration.inner())?;
+        let evaluated = self.runner.pane_declared(
+            process,
+            self.plugin_config.initial_userspace_configuration.inner(),
+        )?;
         #[cfg(test)]
         process.probe.record(
             crate::plugin_process::describe_observation::Event::Comparing(scanned, evaluated),
         );
         if evaluated != scanned {
-            bail!("{}", pane_declaration_mismatch(scanned, evaluated));
+            bail!("{}", self.runner.mismatch(scanned, evaluated));
         }
         #[cfg(test)]
         process

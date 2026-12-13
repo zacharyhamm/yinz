@@ -47,6 +47,8 @@ pub struct PinnedExecutor {
 /// several cleanup jobs for one plugin (one per client, in `PluginBridge::unload_plugin`)
 /// must therefore unregister from the last one only; see `execute_plugin_unload`.
 struct ExecutorState {
+    #[cfg(test)]
+    before_load: Option<LoadObserver>,
     // Sparse: Some(thread) for a live slot, None for a reclaimed one. A vacant slot
     // is reused before the vector grows, so churning `max_threads` plugins through
     // load/unload cannot strand every later plugin on thread 0.
@@ -54,6 +56,13 @@ struct ExecutorState {
     // plugin_id -> its pinned thread index.
     assignments: HashMap<PluginId, usize>,
     update_pause: Option<crate::update_quiescence::PauseGate>,
+}
+
+#[cfg(test)]
+struct LoadObserver {
+    plugin: PluginId,
+    sends: Arc<AtomicUsize>,
+    hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ExecutorState {
@@ -290,6 +299,8 @@ impl PinnedExecutor {
             #[cfg(test)]
             producer,
             state: Arc::new(Mutex::new(ExecutorState {
+                #[cfg(test)]
+                before_load: Default::default(),
                 threads: vec![Some(thread_0)],
                 assignments: HashMap::new(),
                 update_pause: None,
@@ -550,6 +561,21 @@ impl PinnedExecutor {
         thread_idx
     }
 
+    #[cfg(test)]
+    pub(crate) fn before_load(
+        &self,
+        plugin: PluginId,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Arc<AtomicUsize> {
+        let sends = Arc::new(AtomicUsize::new(0));
+        self.state.lock().unwrap().before_load = Some(LoadObserver {
+            plugin,
+            sends: sends.clone(),
+            hook: Some(Box::new(hook)),
+        });
+        sends
+    }
+
     /// Execute job pinned to plugin's assigned thread
     #[cfg(test)]
     pub fn execute_for_plugin<F>(&self, plugin_id: PluginId, f: F)
@@ -576,7 +602,7 @@ impl PinnedExecutor {
         // thread it names are read together, so a concurrent unregister/shrink cannot
         // reclaim the slot between the two and strand this job. The channel is
         // unbounded, so sending under the lock never blocks.
-        let state = self.state.lock().unwrap();
+        let state = &mut *self.state.lock().unwrap();
         let Some(&thread_idx) = state.assignments.get(&plugin_id) else {
             log::error!("Failed to find thread for plugin with id: {}", plugin_id);
             return false;
@@ -599,6 +625,17 @@ impl PinnedExecutor {
             enqueued_at: Instant::now(),
             work: Box::new(f),
         };
+        #[cfg(test)]
+        if let Job::Work { tag, .. } = &job
+            && tag.label == "load"
+            && let Some(observer) = &mut state.before_load
+            && observer.plugin == tag.plugin_id
+        {
+            observer.sends.fetch_add(1, Ordering::Relaxed);
+            if let Some(observe) = observer.hook.take() {
+                observe();
+            }
+        }
         if thread.sender.send(job).is_err() {
             // Thread died unexpectedly - this is a critical error
             thread.jobs_in_flight.fetch_sub(1, Ordering::SeqCst);

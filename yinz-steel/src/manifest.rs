@@ -23,39 +23,10 @@
 
 use anyhow::{anyhow, Result};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+pub use yinz_types::pane_declaration::PaneDeclaration;
 
 const DECLARE: &str = "yinz-declare-pane";
 const DECLARE_UNLESS: &str = "yinz-declare-pane-unless";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PaneDeclaration {
-    None,
-    Always,
-    /// Declared unless the load configuration maps `key` to exactly `value`.
-    Unless {
-        key: String,
-        value: String,
-    },
-}
-
-impl PaneDeclaration {
-    pub fn applies(&self, configuration: &BTreeMap<String, String>) -> bool {
-        match self {
-            Self::None => false,
-            Self::Always => true,
-            Self::Unless { key, value } => configuration.get(key) != Some(value),
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        match self {
-            Self::None => "none".to_owned(),
-            Self::Always => "always".to_owned(),
-            Self::Unless { key, value } => format!("unless {key}={value}"),
-        }
-    }
-}
 
 /// Read the declaration from the literal top-level forms of an entry file.
 ///

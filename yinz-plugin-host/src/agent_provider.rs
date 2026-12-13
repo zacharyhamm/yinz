@@ -12,7 +12,8 @@ pub fn inspect_agent_provider(location: &str, data_dir: &Path) -> Result<AgentPr
     };
     let (path, source) = if let Some(tag) = location.strip_prefix("yinz:") {
         let path = yinz_steel_builtins::builtin_path(data_dir, tag)?;
-        let source = yinz_steel::modules::SourceRoot::file(&path, None)?.read_entry()?;
+        let source =
+            crate::steel::preparation::read_entry(&crate::steel::source_root(&path, None)?)?;
         (path, source)
     } else {
         let path = Path::new(location)

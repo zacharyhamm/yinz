@@ -1,4 +1,4 @@
-use super::script_source;
+use crate::steel::preparation::script_source;
 use yinz_config::plugins::PluginConfig;
 use yinz_types::data::PluginTag;
 use yinz_types::input::layout::{RunPlugin, RunPluginLocation};

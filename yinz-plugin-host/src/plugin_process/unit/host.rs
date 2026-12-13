@@ -611,7 +611,8 @@ fn session_repl(data: Option<&Path>) -> (PluginProcess, ReplReplies) {
     let (sender, receiver) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(sender));
     let plugin = if let Some(data) = data {
-        let selected = crate::plugin_loader::script_source(&env.plugin_config, None, data).unwrap();
+        let selected =
+            crate::steel::preparation::script_source(&env.plugin_config, None, data).unwrap();
         env.resolved_source_path = Some(selected.path.clone());
         PluginProcess::new(&selected.source, &selected.path, env, Arc::default()).unwrap()
     } else {
@@ -4036,6 +4037,7 @@ pub(crate) mod describe_observation {
         Inactive,
         Comparing(bool, bool),
         Matched,
+        Registered,
         RegistrationSkipped,
         Interrupted,
         Disposed,
@@ -4736,4 +4738,155 @@ fn v1_repl_and_web_capture_boundaries() {
     assert_eq!(write[0]["Call"]["operation"], json!({"Web":{"request":{}}}));
     assert_eq!(read[0]["Finished"]["output"], "web");
     assert_eq!(read[0]["Finished"]["diagnostics"], "message\n");
+}
+
+/// A single ordered trace per stationary entry. Neither the hooks nor the
+/// recorded identities keep the entry or its publication lease alive.
+pub(crate) mod preparation_observation {
+    use super::*;
+    use crate::plugin_panes::Surface;
+    use crate::runner::PreparedEntry;
+    use crate::{ClientId, PluginId};
+    use std::{
+        fs::File,
+        path::PathBuf,
+        sync::{LazyLock, Weak},
+    };
+    use yinz_bus::plugins::PluginInstanceId;
+    use yinz_test_support::Watched;
+
+    #[derive(Debug)]
+    pub(crate) struct Allocation<T: ?Sized>(Weak<T>);
+    impl<T: ?Sized> Allocation<T> {
+        pub fn of(value: &Arc<T>) -> Self {
+            Self(Arc::downgrade(value))
+        }
+        pub fn expired(&self) -> bool {
+            self.0.upgrade().is_none()
+        }
+    }
+    impl<T: ?Sized> Clone for Allocation<T> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+    impl<T: ?Sized> PartialEq for Allocation<T> {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.ptr_eq(&other.0)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct Input {
+        pub path: PathBuf,
+        pub source: Option<Allocation<str>>,
+        pub guard: Option<Allocation<File>>,
+    }
+    impl Input {
+        pub fn selected(entry: &crate::runner::Entry) -> Self {
+            Self {
+                path: entry.path.clone(),
+                source: entry.source.as_ref().map(Allocation::of),
+                guard: entry.guard.as_ref().map(Allocation::of),
+            }
+        }
+        pub fn prepared(entry: &PreparedEntry) -> Self {
+            Self {
+                path: entry.path.clone(),
+                source: entry.source.as_ref().map(Allocation::of),
+                guard: entry.guard.as_ref().map(Allocation::of),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct ProcessId {
+        pub plugin: PluginId,
+        pub client: ClientId,
+        pub instance: PluginInstanceId,
+        pub generation: u64,
+        pub path: Option<PathBuf>,
+    }
+    impl ProcessId {
+        pub fn new(env: &PluginEnv, generation: u64) -> Self {
+            Self {
+                plugin: env.plugin_id,
+                client: env.client_id,
+                instance: env.instance_id,
+                generation,
+                path: env.resolved_source_path.clone(),
+            }
+        }
+    }
+
+    pub(crate) type Stamp = Option<(Option<usize>, Allocation<str>)>;
+    pub(crate) fn stamp(recipe: &Recipe) -> Stamp {
+        let Recipe::Steel(spec) = recipe else {
+            return None;
+        };
+        let (serial, source) = spec.observation();
+        Some((serial, Allocation(source)))
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Event {
+        Read(usize, ThreadId),
+        Resolved,
+        Selected(usize, Input),
+        Prepare(Input, bool, ThreadId),
+        Prepared(
+            Input,
+            Option<yinz_types::pane_declaration::PaneDeclaration>,
+            bool,
+        ),
+        Enqueue(Option<(Option<bool>, Option<Surface>, bool)>, Vec<PluginId>),
+        Loader {
+            plugin: PluginId,
+            client: ClientId,
+            ticket: Option<u64>,
+            scanned: Option<bool>,
+            prefetch: Option<Input>,
+            thread: ThreadId,
+        },
+        Factory(usize, Input),
+        Consume(ProcessId, v::Role, PathBuf, Stamp),
+        Evaluated(u64),
+        Host(ClientId, u64, describe_observation::Event),
+        Call(u64, &'static str),
+        Confirm(ProcessId, BTreeMap<String, String>),
+        Confirmed(ProcessId, bool),
+        Capability(u64, &'static str),
+        Discover(ProcessId, Input),
+        Names(ProcessId, Input, Vec<String>, Vec<String>),
+        Spawn(ProcessId, u64, String, Stamp, Option<Allocation<File>>),
+        Released(u64),
+        Bound(u64, String),
+    }
+
+    pub(crate) type Trace = Watched<Vec<Event>>;
+    static TRACES: LazyLock<Mutex<HashMap<PathBuf, Trace>>> = LazyLock::new(Mutex::default);
+    pub(crate) struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TRACES.lock().unwrap().remove(&self.0);
+        }
+    }
+    pub(crate) fn observe(path: &Path, trace: Trace) -> Guard {
+        assert!(TRACES.lock().unwrap().insert(path.into(), trace).is_none());
+        Guard(path.into())
+    }
+    pub(crate) fn record(path: &Path, event: impl FnOnce() -> Event) {
+        let trace = TRACES.lock().unwrap().get(path).cloned();
+        if let Some(trace) = trace {
+            trace.lock().push(event());
+        }
+    }
+    pub(crate) fn resolved(path: &Path) {
+        record(path, || Event::Resolved);
+    }
+    pub(crate) fn capability(process: &PluginProcess, name: &'static str) {
+        if let Some(path) = &process.env().resolved_source_path {
+            record(path, || Event::Capability(process.generation(), name));
+        }
+    }
 }

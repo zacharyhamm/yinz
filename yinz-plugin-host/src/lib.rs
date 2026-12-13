@@ -13,6 +13,7 @@ pub use compilation_worker::run_compilation_worker;
 mod event;
 mod host_bridge;
 mod plugin_process;
+mod runner;
 mod steel;
 #[doc(hidden)]
 pub use steel::dispatch_steel_worker;

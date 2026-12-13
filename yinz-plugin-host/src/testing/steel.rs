@@ -48,8 +48,8 @@ impl TestPaths for Sources {
             }
         }
         // Keep URL decoding here; the source resolver uses filesystem path characters.
-        let confined_root = yinz_steel::modules::SourceRoot::file(&self.entry, Some(&root))?;
-        confined_root.resolve_from_root(relative.as_path())?;
+        let confined_root = crate::steel::source_root(&self.entry, Some(&root))?;
+        crate::steel::preparation::resolve_from_root(&confined_root, relative.as_path())?;
         let path = path.canonicalize().context("resolve Scheme test target")?;
         anyhow::ensure!(
             path.starts_with(&root) && path.is_file(),
@@ -338,8 +338,7 @@ impl State {
                     .context("parse copy source URL")?
                     .to_file_path()
                     .map_err(|_| anyhow!("invalid copy source path"))?;
-                let mut sources =
-                    yinz_steel::modules::SourceRoot::file(&path, Some(&self.sources.root))?;
+                let mut sources = crate::steel::source_root(&path, Some(&self.sources.root))?;
                 let location = self
                     .session
                     .as_mut()
@@ -385,9 +384,8 @@ impl State {
                 plugin.eval(r#"
                     (define (yinz-log value) (yinz-command (hash "__yinz_test_log" (string-append (if (string? value) value (to-string value)) "\n"))))
                 "#)?;
-                let mut root =
-                    yinz_steel::modules::SourceRoot::file(&path, Some(&self.sources.root))?;
-                let source = root.read_entry()?;
+                let mut root = crate::steel::source_root(&path, Some(&self.sources.root))?;
+                let source = crate::steel::preparation::read_entry(&root)?;
                 let evaluated = plugin.eval_with_source_root(&source, &mut root)?;
                 if !evaluated.output.is_empty() {
                     self.capture.lock().unwrap().log(&evaluated.output)?;
@@ -400,7 +398,7 @@ impl State {
                 // entry source finds.
                 // Both read the configuration as the host passes it: string values only.
                 let host_configuration = string_configuration(&configuration);
-                let scanned = yinz_steel::manifest::pane_declaration(&source)
+                let scanned = crate::steel::preparation::pane_declaration(&source)
                     .context("reading the plugin's pane declaration")?
                     .applies(&host_configuration);
                 let evaluated: bool = serde_json::from_value(
@@ -410,7 +408,7 @@ impl State {
                 anyhow::ensure!(
                     scanned == evaluated,
                     "{}",
-                    crate::plugin_loader::pane_declaration_mismatch(scanned, evaluated)
+                    crate::steel::preparation::pane_declaration_mismatch(scanned, evaluated)
                 );
                 {
                     let mut capture = self.capture.lock().unwrap();
@@ -673,8 +671,8 @@ pub(super) fn execute(request: Request) -> Result<Value> {
             .canonicalize()
             .context("resolve Scheme test root")?,
     };
-    let mut root = yinz_steel::modules::SourceRoot::file(&sources.entry, Some(&sources.root))?;
-    let source = root.read_entry()?;
+    let mut root = crate::steel::source_root(&sources.entry, Some(&sources.root))?;
+    let source = crate::steel::preparation::read_entry(&root)?;
     let capture = Arc::new(Mutex::new(Capture {
         journal: request.journal.context("missing test output journal")?,
         ..Default::default()
