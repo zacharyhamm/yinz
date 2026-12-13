@@ -2421,6 +2421,15 @@ fn update_new_saved_config(
         .map(thread_bus::ThreadConfigChange::from)
         .collect();
     if let SaveScope::Mixed { shared, overlays } = scope {
+        // Plugin identity ignores cwd. If no client update will carry the
+        // winning launch directories, deliver them once through the writer.
+        if changes.is_empty()
+            && shared.plugins.aliases.iter().any(|(name, alias)| {
+                alias_cwd(&state.thread_config, name) != alias.initial_cwd.as_deref()
+            })
+        {
+            changes.push((client, state.get_client_configuration(&client)).into());
+        }
         for change in &mut changes {
             let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases

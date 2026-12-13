@@ -2503,7 +2503,20 @@ plugins {{ tool location="file:/saved.scm"; }}"#
         let with_mouse = format!("mouse_mode false\n{nested}");
         let declaration = r#"plugins { tool location="yinz:configuration" { cwd "/lower"; }; }"#;
         for all in [false, true] {
-            for edit in [nested, with_mouse.as_str(), declaration] {
+            for (edit, disk_target, live_cwd) in [
+                (nested, "configuration", "/winner"),
+                (nested, "configuration", "/private"),
+                (with_mouse.as_str(), "configuration", "/winner"),
+                (declaration, "configuration", "/winner"),
+                // Only the directory can require delivery at the same URL.
+                (nested, "strider", "/winner"),
+                (nested, "strider", "/private"),
+            ] {
+                let group = if disk_target == "strider" {
+                    r#"tool; "yinz:configuration";"#
+                } else {
+                    ""
+                };
                 let f = Fixture::new(&[CLIENT]);
                 let layers = f.dir.path().join("config.d");
                 std::fs::create_dir_all(&layers).unwrap();
@@ -2515,36 +2528,60 @@ plugins {{ tool location="file:/saved.scm"; }}"#
                 let seed = f.seed(&format!(
                     r#"{A}
 mouse_mode false
-overlay_tab_plugins {{}}
-plugins {{ tool location="yinz:configuration" {{ cwd "/winner"; }}; }}"#
+overlay_tab_plugins {{ {group} }}
+plugins {{ tool location="yinz:{disk_target}" {{ cwd "/winner"; }}; }}"#
                 ));
                 f.apply(
                     CLIENT,
-                    r#"mouse_mode true
-plugins {
-    tool location="yinz:strider" { cwd "/winner"; view "private"; }
+                    &format!(
+                        r#"mouse_mode true
+plugins {{
+    tool location="yinz:strider" {{ cwd "{live_cwd}"; view "private"; }}
     unrelated location="file:/other.scm"
-}"#,
+}}"#
+                    ),
                     false,
                     false,
                 )
                 .unwrap();
                 let disk = seed.resolved.plugins.aliases["tool"].clone();
                 let mut expected = f.client_config(CLIENT).plugins;
-                assert_ne!(expected.aliases["tool"].location, disk.location);
+                if disk_target == "strider" {
+                    assert_eq!(expected.aliases["tool"].location, disk.location);
+                } else {
+                    assert_ne!(expected.aliases["tool"].location, disk.location);
+                }
+                assert_eq!(
+                    expected.aliases["tool"].initial_cwd.as_deref(),
+                    Some(Path::new(live_cwd))
+                );
                 assert_eq!(
                     expected.aliases["tool"].configuration.inner()["view"],
                     "private"
                 );
                 if edit == declaration {
                     expected.aliases.insert("tool".into(), disk.clone());
+                } else {
+                    expected.aliases.get_mut("tool").unwrap().initial_cwd = Some("/winner".into());
                 }
+                f.with(|s| {
+                    assert_eq!(
+                        alias_cwd(&s.session_configuration.thread_config, "tool"),
+                        Some(Path::new(live_cwd))
+                    );
+                });
                 f.drain();
 
                 f.apply(CLIENT, &format!("{B}\n{edit}"), true, all).unwrap();
                 let check_alias = |config: &Config| {
                     assert_eq!(config.plugins.aliases["tool"], expected.aliases["tool"]);
                     assert_eq!(alias_cwd(config, "tool"), Some(Path::new("/winner")));
+                    if !group.is_empty() {
+                        let first = &config.resolved_overlay_tab_plugins().unwrap()[0];
+                        assert_eq!(first.location, "yinz:strider");
+                        assert_eq!(first.configuration["view"], "private");
+                        assert_eq!(first.initial_cwd.as_deref(), Some(Path::new("/winner")));
+                    }
                 };
                 let check = || {
                     let live = f.client_config(CLIENT);
@@ -2558,14 +2595,20 @@ plugins {
                     });
                 };
                 check();
-                if edit == nested {
+                if edit == nested && live_cwd == "/winner" {
                     assert!(matches!(f.messages().as_slice(), [
                         PluginInstruction::ReplacePluginRunners(table),
                         PluginInstruction::ConfigWritten(CLIENT),
                     ] if table["demo"].program == "B"));
                     f.silent();
                 } else {
-                    mixed_save_screen(&f, &expected);
+                    let screen = mixed_save_screen(&f, &expected);
+                    assert_eq!(
+                        screen.overlay_tab_plugins,
+                        f.client_config(CLIENT)
+                            .resolved_overlay_tab_plugins()
+                            .unwrap()
+                    );
                     f.drain();
                 }
                 let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
@@ -2598,10 +2641,12 @@ plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
             // An unchanged winner keeps the active tabs. A real cwd change
             // selects the recipient's validated tabs, even at the same URL.
             let conflict = r#"web { address "192.0.2.1"; allow_non_loopback true; }"#;
-            for (peer_cwd, peer_web, label) in [
-                ("/winner", conflict, "Active"),
-                ("/peer", conflict, "tool"),
-                ("/winner", "", "Active"),
+            for (peer_cwd, peer_web, label, change_mouse) in [
+                ("/winner", conflict, "Active", true),
+                ("/peer", conflict, "tool", true),
+                ("/winner", "", "Active", true),
+                // The writer already has /winner. Only the threads need the new cwd.
+                ("/peer", "", "Active", false),
             ] {
                 let peer = ClientId::new(2);
                 let f = Fixture::new(&[CLIENT, peer]);
@@ -2609,7 +2654,9 @@ plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
                 std::fs::create_dir_all(&layers).unwrap();
                 std::fs::write(layers.join("zz.kdl"), winner).unwrap();
                 let seed = f.seed(&format!("{A}\nmouse_mode false\n{web}\n{winner}\n{tabs}"));
-                f.apply(CLIENT, "mouse_mode true", false, false).unwrap();
+                if change_mouse {
+                    f.apply(CLIENT, "mouse_mode true", false, false).unwrap();
+                }
                 f.apply(
                     peer,
                     &format!(
