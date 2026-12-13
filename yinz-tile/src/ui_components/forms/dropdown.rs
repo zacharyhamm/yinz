@@ -60,6 +60,9 @@ pub(super) struct Dropdown {
     max_visible_options: usize,
     /// The option rows currently on screen, as `(option index, rectangle)`.
     last_option_rects: Vec<(usize, Rect)>,
+    /// Full-list indices only identify a value within one version of the list.
+    options_revision: u64,
+    drawn_revision: u64,
     /// Visible match positions, including wheel movement pending a redraw.
     window: std::ops::Range<usize>,
     keep_window: bool,
@@ -72,6 +75,8 @@ impl Default for Dropdown {
             highlighted: None,
             max_visible_options: DEFAULT_MAX_VISIBLE_OPTIONS,
             last_option_rects: vec![],
+            options_revision: 0,
+            drawn_revision: 0,
             window: 0..0,
             keep_window: false,
         }
@@ -79,6 +84,14 @@ impl Default for Dropdown {
 }
 
 impl Dropdown {
+    pub(super) fn options_changed(&mut self) {
+        self.options_revision = self.options_revision.wrapping_add(1);
+    }
+
+    pub(super) fn current_drawn_revision(&self) -> Option<u64> {
+        (self.drawn_revision == self.options_revision).then_some(self.drawn_revision)
+    }
+
     pub(super) fn set_max_visible_options(&mut self, rows: usize) {
         self.max_visible_options = rows.max(1);
     }
@@ -240,6 +253,7 @@ impl Dropdown {
         max_rows: usize,
     ) {
         self.last_option_rects.clear();
+        self.drawn_revision = self.options_revision;
         let visible_rows = self.max_visible_options.min(max_rows);
         if !self.keep_window || self.window.len() != visible_rows.min(self.matches.len()) {
             let (start, _, end) = list_window(self.matches.len(), visible_rows, self.highlighted);

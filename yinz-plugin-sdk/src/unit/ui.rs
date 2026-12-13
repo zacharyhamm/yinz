@@ -268,6 +268,20 @@ impl Plugin for Editor {
     }
 
     fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
+        if let Event::CustomMessage(name, payload) = &event
+            && name == "refresh-mode"
+        {
+            let options = payload.lines().map(String::from).collect();
+            if let Some(select) = self.form.select_by_id_mut("mode") {
+                select.set_options(options);
+            } else {
+                self.form
+                    .combo_by_id_mut("mode")
+                    .unwrap()
+                    .set_suggestions(options);
+            }
+            return true;
+        }
         self.action = form_event(&mut self.form, &event);
         self.hovered = self
             .form
@@ -636,26 +650,33 @@ fn sdk_ui_input_clipped_dropdown_keeps_hovered_row_for_click_and_enter() {
     }
 }
 
+fn mode_dropdown<const N: usize>(
+    combo: bool,
+    options: [&str; N],
+) -> (Form, Text, Option<usize>, &'static str) {
+    if combo {
+        (
+            Form::new().combo("mode", "Mode", Combo::new(options)),
+            Text::new("Mode:  ▾").color_range(0, 6..),
+            None,
+            "",
+        )
+    } else {
+        (
+            Form::new().select("mode", "Mode", Select::new(options)),
+            Text::new("Mode: "),
+            Some(0),
+            "One",
+        )
+    }
+}
+
 #[test]
 fn sdk_ui_input_wheel_browses_clipped_dropdowns_before_click_or_escape() {
     use FormEvent::*;
     let options = ["One", "Two", "Three", "Four", "Five"];
     for combo in [false, true] {
-        let (form, prompt, initial, value) = if combo {
-            (
-                Form::new().combo("mode", "Mode", Combo::new(options)),
-                Text::new("Mode:  ▾").color_range(0, 6..),
-                None,
-                "",
-            )
-        } else {
-            (
-                Form::new().select("mode", "Mode", Select::new(options)),
-                Text::new("Mode: "),
-                Some(0),
-                "One",
-            )
-        };
+        let (form, prompt, initial, value) = mode_dropdown(combo, options);
         for cancel in [false, true] {
             let mut test = editor(form.clone(), (0, 0));
             update(&mut test, key(BareKey::Enter), FocusMoved);
@@ -700,6 +721,57 @@ fn sdk_ui_input_wheel_browses_clipped_dropdowns_before_click_or_escape() {
                 dropdown_frame(&mut test, closed, &[], None, None);
             }
             assert!(test.plugin().form.overlay_rect().is_none());
+        }
+    }
+}
+
+#[test]
+fn sdk_ui_input_dropdown_refresh_rejects_stale_clicks() {
+    use FormEvent::*;
+    let options = ["One", "Two"];
+    for combo in [false, true] {
+        let (form, prompt, initial, value) = mode_dropdown(combo, options);
+        for refresh_first in [false, true] {
+            for redraw in [false, true] {
+                let mut test = editor(form.clone(), (0, 0));
+                update(&mut test, key(BareKey::Enter), FocusMoved);
+                let cursor = Some((6, 0));
+                dropdown_frame(&mut test, prompt.clone(), &options, initial, cursor);
+                let press = Event::Mouse(Mouse::LeftClick(2, 2));
+                let release = Event::Mouse(Mouse::Release(2, 2));
+                if !refresh_first {
+                    update(&mut test, press.clone(), FocusMoved);
+                }
+                let refresh = Event::CustomMessage("refresh-mode".into(), "One\nOther\nTwo".into());
+                check_turn(
+                    &test.update(actor(1), refresh).unwrap(),
+                    Value::Unit,
+                    true,
+                    "",
+                );
+                if refresh_first {
+                    update(&mut test, press.clone(), Ignored);
+                }
+                let draw = |test: &mut Harness<Editor>| {
+                    let (row, caret) = if combo && !refresh_first {
+                        (Text::new("Mode:  ▾").dim_range(6..), None)
+                    } else {
+                        (prompt.clone(), cursor)
+                    };
+                    dropdown_frame(test, row, &["One", "Other", "Two"], initial, caret);
+                };
+                if redraw {
+                    draw(&mut test);
+                }
+                update(&mut test, release.clone(), Ignored);
+                assert_eq!(test.plugin().form.text("mode"), value);
+                // The refreshed list stays open. A new gesture can choose Other.
+                draw(&mut test);
+                update(&mut test, press, FocusMoved);
+                update(&mut test, release, FieldChanged("mode".into()));
+                assert_eq!(test.plugin().form.text("mode"), "Other");
+                test.verify().unwrap();
+            }
         }
     }
 }
@@ -866,6 +938,63 @@ fn sdk_ui_input_scrolled_checkbox_survives_only_matching_releases() {
         update(&mut test, release, Ignored);
         assert_eq!(test.plugin().form.checked("active"), toggle);
         test.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_ui_input_scrolled_choice_press_keeps_the_visible_row() {
+    use FormEvent::*;
+    let options = ["One", "Two"];
+    for (form, column, action) in [
+        (
+            name().radio("mode", "Mode", RadioGroup::new(options)),
+            15,
+            FieldChanged("mode".into()),
+        ),
+        (
+            name().select("mode", "Mode", Select::new(options)),
+            8,
+            FocusMoved,
+        ),
+        (
+            name().combo("mode", "Mode", Combo::new(options)),
+            7,
+            FocusMoved,
+        ),
+    ] {
+        for (redraw, rows, release_row, activate) in [
+            (false, 2, 0, true),
+            (true, 2, 0, true),
+            (true, 2, 1, false),
+            (true, 1, 0, false),
+        ] {
+            let mut form = form.clone().button("save", Button::new("Save"));
+            for _ in 0..2 {
+                assert_eq!(form_event(&mut form, &key(BareKey::Tab)), FocusMoved);
+            }
+            assert_eq!(form.focused_id(), Some("save"));
+            form.render_buffer_in_viewport(0, 0, 40, 2);
+            let press = Event::Mouse(Mouse::LeftClick(0, column));
+            assert_eq!(form_event(&mut form, &press), FocusMoved);
+            assert_eq!(form.focused_id(), Some("mode"));
+            if redraw {
+                let frame = form.render_buffer_in_viewport(0, 0, 40, rows);
+                if form.radio_by_id("mode").is_some() {
+                    assert!(frame.output.contains("ytext;14/0/"));
+                }
+            }
+            let release = Event::Mouse(Mouse::Release(release_row, column));
+            let expected = if activate { action.clone() } else { Ignored };
+            assert_eq!(form_event(&mut form, &release), expected);
+            assert_eq!(form_event(&mut form, &release), Ignored);
+            if let Some(select) = form.select_by_id("mode") {
+                assert_eq!(select.is_open(), activate);
+            } else if let Some(combo) = form.combo_by_id("mode") {
+                assert_eq!(combo.is_open(), activate);
+            } else {
+                assert_eq!(form.text("mode"), if activate { "Two" } else { "One" });
+            }
+        }
     }
 }
 

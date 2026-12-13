@@ -117,6 +117,9 @@ impl Select {
     /// which is the only choice that is still valid.
     pub fn set_options(&mut self, options: Vec<String>) {
         let previously_selected = self.selected_option().map(|o| o.to_string());
+        if self.options != options {
+            self.dropdown.options_changed();
+        }
         self.options = options;
         self.selected = match previously_selected {
             Some(label) => self.options.iter().position(|option| option == &label).or(

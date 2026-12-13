@@ -296,6 +296,8 @@ pub struct Form {
     /// Option row sampled by the hover immediately preceding a wheel event.
     wheel_row: Option<usize>,
     last_viewport: Rect,
+    /// Keep the covered area until redraw, even if a refresh closed the list.
+    last_overlay: Option<Rect>,
     first_row: usize,
     first_button: usize,
     compact_labels: bool,
@@ -310,18 +312,25 @@ pub struct Form {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PressTarget {
     Button(usize),
-    Checkbox {
+    Row {
         field: usize,
+        control: RowControl,
         pin_row: bool,
     },
-    /// Field index and the option under the pointer.
-    Radio(usize, usize),
-    /// The row of a widget with a list: released on it, a closed list opens and
-    /// an open one closes again.
-    DropdownRow(usize),
-    ComboArrow(usize),
-    /// Field index and the option in the open dropdown.
-    DropdownOption(usize, usize),
+    DropdownOption {
+        field: usize,
+        option: usize,
+        /// The direct mouse handler retains its original index-only matching.
+        revision: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowControl {
+    Checkbox,
+    Radio(usize),
+    DropdownRow,
+    ComboArrow,
 }
 
 impl Default for Form {
@@ -343,6 +352,7 @@ impl Form {
             pressed: None,
             wheel_row: None,
             last_viewport: Rect::default(),
+            last_overlay: None,
             first_row: 0,
             first_button: 0,
             compact_labels: false,
@@ -523,6 +533,15 @@ impl Form {
 
     fn set_focus(&mut self, focus: Focus) {
         self.wheel_row = None;
+        if let Some(PressTarget::Row {
+            field,
+            pin_row: true,
+            ..
+        }) = self.pressed
+            && focus != Focus::Field(field)
+        {
+            self.pressed = None;
+        }
         // A dropdown left open over a field the user has moved away from keeps
         // taking up the rows below it with a list nothing is pointing at.
         if self.focus != Some(focus) {
@@ -884,9 +903,10 @@ impl Form {
 
     /// Route a gesture against the rendered viewport, including across redraws.
     /// Wheel events scroll the open list under the preceding hover.
-    /// Keep hovered options and pressed checkboxes in place, hit the visible
-    /// combo arrow, and treat caret movement as an undo boundary. Use this for
-    /// the whole gesture. Steel retains the original [Self::handle_mouse] rules.
+    /// Keep hovered options and pressed controls in place, and reject clicks
+    /// on stale options. Hit the visible combo arrow and treat caret movement
+    /// as an undo boundary. Use this for the whole gesture. Steel retains the
+    /// original [Self::handle_mouse] rules.
     pub fn handle_mouse_in_viewport(&mut self, mouse: Mouse) -> FormEvent {
         self.route_mouse(mouse, true)
     }
@@ -950,7 +970,19 @@ impl Form {
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
             if let Some(option) = dropdown.option_at(x, y) {
-                self.pressed = Some(PressTarget::DropdownOption(i, option));
+                let revision = if use_viewport {
+                    let Some(revision) = dropdown.list_mut().current_drawn_revision() else {
+                        return FormEvent::Ignored;
+                    };
+                    Some(revision)
+                } else {
+                    None
+                };
+                self.pressed = Some(PressTarget::DropdownOption {
+                    field: i,
+                    option,
+                    revision,
+                });
                 self.set_focus(Focus::Field(i));
                 return FormEvent::FocusMoved;
             }
@@ -963,6 +995,11 @@ impl Form {
                 // caret in.
                 dropdown.close();
             }
+        }
+
+        if use_viewport && self.last_overlay.is_some_and(|rect| rect.contains(x, y)) {
+            // A Combo can close when its suggestions disappear before the next draw.
+            return FormEvent::Ignored;
         }
 
         for i in 0..self.buttons.len() {
@@ -992,22 +1029,25 @@ impl Form {
                 }
                 input.set_cursor_position(cursor);
             };
-            match &mut field.widget {
+            let control = match &mut field.widget {
                 // Put the cursor where the press landed, not just at the end —
                 // clicking into the middle of a word and typing at the end of
                 // it is exactly the sort of thing that makes a field feel
                 // broken. Text is the one widget with nothing to activate, so
                 // this is all a press on it ever does.
-                Widget::Text(input) => place_caret(input, rect.columns),
-                Widget::Select(_) => self.pressed = Some(PressTarget::DropdownRow(i)),
+                Widget::Text(input) => {
+                    place_caret(input, rect.columns);
+                    None
+                },
+                Widget::Select(_) => Some(RowControl::DropdownRow),
                 // A combo is a text field with a marker on the end: the marker
                 // is the control, and the rest of the row is text to put the
                 // caret in.
                 Widget::Combo(combo) => {
                     if use_viewport && combo.arrow_contains(x) {
-                        self.pressed = Some(PressTarget::ComboArrow(i));
+                        Some(RowControl::ComboArrow)
                     } else if !use_viewport && combo.marker_contains(x) {
-                        self.pressed = Some(PressTarget::DropdownRow(i));
+                        Some(RowControl::DropdownRow)
                     } else {
                         let columns = if use_viewport {
                             combo.rendered_text_columns()
@@ -1015,23 +1055,20 @@ impl Form {
                             rect.columns
                         };
                         place_caret(combo.input_mut(), columns);
+                        None
                     }
                 },
-                Widget::Checkbox(_) => {
-                    self.pressed = Some(PressTarget::Checkbox {
-                        field: i,
-                        pin_row: use_viewport,
-                    });
-                },
-                Widget::Radio(radio) => {
-                    if let Some(option) = radio.option_at(x, y) {
-                        self.pressed = Some(PressTarget::Radio(i, option));
-                    }
-                },
-            }
+                Widget::Checkbox(_) => Some(RowControl::Checkbox),
+                Widget::Radio(radio) => radio.option_at(x, y).map(RowControl::Radio),
+            };
+            self.pressed = control.map(|control| PressTarget::Row {
+                field: i,
+                control,
+                pin_row: use_viewport,
+            });
             let radio_active = self.radio_active
                 && self.focus == Some(Focus::Field(i))
-                && matches!(self.pressed, Some(PressTarget::Radio(_, _)));
+                && matches!(control, Some(RowControl::Radio(_)));
             self.set_focus(Focus::Field(i));
             // Keep the active radio's options in place across a render before release.
             self.radio_active = radio_active;
@@ -1063,7 +1100,46 @@ impl Form {
                 }
                 FormEvent::ButtonPressed(id.clone())
             },
-            PressTarget::Checkbox { field: i, .. } => {
+            PressTarget::Row { field, control, .. } => self.release_row(field, control, x, y),
+            PressTarget::DropdownOption {
+                field: i,
+                option,
+                revision,
+            } => {
+                let field = &mut self.fields[i];
+                let id = field.id.clone();
+                let before = (
+                    field.text().to_owned(),
+                    field.select().and_then(Select::selected_index),
+                );
+                let Some(dropdown) = field.dropdown_mut() else {
+                    return FormEvent::Ignored;
+                };
+                if dropdown.option_at(x, y) != Some(option)
+                    || (revision.is_some()
+                        && dropdown.list_mut().current_drawn_revision() != revision)
+                {
+                    return FormEvent::Ignored;
+                }
+                dropdown.commit_option(option);
+                self.editing = false;
+                if before
+                    != (
+                        field.text().to_owned(),
+                        field.select().and_then(Select::selected_index),
+                    )
+                {
+                    FormEvent::FieldChanged(id)
+                } else {
+                    FormEvent::FocusMoved
+                }
+            },
+        }
+    }
+
+    fn release_row(&mut self, i: usize, control: RowControl, x: usize, y: usize) -> FormEvent {
+        match control {
+            RowControl::Checkbox => {
                 if !self.field_row_contains(i, x, y) {
                     return FormEvent::Ignored;
                 }
@@ -1075,7 +1151,7 @@ impl Form {
                 checkbox.toggle();
                 FormEvent::FieldChanged(id)
             },
-            PressTarget::Radio(i, option) => {
+            RowControl::Radio(option) => {
                 let field = &mut self.fields[i];
                 let id = field.id.clone();
                 let Some(radio) = field.radio_mut() else {
@@ -1091,8 +1167,8 @@ impl Form {
                     FormEvent::Ignored
                 }
             },
-            PressTarget::DropdownRow(i) | PressTarget::ComboArrow(i) => {
-                if matches!(pressed, PressTarget::ComboArrow(_))
+            RowControl::DropdownRow | RowControl::ComboArrow => {
+                if control == RowControl::ComboArrow
                     && !self.fields[i]
                         .combo()
                         .is_some_and(|combo| combo.arrow_contains(x))
@@ -1115,32 +1191,6 @@ impl Form {
                     dropdown.open();
                 }
                 FormEvent::FocusMoved
-            },
-            PressTarget::DropdownOption(i, option) => {
-                let field = &mut self.fields[i];
-                let id = field.id.clone();
-                let before = (
-                    field.text().to_owned(),
-                    field.select().and_then(Select::selected_index),
-                );
-                let Some(dropdown) = field.dropdown_mut() else {
-                    return FormEvent::Ignored;
-                };
-                if dropdown.option_at(x, y) != Some(option) {
-                    return FormEvent::Ignored;
-                }
-                dropdown.commit_option(option);
-                self.editing = false;
-                if before
-                    != (
-                        field.text().to_owned(),
-                        field.select().and_then(Select::selected_index),
-                    )
-                {
-                    FormEvent::FieldChanged(id)
-                } else {
-                    FormEvent::FocusMoved
-                }
             },
         }
     }
@@ -1173,7 +1223,9 @@ impl Form {
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
             if use_viewport {
-                if let Some(rect) = dropdown.overlay_rect().filter(|r| r.contains(x, y)) {
+                if let Some(rect) = dropdown.overlay_rect().filter(|r| r.contains(x, y))
+                    && dropdown.list_mut().current_drawn_revision().is_some()
+                {
                     let row = y - rect.y;
                     changed |= dropdown.list_mut().hover_row(row);
                     self.wheel_row = buttonless.then_some(row);
@@ -1313,28 +1365,20 @@ impl Form {
         overlay_bottom: Option<usize>,
     ) -> RenderBuffer {
         let mut buffer = RenderBuffer::default();
-        // Focusing a visible checkbox must not scroll it away from a pending
-        // release. A changed viewport invalidates the press even if the same
-        // coordinates happen to hit the checkbox again.
+        // The focus change on press must not move a visible control before
+        // release. Resizing cancels the press even if the same coordinates hit.
         let viewport_rect = Rect::new(x, y, width, rows);
         if viewport_rect != self.last_viewport {
             self.wheel_row = None;
+            if matches!(self.pressed, Some(PressTarget::Row { pin_row: true, .. })) {
+                self.pressed = None;
+            }
         }
-        if let Some(PressTarget::Checkbox {
-            field,
-            pin_row: true,
-        }) = self.pressed
-            && (viewport_rect != self.last_viewport || self.focus != Some(Focus::Field(field)))
-        {
-            self.pressed = None;
-        }
-        if !matches!(
-            self.pressed,
-            Some(PressTarget::Checkbox { pin_row: true, .. })
-        ) {
+        if !matches!(self.pressed, Some(PressTarget::Row { pin_row: true, .. })) {
             self.first_row = self.viewport_start(rows);
         }
         self.last_viewport = viewport_rect;
+        self.last_overlay = None;
         let start = self.first_row;
         let end = start.saturating_add(rows).min(self.height());
 
@@ -1503,6 +1547,9 @@ impl Form {
                     })
                     .unwrap_or(0);
                 dropdown.render_overlay(&mut buffer, max_rows);
+                if let Some(rect) = dropdown.overlay_rect() {
+                    self.last_overlay = Some(rect);
+                }
             }
         }
         buffer

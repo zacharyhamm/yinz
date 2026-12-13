@@ -120,6 +120,9 @@ impl Combo {
     /// there is no selection to keep, because the value is the text and the list
     /// only ever offered to fill it in.
     pub fn set_suggestions(&mut self, suggestions: Vec<String>) {
+        if self.suggestions != suggestions {
+            self.dropdown.options_changed();
+        }
         self.suggestions = suggestions;
         if self.open {
             self.refilter();

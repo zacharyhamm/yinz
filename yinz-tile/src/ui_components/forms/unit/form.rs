@@ -1234,6 +1234,106 @@ fn the_marker_toggles_the_list_and_the_rest_of_the_row_takes_the_caret() {
 }
 
 #[test]
+fn viewport_choice_refresh_does_not_click_through_the_last_overlay() {
+    use FormEvent::*;
+    for combo in [false, true] {
+        let form = if combo {
+            Form::new().combo("mode", "Mode", Combo::new(["One", "Two"]))
+        } else {
+            Form::new().select("mode", "Mode", Select::new(["One", "Two"]))
+        };
+        let mut form = form.checkbox("active", "Active", Checkbox::new(false));
+        form.handle_key(key(BareKey::Enter));
+        form.render_buffer_in_viewport(0, 0, 40, 3);
+        assert!(form.overlay_rect().unwrap().contains(9, 1));
+        if combo {
+            // Removing all suggestions closes the Combo before it can redraw.
+            form.combo_by_id_mut("mode")
+                .unwrap()
+                .set_suggestions(vec![]);
+        } else {
+            form.select_by_id_mut("mode").unwrap().set_options(vec![]);
+        }
+        let press = Mouse::LeftClick(1, 9);
+        let release = Mouse::Release(1, 9);
+        assert_eq!(form.handle_mouse_in_viewport(press), Ignored);
+        assert_eq!(form.handle_mouse_in_viewport(release), Ignored);
+        assert_eq!(form.focused_id(), Some("mode"));
+        assert!(!form.checked("active"));
+        form.render_buffer_in_viewport(0, 0, 40, 3);
+        assert_eq!(form.handle_mouse_in_viewport(press), FocusMoved);
+        assert_eq!(
+            form.handle_mouse_in_viewport(release),
+            FieldChanged("active".into())
+        );
+    }
+}
+
+#[test]
+fn viewport_choice_refresh_distinguishes_new_options_from_identical_updates() {
+    use FormEvent::*;
+    let mut form = Form::new().select("mode", "Mode", Select::new(["One", "Two"]));
+    form.handle_key(key(BareKey::Enter));
+    form.render_buffer_in_viewport(0, 0, 40, 3);
+    let press = Mouse::LeftClick(2, 2);
+    let release = Mouse::Release(2, 2);
+    let mut direct = form.clone();
+    let mut unchanged = form.clone();
+    let replacement = vec!["One".into(), "Other".into()];
+    form.select_by_id_mut("mode")
+        .unwrap()
+        .set_options(replacement.clone());
+    assert_eq!(form.handle_mouse_in_viewport(Mouse::Hover(2, 2)), Ignored);
+    assert_eq!(
+        form.select_by_id("mode").unwrap().highlighted_option(),
+        Some("One")
+    );
+
+    assert_eq!(unchanged.handle_mouse_in_viewport(press), FocusMoved);
+    unchanged
+        .select_by_id_mut("mode")
+        .unwrap()
+        .set_options(vec!["One".into(), "Two".into()]);
+    assert_eq!(
+        unchanged.handle_mouse_in_viewport(release),
+        FieldChanged("mode".into())
+    );
+    assert_eq!(unchanged.text("mode"), "Two");
+
+    // The handler used by Steel retains its original index-based behavior.
+    assert_eq!(direct.handle_mouse(press), FocusMoved);
+    direct
+        .select_by_id_mut("mode")
+        .unwrap()
+        .set_options(replacement);
+    assert_eq!(direct.handle_mouse(release), FieldChanged("mode".into()));
+    assert_eq!(direct.text("mode"), "Other");
+}
+
+#[test]
+fn viewport_choice_press_cancels_on_focus_change_and_preserves_direct_mouse_rules() {
+    use FormEvent::*;
+    let mut form = Form::new()
+        .field("name", "Name", TextInput::empty())
+        .select("mode", "Mode", Select::new(["One", "Two"]))
+        .button("save", Button::new("Save"));
+    assert!(form.focus_on("save"));
+    form.render_buffer_in_viewport(0, 0, 40, 2);
+    let mut direct = form.clone();
+    let press = Mouse::LeftClick(0, 8);
+    let release = Mouse::Release(0, 8);
+    assert_eq!(form.handle_mouse_in_viewport(press), FocusMoved);
+    assert_eq!(form.handle_key(key(BareKey::Tab)), FocusMoved);
+    assert_eq!(form.handle_mouse_in_viewport(release), Ignored);
+    assert!(!form.select_by_id("mode").unwrap().is_open());
+
+    assert_eq!(direct.handle_mouse(press), FocusMoved);
+    direct.render_buffer_in_viewport(0, 0, 40, 2);
+    assert_eq!(direct.handle_mouse(release), Ignored);
+    assert!(direct.field_row_contains(1, 8, 1));
+}
+
+#[test]
 fn viewport_mouse_pins_a_scrolled_combo_until_keyboard_navigation() {
     let combo = Combo::new(["One", "Two", "Three", "Four", "Five"]);
     let mut form = Form::new().combo("mode", "Mode", combo);
