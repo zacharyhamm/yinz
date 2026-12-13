@@ -1086,6 +1086,20 @@ impl DiskSource {
             // use the same names, leaving unrelated thread aliases intact.
             shared.plugins.merge(background_aliases);
             let tabs_changed = overlay_identity_changed(active, &shared);
+            // Keep a child edit's surviving siblings when a peer failed an
+            // unrelated edit. Restoring a background alias can make tabs added
+            // by the session editor collide even if the remaining list resolves.
+            // In that case fall through to the reconciled writer's group.
+            if recovery.is_none()
+                && matches!(failed_peer_tabs, Some(TabEdit::Child))
+                && let Ok(effective) =
+                    yinz_config::editor::apply(&shared, &save.staged.editor_overrides)
+            {
+                return SaveScope::Mixed {
+                    shared: Box::new(effective),
+                    overlays: OverlayDelivery::Shared,
+                };
+            }
             // A nested cwd edit on an existing alias is complete after
             // reconciliation. Validate it with the retained group once, so a
             // private tab label cannot replace the other shared alias fields.
@@ -1099,13 +1113,6 @@ impl DiskSource {
                 })
             };
             let overlays = match recovery {
-                // A child edit is relative to the active list. Keep its siblings
-                // across all deliveries even if a peer failed an unrelated edit.
-                None if matches!(failed_peer_tabs, Some(TabEdit::Child))
-                    && shared.resolved_overlay_tab_plugins().is_ok() =>
-                {
-                    OverlayDelivery::Shared
-                },
                 _ if failed_peer_tabs.is_some() || (retained_tabs && tabs_changed) => {
                     // Detection reads the first map and the screen keeps the
                     // last. Choose one reconciled group for the session.

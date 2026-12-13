@@ -3893,9 +3893,14 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
         }
     }
 
-    fn save_background_plugins(f: &Fixture, fragment: String, all: bool) -> Vec<PluginInstruction> {
+    fn save_background_plugins(
+        f: &Fixture,
+        writer: ClientId,
+        fragment: String,
+        all: bool,
+    ) -> Vec<PluginInstruction> {
         if !all {
-            f.apply(CLIENT, &fragment, true, false).unwrap();
+            f.apply(writer, &fragment, true, false).unwrap();
             return f.messages();
         }
         // load_plugins defers completion until the host answers the list request.
@@ -3980,7 +3985,7 @@ plugins {{ unrelated location="file:/other.scm"; {alias} }}
                 f.drain();
                 expected.aliases.insert("helper".into(), helper.clone());
 
-                let messages = save_background_plugins(&f, format!("{B}\n{restore}"), all);
+                let messages = save_background_plugins(&f, CLIENT, format!("{B}\n{restore}"), all);
                 let [ReplacePluginRunners(table), Reconfigure {
                     client_id: CLIENT,
                     plugin_aliases,
@@ -4102,7 +4107,7 @@ overlay_tab_plugins { helper; }"#,
             assert_eq!(tabs[0].configuration["show_hidden_files"], "false");
             f.drain();
 
-            let messages = save_background_plugins(&f, format!("{B}\n{restore}"), all);
+            let messages = save_background_plugins(&f, CLIENT, format!("{B}\n{restore}"), all);
             check_shared_overlay_deliveries(&f, &expected, messages);
             let check = || {
                 for (id, before) in &clients {
@@ -4150,13 +4155,34 @@ overlay_tab_plugins { helper; }"#,
 
     #[test]
     fn plugin_runners_mixed_save_restores_background_alias_with_session_editor_tabs() {
+        check_background_alias_with_session_editor_tabs(false, "yinz:strider");
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_keeps_session_editor_tabs_after_peer_child_replay_fails() {
+        check_background_alias_with_session_editor_tabs(true, "yinz:strider");
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_keeps_valid_shared_companion_after_peer_child_replay_fails() {
+        check_background_alias_with_session_editor_tabs(true, "yinz:file-finder");
+    }
+
+    fn check_background_alias_with_session_editor_tabs(failed_peer: bool, companion: &str) {
         use yinz_config::editor;
         use yinz_types::configuration::{Destination, Edit, Patch};
 
-        let peer = ClientId::new(2);
         let restore = "load_plugins clear-defaults=true { helper; }";
         for all in [false, true] {
-            let f = Fixture::new(&[CLIENT, peer]);
+            let mut attached = vec![CLIENT, ClientId::new(2)];
+            if failed_peer {
+                attached.push(ClientId::new(3));
+            }
+            let f = Fixture::new(&attached);
+            // The all-client save takes the first interactive client as writer.
+            let mut ids = f.state.read().unwrap().interactive_client_ids();
+            let departed = ids.pop().unwrap();
+            let writer = ids[0];
             std::fs::create_dir_all(f.managed().parent().unwrap()).unwrap();
             std::fs::write(
                 f.managed(),
@@ -4165,6 +4191,7 @@ overlay_tab_plugins { helper; }"#,
 plugins {{
     helper location="yinz:strider"
     companion location="yinz:configuration"
+    aux location="file:/aux.scm" {{ cwd "/old"; }}
 }}
 {restore}
 overlay_tab_plugins {{}}"#
@@ -4196,52 +4223,90 @@ overlay_tab_plugins {{}}"#
                 }))
                 .unwrap();
             });
-            f.apply(
-                peer,
-                r#"load_plugins clear-defaults=true {}
-plugins {
-    helper location="yinz:configuration"
-    companion location="yinz:strider"
-    unrelated location="file:/other.scm"
+            let mut fragment = format!("{B}\n{restore}");
+            if failed_peer {
+                let peer = ids[1];
+                f.apply(
+                    peer,
+                    r#"configuration_edits { remove "plugins" "aux"; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                fragment.push_str(
+                    r#"
+configuration_edits {
+    set "plugins" "aux" "cwd" { cwd "/old"; }
+    remove "overlay_tab_plugins" "helper"
 }"#,
+                );
+                let error = f
+                    .dirs()
+                    .replay_saved_settings(None, &f.client_config(peer), &fragment)
+                    .unwrap_err();
+                assert!(error.diagnostic_message().contains("alias aux requires"));
+            }
+            f.apply(
+                departed,
+                &format!(
+                    r#"load_plugins clear-defaults=true {{}}
+plugins {{
+    helper location="yinz:configuration"
+    companion location="{companion}"
+    unrelated location="file:/other.scm"
+}}"#
+                ),
                 false,
                 false,
             )
             .unwrap();
-            f.state.write().unwrap().remove_client(peer);
+            f.state.write().unwrap().remove_client(departed);
             f.with(|s| {
-                s.session_configuration.remove_client(peer);
-                s.senders.session.retire_attachment(peer);
+                s.session_configuration.remove_client(departed);
+                s.senders.session.retire_attachment(departed);
                 let active = &s.session_configuration.thread_config;
-                let reversed = active.resolved_overlay_tab_plugins().unwrap();
-                assert_eq!(reversed[0].location, tabs[1].location);
-                assert_eq!(reversed[1].location, tabs[0].location);
+                let active_tabs = active.resolved_overlay_tab_plugins().unwrap();
+                assert_eq!(active_tabs[0].location, tabs[1].location);
+                assert_eq!(active_tabs[1].location, companion);
+                // Only a collision with the restored helper needs the writer's companion.
+                if companion != tabs[0].location {
+                    expected.plugins.aliases.insert(
+                        "companion".into(),
+                        active.plugins.aliases["companion"].clone(),
+                    );
+                }
                 expected.plugins.aliases.insert(
                     "unrelated".into(),
                     active.plugins.aliases["unrelated"].clone(),
                 );
             });
-            let writer = f.client_config(CLIENT);
-            assert!(writer.background_plugins.is_empty());
-            assert_eq!(writer.resolved_overlay_tab_plugins().unwrap(), tabs);
+            let clients: Vec<_> = ids.iter().map(|&id| (id, f.client_config(id))).collect();
+            for (_, before) in &clients {
+                assert!(before.background_plugins.is_empty());
+                assert_eq!(before.resolved_overlay_tab_plugins().unwrap(), tabs);
+            }
             f.drain();
 
-            let messages = save_background_plugins(&f, format!("{B}\n{restore}"), all);
+            let messages = save_background_plugins(&f, writer, fragment, all);
             check_shared_overlay_deliveries(&f, &expected, messages);
+            let shared_tabs = expected.resolved_overlay_tab_plugins().unwrap();
             let check = || {
-                let live = f.client_config(CLIENT);
-                assert_eq!(live.plugin_runners["demo"].program, "B");
-                assert_eq!(live.background_plugins, expected.background_plugins);
-                assert_eq!(live.plugins, writer.plugins);
-                assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), tabs);
+                for (id, before) in &clients {
+                    let live = f.client_config(*id);
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    assert_eq!(live.background_plugins, expected.background_plugins);
+                    assert_eq!(live.plugins, before.plugins);
+                    assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), tabs);
+                }
                 f.with(|s| {
                     let state = &s.session_configuration;
                     let shared = &state.thread_config;
                     assert_eq!(shared.plugins, expected.plugins);
-                    assert_eq!(shared.background_plugins, live.background_plugins);
-                    assert_eq!(shared.resolved_overlay_tab_plugins().unwrap(), tabs);
+                    assert_eq!(shared.background_plugins, expected.background_plugins);
+                    assert_eq!(shared.resolved_overlay_tab_plugins().unwrap(), shared_tabs);
+                    assert_eq!(state.saved_config.plugin_runners["demo"].program, "B");
                     // The group is a session override, including after the save.
-                    for base in [&state.saved_config, &state.runtime_config[&CLIENT]] {
+                    for base in state.runtime_config.values().chain([&state.saved_config]) {
                         assert_eq!(base.overlay_tab_plugins, Some(vec![]));
                     }
                 });
