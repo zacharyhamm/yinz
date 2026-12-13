@@ -957,6 +957,7 @@ struct DiskSource {
 #[derive(Default)]
 struct OverlayRecovery {
     explicit_tabs: bool,
+    edited_cwds: HashSet<String>,
     missing_aliases: HashSet<String>,
 }
 
@@ -1057,12 +1058,16 @@ impl DiskSource {
             let touches_tabs = overlay_identity_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
             let tabs_changed = overlay_identity_changed(active, &shared);
-            // Only compare directories after reconciliation. A losing cwd
-            // edit must not displace the active group or its other aliases.
+            // A nested cwd edit on an existing alias is complete after
+            // reconciliation. Validate it with the retained group once, so a
+            // private tab label cannot replace the other shared alias fields.
+            // Full declarations and missing bases still need source selection.
             let needs_dependency = |recovery: &OverlayRecovery| {
                 active.overlay_tab_plugins.iter().flatten().any(|tab| {
                     recovery.missing_aliases.contains(&tab.location)
-                        || alias_cwd(active, &tab.location) != alias_cwd(&shared, &tab.location)
+                        || (!recovery.edited_cwds.contains(&tab.location)
+                            && alias_cwd(active, &tab.location)
+                                != alias_cwd(&shared, &tab.location))
                 })
             };
             let overlays = match recovery {
@@ -1171,6 +1176,24 @@ impl DiskSource {
                 missing_aliases = self.replay_alias_edits(&mut shared.plugins, &patches);
             }
         }
+        // A later reset or replacement can cancel a nested directory edit.
+        let mut edited_cwds = HashSet::new();
+        for patch in &patches {
+            match patch.path.as_slice() {
+                [root] if root == "plugins" => edited_cwds.clear(),
+                [root, name] if root == "plugins" => {
+                    edited_cwds.remove(name);
+                },
+                [root, name, field] if root == "plugins" && field == "cwd" => {
+                    if patch.reset {
+                        edited_cwds.remove(name);
+                    } else {
+                        edited_cwds.insert(name.clone());
+                    }
+                },
+                _ => {},
+            }
+        }
         let catalog = editor::catalog();
         patches.retain(|patch| {
             catalog
@@ -1189,6 +1212,7 @@ impl DiskSource {
         }
         Ok(OverlayRecovery {
             explicit_tabs,
+            edited_cwds,
             missing_aliases,
         })
     }
