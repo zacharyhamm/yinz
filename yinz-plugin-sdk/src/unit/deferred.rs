@@ -1173,6 +1173,177 @@ fn sdk_picker_survives_resize() {
     }
 }
 
+#[derive(Default)]
+struct PickerFrame {
+    picker: Option<TaskId>,
+    status: Rc<RefCell<Option<String>>>,
+    sibling_renders: usize,
+}
+
+impl Plugin for PickerFrame {
+    const CAPABILITIES: Capabilities = Frames::CAPABILITIES;
+
+    fn render_frame(&mut self, _: usize, columns: usize, h: &mut Host<'_>) -> Frame {
+        if h.actor() == &actor(2) {
+            self.sibling_renders += 1;
+            return Frame::Pending(h.defer(|h| h.finish_frame("sibling")).unwrap());
+        }
+        if let Some(status) = self.status.borrow().as_ref() {
+            return Frame::Ready(format!("{columns} {status}"));
+        }
+        if columns != 80 && self.picker.is_none() {
+            return Frame::Pending(
+                h.defer(move |h| h.finish_frame(format!("{columns} previous")))
+                    .unwrap(),
+            );
+        }
+        let status = self.status.clone();
+        let id = h
+            .pick(options(None), move |h, result| {
+                assert_eq!(h.actor(), &actor(1));
+                mark(h, 7)?;
+                let message = match result {
+                    Ok(Some(path)) => path,
+                    Ok(None) => "Dismissed".into(),
+                    Err(message) => message,
+                };
+                *status.borrow_mut() = Some(message);
+                h.finish_frame(format!("{columns} original"))
+            })
+            .unwrap();
+        self.picker = Some(id);
+        Frame::Pending(id)
+    }
+
+    fn update(&mut self, event: Event, h: &mut Host<'_>) -> bool {
+        if event == Event::InputReceived {
+            h.cancel(self.picker.unwrap()).unwrap();
+        }
+        false
+    }
+}
+
+fn picker_render(t: &mut Harness<PickerFrame>, client: u32, columns: usize) -> Value {
+    let size = v1::Render { rows: 10, columns };
+    t.call(Some(actor(client)), Op::Render(size))
+        .unwrap()
+        .value
+        .unwrap()
+}
+
+#[test]
+fn sdk_frame_picker_survives_resize() {
+    for (result, expected, current) in [
+        (Ok(Some("file".into())), "file", 81),
+        (Ok(None), "Dismissed", 80),
+        (Err("Unavailable".into()), "Unavailable", 83),
+    ] {
+        let mut t = Harness::start(PickerFrame::default(), parent()).unwrap();
+        // The host can take a newer size (83) just before the result's
+        // render pass, without a separate Render at that size while waiting.
+        let fallback = Value::Frame("81 previous".into());
+        assert_eq!(picker_render(&mut t, 1, 81), fallback);
+        assert_eq!(
+            picker_render(&mut t, 1, 83),
+            Value::Frame("83 previous".into())
+        );
+        unit(&mut t, sub(PickResult));
+        t.expect(pick(3), TypedReply::Pick(None)).unwrap();
+        assert_eq!(picker_render(&mut t, 1, 80), Value::Unchanged);
+        // Same numeric client, different attachment. It can render normally.
+        let sibling = Value::Frame("sibling".into());
+        assert_eq!(picker_render(&mut t, 2, 81), sibling);
+        for columns in [80, 81, 82, 80, 81] {
+            let frame = picker_render(&mut t, 1, columns);
+            if columns == 81 {
+                assert_eq!(frame, fallback);
+            } else {
+                assert_eq!(frame, Value::Unchanged);
+            }
+            assert_eq!(t.commands().len(), 2);
+        }
+        let storage = t.driver.tasks.storage();
+        let reply = picked(&t, 3, result);
+        unit(&mut t, C::Write(vec![7]));
+        unit(&mut t, unsub(PickResult));
+        assert!(t.update(actor(2), reply.clone()).unwrap().render_requested);
+        assert!(!t.update(actor(2), reply).unwrap().render_requested);
+        assert_eq!(t.driver.tasks.storage(), storage);
+        for columns in [current, current, 80] {
+            assert_eq!(
+                picker_render(&mut t, 1, columns),
+                Value::Frame(format!("{columns} {expected}"))
+            );
+        }
+        assert_eq!(picker_render(&mut t, 2, 81), sibling);
+        assert_eq!(t.plugin().sibling_renders, 1);
+        actors(&t, &vec![actor(1); 4]);
+        empty(&t);
+        t.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_frame_picker_lifetime() {
+    let start = || {
+        let mut t = Harness::start(PickerFrame::default(), parent()).unwrap();
+        unit(&mut t, sub(PickResult));
+        t.expect(pick(1), TypedReply::Pick(None)).unwrap();
+        assert_eq!(picker_render(&mut t, 1, 80), Value::Unchanged);
+        t
+    };
+    // Without a resize the callback's frame is still authoritative.
+    let mut t = start();
+    unit(&mut t, C::Write(vec![7]));
+    unit(&mut t, unsub(PickResult));
+    let reply = picked(&t, 1, Ok(None));
+    assert!(t.update(actor(2), reply).unwrap().render_requested);
+    assert_eq!(
+        picker_render(&mut t, 1, 80),
+        Value::Frame("80 original".into())
+    );
+    empty(&t);
+    t.verify().unwrap();
+
+    for retire_owner in [false, true] {
+        let mut t = start();
+        assert_eq!(picker_render(&mut t, 1, 81), Value::Unchanged);
+        t.expect(
+            C::Pick(PickCommand::Cancel {
+                request_id: token(1),
+                timeout: false,
+            }),
+            TypedReply::Pick(None),
+        )
+        .unwrap();
+        unit(&mut t, unsub(PickResult));
+        if retire_owner {
+            t.call(None, retire(1)).unwrap();
+            assert_eq!(t.commands().len(), 2);
+            assert_eq!(t.driver.tasks.storage(), (0, 0));
+            t.call(Some(actor(2)), Op::Tick).unwrap();
+        } else {
+            t.update(actor(2), Event::InputReceived).unwrap();
+        }
+        let late = picked(&t, 1, Ok(Some("late".into())));
+        assert!(!t.update(actor(2), late).unwrap().render_requested);
+        assert!(t.plugin().status.borrow().is_none());
+        actors(&t, &vec![actor(1); 4]);
+        empty(&t);
+        t.verify().unwrap();
+    }
+
+    let mut t = start();
+    assert_eq!(picker_render(&mut t, 1, 81), Value::Unchanged);
+    t.call(Some(actor(2)), Op::Unload).unwrap();
+    status(&mut t, true);
+    unit(&mut t, unsub(PickResult));
+    cancel(&mut t, 2);
+    actors(&t, &[actor(1), actor(1), actor(1)]);
+    empty(&t);
+    t.verify().unwrap();
+}
+
 #[test]
 fn sdk_frame_lifetime() {
     struct Legacy(usize);
@@ -1329,7 +1500,7 @@ fn sdk_frame_lifetime() {
     }
 }
 
-fn status(t: &mut Test, finished: bool) {
+fn status(t: &mut Harness<impl Plugin>, finished: bool) {
     let before = t.commands().len();
     let f = t
         .turn(None, Op::UnloadStatus, Entry::Enter, Group::Continue)
@@ -1337,7 +1508,7 @@ fn status(t: &mut Test, finished: bool) {
     assert_eq!(f.value, Ok(Value::Status(v1::Status { finished })));
     assert_eq!(t.commands().len(), before);
 }
-fn cancel(t: &mut Test, n: u32) -> Finished {
+fn cancel(t: &mut Harness<impl Plugin>, n: u32) -> Finished {
     t.turn(Some(actor(n)), Op::Cancel, Entry::Restore, Group::Continue)
         .unwrap()
 }

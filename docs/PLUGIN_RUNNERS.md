@@ -1114,11 +1114,17 @@ callbacks and returns a same-call completion immediately. Later completion
 requests redraw. A redraw from an independent callback refreshes even a
 frame completed earlier in the same call. The ordinary hook's redraw still
 coalesces with frame completion across shared recipients.
-Resize preserves published fallbacks and cancels size-bound work. Start
-interactive pickers on user input and render their status from plugin
-state so resizing leaves the overlay open.
+Resize preserves published fallbacks and cancels size-bound work.
 Retirement releases all sizes for the attachment. The default `render`
 hook has no frame cache.
+
+A picker bound to `Frame::Pending` keeps its original request and acting
+attachment through resize. While it is open, renders for that attachment
+return the requested size's fallback or Unchanged without starting another
+picker. After a resize the SDK runs the original callback once on delivery,
+discards its frame text and requests a fresh render at the current size.
+Save the result in plugin state for that render. To draw status at each size
+while browsing, start the picker on user input independently of the frame.
 
 *Today* Steel's `Render` drains continuations and returns the accepted frame.
 If a deferred frame settles during that drain, the SDK leaves its dirty bit

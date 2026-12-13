@@ -37,8 +37,9 @@ pub enum Frame {
     /// Display and remember this fallback. Call the hook again on the next render.
     Ready(String),
     /// Bind a task just created in this hook. Its callback must call [Host::finish_frame].
-    /// A resize cancels the task. Start interactive [Host::pick] requests
-    /// in [Plugin::update] and render the selection from plugin state.
+    /// A resize cancels the task unless it is a [Host::pick] request.
+    /// Save the picker result in plugin state. After a resize the SDK
+    /// discards the callback's text and requests a fresh render.
     Pending(TaskId),
 }
 

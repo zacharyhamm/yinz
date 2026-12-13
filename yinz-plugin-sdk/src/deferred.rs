@@ -487,9 +487,9 @@ impl Host<'_> {
     /// is refused locally. The host only uses Cancel.timeout to select an
     /// error reason. Use [Self::cancel] to stop waiting explicitly.
     ///
-    /// To keep the overlay open through resizes, start the pick on user input
-    /// and keep its handle separate from [Frame::Pending]. Save the result
-    /// in the callback and call [Self::request_render].
+    /// A pick bound to [Frame::Pending] survives resize. Save its result
+    /// in plugin state before calling [Self::finish_frame] so a fresh render
+    /// can use it if the original size has been superseded.
     pub fn pick(
         &mut self,
         options: PickOptions,
@@ -868,8 +868,13 @@ impl Tasks {
             history.pending = None;
             if result.is_ok() {
                 if let Some(text) = completion.text {
-                    history.candidate = Some(text);
-                    history.reusable = true;
+                    // A dirty key needs a fresh hook even if we return to
+                    // the original size. Signal settlement without retaining
+                    // text that the next render would discard.
+                    if !history.dirty {
+                        history.candidate = Some(text);
+                        history.reusable = true;
+                    }
                     return Some(completion.key);
                 }
                 *result = Err(Error::local("missing finish_frame"));
@@ -916,9 +921,26 @@ impl Host<'_> {
                     && **k != key
                     && (v.pending.is_some() || v.candidate.is_some())
             })
-            .map(|(k, _)| k.clone())
+            .map(|(k, v)| (k.clone(), v.pending))
             .collect();
-        for old in obsolete {
+        for (old, pending) in obsolete {
+            if let Some(id) = pending
+                && self
+                    .tasks
+                    .live
+                    .get(&id)
+                    .is_some_and(|t| t.wait == Wait::Pick)
+            {
+                // Keep the original picker binding and skip the hook until
+                // it settles. Any cached size can be the host's next render,
+                // so keep its fallback but require fresh text after the pick.
+                for (size, history) in &mut self.tasks.frames {
+                    if size.belongs(self.actor) {
+                        history.dirty = true;
+                    }
+                }
+                return Rendered::Cached(key);
+            }
             self.tasks.invalidate(&old);
         }
         if let Some(history) = self.tasks.frames.get_mut(&key) {

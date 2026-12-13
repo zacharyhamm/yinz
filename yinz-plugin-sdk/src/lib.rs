@@ -105,13 +105,17 @@
 //! Resizing supersedes unshown work, keeping published fallbacks until
 //! the attachment retires.
 //!
-//! Keep interactive pickers independent of frame size. Start [Host::pick]
-//! from [Plugin::update] when the user asks to browse. Record the pending
-//! selection for that attachment and render its status at each size. In
-//! the callback, store the selection, dismissal or error and call
-//! [Host::request_render]. Binding the picker itself to [Frame::Pending]
-//! cancels it on resize. A replacement can fail as busy while the host
-//! closes the original overlay.
+//! A [Host::pick] bound to [Frame::Pending] stays open across resizes.
+//! Until it settles, renders for that attachment skip the hook and return
+//! the requested size's published fallback or Unchanged. In the original
+//! callback, save the selection, dismissal or error for that attachment
+//! and call [Host::finish_frame] as usual. After any resize the SDK drops
+//! that text and requests a fresh render, even if the size changed back.
+//! Use the saved result in the hook to avoid opening another picker.
+//!
+//! To show live status at each size while browsing, start [Host::pick]
+//! from [Plugin::update] on user input, keep it separate from the frame
+//! and call [Host::request_render] after saving the result.
 //!
 //! In [Plugin::unload], mark live command, web or timer waits with
 //! [Host::await_unload]. Marked callbacks may extend the chain. Only these
