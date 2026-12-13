@@ -1900,6 +1900,14 @@ pub struct DiskConfigChange {
     pub unchanged_managed_revision: Option<ManagedConfigRevision>,
 }
 
+/// Only an accepted observation advances the watcher's comparison point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskConfigDelivery {
+    Accepted,
+    Retry,
+    Stop,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiskConfigObservation {
     host_axes: [Option<u16>; 2],
@@ -1914,33 +1922,34 @@ struct DiskConfigHistory {
 }
 
 impl DiskConfigHistory {
-    fn observe(
-        &mut self,
+    fn classify(
+        &self,
         read_started: std::time::Instant,
-        next: DiskConfigObservation,
+        next: &DiskConfigObservation,
         managed_event: bool,
     ) -> DiskConfigChange {
         let unchanged = self.previous.as_ref().is_some_and(|previous| {
             previous.host_axes == next.host_axes && previous.resolved == next.resolved
         });
-        self.startup_axes_only = self.previous.take().is_some_and(|mut previous| {
-            previous.resolved.terminal.initial_columns = next.resolved.terminal.initial_columns;
-            previous.resolved.terminal.initial_rows = next.resolved.terminal.initial_rows;
-            previous.resolved == next.resolved
-                && (previous.host_axes != next.host_axes || (unchanged && self.startup_axes_only))
+        let startup_axes_only = self.previous.as_ref().is_some_and(|previous| {
+            if previous.host_axes == next.host_axes {
+                return unchanged && self.startup_axes_only;
+            }
+            let mut resolved = previous.resolved.clone();
+            resolved.terminal.initial_columns = next.resolved.terminal.initial_columns;
+            resolved.terminal.initial_rows = next.resolved.terminal.initial_rows;
+            resolved == next.resolved
         });
-        let change = DiskConfigChange {
+        DiskConfigChange {
             read_started,
             config: next.resolved.clone(),
-            requires_live_reload: !self.startup_axes_only,
+            requires_live_reload: !startup_axes_only,
             unchanged_managed_revision: if unchanged && managed_event {
                 next.managed_revision.clone()
             } else {
                 None
             },
-        };
-        self.previous = Some(next);
-        change
+        }
     }
 }
 
@@ -2084,7 +2093,7 @@ impl ConfigWatchDirs {
         callback: F,
     ) where
         F: Fn(DiskConfigChange) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
+        Fut: std::future::Future<Output = DiskConfigDelivery> + Send,
     {
         watch_config_file_changes_inner(path, self, Some(previous), callback, || {}, || {}, |_| {})
             .await;
@@ -2130,7 +2139,13 @@ impl ConfigWatchDirs {
             config_file_path,
             self,
             None,
-            on_config_change,
+            move |change| {
+                let delivered = on_config_change(change);
+                async move {
+                    delivered.await;
+                    DiskConfigDelivery::Accepted
+                }
+            },
             || {},
             || {},
             |_| {},
@@ -2169,7 +2184,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
     on_main_read: impl Fn(&str) + Send,
 ) where
     F: Fn(DiskConfigChange) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
+    Fut: std::future::Future<Output = DiskConfigDelivery> + Send,
 {
     use notify::{self, Config as WatcherConfig, Event, PollWatcher, RecursiveMode, Watcher};
     use std::time::Duration;
@@ -2402,12 +2417,22 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 };
             dependency_retry_pending = false;
             last_retry_diagnostic = None;
-            on_config_change(disk_history.observe(
-                read_started,
-                config,
-                std::mem::take(&mut managed_event),
-            ))
-            .await;
+            let change = disk_history.classify(read_started, &config, managed_event);
+            let startup_axes_only = !change.requires_live_reload;
+            match on_config_change(change).await {
+                DiskConfigDelivery::Accepted => {
+                    disk_history.previous = Some(config);
+                    disk_history.startup_axes_only = startup_axes_only;
+                    managed_event = false;
+                },
+                DiskConfigDelivery::Retry => {
+                    // A save overtook this read. Even an identical write may produce
+                    // no filesystem event. Settle again against the accepted history.
+                    settle_at = Some(Instant::now() + SETTLE);
+                    continue;
+                },
+                DiskConfigDelivery::Stop => return,
+            }
             if theme_dir != watched_theme_dir {
                 break false;
             }

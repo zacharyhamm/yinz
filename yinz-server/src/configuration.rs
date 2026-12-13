@@ -2,8 +2,8 @@
 use super::*;
 use std::time::Instant;
 use yinz_config::config::{
-    ConfigWatchDirs, DiskConfigChange, DiskConfigObservation, ManagedConfigRevision, PluginRunner,
-    PluginRunners, WriteFailureKind,
+    ConfigWatchDirs, DiskConfigChange, DiskConfigDelivery, DiskConfigObservation,
+    ManagedConfigRevision, PluginRunner, PluginRunners, WriteFailureKind,
 };
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
@@ -880,40 +880,24 @@ impl DiskSource {
     }
 }
 
-/// The watcher reads independently while the server serializes saves and deliveries.
-/// A read that overlaps a save may also contain an independent edit. Recheck the
-/// layers outside the metadata lock, including for queued reads overtaken by this one.
+/// The server serializes saves and deliveries. A queued read overtaken by a save
+/// may include an independent edit, so ask the watcher to settle the layers again.
 pub(super) fn handle_disk_change(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     change: DiskConfigChange,
-) -> Result<()> {
-    let refresh = with_session_mut(session_data, |session| {
-        let state = &session.session_configuration;
-        if state
+) -> Result<DiskConfigDelivery> {
+    Ok(with_session_mut(session_data, |session| {
+        if session
+            .session_configuration
             .last_disk_check
             .is_some_and(|check| change.read_started <= check)
         {
-            Some((session.disk_source(), change))
-        } else {
-            session.publish_disk_config(change);
-            None
+            return DiskConfigDelivery::Retry;
         }
+        session.publish_disk_config(change);
+        DiskConfigDelivery::Accepted
     })?
-    .flatten();
-    if let Some((disk, change)) = refresh {
-        let (read_started, view) = disk.observe();
-        if let Some(config) = view {
-            with_session_mut(session_data, |session| {
-                session.session_configuration.last_disk_check = Some(read_started);
-                session.publish_disk_config(DiskConfigChange {
-                    read_started,
-                    config,
-                    ..change
-                });
-            })?;
-        }
-    }
-    Ok(())
+    .unwrap_or(DiskConfigDelivery::Stop))
 }
 
 impl SessionMetaData {
@@ -1549,21 +1533,29 @@ fn save_rebound_keys(
     }
 }
 
-pub(super) fn report_changes_in_config_file(
+pub(super) async fn report_changes_in_config_file(
     config_file_path: PathBuf,
     dirs: ConfigWatchDirs,
     seed: Option<DiskConfigObservation>,
     to_server: SenderWithContext<ServerInstruction>,
 ) {
-    global_async_runtime::get_tokio_runtime().spawn(async move {
-        dirs.watch_seeded(config_file_path, seed, move |new_config| {
-            let to_server = to_server.clone();
-            async move {
-                let _ = to_server.send(ServerInstruction::ConfigWrittenToDisk(new_config));
+    dirs.watch_seeded(config_file_path, seed, move |new_config| {
+        let to_server = to_server.clone();
+        async move {
+            let (reply, mut delivery) = tokio::sync::mpsc::unbounded_channel();
+            if to_server
+                .send(ServerInstruction::ConfigWrittenToDisk {
+                    change: new_config,
+                    reply,
+                })
+                .is_err()
+            {
+                return DiskConfigDelivery::Stop;
             }
-        })
-        .await;
-    });
+            delivery.recv().await.unwrap_or(DiskConfigDelivery::Stop)
+        }
+    })
+    .await;
 }
 
 /// Stage the theme change without touching live state; only a successful write may be applied.
@@ -1780,9 +1772,15 @@ fn update_new_saved_config(
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if !only {
-            // A mixed save installs the client's candidate. A different disk
-            // remainder still needs full delivery even if runners change again.
-            if SessionConfiguration::same_disk_settings(&candidate, &view) {
+            // The candidate may include client overrides. A disk remainder
+            // already accounted for still permits a runner-only reload. An
+            // independent edit absent from both views needs full delivery.
+            if SessionConfiguration::same_disk_settings(&candidate, &view)
+                || state
+                    .disk_view
+                    .as_ref()
+                    .is_some_and(|old| SessionConfiguration::same_disk_settings(old, &view))
+            {
                 state.set_disk_view(Some(view));
             } else {
                 state.disk_view = None;

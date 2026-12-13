@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::route::NotificationEnd;
 use crate::{ClientId, PaneId, PluginId};
-use yinz_config::config::DiskConfigChange;
+use yinz_config::config::{DiskConfigChange, DiskConfigDelivery};
 use yinz_runtime::errors::ErrorInstruction;
 use yinz_types::data::{InputMode, SessionConnection};
 use yinz_types::geometry::Direction;
@@ -129,7 +129,10 @@ pub enum ServerInstruction {
         write_config_to_disk: bool,
         completion: Option<NotificationEnd>,
     },
-    ConfigWrittenToDisk(DiskConfigChange),
+    ConfigWrittenToDisk {
+        change: DiskConfigChange,
+        reply: tokio::sync::mpsc::UnboundedSender<DiskConfigDelivery>,
+    },
     RebindKeys {
         client_id: ClientId,
         keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,

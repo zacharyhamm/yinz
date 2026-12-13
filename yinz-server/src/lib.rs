@@ -2065,7 +2065,9 @@ fn run_server(
                     );
                     if let Some(path) = cli_assets.config_file_path.clone() {
                         startup_stage("server.watch_config", || {
-                            report_changes_in_config_file(path, dirs, seed, to_server.clone())
+                            global_async_runtime::get_tokio_runtime().spawn(
+                                report_changes_in_config_file(path, dirs, seed, to_server.clone()),
+                            );
                         });
                     }
                     session
@@ -3252,9 +3254,12 @@ fn run_server(
                         notify_config_file_updated(&mut os_input, &session_state, &session_data)?;
                     }
                 },
-                ServerInstruction::ConfigWrittenToDisk(change) => {
-                    configuration::handle_disk_change(&session_data, change)?;
-                    notify_config_file_updated(&mut os_input, &session_state, &session_data)?;
+                ServerInstruction::ConfigWrittenToDisk { change, reply } => {
+                    let delivery = configuration::handle_disk_change(&session_data, change)?;
+                    let _ = reply.send(delivery);
+                    if delivery == yinz_config::config::DiskConfigDelivery::Accepted {
+                        notify_config_file_updated(&mut os_input, &session_state, &session_data)?;
+                    }
                 },
                 ServerInstruction::RebindKeys {
                     client_id,

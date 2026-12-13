@@ -1422,7 +1422,7 @@ mod rebind_saves {
             let runtime = global_async_runtime::get_tokio_runtime();
             let task = runtime.spawn(dirs.watch_seeded(main, Some(previous), move |change| {
                 *received.lock() = Some(change);
-                async {}
+                async { DiskConfigDelivery::Accepted }
             }));
             let change =
                 changes.wait_until("settled managed change", Duration::from_secs(15), |c| {
@@ -1532,10 +1532,13 @@ mod rebind_saves {
             f.silent();
         }
 
-        // A failed recheck cannot give the held observation authority again.
+        // An invalid main cannot give the held observation authority again.
         let main = f.dir.path().join("config.kdl");
         std::fs::write(&main, "broken {").unwrap();
-        handle_disk_change(&f.session, held.clone()).unwrap();
+        assert_eq!(
+            handle_disk_change(&f.session, held.clone()).unwrap(),
+            DiskConfigDelivery::Retry
+        );
         assert_eq!(f.client_config(CLIENT), live);
         f.silent();
         std::fs::write(&main, "").unwrap();
@@ -1555,6 +1558,154 @@ mod rebind_saves {
         );
         handle_disk_change(&f.session, later).unwrap();
         f.silent();
+    }
+
+    #[test]
+    fn plugin_runners_queued_save_during_in_place_rewrite() {
+        use std::fs;
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let main = f.dir.path().join("config.kdl");
+        let sibling = r#"plugin_runners { sibling "S"; }"#;
+        let seed = f.seed(sibling);
+        f.apply(CLIENT, B, true, false).unwrap();
+        let saved = f.dirs().observe(Some(&main)).unwrap().resolved;
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(CLIENT)]
+            if table == &saved.plugin_runners)
+        );
+        f.apply(CLIENT, r#"plugin_runners { sibling "R"; }"#, false, false)
+            .unwrap();
+        let live = f.client_config(CLIENT);
+        assert_eq!(live.plugin_runners["demo"].program, "B");
+        assert_eq!(live.plugin_runners["sibling"].program, "R");
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table)]
+            if table == &live.plugin_runners)
+        );
+        f.silent();
+
+        let (sender, server) = channels::unbounded();
+        let runtime = global_async_runtime::get_tokio_runtime();
+        let task = runtime.spawn(report_changes_in_config_file(
+            main.clone(),
+            f.dirs(),
+            Some(seed),
+            SenderWithContext::new(sender),
+        ));
+        let receive = || {
+            let (ServerInstruction::ConfigWrittenToDisk { change, reply }, _) =
+                server.recv_timeout(RECONFIGURE_TEST_TIMEOUT).unwrap()
+            else {
+                panic!("expected a watcher delivery");
+            };
+            (change, reply)
+        };
+        let (held, reply) = receive();
+        assert!(held.requires_live_reload);
+        assert_eq!(held.config, saved);
+        f.apply(CLIENT, B, true, false).unwrap();
+        f.silent();
+
+        // Hold the main empty for the entire server decision. Restore it before
+        // releasing the watcher so the test never races the settle deadline.
+        fs::File::create(&main).unwrap();
+        let delivery = handle_disk_change(&f.session, held).unwrap();
+        assert_eq!(delivery, DiskConfigDelivery::Retry);
+        assert_eq!(f.client_config(CLIENT), live);
+        f.silent();
+        fs::write(&main, sibling).unwrap();
+        reply.send(delivery).unwrap();
+
+        let (fresh, reply) = receive();
+        assert_eq!(fresh.config, saved);
+        assert!(fresh.requires_live_reload);
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, fresh.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            assert_eq!(f.client_config(CLIENT), live);
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.disk_view.as_ref(), Some(&saved));
+                assert_eq!(state.saved_config.plugin_runners, saved.plugin_runners);
+                assert_eq!(state.enqueued_runners, live.plugin_runners);
+            });
+            f.silent();
+        }
+        drop(reply);
+        runtime.block_on(async {
+            tokio::time::timeout(RECONFIGURE_TEST_TIMEOUT, task)
+                .await
+                .expect("watcher stopped after the reply channel closed")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_retains_known_disk_settings() {
+        use PluginInstruction::*;
+
+        let f = Fixture::new(&[CLIENT]);
+        let seed = f.seed(&format!("default_shell \"/bin/sh\"\nmouse_mode false\n{A}"));
+        f.apply(CLIENT, r#"default_shell "/bin/zsh""#, false, false)
+            .unwrap();
+        f.drain();
+        f.apply(CLIENT, &format!("{B}\nmouse_mode false"), true, false)
+            .unwrap();
+        let written = f.dirs().observe(None).unwrap().resolved;
+        assert!(!seed.resolved.client_settings_changed(&written));
+        assert_eq!(written.plugin_runners["demo"].program, "B");
+        assert_eq!(
+            f.client_config(CLIENT).options.default_shell.as_deref(),
+            Some(Path::new("/bin/zsh"))
+        );
+        assert!(
+            matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(CLIENT)]
+            if table == &written.plugin_runners)
+        );
+        f.silent();
+
+        f.apply(CLIENT, r#"default_shell "/bin/bash""#, false, false)
+            .unwrap();
+        f.drain();
+        let mut expected = f.client_config(CLIENT);
+        assert_eq!(
+            expected.options.default_shell.as_deref(),
+            Some(Path::new("/bin/bash"))
+        );
+        std::fs::write(
+            f.dir.path().join("config.d/zz.kdl"),
+            r#"plugin_runners { demo "C"; }"#,
+        )
+        .unwrap();
+        let change = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "C");
+        assert!(change.requires_live_reload);
+        assert!(!written.client_settings_changed(&change.config));
+        expected
+            .plugin_runners
+            .clone_from(&change.config.plugin_runners);
+        for first in [true, false] {
+            assert_eq!(
+                handle_disk_change(&f.session, change.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            if first {
+                assert!(
+                    matches!(f.messages().as_slice(), [ReplacePluginRunners(table), ConfigWritten(ClientId::NONE)]
+                    if table == &expected.plugin_runners)
+                );
+            }
+            f.silent();
+            assert_eq!(f.client_config(CLIENT), expected);
+            f.with(|s| {
+                assert!(matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd)) if cmd.command == Path::new("/bin/bash")));
+                assert_eq!(s.session_configuration.disk_view.as_ref(), Some(&change.config));
+                assert_eq!(s.session_configuration.saved_config.plugin_runners, expected.plugin_runners);
+            });
+        }
     }
 
     #[test]

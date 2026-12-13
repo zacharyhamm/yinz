@@ -74,7 +74,7 @@ impl Watching {
                         unchanged_managed_revision: config.unchanged_managed_revision,
                         at: Instant::now(),
                     });
-                    async {}
+                    async { DiskConfigDelivery::Accepted }
                 },
                 move || *registered.lock() = true,
                 move || *lost.lock() = true,
@@ -1261,6 +1261,73 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
     expect(0.4, Some(OpacityMode::Everything));
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"BACKGROUND\"; }").unwrap();
     expect(0.4, Some(OpacityMode::Background));
+}
+
+#[test]
+fn plugin_runners_watcher_retry_settles_and_reclassifies() {
+    use std::fs;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let initial = r#"plugin_runners { demo "A"; }"#;
+    let axes = "terminal { initial_columns 100; }\nplugin_runners { demo \"A\"; }";
+    let runner = r#"plugin_runners { demo "B"; }"#;
+    for (held, replacement, live) in [(runner, axes, false), (axes, runner, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("config.kdl");
+        let dirs = ConfigWatchDirs::Session {
+            config_dir: Some(dir.path().into()),
+            search: ConfigSearch::empty(),
+        };
+        fs::write(&main, initial).unwrap();
+        let seed = dirs.observe(Some(&main)).unwrap();
+        fs::write(&main, held).unwrap();
+        let deliveries = Watched::new(Vec::new());
+        let received = deliveries.clone();
+        let rewrite = main.clone();
+        let watch = watch_config_file_changes_inner(
+            main.clone(),
+            dirs,
+            Some(Some(seed)),
+            move |change| {
+                let mut changes = received.lock();
+                changes.push(change);
+                if changes.len() == 1 {
+                    fs::File::create(&rewrite).unwrap();
+                    std::future::ready(DiskConfigDelivery::Retry)
+                } else {
+                    std::future::ready(DiskConfigDelivery::Stop)
+                }
+            },
+            || {},
+            || panic!("main was truncated in place"),
+            |text| {
+                if text.is_empty() {
+                    // Complete the rewrite only after the retry read the empty file.
+                    fs::write(&main, replacement).unwrap();
+                }
+            },
+        );
+        runtime.block_on(async { tokio::time::timeout(WAIT, watch).await.unwrap() });
+        let changes = deliveries.lock();
+        let [rejected, fresh] = changes.as_slice() else {
+            panic!("expected the rejected delivery and one settled retry");
+        };
+        // A return to A with new startup axes must compare against the
+        // accepted seed, never the rejected B observation.
+        assert_eq!(rejected.requires_live_reload, !live);
+        assert_eq!(fresh.requires_live_reload, live);
+        assert_eq!(
+            fresh.config.plugin_runners["demo"].program,
+            if live { "B" } else { "A" }
+        );
+        assert_eq!(
+            fresh.config.terminal.initial_columns,
+            (!live).then_some(100)
+        );
+    }
 }
 
 #[test]
