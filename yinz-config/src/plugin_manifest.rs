@@ -16,6 +16,8 @@ mod text;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod reader;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use paths::{
     discover_manifest_path, native::*, validation::*, ManifestLinkTarget,
     ManifestPathAdmissionError, ManifestPathAuxiliaryError, ManifestPathComponent,
