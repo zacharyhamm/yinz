@@ -921,7 +921,8 @@ fn preopened_mode(combo: bool) -> Form {
 #[test]
 fn sdk_ui_input_preopened_dropdown_waits_for_visible_refresh_after_resize() {
     use FormEvent::*;
-    for combo in [false, true] {
+    for (combo, show_choices_first) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let (prompt, index, refreshed) = if combo {
             (
                 Text::new("Mode:  ▾").dim_range(6..),
@@ -936,13 +937,15 @@ fn sdk_ui_input_preopened_dropdown_waits_for_visible_refresh_after_resize() {
         // Opening the widget directly does not put the Combo into edit mode.
         let cursor = (!combo).then_some((6, 0));
         let mut test = editor(form, (0, 0));
-        dropdown_frame(
-            &mut test,
-            prompt.clone(),
-            &["One", "Two"],
-            Some(index),
-            cursor,
-        );
+        if show_choices_first {
+            dropdown_frame(
+                &mut test,
+                prompt.clone(),
+                &["One", "Two"],
+                Some(index),
+                cursor,
+            );
+        }
         let row = serialize_text_with_coordinates(
             &prompt.clone().color_range(2, 0..6).selected(),
             0,
@@ -977,11 +980,14 @@ fn sdk_ui_input_preopened_dropdown_waits_for_visible_refresh_after_resize() {
 #[test]
 fn sdk_ui_input_preopened_dialog_can_cancel_a_refresh_while_clipped() {
     use FormEvent::*;
-    for combo in [false, true] {
+    for (combo, show_choices_first) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let mut dialog = Dialog::new(Text::new("Edit"), preopened_mode(combo));
         let value = dialog.form().text("mode").to_owned();
-        dialog.render_buffer(Rect::new(0, 0, 40, 5));
-        assert!(dialog.form().overlay_rect().is_some());
+        if show_choices_first {
+            dialog.render_buffer(Rect::new(0, 0, 40, 5));
+            assert!(dialog.form().overlay_rect().is_some());
+        }
         dialog.render_buffer(Rect::new(0, 0, 40, 2));
         assert!(dialog.form().overlay_rect().is_none());
         let choices = vec!["Two".into(), "One".into()];

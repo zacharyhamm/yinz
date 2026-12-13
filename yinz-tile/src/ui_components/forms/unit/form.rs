@@ -1372,6 +1372,58 @@ fn preopened_dropdown_keeps_its_revision_without_changing_direct_layout() {
 }
 
 #[test]
+fn initially_clipped_combo_preserves_the_draft_until_a_choice_is_drawn() {
+    use FormEvent::*;
+    let mut initial = Form::new().field("name", "Name", TextInput::empty()).combo(
+        "mode",
+        "Mode",
+        Combo::new(["One"]).with_text("o"),
+    );
+    assert!(initial.focus_on("mode"));
+    initial.combo_by_id_mut("mode").unwrap().open();
+    let enter = key(BareKey::Enter);
+    for (columns, rows) in [(40, 2), (0, 4), (40, 0)] {
+        let mut form = initial.clone();
+        form.render_buffer_in_viewport(0, 0, columns, rows);
+        assert_eq!(form.overlay_rect(), None);
+
+        let mut unchanged = form.clone();
+        assert_eq!(
+            unchanged.handle_key_in_viewport(key(BareKey::Down)),
+            FocusMoved
+        );
+        assert_eq!(
+            unchanged.handle_key_in_viewport(enter.clone()),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(unchanged.text("mode"), "One");
+
+        let combo = form.combo_by_id_mut("mode").unwrap();
+        combo.handle_key(key(BareKey::Down));
+        combo.set_suggestions(vec!["Other".into()]);
+        assert_eq!(combo.highlighted_suggestion(), Some("Other"));
+        // Another clipped draw before the first key cannot confirm the refresh.
+        form.render_buffer_in_viewport(0, 0, 40, 2);
+        assert_eq!(form.overlay_rect(), None);
+        let mut direct = form.clone();
+        assert_eq!(
+            direct.handle_key(enter.clone()),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(direct.text("mode"), "Other");
+        assert_eq!(form.handle_key_in_viewport(enter.clone()), FocusMoved);
+        assert_eq!(form.text("mode"), "o");
+        form.render_buffer_in_viewport(0, 0, 40, 2);
+        assert_eq!(form.overlay_rect(), Some(Rect::new(0, 1, 40, 1)));
+        assert_eq!(
+            form.handle_key_in_viewport(enter.clone()),
+            FieldChanged("mode".into())
+        );
+        assert_eq!(form.text("mode"), "Other");
+    }
+}
+
+#[test]
 fn viewport_combo_reopened_before_redraw_preserves_the_draft_until_confirmation() {
     use FormEvent::*;
     let combo = Combo::new(["One", "Two"]).with_text("o");

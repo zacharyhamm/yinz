@@ -298,8 +298,8 @@ pub struct Form {
     last_viewport: Rect,
     /// Keep the covered area and hit map even if the widget is replaced.
     last_overlay: Option<RenderedOverlay>,
-    /// Options at viewport activation or the last visible draw. Keep this
-    /// through clipped draws and temporary closures during a Combo edit.
+    /// Options at first draw or viewport activation. Only drawing option
+    /// rows advances the revision during an interaction.
     dropdown_revision: Option<OptionsRevision>,
     /// Only viewport input opts into scrolling to make room for a choice.
     reserve_dropdown_row: bool,
@@ -952,17 +952,21 @@ impl Form {
         let event = dispatch(self);
         // Empty suggestions can close a Combo and Down can reopen it in the
         // same batch. Update layout immediately, but keep the visible revision.
+        self.reserve_dropdown_row = self.remember_open_dropdown();
+        event
+    }
+
+    fn remember_open_dropdown(&mut self) -> bool {
         if let Some(Focus::Field(i)) = self.focus
             && let Some(dropdown) = self.fields[i].dropdown_mut()
             && dropdown.is_open()
         {
-            self.reserve_dropdown_row = true;
             self.dropdown_revision
                 .get_or_insert_with(|| dropdown.list_mut().revision().clone());
+            true
         } else {
-            self.reserve_dropdown_row = false;
+            false
         }
-        event
     }
 
     fn route_mouse(&mut self, mouse: Mouse, use_viewport: bool) -> FormEvent {
@@ -1443,6 +1447,11 @@ impl Form {
         }
         self.last_viewport = viewport_rect;
         self.last_overlay = None;
+        // A plugin can open the list before the first input. Remember its
+        // options even when this draw has no space for the field or its list.
+        if self.dropdown_revision.is_none() {
+            self.remember_open_dropdown();
+        }
         let start = self.first_row;
         let end = start.saturating_add(rows).min(self.height());
 
