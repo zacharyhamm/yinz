@@ -332,7 +332,11 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
     );
     assert_eq!(
         protocol["features"],
-        json!({"process-supervisor": ["dep:libc"], "test-support": [], "schema": ["dep:schemars", "yinz-types/schema"]})
+        json!({
+            "process-supervisor": ["dep:libc"],
+            "test-support": ["dep:libc"],
+            "schema": ["dep:schemars", "yinz-types/schema"],
+        })
     );
     for name in ["tempfile", "yinz-test-support"] {
         let deps: Vec<_> = declared.iter().filter(|dep| dep["name"] == name).collect();
@@ -405,14 +409,14 @@ fn resolved_yinz_plugin_protocol_graph_is_engine_free() {
             expected_features,
             "{mode}"
         );
-        let supervisor_enabled = expected_features
+        let libc_enabled = expected_features
             .split(',')
-            .any(|f| f == "process-supervisor");
+            .any(|f| matches!(f, "process-supervisor" | "test-support"));
         assert_eq!(
             lines
                 .filter(|line| line.split_whitespace().next() == Some("libc"))
                 .count(),
-            usize::from(supervisor_enabled && cfg!(any(target_os = "linux", target_os = "macos"))),
+            usize::from(libc_enabled && cfg!(any(target_os = "linux", target_os = "macos"))),
             "{mode}"
         );
     }
@@ -704,25 +708,23 @@ fn steel_worker_target_boundary() {
                 "{triple} {edges}"
             );
         }
-        for enabled in [false, true] {
-            let flags = if enabled {
-                &["--features", "process-supervisor"][..]
-            } else {
-                &[]
+        for feature in [None, Some("process-supervisor"), Some("test-support")] {
+            let rows = match feature {
+                Some(name) => tree(protocol, "normal", &["--features", name]),
+                None => tree(protocol, "normal", &[]),
             };
-            let rows = tree(protocol, "normal", flags);
             let root = rows
                 .iter()
                 .find(|row| row.starts_with("0yinz-plugin-protocol "))
                 .unwrap();
             assert_eq!(
                 root.split_once('\t').map_or("", |(_, f)| f),
-                if enabled { "process-supervisor" } else { "" }
+                feature.unwrap_or_default()
             );
             assert_eq!(
                 rows.iter().filter(|row| row.starts_with("1libc ")).count(),
-                usize::from(enabled && attached),
-                "{triple}"
+                usize::from(feature.is_some() && attached),
+                "{triple} {feature:?}"
             );
         }
     }
