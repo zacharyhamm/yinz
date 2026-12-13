@@ -3389,14 +3389,23 @@ configuration_edits {{
     #[test]
     fn plugin_runners_mixed_save_recovers_keybinds_on_missing_peer_alias() {
         for all in [false, true] {
-            for (bindings, edits) in [
+            for (tabs, declarations, edits) in [
                 (
+                    "",
                     r#"keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
                     "",
                 ),
                 (
+                    "overlay_tab_plugins {}",
+                    r#"overlay_tab_plugins {}
+keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
                     "",
-                    r#"set "keybinds" "normal" "bind:[\"Ctrl Alt y\"]" { bind "Ctrl Alt y" { NewPane; }; }
+                ),
+                (
+                    r#"overlay_tab_plugins { strider label="Saved"; }"#,
+                    "",
+                    r#"set "overlay_tab_plugins" { overlay_tab_plugins { strider label="Saved"; }; }
+    set "keybinds" "normal" "bind:[\"Ctrl Alt y\"]" { bind "Ctrl Alt y" { NewPane; }; }
     set "keybinds" "normal" "bind:[\"Ctrl Alt z\"]" { bind "Ctrl Alt z" { NewPane; }; }
     reset "keybinds" "normal" "bind:[\"Ctrl Alt z\"]"
     remove "keybinds" "normal" "bind:[\"Ctrl Alt u\"]""#,
@@ -3405,14 +3414,18 @@ configuration_edits {{
                 let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
                 let seed = f.seed(&format!(
                     r#"{A}
+{tabs}
 keybinds {{ normal {{ bind "Ctrl Alt y" {{ NewPane; }}; }}; }}
 plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
                 ));
+                let saved_tabs = seed.resolved.resolved_overlay_tab_plugins().unwrap();
                 let ids = f.state.read().unwrap().interactive_client_ids();
                 let (writer, peer) = (ids[0], ids[1]);
                 f.apply(
                     peer,
-                    r#"configuration_edits { remove "plugins" "aux"; }"#,
+                    r#"overlay_tab_plugins { "yinz:configuration"; "yinz:strider"; }
+plugins { strider location="yinz:strider" { cwd "/private"; }; }
+configuration_edits { remove "plugins" "aux"; }"#,
                     false,
                     false,
                 )
@@ -3422,13 +3435,22 @@ plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
                     .map(|chord| (mode, key(chord), vec![Action::Quit]));
                 f.rebind(peer, private.into(), vec![], false).unwrap();
                 let mut expected = f.client_config(peer);
+                let active_tabs = expected.resolved_overlay_tab_plugins().unwrap();
+                assert_eq!(active_tabs.len(), 2);
+                // Omission preserves the active group. An explicit list,
+                // including an empty one, takes its dependencies from the writer.
+                let shared_tabs = if tabs.is_empty() {
+                    &active_tabs
+                } else {
+                    &saved_tabs
+                };
                 assert_eq!(
                     bound(&expected.keybinds, mode, "Ctrl Alt y"),
                     Some(vec![Action::Quit])
                 );
                 let fragment = format!(
                     r#"{B}
-{bindings}
+{declarations}
 configuration_edits {{
     set "plugins" "aux" "cwd" {{ cwd "/old"; }}
     {edits}
@@ -3443,6 +3465,7 @@ configuration_edits {{
                 f.apply(writer, &fragment, true, all).unwrap();
                 let written = f.dirs().observe(None).unwrap().resolved;
                 assert_eq!(written.plugin_runners["demo"].program, "B");
+                assert_eq!(written.resolved_overlay_tab_plugins().unwrap(), saved_tabs);
                 assert_eq!(written.keybinds, seed.resolved.keybinds);
                 assert_eq!(
                     bound(&written.keybinds, mode, "Ctrl Alt y"),
@@ -3471,10 +3494,36 @@ configuration_edits {{
                             .get_client_configuration(&writer)
                             .same_settings(&written));
                         assert!(state.saved_config.same_settings(&written));
+                        assert_eq!(
+                            &state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                            shared_tabs
+                        );
                     });
                 };
+                // Only the peer needs a keymap update.
+                let ScreenInstruction::Reconfigure {
+                    client_id,
+                    keybinds,
+                    config,
+                } = f.screen.try_recv().unwrap().0
+                else {
+                    panic!("expected a screen reconfigure");
+                };
+                assert_eq!(client_id, peer);
+                assert_eq!(keybinds, expected.keybinds);
+                assert_eq!(&config.overlay_tab_plugins, shared_tabs);
+                let strider = &config.plugin_aliases.aliases["strider"];
+                if edits.is_empty() {
+                    // Neither list uses the alias, so its private cwd survives.
+                    assert_eq!(strider.initial_cwd.as_deref(), Some(Path::new("/private")));
+                } else {
+                    assert_eq!(
+                        strider.initial_cwd,
+                        written.plugins.aliases["strider"].initial_cwd
+                    );
+                }
+                assert!(f.screen.is_empty());
                 check();
-                assert_eq!(f.screen_reconfigures(), [(peer, expected.keybinds.clone())]);
                 assert_eq!(
                     f.plugin_messages(),
                     (vec![(peer, Some(expected.keybinds.clone()), true)], vec![])

@@ -1026,6 +1026,7 @@ impl DiskSource {
             reconcile_shadowed_settings(&mut save.candidate, &replayed, resolved);
             reconcile_shadowed_settings(&mut save.source, &replayed, resolved);
             let mut failed_replays = HashSet::new();
+            let mut failed_tab_replay = false;
             for (id, live) in &mut save.staged.runtime_config {
                 if *id != save.client {
                     if let Some(applied) = self.replay(fragment, live) {
@@ -1033,8 +1034,12 @@ impl DiskSource {
                     } else {
                         // An alias missing on this peer must not discard independent
                         // options or bindings, even when the request repeats the disk winner.
-                        self.recover_saved_settings(fragment, live, RecoveryTarget::Peer)
-                            .non_fatal();
+                        if let Ok(recovery) = self
+                            .recover_saved_settings(fragment, live, RecoveryTarget::Peer)
+                            .to_log()
+                        {
+                            failed_tab_replay |= recovery.explicit_tabs;
+                        }
                         failed_replays.insert(*id);
                     }
                 }
@@ -1089,16 +1094,23 @@ impl DiskSource {
                 })
             };
             let overlays = match recovery {
-                _ if retained_tabs && tabs_changed => {
+                _ if failed_tab_replay || (retained_tabs && tabs_changed) => {
                     // Detection reads the first map and the screen keeps the
                     // last. Choose one reconciled group for the session.
-                    let source = save
-                        .staged
-                        .runtime_config
-                        .iter()
-                        .filter(|(id, _)| !failed_replays.contains(*id))
-                        .min_by_key(|(id, _)| **id)
-                        .map_or(&save.candidate, |(_, config)| config);
+                    let clients = &save.staged.runtime_config;
+                    let source = if failed_tab_replay {
+                        // A peer can receive recovered bindings while retaining
+                        // private tabs. Take the explicit group from the writer
+                        // even when its own bindings need no update.
+                        clients.get(&save.client)
+                    } else {
+                        clients
+                            .iter()
+                            .filter(|(id, _)| !failed_replays.contains(*id))
+                            .min_by_key(|(id, _)| **id)
+                            .map(|(_, config)| config)
+                    }
+                    .unwrap_or(&save.candidate);
                     // The editor cache predates replay. Resolve overrides on the
                     // reconciled base so editor-only tabs bring their aliases too.
                     let effective = (!save.staged.editor_overrides.is_empty())
@@ -1189,6 +1201,14 @@ impl DiskSource {
             .map_err(|e| anyhow!("{e}"))
             .context("reading saved edits")?
             .unwrap_or_default();
+        let explicit_tabs = document.get("overlay_tab_plugins").is_some()
+            || patches.iter().any(|patch| {
+                !patch.reset
+                    && patch
+                        .path
+                        .first()
+                        .is_some_and(|root| root == "overlay_tab_plugins")
+            });
         // Keep declarations and their ordered edits together so a reset sees
         // the same base as it would during a successful replay.
         let section = |name: &str| match target {
@@ -1237,16 +1257,11 @@ impl DiskSource {
                 .options;
         }
         if matches!(target, RecoveryTarget::Peer) {
-            return Ok(OverlayRecovery::default());
-        }
-        let explicit_tabs = document.get("overlay_tab_plugins").is_some()
-            || patches.iter().any(|patch| {
-                !patch.reset
-                    && patch
-                        .path
-                        .first()
-                        .is_some_and(|root| root == "overlay_tab_plugins")
+            return Ok(OverlayRecovery {
+                explicit_tabs,
+                ..Default::default()
             });
+        }
         let mut missing_aliases = HashSet::new();
         if let Some(applied) = self.replay(&document.to_string(), live) {
             live.plugins = applied.plugins;
