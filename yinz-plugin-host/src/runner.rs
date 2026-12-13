@@ -1,6 +1,7 @@
 //! Inputs shared by a load ticket and its initial clients. Each process still
 //! consumes a fresh spec on its own thread.
 use crate::plugin_process::{PluginProcess, RunnerSpec};
+use crate::runner_registry::RunnerRegistry;
 use std::{
     collections::BTreeMap,
     fmt::Debug,
@@ -42,7 +43,8 @@ pub(crate) trait Runner: Debug + Send + Sync {
 
     // An attaching client samples the ledger between selection and scanning.
     fn prepare(&self, entry: Entry, scan: bool) -> Result<PreparedEntry>;
-    fn spec(&self, prepared: &PreparedEntry) -> Result<RunnerSpec>;
+    // Parents and named workers resolve against the same load-time snapshot.
+    fn spec(&self, prepared: &PreparedEntry, registry: &RunnerRegistry) -> Result<RunnerSpec>;
     fn pane_declared(
         &self,
         process: &mut PluginProcess,

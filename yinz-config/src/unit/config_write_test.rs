@@ -582,3 +582,113 @@ mod first_run {
         fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
+
+#[test]
+fn plugin_runners_managed_validation() {
+    use super::WriteFailureKind::*;
+    use crate::editor::{keybinding_edits, KeybindingChange};
+    use yinz_types::{data::InputMode, input::actions::Action};
+    let binding = keybinding_edits(&[KeybindingChange {
+        mode: InputMode::Normal,
+        key: "Ctrl Alt y".parse().unwrap(),
+        actions: Some(vec![Action::Quit]),
+    }])
+    .unwrap();
+    let change = "plugin_runners { demo \"B\"; }\nmouse_mode false";
+    for (fault, kind, phase) in [
+        ("broken.kdl", Validation, "layer"),
+        ("unreadable.kdl", InputIo, "read"),
+        (".yinz-managed.kdl.lock", OutputIo, "lock"),
+        ("default.kdl", Validation, "layout"),
+        ("default.swap.kdl", InputIo, "layout"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join("config.d");
+        let layouts = dir.path().join("layouts");
+        fs::create_dir(&layouts).unwrap();
+        fs::write(dir.path().join("config.kdl"), "default_layout \"default\"").unwrap();
+        let layout = layouts.join("default.kdl");
+        fs::write(&layout, "layout { pane; }").unwrap();
+        let file = Config::write_managed_fragment(
+            &overlay,
+            "plugin_runners { demo \"A\"; sibling \"S\"; }",
+        )
+        .unwrap();
+        Config::write_managed_fragment(&overlay, &binding).unwrap();
+        let before = fs::read_to_string(&file).unwrap();
+        assert!(before.contains("configuration_edits") && before.contains("sibling"));
+        let path = if fault.starts_with("default") {
+            layouts.join(fault)
+        } else {
+            overlay.join(fault)
+        };
+        let lock = overlay.join(".yinz-managed.kdl.lock");
+        if kind == Validation {
+            fs::write(&path, "broken {").unwrap();
+        } else {
+            if path == lock {
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir(&path).unwrap();
+        }
+        for _ in 0..2 {
+            let error = Config::write_managed_fragment_typed(&overlay, change).unwrap_err();
+            assert_eq!((error.kind, error.phase), (kind, phase), "{error}");
+            assert!(
+                error.to_string().contains(fault) && error.to_string().contains("retry"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        }
+        assert!(Config::write_managed_fragment(&overlay, change)
+            .unwrap_err()
+            .contains(fault));
+        if kind == Validation {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::remove_dir(&path).unwrap();
+        }
+        fs::write(&layout, "layout { pane; }").unwrap();
+        for invalid in [
+            "plugin_runners { demo \"a\"; demo \"b\"; }",
+            "plugin_runners {}\nplugin_runners {}",
+            "plugin_runners { steel \"s\"; }",
+        ] {
+            assert!(Config::write_managed_fragment(&overlay, invalid).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        }
+        let error = Config::write_managed_fragment_impl(&overlay, change, true, None, || {
+            for tmp in fs::read_dir(&overlay).unwrap().flatten() {
+                if tmp.path() != file && tmp.path() != lock {
+                    fs::remove_file(tmp.path()).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!((error.kind, error.phase), (OutputIo, "replace"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        let alias = overlay.join("z-last.kdl");
+        fs::write(&alias, "plugins { custom location=\"file:/custom.scm\"; }").unwrap();
+        let candidate = format!("{change}\noverlay_tab_plugins {{ custom; }}");
+        assert_eq!(
+            Config::write_managed_fragment_typed(&overlay, &candidate)
+                .unwrap_err()
+                .phase,
+            "merged"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        fs::rename(alias, overlay.join("a-first.kdl")).unwrap();
+        Config::write_managed_fragment(&overlay, &candidate).unwrap();
+        let loaded = Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
+        assert_eq!(loaded.plugin_runners["demo"].program, "B");
+        assert_eq!(loaded.plugin_runners["sibling"].program, "S");
+        assert!(fs::read_to_string(file).unwrap().contains("Ctrl Alt y"));
+    }
+}

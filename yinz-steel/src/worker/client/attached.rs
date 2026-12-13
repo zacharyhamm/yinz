@@ -72,22 +72,37 @@ impl Transport {
         self.0.diagnostics().stderr
     }
 
-    pub(super) fn spawn(command: Command) -> Result<(Arc<Process>, Self)> {
+    pub(super) fn spawn_mode(command: Command, ordinary: bool) -> Result<(Arc<Process>, Self)> {
         let exchange =
-            FrameExchange::spawn_steel_compatible(command, STEEL_CODEC).map_err(setup_error)?;
+            FrameExchange::spawn_steel_compatible(command, STEEL_CODEC).map_err(|error| {
+                if !ordinary {
+                    return setup_error(error);
+                }
+                match error {
+                    SetupError::Spawn(e) => anyhow::Error::new(e),
+                    SetupError::Pipe(e) => anyhow::Error::new(e.source)
+                        .context(format!("runner pipe setup {:?}", e.stage)),
+                }
+            })?;
         Self::attach(
             exchange,
+            ordinary,
             #[cfg(test)]
             None,
         )
     }
     fn attach(
         exchange: FrameExchange,
+        ordinary: bool,
         #[cfg(test)] guard: Option<Arc<Guard>>,
     ) -> Result<(Arc<Process>, Self)> {
-        let (exchange, handle) = exchange
-            .attach()
-            .map_err(|_| anyhow!("expected a fresh Steel worker exchange"))?;
+        let (exchange, handle) = exchange.attach().map_err(|_| {
+            anyhow!(if ordinary {
+                "expected a fresh runner exchange"
+            } else {
+                "expected a fresh Steel worker exchange"
+            })
+        })?;
         Ok((
             Arc::new(Process(
                 handle,
@@ -162,6 +177,27 @@ impl Transport {
 
     fn finish<T>(&mut self, io: &mut Session<'_>, result: Result<T, AttachedError>) -> Result<T> {
         use AttachedError::*;
+        if io.diagnostics.raw {
+            return match result {
+                Ok(value) => Ok(value),
+                Err(Diagnostic(e)) => Err(e),
+                Err(Eof) => Err(RunnerExit("runner stdout EOF".into()).into()),
+                Err(Exited(status)) => {
+                    Err(RunnerExit(format!("runner exited with {status}")).into())
+                },
+                Err(Closed) => bail!("runner closed input"),
+                Err(Interrupted) => bail!("runner interrupted"),
+                Err(Deadline) => {
+                    io.process.terminate();
+                    bail!("runner exceeded 30 second deadline")
+                },
+                Err(Frame(FrameError::Write(e))) => Err(e).context("write runner request"),
+                Err(Frame(e)) => Err(e).context("runner frame"),
+                Err(Poll(e)) => Err(e).context("poll runner pipes"),
+                Err(Status(e)) => Err(e).context("check runner exit"),
+                Err(Poisoned) => bail!("runner process lock poisoned"),
+            };
+        }
         match result {
             Ok(value) => Ok(value),
             Err(Diagnostic(e)) => Err(e),
@@ -355,11 +391,12 @@ impl Transport {
     pub(super) fn spawn_fixture(
         command: Command,
         fixture: Fixture,
+        ordinary: bool,
         mut startup: Option<&mut tests::native_startup::Launch>,
     ) -> Result<(Arc<Process>, Self)> {
         use std::os::unix::process::CommandExt;
         if matches!(fixture, Fixture::Normal) {
-            return Self::spawn(command);
+            return Self::spawn_mode(command, ordinary);
         }
         let guarded_startup = startup.is_some();
         let peer = if let Fixture::Observed(peer) = &fixture {
@@ -386,7 +423,7 @@ impl Transport {
             },
         )
         .map_err(setup_error)?;
-        let (process, transport) = Self::attach(exchange, guard)?;
+        let (process, transport) = Self::attach(exchange, false, guard)?;
         if let Some(p) = peer {
             p.ready();
         }

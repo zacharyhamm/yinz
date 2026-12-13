@@ -3,8 +3,123 @@ pub use super::super::{check_output, Actor, Entry, LifecycleResult};
 use super::*;
 pub use super::{EvalError, Initialization, LogBuffer, Outcome};
 use anyhow::ensure;
+use std::{
+    collections::BTreeMap,
+    ffi::{CString, OsStr},
+    io,
+    os::unix::ffi::OsStrExt,
+};
 use std::{ffi::OsString, os::unix::process::CommandExt, path::PathBuf};
 use yinz_plugin_protocol::v1 as v;
+
+pub struct CommandLaunch<'a> {
+    pub program: &'a Path,
+    pub args: &'a [OsString],
+    pub root: &'a Path,
+    pub label: &'a str,
+    pub id: String,
+    pub overlay: BTreeMap<String, String>,
+    pub inherited: BTreeMap<OsString, OsString>,
+}
+
+// Keep the immutable backing allocations alive through the pre_exec callback.
+struct Strings {
+    _storage: Vec<CString>,
+    pointers: Vec<*const libc::c_char>,
+}
+// SAFETY: each pointer refers to an immutable CString owned by this same object,
+// or is the null terminator. Moving the vector never relocates its allocations.
+unsafe impl Send for Strings {}
+unsafe impl Sync for Strings {}
+impl Strings {
+    fn new(values: impl Iterator<Item = OsString>) -> Result<Self> {
+        let storage = values
+            .map(|v| CString::new(v.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .context("NUL in runner command or environment")?;
+        let pointers = storage
+            .iter()
+            .map(|s| s.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        Ok(Self {
+            _storage: storage,
+            pointers,
+        })
+    }
+    fn as_ptr(&self) -> *const *const libc::c_char {
+        self.pointers.as_ptr()
+    }
+}
+
+fn candidates(program: &Path, root: &Path, path: Option<&OsStr>) -> Vec<PathBuf> {
+    if program.as_os_str().as_bytes().contains(&b'/') {
+        return vec![root.join(program)];
+    }
+    std::env::split_paths(path.unwrap_or_else(|| OsStr::new("/usr/bin:/bin")))
+        .map(|dir| root.join(dir).join(program))
+        .collect()
+}
+
+fn search_error(prior: i32, next: i32) -> io::Result<i32> {
+    match next {
+        libc::ENOENT | libc::ENOTDIR => Ok(prior),
+        libc::EACCES => Ok(next),
+        other => Err(io::Error::from_raw_os_error(other)),
+    }
+}
+
+impl CommandLaunch<'_> {
+    fn prepare(mut self) -> Result<Command> {
+        ensure!(self.root.is_absolute(), "runner root must be absolute");
+        self.inherited
+            .extend(self.overlay.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self.inherited
+            .insert("YINZ_PLUGIN_ID".into(), self.id.into());
+        self.inherited
+            .insert("YINZ_PLUGIN_RUNNER".into(), self.label.into());
+        let paths = candidates(
+            self.program,
+            self.root,
+            self.inherited
+                .get(OsStr::new("PATH"))
+                .map(|v| v.as_os_str()),
+        )
+        .into_iter()
+        .map(|p| CString::new(p.as_os_str().as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .context("invalid executable path")?;
+        let argv = Strings::new(
+            std::iter::once(self.program.as_os_str().to_owned()).chain(self.args.iter().cloned()),
+        )?;
+        let envp = Strings::new(self.inherited.into_iter().map(|(mut key, value)| {
+            key.push("=");
+            key.push(value);
+            key
+        }))?;
+        let mut command = Command::new(self.program);
+        command.current_dir(self.root);
+        // SAFETY: all allocation and path preparation happen in the parent. On success
+        // execve never returns. Keep the spawn error pipe usable on every failure.
+        unsafe {
+            command.pre_exec(move || {
+                close_fds::set_fds_cloexec(3, &[]);
+                let mut error = libc::ENOENT;
+                for path in &paths {
+                    libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    error = search_error(
+                        error,
+                        io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EIO),
+                    )?;
+                }
+                Err(io::Error::from_raw_os_error(error))
+            });
+        }
+        Ok(command)
+    }
+}
 
 pub struct SteelLaunch {
     command: Command,
@@ -46,7 +161,8 @@ impl SteelLaunch {
             );
         }
         let native = self.native();
-        let mut runtime = WorkerRuntime::launch_exact(self.command, native, cancel, host, sink)?;
+        let mut runtime =
+            WorkerRuntime::launch_exact(self.command, native, None, cancel, host, sink)?;
         runtime.image = self.image;
         Ok(runtime)
     }
@@ -66,27 +182,19 @@ impl Client {
     }
 
     pub fn command(
-        program: &Path,
-        args: &[OsString],
-        root: &Path,
+        launch: CommandLaunch<'_>,
         cancel: Cancellation,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
-        ensure!(root.is_absolute(), "runner root must be absolute");
-        let mut command = Command::new(program);
-        command.args(args).current_dir(root);
-        // SAFETY: only mark descriptors close-on-exec in the forked child.
-        // In particular, leave the exec error pipe usable until exec succeeds.
-        unsafe {
-            command.pre_exec(|| {
-                close_fds::set_fds_cloexec(3, &[]);
-                Ok(())
-            });
-        }
-        let mut runtime = WorkerRuntime::launch_exact(command, false, cancel, host, sink)?;
-        runtime.ordinary = true;
-        Ok(Self(runtime))
+        let argv: Vec<_> = std::iter::once(launch.program.as_os_str())
+            .chain(launch.args.iter().map(|a| a.as_os_str()))
+            .collect();
+        let tag = format!("runner {:?} command {argv:?}", launch.label);
+        let command = launch
+            .prepare()
+            .with_context(|| format!("{tag} invalid command, stderr=<unavailable>"))?;
+        WorkerRuntime::launch_exact(command, false, Some(&tag), cancel, host, sink).map(Self)
     }
     pub fn ready(&self) -> Option<&v::Ready> {
         self.0.ready()
@@ -281,4 +389,73 @@ impl Charges {
             eval_limit,
         })
     }
+}
+
+#[cfg(feature = "test-support")]
+type Retired = Box<dyn FnOnce(&WorkerRuntime)>;
+#[cfg(feature = "test-support")]
+type Probe = Box<dyn FnOnce(&mut WorkerRuntime, Instant, Instant) -> Retired>;
+#[cfg(feature = "test-support")]
+thread_local! {static START:std::cell::RefCell<Option<Probe>>=const{std::cell::RefCell::new(None)};}
+
+#[cfg(feature = "test-support")]
+pub fn with_startup_probe<T>(
+    probe: impl FnOnce(&mut WorkerRuntime, Instant, Instant) -> Retired + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            START.take();
+        }
+    }
+    assert!(START.replace(Some(Box::new(probe))).is_none());
+    let _reset = Reset;
+    run()
+}
+#[cfg(feature = "test-support")]
+pub(super) fn startup_probe(
+    runtime: &mut WorkerRuntime,
+    start: Instant,
+    deadline: Instant,
+) -> Option<Retired> {
+    START.take().map(|probe| probe(runtime, start, deadline))
+}
+#[cfg(all(
+    feature = "test-support",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl WorkerRuntime {
+    pub fn runner_pid(&self) -> u32 {
+        self.process.0.inspect(|child| child.id())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_runners_path_candidates() {
+    let root = Path::new("/root");
+    let program = Path::new("tool");
+    assert_eq!(
+        candidates(program, root, None),
+        [Path::new("/usr/bin/tool"), Path::new("/bin/tool")]
+    );
+    assert_eq!(
+        candidates(program, root, Some(OsStr::new(""))),
+        [root.join(program)]
+    );
+    let paths = candidates(program, root, Some(OsStr::from_bytes(b"rel::/\xff")));
+    assert_eq!(paths[0], root.join("rel/tool"));
+    assert_eq!(paths[1], root.join("tool"));
+    assert_eq!(paths[2].as_os_str().as_bytes(), b"/\xff/tool");
+    assert_eq!(
+        search_error(libc::EACCES, libc::ENOENT).unwrap(),
+        libc::EACCES
+    );
+    assert_eq!(
+        search_error(libc::EACCES, libc::ENOEXEC)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOEXEC)
+    );
 }

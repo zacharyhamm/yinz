@@ -113,6 +113,7 @@ pub(crate) mod picker;
 
 pub struct PluginBridge {
     runner: Arc<dyn crate::runner::Runner>,
+    pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) web: crate::web_host::WebHost,
@@ -323,6 +324,7 @@ impl PluginBridge {
         ));
         Ok(PluginBridge {
             runner: Arc::new(crate::steel::preparation::Steel),
+            registry: Default::default(),
             worker_image: None,
             web: Default::default(),
             permission_requests: BTreeMap::new(),

@@ -1870,3 +1870,247 @@ fn application_theme_picker_save_replaces_a_pair_only_the_session_source_has() {
     );
     assert_eq!(published_application_themes(&screen_rx), vec![expected]);
 }
+
+fn runner_editor_case(replace: bool, selected: bool, site: bool, change: Option<&str>) {
+    use std::fs;
+    use yinz_types::session_update::{Command, Inventory, Request};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let main = root.join("config.kdl");
+    fs::write(&main, "mouse_mode true\ndefault_layout \"test\"").unwrap();
+    fs::create_dir(root.join("layouts")).unwrap();
+    fs::write(root.join("layouts/test.kdl"), "layout { pane; }").unwrap();
+    let layers = if site {
+        root.join("site")
+    } else {
+        root.to_owned()
+    };
+    fs::create_dir_all(layers.join("config.d")).unwrap();
+    let layer = layers.join("config.d/base.kdl");
+    let text = |program: &str| format!("plugin_runners {{ demo \"{program}\"; }}");
+    fs::write(&layer, text("A")).unwrap();
+    let dirs = if site {
+        ConfigWatchDirs::Named(yinz_runtime::session_checkpoint::NamedConfig {
+            main: Some(main.clone()),
+            layers: Some(layers),
+            bootstrap_dir: Some(root.into()),
+            required: true,
+            candidates: vec![],
+        })
+    } else {
+        ConfigWatchDirs::Session {
+            config_dir: Some(root.into()),
+            search: Default::default(),
+        }
+    };
+    let view = || dirs.observe(Some(&main)).unwrap().resolved;
+    let (mut source, _screen) = session(root);
+    let (tx, rx) = channels::unbounded();
+    source.senders.to_plugin = Some(SenderWithContext::new(tx));
+    source.config_file_path = Some(main.clone());
+    let client = ClientId::new(1);
+    let mut config = view();
+    if selected {
+        fs::write(
+            root.join("layouts/selected.kdl"),
+            format!("{}\nlayout {{ pane; }}", text("R")),
+        )
+        .unwrap();
+        config = Config::load(None, Some(root), false, &Default::default()).unwrap();
+        config.options.default_layout = Some("selected".into());
+        config = yinz_config::config::load_layout_and_config(
+            None,
+            config,
+            Some(root.into()),
+            Some(&main),
+            None,
+            None,
+            ".".into(),
+            &Default::default(),
+        )
+        .unwrap()
+        .1;
+    }
+    source
+        .session_configuration
+        .initialize_config(config.clone(), dirs.clone(), Some(&main))
+        .unwrap();
+    source
+        .session_configuration
+        .set_client_runtime_configuration(client, config);
+    let mut state = SessionState::new();
+    state.clients.insert(client);
+    state.interactive_clients.insert(client);
+    state.update_startup_assets = Some(CliAssets {
+        config_dir: Some(root.into()),
+        config_file_path: Some(main.clone()),
+        ..Default::default()
+    });
+    state.update_executable = Some(std::env::current_exe().unwrap());
+    let state = Arc::new(RwLock::new(state));
+    let data = Arc::new(RwLock::new(Some(source)));
+    if !selected {
+        reconfigure_client(client, text("R"), false, &state, &data).unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap().0,PluginInstruction::ReplacePluginRunners(r) if r["demo"].program=="R")
+        );
+    }
+    if replace {
+        let request = Request {
+            token: "fixture".into(),
+            operation: uuid::Uuid::new_v4().to_string(),
+            command: Command::Inventory,
+        };
+        let inv: Inventory = serde_json::from_value(
+            crate::update::handle(request, client, &state, &data)
+                .result
+                .unwrap(),
+        )
+        .unwrap();
+        for kdl in [
+            inv.configuration.as_str().unwrap(),
+            &inv.clients[0].configuration,
+        ] {
+            assert_eq!(
+                Config::from_kdl(kdl, None).unwrap().plugin_runners["demo"].program,
+                "R"
+            );
+        }
+        let assets = CliAssets {
+            update_target: Some("replacement".into()),
+            update_configuration: Some(inv.configuration.as_str().unwrap().into()),
+            update_themes: inv.themes,
+            ..inv.assets
+        };
+        let restored = crate::update::restore_configuration(&assets, &Default::default()).unwrap();
+        let mut guard = data.write().unwrap();
+        let old = guard.as_mut().unwrap();
+        let mut replacement = SessionConfiguration::default();
+        replacement
+            .initialize_config(restored.clone(), dirs.clone(), Some(&main))
+            .unwrap();
+        replacement.set_client_runtime_configuration(client, restored);
+        old.session_configuration = replacement;
+    }
+    let mut session = data.write().unwrap().take().unwrap();
+    let runners = |s: &SessionMetaData| {
+        s.session_configuration
+            .get_client_configuration(&client)
+            .plugin_runners
+            .get("demo")
+            .map(|r| r.program.clone())
+    };
+    let snapshots = || {
+        rx.try_iter()
+            .filter_map(|(i, _)| match i {
+                PluginInstruction::ReplacePluginRunners(r) => {
+                    Some(r.get("demo").map(|r| r.program.clone()))
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial = &session.session_configuration;
+    assert_eq!(
+        initial.disk_view.as_ref().unwrap().plugin_runners["demo"].program,
+        "A"
+    );
+    assert_eq!(initial.enqueued_runners, initial.runners);
+    assert_eq!(runners(&session).as_deref(), Some("R"));
+    assert!(snapshots().is_empty());
+    let revision = session.configuration_editor(None).unwrap().revision;
+    if let Some(value) = change {
+        if value.is_empty() {
+            fs::remove_file(&layer).unwrap();
+        } else {
+            fs::write(&layer, text(value)).unwrap();
+        }
+    }
+    let stale = Edit {
+        revision: format!("{revision}-invalid"),
+        destination: Destination::Permanent,
+        patches: vec![mouse(false)],
+        reset: vec![],
+    };
+    assert!(session.configuration_editor(Some(stale)).is_err());
+    assert_eq!(runners(&session).as_deref(), Some("R"));
+    assert!(snapshots().is_empty());
+    submit(
+        &mut session,
+        Destination::Permanent,
+        vec![mouse(false)],
+        vec![],
+    )
+    .unwrap();
+    assert!(fs::read_to_string(root.join("config.d/yinz-managed.kdl"))
+        .unwrap()
+        .contains("mouse_mode"));
+    let expected = change.unwrap_or("R");
+    let expected = (!expected.is_empty()).then(|| expected.to_owned());
+    assert_eq!(runners(&session), expected);
+    assert_eq!(
+        session.session_configuration.saved_config.plugin_runners,
+        view().plugin_runners
+    );
+    assert_eq!(
+        snapshots(),
+        if change.is_some() {
+            vec![expected.clone()]
+        } else {
+            vec![]
+        }
+    );
+    let deliver = |s: &mut SessionMetaData| {
+        for axes in [None, Some(101), None] {
+            let mut config = view();
+            config.terminal.initial_columns = axes;
+            s.publish_disk_config(yinz_config::config::DiskConfigChange {
+                config,
+                requires_live_reload: true,
+                unchanged_managed_revision: None,
+            });
+        }
+    };
+    deliver(&mut session);
+    assert_eq!(runners(&session), expected);
+    assert!(snapshots().is_empty());
+    session.session_configuration.remove_client(client);
+    fs::write(&layer, text("C")).unwrap();
+    deliver(&mut session);
+    assert_eq!(snapshots(), [Some("C".into())]);
+    let state = &mut session.session_configuration;
+    assert_eq!(
+        state
+            .get_client_configuration(&ClientId::NONE)
+            .plugin_runners["demo"]
+            .program,
+        "C"
+    );
+    state.set_client_runtime_configuration(client, state.saved_config.clone());
+    assert_eq!(runners(&session).as_deref(), Some("C"));
+}
+
+#[test]
+fn plugin_runners_editor_runtime_override() {
+    for (replace, selected, site) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        runner_editor_case(replace, selected, site, None);
+    }
+}
+#[test]
+fn plugin_runners_editor_changed_disk() {
+    for (replace, selected, site) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        for change in ["B", ""] {
+            runner_editor_case(replace, selected, site, Some(change));
+        }
+    }
+}

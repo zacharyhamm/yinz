@@ -1,6 +1,8 @@
 //! Session configuration, live reconfiguration and persistence.
 use super::*;
-use yinz_config::config::{ConfigWatchDirs, ManagedConfigRevision};
+use yinz_config::config::{
+    ConfigWatchDirs, DiskConfigObservation, ManagedConfigRevision, PluginRunners, WriteFailureKind,
+};
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::input::native_terminal::TerminalConfig;
 use yinz_types::input::plugins::PluginAliases;
@@ -297,6 +299,13 @@ impl BackgroundPluginConfiguration {
 pub(crate) struct SessionConfiguration {
     /// Fallback for plugin workers when the first opening read site layers and saves per user.
     pub(super) site_plugin_dir: Option<PathBuf>,
+    runners: PluginRunners,
+    enqueued_runners: PluginRunners,
+    disk_dirs: Option<ConfigWatchDirs>,
+    disk_view: Option<Config>,
+    runner_echo: bool,
+    #[cfg(test)]
+    matched_echoes: usize,
     pending_editor_reload: Option<Config>,
     startup_axes_save: Option<ManagedConfigRevision>,
     editor_overrides: Vec<yinz_types::configuration::Patch>,
@@ -321,13 +330,71 @@ pub(crate) struct SessionConfiguration {
 }
 
 impl SessionConfiguration {
+    pub(super) fn initialize_config(
+        &mut self,
+        config: Config,
+        dirs: ConfigWatchDirs,
+        path: Option<&Path>,
+    ) -> Option<DiskConfigObservation> {
+        let seed = dirs
+            .observe(path)
+            .map_err(|e| anyhow!("{}", e.diagnostic_message()))
+            .context("observing initial configuration")
+            .to_log()
+            .ok();
+        self.set_saved_configuration(config);
+        self.disk_view = seed.as_ref().map(|view| view.resolved.clone());
+        self.disk_dirs = Some(dirs);
+        seed
+    }
+
+    fn install_runners(&mut self, runners: PluginRunners) {
+        self.runners = runners;
+        for config in self.editor_effective.values_mut() {
+            config.plugin_runners.clone_from(&self.runners);
+        }
+    }
+
+    fn account_disk_runners(&mut self, view: &Config) -> bool {
+        let changed = self
+            .disk_view
+            .as_ref()
+            .is_none_or(|old| old.plugin_runners != view.plugin_runners);
+        self.disk_view = Some(view.clone());
+        self.saved_config
+            .plugin_runners
+            .clone_from(&view.plugin_runners);
+        if changed {
+            self.install_runners(view.plugin_runners.clone());
+        }
+        changed
+    }
+
+    fn same_disk_settings(old: &Config, next: &Config) -> bool {
+        let mut old = old.clone();
+        old.terminal.initial_columns = next.terminal.initial_columns;
+        old.terminal.initial_rows = next.terminal.initial_rows;
+        !old.client_settings_changed(next)
+    }
+
     /// Replace the saved config. This never changes the session theme source: on the
     /// `--write` path `new_saved_config` is one client's effective config, attach options
     /// included. A disk reload goes through [`Self::reload_saved_config`].
     pub fn change_saved_config(&mut self, new_saved_config: Config) -> Vec<(ClientId, Config)> {
-        if self.pending_editor_reload.as_ref() == Some(&new_saved_config) {
+        // Direct saved-config callers can supply the file view before layout
+        // and theme resolution. Watcher echoes use the resolved view instead.
+        if let Some(expected) = &self.pending_editor_reload
+            && (expected == &new_saved_config || self.saved_config == new_saved_config)
+        {
             return vec![];
         }
+        let before: Vec<_> = self
+            .runtime_config
+            .keys()
+            .map(|id| (*id, self.get_client_configuration(id)))
+            .collect();
+        self.runners.clone_from(&new_saved_config.plugin_runners);
+        self.runner_echo = false;
         self.materialize_application_theme_source();
         self.pending_editor_reload = None;
         self.background_plugins = Some(BackgroundPluginConfiguration::from_config(
@@ -338,20 +405,18 @@ impl SessionConfiguration {
         let had_detached_runtime = self.detached_runtime_config.take().is_some();
 
         let mut config_changes = vec![];
-        let client_ids: Vec<_> = self.runtime_config.keys().copied().collect();
-        for client_id in client_ids {
-            if self.runtime_config.get(&client_id) != Some(&new_saved_config) {
-                self.runtime_config
-                    .insert(client_id, new_saved_config.clone());
-                config_changes.push((
-                    client_id,
-                    self.apply_editor_overrides(new_saved_config.clone()),
-                ))
+        for (client_id, previous) in before {
+            self.runtime_config
+                .insert(client_id, new_saved_config.clone());
+            let next = self.apply_editor_overrides(new_saved_config.clone());
+            if previous.client_settings_changed(&next) {
+                config_changes.push((client_id, next));
             }
         }
         // The last departing client's baseline may differ from the threads' current state.
         if self.runtime_config.is_empty()
-            && (had_detached_runtime || previous_saved_config != new_saved_config)
+            && (had_detached_runtime
+                || previous_saved_config.client_settings_changed(&new_saved_config))
         {
             config_changes.push((
                 ClientId::NONE,
@@ -365,19 +430,36 @@ impl SessionConfiguration {
     /// already applied (an editor or keybinding save), the disk config becomes the session
     /// theme source.
     pub fn reload_saved_config(&mut self, config: Config) -> Vec<(ClientId, Config)> {
-        if let Some(expected) = &self.pending_editor_reload {
-            // Editor and rebind echoes can coalesce with an independent axes save.
-            let mut observed = config.clone();
-            observed.terminal.initial_columns = expected.terminal.initial_columns;
-            observed.terminal.initial_rows = expected.terminal.initial_rows;
-            if &observed == expected {
-                return vec![];
+        let echo = self
+            .pending_editor_reload
+            .as_ref()
+            .is_some_and(|expected| Self::same_disk_settings(expected, &config));
+        let projection = self.disk_view.as_ref().is_some_and(|old| {
+            Self::same_disk_settings(old, &config)
+                && (self.runner_echo || old.plugin_runners != config.plugin_runners)
+        });
+        if echo || projection {
+            #[cfg(test)]
+            if echo {
+                self.matched_echoes += 1;
             }
+            self.account_disk_runners(&config);
+            if let Some(expected) = self.pending_editor_reload.as_mut().filter(|_| echo) {
+                expected.plugin_runners.clone_from(&config.plugin_runners);
+            }
+            self.runner_echo = true;
+            return vec![];
         }
+        // This is a real non-echo disk change, even if the result happens
+        // to equal the saved configuration before layout resolution.
+        self.pending_editor_reload = None;
+        self.disk_view = Some(config.clone());
         self.application_theme_source = Some(config.clone());
         self.change_saved_config(config)
     }
     pub fn set_saved_configuration(&mut self, config: Config) {
+        self.runners = config.plugin_runners.clone();
+        self.enqueued_runners = self.runners.clone();
         self.background_plugins = Some(BackgroundPluginConfiguration::from_config(&config));
         self.saved_config = config;
         self.detached_runtime_config = None;
@@ -511,6 +593,7 @@ impl SessionConfiguration {
             })
             .unwrap_or(&self.saved_config)
             .clone();
+        config.plugin_runners.clone_from(&self.runners);
         if let Some(background) = &self.background_plugins {
             config.background_plugins = background.declarations.clone();
             config.background_plugins_cleared = background.cleared;
@@ -537,11 +620,18 @@ impl SessionConfiguration {
                 })
                 .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))?;
         validate_background_plugins(&new_config)?;
+        self.install_runners(new_config.plugin_runners.clone());
+        if Config::runner_fragment(&stringified_config)
+            .map_err(|e| anyhow!("{e}"))?
+            .1
+        {
+            return Ok((Some(self.get_client_configuration(client_id)), false));
+        }
         self.background_plugins = Some(BackgroundPluginConfiguration::from_config(&new_config));
         self.runtime_config.insert(*client_id, new_config.clone());
         self.recompute_effective_keybinds();
         let effective = self.get_client_configuration(client_id);
-        let changed = current != effective;
+        let changed = current.client_settings_changed(&effective);
         self.forget_transient(client_id);
         Ok((Some(effective), changed))
     }
@@ -726,14 +816,71 @@ impl SessionMetaData {
         }
     }
 
+    fn observe_disk(&self) -> Option<Config> {
+        let state = &self.session_configuration;
+        let dirs = state
+            .disk_dirs
+            .clone()
+            .unwrap_or_else(|| ConfigWatchDirs::Session {
+                config_dir: self.config_dir.clone(),
+                search: self.config_search().unwrap_or_default(),
+            });
+        dirs.observe(self.config_file_path.as_deref())
+            .map_err(|e| anyhow!("{}", e.diagnostic_message()))
+            .context("checking saved configuration")
+            .to_log()
+            .ok()
+            .map(|o| o.resolved)
+    }
+
+    fn account_editor_save(&self, staged: &mut SessionConfiguration) {
+        if let Some(view) = self.observe_disk() {
+            staged.account_disk_runners(&view);
+            staged.pending_editor_reload = Some(view);
+            staged.runner_echo = false;
+        }
+    }
+
+    fn publish_runners(&mut self) -> Result<()> {
+        let state = &mut self.session_configuration;
+        if state.runners != state.enqueued_runners {
+            self.senders.replace_plugin_runners(&state.runners)?;
+            state.enqueued_runners.clone_from(&state.runners);
+        }
+        Ok(())
+    }
+
+    fn written_event(&self, client: ClientId) {
+        self.senders
+            .send_to_plugin(PluginInstruction::ConfigWritten(client))
+            .context("reporting configuration save")
+            .non_fatal();
+    }
+
     pub(super) fn publish_disk_config(&mut self, change: yinz_config::config::DiskConfigChange) {
         let matches_axes_save = change.unchanged_managed_revision.is_some()
             && change.unchanged_managed_revision == self.session_configuration.startup_axes_save;
         if change.requires_live_reload && !matches_axes_save {
+            let previous = self
+                .session_configuration
+                .saved_config
+                .plugin_runners
+                .clone();
             let changes = self
                 .session_configuration
                 .reload_saved_config(change.config);
-            self.propagate_configuration_changes(changes, true);
+            let acknowledge = changes.is_empty()
+                && previous != self.session_configuration.saved_config.plugin_runners;
+            if self
+                .try_propagate_configuration_changes(changes, true)
+                .to_log()
+                .is_err()
+            {
+                return;
+            }
+            if acknowledge {
+                self.written_event(ClientId::NONE);
+            }
         }
     }
 
@@ -753,6 +900,16 @@ impl SessionMetaData {
         config_changes: Vec<(ClientId, Config)>,
         config_was_written_to_disk: bool,
     ) {
+        self.try_propagate_configuration_changes(config_changes, config_was_written_to_disk)
+            .non_fatal();
+    }
+
+    fn try_propagate_configuration_changes(
+        &mut self,
+        config_changes: Vec<(ClientId, Config)>,
+        config_was_written_to_disk: bool,
+    ) -> Result<()> {
+        self.publish_runners()?;
         let mut effective_changes = Vec::with_capacity(config_changes.len());
         for (client_id, new_config) in config_changes {
             self.locked_escapes.remove(&client_id);
@@ -773,6 +930,7 @@ impl SessionMetaData {
             self.session_configuration.site_plugin_dir.as_deref(),
             config_was_written_to_disk,
         );
+        Ok(())
     }
 }
 
@@ -886,32 +1044,41 @@ fn reconfigure_target(
                 staged.set_application_theme_source(source);
             }
         }
-        let deferred = if target.save_only {
-            None
-        } else if defer {
-            Some(staged)
+        let (candidate, changed) = result;
+        let candidate = candidate.context("missing runtime configuration")?;
+        if write_config_to_disk {
+            // The independent session theme can reject an alias valid only for this client.
+            let source = session
+                .session_configuration
+                .application_theme_source_with(
+                    &config,
+                    session.config_dir.as_deref(),
+                    &session.config_search()?,
+                )?;
+            let save = PendingSave {
+                client: target.client_id,
+                source,
+                candidate,
+                changed: changed && !target.save_only,
+                fallback: (!target.save_only && !defer).then_some(staged),
+            };
+            update_new_saved_config(session, &config, save)?;
         } else {
             session.session_configuration = staged;
-            None
-        };
-        Ok::<_, anyhow::Error>((result, deferred))
+            session.try_propagate_configuration_changes(
+                changed
+                    .then_some((target.client_id, candidate))
+                    .into_iter()
+                    .collect(),
+                false,
+            )?;
+        }
+        Ok::<_, anyhow::Error>(())
     })?
     else {
         return Ok(None);
     };
-    let ((new_config, changed), deferred) = result.context("failed to reconfigure")?;
-    let persistence = match write_config_to_disk {
-        true => ConfigPersistence::Fragment(config),
-        false => ConfigPersistence::None,
-    };
-    update_new_saved_config(
-        new_config,
-        persistence,
-        changed && !target.save_only,
-        session_data,
-        target.client_id,
-        deferred,
-    )?;
+    result.context("failed to reconfigure")?;
     Ok(Some(()))
 }
 
@@ -962,7 +1129,7 @@ pub(super) fn reconfigure_all_clients(
                 staged.set_application_theme_source(source);
                 let mut changes = vec![];
                 for client_id in client_ids {
-                    let (new_config, changed) = staged.reconfigure_runtime_config(
+                    let (new_config, _) = staged.reconfigure_runtime_config(
                         &client_id,
                         config.clone(),
                         session.config_file_path.as_deref(),
@@ -979,17 +1146,25 @@ pub(super) fn reconfigure_all_clients(
                             .as_deref()
                             .map_err(|error| anyhow!("{error:#}"))?,
                     )?;
-                    if let (Some(new_config), true) = (new_config, changed) {
+                    if let Some(new_config) = new_config
+                        && session
+                            .session_configuration
+                            .get_client_configuration(&client_id)
+                            .client_settings_changed(&new_config)
+                    {
                         changes.push((client_id, new_config));
                     }
                 }
                 session.session_configuration = staged;
-                session.propagate_configuration_changes(changes, false);
-                Ok(())
+                session.try_propagate_configuration_changes(changes, false)
             })?
             .context("session is unavailable")??;
         }
-        if config.contains("load_plugins") {
+        if config.contains("load_plugins")
+            && !Config::runner_fragment(&config)
+                .map_err(|e| anyhow!("{e}"))?
+                .1
+        {
             let senders = with_session(session_data, |session| session.senders.clone())?
                 .context("session is unavailable")?;
             let (reply, receiver) = std::sync::mpsc::channel();
@@ -1095,14 +1270,12 @@ pub(super) fn rebind_client_keys(
     else {
         return Ok(());
     };
-    update_new_saved_config(
-        new_config,
-        ConfigPersistence::None,
-        changed,
-        session_data,
-        target.client_id,
-        None,
-    )
+    if let (Some(config), true) = (new_config, changed) {
+        with_session_mut(session_data, |session| {
+            session.propagate_configuration_changes(vec![(target.client_id, config)], false)
+        })?;
+    }
+    Ok(())
 }
 
 /// A saved `RebindKeys`. The rebinding is worked out on a copy of the session configuration,
@@ -1200,11 +1373,15 @@ fn save_rebound_keys(
                             .get_client_configuration(&target.client_id),
                     ));
                 }
-                session.propagate_configuration_changes(changes, true);
-            })?;
+                let mut state = session.session_configuration.clone();
+                session.account_editor_save(&mut state);
+                session.session_configuration = state;
+                session.try_propagate_configuration_changes(changes, true)
+            })?
+            .transpose()?;
             Ok(())
         },
-        Err((file_path, reason)) => {
+        Err((file_path, reason, _)) => {
             with_session(session_data, |session| {
                 session.report_config_write_failure(file_path, Some(reason.clone()))
             })?;
@@ -1222,10 +1399,11 @@ fn save_rebound_keys(
 pub(super) fn report_changes_in_config_file(
     config_file_path: PathBuf,
     dirs: ConfigWatchDirs,
+    seed: Option<DiskConfigObservation>,
     to_server: SenderWithContext<ServerInstruction>,
 ) {
     global_async_runtime::get_tokio_runtime().spawn(async move {
-        dirs.watch(config_file_path, move |new_config| {
+        dirs.watch_seeded(config_file_path, seed, move |new_config| {
             let to_server = to_server.clone();
             async move {
                 let _ = to_server.send(ServerInstruction::ConfigWrittenToDisk(new_config));
@@ -1296,16 +1474,8 @@ fn theme_fragment(config: &Config, name: &str) -> Result<String> {
         .join("\n"))
 }
 
-/// How a configuration change is kept, beyond the running session. Nothing rewrites the
-/// user's own config file: a saved `RebindKeys` writes per-binding edits to the same managed
-/// file (see `save_rebound_keys`).
-enum ConfigPersistence {
-    /// Applied to the session only.
-    None,
-    /// The requested KDL fragment goes into `config.d/yinz-managed.kdl`, whatever the
-    /// user's own config is written in. See `Config::write_managed_fragment`.
-    Fragment(String),
-}
+type WriteResult =
+    std::result::Result<ManagedConfigRevision, (Option<PathBuf>, String, WriteFailureKind)>;
 
 /// Merge `fragment` into the session's `config.d/yinz-managed.kdl`. The inner `Err` is the
 /// file, when one was reached, and why the write failed; the outer one is an unavailable
@@ -1318,7 +1488,7 @@ enum ConfigPersistence {
 fn write_managed_config_fragment(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     fragment: &str,
-) -> Result<std::result::Result<ManagedConfigRevision, (Option<PathBuf>, String)>> {
+) -> Result<WriteResult> {
     let (config_dir, search) = with_session(session_data, |session| {
         (session.config_dir.clone(), session.config_search())
     })?
@@ -1340,20 +1510,25 @@ fn write_fragment_in_config_dir(
     config_dir: Option<PathBuf>,
     default_dir: impl FnOnce() -> Option<PathBuf>,
     fragment: &str,
-) -> std::result::Result<ManagedConfigRevision, (Option<PathBuf>, String)> {
+) -> WriteResult {
     match yinz_runtime::home::get_config_overlay_dir(config_dir.or_else(default_dir)) {
-        Some(dir) => Config::write_managed_fragment_with_revision(&dir, fragment)
+        Some(dir) => Config::write_managed_fragment_typed(&dir, fragment)
             .map(|(_, revision)| revision)
             .map_err(|e| {
                 log::error!("Failed to persist the config fragment: {}", e);
                 (
                     Some(dir.join(yinz_config::config::MANAGED_CONFIG_FILE_NAME)),
                     e.to_string(),
+                    e.kind,
                 )
             }),
         None => {
             log::error!("Failed to persist the config fragment: {NO_CONFIG_DIR_REASON}");
-            Err((None, NO_CONFIG_DIR_REASON.to_owned()))
+            Err((
+                None,
+                NO_CONFIG_DIR_REASON.to_owned(),
+                WriteFailureKind::OutputIo,
+            ))
         },
     }
 }
@@ -1369,7 +1544,7 @@ fn save_startup_axes(
             })?;
             Ok(())
         },
-        Err((path, reason)) => {
+        Err((path, reason, _)) => {
             with_session(session_data, |session| {
                 session.report_config_write_failure(path, Some(reason.clone()))
             })?;
@@ -1378,79 +1553,94 @@ fn save_startup_axes(
     }
 }
 
+struct PendingSave {
+    client: ClientId,
+    candidate: Config,
+    source: Config,
+    changed: bool,
+    fallback: Option<SessionConfiguration>,
+}
+
 fn update_new_saved_config(
-    new_config: Option<Config>,
-    persistence: ConfigPersistence,
-    runtime_config_changed: bool,
-    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
-    client_id: ClientId,
-    deferred: Option<SessionConfiguration>,
+    session: &mut SessionMetaData,
+    fragment: &str,
+    save: PendingSave,
 ) -> Result<()> {
-    if let Some(new_config) = new_config {
-        let propagate_saved = |session: &mut SessionMetaData, config: Config| {
-            let mut changes = session
-                .session_configuration
-                .change_saved_config(config.clone());
-            // The caller already changed this client's runtime config. Saving therefore omits
-            // it from the diff, although its screen and plugins have not been notified yet.
-            if runtime_config_changed && !changes.iter().any(|(id, _)| *id == client_id) {
-                changes.push((client_id, config));
-            }
-            session.propagate_configuration_changes(changes, true);
-        };
-        if let ConfigPersistence::Fragment(fragment) = persistence {
-            // A saved fragment is session-wide. Only the fragment reaches the session theme,
-            // never the writing client's whole config with its own attach options; it is
-            // committed only once the write succeeds.
-            let source = with_session(session_data, |session| {
-                session.session_configuration.application_theme_source_with(
-                    &fragment,
-                    session.config_dir.as_deref(),
-                    &session.config_search()?,
+    let PendingSave {
+        client,
+        mut candidate,
+        source,
+        changed,
+        fallback,
+    } = save;
+    let (definitions, only) = Config::runner_fragment(fragment).map_err(|e| anyhow!("{e}"))?;
+    let search = session.config_search()?;
+    let written = write_fragment_in_config_dir(
+        session.config_dir.clone(),
+        || search.find_or_create_default_config_dir(),
+        fragment,
+    );
+    if let Err((path, reason, kind)) = written {
+        session.report_config_write_failure(path, Some(reason.clone()));
+        if kind != WriteFailureKind::Validation
+            && let Some(staged) = fallback
+        {
+            session.session_configuration = staged;
+            session
+                .try_propagate_configuration_changes(
+                    changed.then_some((client, candidate)).into_iter().collect(),
+                    false,
                 )
-            })?
-            .context("session is unavailable")??;
-            let written = write_managed_config_fragment(session_data, &fragment)?;
-            match written {
-                Ok(_) => {
-                    // The session's saved config is the running one now, and every client
-                    // hears that it was written.
-                    with_session_mut(session_data, |session| {
-                        if let Some(staged) = deferred {
-                            session.session_configuration = staged;
-                        }
-                        session
-                            .session_configuration
-                            .set_application_theme_source(source);
-                        propagate_saved(session, new_config)
-                    })?;
-                },
-                Err((file_path, reason)) => {
-                    with_session(session_data, |session| {
-                        session.report_config_write_failure(file_path, Some(reason.clone()))
-                    })?;
-                    if runtime_config_changed && deferred.is_none() {
-                        with_session_mut(session_data, |session| {
-                            session.propagate_configuration_changes(
-                                vec![(client_id, new_config)],
-                                false,
-                            )
-                        })?;
-                    }
-                    return Err(anyhow!("{reason}"));
-                },
+                .with_context(|| reason.clone())?;
+        }
+        bail!("{reason}");
+    }
+    let observed = session.observe_disk();
+    let state = &mut session.session_configuration;
+    let previous = state.saved_config.plugin_runners.clone();
+    state.set_application_theme_source(source);
+    // Only explicitly saved names supersede runtime overrides. Other changes on disk
+    // are reconciled against the independently composed last good observation.
+    let mut saved = previous.clone();
+    saved.extend(definitions.clone());
+    if let Some(view) = observed {
+        let independently_changed = state.disk_view.as_ref().is_none_or(|old| {
+            old.plugin_runners
+                .keys()
+                .chain(view.plugin_runners.keys())
+                .any(|name| {
+                    !definitions.contains_key(name)
+                        && old.plugin_runners.get(name) != view.plugin_runners.get(name)
+                })
+        });
+        if independently_changed {
+            candidate.plugin_runners.clone_from(&view.plugin_runners);
+        } else {
+            for name in definitions.keys() {
+                if let Some(value) = view.plugin_runners.get(name) {
+                    candidate.plugin_runners.insert(name.clone(), value.clone());
+                }
             }
-            return Ok(());
         }
-        if runtime_config_changed {
-            let config_was_written_to_disk = false;
-            with_session_mut(session_data, |session| {
-                session.propagate_configuration_changes(
-                    vec![(client_id, new_config)],
-                    config_was_written_to_disk,
-                )
-            })?;
-        }
+        saved.clone_from(&view.plugin_runners);
+        state.disk_view = Some(view);
+    }
+    let mut changes = if only {
+        state.install_runners(candidate.plugin_runners);
+        state.runner_echo = true;
+        vec![]
+    } else {
+        state.pending_editor_reload = None;
+        state.change_saved_config(candidate)
+    };
+    state.saved_config.plugin_runners = saved;
+    if changed && !changes.iter().any(|(id, _)| *id == client) {
+        changes.push((client, state.get_client_configuration(&client)));
+    }
+    let acknowledge = changes.is_empty() && previous != state.saved_config.plugin_runners;
+    session.try_propagate_configuration_changes(changes, true)?;
+    if acknowledge {
+        session.written_event(client);
     }
     Ok(())
 }

@@ -106,7 +106,7 @@ pub struct PluginProcess {
     client_cancel: Arc<AtomicBool>,
     #[cfg(test)]
     cleanup_probe: Option<peer::CleanupProbe>,
-    label: &'static str,
+    label: String,
     reserved_pipe: Option<spec::ReservedPipe>,
     pub(crate) repl_pipe: Option<String>,
     #[cfg(test)]
@@ -117,7 +117,7 @@ pub struct PluginProcess {
 }
 
 fn log_tag(identity: &str, label: &str, path: &Path) -> String {
-    let mut tag = format!("{identity} [{label}:");
+    let mut tag = format!("{identity} [{}:", label.escape_debug());
     for c in path.to_string_lossy().chars() {
         if c.is_control() {
             tag.extend(c.escape_default());
@@ -452,7 +452,7 @@ impl PluginProcess {
         let probe = Probe::new(&source_path, env.client_id, generation, active.clone());
         #[cfg(test)]
         let marker = probe.clone();
-        let tag = log_tag(&env.log_identity(), label, &env.plugin_config.path);
+        let tag = log_tag(&env.log_identity(), &label, &env.plugin_config.path);
         let stderr = stderr_tag(&tag, generation, worker);
         let worker_started = Instant::now();
         let host_callback = move |actor, permission_id, command: Value| {
@@ -478,6 +478,8 @@ impl PluginProcess {
             Ok(())
         };
         let runtime = launch.start(
+            &label,
+            env.plugin_id.get().to_string(),
             [env.cancel.clone(), client_cancel.clone()],
             host_callback,
             report,
@@ -573,7 +575,7 @@ impl PluginProcess {
             client_cancel,
             #[cfg(test)]
             cleanup_probe: None,
-            label,
+            label: label.clone(),
             reserved_pipe,
             repl_pipe: None,
             #[cfg(test)]
@@ -603,7 +605,7 @@ impl PluginProcess {
                 module,
                 initialization,
                 &path,
-                &log_tag(&log_identity, label, &path),
+                &log_tag(&log_identity, &label, &path),
             )?;
             #[cfg(test)]
             source_observation::report(
@@ -661,7 +663,7 @@ impl PluginProcess {
         }
         let log_tag = log_tag(
             &self.env().log_identity(),
-            self.label,
+            &self.label,
             &self.env().plugin_config.path,
         );
         let client = self.env().client_id;

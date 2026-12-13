@@ -1243,3 +1243,89 @@ fn native_terminal_opacity_mode_drop_ins_override_inherit_and_reject_invalid_wri
     assert_eq!(loaded.terminal.opacity, Some(0.4));
     assert_eq!(loaded.terminal.padding, Some(2.0));
 }
+
+#[test]
+fn plugin_runners_parse_roundtrip() {
+    let docs = include_str!("../../../docs/PLUGIN_RUNNERS.md");
+    let sample = docs
+        .split_once("## Runners\n")
+        .unwrap()
+        .1
+        .split_once("```kdl\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let defaults = Config::from_default_assets().unwrap();
+    assert!(defaults.plugin_runners.is_empty());
+    let mut config = Config::from_kdl(sample, Some(defaults.clone())).unwrap();
+    assert_eq!(config.plugin_runners["python"].env["MODE"], "plain");
+    assert_eq!(config.plugin_runners["python"].args, ["-m", "yinz_runner"]);
+    config = Config::from_kdl(
+        r#"plugin_runners { "true" "bin name" "" " * $ " { env { "a b" ""; }; }; Python "X"; }"#,
+        Some(config),
+    )
+    .unwrap();
+    for comments in [false, true] {
+        assert!(defaults
+            .to_kdl(comments)
+            .unwrap()
+            .get("plugin_runners")
+            .is_none());
+        let text = config.to_kdl(comments).unwrap().to_string();
+        let restored = Config::from_kdl_in(&text, None, None).unwrap();
+        assert_eq!(restored.plugin_runners, config.plugin_runners, "{text}");
+        assert_eq!(config.to_kdl(comments).unwrap().to_string(), text);
+    }
+    let next =
+        Config::from_kdl("plugin_runners { python \"other\"; }", Some(config.clone())).unwrap();
+    assert!(!config.client_settings_changed(&next));
+    assert!(next.plugin_runners["python"].env.is_empty());
+    assert!(next.plugin_runners["python"].args.is_empty());
+    assert_eq!(next.plugin_runners["Python"].program, "X");
+    assert_eq!(next.plugin_runners["true"].args, ["", " * $ "]);
+}
+
+#[test]
+fn plugin_runners_invalid_layer() {
+    for bad in [
+        r#"steel "x""#,
+        r#""exec" "x""#,
+        r#""" "x""#,
+        r#"x "1"; "x" "2""#,
+        "x",
+        r#"x """#,
+        r#"x ".""#,
+        r#"x "..""#,
+        "x 1",
+        r#"x "p" arg="x""#,
+        r#"x (a)"p""#,
+        r#"(a)x "p""#,
+        r#"x "a\u{0}""#,
+        r#"x "a" { other {}; }"#,
+        r#"x "a" { env {}; env {}; }"#,
+        r#"x "a" { env { X "1"; X "2"; }; }"#,
+        r#"x "a" { env { "a=b" "1"; }; }"#,
+        r#"x "a" { env { X 1; }; }"#,
+        r#"x "a" { env { X "a" {}; }; }"#,
+        r#"x "a" { env { X "1" "2"; }; }"#,
+    ] {
+        let text = format!("plugin_runners {{ {bad}; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&text, None).unwrap_err() else {
+            panic!("{text}")
+        };
+        assert!(
+            error.offset.is_some_and(|v| v > 0) && error.len.is_some_and(|v| v > 0),
+            "{text}"
+        );
+    }
+    for bad in [
+        "plugin_runners",
+        "plugin_runners 1 {}",
+        "(x)plugin_runners {}",
+        "plugin_runners {}\nplugin_runners {}",
+    ] {
+        assert!(Config::from_kdl(bad, None).is_err());
+    }
+}

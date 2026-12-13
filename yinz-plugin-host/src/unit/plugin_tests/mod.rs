@@ -333,6 +333,33 @@ fn owned_default(cwd: Option<PathBuf>, vars: Option<BTreeMap<String, String>>) -
     t.discard_server();
     (s, screen, t)
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod runner_probe {
+    use super::*;
+    use crate::{plugin_bridge::PluginBridge, PluginId};
+    use yinz_types::input::hooks::Hooks;
+    pub type Observe = Box<dyn FnOnce(&PluginBridge, &Hooks, Option<PluginId>, usize) + Send>;
+    pub struct Probe {
+        pub initial: yinz_config::config::PluginRunners,
+        pub receiver: crossbeam::channel::Receiver<Observe>,
+        pub senders: crossbeam::channel::Sender<ThreadSenders>,
+        pub first: ClientId,
+    }
+    thread_local! {
+        pub static SETUP:std::cell::RefCell<Option<Probe>>=const{std::cell::RefCell::new(None)};
+        pub static REQUESTS:std::cell::RefCell<Option<crossbeam::channel::Receiver<Observe>>>=const{std::cell::RefCell::new(None)};
+        pub static WRITES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    }
+    pub fn inspect(bridge: &PluginBridge, hooks: &Hooks, policy: Option<PluginId>) {
+        REQUESTS.with_borrow(|requests| {
+            if let Some(rx) = requests {
+                let observe = rx.recv_timeout(default_timeout()).unwrap();
+                observe(bridge, hooks, policy, WRITES.get());
+            }
+        });
+    }
+}
+
 fn owned_services(
     yinz_cwd: Option<PathBuf>,
     session_env_vars: Option<std::collections::BTreeMap<String, String>>,
@@ -384,6 +411,15 @@ fn owned_services(
     )
     .or_sink();
     plugin_bus.senders.context = Some(crate::test_env::test_context());
+    let initial = yinz_config::config::PluginRunners::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (initial, initiating_client_id, requests) = match runner_probe::SETUP.take() {
+        Some(probe) => {
+            probe.senders.send(plugin_bus.senders.clone()).unwrap();
+            (probe.initial, probe.first, Some(probe.receiver))
+        },
+        None => (initial, initiating_client_id, None),
+    };
     let data_dir = repository_data_dir.unwrap_or_else(|| PathBuf::from(tempdir().unwrap().path()));
     yinz_steel_builtins::install(&yinz_steel_builtins::asset_dir(), &data_dir).unwrap();
     let data_access = Arc::new(data_access.unwrap_or_else(|| DataAccess::sqlite(&data_dir)));
@@ -412,6 +448,8 @@ fn owned_services(
         .spawn(move || {
             let _scope = rv::enter(producer, "plugin");
             crate::plugin_bridge::TEST_EXECUTOR_THREADS.with(|fixed| fixed.set(executor_threads));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            runner_probe::REQUESTS.set(requests);
             plugin_thread_main(
                 plugin_bus,
                 data_dir,
@@ -427,6 +465,8 @@ fn owned_services(
                 session_env_vars,
                 default_shell_action,
                 plugin_aliases,
+                initial,
+                std::env::vars_os,
                 InputMode::Normal,
                 Keybinds::default(),
                 Default::default(),
@@ -529,6 +569,8 @@ fn owned_server(
                 session_env_vars,
                 default_shell_action,
                 PluginAliases::default(),
+                Default::default(),
+                std::env::vars_os,
                 InputMode::Normal,
                 Keybinds::default(),
                 Default::default(),
@@ -642,6 +684,8 @@ fn owned_pty_and_layout(
                 session_env_vars,
                 default_shell_action,
                 PluginAliases::default(),
+                Default::default(),
+                std::env::vars_os,
                 InputMode::Normal,
                 Keybinds::default(),
                 Default::default(),
@@ -741,6 +785,8 @@ fn owned_jobs(
                 session_env_vars,
                 default_shell_action,
                 PluginAliases::default(),
+                Default::default(),
+                std::env::vars_os,
                 InputMode::Normal,
                 Keybinds::default(),
                 Default::default(),

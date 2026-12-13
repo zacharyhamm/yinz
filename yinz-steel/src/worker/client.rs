@@ -33,6 +33,14 @@ use super::{
 };
 use crate::{InterruptHandle, InterruptTarget, MAX_SOURCE_BYTES};
 
+#[derive(Debug)]
+struct RunnerExit(String);
+impl std::fmt::Display for RunnerExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RunnerExit {}
 pub mod runner;
 mod wire;
 pub use wire::Initialization;
@@ -523,6 +531,7 @@ impl WorkerRuntime {
             public,
             false,
             None,
+            None,
             super::compat::Limits::DEFAULT,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             transport::Fixture::Normal,
@@ -548,12 +557,13 @@ impl WorkerRuntime {
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         command.arg(ARG);
-        Self::launch_exact(command, native, cancel, host, sink)
+        Self::launch_exact(command, native, None, cancel, host, sink)
     }
 
     fn launch_exact(
         command: Command,
         native: bool,
+        ordinary: Option<&str>,
         cancel: Cancellation,
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         sink: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
@@ -566,6 +576,7 @@ impl WorkerRuntime {
             reporter,
             true,
             native,
+            ordinary,
             Some(cancel),
             super::compat::Limits::DEFAULT,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -601,6 +612,7 @@ impl WorkerRuntime {
             public,
             false,
             None,
+            None,
             super::compat::Limits::DEFAULT,
             private,
             startup,
@@ -613,6 +625,7 @@ impl WorkerRuntime {
         reporter: Reporter,
         public: bool,
         native: bool,
+        ordinary: Option<&str>,
         cancel: Option<Cancellation>,
         limits: super::compat::Limits,
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -622,14 +635,39 @@ impl WorkerRuntime {
         >,
     ) -> Result<Self> {
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let (process, transport) =
-            transport::Transport::spawn_fixture(command, private, startup.as_deref_mut())?;
+        let spawned = transport::Transport::spawn_fixture(
+            command,
+            private,
+            ordinary.is_some(),
+            startup.as_deref_mut(),
+        );
         #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
-        let (process, transport) = transport::Transport::spawn(command)?;
+        let spawned = transport::Transport::spawn_mode(command, ordinary.is_some());
+        let (process, transport) = spawned.map_err(|error| {
+            let Some(tag) = ordinary else { return error };
+            let cause = error.root_cause();
+            let code = match cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error())
+            {
+                Some(libc::ENOENT) => "ENOENT, ",
+                Some(libc::EACCES) => "EACCES, ",
+                Some(libc::ENOEXEC) => "ENOEXEC, ",
+                _ => "",
+            };
+            let message = format!("{tag} failed to spawn ({code}{cause}), stderr=<unavailable>");
+            if let Ok(io) = error.downcast::<std::io::Error>() {
+                anyhow::Error::new(io).context(message)
+            } else {
+                anyhow!(message)
+            }
+        })?;
+        let mut diagnostics = Diagnostics::new(reporter);
+        diagnostics.raw = ordinary.is_some();
         let mut runtime = Self {
             #[cfg(any(test, feature = "test-support"))]
             owner: None,
-            ordinary: false,
+            ordinary: ordinary.is_some(),
             image: None,
             #[cfg(test)]
             trace: tests::START_TRACE.take(),
@@ -649,7 +687,7 @@ impl WorkerRuntime {
             failed: false,
             process,
             transport,
-            diagnostics: Diagnostics::new(reporter),
+            diagnostics,
             host,
             #[cfg(test)]
             probe: None,
@@ -662,7 +700,31 @@ impl WorkerRuntime {
         }
         if public {
             runtime.startup_cancel = cancel;
-            runtime.negotiate(Instant::now() + DEADLINE, native)?;
+            let started = Instant::now();
+            let deadline = started + DEADLINE;
+            #[cfg(feature = "test-support")]
+            let probe =
+                ordinary.and_then(|_| runner::startup_probe(&mut runtime, started, deadline));
+            if let Err(error) = runtime.negotiate(deadline, native) {
+                let Some(tag) = ordinary else {
+                    return Err(error);
+                };
+                runtime.process.terminate();
+                runtime.diagnostics.retire(runtime.transport.stderr(), true);
+                #[cfg(feature = "test-support")]
+                if let Some(probe) = probe {
+                    probe(&runtime);
+                }
+                let phase = if error.is::<RunnerExit>() {
+                    "exited before Ready"
+                } else {
+                    "failed before Ready"
+                };
+                bail!(
+                    "{tag} {phase} ({error:#}), stderr={}",
+                    runtime.diagnostics.retained()
+                );
+            }
             runtime.startup_cancel = None;
             return Ok(runtime);
         }
@@ -1287,6 +1349,9 @@ impl<P> Session<'_, P> {
                 .iter()
                 .any(|t| t.load(std::sync::atomic::Ordering::Acquire))
         }) {
+            if self.diagnostics.raw {
+                bail!("runner startup cancelled")
+            }
             bail!("Steel worker interrupted during startup")
         }
         let available = if site == Drain::Live {

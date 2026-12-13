@@ -461,11 +461,11 @@ shared. The compilation worker remains independent.
 `yinz_steel::runner_client::Client` on the generation's executor. A fresh
 `RunnerSpec` supplies either the Steel recipe or a public command with exact
 OS arguments, root, optional entry and opaque JSON. The host supplies identity,
-role, generation and server metadata. Public commands inherit the environment,
-run in the supplied root and close extra descriptors on exec. They receive no
-implicit entry argument or native offer. The loader still builds only Steel
-specs. The independent peer exercises both roles through the host without
-configuration or a manifest.
+role, generation and server metadata. The [registry](#runners) supplies a
+fresh spec for each role. Only a retained, verified Steel image can offer
+native compatibility. Paths and overrides use public v1 even for Steel.
+The source loader still selects Steel exclusively. The independent v1 peer
+also exercises ordinary registry launches with supplied inputs.
 
 **Attached Steel worker.** Before reading the typed Ready response,
 `WorkerRuntime` attaches to a fresh Steel-compatible exchange. The runtime
@@ -1365,9 +1365,51 @@ runner that advertises `workers` supports both roles.
 | `exec` | Built in: the manifest `command` is the runner process. | **Decision** |
 | configured | Declared by name in a top-level `plugin_runners { ... }` block in config.kdl (Q10). Each entry names a command and its arguments. | **Decision** |
 
-**Open**: exact node syntax of the `plugin_runners` block. Default: one child
-node per runner, named by the runner name, giving its command and arguments;
-settled by #404.
+Declare one named child per command in `config.kdl` or a drop-in.
+
+```kdl
+plugin_runners {
+    python "python3" "-m" "yinz_runner" {
+        env {
+            MODE "plain"
+        }
+    }
+    tools "/opt/tools/runner" "--quiet"
+}
+```
+
+Names are case-sensitive. Use one block per layer and unique, nonempty names.
+`steel` and `exec` are reserved. Supply a nonempty string program other than
+`.` or `..`, then literal string arguments. Empty and spaced arguments keep
+their boundaries. The optional single `env` block takes unique nonempty names
+without `=`, each with one string value. An empty value is valid. NUL,
+annotations, properties and other children are invalid.
+
+Defaults define no custom runners. The main file, site and user `config.d`
+files (sorted within each directory), then layout settings layer by name.
+A later definition replaces the entire command including its environment.
+A broken drop-in is skipped as a unit. Managed saves preserve sibling names.
+Remove a definition from its file to reveal any lower definition on reload.
+Invalid composition leaves both the live session and the file unchanged.
+If valid live settings cannot be saved due to I/O, they remain unsaved.
+Deferred and save-only changes apply only after successful persistence.
+
+Each load captures the session table on the plugin thread before queuing
+work. A committed replacement reaches subsequent loads even if its author
+disconnects. Queued loads, their workers and running instances keep their
+selection. Repeated notifications from a permanent editor save preserve
+runtime overrides unless the resolved disk table changes. Explicit plugin
+reload creates a new instance. Registration alone starts nothing. Manifest
+selection and loading are separate work.
+
+Ordinary runners use the supplied absolute plugin root. A program with a
+slash is absolute or relative to that root. Bare names search the child's
+effective PATH in order. Relative and empty components start at the root.
+An unset PATH defaults to `/usr/bin:/bin`. Permission denial takes precedence
+over later misses. A format error stops the search. There is no shell,
+expansion or script fallback. The literal program remains argv[0].
+Only a configured runner gets the resolved absolute entry appended once,
+also sent in Initialize. The transport adds no arguments.
 
 Spawn contract:
 
@@ -1375,10 +1417,34 @@ Spawn contract:
 |---|---|---|
 | argv | configured runner: its command and arguments, followed by the plugin entry path. `exec`: the manifest command and its arguments. `steel`: the server binary with the worker argument, as today. | **Decision** |
 | environment | The server's environment, inherited without clearing, for every kind, as the Steel worker inherits it today. | **Decision** |
-| Yinz-specific variables | Whether the host adds any (for example the plugin id). | **Open** (default: none; settled by #404) |
+| Yinz-specific variables | Ordinary runners receive `YINZ_PLUGIN_ID` and `YINZ_PLUGIN_RUNNER`. Steel inherits even these names unchanged. | **Decision** |
 | working directory | `exec` and configured runners use the selected manifest directory, also the base for relative manifest paths. `steel` inherits the server's working directory. | **Decision** |
 | stdio | stdin and stdout carry frames; stderr carries diagnostics. | **Decision** |
-| descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. This is a new host-side rule; today only the Steel worker closes its own. | **Decision** |
+| descriptors | For `exec` and configured runners the host closes every inherited descriptor above 2 at spawn. Steel closes its own descriptors in the worker. | **Decision** |
+
+The configured environment overlays the server environment. The host then
+sets `YINZ_PLUGIN_ID` to the decimal Initialize plugin ID shared by parent
+and workers and `YINZ_PLUGIN_RUNNER` to the selected key, including `exec`.
+These values correlate startup logs. Initialize supplies authoritative
+identity, generation and role. Neither the environment nor Ready grants
+authority. Session and pane environment settings are separate.
+
+Each process has a private group and piped streams. Both Unix transports
+retire the ordinary group before reaping the leader. The 30-second Hello
+and Ready deadline starts after spawn. Calls have 30 seconds plus host
+callback time. Frames are limited to 96 MiB. Stderr retains the first
+64 KiB and marks overflow. Failed or interrupted handles cannot be reused.
+The bridge allows three seconds before interruption and a separate two
+seconds for cleanup.
+
+Startup errors identify the selected key and exact command. For example,
+a missing `exec` program reports `runner "exec" command ["missing"] failed to
+spawn (ENOENT, …), stderr=<unavailable>`. A nonexecutable file reports
+`runner "exec" command ["./tool"] failed to spawn (EACCES, …), stderr=<unavailable>`.
+An early exit can report `runner "python" command ["python3", "/p/main.py"]
+exited before Ready (…stdout EOF…), stderr="import failed"`. A silent
+exit has `stderr=<empty>`. Negotiation diagnostics include the host offer
+and readable peer software and version fields, otherwise unknown.
 
 **Decision** (Q8): for `exec` and configured runners the host closes inherited
 descriptors at spawn and applies no memory limit. Descriptor closing is a

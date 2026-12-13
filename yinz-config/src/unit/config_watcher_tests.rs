@@ -43,6 +43,14 @@ impl Watching {
         dirs: ConfigWatchDirs,
         on_main_read: impl Fn(&str) + Send + 'static,
     ) -> Self {
+        Self::start_seeded(main, dirs, None, on_main_read)
+    }
+    fn start_seeded(
+        main: PathBuf,
+        dirs: ConfigWatchDirs,
+        seed: Option<Option<DiskConfigObservation>>,
+        on_main_read: impl Fn(&str) + Send + 'static,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -58,6 +66,7 @@ impl Watching {
             watch_config_file_changes_inner(
                 main,
                 dirs,
+                seed,
                 move |config| {
                     received.lock().push(Publication {
                         config: config.config,
@@ -1252,4 +1261,69 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
     expect(0.4, Some(OpacityMode::Everything));
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"BACKGROUND\"; }").unwrap();
     expect(0.4, Some(OpacityMode::Background));
+}
+
+#[test]
+fn plugin_runners_watcher_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    let overlay = dir.path().join("config.d");
+    std::fs::create_dir(&overlay).unwrap();
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(dir.path().into()),
+        search: ConfigSearch::empty(),
+    };
+    assert!(dirs.observe(Some(&main)).is_err());
+    assert!(dirs.observe(None).is_ok());
+    std::fs::write(&main, "plugin_runners { demo \"A\"; }").unwrap();
+    let seed = dirs.observe(Some(&main)).unwrap();
+    let later = overlay.join("b.kdl");
+    std::fs::write(&later, "plugin_runners { demo \"B\"; }").unwrap();
+    std::fs::write(overlay.join("a.kdl"), "plugin_runners { demo \"lower\"; }").unwrap();
+    std::fs::write(
+        overlay.join("c.kdl"),
+        "plugin_runners { demo \"bad\"; exec \"x\"; }",
+    )
+    .unwrap();
+    let watcher = Watching::start_seeded(main.clone(), dirs.clone(), Some(Some(seed)), |_| {});
+    let expect = |name: Option<&str>| {
+        watcher.changes.wait_until("runner table", WAIT, |changes| {
+            let view = changes.last()?;
+            (view.requires_live_reload
+                && view
+                    .config
+                    .plugin_runners
+                    .get("demo")
+                    .map(|d| d.program.as_str())
+                    == name)
+                .then_some(())
+        })
+    };
+    expect(Some("B"));
+    assert_eq!(
+        watcher.changes.lock()[0].config.plugin_runners["demo"].program,
+        "B"
+    );
+    std::fs::remove_file(later).unwrap();
+    expect(Some("lower"));
+    std::fs::remove_file(overlay.join("a.kdl")).unwrap();
+    expect(Some("A"));
+    std::fs::write(&main, "plugin_runners {").unwrap();
+    assert!(dirs.observe(Some(&main)).is_err());
+    assert_eq!(
+        watcher.changes.lock().last().unwrap().config.plugin_runners["demo"].program,
+        "A"
+    );
+    std::fs::write(&main, "plugin_runners {}").unwrap();
+    expect(None);
+    drop(watcher);
+    let recovered = Watching::start_seeded(main, dirs, Some(None), |_| {});
+    recovered
+        .changes
+        .wait_until("first good disk view", WAIT, |changes| {
+            changes
+                .first()
+                .filter(|c| c.requires_live_reload && c.config.plugin_runners.is_empty())
+                .map(|_| ())
+        });
 }

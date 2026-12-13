@@ -1,5 +1,5 @@
 //! Configuration palette catalog and targeted overlays. The normal KDL parser validates edits.
-use crate::config::{Config, ConfigError, ConfigRead};
+use crate::config::{Config, ConfigError, ConfigRead, WriteFailure};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde::Serialize;
 use serde_json::Value;
@@ -1273,6 +1273,18 @@ pub struct Disk {
     theme_files: std::collections::BTreeMap<std::path::PathBuf, String>,
 }
 
+fn disk_failure(
+    mode: ConfigRead,
+    phase: &'static str,
+    path: &std::path::Path,
+    error: ConfigError,
+) -> WriteFailure {
+    match mode {
+        ConfigRead::Ordinary => WriteFailure::validation(phase, path, validation_error(error)),
+        _ => WriteFailure::config(phase, path, error),
+    }
+}
+
 impl Disk {
     /// Read the configuration files of `config_dir`, else of the first existing conventional
     /// config dir `search` finds.
@@ -1283,6 +1295,7 @@ impl Disk {
     ) -> Result<Self, String> {
         let dir = crate::config::resolve_config_dir(config_dir, search);
         Self::read_with(config_path, dir.as_deref(), ConfigRead::Ordinary)
+            .map_err(|e| e.to_string())
     }
 
     /// `config_dir` is already resolved; `None` means there is no config dir.
@@ -1290,13 +1303,15 @@ impl Disk {
         config_path: Option<&std::path::Path>,
         config_dir: Option<&std::path::Path>,
         mode: ConfigRead,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WriteFailure> {
         let read = mode.reader();
+        let unavailable =
+            |why| WriteFailure::validation("directory", std::path::Path::new(""), why);
         let dir = config_dir
             .map(std::path::Path::to_path_buf)
-            .ok_or("No configuration directory is available")?;
+            .ok_or_else(|| unavailable("No configuration directory is available"))?;
         let overlay = yinz_runtime::home::get_config_overlay_dir(Some(dir.clone()))
-            .ok_or("No overlay directory")?;
+            .ok_or_else(|| unavailable("No overlay directory"))?;
         let primary = Some(
             config_path
                 .map(std::path::Path::to_path_buf)
@@ -1310,7 +1325,7 @@ impl Disk {
             Ok(entries) => {
                 for entry in entries {
                     let path = entry
-                        .map_err(|e| format!("Cannot read {}: {e}", overlay.display()))?
+                        .map_err(|e| WriteFailure::input("read", &overlay, e))?
                         .path();
                     if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
                         paths.push(path);
@@ -1318,28 +1333,21 @@ impl Disk {
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(format!("Cannot read {}: {e}", overlay.display())),
+            Err(e) => return Err(WriteFailure::input("read", &overlay, e)),
         }
         let mut files = std::collections::BTreeMap::new();
         for path in paths {
             let text = match read(&path) {
                 Ok(text) => Some(text),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+                Err(e) => return Err(WriteFailure::input("read", &path, e)),
             };
             files.insert(path, text);
         }
         // The dir is explicit, so the search is never consulted.
         let search = yinz_runtime::ConfigSearch::empty();
-        let configured = match mode {
-            ConfigRead::Ordinary => {
-                Config::load(config_path, Some(&dir), false, &search).map_err(validation_error)
-            },
-            ConfigRead::Checked | ConfigRead::Saved => {
-                Config::load_with(config_path, Some(&dir), false, mode, &search)
-                    .map_err(|error| error.diagnostic_message())
-            },
-        }?;
+        let configured = Config::load_with(config_path, Some(&dir), false, mode, &search)
+            .map_err(|error| disk_failure(mode, "load", &dir, error))?;
         let theme_dir = configured
             .options
             .theme_dir
@@ -1349,17 +1357,17 @@ impl Disk {
             Ok(entries) => {
                 for entry in entries {
                     let path = entry
-                        .map_err(|e| format!("Cannot read {}: {e}", theme_dir.display()))?
+                        .map_err(|e| WriteFailure::input("read", &theme_dir, e))?
                         .path();
                     if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
-                        let source = read(&path)
-                            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+                        let source =
+                            read(&path).map_err(|e| WriteFailure::input("read", &path, e))?;
                         theme_files.insert(path, source);
                     }
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(format!("Cannot read {}: {e}", theme_dir.display())),
+            Err(e) => return Err(WriteFailure::input("read", &theme_dir, e)),
         }
         Ok(Self {
             overlay,
@@ -1375,6 +1383,7 @@ impl Disk {
         reset: &[Vec<String>],
     ) -> Result<(String, Config, Config), String> {
         self.preview_with(patches, reset, ConfigRead::Ordinary)
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn preview_with(
@@ -1382,22 +1391,23 @@ impl Disk {
         patches: &[Patch],
         reset: &[Vec<String>],
         mode: ConfigRead,
-    ) -> Result<(String, Config, Config), String> {
+    ) -> Result<(String, Config, Config), WriteFailure> {
         let managed_path = self.overlay.join(crate::config::MANAGED_CONFIG_FILE_NAME);
+        let invalid = |why: String| WriteFailure::validation("edits", &managed_path, why);
         let mut managed: KdlDocument = self
             .files
             .get(&managed_path)
             .and_then(|s| s.as_deref())
             .unwrap_or("")
             .parse()
-            .map_err(|e: kdl::KdlError| format!("{}: {e}", managed_path.display()))?;
+            .map_err(|e: kdl::KdlError| invalid(format!("{}: {e}", managed_path.display())))?;
         let mut fragment = KdlDocument::new();
-        let mut edits = patches_to_kdl(patches)?;
+        let mut edits = patches_to_kdl(patches).map_err(invalid)?;
         for path in reset {
             if path.is_empty() {
-                return Err("Reset must name a target".into());
+                return Err(invalid("Reset must name a target".into()));
             }
-            for path in expand_binding_paths(path)? {
+            for path in expand_binding_paths(path).map_err(invalid)? {
                 let mut node = KdlNode::new("reset");
                 for part in &path {
                     node.push(part.clone());
@@ -1407,22 +1417,18 @@ impl Disk {
         }
         fragment.nodes_mut().push(edits);
         crate::config::merge_kdl_fragment(&mut managed, &fragment);
-        let mut config = Config::from_default_assets().map_err(|e| e.to_string())?;
+        let mut config = Config::from_default_assets()
+            .map_err(|e| WriteFailure::config("defaults", &managed_path, e))?;
         let config_dir = self.overlay.parent().map(std::path::Path::to_path_buf);
         let layout_dir = yinz_runtime::home::get_layout_dir(config_dir.clone());
         if let Some(path) = &self.primary
             && let Some(Some(source)) = self.files.get(path)
         {
             config = Config::from_kdl_with(source, Some(config), mode, layout_dir.as_deref())
-                .map_err(|error| match mode {
-                    ConfigRead::Ordinary => validation_error(error),
-                    ConfigRead::Checked | ConfigRead::Saved => {
-                        error.diagnostic_message_for_file(path)
-                    },
-                })?;
+                .map_err(|error| disk_failure(mode, "primary", path, error))?;
         }
         crate::config::apply_themes_with(&mut config, None, config_dir.clone(), mode)
-            .map_err(|error| error.diagnostic_message())?;
+            .map_err(|e| WriteFailure::config("themes", &self.overlay, e))?;
         let mut underlay = config.clone();
         for (path, source) in &self.files {
             if self.primary.as_ref() == Some(path) {
@@ -1438,7 +1444,7 @@ impl Disk {
             };
             if let Some(source) = source {
                 config = Config::from_kdl_with(source, Some(config), mode, layout_dir.as_deref())
-                    .map_err(|error| error.diagnostic_message_for_file(path))?;
+                    .map_err(|error| WriteFailure::config("layer", path, error))?;
             }
         }
         let mut config = match mode {
@@ -1454,21 +1460,17 @@ impl Disk {
                 &yinz_runtime::ConfigSearch::empty(),
             )
             .map(|(_, config)| config)
-            .map_err(validation_error),
+            .map_err(|e| disk_failure(mode, "layout", &self.overlay, e)),
             ConfigRead::Checked | ConfigRead::Saved => crate::config::load_default_layout_config(
                 config,
                 config_dir.clone(),
                 self.primary.as_deref(),
                 mode,
             )
-            .map_err(|error| error.diagnostic_message()),
+            .map_err(|e| WriteFailure::config("layout", &self.overlay, e)),
         }?;
-        crate::config::apply_themes_with(&mut config, None, config_dir, mode).map_err(|error| {
-            match mode {
-                ConfigRead::Ordinary => validation_error(error),
-                ConfigRead::Checked | ConfigRead::Saved => error.diagnostic_message(),
-            }
-        })?;
+        crate::config::apply_themes_with(&mut config, None, config_dir, mode)
+            .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
         Ok((fragment.to_string(), config, underlay))
     }
 }

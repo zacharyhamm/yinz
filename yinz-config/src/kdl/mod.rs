@@ -1,6 +1,7 @@
 mod kdl_layout_parser;
 pub(crate) mod native_terminal;
 mod overlay_tab_plugins;
+pub(crate) mod runners;
 mod web;
 use kdl_layout_parser::KdlLayoutParser;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1208,6 +1209,7 @@ impl Config {
             let config_plugins = crate::kdl::plugin_aliases::from_kdl(kdl_plugin_aliases)?;
             config.plugins.merge(config_plugins);
         }
+        config.plugin_runners.extend(runners::parse(&kdl_config)?);
         if let Some(block) = single_top_level_block(&kdl_config, "overlay_tab_plugins")? {
             config.overlay_tab_plugins = Some(overlay_tab_plugins::from_kdl(block)?);
         }
@@ -1295,6 +1297,11 @@ impl Config {
 
         let plugins = plugin_aliases::to_kdl(&self.plugins, add_comments);
         document.nodes_mut().push(plugins);
+        if !self.plugin_runners.is_empty() {
+            document
+                .nodes_mut()
+                .push(runners::to_kdl(&self.plugin_runners));
+        }
 
         let load_plugins = load_plugins_to_kdl(
             &self.background_plugins,

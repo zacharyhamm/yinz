@@ -4,6 +4,10 @@ use yinz_plugin_protocol::{decode_command, decode_typed_reply, v1::*, TypedReply
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).expect("script");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if mode.starts_with("registry-") || mode == "--steel-runtime-worker" {
+        return registry::run(&mode);
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let HostMessage::Hello(h) = CODEC.read_json(&mut input)? else {
@@ -348,4 +352,177 @@ fn host_script(
     // Keep the process alive through the host's final validated read.
     assert!(input.read_exact(&mut [0; 1]).is_err());
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod registry {
+    use super::*;
+    use std::{env, fs, os::unix::ffi::OsStrExt};
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    fn hold() -> ! {
+        loop {
+            unsafe {
+                libc::pause();
+            }
+        }
+    }
+    pub(super) fn run(mode: &str) -> Result<()> {
+        // Bound every wait, including an abandoned test rendezvous.
+        unsafe {
+            libc::alarm(45);
+        }
+        if mode == "registry-member" || mode == "registry-leader" {
+            println!("{}", unsafe { libc::getpgrp() });
+            io::stdout().flush()?;
+            io::stdin().read_exact(&mut [0])?;
+            std::process::exit(23);
+        }
+        let steel = mode == "--steel-runtime-worker";
+        let cwd = env::current_dir()?.canonicalize()?;
+        if !steel {
+            // Enumerate before opening observation files. The iterator owns one fd.
+            let directory = if cfg!(target_os = "linux") {
+                "/proc/self/fd"
+            } else {
+                "/dev/fd"
+            };
+            let fds = fs::read_dir(directory)?
+                .map(|item| {
+                    item.unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .parse::<i32>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            for fd in fds.into_iter().filter(|fd| *fd > 2) {
+                assert_eq!(
+                    unsafe { libc::fcntl(fd, libc::F_GETFD) },
+                    -1,
+                    "inherited fd {fd}"
+                );
+            }
+            assert_eq!(unsafe { libc::getpgrp() }, std::process::id() as i32);
+        }
+        let args = env::args_os()
+            .map(|arg| arg.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        let observation = json!({
+            "args":args,"cwd":cwd,"exe":env::current_exe()?.canonicalize()?,
+            "id":env::var("YINZ_PLUGIN_ID").ok(),"key":env::var("YINZ_PLUGIN_RUNNER").ok(),
+            "sentinel":env::var("YINZ_FIXTURE_SENTINEL").ok(),
+            "bytes":env::var_os("YINZ_FIXTURE_BYTES").map(|x|x.as_bytes().to_vec())
+        });
+        if steel {
+            assert_eq!(args.len(), 2);
+            fs::write("steel-entry.json", observation.to_string())?;
+        }
+        let marker = || -> io::Result<()> {
+            io::stderr().write_all(b"unique-prefix\n")?;
+            io::stderr().flush()
+        };
+        if mode == "registry-exit" {
+            marker()?;
+            std::process::exit(23);
+        }
+        if mode == "registry-closed" {
+            marker()?;
+            assert_eq!(unsafe { libc::close(0) }, 0);
+            fs::write("closed", b"ready")?;
+            hold()
+        }
+        let mut input = io::stdin().lock();
+        let mut output = io::stdout().lock();
+        let HostMessage::Hello(hello) = CODEC.read_json(&mut input)? else {
+            panic!("expected Hello")
+        };
+        assert_eq!(hello.versions, [1]);
+        assert!(hello.host.extensions.is_empty());
+        assert_eq!(hello.exchange_id, 1);
+        let mut ready = Ready::steel(false);
+        ready.runner.name = "script".into();
+        ready.runner.version = "2".into();
+        match mode {
+            "registry-silent" => return Ok(()),
+            "registry-late" => {
+                marker()?;
+                io::stderr().write_all(b"late\xff")?;
+                return Ok(());
+            },
+            "registry-overflow" => {
+                marker()?;
+                io::stderr().write_all(&[b'X'; 65536])?;
+                return Ok(());
+            },
+            "registry-version" => {
+                marker()?;
+                ready.version = 2;
+            },
+            "registry-malformed" => {
+                marker()?;
+                CODEC.write_payload(&mut output,br#"{"Ready":{"exchange_id":1,"version":1,"runner":{"name":"script","version":"2"},"capabilities":null}}"#)?;
+                output.flush()?;
+                hold()
+            },
+            "registry-expire" | "registry-cancel" => {
+                marker()?;
+                output.write_all(&[0])?;
+                output.flush()?;
+                hold()
+            },
+            _ => {},
+        }
+        CODEC.write_json(&mut output, &RunnerMessage::Ready(ready))?;
+        output.flush()?;
+        if mode == "registry-version" {
+            hold();
+        }
+        let HostMessage::Initialize(init) = CODEC.read_json(&mut input)? else {
+            panic!("Initialize")
+        };
+        assert_eq!(init.plugin.id, 1);
+        assert_ne!(init.plugin.generation, 0);
+        assert_eq!(init.role, Role::Parent);
+        assert_eq!(
+            init.plugin.location,
+            RunPluginLocation::File("test.scm".into())
+        );
+        assert!(
+            !init.server.binary.is_empty()
+                && init.server.session.is_some()
+                && init.server.incarnation.is_some()
+        );
+        if !steel {
+            assert_eq!(init.root, cwd);
+            assert_eq!(init.runner, json!([17,{"opaque":true}]));
+            assert_eq!(
+                init.entry,
+                (observation["key"] != "exec").then(|| cwd.join("entry.data"))
+            );
+            assert_eq!(observation["id"], "1");
+        }
+        fs::write(
+            init.root.join("observed.json"),
+            json!({"entry":observation,"init":init}).to_string(),
+        )?;
+        CODEC.write_json(
+            &mut output,
+            &RunnerMessage::Finished(Finished::success(init.exchange_id, Value::Unit)),
+        )?;
+        output.flush()?;
+        while let Ok(HostMessage::Call(call)) = CODEC.read_json(&mut input) {
+            assert_eq!(call.generation, init.plugin.generation);
+            if mode == "registry-call" {
+                output.write_all(&[0])?;
+                output.flush()?;
+                hold();
+            }
+            let mut reply = Finished::success(call.exchange_id, Value::Unit);
+            reply.loaded = matches!(call.operation, Operation::Load(_));
+            reply.render_requested = matches!(call.operation, Operation::Tick);
+            CODEC.write_json(&mut output, &RunnerMessage::Finished(reply))?;
+            output.flush()?;
+        }
+        Ok(())
+    }
 }

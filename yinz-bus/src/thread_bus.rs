@@ -253,12 +253,18 @@ impl ThreadSenders {
             self,
             native_update_test_observer::Sent::Plugin(&instruction),
         );
-        self.to_plugin
+        let sender = self
+            .to_plugin
             .as_ref()
-            .context("failed to get plugin sender")?
-            .send(instruction)
-            .to_anyhow()
-            .context("failed to send message to plugin")
+            .context("failed to get plugin sender")?;
+        // The producer advances its last-published table only on actual enqueue.
+        if matches!(instruction, PluginInstruction::ReplacePluginRunners(_)) {
+            sender.send_required(instruction)
+        } else {
+            sender.send(instruction)
+        }
+        .to_anyhow()
+        .context("failed to send message to plugin")
     }
 
     pub fn send_to_server(&self, instruction: ServerInstruction) -> Result<()> {
@@ -294,6 +300,15 @@ impl ThreadSenders {
             .send(background_job)
             .to_anyhow()
             .context("failed to send message to background jobs")
+    }
+
+    /// A session change must reach the plugin FIFO even if its author disconnects.
+    pub fn replace_plugin_runners(
+        &self,
+        runners: &yinz_config::config::PluginRunners,
+    ) -> Result<()> {
+        self.send_to_plugin(PluginInstruction::ReplacePluginRunners(runners.clone()))
+            .context("publishing session plugin runners")
     }
 
     /// Hand each client's new configuration to every thread that holds a part of it: the screen,

@@ -62,6 +62,7 @@ fn pane_declaration_changed(loaded: bool, declared: bool) -> String {
 
 pub struct PluginLoader {
     runner: Arc<dyn Runner>,
+    pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     #[cfg(test)]
@@ -145,6 +146,7 @@ impl PluginLoader {
             web: loading_context.web.clone(),
             yinz_data_dir: loading_context.yinz_data_dir.clone(),
             runner: loading_context.runner,
+            registry: loading_context.registry,
             panes: loading_context.panes,
             prefetched_source: loading_context.prefetched_source,
             prefetched_declaration: loading_context.prefetched_declaration,
@@ -307,7 +309,9 @@ impl PluginLoader {
                 self.client_cancel.clone()
             };
             let mut process = match super::plugin_process::PluginProcess::start(
-                self.runner.spec(prepared).with_context(err_context)?,
+                self.runner
+                    .spec(prepared, &self.registry)
+                    .with_context(err_context)?,
                 plugin_env,
                 client_cancel,
             ) {
@@ -345,7 +349,7 @@ impl PluginLoader {
                     if let Some(workers) = &process.env().workers {
                         workers.spawn(
                             name,
-                            self.runner.spec(prepared)?,
+                            self.runner.spec(prepared, &self.registry)?,
                             self.worker_env(process.env()),
                             prepared.guard.clone(),
                         )?;

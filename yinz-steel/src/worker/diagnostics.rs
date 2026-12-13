@@ -198,6 +198,9 @@ struct Admission {
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
+    pub(super) raw: bool,
+    truncated: bool,
+    finalized: bool,
     ordinary: Vec<u8>,
     candidate: Vec<u8>,
     prefix: usize,
@@ -227,6 +230,14 @@ pub(super) fn queued(pipe: &impl AsRawFd) -> usize {
 }
 
 impl Diagnostics {
+    pub(super) fn retained(&self) -> String {
+        if self.ordinary.is_empty() {
+            return "<empty>".into();
+        }
+        let bytes = self.ordinary.escape_ascii();
+        let suffix = if self.truncated { " (truncated)" } else { "" };
+        format!("\"{bytes}\"{suffix}")
+    }
     pub(super) fn ordinary(&self) -> &[u8] {
         &self.ordinary
     }
@@ -295,7 +306,7 @@ impl Diagnostics {
     }
 
     pub(super) fn retire(&mut self, pipe: &mut std::process::ChildStderr, last: bool) {
-        if self.reporter.0.is_none() || (!last && self.retiring) {
+        if self.finalized || (!self.raw && self.reporter.0.is_none()) || (!last && self.retiring) {
             return;
         }
         let available = if self.eof { 0 } else { queued(pipe) };
@@ -309,6 +320,7 @@ impl Diagnostics {
         mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
     ) {
         self.retiring = true;
+        self.finalized = last;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !last {
             let stable = self.stable();
@@ -342,6 +354,12 @@ impl Diagnostics {
     }
 
     fn feed(&mut self, bytes: &[u8]) {
+        if self.raw {
+            let count = bytes.len().min(MAX_ERRORS - self.ordinary.len());
+            self.ordinary.extend_from_slice(&bytes[..count]);
+            self.truncated |= count < bytes.len();
+            return;
+        }
         // Candidates count as ordinary until the complete terminator arrives.
         // RS cannot occur inside a valid record, so it always starts afresh.
         for &byte in bytes {

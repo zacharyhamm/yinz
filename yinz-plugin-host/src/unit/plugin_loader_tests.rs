@@ -3308,7 +3308,10 @@ fn verified_pin_reaches_both_role_specs() {
                 check(&loader.worker_image);
                 for (env, worker) in loader.role_envs().into_iter().zip([None, Some("task")]) {
                     let pin = check(&env.worker_image);
-                    let spec = crate::steel::spec(SOURCE.into(), &env.plugin_config.path);
+                    let spec = loader
+                        .registry
+                        .steel(SOURCE.into(), &env.plugin_config.path)
+                        .unwrap();
                     tx.send(spec.inspect_steel(&env, worker, &pin)).unwrap();
                 }
             }
@@ -3357,6 +3360,7 @@ mod preparation {
         PluginProcess, Recipe, RunnerSpec,
     };
     use crate::runner::{Entry, PreparedEntry, Runner};
+    use crate::runner_registry::RunnerRegistry;
     use crate::steel::preparation::Steel;
     use std::{
         path::Path,
@@ -3389,6 +3393,7 @@ mod preparation {
     #[derive(Debug, Default)]
     pub(super) struct Recording {
         pub trace: Trace,
+        registry: Arc<RunnerRegistry>,
         mismatch: bool,
         reads: AtomicUsize,
         specs: AtomicUsize,
@@ -3432,7 +3437,8 @@ mod preparation {
             Ok(prepared)
         }
 
-        fn spec(&self, prepared: &PreparedEntry) -> Result<RunnerSpec> {
+        fn spec(&self, prepared: &PreparedEntry, registry: &RunnerRegistry) -> Result<RunnerSpec> {
+            assert!(std::ptr::eq(registry, self.registry.as_ref()));
             let serial = self.specs.fetch_add(1, Ordering::Relaxed) + 1;
             self.trace
                 .lock()
@@ -3440,7 +3446,7 @@ mod preparation {
             assert!(source_lock_blocked(
                 prepared.path.parent().unwrap().parent().unwrap()
             ));
-            let mut spec = Steel.spec(prepared)?;
+            let mut spec = Steel.spec(prepared, registry)?;
             let Recipe::Steel(recipe) = &mut spec.recipe else {
                 panic!("expected Steel recipe")
             };
@@ -3846,6 +3852,7 @@ mod preparation {
         let trace = Trace::default();
         test.bridge.runner = Arc::new(Recording {
             trace: trace.clone(),
+            registry: test.bridge.registry.clone(),
             mismatch: case == Case::Mismatch,
             ..Default::default()
         });

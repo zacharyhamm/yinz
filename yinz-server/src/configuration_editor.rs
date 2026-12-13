@@ -314,7 +314,9 @@ impl SessionMetaData {
                 )
                 .map_err(|e| e.to_string())?;
             validate_background_plugins(&effective).map_err(|e| format!("{e:#}"))?;
-            if effective != self.session_configuration.get_client_configuration(client) {
+            if effective.client_settings_changed(
+                &self.session_configuration.get_client_configuration(client),
+            ) {
                 changes.push((*client, effective));
             }
         }
@@ -344,6 +346,10 @@ impl SessionMetaData {
                         Ok(())
                     }
                 })?;
+                self.account_editor_save(&mut staged);
+                for (_, config) in &mut changes {
+                    config.plugin_runners.clone_from(&staged.runners);
+                }
             }
             staged.refresh_effective_keybinds();
             self.session_configuration = staged;
@@ -358,6 +364,7 @@ impl SessionMetaData {
         }
         // The screen must hold the saved theme's baseline before the preview closes, so
         // closing it keeps that palette instead of the previous one.
+        self.publish_runners().map_err(|e| e.to_string())?;
         self.publish_application_theme();
         // Close the preview before reconfiguration can restore its original theme.
         if let Some((client, request)) = theme_reply {

@@ -4,8 +4,8 @@ Yinz plugins are Scheme modules executed by `yinz-steel`. The user guides are
 `docs/PLUGINS.md`, `docs/PLUGIN_SDK.md`, and `docs/PLUGIN_TESTING.md`.
 
 This directory builds the Steel `RunnerSpec` and owns Scheme source preparation,
-discovery, the reserved REPL pipe, authoring and provider inspection. The host
-still selects only Steel. See [plugin_process](../plugin_process/mod.rs) for
+discovery, the reserved REPL pipe, authoring and provider inspection. The source loader resolves Steel through the session runner registry.
+Ordinary registry inputs use public v1 and have no Steel image or reserved pipe. See [plugin_process](../plugin_process/mod.rs) for
 process lifetime, actor scopes and delivery and [the worker loop](../plugin_process/workers.rs)
 for named jobs. The engine and guest SDK
 live in `yinz-steel/src`; builtin source assets live in

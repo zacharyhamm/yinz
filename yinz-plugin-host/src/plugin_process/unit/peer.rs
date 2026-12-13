@@ -17,7 +17,7 @@ use yinz_types::{
 pub(crate) fn spec(path: &Path, mode: &str) -> RunnerSpec {
     RunnerSpec {
         path: path.to_owned(),
-        label: "fixture",
+        label: "fixture".into(),
         reserved_pipe: None,
         required: if mode == "host-parent" {
             &["render"]
@@ -25,6 +25,8 @@ pub(crate) fn spec(path: &Path, mode: &str) -> RunnerSpec {
             &[]
         },
         recipe: Recipe::Command {
+            server_environment: std::env::vars_os,
+            env: Default::default(),
             program: std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap().into(),
             args: vec![mode.into(), "one argument".into()],
             payload: Payload {
@@ -486,5 +488,597 @@ fn pending_unload_grace_retires_process() {
             );
             trace.check(g, &["Unload", "UnloadStatus", "Update"], 2);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod registry {
+    use super::*;
+    use crate::runner_registry::{Input, RunnerRegistry};
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::PermissionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+        path::PathBuf,
+        process::{Command, Stdio},
+    };
+    use yinz_config::config::Config;
+    use yinz_steel::runner_client::with_startup_probe;
+
+    const KEY: &str = "custom\nrunner";
+    fn peer() -> PathBuf {
+        PathBuf::from(std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap())
+            .canonicalize()
+            .unwrap()
+    }
+    fn tokens(mode: &str) -> Vec<OsString> {
+        [mode, "", "two words", "$literal*"]
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+    pub(crate) fn table(
+        program: &Path,
+        mode: &str,
+        path: Option<&str>,
+    ) -> crate::runner_registry::RunnerRegistry {
+        let path = path.map(|p| format!("PATH {p:?};")).unwrap_or_default();
+        let text = format!(
+            r#"plugin_runners {{ {KEY:?} {program:?} "{mode}" "" "two words" "$literal*" {{
+            env {{ {path} YINZ_FIXTURE_SENTINEL "configured"; YINZ_PLUGIN_RUNNER "wrong"; YINZ_PLUGIN_ID "0"; }}
+        }}; }}"#
+        );
+        RunnerRegistry(
+            Config::from_kdl(&text, None).unwrap().plugin_runners,
+            std::env::vars_os,
+        )
+    }
+    fn input(root: &Path) -> Input {
+        Input::Configured {
+            root: root.into(),
+            entry: root.join("entry.data"),
+            runner: json!([17,{"opaque":true}]),
+        }
+    }
+    pub(crate) fn selected(registry: &RunnerRegistry, root: &Path) -> Result<RunnerSpec> {
+        registry.resolve(KEY, &root.join("entry.data"), input(root), &["render"])
+    }
+    fn command(
+        root: &Path,
+        program: &Path,
+        mode: &str,
+        path: Option<&str>,
+        exec: bool,
+    ) -> RunnerSpec {
+        let registry = table(program, mode, path);
+        if exec {
+            registry
+                .resolve(
+                    "exec",
+                    &root.join("entry.data"),
+                    Input::Exec {
+                        program: program.into(),
+                        args: tokens(mode),
+                        root: root.into(),
+                        runner: json!([17,{"opaque":true}]),
+                    },
+                    &[],
+                )
+                .unwrap()
+        } else {
+            selected(&registry, root).unwrap()
+        }
+    }
+    #[test]
+    fn plugin_runners_registry_inputs() {
+        let root = Path::new("/fixture");
+        let mut registry = table(&peer(), "registry-ok", None);
+        for key in ["steel", "exec"] {
+            registry.0.insert(key.into(), registry.0[KEY].clone());
+            assert!(registry.resolve(key, root, input(root), &[]).is_err());
+        }
+        assert!(registry
+            .resolve("missing", root, input(root), &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("missing"));
+        assert!(registry
+            .resolve(KEY, root, Input::Steel("".into()), &[])
+            .is_err());
+        assert!(matches!(
+            registry.steel("".into(), root).unwrap().recipe,
+            Recipe::Steel(_)
+        ));
+        assert!(selected(&registry, Path::new("relative")).is_err());
+        for exec in [false, true] {
+            let spec = command(root, &peer(), "registry-ok", None, exec);
+            assert!(spec.reserved_pipe.is_none());
+            let Recipe::Command { args, payload, .. } = spec.recipe else {
+                panic!()
+            };
+            let mut expected = tokens("registry-ok");
+            if !exec {
+                expected.push(root.join("entry.data").into_os_string());
+            }
+            assert_eq!(args, expected);
+            assert_eq!(payload.entry, (!exec).then(|| root.join("entry.data")));
+        }
+    }
+
+    fn isolated(body: impl FnOnce(&Path, &Path)) {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        if std::env::var_os("YINZ_RUNNER_TEST_CHILD").is_some() {
+            // This process runs only this case. Bound even a wedged child harness.
+            unsafe {
+                libc::alarm(60);
+            }
+            let _direct = rv::direct().unwrap();
+            body(&cwd, &cwd.join("root"));
+            assert_eq!(std::env::var("YINZ_PLUGIN_ID").unwrap(), "inherited-id");
+            assert_eq!(
+                std::env::var("YINZ_PLUGIN_RUNNER").unwrap(),
+                "inherited-key"
+            );
+            println!("registry-child-ok");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        for path in ["root", "root/rel", "rel", "I", "A", "B"] {
+            fs::create_dir(cwd.join(path)).unwrap();
+        }
+        fs::write(cwd.join("root/entry.data"), "").unwrap();
+        let current = thread::current();
+        let name = current.name().unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .current_dir(&cwd)
+            .env("YINZ_RUNNER_TEST_CHILD", "1")
+            .env("PATH", cwd.join("I"))
+            .env("YINZ_FIXTURE_SENTINEL", "inherited")
+            .env("YINZ_FIXTURE_BYTES", OsString::from_vec(vec![0xff]))
+            .env("YINZ_PLUGIN_ID", "inherited-id")
+            .env("YINZ_PLUGIN_RUNNER", "inherited-key")
+            .env("YINZ_TEST_V1_RUNNER", peer())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("registry-child-ok"),
+            "{result:?}"
+        );
+    }
+    fn read(path: PathBuf) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+    fn success(root: &Path, program: &Path, expected: &Path, path: Option<&str>, exec: bool) {
+        let spec = command(root, program, "registry-ok", path, exec);
+        let mut process = PluginProcess::start(spec, test_env(), Arc::default()).unwrap();
+        let observed = read(root.join("observed.json"));
+        let entry = &observed["entry"];
+        let mut argv = vec![program.as_os_str().to_owned()];
+        argv.extend(tokens("registry-ok"));
+        if !exec {
+            argv.push(root.join("entry.data").into_os_string());
+        }
+        assert_eq!(
+            entry["args"],
+            json!(argv.iter().map(|a| a.as_bytes()).collect::<Vec<_>>())
+        );
+        assert_eq!(entry["exe"], json!(expected.canonicalize().unwrap()));
+        assert_eq!(entry["cwd"], json!(root));
+        assert_eq!(entry["key"], if exec { "exec" } else { KEY });
+        assert_eq!(
+            entry["sentinel"],
+            if exec { "inherited" } else { "configured" }
+        );
+        assert_eq!(entry["bytes"], json!([255]));
+        assert_eq!(
+            observed["init"]["plugin"]["generation"],
+            process.generation()
+        );
+        assert_eq!(process.env().runner.as_ref().unwrap().runner.name, "script");
+        assert!(process.tick().unwrap());
+        process.dispose_with_cleanup(false);
+    }
+
+    #[test]
+    fn plugin_runners_ordinary_identity() {
+        isolated(|_, root| {
+            for exec in [false, true] {
+                success(root, &peer(), &peer(), None, exec);
+            }
+        });
+    }
+    #[test]
+    fn plugin_runners_strict_steel_inheritance() {
+        isolated(|cwd, root| {
+            let path = root.join("entry.data");
+            let mut env = test_env();
+            env.strict_peer = Some(peer());
+            let spec = RunnerRegistry::default()
+                .steel("module".into(), &path)
+                .unwrap();
+            let mut plugin = PluginProcess::start(spec, env, Arc::default()).unwrap();
+            let entry = read(cwd.join("steel-entry.json"));
+            assert_eq!(entry["cwd"], json!(cwd));
+            assert_eq!(entry["id"], "inherited-id");
+            assert_eq!(entry["key"], "inherited-key");
+            assert_eq!(entry["sentinel"], "inherited");
+            assert_eq!(
+                read(root.join("observed.json"))["init"]["plugin"]["generation"],
+                plugin.generation()
+            );
+            plugin.dispose_with_cleanup(false);
+            success(root, &peer(), &peer(), None, false);
+        });
+    }
+
+    fn install(dir: &Path) -> PathBuf {
+        let target = dir.join("probe-404");
+        fs::copy(peer(), &target).unwrap();
+        target
+    }
+    #[test]
+    fn plugin_runners_path_precedence() {
+        isolated(|cwd, root| {
+            let i = install(&cwd.join("I"));
+            let a = install(&cwd.join("A"));
+            let b = install(&cwd.join("B"));
+            let name = Path::new("probe-404");
+            for (path, expected, exec) in [
+                (Some("../A:../B"), &a, false),
+                (Some("../B:../A"), &b, false),
+                (None, &i, false),
+                (Some("../B"), &i, true),
+                (Some("missing:../B"), &b, false),
+            ] {
+                success(root, name, expected, path, exec);
+            }
+            fs::set_permissions(&a, fs::Permissions::from_mode(0o644)).unwrap();
+            success(root, name, &b, Some("../A:../B"), false);
+        });
+    }
+    #[test]
+    fn plugin_runners_path_root_segments() {
+        isolated(|cwd, root| {
+            install(cwd);
+            install(&cwd.join("rel"));
+            install(&cwd.join("B"));
+            let here = install(root);
+            let rel = install(&root.join("rel"));
+            for (path, expected) in [
+                ("rel:../B", &rel),
+                (":../B", &here),
+                ("missing:", &here),
+                ("", &here),
+            ] {
+                success(root, Path::new("probe-404"), expected, Some(path), false);
+            }
+            success(root, Path::new("rel/probe-404"), &rel, Some("../B"), false);
+        });
+    }
+    fn failure(spec: RunnerSpec, env: PluginEnv) -> String {
+        let Recipe::Command { program, args, .. } = &spec.recipe else {
+            panic!()
+        };
+        let argv = std::iter::once(program.as_os_str())
+            .chain(args.iter().map(|a| a.as_os_str()))
+            .collect::<Vec<_>>();
+        let prefix = format!("runner {:?} command {argv:?}", spec.label);
+        let count = runtime_count();
+        let error = PluginProcess::start(spec, env, Arc::default())
+            .err()
+            .unwrap();
+        let message = format!("{error:#}");
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(!message.contains("Steel worker") && !message.contains("YINZ_FIXTURE_SENTINEL"));
+        assert_eq!(runtime_count(), count);
+        message
+    }
+    fn spawn_failure(spec: RunnerSpec, code: &str) {
+        let error = failure(spec, test_env());
+        assert!(
+            error.contains(&format!("failed to spawn ({code},"))
+                && error.contains("stderr=<unavailable>"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn plugin_runners_path_errors() {
+        isolated(|cwd, root| {
+            let path = Some("../A:../B");
+            let spec = || command(root, Path::new("probe-404"), "registry-ok", path, false);
+            spawn_failure(spec(), "ENOENT");
+            let a = cwd.join("A/probe-404");
+            fs::write(&a, "no executable format").unwrap();
+            fs::set_permissions(&a, fs::Permissions::from_mode(0o644)).unwrap();
+            spawn_failure(spec(), "EACCES");
+            install(&cwd.join("B"));
+            fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
+            spawn_failure(spec(), "ENOEXEC");
+            assert!(!root.join("observed.json").exists());
+        });
+    }
+
+    struct Logs(Mutex<Vec<String>>);
+    static LOGS: Logs = Logs(Mutex::new(Vec::new()));
+    impl log::Log for Logs {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    fn startup_faults(modes: &[&'static str]) {
+        let _direct = rv::direct().unwrap();
+        log::set_logger(&LOGS).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+        for exec in [true, false] {
+            for &mode in modes {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let flag = root.join("closed");
+                let env = test_env();
+                let cancelled = env.cancel.clone();
+                let writes = Arc::new(Mutex::new(Vec::new()));
+                let sent = writes.clone();
+                let reaped = Arc::new(std::sync::OnceLock::new());
+                let retired = reaped.clone();
+                let spec = command(&root, &peer(), mode, None, exec);
+                LOGS.0.lock().unwrap().clear();
+                let before = Instant::now();
+                let error = with_startup_probe(
+                    move |runtime, start, deadline| {
+                        assert!(start >= before && start <= Instant::now());
+                        assert_eq!(deadline - start, Duration::from_secs(30));
+                        let pid = runtime.runner_pid();
+                        if matches!(mode, "registry-exit" | "registry-closed") {
+                            loop {
+                                let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+                                let result = unsafe {
+                                    libc::waitid(
+                                        libc::P_PID,
+                                        pid as _,
+                                        &mut info,
+                                        libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
+                                    )
+                                };
+                                if result != 0
+                                    && std::io::Error::last_os_error().kind()
+                                        == std::io::ErrorKind::Interrupted
+                                {
+                                    continue;
+                                }
+                                assert_eq!(result, 0);
+                                if mode == "registry-exit" && info.si_signo != 0 {
+                                    assert_eq!(unsafe { info.si_status() }, 23);
+                                    break;
+                                }
+                                if flag.exists() {
+                                    break;
+                                }
+                                assert!(Instant::now() < deadline);
+                                thread::yield_now();
+                            }
+                        }
+                        runtime.trace_wire(move |write, bytes| {
+                            if write {
+                                sent.lock().unwrap().extend_from_slice(bytes)
+                            }
+                        });
+                        let expired = AtomicBool::new(false);
+                        runtime.observe(move |event| {
+                            match event {
+                                Observation::Send(d) | Observation::Receive(d) => {
+                                    assert_eq!(d, deadline)
+                                },
+                                Observation::Read if mode == "registry-expire" => {
+                                    expired.store(true, Ordering::Release)
+                                },
+                                Observation::Read if mode == "registry-cancel" => {
+                                    cancelled.store(true, Ordering::Release)
+                                },
+                                _ => {},
+                            }
+                            if expired.load(Ordering::Acquire) {
+                                deadline + Duration::from_secs(1)
+                            } else {
+                                Instant::now()
+                            }
+                        });
+                        Box::new(move |runtime| {
+                            retired.set(runtime.reaped_status()().unwrap()).unwrap()
+                        })
+                    },
+                    || failure(spec, env),
+                );
+                let status = reaped.get().unwrap();
+                if mode == "registry-exit" {
+                    assert_eq!(status.code(), Some(23));
+                }
+                assert!(error.contains("offers protocol [1]"), "{error}");
+                let cause = match mode {
+                    "registry-version" => {
+                        assert!(error.contains("runner script 2 selected protocol 2"));
+                        "unsupported Ready selection 2"
+                    },
+                    "registry-malformed" => {
+                        assert!(error.contains("runner script 2 selected protocol 1"));
+                        "decode runner Ready"
+                    },
+                    "registry-expire" => "deadline",
+                    "registry-cancel" => "cancelled",
+                    "registry-closed" => {
+                        if error.contains("Broken pipe") {
+                            "write runner request"
+                        } else {
+                            "closed input"
+                        }
+                    },
+                    "registry-silent" => "stderr=<empty>",
+                    "registry-late" => "late\\xff",
+                    "registry-overflow" => "(truncated)",
+                    _ => "exited before Ready",
+                };
+                if !matches!(mode, "registry-version" | "registry-malformed") {
+                    assert!(error.contains("runner unknown unknown selected protocol unknown"));
+                }
+                assert!(error.contains(cause), "{error}");
+                let count = usize::from(mode != "registry-silent");
+                assert_eq!(error.matches("unique-prefix").count(), count);
+                let logs = LOGS.0.lock().unwrap();
+                let label = if exec { "exec" } else { "custom\\nrunner" };
+                assert_eq!(
+                    logs.iter()
+                        .filter(|l| l.contains("unique-prefix")
+                            && l.contains(label)
+                            && l.contains("generation="))
+                        .count(),
+                    count
+                );
+                let bytes = writes.lock().unwrap();
+                let hello = v::CODEC
+                    .encode_json(&v::HostMessage::Hello(v::Hello::new(false)))
+                    .unwrap();
+                assert!(hello.starts_with(&bytes));
+                if !matches!(mode, "registry-closed" | "registry-exit") {
+                    assert_eq!(*bytes, hello);
+                }
+                assert!(!root.join("observed.json").exists());
+            }
+        }
+    }
+    #[test]
+    fn plugin_runners_rejected_ready() {
+        startup_faults(&["registry-version", "registry-malformed"]);
+    }
+    #[test]
+    fn plugin_runners_ready_expiry() {
+        startup_faults(&["registry-expire"]);
+    }
+    #[test]
+    fn plugin_runners_exit_before_hello() {
+        startup_faults(&["registry-exit", "registry-closed"]);
+    }
+    #[test]
+    fn plugin_runners_spawn_and_early_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("file name");
+        fs::write(&file, "ordinary file").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        for exec in [false, true] {
+            spawn_failure(
+                command(&root, &root.join("missing"), "registry-ok", None, exec),
+                "ENOENT",
+            );
+            spawn_failure(command(&root, &file, "registry-ok", None, exec), "EACCES");
+        }
+        startup_faults(&["registry-silent", "registry-late", "registry-overflow"]);
+    }
+    #[test]
+    fn plugin_runners_ordinary_deadlines() {
+        startup_faults(&["registry-cancel"]);
+        let _direct = rv::direct().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut process = PluginProcess::start(
+            command(&root, &peer(), "registry-call", None, false),
+            test_env(),
+            Arc::default(),
+        )
+        .unwrap();
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let sent = bytes.clone();
+        let status = RUNTIMES.with_borrow_mut(|map| {
+            let runtime = map.get_mut(&process.generation()).unwrap().test_runtime();
+            let expired = AtomicBool::new(false);
+            runtime.observe(move |event| {
+                if matches!(event, Observation::Read) {
+                    expired.store(true, Ordering::Release);
+                }
+                Instant::now()
+                    + Duration::from_secs(if expired.load(Ordering::Acquire) {
+                        31
+                    } else {
+                        0
+                    })
+            });
+            runtime.trace_wire(move |write, b| {
+                if write {
+                    sent.fetch_add(b.len(), Ordering::Relaxed);
+                }
+            });
+            runtime.reaped_status()
+        });
+        let error = process.tick().unwrap_err();
+        assert!(format!("{error:#}").contains("deadline"));
+        assert!(status().is_some());
+        let count = bytes.load(Ordering::Relaxed);
+        assert!(count > 0 && process.tick().is_err());
+        assert_eq!(bytes.load(Ordering::Relaxed), count);
+        process.dispose_with_cleanup(false);
+    }
+
+    #[test]
+    fn plugin_runners_owned_group_interrupt() {
+        use std::{io::BufRead, os::fd::AsRawFd};
+        struct Guard(std::process::Child);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _direct = rv::direct().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = fs::File::create(root.join("sentinel")).unwrap();
+        let fd = file.as_raw_fd();
+        assert!(fd > 2);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let mut process = PluginProcess::start(
+            command(&root, &peer(), "registry-ok", None, false),
+            test_env(),
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, 0);
+        file.sync_all().unwrap();
+        let (pid, status) = RUNTIMES.with_borrow_mut(|map| {
+            let runtime = map.get_mut(&process.generation()).unwrap().test_runtime();
+            (runtime.runner_pid() as i32, runtime.reaped_status())
+        });
+        assert_ne!(pid, unsafe { libc::getpgrp() });
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        let mut member = Guard(
+            Command::new(peer())
+                .arg("registry-member")
+                .process_group(pid)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        std::io::BufReader::new(member.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), pid.to_string());
+        assert!(process.tick().unwrap());
+        process.interrupt.interrupt();
+        assert_eq!(status().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(member.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(process.tick().is_err());
+        process.dispose_with_cleanup(false);
     }
 }

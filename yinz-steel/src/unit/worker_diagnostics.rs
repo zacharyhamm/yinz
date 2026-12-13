@@ -296,3 +296,26 @@ fn retirement_read_limits_and_faults() {
         assert_eq!(attempts.take(), [vec![b'x'; MAX_ERRORS]]);
     }
 }
+
+#[test]
+fn plugin_runners_ordinary_diagnostic_bounds() {
+    for length in [MAX_ERRORS, MAX_ERRORS + 1] {
+        let mut diagnostics = Diagnostics::new(Reporter::new(Box::new(|_| {
+            Err(io::Error::other("sink failed"))
+        })));
+        diagnostics.raw = true;
+        let mut bytes = HOST.to_vec();
+        bytes.extend_from_slice(b"\xff\0");
+        bytes.resize(length, b'a');
+        diagnostics.feed(&bytes[..10]);
+        diagnostics.offer();
+        let mut remaining = &bytes[10..];
+        diagnostics.retire_with(true, length, |buffer| remaining.read(buffer));
+        assert_eq!(diagnostics.ordinary(), &bytes[..MAX_ERRORS]);
+        assert!(diagnostics.terminal().is_none());
+        let retained = diagnostics.retained();
+        assert!(retained.contains("\\xff\\x00"));
+        assert_eq!(retained.contains("truncated"), length > MAX_ERRORS);
+        assert!(diagnostics.finalized);
+    }
+}

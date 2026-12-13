@@ -5,7 +5,7 @@ use {yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError};
 
 use miette::{Diagnostic, LabeledSpan, NamedSource, SourceCode};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,36 @@ impl LayoutSelections {
     }
 }
 
+pub type PluginRunners = BTreeMap<String, PluginRunner>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRunner {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Config {
+    /// Runner definitions are published once per session, independently of client settings.
+    pub fn client_settings_changed(&self, other: &Self) -> bool {
+        if self.plugin_runners == other.plugin_runners {
+            return self != other;
+        }
+        let mut normalized = self.clone();
+        normalized.plugin_runners.clone_from(&other.plugin_runners);
+        normalized != *other
+    }
+
+    pub fn runner_fragment(fragment: &str) -> Result<(PluginRunners, bool), ConfigError> {
+        let doc: kdl::KdlDocument = fragment.parse()?;
+        let runners = crate::kdl::runners::parse(&doc)?;
+        Ok((
+            runners,
+            doc.nodes().len() == 1 && doc.get("plugin_runners").is_some(),
+        ))
+    }
+}
+
 /// Main configuration.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -52,6 +82,8 @@ pub struct Config {
     pub options: Options,
     pub themes: Themes,
     pub plugins: PluginAliases,
+    #[serde(default)]
+    pub plugin_runners: PluginRunners,
     pub ui: UiConfig,
     pub env: EnvironmentVariables,
     /// Ordered rather than hashed so that serializing the config — and the
@@ -375,9 +407,23 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
             .nodes_mut()
             .extend(terminal_nodes.into_iter().cloned());
     }
+    let invalid_runners = crate::kdl::runners::parse(fragment).is_err();
+    if invalid_runners {
+        managed
+            .nodes_mut()
+            .retain(|n| n.name().value() != "plugin_runners");
+        managed.nodes_mut().extend(
+            fragment
+                .nodes()
+                .iter()
+                .filter(|n| n.name().value() == "plugin_runners")
+                .cloned(),
+        );
+    }
     for node in fragment.nodes() {
         let name = node.name().value();
-        if name == "terminal" && invalid_terminal {
+        if (name == "terminal" && invalid_terminal) || (name == "plugin_runners" && invalid_runners)
+        {
             continue;
         }
         if name == crate::editor::EDITS_BLOCK {
@@ -509,6 +555,9 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
     }
     // Parsed final nodes may omit a terminator; appended entries must still be valid KDL.
     managed.fmt();
+    if let Some(root) = managed.get_mut("plugin_runners") {
+        crate::kdl::runners::quote_names(root);
+    }
 }
 
 fn nonblocking_open_options() -> OpenOptions {
@@ -545,6 +594,75 @@ fn read_regular_config(path: &Path) -> io::Result<String> {
 pub(crate) fn layout_open_can_fall_back(path: &Path, error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || path.metadata().is_ok_and(|metadata| metadata.is_file())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFailureKind {
+    Validation,
+    InputIo,
+    OutputIo,
+}
+
+#[derive(Debug, Error)]
+#[error("{diagnostic}")]
+pub struct WriteFailure {
+    pub kind: WriteFailureKind,
+    pub phase: &'static str,
+    pub path: PathBuf,
+    diagnostic: String,
+}
+
+impl WriteFailure {
+    pub(crate) fn validation(phase: &'static str, path: &Path, message: impl ToString) -> Self {
+        Self {
+            kind: WriteFailureKind::Validation,
+            phase,
+            path: path.into(),
+            diagnostic: message.to_string(),
+        }
+    }
+    fn output(phase: &'static str, path: &Path, message: impl ToString) -> Self {
+        Self {
+            kind: WriteFailureKind::OutputIo,
+            ..Self::validation(phase, path, message)
+        }
+    }
+    pub(crate) fn input(phase: &'static str, path: &Path, error: io::Error) -> Self {
+        let mut failure = Self::validation(
+            phase,
+            path,
+            format!("Cannot read {}: {error}", path.display()),
+        );
+        if error.kind() != io::ErrorKind::InvalidData {
+            failure.kind = WriteFailureKind::InputIo;
+        }
+        failure
+    }
+    pub(crate) fn config(phase: &'static str, path: &Path, error: ConfigError) -> Self {
+        match &error {
+            ConfigError::IoPath(e, p) | ConfigError::ThemeDirectory(e, p) => {
+                let mut failure = Self::validation(phase, p, error.diagnostic_message());
+                if e.kind() != io::ErrorKind::InvalidData {
+                    failure.kind = WriteFailureKind::InputIo;
+                }
+                failure
+            },
+            ConfigError::Async(_) => Self {
+                kind: WriteFailureKind::InputIo,
+                ..Self::validation(phase, path, error.diagnostic_message_for_file(path))
+            },
+            ConfigError::KdlError(e) if e.src.is_some() => Self::validation(
+                phase,
+                Path::new(e.src.as_ref().unwrap().name()),
+                error.diagnostic_message(),
+            ),
+            _ => Self::validation(phase, path, error.diagnostic_message_for_file(path)),
+        }
+    }
+    fn recovery(mut self) -> Self {
+        self.diagnostic = managed_recovery(self.diagnostic);
+        self
+    }
 }
 
 fn managed_recovery(error: String) -> String {
@@ -1146,6 +1264,13 @@ impl Config {
         overlay_dir: &Path,
         fragment: &str,
     ) -> Result<(PathBuf, ManagedConfigRevision), String> {
+        Self::write_managed_fragment_typed(overlay_dir, fragment).map_err(|e| e.to_string())
+    }
+
+    pub fn write_managed_fragment_typed(
+        overlay_dir: &Path,
+        fragment: &str,
+    ) -> Result<(PathBuf, ManagedConfigRevision), WriteFailure> {
         Self::write_managed_fragment_impl(overlay_dir, fragment, true, None, || Ok(()))
     }
 
@@ -1158,6 +1283,7 @@ impl Config {
     ) -> Result<PathBuf, String> {
         Self::write_managed_fragment_impl(overlay_dir, fragment, false, None, guard)
             .map(|(path, _)| path)
+            .map_err(|e| e.to_string())
     }
 
     pub fn try_write_editor_fragment(
@@ -1168,6 +1294,7 @@ impl Config {
     ) -> Result<PathBuf, String> {
         Self::write_managed_fragment_impl(overlay_dir, fragment, false, Some(base), guard)
             .map(|(path, _)| path)
+            .map_err(|e| e.to_string())
     }
 
     fn write_managed_fragment_impl(
@@ -1176,22 +1303,33 @@ impl Config {
         wait_for_lock: bool,
         base: Option<Config>,
         guard: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(PathBuf, ManagedConfigRevision), String> {
+    ) -> Result<(PathBuf, ManagedConfigRevision), WriteFailure> {
         use kdl::KdlDocument;
         use std::io::Write;
         let path = overlay_dir.join(MANAGED_CONFIG_FILE_NAME);
-        let fragment: KdlDocument = fragment
-            .parse()
-            .map_err(|e: kdl::KdlError| format!("the config fragment is not valid KDL: {e}"))?;
-        std::fs::create_dir_all(overlay_dir)
-            .map_err(|e| format!("failed to create {}: {e}", overlay_dir.display()))?;
+        let fragment: KdlDocument = fragment.parse().map_err(|e: kdl::KdlError| {
+            WriteFailure::validation(
+                "fragment",
+                &path,
+                format!("the config fragment is not valid KDL: {e}"),
+            )
+        })?;
+        crate::kdl::runners::parse(&fragment)
+            .map_err(|e| WriteFailure::config("fragment", &path, e))?;
+        std::fs::create_dir_all(overlay_dir).map_err(|e| {
+            WriteFailure::output(
+                "directory",
+                overlay_dir,
+                format!("failed to create {}: {e}", overlay_dir.display()),
+            )
+        })?;
         // Serialize the read/merge/write across sessions. Keep the lock inode after use.
         let lock_path = overlay_dir.join(format!(".{MANAGED_CONFIG_FILE_NAME}.lock"));
         let lock_error = |error| {
-            format!(
+            WriteFailure::output("lock",&lock_path,format!(
                 "Cannot use managed configuration lock {}: {error}. Restore a usable regular lock file at that path, then retry.",
                 lock_path.display()
-            )
+            ))
         };
         let lock = nonblocking_open_options()
             .write(true)
@@ -1204,26 +1342,29 @@ impl Config {
             lock.lock().map_err(lock_error)?;
         } else {
             lock.try_lock().map_err(|e| match e {
-                std::fs::TryLockError::WouldBlock => {
-                    "Configuration is busy; try saving again".to_owned()
-                },
+                std::fs::TryLockError::WouldBlock => WriteFailure::output(
+                    "lock",
+                    &lock_path,
+                    "Configuration is busy; try saving again",
+                ),
                 std::fs::TryLockError::Error(e) => lock_error(e),
             })?;
         }
         let mode = ConfigRead::Saved;
         let mut managed: KdlDocument = match mode.reader()(&path) {
             Ok(text) => text.parse().map_err(|e: kdl::KdlError| {
-                format!(
-                    "{} is not valid KDL; fix or remove it before yinz can write to it: {e}",
-                    path.display()
+                WriteFailure::validation(
+                    "managed",
+                    &path,
+                    format!(
+                        "{} is not valid KDL; fix or remove it before yinz can write to it: {e}",
+                        path.display()
+                    ),
                 )
             })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => KdlDocument::new(),
             Err(e) => {
-                return Err(managed_recovery(format!(
-                    "Cannot read {}: {e}",
-                    path.display()
-                )));
+                return Err(WriteFailure::input("managed", &path, e).recovery());
             },
         };
         merge_kdl_fragment(&mut managed, &fragment);
@@ -1233,28 +1374,47 @@ impl Config {
             None if managed.get(crate::editor::EDITS_BLOCK).is_some() => {
                 crate::editor::Disk::read_with(None, overlay_dir.parent(), mode)
                     .and_then(|disk| disk.preview_with(&[], &[], mode))
-                    .map_err(managed_recovery)?
+                    .map_err(WriteFailure::recovery)?
                     .2
             },
-            None => Config::from_default_assets().map_err(|e| e.to_string())?,
+            None => Config::from_default_assets()
+                .map_err(|e| WriteFailure::config("defaults", &path, e))?,
         };
         let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
         Config::from_kdl_with(&text, Some(defaults), mode, layout_dir.as_deref()).map_err(
             |error| {
-                managed_recovery(format!(
+                let mut failure = WriteFailure::config("merged", &path, error);
+                failure.diagnostic = format!(
                     "The merged configuration would not load. {}",
-                    error.diagnostic_message_for_file(&path)
-                ))
+                    failure.diagnostic
+                );
+                failure.recovery()
             },
         )?;
-        let mut tmp = tempfile::NamedTempFile::new_in(overlay_dir)
-            .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(overlay_dir).map_err(|e| {
+            WriteFailure::output(
+                "stage",
+                &path,
+                format!("failed to stage {}: {e}", path.display()),
+            )
+        })?;
         tmp.write_all(text.as_bytes())
             .and_then(|_| tmp.as_file().sync_all())
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-        guard()?;
-        tmp.persist(&path)
-            .map_err(|e| format!("failed to replace {}: {e}", path.display()))?;
+            .map_err(|e| {
+                WriteFailure::output(
+                    "write",
+                    &path,
+                    format!("failed to write {}: {e}", path.display()),
+                )
+            })?;
+        guard().map_err(|e| WriteFailure::validation("guard", &path, e))?;
+        tmp.persist(&path).map_err(|e| {
+            WriteFailure::output(
+                "replace",
+                &path,
+                format!("failed to replace {}: {e}", path.display()),
+            )
+        })?;
         Ok((path, ManagedConfigRevision(std::sync::Arc::new(text))))
     }
 
@@ -1738,10 +1898,10 @@ pub struct DiskConfigChange {
     pub unchanged_managed_revision: Option<ManagedConfigRevision>,
 }
 
-#[derive(PartialEq)]
-struct DiskConfigObservation {
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiskConfigObservation {
     host_axes: [Option<u16>; 2],
-    resolved: Config,
+    pub resolved: Config,
     managed_revision: Option<ManagedConfigRevision>,
 }
 
@@ -1776,6 +1936,7 @@ impl DiskConfigHistory {
     }
 }
 
+#[derive(Clone, Debug)]
 pub enum ConfigWatchDirs {
     /// Without an explicit directory, discover conventional layers on each reload.
     Session {
@@ -1786,7 +1947,141 @@ pub enum ConfigWatchDirs {
     Named(yinz_runtime::session_checkpoint::NamedConfig),
 }
 
+#[derive(PartialEq, Eq)]
+struct MainConfig {
+    text: String,
+    modified: Option<std::time::SystemTime>,
+}
+
+// PollWatcher's content comparison opens paths separately from its file-type check.
+// Keep observation and parsing of the main file tied to one checked descriptor.
+fn read_main(path: &Path) -> io::Result<MainConfig> {
+    let file = open_config_input(path)?;
+    let modified = require_regular_file(&file)?.modified().ok();
+    let text = io::read_to_string(file)?;
+    Ok(MainConfig { text, modified })
+}
+
+enum ReloadError {
+    Config(ConfigError),
+    SelectedLayout(ConfigError),
+}
+
+impl ReloadError {
+    fn retries_dependency(&self) -> bool {
+        matches!(
+            self,
+            Self::Config(ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..))
+                | Self::SelectedLayout(
+                    ConfigError::IoPath(..)
+                        | ConfigError::KdlError(..)
+                        | ConfigError::KdlDeserializationError(..)
+                )
+        )
+    }
+
+    fn diagnostic(&self, main_path: &Path) -> String {
+        let error = match self {
+            Self::Config(error) | Self::SelectedLayout(error) => error,
+        };
+        if matches!(error, ConfigError::IoPath(..)) {
+            format!(
+                    "Failed to reload config: {}. Restore a readable regular file at the reported path.",
+                    error.diagnostic_message()
+                )
+        } else {
+            format!(
+                "Failed to reload config from {}",
+                error.diagnostic_message_for_file(main_path)
+            )
+        }
+    }
+}
+
+fn load_config_and_theme_dir(
+    config_file_path: &Path,
+    dirs: &ConfigWatchDirs,
+    main_text: &str,
+) -> Result<(DiskConfigObservation, Option<PathBuf>), ReloadError> {
+    let mode = ConfigRead::Checked;
+    let mut managed_revision = None;
+    let config_dir = dirs.layers();
+    let repository_dir = dirs.repository_dir(config_dir.as_deref());
+    let (config, layout_base) = Config::read_selected_layers(
+        Some(config_file_path),
+        config_dir.as_deref(),
+        dirs.site_dir(),
+        mode,
+        |_| Ok(main_text.to_owned()),
+        Some(&mut managed_revision),
+    )
+    .map_err(ReloadError::Config)?;
+    let config = config
+        .resolve_repositories_in(Some(config_file_path), repository_dir)
+        .map_err(ReloadError::Config)?;
+    let host_axes = [
+        config.terminal.initial_columns,
+        config.terminal.initial_rows,
+    ];
+    let layout_repository_dir = if dirs.site_dir().is_some() {
+        layout_base
+    } else {
+        repository_dir
+    };
+    let mut config = merge_default_layout(config, layout_base.map(Path::to_path_buf), mode)
+        .map_err(ReloadError::SelectedLayout)?
+        .resolve_repositories_in(Some(config_file_path), layout_repository_dir)
+        .map_err(ReloadError::Config)?;
+    let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
+        .map_err(ReloadError::Config)?;
+    let theme_dir = config_options
+        .theme_dir
+        .or_else(|| home::get_theme_dir(config_dir).filter(|dir| dir.exists()));
+    Ok((
+        DiskConfigObservation {
+            host_axes,
+            resolved: config,
+            managed_revision,
+        },
+        theme_dir,
+    ))
+}
+
 impl ConfigWatchDirs {
+    /// An explicit main must be readable. An absent implicit main still allows drop-ins.
+    pub fn observe(&self, main: Option<&Path>) -> Result<DiskConfigObservation, ConfigError> {
+        let fallback = self.layers().map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME));
+        let path = main.or(fallback.as_deref()).ok_or_else(|| {
+            ConfigError::IoPath(
+                io::Error::new(io::ErrorKind::NotFound, "no configuration directory"),
+                DEFAULT_CONFIG_FILE_NAME.into(),
+            )
+        })?;
+        let text = match read_main(path) {
+            Ok(file) => file.text,
+            Err(e) if main.is_none() && e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(ConfigError::IoPath(e, path.into())),
+        };
+        load_config_and_theme_dir(path, self, &text)
+            .map(|(view, _)| view)
+            .map_err(|e| match e {
+                ReloadError::Config(e) | ReloadError::SelectedLayout(e) => e,
+            })
+    }
+
+    pub async fn watch_seeded<F, Fut>(
+        self,
+        path: PathBuf,
+        previous: Option<DiskConfigObservation>,
+        callback: F,
+    ) where
+        F: Fn(DiskConfigChange) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        watch_config_file_changes_inner(path, self, Some(previous), callback, || {}, || {}, |_| {})
+            .await;
+    }
+
     fn layers(&self) -> Option<PathBuf> {
         match self {
             Self::Session { config_dir, search } => {
@@ -1826,6 +2121,7 @@ impl ConfigWatchDirs {
         watch_config_file_changes_inner(
             config_file_path,
             self,
+            None,
             on_config_change,
             || {},
             || {},
@@ -1858,6 +2154,7 @@ pub async fn watch_config_file_changes<F, Fut>(
 async fn watch_config_file_changes_inner<F, Fut>(
     config_file_path: PathBuf,
     dirs: ConfigWatchDirs,
+    seed: Option<Option<DiskConfigObservation>>,
     on_config_change: F,
     on_ready: impl FnOnce() + Send,
     on_main_lost: impl Fn() + Send,
@@ -1867,112 +2164,12 @@ async fn watch_config_file_changes_inner<F, Fut>(
     Fut: std::future::Future<Output = ()> + Send,
 {
     use notify::{self, Config as WatcherConfig, Event, PollWatcher, RecursiveMode, Watcher};
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
     use tokio::sync::mpsc;
     use tokio::time::Instant;
     use yinz_runtime::errors::prelude::*;
 
     const SETTLE: Duration = Duration::from_millis(100);
-
-    #[derive(PartialEq, Eq)]
-    struct MainConfig {
-        text: String,
-        modified: Option<SystemTime>,
-    }
-
-    // PollWatcher's content comparison opens paths separately from its file-type check.
-    // Keep observation and parsing of the main file tied to one checked descriptor.
-    fn read_main(path: &Path) -> io::Result<MainConfig> {
-        let file = open_config_input(path)?;
-        let modified = require_regular_file(&file)?.modified().ok();
-        let text = io::read_to_string(file)?;
-        Ok(MainConfig { text, modified })
-    }
-
-    enum ReloadError {
-        Config(ConfigError),
-        SelectedLayout(ConfigError),
-    }
-
-    impl ReloadError {
-        fn retries_dependency(&self) -> bool {
-            matches!(
-                self,
-                Self::Config(ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..))
-                    | Self::SelectedLayout(
-                        ConfigError::IoPath(..)
-                            | ConfigError::KdlError(..)
-                            | ConfigError::KdlDeserializationError(..)
-                    )
-            )
-        }
-
-        fn diagnostic(&self, main_path: &Path) -> String {
-            let error = match self {
-                Self::Config(error) | Self::SelectedLayout(error) => error,
-            };
-            if matches!(error, ConfigError::IoPath(..)) {
-                format!(
-                    "Failed to reload config: {}. Restore a readable regular file at the reported path.",
-                    error.diagnostic_message()
-                )
-            } else {
-                format!(
-                    "Failed to reload config from {}",
-                    error.diagnostic_message_for_file(main_path)
-                )
-            }
-        }
-    }
-
-    fn load_config_and_theme_dir(
-        config_file_path: &Path,
-        dirs: &ConfigWatchDirs,
-        main_text: &str,
-    ) -> Result<(DiskConfigObservation, Option<PathBuf>), ReloadError> {
-        let mode = ConfigRead::Checked;
-        let mut managed_revision = None;
-        let config_dir = dirs.layers();
-        let repository_dir = dirs.repository_dir(config_dir.as_deref());
-        let (config, layout_base) = Config::read_selected_layers(
-            Some(config_file_path),
-            config_dir.as_deref(),
-            dirs.site_dir(),
-            mode,
-            |_| Ok(main_text.to_owned()),
-            Some(&mut managed_revision),
-        )
-        .map_err(ReloadError::Config)?;
-        let config = config
-            .resolve_repositories_in(Some(config_file_path), repository_dir)
-            .map_err(ReloadError::Config)?;
-        let host_axes = [
-            config.terminal.initial_columns,
-            config.terminal.initial_rows,
-        ];
-        let layout_repository_dir = if dirs.site_dir().is_some() {
-            layout_base
-        } else {
-            repository_dir
-        };
-        let mut config = merge_default_layout(config, layout_base.map(Path::to_path_buf), mode)
-            .map_err(ReloadError::SelectedLayout)?
-            .resolve_repositories_in(Some(config_file_path), layout_repository_dir)
-            .map_err(ReloadError::Config)?;
-        let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
-            .map_err(ReloadError::Config)?;
-        let theme_dir = config_options
-            .theme_dir
-            .or_else(|| home::get_theme_dir(config_dir).filter(|dir| dir.exists()));
-        Ok((
-            DiskConfigObservation {
-                host_axes,
-                resolved: config,
-                managed_revision,
-            },
-            theme_dir,
-        ))
-    }
 
     fn register_overlays(
         watcher: &mut PollWatcher,
@@ -2001,7 +2198,11 @@ async fn watch_config_file_changes_inner<F, Fut>(
         log::error!("Failed to reload config from {}: {error}", path.display());
     }
 
-    let mut disk_history = DiskConfigHistory::default();
+    let mut seeded = seed.is_some();
+    let mut disk_history = DiskConfigHistory {
+        previous: seed.flatten(),
+        ..Default::default()
+    };
     let mut managed_event = false;
     let mut on_ready = Some(on_ready);
     let mut last_main = None;
@@ -2048,7 +2249,11 @@ async fn watch_config_file_changes_inner<F, Fut>(
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
             match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
                 Ok((observation, theme_dir)) => {
-                    if disk_history.previous.is_none() {
+                    if seeded || disk_history.previous.is_some() {
+                        recover_on_registration |=
+                            disk_history.previous.as_ref() != Some(&observation);
+                        seeded = false;
+                    } else {
                         disk_history.previous = Some(observation);
                     }
                     theme_dir

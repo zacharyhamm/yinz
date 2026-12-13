@@ -14,6 +14,7 @@ mod event;
 mod host_bridge;
 mod plugin_process;
 mod runner;
+mod runner_registry;
 mod steel;
 #[doc(hidden)]
 pub use steel::dispatch_steel_worker;
@@ -131,6 +132,8 @@ pub fn plugin_thread_main(
     session_env_vars: std::collections::BTreeMap<String, String>,
     default_shell: Option<TerminalAction>,
     mut plugin_aliases: PluginAliases,
+    runners: yinz_config::config::PluginRunners,
+    server_environment: fn() -> std::env::VarsOs,
     default_mode: InputMode,
     default_keybinds: Keybinds,
     background_plugins: BTreeSet<RunPluginOrAlias>,
@@ -184,6 +187,7 @@ pub fn plugin_thread_main(
         server_session.clone(),
     )?;
     assign_worker(&mut plugin_bridge, worker_generation);
+    plugin_bridge.registry = Arc::new(runner_registry::RunnerRegistry(runners, server_environment));
     plugin_bridge.site_plugin_dir = site_plugin_dir;
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.
@@ -1317,6 +1321,8 @@ pub fn plugin_thread_main(
                 client_id,
                 reply,
             } => {
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                plugin_tests::runner_probe::inspect(&plugin_bridge, &hooks, notification_policy);
                 let result = plugin_bridge
                     .plugin_request(request, client_id)
                     .map_err(|error| format!("{error:#}"));
@@ -1680,6 +1686,23 @@ pub fn plugin_thread_main(
                 let outcomes = plugin_bridge.release_plugin_instance_pipes(plugin_id, instance_id);
                 plugin_bridge.send_pipe_outcomes(outcomes);
             },
+            PluginInstruction::ReplacePluginRunners(table) => {
+                plugin_bridge.registry =
+                    Arc::new(runner_registry::RunnerRegistry(table, server_environment));
+            },
+            PluginInstruction::ConfigWritten(client) => {
+                if client == ClientId::NONE || bus.senders.session.owns_attachment(client) {
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                    plugin_tests::runner_probe::WRITES
+                        .set(plugin_tests::runner_probe::WRITES.get() + 1);
+                    plugin_bridge
+                        .update_plugins(
+                            vec![(None, None, Event::ConfigWasWrittenToDisk)],
+                            shutdown_send.clone(),
+                        )
+                        .non_fatal();
+                }
+            },
             PluginInstruction::Reconfigure {
                 plugin_aliases: new_aliases,
                 client_id,
@@ -1736,6 +1759,9 @@ pub fn plugin_thread_main(
                     .non_fatal();
                 // reconfigure resends InitialKeybinds; the screen also sends ModeUpdate.
                 if was_written_to_disk {
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                    plugin_tests::runner_probe::WRITES
+                        .set(plugin_tests::runner_probe::WRITES.get() + 1);
                     let updates = vec![(None, None, Event::ConfigWasWrittenToDisk)];
                     plugin_bridge
                         .update_plugins(updates, shutdown_send.clone())

@@ -764,3 +764,356 @@ pub fn a_shared_context_menu_hook_is_loaded_on_the_first_request() {
          got: {plugin_ids_loaded:?}"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod registry {
+    use super::*;
+    use crate::{
+        plugin_bridge::LoadingContext,
+        plugin_process::{
+            peer::registry::{selected, table},
+            PluginProcess, Recipe,
+        },
+        PluginId,
+    };
+    use yinz_config::config::{Config, PluginRunners};
+    use yinz_types::{
+        input::hooks::Hooks,
+        internal_ids::{AttachmentGeneration, NotificationId},
+        notifications::{NotificationData, NotificationDelivery, NotificationSource},
+    };
+    const FIRST: ClientId = ClientId::for_attachment(1, AttachmentGeneration([1; 16]));
+    const SECOND: ClientId = ClientId::for_attachment(2, AttachmentGeneration([2; 16]));
+
+    struct Consumer {
+        senders: ThreadSenders,
+        probes: crossbeam::channel::Sender<runner_probe::Observe>,
+    }
+    struct Snapshot {
+        context: LoadingContext,
+        aliases: PluginAliases,
+        hooks: Hooks,
+        writes: usize,
+        policy: Option<(PluginId, yinz_bus::plugins::PluginInstanceId, u64)>,
+    }
+    impl Consumer {
+        fn start(hooks: Hooks, initial: PluginRunners) -> (Self, Owned<ServerInstruction>) {
+            let (tx, rx) = crossbeam::channel::bounded(1);
+            let (probes, receiver) = crossbeam::channel::unbounded();
+            runner_probe::SETUP.set(Some(runner_probe::Probe {
+                initial,
+                receiver,
+                senders: tx,
+                first: FIRST,
+            }));
+            let services = owned_services(None, None, None, hooks, None, None, None, None);
+            let senders = rx.recv_timeout(default_timeout()).unwrap();
+            (Self { senders, probes }, services)
+        }
+        fn attach(&self, client: ClientId) {
+            self.senders.session.register_attachment(client);
+            self.senders
+                .send_to_plugin(PluginInstruction::AddClient(client))
+                .unwrap();
+        }
+        fn snapshot(&self, pause: Option<crossbeam::channel::Receiver<()>>) -> Snapshot {
+            let (tx, rx) = crossbeam::channel::bounded(1);
+            self.probes
+                .send(Box::new(move |bridge, hooks, policy, writes| {
+                    let context = LoadingContext::new(
+                        bridge,
+                        None,
+                        crate::test_env::test_env().plugin_config,
+                        PluginId::new(9000),
+                        ClientId::NONE,
+                        None,
+                        Size::default(),
+                    )
+                    .unwrap();
+                    let policy = policy.and_then(|id| {
+                        let running = bridge
+                            .plugin_map
+                            .lock()
+                            .unwrap()
+                            .get_running_plugin(id, None)?;
+                        let (instance, generation) = {
+                            let p = running.lock().unwrap();
+                            (p.instance_id, p.generation()?)
+                        };
+                        assert!(bridge
+                            .plugin_map
+                            .lock()
+                            .unwrap()
+                            .contains_generation(id, generation));
+                        Some((id, instance, generation))
+                    });
+                    let aliases = bridge.plugin_aliases.lock().unwrap().clone();
+                    tx.send(Snapshot {
+                        context,
+                        aliases,
+                        hooks: hooks.clone(),
+                        writes,
+                        policy,
+                    })
+                    .unwrap();
+                    if let Some(gate) = pause {
+                        gate.recv_timeout(default_timeout()).unwrap();
+                    }
+                }))
+                .unwrap();
+            let (reply, _) = std::sync::mpsc::channel();
+            self.senders
+                .send_to_plugin(PluginInstruction::PluginRequest {
+                    request: yinz_types::cli::PluginRequest {
+                        operation: yinz_types::cli::PluginOperation::List,
+                        target: None,
+                        configuration: None,
+                        fallback: None,
+                        candidates: vec![],
+                        caller: None,
+                    },
+                    client_id: ClientId::NONE,
+                    reply,
+                })
+                .unwrap();
+            rx.recv_timeout(default_timeout()).unwrap()
+        }
+        fn change(&self, client: ClientId, before: &Config, after: &Config) {
+            if before.plugin_runners != after.plugin_runners {
+                self.senders
+                    .replace_plugin_runners(&after.plugin_runners)
+                    .unwrap();
+            }
+            let changes = before
+                .client_settings_changed(after)
+                .then(|| (client, after.clone()))
+                .into_iter()
+                .collect();
+            self.senders.reconfigure_threads(changes, None, None, false);
+        }
+    }
+
+    fn mode(snapshot: &Snapshot, root: &std::path::Path) -> Option<std::ffi::OsString> {
+        let spec = selected(&snapshot.context.registry, root).ok()?;
+        let Recipe::Command { args, .. } = spec.recipe else {
+            panic!()
+        };
+        Some(args[0].clone())
+    }
+
+    #[test]
+    #[serial(plugin_tests)]
+    fn plugin_runners_reload_after_detach() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let peer = PathBuf::from(std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap());
+        let a = table(&peer, "registry-A", None);
+        let b = table(&peer, "registry-B", None);
+        let (consumer, (_sender, server, screen, teardown)) =
+            Consumer::start(Hooks::default(), a.0);
+        teardown.server_log(server);
+        let _screen = teardown.screen_log(screen);
+        consumer.attach(FIRST);
+        let queued = consumer.snapshot(None);
+        let _direct = rv::direct();
+        let launch = |snapshot: &Snapshot| {
+            let mut env = crate::test_env::test_env();
+            env.plugin_config
+                .initial_userspace_configuration
+                .insert("shared", "true");
+            PluginProcess::start(
+                selected(&snapshot.context.registry, &root).unwrap(),
+                env,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let mut running = launch(&queued);
+        let generation = running.generation();
+        for (owner, next, expected) in [
+            (FIRST, b.0, Some("registry-B")),
+            (
+                ClientId::for_attachment(1, AttachmentGeneration([3; 16])),
+                Default::default(),
+                None,
+            ),
+        ] {
+            if owner != FIRST {
+                consumer.attach(owner);
+            }
+            let (release, gate) = crossbeam::channel::bounded(1);
+            let previous = consumer.snapshot(Some(gate));
+            assert!(consumer.senders.session.owns_attachment(owner));
+            consumer.senders.replace_plugin_runners(&next).unwrap();
+            let stale=Config::from_kdl("plugins { stale location=\"file:/stale.scm\"; }\nhooks { agent_exit \"file:/stale.scm\"; }\nkeybinds { normal { bind \"Ctrl a\" { Quit; }; }; }",None).unwrap();
+            // Isolate the attachment-guarded instruction. A disk reload also sends
+            // DetectPluginConfigChanges, a separate session-wide alias publication.
+            consumer
+                .senders
+                .send_to_plugin(PluginInstruction::Reconfigure {
+                    plugin_aliases: stale.plugins,
+                    client_id: owner,
+                    keybinds: Some(stale.keybinds),
+                    default_mode: None,
+                    default_shell: None,
+                    layout_dir: None,
+                    user_plugin_dir: None,
+                    site_plugin_dir: None,
+                    hooks: stale.hooks,
+                    context_menu: stale.context_menu,
+                    was_written_to_disk: true,
+                })
+                .unwrap();
+            consumer
+                .senders
+                .send_to_plugin(PluginInstruction::ConfigWritten(owner))
+                .unwrap();
+            consumer.senders.session.retire_attachment(owner);
+            consumer
+                .senders
+                .send_to_plugin(PluginInstruction::RemoveClient(owner))
+                .unwrap();
+            release.send(()).unwrap();
+            let now = consumer.snapshot(None);
+            assert_eq!(now.writes, previous.writes);
+            assert_eq!(now.aliases, previous.aliases);
+            assert_eq!(now.hooks, previous.hooks);
+            assert_eq!(now.context.keybinds, previous.context.keybinds);
+            assert_eq!(mode(&queued, &root).unwrap(), "registry-A");
+            assert_eq!(mode(&now, &root), expected.map(Into::into));
+            if expected.is_some() {
+                let mut replacement = launch(&now);
+                assert!(replacement.tick().unwrap());
+                replacement.dispose_with_cleanup(false);
+            }
+            assert_eq!(running.generation(), generation);
+            assert!(running.tick().unwrap());
+        }
+        consumer
+            .senders
+            .send_to_plugin(PluginInstruction::ConfigWritten(ClientId::NONE))
+            .unwrap();
+        assert_eq!(consumer.snapshot(None).writes, 1);
+        running.dispose_with_cleanup(false);
+        drop((running, queued, _direct));
+        drop(consumer);
+        teardown.finish();
+    }
+
+    #[test]
+    #[serial(plugin_tests)]
+    fn plugin_runners_policy_survives_runner_only_change() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("policy.scm");
+        std::fs::write(
+            &path,
+            r#"
+(define (load config) (yinz-command (hash "Subscribe" '("NotificationRequested"))))
+(define (update event)
+  (when (and (hash? event) (hash-contains? event "NotificationRequested"))
+    (define n (hash-ref event "NotificationRequested"))
+    (yinz-command (hash "ResolveNotification" (hash "id" (hash-ref n "id") "decision" "Pass"))))
+  #f)"#,
+        )
+        .unwrap();
+        let mut second = Config::from_kdl(
+            &format!("hooks {{ notification \"file:{}\"; }}", path.display()),
+            None,
+        )
+        .unwrap();
+        second.plugin_runners = table(&path, "registry-A", None).0;
+        let (consumer, (_sender, server, screen, teardown)) =
+            Consumer::start(second.hooks.clone(), second.plugin_runners.clone());
+        teardown.server_log(server);
+        let log = teardown.screen_log(screen);
+        consumer.attach(FIRST);
+        consumer.attach(SECOND);
+        let assignments = |events: &[ScreenInstruction]| {
+            events
+                .iter()
+                .filter_map(|i| match i {
+                    ScreenInstruction::NotificationPolicy(p, _) => Some(*p),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = log
+            .wait("initial policy", |events| {
+                assignments(events).first().copied().flatten()
+            })
+            .unwrap();
+        let first = Config::from_kdl(
+            "plugins { extra location=\"file:/extra.scm\"; }",
+            Some(second.clone()),
+        )
+        .unwrap();
+        assert!(!second.plugins.aliases.contains_key("extra"));
+        consumer.change(FIRST, &second, &first);
+        let policy = log
+            .wait("intentional policy replacement", |events| {
+                assignments(events)
+                    .last()
+                    .copied()
+                    .flatten()
+                    .filter(|id| *id != initial)
+            })
+            .unwrap();
+        let ask = |number| {
+            let id = NotificationId::new(number);
+            consumer
+                .senders
+                .send_to_plugin(PluginInstruction::Update(vec![(
+                    Some(policy),
+                    None,
+                    Event::NotificationRequested(NotificationData {
+                        id,
+                        received_at_unix_ms: Default::default(),
+                        source: NotificationSource::Toast,
+                        pane_id: None,
+                        plugin_id: None,
+                        title: "fixture".into(),
+                        body: "fresh".into(),
+                        delivery: NotificationDelivery::Toast,
+                    }),
+                )]))
+                .unwrap();
+            log.wait("policy response",|events|{
+                let instance=events.iter().find_map(|e|match e{ScreenInstruction::BindNotificationRequest{id:i,plugin_id,instance_id} if *i==id && *plugin_id==policy=>Some(*instance_id),_=>None})?;
+                events.iter().any(|e|matches!(e,ScreenInstruction::ResolveNotification{id:i,plugin_id,instance_id,..} if *i==id && *plugin_id==policy && *instance_id==instance)).then_some(instance)
+            }).unwrap()
+        };
+        let instance = ask(1);
+        let previous = consumer.snapshot(None);
+        assert_eq!(previous.aliases, first.plugins);
+        let (assigned, live, _) = previous.policy.unwrap();
+        assert_eq!((assigned, live), (policy, instance));
+        let boundary = assignments(&log.lock());
+        for (n, program) in [(2, Some("registry-B")), (3, None)] {
+            let mut after = second.clone();
+            after.plugin_runners = program.map(|p| table(&path, p, None).0).unwrap_or_default();
+            assert!(
+                consumer.senders.session.owns_attachment(FIRST)
+                    && consumer.senders.session.owns_attachment(SECOND)
+            );
+            consumer.change(SECOND, &second, &after);
+            let next = consumer.snapshot(None);
+            assert_eq!(next.policy, previous.policy);
+            assert_eq!(next.aliases, first.plugins);
+            assert_eq!(next.hooks, first.hooks);
+            assert_eq!(mode(&previous, dir.path()).unwrap(), "registry-A");
+            assert_eq!(mode(&next, dir.path()), program.map(Into::into));
+            assert_eq!(ask(n), instance);
+            assert_eq!(assignments(&log.lock()), boundary);
+            second = after;
+        }
+        let mut disabled = second.clone();
+        disabled.hooks = Hooks::default();
+        consumer.change(SECOND, &second, &disabled);
+        log.wait("policy unassigned", |events| {
+            (assignments(events).last() == Some(&None)).then_some(())
+        })
+        .unwrap();
+        drop((previous, consumer));
+        teardown.finish();
+    }
+}

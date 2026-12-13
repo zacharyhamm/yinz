@@ -59,7 +59,7 @@ impl Spec {
 pub(crate) fn spec(source: Arc<str>, path: &Path) -> RunnerSpec {
     RunnerSpec {
         path: path.to_owned(),
-        label: "steel",
+        label: "steel".into(),
         required: &[],
         reserved_pipe: Some(PluginProcess::repl_pipe),
         recipe: Recipe::Steel(Spec {

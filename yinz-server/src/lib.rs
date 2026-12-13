@@ -1945,26 +1945,8 @@ fn run_server(
                                 });
                             }
                             if cli_assets.update_target.is_some() {
-                                let text = cli_assets.update_configuration.as_ref().context(
-                                    "replacement server is missing its effective configuration",
-                                )?;
-                                // The source parsed this text against its session's layout dir;
-                                // layouts its actions name must resolve there again.
-                                let layout_dir = yinz_config::config::session_layout_dir(
-                                    cli_assets.config_dir.as_deref(),
-                                    paths.config(),
-                                );
-                                let mut config =
-                                    Config::from_kdl_in(text, None, layout_dir.as_deref())
-                                        .map_err(|error| anyhow!("{error}"))
-                                        .context("restore replacement configuration")?;
-                                yinz_config::cli_assets::restore_themes(
-                                    &mut config,
-                                    cli_assets.update_themes.as_deref(),
-                                    &cli_assets,
-                                    paths.config(),
-                                )
-                                .context("restore replacement themes")?;
+                                let config =
+                                    update::restore_configuration(&cli_assets, paths.config())?;
                                 let layout = update::replacement_layout(&cli_assets)?;
                                 return Ok((config, layout, true));
                             }
@@ -2061,28 +2043,31 @@ fn run_server(
                         )
                     })
                     .context("initialize session workers")?;
-                    if let Some(config_file_path) = cli_assets.config_file_path.clone() {
-                        startup_stage("server.watch_config", || {
-                            use yinz_config::config::ConfigWatchDirs;
-                            let dirs = match &named {
-                                Some(selection) => ConfigWatchDirs::Named(selection.config.clone()),
-                                None => ConfigWatchDirs::Session {
-                                    config_dir: cli_assets.config_dir.clone(),
-                                    search: paths.config().clone(),
-                                },
-                            };
-                            report_changes_in_config_file(config_file_path, dirs, to_server.clone())
-                        });
-                    }
+                    let dirs = match &named {
+                        Some(selection) => {
+                            yinz_config::config::ConfigWatchDirs::Named(selection.config.clone())
+                        },
+                        None => yinz_config::config::ConfigWatchDirs::Session {
+                            config_dir: cli_assets.config_dir.clone(),
+                            search: paths.config().clone(),
+                        },
+                    };
                     let session = starting_session
                         .as_mut()
                         .context("session workers were initialized")?;
                     info!("FirstClientConnected: client={client_id} session initialized after {:?}, spawning tabs", startup_started.elapsed());
                     let mut runtime_configuration = config.clone();
                     runtime_configuration.options = runtime_config_options.clone();
-                    session
-                        .session_configuration
-                        .set_saved_configuration(config.clone());
+                    let seed = session.session_configuration.initialize_config(
+                        config.clone(),
+                        dirs.clone(),
+                        cli_assets.config_file_path.as_deref(),
+                    );
+                    if let Some(path) = cli_assets.config_file_path.clone() {
+                        startup_stage("server.watch_config", || {
+                            report_changes_in_config_file(path, dirs, seed, to_server.clone())
+                        });
+                    }
                     session
                         .session_configuration
                         .set_client_runtime_configuration(client_id, runtime_configuration.clone());
@@ -3996,6 +3981,7 @@ fn init_session(
             cli_assets.config_dir.clone(),
         );
         let plugin_aliases = config.plugins.clone();
+        let runners = config.plugin_runners.clone();
         let mut background_plugins = config.background_plugins.clone();
         // Agent support is a host requirement independent of configuration ownership.
         background_plugins.insert(RunPluginOrAlias::RunPlugin(
@@ -4032,6 +4018,8 @@ fn init_session(
                 session_env_vars,
                 default_shell,
                 plugin_aliases,
+                runners,
+                std::env::vars_os,
                 default_mode,
                 default_keybinds,
                 background_plugins,

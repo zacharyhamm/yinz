@@ -353,6 +353,8 @@ pub enum PluginInstruction {
     },
     PipeCompleted(PipeCompletion),
     ReleasePluginInstancePipes(PluginId, PluginInstanceId),
+    ReplacePluginRunners(yinz_config::config::PluginRunners),
+    ConfigWritten(ClientId),
     Reconfigure {
         plugin_aliases: yinz_types::input::plugins::PluginAliases,
         client_id: ClientId,

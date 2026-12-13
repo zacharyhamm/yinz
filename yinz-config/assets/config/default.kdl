@@ -302,6 +302,18 @@ keybinds {
     }
 }
 
+// Custom public v1 commands for future loads. The source loader still selects Steel.
+// Reload replaces whole definitions by name. Running processes keep their settings.
+// steel and exec are reserved. Arguments are literal. env overlays server values.
+// plugin_runners {
+//     python "python3" "-m" "yinz_runner" {
+//         env {
+//             MODE "plain"
+//         }
+//     }
+//     tools "/opt/tools/runner" "--quiet"
+// }
+
 // Plugin aliases - can be used to change the implementation of Yinz
 // declarations are refreshed on config reload
 plugins {

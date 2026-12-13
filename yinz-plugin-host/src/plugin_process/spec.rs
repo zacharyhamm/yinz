@@ -12,7 +12,7 @@ pub(crate) type ReservedPipe = fn(
 
 pub(crate) struct RunnerSpec {
     pub path: PathBuf,
-    pub label: &'static str,
+    pub label: String,
     pub reserved_pipe: Option<ReservedPipe>,
     pub required: &'static [&'static str],
     pub recipe: Recipe,
@@ -20,14 +20,9 @@ pub(crate) struct RunnerSpec {
 
 pub(crate) enum Recipe {
     Steel(steel::Spec),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "ordinary runner selection follows the process boundary"
-        )
-    )]
     Command {
+        server_environment: fn() -> std::env::VarsOs,
+        env: BTreeMap<String, String>,
         program: PathBuf,
         args: Vec<OsString>,
         payload: Payload,
@@ -41,6 +36,8 @@ pub(super) enum Module {
 pub(super) enum Launch {
     Steel(steel::Launch),
     Command {
+        server_environment: fn() -> std::env::VarsOs,
+        env: BTreeMap<String, String>,
         program: PathBuf,
         args: Vec<OsString>,
         root: PathBuf,
@@ -66,6 +63,8 @@ impl Recipe {
                 )
             },
             Self::Command {
+                server_environment,
+                env: overlay,
                 program,
                 args,
                 payload,
@@ -79,6 +78,8 @@ impl Recipe {
                 (
                     Module::Command(payload),
                     Launch::Command {
+                        server_environment,
+                        env: overlay,
                         program,
                         args,
                         root,
@@ -92,6 +93,8 @@ impl Recipe {
 impl Launch {
     pub(super) fn start(
         self,
+        label: &str,
+        id: String,
         cancel: [Arc<AtomicBool>; 2],
         host: impl FnMut(Option<Actor>, Option<String>, Value) -> Result<Value> + Send + 'static,
         report: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
@@ -99,10 +102,25 @@ impl Launch {
         match self {
             Self::Steel(launch) => launch.start(cancel, host, report),
             Self::Command {
+                server_environment,
+                env: overlay,
                 program,
                 args,
                 root,
-            } => Client::command(&program, &args, &root, cancel, host, report),
+            } => Client::command(
+                yinz_steel::runner_client::CommandLaunch {
+                    program: &program,
+                    args: &args,
+                    root: &root,
+                    label,
+                    id,
+                    overlay,
+                    inherited: server_environment().collect(),
+                },
+                cancel,
+                host,
+                report,
+            ),
         }
     }
 }

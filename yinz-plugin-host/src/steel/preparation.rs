@@ -1,9 +1,10 @@
 //! Steel entry selection and discovery on an initialized parent.
-use super::{source_root, spec};
+use super::source_root;
 use crate::{
     plugin_loader::{describe_pane, script_start_error},
     plugin_process::{PluginProcess, RunnerSpec},
     runner::{Entry, PreparedEntry, Runner},
+    runner_registry::RunnerRegistry,
 };
 use std::{
     collections::BTreeMap,
@@ -78,14 +79,14 @@ impl Runner for Steel {
         })
     }
 
-    fn spec(&self, prepared: &PreparedEntry) -> Result<RunnerSpec> {
-        Ok(spec(
+    fn spec(&self, prepared: &PreparedEntry, registry: &RunnerRegistry) -> Result<RunnerSpec> {
+        registry.steel(
             prepared
                 .source
                 .clone()
                 .context("missing Steel entry source")?,
             &prepared.path,
-        ))
+        )
     }
 
     fn pane_declared(

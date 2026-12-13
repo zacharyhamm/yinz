@@ -837,6 +837,32 @@ pub(crate) fn active_status(
     ))
 }
 
+/// Restore the source session's effective configuration, including runtime runner overrides.
+pub(crate) fn restore_configuration(
+    cli_assets: &CliAssets,
+    search: &yinz_runtime::ConfigSearch,
+) -> Result<Config> {
+    let text = cli_assets
+        .update_configuration
+        .as_ref()
+        .context("replacement server is missing its effective configuration")?;
+    // The source parsed this text against its session's layout dir;
+    // layouts its actions name must resolve there again.
+    let layout_dir =
+        yinz_config::config::session_layout_dir(cli_assets.config_dir.as_deref(), search);
+    let mut config = Config::from_kdl_in(text, None, layout_dir.as_deref())
+        .map_err(|error| anyhow!("{error}"))
+        .context("restore replacement configuration")?;
+    yinz_config::cli_assets::restore_themes(
+        &mut config,
+        cli_assets.update_themes.as_deref(),
+        cli_assets,
+        search,
+    )
+    .context("restore replacement themes")?;
+    Ok(config)
+}
+
 /// Restore templates from the source generation, independent of files that may have changed.
 pub(crate) fn replacement_layout(
     assets: &yinz_types::input::cli_assets::CliAssets,

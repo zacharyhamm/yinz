@@ -117,7 +117,11 @@ impl WorkerRuntime {
             self.send_frame(&frame, deadline)?;
             bytes = self.read_public(deadline)?;
             let v::RunnerMessage::Ready(ready) =
-                serde_json::from_slice(&bytes).context("decode Steel worker response")?
+                serde_json::from_slice(&bytes).context(if self.ordinary {
+                    "decode runner Ready"
+                } else {
+                    "decode Steel worker response"
+                })?
             else {
                 bail!("expected Ready")
             };
@@ -583,6 +587,7 @@ impl WorkerRuntime {
             Reporter::new(Box::new(sink)),
             true,
             native,
+            None,
             None,
             compat::Limits::REDUCED,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

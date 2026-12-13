@@ -11,7 +11,7 @@ workspace = true
 [features]
 schema = ["dep:schemars", "yinz-types/schema"]
 process-supervisor = ["dep:libc"]
-test-support = []
+test-support = ["dep:libc"]
 
 [dependencies]
 schemars = { workspace = true, optional = true }

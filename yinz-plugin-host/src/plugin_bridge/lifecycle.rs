@@ -8,6 +8,7 @@ fn make_plugin_url_path_safe(url: String) -> String {
 #[derive(Debug, Clone)]
 pub struct LoadingContext {
     pub(crate) runner: Arc<dyn crate::runner::Runner>,
+    pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     #[cfg(test)]
@@ -353,6 +354,7 @@ impl LoadingContext {
 
         Ok(LoadingContext {
             runner: plugin_bridge.runner.clone(),
+            registry: plugin_bridge.registry.clone(),
             #[cfg(test)]
             owned_steel: false,
             #[cfg(test)]
