@@ -1045,11 +1045,20 @@ impl DiskSource {
             // A successful replay also tracks intermediate changes for clients
             // with different dependencies. During recovery an omitted group is
             // still shared if the winning aliases leave its inputs unchanged.
-            let touches_tabs = overlay_inputs_changed(active, &shared);
+            let touches_tabs = overlay_identity_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
-            let tabs_changed = overlay_inputs_changed(active, &shared);
+            let tabs_changed = overlay_identity_changed(active, &shared);
+            // Only compare directories after reconciliation. A losing cwd
+            // edit must not displace the active group or its other aliases.
+            let cwd_changed = || {
+                active.overlay_tab_plugins.iter().flatten().any(|tab| {
+                    alias_cwd(active, &tab.location) != alias_cwd(&shared, &tab.location)
+                })
+            };
             let overlays = match recovery {
-                Some(explicit) if explicit || tabs_changed => OverlayDelivery::ClientTabsOnly,
+                Some(explicit) if explicit || tabs_changed || cwd_changed() => {
+                    OverlayDelivery::ClientTabsOnly
+                },
                 None if touches_tabs || tabs_changed => OverlayDelivery::Client,
                 _ => OverlayDelivery::Shared,
             };
@@ -1201,7 +1210,13 @@ impl DiskSource {
     }
 }
 
-fn overlay_inputs_changed(before: &Config, after: &Config) -> bool {
+/// RunPlugin equality tracks plugin identity. An alias also supplies the
+/// working directory for fresh launches, including resolved overlay tabs.
+fn alias_cwd<'a>(config: &'a Config, name: &str) -> Option<&'a Path> {
+    config.plugins.aliases.get(name)?.initial_cwd.as_deref()
+}
+
+fn overlay_identity_changed(before: &Config, after: &Config) -> bool {
     before.overlay_tab_plugins != after.overlay_tab_plugins
         || before.overlay_tab_plugins.iter().flatten().any(|tab| {
             before.plugins.aliases.get(&tab.location) != after.plugins.aliases.get(&tab.location)
@@ -1307,6 +1322,11 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         }};
     }
     entries!(plugins, PluginAliases, aliases);
+    for (name, winner) in &disk.plugins.aliases {
+        if alias_cwd(replayed, name) != winner.initial_cwd.as_deref() {
+            live.plugins.aliases.insert(name.clone(), winner.clone());
+        }
+    }
     entries!(env, EnvironmentVariables, inner());
     entries!(themes, Themes, inner());
     entries!(hooks, Hooks, inner());

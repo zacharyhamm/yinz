@@ -2226,7 +2226,14 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
         assert_eq!(client_id, CLIENT);
         assert!(f.screen.is_empty());
         assert!(config.plugin_aliases.aliases.contains_key("unrelated"));
-        assert_eq!(&config.plugin_aliases, aliases);
+        // Alias map equality compares plugin identity and skips initial_cwd.
+        let matches_aliases = |actual: &PluginAliases| {
+            actual == aliases
+                && aliases.aliases.iter().all(|(name, expected)| {
+                    actual.aliases[name].initial_cwd == expected.initial_cwd
+                })
+        };
+        assert!(matches_aliases(&config.plugin_aliases));
         assert!(matches!(f.messages().as_slice(), [
             PluginInstruction::ReplacePluginRunners(table),
             PluginInstruction::Reconfigure {
@@ -2237,7 +2244,7 @@ overlay_tab_plugins {{ "file:/one.scm"; "file:/two.scm"; }}"#
             },
             PluginInstruction::ReconcileBackgroundPlugins { .. },
             PluginInstruction::DetectPluginConfigChanges(detected),
-        ] if table["demo"].program == "B" && plugin_aliases == aliases && detected == aliases));
+        ] if table["demo"].program == "B" && matches_aliases(plugin_aliases) && matches_aliases(detected)));
         config
     }
 
@@ -2477,6 +2484,96 @@ plugins {{ tool location="file:/saved.scm"; }}"#
                 check();
                 f.drain();
                 let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
+        let web = "web { allow_non_loopback false; }";
+        let winner = r#"plugins { tool location="yinz:strider" { cwd "/winner"; }; }"#;
+        let tabs = r#"overlay_tab_plugins { tool; "yinz:configuration"; }"#;
+        let fragment = format!(
+            r#"{B}
+mouse_mode false
+{web}
+plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
+        );
+        for all in [false, true] {
+            // An unchanged winner keeps the active tabs. A real cwd change
+            // selects the recipient's validated tabs, even at the same URL.
+            let conflict = r#"web { address "192.0.2.1"; allow_non_loopback true; }"#;
+            for (peer_cwd, peer_web, label) in [
+                ("/winner", conflict, "Active"),
+                ("/peer", conflict, "tool"),
+                ("/winner", "", "Active"),
+            ] {
+                let peer = ClientId::new(2);
+                let f = Fixture::new(&[CLIENT, peer]);
+                let layers = f.dir.path().join("config.d");
+                std::fs::create_dir_all(&layers).unwrap();
+                std::fs::write(layers.join("zz.kdl"), winner).unwrap();
+                let seed = f.seed(&format!("{A}\nmouse_mode false\n{web}\n{winner}\n{tabs}"));
+                f.apply(CLIENT, "mouse_mode true", false, false).unwrap();
+                f.apply(
+                    peer,
+                    &format!(
+                        r#"plugins {{
+    tool location="yinz:strider" {{ cwd "{peer_cwd}"; }}
+    unrelated location="file:/other.scm"
+}}
+overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
+{peer_web}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+                let mut aliases = f.client_config(peer).plugins;
+                aliases
+                    .aliases
+                    .insert("tool".into(), seed.resolved.plugins.aliases["tool"].clone());
+                f.state.write().unwrap().remove_client(peer);
+                f.with(|s| {
+                    s.session_configuration.remove_client(peer);
+                    s.senders.session.retire_attachment(peer);
+                    let shared = &s.session_configuration.thread_config;
+                    let replay = f.dirs().replay_saved_settings(None, shared, &fragment);
+                    assert_eq!(replay.is_ok(), peer_web.is_empty());
+                });
+                f.drain();
+
+                f.apply(CLIENT, &fragment, true, all).unwrap();
+                let screen = mixed_save_screen(&f, &aliases);
+                let cwd = Some(Path::new("/winner"));
+                let first = &screen.overlay_tab_plugins[0];
+                assert_eq!(first.initial_cwd.as_deref(), cwd);
+                assert_eq!(first.label, label);
+                let check_cwd = |config: &Config| {
+                    let tabs = config.resolved_overlay_tab_plugins().unwrap();
+                    assert_eq!(tabs[0].initial_cwd.as_deref(), cwd);
+                };
+                let check = || {
+                    check_cwd(&f.client_config(CLIENT));
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        check_cwd(&state.saved_config);
+                        let retained = state.thread_config.resolved_overlay_tab_plugins().unwrap();
+                        assert_eq!(retained, screen.overlay_tab_plugins);
+                    });
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                check_cwd(&echo.config);
                 for _ in 0..2 {
                     assert_eq!(
                         handle_disk_change(&f.session, echo.clone()).unwrap(),
