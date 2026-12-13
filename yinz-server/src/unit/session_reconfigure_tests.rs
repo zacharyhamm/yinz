@@ -1956,6 +1956,117 @@ mod rebind_saves {
         }
     }
 
+    #[test]
+    fn plugin_runners_mixed_save_shadowed_mouse_preserves_shell_and_theme() {
+        let f = Fixture::new(&[CLIENT]);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(overlay.join("zz.kdl"), "mouse_mode false").unwrap();
+        let seed = f.seed(&format!("default_shell \"/bin/sh\"\n{A}"));
+        f.apply(
+            CLIENT,
+            "default_shell \"/bin/bash\"\ntheme \"dracula\"",
+            false,
+            true,
+        )
+        .unwrap();
+        let theme = f.with(|s| s.session_configuration.application_theme_configuration());
+        assert_ne!(theme, ApplicationThemeConfig::from_config(&seed.resolved));
+        f.drain();
+
+        let check_live = |program: &str| {
+            let live = f.client_config(CLIENT);
+            assert_eq!(live.plugin_runners["demo"].program, program);
+            assert_eq!(live.options.mouse_mode, Some(false));
+            assert_eq!(
+                live.options.default_shell.as_deref(),
+                Some(Path::new("/bin/bash"))
+            );
+            assert_eq!(live.options.theme.as_deref(), Some("dracula"));
+            f.with(|s| {
+                assert!(
+                    matches!(&s.default_shell, Some(TerminalAction::RunCommand(cmd))
+                    if cmd.command == Path::new("/bin/bash"))
+                );
+                assert_eq!(
+                    s.session_configuration.application_theme_configuration(),
+                    theme
+                );
+            });
+            assert!(!f.screen.try_iter().any(|(instruction, _)| matches!(
+                instruction,
+                ScreenInstruction::SetApplicationThemeConfig(_)
+            )));
+        };
+        f.apply(CLIENT, &format!("{B}\nmouse_mode true"), true, true)
+            .unwrap();
+        check_live("B");
+        // Coalesce a second save before the watcher settles the first one.
+        f.apply(CLIENT, r#"plugin_runners { demo "C"; }"#, true, true)
+            .unwrap();
+        check_live("C");
+        f.drain();
+        let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "C");
+        assert!(echo.requires_live_reload);
+        assert_eq!(echo.config.options.mouse_mode, Some(false));
+        assert_eq!(
+            echo.config.options.default_shell.as_deref(),
+            Some(Path::new("/bin/sh"))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            check_live("C");
+            f.silent();
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_preserves_client_and_session_values_separately() {
+        let f = Fixture::new(&[CLIENT]);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(overlay.join("zz.kdl"), r#"env { MODE "disk"; }"#).unwrap();
+        f.seed(A);
+        f.apply(CLIENT, r#"theme "dracula""#, false, true).unwrap();
+        let theme = f.with(|s| s.session_configuration.application_theme_configuration());
+        f.apply(
+            CLIENT,
+            "theme \"dayfox\"\nenv { EXTRA \"local\"; }",
+            false,
+            false,
+        )
+        .unwrap();
+        f.drain();
+
+        f.apply(
+            CLIENT,
+            &format!("{B}\nenv {{ MODE \"requested\"; }}"),
+            true,
+            false,
+        )
+        .unwrap();
+        let live = f.client_config(CLIENT);
+        assert_eq!(live.plugin_runners["demo"].program, "B");
+        assert_eq!(live.env.inner()["MODE"], "disk");
+        assert_eq!(live.env.inner()["EXTRA"], "local");
+        assert_eq!(live.options.theme.as_deref(), Some("dayfox"));
+        f.with(|s| {
+            let state = &s.session_configuration;
+            assert_eq!(state.application_theme_configuration(), theme);
+            let source = state.application_theme_source();
+            assert_eq!(source.options.theme.as_deref(), Some("dracula"));
+            assert_eq!(source.env.inner()["MODE"], "disk");
+            assert!(!source.env.inner().contains_key("EXTRA"));
+        });
+        assert!(!f.screen.try_iter().any(|(instruction, _)| matches!(
+            instruction,
+            ScreenInstruction::SetApplicationThemeConfig(_)
+        )));
+    }
+
     enum MixedSaveSetup {
         Initial,
         ClientOverride,

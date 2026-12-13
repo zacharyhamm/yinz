@@ -896,35 +896,175 @@ impl DiskSource {
         (started, config)
     }
 
-    // Replaying the fragment on disk excludes unrelated client overrides from
-    // the comparison. If replay fails we can still use the resolved settings.
-    fn settings_match(&self, fragment: &str, candidate: &Config, resolved: &Config) -> bool {
-        SessionConfiguration::same_disk_settings(candidate, resolved)
-            || self
-                .dirs
-                .apply_saved_fragment(self.main.as_deref(), resolved, fragment)
-                .map_err(|e| anyhow!("{}", e.diagnostic_message()))
-                .context("checking mixed save against resolved settings")
-                .to_log()
-                .is_ok_and(|applied| SessionConfiguration::same_disk_settings(&applied, resolved))
+    fn replay(&self, fragment: &str, resolved: &Config) -> Option<Config> {
+        self.dirs
+            .apply_saved_fragment(self.main.as_deref(), resolved, fragment)
+            .map_err(|e| anyhow!("{}", e.diagnostic_message()))
+            .context("checking mixed save against resolved settings")
+            .to_log()
+            .ok()
     }
 
-    fn mixed_scope(&self, fragment: &str, candidate: &Config, resolved: &Config) -> SaveScope {
-        if !self.settings_match(fragment, candidate, resolved) {
-            return SaveScope::Mixed { shadowed: true };
+    fn mixed_scope(&self, fragment: &str, save: &mut PendingSave, resolved: &Config) -> SaveScope {
+        let Some(old) = &self.previous else {
+            return SaveScope::Settings;
+        };
+        // As in runner_projection, a second save can repeat the table while
+        // its echo is still pending.
+        if !self.runner_echo && old.plugin_runners == resolved.plugin_runners {
+            return SaveScope::Settings;
         }
-        // An in-place rewrite may temporarily omit unrelated settings. Compare
-        // the fragment with the last accounted view too, since the candidate
-        // can include unrelated client overrides. As in runner_projection, a
-        // second save can repeat the table while its echo is still pending.
-        if let Some(old) = &self.previous
-            && (self.runner_echo || old.plugin_runners != resolved.plugin_runners)
-            && !SessionConfiguration::same_disk_settings(old, resolved)
-            && self.settings_match(fragment, candidate, old)
-        {
+        let same = SessionConfiguration::same_disk_settings;
+        if same(old, resolved) {
+            // Only runners changed on disk. Replaying on the resolved view
+            // isolates settings shadowed by a later layer from live overrides.
+            if same(&save.candidate, resolved) {
+                return SaveScope::Mixed;
+            }
+            let Some(replayed) = self.replay(fragment, resolved) else {
+                // Keep the existing resolved fallback if a dependency vanished
+                // after validation and we cannot compare the fragment.
+                save.source = resolved.clone();
+                save.candidate = Config {
+                    plugin_runners: std::mem::take(&mut save.candidate.plugin_runners),
+                    ..resolved.clone()
+                };
+                return SaveScope::Mixed;
+            };
+            if !same(&replayed, resolved) {
+                for live in [&mut save.candidate, &mut save.source] {
+                    reconcile_shadowed_settings(live, &replayed, resolved);
+                }
+            }
+            return SaveScope::Mixed;
+        }
+        // An in-place rewrite may temporarily omit unrelated settings. Check
+        // the fragment against both observations before retaining the prior one.
+        let matches = |view| {
+            same(&save.candidate, view)
+                || self
+                    .replay(fragment, view)
+                    .is_some_and(|applied| same(&applied, view))
+        };
+        if matches(resolved) && matches(old) {
             return SaveScope::MixedWithPriorSettings;
         }
-        SaveScope::Mixed { shadowed: false }
+        SaveScope::Settings
+    }
+}
+
+/// Undo just the changes made by replaying a mixed fragment over its disk
+/// winners. Both the writer and the application theme have their own base.
+/// Runner names are reconciled separately, including pending runtime edits.
+fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Config) {
+    use yinz_config::theme::Themes;
+    use yinz_types::{envs::EnvironmentVariables, input::hooks::Hooks, input::web::WebConfig};
+
+    // Use typed fields so paths, explicit resets and settings without a KDL
+    // spelling survive. Destructure each section exhaustively as it evolves.
+    macro_rules! fields {
+        ($section:ident: $ty:ident { $($field:ident),+ $(,)? }) => {
+            let $ty { $($field),+ } = &disk.$section;
+            $(if replayed.$section.$field != *$field {
+                live.$section.$field.clone_from($field);
+            })+
+        };
+    }
+    fields!(options: Options {
+        tab_groups, agent_theme_mapping, simplified_ui, disable_splash_screen, screensaver,
+        screensaver_idle_timeout, theme, theme_dark, theme_light, explicit_theme_hue,
+        default_mode, default_shell, default_cwd, default_layout, layout_dir, theme_dir,
+        user_plugin_dir, mouse_mode, agent_double_escape, detachable_panes, pane_frames,
+        pane_animations, background_opacity, pane_frame_style, notification_position,
+        notification_timeout, mirror_session, on_force_close, scroll_buffer_size, max_agent_width,
+        copy_command, copy_clipboard, copy_on_select, osc8_hyperlinks, scrollback_editor,
+        session_name, attach_to_session, auto_layout, session_serialization, host_id,
+        serialize_pane_viewport, scrollback_lines_to_serialize, styled_underlines,
+        serialization_interval, disable_session_metadata, support_kitty_keyboard_protocol,
+        report_modifier_keys, support_kitty_graphics_protocol, stacked_resize,
+        agent_pane_min_columns, agent_pane_min_rows, stacked_pane_list, advanced_mouse_actions,
+        mouse_scroll_resize, mouse_hover_effects, visual_bell, focus_follows_mouse,
+        mouse_click_through, context_menu_on_right_click, context_menu_override_agent_mouse,
+        osc133_command_selection, word_separators, host_notification_protocol,
+        post_command_discovery_hook, nested_session_handling,
+        dangerously_enable_paste_buffer_read, locked_escape_timeout_ms,
+    });
+    fields!(terminal: TerminalConfig {
+        font_family, font_bold, font_italic, font_bold_italic, font_size, font_weight,
+        font_ligatures, font_features, system_fonts, line_height, cell_width, baseline_offset,
+        underline_offset, underline_thickness, padding, padding_top, padding_right,
+        padding_bottom, padding_left, padding_balance, padding_color, minimum_contrast, opacity,
+        opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
+        macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
+        smooth_scrolling, scroll_animation_duration, open_links, middle_click_paste,
+        clipboard_publisher,
+    });
+    fields!(web: WebConfig {
+        enabled, address, port, allow_non_loopback, plugin, allowed_hosts, allowed_origins,
+        tailscale_users, session_days, https_port_hint,
+    });
+
+    // These sections are replaced as a unit by a layer.
+    if replayed.ui != disk.ui {
+        live.ui = disk.ui;
+    }
+    if replayed.context_menu != disk.context_menu {
+        live.context_menu.clone_from(&disk.context_menu);
+    }
+    if replayed.overlay_tab_plugins != disk.overlay_tab_plugins {
+        live.overlay_tab_plugins
+            .clone_from(&disk.overlay_tab_plugins);
+    }
+    if replayed.background_plugins_cleared != disk.background_plugins_cleared {
+        live.background_plugins_cleared = disk.background_plugins_cleared;
+    }
+    for entry in replayed
+        .background_plugins
+        .difference(&disk.background_plugins)
+    {
+        live.background_plugins.remove(entry);
+    }
+    live.background_plugins.extend(
+        disk.background_plugins
+            .difference(&replayed.background_plugins)
+            .cloned(),
+    );
+
+    // Named entries and bindings layer independently of their siblings.
+    macro_rules! entries {
+        ($section:ident, $ty:ident, $($access:tt)+) => {{
+            let applied = &replayed.$section.$($access)+;
+            let winners = &disk.$section.$($access)+;
+            if applied != winners {
+                let mut entries = live.$section.$($access)+.clone();
+                for key in applied.keys() {
+                    if !winners.contains_key(key) {
+                        entries.remove(key);
+                    }
+                }
+                for (key, winner) in winners.iter() {
+                    if applied.get(key) != Some(winner) {
+                        entries.insert(key.clone(), winner.clone());
+                    }
+                }
+                live.$section = $ty::from_data(entries);
+            }
+        }};
+    }
+    entries!(plugins, PluginAliases, aliases);
+    entries!(env, EnvironmentVariables, inner());
+    entries!(themes, Themes, inner());
+    entries!(hooks, Hooks, inner());
+    if replayed.keybinds == disk.keybinds {
+        return;
+    }
+    for change in yinz_config::editor::keybinding_changes(&replayed.keybinds, &disk.keybinds) {
+        let bindings = live.keybinds.get_input_mode_mut(&change.mode);
+        if let Some(actions) = change.actions {
+            bindings.insert(change.key, actions);
+        } else {
+            bindings.remove(&change.key);
+        }
     }
 }
 
@@ -1258,7 +1398,7 @@ fn reconfigure_target(
     else {
         return Ok(None);
     };
-    if let Some((save, disk, writer)) = result.context("failed to reconfigure")? {
+    if let Some((mut save, disk, writer)) = result.context("failed to reconfigure")? {
         // The server loop serializes saves and watcher deliveries. Keep our place in that
         // loop, but let client routers use the live session throughout the file lock wait,
         // managed validation, persistence and checked reread.
@@ -1268,7 +1408,7 @@ fn reconfigure_target(
         let scope = match &written {
             _ if only => SaveScope::Runners,
             Ok((_, Some(view))) if !definitions.is_empty() => {
-                disk.mixed_scope(&config, &save.candidate, &view.resolved)
+                disk.mixed_scope(&config, &mut save, &view.resolved)
             },
             _ => SaveScope::Settings,
         };
@@ -1776,7 +1916,7 @@ struct PendingSave {
 enum SaveScope {
     Runners,
     Settings,
-    Mixed { shadowed: bool },
+    Mixed,
     MixedWithPriorSettings,
 }
 
@@ -1790,7 +1930,7 @@ fn update_new_saved_config(
     let PendingSave {
         client,
         mut candidate,
-        mut source,
+        source,
         changed,
         fallback,
     } = save;
@@ -1844,22 +1984,7 @@ fn update_new_saved_config(
     if let Some(observation) = observed {
         state.runner_main = Some(observation.main_revision);
         let view = observation.resolved;
-        // Check before reconciliation advances the disk table. A mixed fragment
-        // can still change only runners on disk, even with a different live shell.
-        if let SaveScope::Mixed { shadowed } = scope
-            && state.runner_projection(&view)
-        {
-            // Apply any settings won by a later layer now, before suppressing
-            // the echo. A delayed full reload would discard newer live edits.
-            if shadowed {
-                source = view.clone();
-                candidate = Config {
-                    plugin_runners: candidate.plugin_runners,
-                    ..view.clone()
-                };
-            }
-            runner_echo = true;
-        }
+        runner_echo = matches!(scope, SaveScope::Mixed);
         state.reconcile_disk_runners(&view.plugin_runners, &mut candidate.plugin_runners);
         saved.clone_from(&view.plugin_runners);
         if matches!(scope, SaveScope::MixedWithPriorSettings) {
