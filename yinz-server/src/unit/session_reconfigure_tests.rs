@@ -2916,8 +2916,8 @@ configuration_edits {{
                 panic!("expected a screen reconfigure");
             };
             assert!(recipients.remove(&client_id));
-            check_aliases(&config.plugin_aliases);
             assert_eq!(config.overlay_tab_plugins, tabs);
+            check_aliases(&config.plugin_aliases);
             let Some(PluginInstruction::Reconfigure {
                 client_id: recipient,
                 plugin_aliases,
@@ -2944,6 +2944,15 @@ configuration_edits {{
 
     #[test]
     fn plugin_runners_mixed_save_shares_recovered_url_alias_across_recipients() {
+        check_shared_url_recovery(false);
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_keeps_active_tabs_when_matching_source_collides() {
+        check_shared_url_recovery(true);
+    }
+
+    fn check_shared_url_recovery(collision: bool) {
         let other = ClientId::new(2);
         let departed = ClientId::new(3);
         let name = "yinz:strider";
@@ -2969,10 +2978,28 @@ plugins {{ "yinz:strider" location="{target}" {{ view "{view}"; }}; }}"#
                 )
                 .unwrap();
             }
+            let active = if collision {
+                // Only the second recipient matches the active declarations.
+                // Its URL alias would collide with the shared unrelated target.
+                f.apply(
+                    other,
+                    r#"plugins { unrelated location="file:/other.scm"; }
+overlay_tab_plugins { "yinz:strider"; unrelated; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                r#"plugins { unrelated location="yinz:configuration"; }
+overlay_tab_plugins { "yinz:strider"; unrelated; }"#
+            } else {
+                r#"plugins { unrelated location="file:/other.scm"; }"#
+            };
             f.apply(
                 departed,
-                r#"plugins { unrelated location="file:/other.scm"; }
-configuration_edits { remove "plugins" "yinz:strider"; }"#,
+                &format!(
+                    r#"{active}
+configuration_edits {{ remove "plugins" "yinz:strider"; }}"#
+                ),
                 false,
                 false,
             )
@@ -2985,6 +3012,15 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
             });
             assert!(!expected.plugins.aliases.contains_key(name));
             assert!(expected.plugins.aliases.contains_key("unrelated"));
+            if collision {
+                let matching = f.client_config(other);
+                assert_eq!(matching.overlay_tab_plugins, expected.overlay_tab_plugins);
+                expected
+                    .plugins
+                    .aliases
+                    .insert(name.into(), matching.plugins.aliases[name].clone());
+                assert!(expected.resolved_overlay_tab_plugins().is_err());
+            }
             let mut alias = f.client_config(CLIENT).plugins.aliases[name].clone();
             alias.initial_cwd = Some(project.into());
             expected.plugins.aliases.insert(name.into(), alias);
@@ -3045,6 +3081,23 @@ configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }};
 
     #[test]
     fn plugin_runners_mixed_save_skips_stale_alias_after_failed_peer_replay() {
+        check_failed_peer_replay(None);
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_keeps_active_tabs_when_alias_source_disables_grouping() {
+        check_failed_peer_replay(Some("overlay_tab_plugins {}"));
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_keeps_active_tabs_when_alias_source_has_other_tabs() {
+        check_failed_peer_replay(Some(
+            r#"overlay_tab_plugins { "yinz:configuration"; }
+plugins { "yinz:strider" location="yinz:strider" { view "private"; }; }"#,
+        ));
+    }
+
+    fn check_failed_peer_replay(private_tabs: Option<&str>) {
         let other = ClientId::new(2);
         let departed = ClientId::new(3);
         let name = "yinz:strider";
@@ -3057,8 +3110,8 @@ configuration_edits {{
     set "plugins" "aux" "cwd" {{ cwd "/another"; }}
 }}"#
         );
-        for (all, save_only) in [(false, false), (true, false), (false, true)] {
-            let f = if save_only {
+        for (all, save_only) in [(false, true), (false, false), (true, false)] {
+            let f = if save_only && private_tabs.is_none() {
                 // The departed writer saves against the saved configuration.
                 // The only recipient is the peer whose replay fails.
                 Fixture::new(&[CLIENT, departed])
@@ -3095,6 +3148,26 @@ configuration_edits { remove "plugins" "aux"; }"#,
                 false,
             )
             .unwrap();
+            let successful = if save_only { other } else { writer };
+            let private = private_tabs.map(|tabs| {
+                // The only matching recipient already has the desired cwd but
+                // fails replay. The other recipient applies both edits.
+                f.apply(
+                    peer,
+                    r#"plugins { "yinz:strider" location="yinz:strider" { cwd "/project"; }; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                f.apply(
+                    successful,
+                    &format!("mouse_mode true\n{tabs}"),
+                    false,
+                    false,
+                )
+                .unwrap();
+                f.client_config(successful)
+            });
             f.apply(
                 departed,
                 r#"plugins { unrelated location="file:/other.scm"; }
@@ -3129,6 +3202,14 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
             expected.plugins.aliases.get_mut("aux").unwrap().initial_cwd = Some("/another".into());
             let tabs = expected.resolved_overlay_tab_plugins().unwrap();
             assert_eq!(tabs[0].initial_cwd.as_deref(), Some(project));
+            assert_eq!(tabs[0].location, name);
+            assert_eq!(
+                f.client_config(peer).overlay_tab_plugins,
+                expected.overlay_tab_plugins
+            );
+            if let Some(private) = &private {
+                assert_ne!(private.overlay_tab_plugins, expected.overlay_tab_plugins);
+            }
             f.drain();
 
             f.apply(writer, &fragment, true, all).unwrap();
@@ -3137,15 +3218,34 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
                 let live = f.client_config(peer);
                 assert_eq!(live.options.mouse_mode, Some(false));
                 assert!(!live.plugins.aliases.contains_key("aux"));
-                assert_eq!(alias_cwd(&live, name), Some(Path::new("/old")));
+                assert_eq!(live.overlay_tab_plugins, expected.overlay_tab_plugins);
+                if let Some(private) = &private {
+                    assert_eq!(alias_cwd(&live, name), Some(project));
+                    let live = f.client_config(successful);
+                    assert_eq!(live.options.mouse_mode, Some(false));
+                    assert_eq!(live.overlay_tab_plugins, private.overlay_tab_plugins);
+                    assert_eq!(live.plugins, private.plugins);
+                    assert_eq!(alias_cwd(&live, name), Some(project));
+                    assert_eq!(alias_cwd(&live, "aux"), Some(Path::new("/another")));
+                } else {
+                    assert_eq!(alias_cwd(&live, name), Some(Path::new("/old")));
+                }
                 if !save_only {
                     assert_eq!(alias_cwd(&f.client_config(writer), name), Some(project));
                 }
                 f.with(|s| {
                     let state = &s.session_configuration;
                     assert_eq!(alias_cwd(&state.saved_config, name), Some(project));
+                    assert_eq!(
+                        state.saved_config.overlay_tab_plugins,
+                        expected.overlay_tab_plugins
+                    );
                     assert_eq!(state.thread_config.plugins, expected.plugins);
                     assert_eq!(alias_cwd(&state.thread_config, name), Some(project));
+                    assert_eq!(
+                        alias_cwd(&state.thread_config, "aux"),
+                        Some(Path::new("/another"))
+                    );
                     assert_eq!(
                         state.thread_config.resolved_overlay_tab_plugins().unwrap(),
                         tabs

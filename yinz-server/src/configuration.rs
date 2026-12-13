@@ -1080,8 +1080,8 @@ impl DiskSource {
             };
             match overlays {
                 OverlayDelivery::Shared => reconcile_overlay(&mut shared, resolved),
-                // The active targets are unchanged. Keep them for recipients
-                // with the same tabs, without repairing a potentially discarded list.
+                // Recover missing dependencies on the active group before
+                // considering a recipient's validated tabs as a fallback.
                 OverlayDelivery::SharedIfSameTabs { .. } => {},
                 OverlayDelivery::Client | OverlayDelivery::ClientTabsOnly => {
                     // The recipient supplies validated tabs and their dependencies.
@@ -2346,8 +2346,9 @@ impl OverlayDelivery {
     fn recover_shared_aliases(
         &mut self,
         shared: &mut Config,
-        changes: &mut [thread_bus::ThreadConfigChange],
-        writer: impl FnOnce() -> Config,
+        changes: &[thread_bus::ThreadConfigChange],
+        writer: ClientId,
+        state: &SessionConfiguration,
     ) {
         let Self::SharedIfSameTabs {
             missing,
@@ -2356,40 +2357,78 @@ impl OverlayDelivery {
         else {
             return;
         };
-        let dependencies: Vec<_> = shared
+        let mut dependencies: Vec<_> = shared
             .overlay_tab_plugins
             .iter()
             .flatten()
-            .filter(|tab| missing.contains(&tab.location))
+            .map(|tab| &tab.location)
+            .filter(|name| missing.contains(*name))
             .collect();
         if dependencies.is_empty() {
             return;
         }
-        // Detection takes the first alias map and the screen retains the last.
-        // Compose the group once, preferring a recipient with the same tabs and
-        // all missing aliases. Client IDs break ties independently of map order.
-        // A failed replay can still receive shadowed settings, but its alias
-        // may predate the edit. Never use it to supply a missing dependency.
-        let source = changes
-            .iter_mut()
+        dependencies.retain(|name| !shared.plugins.aliases.contains_key(*name));
+
+        // Detection takes the first map and the screen retains the last. Choose
+        // once, excluding failed replays even when a layer changed other settings.
+        // A save-only or unchanged writer may be absent from the delivery batch.
+        let absent_writer = (!changes.iter().any(|change| change.client_id == writer))
+            .then(|| state.get_client_configuration(&writer));
+        let mut sources: Vec<_> = changes
+            .iter()
             .filter(|change| !failed_replays.contains(&change.client_id))
-            .min_by_key(|change| {
-                let client = &change.config;
-                let incomplete = dependencies
-                    .iter()
-                    .any(|tab| !client.plugins.aliases.contains_key(&tab.location));
-                (
-                    client.overlay_tab_plugins != shared.overlay_tab_plugins,
-                    incomplete,
-                    change.client_id,
-                )
-            });
-        if let Some(source) = source {
-            self.apply(shared, &mut source.config);
-        } else {
-            // A cwd-only edit may leave the successful writer out of the batch.
-            self.apply(shared, &mut writer());
+            .map(|change| (Some(change.client_id), &change.config))
+            .chain(absent_writer.as_ref().map(|config| (None, config)))
+            .collect();
+        // Prefer matching declarations, then break ties by recipient ID.
+        let incomplete = |source: &Config| {
+            dependencies
+                .iter()
+                .any(|name| !source.plugins.aliases.contains_key(*name))
+        };
+        sources.sort_unstable_by_key(|(id, source)| {
+            (
+                source.overlay_tab_plugins != shared.overlay_tab_plugins,
+                incomplete(source),
+                id.is_none(),
+                *id,
+            )
+        });
+
+        // The fragment omitted tabs. Even a client with grouping disabled
+        // can supply an edited alias for the active group. A literal URL may
+        // resolve without that alias, so fill the holes before validating.
+        for (_, source) in &sources {
+            if incomplete(source) {
+                continue;
+            }
+            for &name in &dependencies {
+                shared
+                    .plugins
+                    .aliases
+                    .insert(name.clone(), source.plugins.aliases[name].clone());
+            }
+            if shared.resolved_overlay_tab_plugins().is_ok() {
+                *self = Self::Shared;
+                return;
+            }
+            for &name in &dependencies {
+                shared.plugins.aliases.remove(name);
+            }
         }
+
+        // No source could supply the active group without a collision.
+        // Restore only the fallback group's dependencies on the original map.
+        let Some(&(_, fallback)) = sources.first() else {
+            return;
+        };
+        restore_overlay_aliases(shared, fallback);
+        shared
+            .overlay_tab_plugins
+            .clone_from(&fallback.overlay_tab_plugins);
+        shared
+            .overlay_tab_fallback
+            .clone_from(&fallback.overlay_tab_fallback);
         *self = Self::Shared;
     }
 
@@ -2397,25 +2436,11 @@ impl OverlayDelivery {
         match self {
             Self::Shared => return,
             Self::Client => payload.plugins = std::mem::take(&mut client.plugins),
-            Self::SharedIfSameTabs { missing, .. } => {
-                if payload.overlay_tab_plugins == client.overlay_tab_plugins {
-                    // A URL can still resolve literally after its alias disappears.
-                    // Supply only failed dependencies before validating the group.
-                    for tab in payload.overlay_tab_plugins.iter().flatten() {
-                        let name = &tab.location;
-                        if missing.contains(name)
-                            && let Some(alias) = client.plugins.aliases.get(name)
-                        {
-                            payload
-                                .plugins
-                                .aliases
-                                .entry(name.clone())
-                                .or_insert_with(|| alias.clone());
-                        }
-                    }
-                    if payload.resolved_overlay_tab_plugins().is_ok() {
-                        return;
-                    }
+            Self::SharedIfSameTabs { .. } => {
+                if payload.overlay_tab_plugins == client.overlay_tab_plugins
+                    && payload.resolved_overlay_tab_plugins().is_ok()
+                {
+                    return;
                 }
                 restore_overlay_aliases(payload, client);
             },
@@ -2578,9 +2603,7 @@ fn update_new_saved_config(
             }
             changes.push((client, state.get_client_configuration(&client)).into());
         }
-        overlays.recover_shared_aliases(&mut shared, &mut changes, || {
-            state.get_client_configuration(&client)
-        });
+        overlays.recover_shared_aliases(&mut shared, &changes, client, state);
         changes.retain_mut(|change| {
             let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases
