@@ -430,8 +430,8 @@ impl HasDropdown for Select {
         Select::option_at(self, x, y)
     }
 
-    fn highlight_option(&mut self, index: usize, keep_window: bool) -> bool {
-        self.dropdown.hover_option(index, keep_window)
+    fn list_mut(&mut self) -> &mut Dropdown {
+        &mut self.dropdown
     }
 
     fn commit_option(&mut self, index: usize) -> bool {

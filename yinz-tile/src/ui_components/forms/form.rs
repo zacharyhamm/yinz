@@ -293,6 +293,8 @@ pub struct Form {
     radio_active: bool,
     editing: bool,
     pressed: Option<PressTarget>,
+    /// Option row sampled by the hover immediately preceding a wheel event.
+    wheel_row: Option<usize>,
     last_viewport: Rect,
     first_row: usize,
     first_button: usize,
@@ -339,6 +341,7 @@ impl Form {
             radio_active: false,
             editing: false,
             pressed: None,
+            wheel_row: None,
             last_viewport: Rect::default(),
             first_row: 0,
             first_button: 0,
@@ -519,6 +522,7 @@ impl Form {
     }
 
     fn set_focus(&mut self, focus: Focus) {
+        self.wheel_row = None;
         // A dropdown left open over a field the user has moved away from keeps
         // taking up the rows below it with a list nothing is pointing at.
         if self.focus != Some(focus) {
@@ -612,6 +616,7 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: KeyWithModifier) -> FormEvent {
+        self.wheel_row = None;
         if key == KeyWithModifier::new(BareKey::Char('c')).with_ctrl_modifier() {
             return FormEvent::Cancel;
         }
@@ -878,6 +883,7 @@ impl Form {
     }
 
     /// Route a gesture against the rendered viewport, including across redraws.
+    /// Wheel events scroll the open list under the preceding hover.
     /// Keep hovered options and pressed checkboxes in place, hit the visible
     /// combo arrow, and treat caret movement as an undo boundary. Use this for
     /// the whole gesture. Steel retains the original [Self::handle_mouse] rules.
@@ -886,6 +892,7 @@ impl Form {
     }
 
     fn route_mouse(&mut self, mouse: Mouse, use_viewport: bool) -> FormEvent {
+        let wheel_row = self.wheel_row.take();
         match mouse {
             Mouse::LeftClick(line, column) => {
                 if line < 0 {
@@ -894,12 +901,6 @@ impl Form {
                 }
                 self.handle_press(column, line as usize, use_viewport)
             },
-            Mouse::Hold(line, column) => {
-                if line < 0 {
-                    return self.clear_hover();
-                }
-                self.handle_hover(column, line as usize, use_viewport)
-            },
             Mouse::Release(line, column) => {
                 if line < 0 {
                     self.pressed = None;
@@ -907,15 +908,31 @@ impl Form {
                 }
                 self.handle_release(column, line as usize)
             },
-            Mouse::Hover(line, column) => {
+            Mouse::Hover(line, column) | Mouse::Hold(line, column) => {
                 // A hover is buttonless motion, so any press that has not been
                 // released by now was released somewhere this form never heard
                 // about - off the pane, most likely.
-                self.pressed = None;
+                let buttonless = matches!(mouse, Mouse::Hover(..));
+                if buttonless {
+                    self.pressed = None;
+                }
                 if line < 0 {
                     return self.clear_hover();
                 }
-                self.handle_hover(column, line as usize, use_viewport)
+                self.handle_hover(column, line as usize, use_viewport, buttonless)
+            },
+            Mouse::ScrollUp(lines) | Mouse::ScrollDown(lines) if use_viewport => {
+                let down = matches!(mouse, Mouse::ScrollDown(_));
+                if let Some(row) = wheel_row
+                    && let Some(Focus::Field(i)) = self.focus
+                    && let Some(dropdown) = self.fields[i].dropdown_mut()
+                    && dropdown.is_open()
+                    && dropdown.list_mut().scroll(row, lines, down)
+                {
+                    FormEvent::FocusMoved
+                } else {
+                    FormEvent::Ignored
+                }
             },
             _ => FormEvent::Ignored,
         }
@@ -1143,16 +1160,26 @@ impl Form {
             .position(|field| field.dropdown().map(|d| d.is_open()).unwrap_or(false))
     }
 
-    fn handle_hover(&mut self, x: usize, y: usize, use_viewport: bool) -> FormEvent {
+    fn handle_hover(
+        &mut self,
+        x: usize,
+        y: usize,
+        use_viewport: bool,
+        buttonless: bool,
+    ) -> FormEvent {
         let mut changed = false;
         if let Some(i) = self.open_dropdown_index() {
             let dropdown = self.fields[i]
                 .dropdown_mut()
                 .expect("an open list belongs to a field that has one");
-            if let Some(option) = dropdown.option_at(x, y) {
-                // Moving the pointer down the list moves the highlight, so
-                // clicking and pressing Enter pick the same row.
-                changed |= dropdown.highlight_option(option, use_viewport);
+            if use_viewport {
+                if let Some(rect) = dropdown.overlay_rect().filter(|r| r.contains(x, y)) {
+                    let row = y - rect.y;
+                    changed |= dropdown.list_mut().hover_row(row);
+                    self.wheel_row = buttonless.then_some(row);
+                }
+            } else if let Some(option) = dropdown.option_at(x, y) {
+                changed |= dropdown.list_mut().highlight_option(option);
             }
         }
         for (_, button) in self.buttons.iter_mut() {
@@ -1290,6 +1317,9 @@ impl Form {
         // release. A changed viewport invalidates the press even if the same
         // coordinates happen to hit the checkbox again.
         let viewport_rect = Rect::new(x, y, width, rows);
+        if viewport_rect != self.last_viewport {
+            self.wheel_row = None;
+        }
         if let Some(PressTarget::Checkbox {
             field,
             pin_row: true,

@@ -42,9 +42,8 @@ pub(super) trait HasDropdown {
     fn row_contains(&self, x: usize, y: usize) -> bool;
     /// Which option a click at `(x, y)` lands on, if any are on screen.
     fn option_at(&self, x: usize, y: usize) -> Option<usize>;
-    /// Move the highlight to an option by its index in the full list. Returns
-    /// whether it moved, so a hover can skip a render.
-    fn highlight_option(&mut self, index: usize, keep_window: bool) -> bool;
+    /// Shared list state for pointer navigation without committing a value.
+    fn list_mut(&mut self) -> &mut Dropdown;
     /// Take the option a click landed on and close.
     fn commit_option(&mut self, index: usize) -> bool;
     fn overlay_rect(&self) -> Option<Rect>;
@@ -61,8 +60,7 @@ pub(super) struct Dropdown {
     max_visible_options: usize,
     /// The option rows currently on screen, as `(option index, rectangle)`.
     last_option_rects: Vec<(usize, Rect)>,
-    /// Match positions drawn last time. Pointer motion can change the
-    /// highlight without changing which options are under the pointer.
+    /// Visible match positions, including wheel movement pending a redraw.
     window: std::ops::Range<usize>,
     keep_window: bool,
 }
@@ -186,12 +184,43 @@ impl Dropdown {
             .map(|(index, _)| *index)
     }
 
-    pub(super) fn hover_option(&mut self, index: usize, keep_window: bool) -> bool {
-        self.keep_window = keep_window;
-        self.highlight_option(index)
+    /// A batch can contain several hover/wheel pairs before the next draw.
+    /// Track the row in the moving window, leaving click targets as drawn.
+    pub(super) fn hover_row(&mut self, row: usize) -> bool {
+        let Some(position) = self.window.clone().nth(row) else {
+            // A refilter invalidates the window before the next draw. Keep
+            // the existing hover behavior for a still-matching drawn option.
+            let Some(&(index, _)) = self.last_option_rects.get(row) else {
+                return false;
+            };
+            return self.highlight_option(index);
+        };
+        self.keep_window = true;
+        self.highlighted.replace(position) != Some(position)
+    }
+
+    pub(super) fn scroll(&mut self, row: usize, lines: usize, down: bool) -> bool {
+        let rows = self.window.len();
+        if row >= rows || self.last_option_rects.len() != rows {
+            return false;
+        }
+        // Never skip unseen choices, even with only one row of space.
+        let step = lines.min(rows);
+        let start = if down {
+            self.window.start + step.min(self.matches.len() - self.window.end)
+        } else {
+            self.window.start.saturating_sub(step)
+        };
+        if start == self.window.start {
+            return false;
+        }
+        self.window = start..start + rows;
+        self.hover_row(row);
+        true
     }
 
     pub(super) fn highlight_option(&mut self, index: usize) -> bool {
+        self.keep_window = false;
         match self.position_of(index) {
             Some(position) if Some(position) != self.highlighted => {
                 self.highlighted = Some(position);

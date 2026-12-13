@@ -584,21 +584,37 @@ fn sdk_ui_input_buttonless_hover_cancels_press() {
     test.verify().unwrap();
 }
 
+fn dropdown_frame(
+    test: &mut Harness<Editor>,
+    prompt: Text,
+    visible: &[&str],
+    highlighted: Option<usize>,
+    cursor: Option<(usize, usize)>,
+) {
+    let prompt = prompt.color_range(2, 0..6).selected();
+    let mut expected = serialize_text_with_coordinates(&prompt, 0, 0, Some(40), None);
+    for (i, option) in visible.iter().enumerate() {
+        let mut row = Text::new(format!("{option:<40}"));
+        if Some(i) == highlighted {
+            row = row.selected();
+        }
+        expected += &serialize_text_with_coordinates(&row, 0, i + 1, Some(40), None);
+    }
+    frame(test, actor(1), (4, 40), cursor, &expected);
+}
+
 #[test]
 fn sdk_ui_input_clipped_dropdown_keeps_hovered_row_for_click_and_enter() {
     use FormEvent::*;
     let options = ["One", "Two", "Three", "Four", "Five"];
     let draw = |test: &mut Harness<Editor>, highlighted| {
-        let prompt = Text::new("Mode: ").color_range(2, 0..6).selected();
-        let mut expected = serialize_text_with_coordinates(&prompt, 0, 0, Some(40), None);
-        for (i, option) in options[..3].iter().enumerate() {
-            let mut row = Text::new(format!("{option:<40}"));
-            if i == highlighted {
-                row = row.selected();
-            }
-            expected += &serialize_text_with_coordinates(&row, 0, i + 1, Some(40), None);
-        }
-        frame(test, actor(1), (4, 40), Some((6, 0)), &expected);
+        dropdown_frame(
+            test,
+            Text::new("Mode: "),
+            &options[..3],
+            Some(highlighted),
+            Some((6, 0)),
+        );
     };
     for click in [true, false] {
         let form = Form::new().select("mode", "Mode", Select::new(options));
@@ -617,6 +633,74 @@ fn sdk_ui_input_clipped_dropdown_keeps_hovered_row_for_click_and_enter() {
         update(&mut test, commit, FieldChanged("mode".into()));
         assert_eq!(test.plugin().form.text("mode"), "Three");
         test.verify().unwrap();
+    }
+}
+
+#[test]
+fn sdk_ui_input_wheel_browses_clipped_dropdowns_before_click_or_escape() {
+    use FormEvent::*;
+    let options = ["One", "Two", "Three", "Four", "Five"];
+    for combo in [false, true] {
+        let (form, prompt, initial, value) = if combo {
+            (
+                Form::new().combo("mode", "Mode", Combo::new(options)),
+                Text::new("Mode:  ▾").color_range(0, 6..),
+                None,
+                "",
+            )
+        } else {
+            (
+                Form::new().select("mode", "Mode", Select::new(options)),
+                Text::new("Mode: "),
+                Some(0),
+                "One",
+            )
+        };
+        for cancel in [false, true] {
+            let mut test = editor(form.clone(), (0, 0));
+            update(&mut test, key(BareKey::Enter), FocusMoved);
+            let cursor = Some((6, 0));
+            dropdown_frame(&mut test, prompt.clone(), &options[..3], initial, cursor);
+
+            // The host sends a position and a line count before each batch redraw.
+            for action in [FocusMoved, Ignored] {
+                update(&mut test, Event::Mouse(Mouse::Hover(3, 2)), action.clone());
+                update(&mut test, Event::Mouse(Mouse::ScrollDown(3)), action);
+                assert_eq!(test.plugin().form.text("mode"), value);
+                dropdown_frame(&mut test, prompt.clone(), &options[2..], Some(2), cursor);
+            }
+            if cancel {
+                update(&mut test, key(BareKey::Esc), FocusMoved);
+                assert_eq!(test.plugin().form.text("mode"), value);
+                assert_eq!(test.plugin().form.is_editing(), combo);
+                let (closed, caret) = if combo {
+                    (prompt.clone(), cursor)
+                } else {
+                    (Text::new("Mode: One ▾"), None)
+                };
+                dropdown_frame(&mut test, closed, &[], None, caret);
+            } else {
+                update(&mut test, Event::Mouse(Mouse::LeftClick(3, 2)), FocusMoved);
+                let (pressed, caret) = if combo {
+                    (Text::new("Mode:  ▾").dim_range(6..), None)
+                } else {
+                    (prompt.clone(), cursor)
+                };
+                dropdown_frame(&mut test, pressed, &options[2..], Some(2), caret);
+                update(
+                    &mut test,
+                    Event::Mouse(Mouse::Release(3, 2)),
+                    FieldChanged("mode".into()),
+                );
+                assert_eq!(test.plugin().form.text("mode"), "Five");
+                let mut closed = Text::new("Mode: Five ▾");
+                if combo {
+                    closed = closed.dim_range(6..);
+                }
+                dropdown_frame(&mut test, closed, &[], None, None);
+            }
+            assert!(test.plugin().form.overlay_rect().is_none());
+        }
     }
 }
 

@@ -1265,6 +1265,125 @@ fn viewport_mouse_pins_a_scrolled_combo_until_keyboard_navigation() {
 }
 
 #[test]
+fn dropdown_wheel_requires_a_fresh_position_on_visible_options() {
+    use FormEvent::*;
+    let mut form = Form::new().select("mode", "Mode", Select::new(["One", "Two", "Three"]));
+    let hover = Mouse::Hover(3, 5);
+    let down = Mouse::ScrollDown(3);
+    form.render_buffer_in_viewport(4, 2, 10, 2);
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    form.handle_key(key(BareKey::Enter));
+    form.render_buffer_in_viewport(4, 2, 10, 2);
+    let mut original = form.clone();
+    assert_eq!(original.handle_mouse(hover), Ignored);
+    assert_eq!(original.handle_mouse(down), Ignored);
+    assert_eq!(
+        original.select_by_id("mode").unwrap().highlighted_option(),
+        Some("One")
+    );
+
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    for miss in [
+        Mouse::Hover(-1, 5),
+        Mouse::Hover(2, 5),
+        Mouse::Hover(4, 5),
+        Mouse::Hover(3, 14),
+        Mouse::Hover(0, u16::MAX.into()),
+    ] {
+        assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+        assert_eq!(form.handle_mouse_in_viewport(miss), Ignored);
+        assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    }
+    for inert in [
+        Mouse::ScrollUp(3),
+        Mouse::ScrollDown(0),
+        Mouse::ScrollLeft(1),
+        Mouse::ScrollRight(1),
+    ] {
+        assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+        assert_eq!(form.handle_mouse_in_viewport(inert), Ignored);
+        assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    }
+    // A single visible row must still let the user reach every option.
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(down), FocusMoved);
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    form.render_buffer_in_viewport(4, 2, 10, 2);
+    assert_eq!(form.select_by_id("mode").unwrap().option_at(5, 3), Some(1));
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    form.render_buffer_in_viewport(4, 2, 10, 1);
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    assert_eq!(form.text("mode"), "One");
+    // Closing the list cancels the pending sample, even after reopening.
+    form.render_buffer_in_viewport(4, 2, 10, 2);
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    form.handle_key(key(BareKey::Esc));
+    form.handle_key(key(BareKey::Enter));
+    form.render_buffer_in_viewport(4, 2, 10, 2);
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    // When all choices fit, leave wheel handling to the plugin.
+    form.render_buffer_in_viewport(4, 2, 10, 4);
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+
+    // Refiltering before redraw invalidates the scroll window. Hover still
+    // finds Three by its original option index in the narrowed matches.
+    form.handle_key(key(BareKey::Char('t')));
+    assert_eq!(
+        form.handle_mouse_in_viewport(Mouse::Hover(5, 5)),
+        FocusMoved
+    );
+    assert_eq!(form.handle_mouse_in_viewport(down), Ignored);
+    assert_eq!(
+        form.select_by_id("mode").unwrap().highlighted_option(),
+        Some("Three")
+    );
+}
+
+#[test]
+fn dropdown_wheel_accumulates_before_redraw_and_keeps_the_combo_draft() {
+    use FormEvent::*;
+    let combo = Combo::new(["a1", "a2", "a3", "a4", "a5", "a6", "a7"]).with_text("a");
+    let mut form = Form::new().combo("mode", "Mode", combo);
+    form.handle_key(key(BareKey::Enter));
+    let draw = |form: &mut Form| {
+        form.render_buffer_in_viewport(0, 0, 40, 4);
+        let combo = form.combo_by_id("mode").unwrap();
+        [1, 2, 3].map(|row| combo.option_at(2, row))
+    };
+    assert_eq!(draw(&mut form), [Some(0), Some(1), Some(2)]);
+    let hover = Mouse::Hover(2, 2);
+    assert_eq!(form.handle_mouse_in_viewport(hover), FocusMoved);
+    assert_eq!(
+        form.handle_mouse_in_viewport(Mouse::ScrollDown(3)),
+        FocusMoved
+    );
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    assert_eq!(
+        form.handle_mouse_in_viewport(Mouse::ScrollDown(1)),
+        FocusMoved
+    );
+    assert_eq!(draw(&mut form), [Some(4), Some(5), Some(6)]);
+    assert_eq!(
+        form.combo_by_id("mode").unwrap().highlighted_suggestion(),
+        Some("a6")
+    );
+    assert_eq!(form.handle_mouse_in_viewport(hover), Ignored);
+    assert_eq!(
+        form.handle_mouse_in_viewport(Mouse::ScrollUp(3)),
+        FocusMoved
+    );
+    assert_eq!(draw(&mut form), [Some(1), Some(2), Some(3)]);
+    assert_eq!(
+        form.combo_by_id("mode").unwrap().highlighted_suggestion(),
+        Some("a3")
+    );
+    assert_eq!(form.handle_key(key(BareKey::Esc)), FocusMoved);
+    assert_eq!(form.text("mode"), "a");
+}
+
+#[test]
 fn viewport_mouse_tracks_a_wide_placeholder_and_requires_arrow_release() {
     let combo = Combo::new(["main"]).placeholder("日本");
     let mut form = Form::new().combo("base", "Base", combo);
