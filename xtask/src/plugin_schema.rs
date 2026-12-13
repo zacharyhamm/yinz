@@ -12,5 +12,5 @@ pub(super) fn run(sh: &Shell, flags: flags::PluginSchema) -> Result<()> {
     let _dir = sh.push_dir(project_root());
     command(sh, flags)?
         .run()
-        .context("generate or verify plugin protocol schema")
+        .context("generate or verify plugin protocol schema and reference tables")
 }

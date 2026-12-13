@@ -41,7 +41,7 @@ xflags::xflags! {
 
         cmd proto {}
 
-        /// Generate the public plugin protocol JSON Schema.
+        /// Generate the public plugin protocol JSON Schema and reference tables.
         cmd plugin-schema {
             /// Verify the checked-in bytes without writing.
             optional --check

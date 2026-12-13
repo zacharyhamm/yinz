@@ -199,6 +199,10 @@ pub struct HostCall {
     pub actor: Option<Option<Actor>>,
     #[serde(deserialize_with = "nullable")]
     pub permission_id: Option<String>,
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(with = "yinz_types::data::PluginCommand")
+    )]
     pub command: Json,
 }
 
@@ -209,6 +213,10 @@ pub struct HostCall {
 pub struct HostReply {
     pub exchange_id: u64,
     pub next_id: u64,
+    #[cfg_attr(
+        any(test, feature = "schema"),
+        schemars(with = "Result<crate::schema::replies::GrantedSuccess, String>")
+    )]
     pub reply: Result<Json, String>,
 }
 

@@ -35,6 +35,9 @@ use unicode_width::UnicodeWidthChar;
 
 pub use crate::internal_ids::ClientId;
 
+#[cfg(feature = "schema")]
+pub use crate::schema::CompactBytes;
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnblockCondition {
@@ -129,6 +132,7 @@ pub struct FileMetadata {
 /// One entry of an `FsList` answer: the entry's path as the plugin would name it, and its
 /// metadata - `None` when the entry exists but could not be stat'ed, which is an answer and
 /// not an error.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsEntry {
     pub path: String,
@@ -160,6 +164,7 @@ pub struct StyledText {
 #[derive(Debug, Clone, PartialEq, EnumDiscriminants, Display, Serialize, Deserialize)]
 #[strum_discriminants(derive(EnumString, EnumIter, Display, Hash, Serialize, Deserialize))]
 #[strum_discriminants(name(EventType))]
+#[cfg_attr(feature = "schema", strum_discriminants(derive(schemars::JsonSchema)))]
 #[non_exhaustive]
 pub enum Event {
     NotificationReceived(NotificationData),
@@ -454,6 +459,7 @@ pub use crate::style::HostTerminalThemeMode;
     Ord
 ))]
 #[strum_discriminants(name(PermissionType))]
+#[cfg_attr(feature = "schema", strum_discriminants(derive(schemars::JsonSchema)))]
 #[non_exhaustive]
 pub enum Permission {
     ReadApplicationState,
@@ -626,6 +632,7 @@ pub use crate::colors::PaletteColor;
 /// Higher-priority layers take visual precedence over lower ones
 /// when highlights overlap.  Built-in highlights (mouse selection,
 /// search results) always take precedence over all plugin layers.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
 )]
@@ -638,6 +645,7 @@ pub enum HighlightLayer {
 
 /// Style for a plugin-supplied regex highlight.
 /// Theme-based variants reference `style.colors.text_unselected.*`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HighlightStyle {
     None,      // no color override — use with bold/italic/underline for style-only highlights
@@ -660,6 +668,7 @@ pub enum HighlightStyle {
 }
 
 /// One pattern + style pair sent by a plugin.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegexHighlight {
     pub pattern: String, // key for upsert; also the regex source
@@ -1675,6 +1684,7 @@ pub use crate::notifications::{
 };
 
 /// A notification outcome retained by the current live session.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NotificationInfo {
     pub id: NotificationId,
@@ -1933,6 +1943,7 @@ pub enum GetPaneRunningCommandResponse {
     Err(String),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionListSnapshot {
     pub live_sessions: Vec<SessionInfo>,
@@ -1991,6 +2002,7 @@ pub type GetPanesMetadataResponse = HashMap<PaneId, PaneProcessMetadata>;
 ///
 /// A projection of the server's `RemoteGitProbe`, which lives in `yinz-server`
 /// and is not part of the plugin wire API.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PaneGitProbe {
     /// The machine this was run on, so two checkouts at the same path on
@@ -2003,7 +2015,9 @@ pub struct PaneGitProbe {
     /// Whoever files the answer keys it by this, not by where the pane is.
     pub cwd: String,
     pub exit_code: Option<i32>,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
     pub metadata: Vec<u8>,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
     pub config: Vec<u8>,
 }
 
@@ -2037,6 +2051,7 @@ pub enum WarpPaneResponse {
 ///
 /// A projection of the server's own `HostStatus` rather than that type itself,
 /// which lives in `yinz-server` and carries a host pid and a socket path a plugin has no use for.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct OrphanedPane {
     /// The id `adopt_orphaned_pane` takes, and that `yinz pty-host adopt` on
@@ -2138,6 +2153,7 @@ impl SelectedText {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PluginIds {
     pub plugin_id: crate::internal_ids::PluginId,
@@ -2268,6 +2284,7 @@ pub use crate::agent::{AgentSpawnSpec, SpawnedAgent};
 
 use crate::command::GitCheckout;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MessageToPlugin {
@@ -2283,6 +2300,7 @@ pub struct MessageToPlugin {
     pub floating_pane_coordinates: Option<FloatingPaneCoordinates>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewPluginArgs {
@@ -2383,11 +2401,13 @@ impl MessageToPlugin {
 }
 
 /// A plugin session-switch request. The requested tab position is zero-based.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConnectToSession {
     pub name: Option<SessionName>,
     pub tab_position: Option<TabPosition>,
     #[serde(default, with = "crate::pane_id::legacy_tuple")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<(u32, bool)>"))]
     pub pane_id: Option<PaneId>,
     pub layout: Option<LayoutInfo>,
     pub cwd: Option<PathBuf>,
@@ -2414,6 +2434,7 @@ impl SessionConnection {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginMessage {
@@ -2439,6 +2460,7 @@ impl PluginMessage {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HttpVerb {
     Get,
@@ -2978,12 +3000,14 @@ mod bytes_or_string {
 /// `Event::CustomMessage(message, payload)`. Without it a plugin cannot tell a click on its toast
 /// from any other route into its pane - a keybinding, another plugin's focus - and the two mean
 /// different things.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyClick {
     pub message: String,
     pub payload: String,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, EnumDiscriminants, Display, Serialize, Deserialize)]
 #[strum_discriminants(derive(EnumString, EnumIter, Display, Hash, Serialize, Deserialize))]
 #[strum_discriminants(name(CommandType))]
@@ -3005,6 +3029,7 @@ pub enum PluginCommand {
     GetCellPixelSize,
     GetClientTimezone {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema", schemars(required))]
         client_id: Option<ClientId>,
     },
     GetYinzVersion,
@@ -3053,7 +3078,7 @@ pub enum PluginCommand {
     MoveFocusOrTab(Direction),
     Detach,
     EditScrollback,
-    Write(Vec<u8>), // bytes
+    Write(#[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))] Vec<u8>), // bytes
     WriteChars(String),
     ToggleTab,
     MovePane,
@@ -3140,7 +3165,7 @@ pub enum PluginCommand {
         String, // url
         HttpVerb,
         BTreeMap<String, String>, // headers
-        Vec<u8>,                  // body
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))] Vec<u8>, // body
         BTreeMap<String, String>, // context
         Option<String>,           // stream_id: Some(_) => stream the response body back as
         // WebRequestStreamChunk events under this id
@@ -3191,6 +3216,7 @@ pub enum PluginCommand {
     FsWrite {
         path: PathBuf,
         #[serde(with = "bytes_or_string")]
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))]
         contents: Vec<u8>,
         append: bool,
         create_dirs: bool,
@@ -3264,7 +3290,10 @@ pub enum PluginCommand {
         pane_id: PaneId,
         get_full_scrollback: bool,
     },
-    WriteToPaneId(Vec<u8>, PaneId),
+    WriteToPaneId(
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::CompactBytes"))] Vec<u8>,
+        PaneId,
+    ),
     WriteCharsToPaneId(String, PaneId),
     SendSigintToPaneId(PaneId),
     SendSigkillToPaneId(PaneId),
@@ -3310,7 +3339,10 @@ pub enum PluginCommand {
     /// Advisory rather than a rename: the server shows these to fill in tabs the
     /// user has not named, and never writes them to the tab. Sent as the whole
     /// map, so a tab left out of it has no project.
-    SetTabProjects(BTreeMap<TabId, String>),
+    SetTabProjects(
+        #[cfg_attr(feature = "schema", schemars(transform = crate::schema::position_keys))]
+        BTreeMap<TabId, String>,
+    ),
     SetProjectContext(
         Vec<String>,
         Vec<(PaneId, String)>,
@@ -3325,6 +3357,7 @@ pub enum PluginCommand {
         load_in_background: bool,
         skip_plugin_cache: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema", schemars(required))]
         cwd: Option<PathBuf>,
     },
     RebindKeys {
@@ -3707,14 +3740,21 @@ pub enum PluginCommand {
     GetLocalUtcOffset {
         epoch_ms: SignedUnixMillis,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema", schemars(required))]
         client_id: Option<ClientId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema", schemars(required))]
         timezone: Option<String>,
     },
     /// A readable date and time in the host's local timezone, including its abbreviation.
     GetLocalTime {
         epoch_ms: SignedUnixMillis,
     },
+}
+
+#[cfg(feature = "schema")]
+pub fn command_types() -> impl Iterator<Item = CommandType> {
+    <CommandType as strum::IntoEnumIterator>::iter()
 }
 
 /// The outcome of declaring an entity in the data store.
@@ -3774,6 +3814,7 @@ pub enum DataUnwatchResponse {
 }
 
 // Response type for plugin API methods that open a pane in a new tab
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPaneInNewTabResponse {
     pub tab_id: Option<TabId>,
@@ -3854,6 +3895,7 @@ pub struct LayoutDiagnostic {
 }
 
 /// Project membership shared by directory resolution and pane arrangement.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedProject {
     /// Opaque arrangement key, independent of the display name.
@@ -3864,6 +3906,7 @@ pub struct ResolvedProject {
 }
 
 /// Launch provenance, independent of the pane's current visibility.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstanceInfo {

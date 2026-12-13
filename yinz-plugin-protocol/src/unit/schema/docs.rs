@@ -1,0 +1,129 @@
+use super::*;
+
+#[test]
+fn rows_follow_schema_and_reject_unknown_shapes() {
+    let mut doc = schema::document().unwrap();
+    let tables = schema::docs::tables(&doc).unwrap();
+    for (table, row) in [
+        (0, "Timer: number | null;"),
+        (0, "ProjectProvidersChanged: Wire<\"ProjectProvider\">[];"),
+        (
+            1,
+            "FsRead: { max_bytes: Integer | null; offset: Integer | null; path: string };",
+        ),
+        (
+            1,
+            "SetProjectContext: [string[], [Wire<\"PaneId\">, string][], Record<string, string>];",
+        ),
+        (1, "GetClientTimezone: { client_id?: Integer };"),
+        (1, "SetTabProjects: Record<DecimalKey, string>;"),
+        (1, "GetPluginIds: undefined;"),
+        (2, "FsRead: CompactBytes;"),
+        (2, "Write: null;"),
+        (2, "OpenFile: { Terminal: Integer } | null;"),
+        (2, "RestartAgentPane: { command: [string, ...string[]];"),
+    ] {
+        assert!(tables[table].contains(row), "{row}");
+    }
+    let path = doc["definitions"]["PluginCommand"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v["properties"].get("FsRead").is_some())
+        .unwrap();
+    for shape in [
+        json!({"type":"boolean"}),
+        json!({"$ref":"#/definitions/Missing"}),
+        json!({"mystery":42}),
+    ] {
+        doc["definitions"]["PluginCommand"]["oneOf"][path]["properties"]["FsRead"]["properties"]
+            ["offset"] = shape.clone();
+        let result = schema::docs::tables(&doc);
+        if shape["type"] == "boolean" {
+            assert!(result.unwrap()[1].contains("offset: boolean;"));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn table_drift_and_damaged_markers_are_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guide = tmp.path().join("guide.md");
+    let path = tmp.path().join("schema.json");
+    let error = |check| format!("{:#}", schema::update(&path, &guide, check).unwrap_err());
+    for check in [true, false] {
+        assert!(error(check).contains("restore"));
+        assert!(!path.exists() && !guide.exists());
+    }
+    let original = format!(
+        "before\n{}after\n",
+        GUIDE.replace(
+            "interface PipeMessage",
+            "// sentinel\ninterface PipeMessage"
+        )
+    );
+    fs::write(&guide, &original).unwrap();
+    schema::update(&path, &guide, false).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    for (region, needle) in [
+        ("EventPayloads", "Timer: number"),
+        ("EventPayloads", "\"BeforeClose\" |"),
+        ("CommandArgs", "offset: Integer | null; path:"),
+        ("CommandReplies", "FsRead: CompactBytes"),
+    ] {
+        let stale = original.replacen(needle, "obsolete", 1);
+        assert_ne!(stale, original);
+        fs::write(&guide, &stale).unwrap();
+        let diagnostic = error(true);
+        assert!(
+            diagnostic.contains(region)
+                && diagnostic.contains("guide.md")
+                && diagnostic.contains("cargo x plugin-schema"),
+            "{diagnostic}"
+        );
+        assert_eq!(fs::read_to_string(&guide).unwrap(), stale);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(&path, "old").unwrap();
+        assert!(error(true).contains("schema.json"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        for _ in 0..2 {
+            schema::update(&path, &guide, false).unwrap();
+            assert_eq!(fs::read_to_string(&guide).unwrap(), original);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            schema::update(&path, &guide, true).unwrap();
+        }
+    }
+    let marker = "// BEGIN generated CommandArgs";
+    for damaged in [
+        original.replace(marker, ""),
+        original.replace(
+            "// END generated CommandReplies",
+            "type Keep = string;\n// END generated CommandReplies",
+        ),
+        original.replace(
+            "}\n// END generated CommandArgs",
+            "// END generated CommandArgs",
+        ),
+        original.replace(marker, &format!("{marker}\n{marker}")),
+        original.replace(marker, "// END generated CommandArgs"),
+        original
+            .replace("CommandArgs", "tmp")
+            .replace("CommandReplies", "CommandArgs")
+            .replace("tmp", "CommandReplies"),
+        original.replacen("```text", "```rust", 1),
+        original.replace(
+            "interface CommandArgs {",
+            "interface CommandArgs {\ninterface CommandArgs {",
+        ),
+    ] {
+        fs::write(&guide, &damaged).unwrap();
+        fs::write(&path, "old").unwrap();
+        for check in [true, false] {
+            assert!(error(check).contains("restore"));
+            assert_eq!(fs::read_to_string(&guide).unwrap(), damaged);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        }
+    }
+}

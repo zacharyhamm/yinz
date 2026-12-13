@@ -112,6 +112,7 @@ impl FromStr for Resize {
 /// - `direction` has two meanings:
 ///     - `None` means to resize all borders equally
 ///     - Anything else means to move the named border to achieve the change in area
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Deserialize, Serialize)]
 pub struct ResizeStrategy {
     /// Whether to increase or resize total area

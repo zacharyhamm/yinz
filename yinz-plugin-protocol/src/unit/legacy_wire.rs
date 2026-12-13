@@ -212,7 +212,7 @@ fn check_action(container: usize, leaf: usize, bytes: &[u8]) {
     }
 }
 
-fn default_fixture(positional_def: bool, positional_attr: bool) -> (Value, String) {
+pub(super) fn default_fixture(positional_def: bool, positional_attr: bool) -> (Value, String) {
     let attr = if positional_attr {
         json!(["body","Blob",true,false,false,true,{"Blob":[]}])
     } else {

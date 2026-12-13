@@ -7,6 +7,8 @@ use crate::data::PaneId;
 
 pub const MAX_DISPLAY_BYTES: usize = 256 * 1024;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteScope"))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Scope {
@@ -37,6 +39,8 @@ pub struct ActionViewport {
     pub selected_id: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteAction"))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -48,16 +52,20 @@ pub struct Action {
     pub aliases: Vec<String>,
     pub handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub cells: Option<Vec<String>>,
 }
 
 /// Ordered table column. Width is a preferred terminal-cell width; omission fills
 /// remaining space. At most one column may omit width.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteColumn"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Column {
     pub header: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
     pub width: Option<usize>,
     #[serde(default = "one")]
     pub max_lines: usize,
@@ -90,6 +98,8 @@ pub fn validate_table(columns: &[Column], actions: &[Action]) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteInputOptions"))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputOptions {
@@ -104,6 +114,8 @@ pub struct InputOptions {
     pub maximum: Option<i64>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteField"))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Field {
@@ -146,15 +158,19 @@ impl Field {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteView"))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum View {
     Actions {
         title: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[cfg_attr(feature = "schema", schemars(extend("minLength" = 1)))]
         description: String,
         actions: Vec<Action>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "schema", schemars(extend("minItems" = 1)))]
         columns: Vec<Column>,
         source: Option<String>,
         #[serde(default, rename = "initialQuery")]
@@ -163,6 +179,7 @@ pub enum View {
     Form {
         title: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[cfg_attr(feature = "schema", schemars(extend("minLength" = 1)))]
         description: String,
         fields: Vec<Field>,
         #[serde(rename = "submitLabel")]
@@ -179,6 +196,8 @@ pub enum View {
     },
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteReply"))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Reply {
@@ -198,6 +217,8 @@ pub enum Reply {
     Close,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "PaletteCommand"))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Command {

@@ -53,6 +53,24 @@ fn success(out: Output) -> Value {
     );
     serde_json::from_slice(&out.stdout).expect("exactly one JSON value")
 }
+#[test]
+fn plugins_docs_protocol_matches_committed_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = command(dir.path())
+        .args(["plugins", "docs", "protocol"])
+        .output()
+        .unwrap();
+    let content = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/PLUGIN_PROTOCOL.md"),
+    )
+    .unwrap();
+    assert!(content.ends_with('\n'));
+    assert_eq!(
+        success(output),
+        json!({"section":"protocol","content":content})
+    );
+}
+
 fn failure(out: Output, expected: &str) {
     assert!(!out.status.success());
     assert!(

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const UNSUPPORTED_CLIENT: &str = "This Yinz client cannot switch sessions across machines. \
      Reattach with a current Yinz build to use the session switcher";
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "SessionDestination"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Destination {
     CurrentServer,
@@ -23,6 +25,8 @@ impl Destination {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "SessionEntry"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub destination: Destination,
@@ -33,6 +37,7 @@ pub struct Entry {
 }
 
 /// Bare success reply for `GetSessionInventory`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     pub current_machine: Destination,
@@ -44,6 +49,7 @@ pub struct Inventory {
     pub current_server_only: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchTarget {
     pub destination: Destination,
@@ -52,6 +58,7 @@ pub struct SwitchTarget {
     pub saved: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SwitchRequest {
     Prepare { id: String, target: SwitchTarget },
@@ -69,6 +76,7 @@ pub enum ClientRequest {
 
 /// A successful `SwitchSessionDestination` reply preserves this tag. Stock clients use
 /// `Pending`, `Ready` and `Complete` for switches. A forwarded `Inventory` keeps its tag.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientReply {
     Inventory(Inventory),

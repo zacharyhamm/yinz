@@ -1,9 +1,9 @@
-//! Field-local projections used by the event codec.
+//! Field-local projections used by the public protocol codecs.
 use crate::{compact_bytes, data::PaneContents};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use std::borrow::Cow;
 
-pub(crate) struct CompactBytes;
+pub struct CompactBytes;
 
 impl JsonSchema for CompactBytes {
     fn schema_name() -> Cow<'static, str> {

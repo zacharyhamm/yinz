@@ -3,6 +3,7 @@ use crate::configuration::Node;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectConfig {
     pub default_branch: Option<String>,
@@ -21,6 +22,8 @@ impl Default for ProjectConfig {
 }
 
 /// Bare success reply for `ProjectConfigRead` and `ProjectConfigWrite`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "ProjectConfigSnapshot"))]
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub root: PathBuf,

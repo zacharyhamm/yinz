@@ -107,6 +107,7 @@ pub struct MultipaneInfo {
 #[path = "unit/multipane_tests.rs"]
 mod tests;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MultipaneChild {
     Existing(PaneId),
@@ -116,6 +117,7 @@ pub enum MultipaneChild {
         configuration: std::collections::BTreeMap<String, String>,
     },
 }
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateMultipane {
     pub children: [MultipaneChild; 2],
@@ -129,6 +131,7 @@ pub struct CreateMultipane {
     #[serde(default)]
     pub min_cells: u16,
 }
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateMultipane {
     pub id: MultipaneId,
@@ -140,6 +143,7 @@ pub struct UpdateMultipane {
     #[serde(default)]
     pub background_opacity: Option<u8>,
 }
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaceMultipaneChild {
     pub id: MultipaneId,

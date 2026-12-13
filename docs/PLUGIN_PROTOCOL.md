@@ -7,16 +7,21 @@ to construct and consume them.
 ## Public v1 JSON Schema
 
 The [generated Draft 7 schema](schema/plugin-protocol-v1.schema.json) is
-authoritative for canonical public v1 message and event shapes wherever the
-illustrative SDK tables differ. Its root describes one JSON payload after
-the four-byte length prefix. Use `#/definitions/HostMessage` or
+authoritative for canonical public v1 messages, events, commands and granted
+replies. Its root describes one JSON payload after the four-byte length prefix.
+Use `#/definitions/HostMessage` or
 `#/definitions/RunnerMessage` for one direction. Both `Call` operations
 `Update` and `Event` carry the same [bare Event](schema/plugin-protocol-v1.schema.json#/definitions/Event).
-The `HostCall.command` and `HostReply.reply.Ok` payloads remain opaque until
-the command and reply schemas and generated tables land in #400.
+Validate `HostCall.command` against [PluginCommand](schema/plugin-protocol-v1.schema.json#/definitions/PluginCommand).
+For `HostReply.reply.Ok`, look up the original command name in
+[CommandReplies.properties](schema/plugin-protocol-v1.schema.json#/definitions/CommandReplies/properties)
+and validate the bare value there. The envelope has no command name and accepts
+overlapping successes. For example, a string map can look like a byte marker.
+Listing a command here grants no permission to call it.
 
 The Rust types and codec projections are the source. After changing them,
-run `cargo x plugin-schema` and commit the result. Run
+run `cargo x plugin-schema` and commit both the JSON schema and the generated
+tables in this document. Run
 `cargo x plugin-schema --check` to compare bytes without writing.
 `cargo x test -p yinz-plugin-protocol` checks freshness and validates the
 wire fixtures.
@@ -27,11 +32,15 @@ for `"start"`. A pane manifest always carries a `metadata` object, even
 `{}`. Pane tab descriptors, layouts and transferred panes omit an empty
 map. Each metadata value can be any JSON, including a marker lookalike.
 
-At typed event byte positions the writer uses `{"$yinz-bytes":"…"}`.
-Legacy byte arrays and positional plugin-data rows are reader conveniences.
-Action bytes inside events remain integer arrays. Pane render reports use
-keys such as `terminal_7` and `plugin_7`. Nonfinite timer or data-cell
-`Real` values serialize as JSON null and cannot round-trip through the reader.
+At compact command, event and reply byte positions the writer uses `{"$yinz-bytes":"…"}`.
+Readers also accept legacy byte arrays and positional plugin-data rows. Actions inside
+events, `RebindKeys` and `SetContextMenu` retain integer arrays. `RunAction`
+uses compact bytes. In `DataApply`, direct binary comparisons in `Update.filter`
+use numeric arrays. See the [wire format](PLUGIN_RUNNERS.md#wire-format) for
+the full list of byte positions. Pane render reports use keys such as
+`terminal_7` and `plugin_7`. Nonfinite event timers and host data-cell `Real`
+values serialize as JSON null and cannot round-trip through the reader.
+Command writers reject nonfinite values.
 
 Output and diagnostic ports accept plain text or `{"base64_utf8":"…"}`.
 Both encoded object forms use standard base64 with canonical padding and
@@ -48,14 +57,19 @@ The notation describes data, not executable plugin source:
   numbers, and `json-null`. `Integer` is an exact signed or unsigned integer within
   the destination field's range. `Bytes` is a bytevector in binary command replies
   and output events. Binary command arguments also accept lists of integers from
-  0 through 255; the JSON wire notation below shows them as integer arrays.
+  0 through 255. The generated tables use `CompactBytes` for the single-key
+  base64 object and `Integer[]` for numeric arrays.
+- In the generated tables, `Wire<"Name">` refers to `#/definitions/Name` in the
+  schema, including any bounds and omission rules. `DecimalKey` is a canonical
+  unsigned decimal string. `PaneKey` is a pane key such as `terminal_7`.
+  Other SDK examples may also show forms accepted only by readers.
 - `T[]` is a list. `[A, B]` is a positional list of two values. `{field: T}` is a
   string-keyed hash. `field?` is optional. `Record<string, T>` is a string-keyed hash.
 - `A | B` permits either shape. Quoted strings are literal enum values.
 - `CommandArgs` maps each command name to its payload. `undefined` means a unit
   command: pass the name as a string. Other commands use `(hash name payload)`.
-- `CommandReplies` lists synchronous success shapes. Commands outside the table
-  acknowledge with bare `json-null`. Some, including `ListClients` and
+- `CommandReplies` lists every granted success. Rows that specify only
+  `null` acknowledge with `json-null`. Some commands, including `ListClients` and
   `TestPlugin`, deliver their data later by event. Host errors raise Scheme errors.
 - `EventPayloads` maps event names to payloads. Unit events are strings; other
   events are single-key hashes, such as `(hash "Timer" 0.0)`.
@@ -99,37 +113,71 @@ type PaneId = TerminalPaneId | PluginPaneId;
 
 type PipeSource = { Cli: string } | { Plugin: number } | "Keybind";
 
+// BEGIN generated EventPayloads
 interface EventPayloads {
-  CellPixelSizeChanged: { width: Integer; height: Integer } | null;
-  ClientTimezoneChanged: { client_id: number; timezone: string | null };
-  ModeUpdate: ModeInfo; TabUpdate: TabInfo[]; PaneUpdate: PaneManifest; Key: KeyWithModifier;
-  Mouse: Mouse; Timer: number; CopyToClipboard: 'Command' | 'Primary' | 'System'; Visible: boolean; CustomMessage: [string, string];
-  FileSystemCreate: [string, FileMetadata | null][]; FileSystemRead: [string, FileMetadata | null][];
-  FileSystemUpdate: [string, FileMetadata | null][]; FileSystemDelete: [string, FileMetadata | null][];
-  PermissionRequestResult: PermissionStatus; SessionUpdate: [SessionInfo[], [string, Duration][]];
-  RunCommandResult: [number | null, number[], number[], StringMap]; WebRequestResult: [number, StringMap, number[], StringMap];
-  RunCommandOutput: {data: Bytes; stderr: boolean; context: StringMap};
-  PaneTabsUpdate: PaneTabsInfo[];
-  PaneOutput: {pane_id: number; data: Bytes; context: StringMap};
-  WebRequestStreamChunk: {stream_id: string; chunk: number[]; done: boolean; error: string | null};
-  CommandPaneOpened: [number, StringMap]; CommandPaneExited: [number, number | null, StringMap]; PaneClosed: PaneId;
-  EditPaneOpened: [number, StringMap]; EditPaneExited: [number, number | null, StringMap]; CommandPaneReRun: [number, StringMap];
-  FailedToWriteConfigToDisk: {file_path: string | null; reason: string | null}; ListClients: ClientInfo[]; HostFolderChanged: string; FailedToChangeHostFolder: string | null;
-  PastedText: string; InterceptedKeyPress: KeyWithModifier; UserAction: [Action, number, number | null, number | null];
-  PaneRenderReport: Record<`terminal_${number}` | `plugin_${number}`, PaneContents>; ActionComplete: [Action, PaneId | null, StringMap];
-  CwdChanged: [PaneId, string, number[]]; CommandChanged: [PaneId, string[], boolean, number[]]; AvailableLayoutInfo: [LayoutInfo[], LayoutWithError[]];
-  PluginConfigurationChanged: StringMap; HighlightClicked: {pane_id: PaneId; pattern: string; matched_string: string; context: StringMap};
-  NotificationReceived: NotificationData; NotificationRequested: NotificationData; NotificationResolved: NotificationResolution;
-  ContextMenuRequested: ContextMenuContext; ContextMenuItemSelected: {label: string; item_context: StringMap; context: ContextMenuContext};
-  InitialKeybinds: Keybinds; HostTerminalThemeChanged: 'Dark' | 'Light'; HintText: Record<string, {text: string; indices: Integer[][]}>;
-  ActivePaneScroll: [Integer, Integer] | null; PluginDataChanged: {watch_id: Integer; rows: DataRows; truncated: boolean};
-  AgentProvidersChanged: AgentProvider[];
-  PickResult: { request_id: string; result: { Ok: string | null } | { Err: string } };
-  Hook: {point: HookPoint; payload: HookPayload}; AgentEvent: AgentEvent;
-  ModifiersHeld: {modifiers: KeyModifier[]; is_live: boolean};
+  ActionComplete: [Wire<"Action">, Wire<"PaneId"> | null, Record<string, string>];
+  ActivePaneScroll: [Integer, Integer] | null;
+  AgentEvent: Wire<"AgentEvent">;
+  AgentProvidersChanged: Wire<"AgentProvider">[];
+  AvailableLayoutInfo: [Wire<"LayoutInfo">[], Wire<"LayoutWithError">[]];
+  CellPixelSizeChanged: Wire<"SizeInPixels"> | null;
+  ClientTimezoneChanged: { client_id: Integer; timezone: string | null };
+  CommandChanged: [Wire<"PaneId">, string[], boolean, Integer[]];
+  CommandPaneExited: [Integer, Integer | null, Record<string, string>];
+  CommandPaneOpened: [Integer, Record<string, string>];
+  CommandPaneReRun: [Integer, Record<string, string>];
+  ContextMenuItemSelected: { context: Wire<"ContextMenuContext">; item_context: Record<string, string>; label: string };
+  ContextMenuRequested: Wire<"ContextMenuContext">;
+  CopyToClipboard: "Command" | "Primary" | "System";
+  CustomMessage: [string, string];
+  CwdChanged: [Wire<"PaneId">, string, Integer[]];
+  EditPaneExited: [Integer, Integer | null, Record<string, string>];
+  EditPaneOpened: [Integer, Record<string, string>];
+  FailedToChangeHostFolder: string | null;
+  FailedToWriteConfigToDisk: { file_path: string | null; reason: string | null };
+  FileSystemCreate: ([string, Wire<"FileMetadata"> | null])[];
+  FileSystemDelete: ([string, Wire<"FileMetadata"> | null])[];
+  FileSystemRead: ([string, Wire<"FileMetadata"> | null])[];
+  FileSystemUpdate: ([string, Wire<"FileMetadata"> | null])[];
+  HighlightClicked: { context: Record<string, string>; matched_string: string; pane_id: Wire<"PaneId">; pattern: string };
+  HintText: Record<DecimalKey, Wire<"StyledText">>;
+  Hook: { payload: Wire<"HookPayload">; point: Wire<"HookPoint"> };
+  HostFolderChanged: string;
+  HostTerminalThemeChanged: "Dark" | "Light";
+  InitialKeybinds: [Wire<"InputMode">, [Wire<"KeyWithModifier">, Wire<"Action">[]][]][];
+  InterceptedKeyPress: Wire<"KeyWithModifier">;
+  Key: Wire<"KeyWithModifier">;
+  ListClients: Wire<"ClientInfo">[];
+  ModeUpdate: Wire<"ModeInfo">;
+  ModifiersHeld: { is_live: boolean; modifiers: ("Ctrl" | "Alt" | "Shift" | "Super")[] };
+  Mouse: Wire<"Mouse">;
+  NotificationReceived: Wire<"NotificationData">;
+  NotificationRequested: Wire<"NotificationData">;
+  NotificationResolved: Wire<"NotificationResolution">;
+  PaneClosed: Wire<"PaneId">;
+  PaneOutput: { context: Record<string, string>; data: CompactBytes; pane_id: Integer };
+  PaneRenderReport: Record<PaneKey, Wire<"PaneContents">>;
+  PaneTabsUpdate: Wire<"PaneTabsInfo">[];
+  PaneUpdate: Wire<"PaneManifest">;
+  PastedText: string;
+  PermissionRequestResult: "Granted" | "Denied";
+  PickResult: Wire<"PickResult">;
+  PluginConfigurationChanged: Record<string, string>;
+  PluginDataChanged: { rows: Wire<"DataRows">; truncated: boolean; watch_id: Integer };
+  ProjectProvidersChanged: Wire<"ProjectProvider">[];
+  RunCommandOutput: { context: Record<string, string>; data: CompactBytes; stderr: boolean };
+  RunCommandResult: [Integer | null, CompactBytes, CompactBytes, Record<string, string>];
+  SessionUpdate: [Wire<"SessionInfo">[], [string, Wire<"Duration">][]];
+  TabUpdate: Wire<"TabInfo">[];
+  Timer: number | null;
+  UserAction: [Wire<"Action">, Integer, Integer | null, Integer | null];
+  Visible: boolean;
+  WebRequestResult: [Integer, Record<string, string>, CompactBytes, Record<string, string>];
+  WebRequestStreamChunk: { chunk: CompactBytes; done: boolean; error: string | null; stream_id: string };
 }
 
-type UnitEvent = "SystemClipboardFailure" | "InputReceived" | "ConfigWasWrittenToDisk" | "BeforeClose";
+type UnitEvent = "BeforeClose" | "ConfigWasWrittenToDisk" | "InputReceived" | "SystemClipboardFailure";
+// END generated EventPayloads
 
 type EventType = keyof EventPayloads | UnitEvent;
 
@@ -159,171 +207,579 @@ type StringMap = Record<string, string>;
 
 type Tagged<M> = { [K in keyof M]: { [P in K]: M[K] } }[keyof M];
 
+// BEGIN generated CommandArgs
 interface CommandArgs {
+  AdoptOrphanedPane: { host_id: string; placement: Wire<"WarpPlacement"> };
+  AgentControl: { id: string; request: string };
+  AgentView: { id: string; request: string };
+  BlockCliPipeInput: string;
+  BreakPanesToNewTab: [Wire<"PaneId">[], string | null, boolean];
+  BreakPanesToTabWithId: [Wire<"PaneId">[], Integer, boolean];
+  BreakPanesToTabWithIndex: [Wire<"PaneId">[], Integer, boolean];
+  CancelPluginTest: string;
+  CancelWebRequest: string;
+  ChangeFloatingPanesCoordinates: [Wire<"PaneId">, Wire<"FloatingPaneCoordinates">][];
+  ChangeHostFolder: string;
+  ChangeOverlayCoordinates: { override_user_placement: boolean; placements: [Wire<"PaneId">, Wire<"FloatingPaneCoordinates">][] };
+  CheckPlugin: { mode: "Syntax" | "Semantic" | "Format" | "Prepare"; name: string; source: string };
+  ClearKeyPressesIntercepts: undefined;
+  ClearPaneHighlights: Wire<"PaneId">;
+  ClearScreen: undefined;
+  ClearScreenForPaneId: Wire<"PaneId">;
+  CliPipeOutput: [string, string];
+  CloseFocus: undefined;
+  CloseFocusedTab: undefined;
+  CloseMultiplePanes: Wire<"PaneId">[];
+  ClosePluginPane: Integer;
+  CloseSelf: undefined;
+  CloseTabWithId: Integer;
+  CloseTabWithIndex: Integer;
+  CloseTerminalPane: Integer;
+  CommandPalette: Wire<"PaletteCommand">;
+  CopyToClipboard: string;
+  CreateMultipane: Wire<"CreateMultipane">;
+  CurrentSessionLastSavedTime: undefined;
+  DataApply: { mutations: Wire<"Mutation">[]; namespace: string | null };
+  DataCatalog: { namespace: string | null };
+  DataCount: { request: Wire<"FetchRequest"> };
+  DataDefineEntity: { allow_destructive: boolean; def: Wire<"CommandEntityDef">; namespace: string | null };
+  DataFetch: { request: Wire<"FetchRequest"> };
+  DataUnwatch: { watch_id: Integer };
+  DataWatch: { mode: Wire<"WatchMode">; request: Wire<"FetchRequest"> };
+  DeleteAllDeadSessions: undefined;
+  DeleteAllDeadSessionsAndReply: undefined;
+  DeleteDeadSession: string;
+  DeleteDeadSessionAndReply: string;
+  DeleteLayout: { layout_name: string };
+  Detach: undefined;
+  DisconnectOtherClients: undefined;
+  DumpLayout: string;
+  DumpSessionLayout: { tab_index: Integer | null };
+  EditConfiguration: Wire<"ConfigurationEdit">;
+  EditLayout: { context: Record<string, string>; layout_name: string };
+  EditScrollback: undefined;
+  EditScrollbackForPaneWithId: Wire<"PaneId">;
+  EmbedMultiplePanes: Wire<"PaneId">[];
+  ExecCmd: string[];
+  FloatMultiplePanes: Wire<"PaneId">[];
+  FocusHostSession: undefined;
+  FocusLastPane: undefined;
+  FocusNextPane: undefined;
+  FocusOrCreateTab: string;
+  FocusPluginPane: [Integer, boolean, boolean];
+  FocusPreviousPane: undefined;
+  FocusTerminalPane: [Integer, boolean, boolean];
+  FsCreateDir: { all: boolean; path: string };
+  FsList: { path: string };
+  FsMetadata: { follow_symlinks: boolean; path: string };
+  FsRead: { max_bytes: Integer | null; offset: Integer | null; path: string };
+  FsRemove: { path: string; recursive: boolean };
+  FsRename: { from: string; to: string };
+  FsWrite: { append: boolean; contents: CompactBytes; create_dirs: boolean; path: string };
+  GenerateRandomName: undefined;
+  GetAgentProviders: undefined;
+  GetCellPixelSize: undefined;
+  GetClientTimezone: { client_id?: Integer };
+  GetDisconnectTargets: undefined;
+  GetFocusedPaneInfo: undefined;
+  GetLayoutDir: undefined;
+  GetLocalTime: { epoch_ms: Integer };
+  GetLocalUtcOffset: { client_id?: Integer; epoch_ms: Integer; timezone?: string };
+  GetPaneCwd: { pane_id: Wire<"PaneId"> };
+  GetPaneGitProbe: { cwd: string; pane_id: Wire<"PaneId">; refresh_token: string | null };
+  GetPaneInfo: Wire<"PaneId">;
+  GetPanePid: { pane_id: Wire<"PaneId"> };
+  GetPaneRunningCommand: { pane_id: Wire<"PaneId"> };
+  GetPaneScrollback: { get_full_scrollback: boolean; pane_id: Wire<"PaneId"> };
+  GetPluginAliasConfiguration: string;
+  GetPluginIds: undefined;
+  GetPluginIdsForUrl: string;
+  GetPluginIdsForUrlWithConfiguration: { configuration: Record<string, string>; url: string };
+  GetPluginInfo: Integer | null;
+  GetProjectProviders: undefined;
+  GetSessionEnvironmentVariables: undefined;
+  GetSessionInventory: string;
+  GetSessionList: undefined;
+  GetTabInfo: Integer;
+  GetUserPluginDir: undefined;
+  GetYinzVersion: undefined;
+  GoToNextTab: undefined;
+  GoToPreviousTab: undefined;
+  GoToTab: Integer;
+  GoToTabName: string;
+  GoToTabWithId: Integer;
+  GrantPluginPermissions: { permissions: Wire<"PermissionType">[]; plugin_url: string };
+  GroupAndUngroupPanes: [Wire<"PaneId">[], Wire<"PaneId">[], boolean];
+  HideFloatingPanes: { tab_id: Integer | null };
+  HidePaneWithId: Wire<"PaneId">;
+  HideSelf: undefined;
+  HighlightAndUnhighlightPanes: [Wire<"PaneId">[], Wire<"PaneId">[]];
+  /** Steel-only web interface commands; see "Web interface commands". */
+  HttpAssets: { directory: string; prefix: string };
+  HttpPublish: { body: string; content_type: string; path: string };
+  HttpRespond: { request_id: Integer; response: string };
   /** Pass a theme name to load its fields; null returns searchable theme names. */
   InspectConfiguration: string | null;
-  EditConfiguration: ConfigurationEdit;
-  GetSessionInventory: string;
-  SwitchSessionDestination: SessionSwitchRequest;
-  TestPlugin: {name: string; options: PluginTestOptions; request_id: string};
-  CancelPluginTest: string;
-  CheckPlugin: {name: string; source: string; mode: PluginCheckMode};
-  AgentControl: {id: string; request: string};
-  /** Steel-only web interface commands; see "Web interface commands". */
-  HttpRespond: {request_id: number; response: string};
-  HttpAssets: {prefix: string; directory: string};
-  HttpPublish: {path: string; content_type: string; body: string};
-  AgentView: {id: string; request: string};
-  Subscribe: EventType[]; Unsubscribe: EventType[]; SetSelectable: boolean;
-  ShowCursor: [Integer, Integer] | null; GetPluginIds: undefined; GetCellPixelSize: undefined; GetClientTimezone: {client_id?: number}; GetPluginIdsForUrl: string; GetPluginInfo: number | null; Pick: PickCommand; GetPluginIdsForUrlWithConfiguration: { url: string; configuration: Record<string, string> }; GetYinzVersion: undefined;
-  OpenFile: [FileToOpen, StringMap]; OpenFileFloating: [FileToOpen, FloatingPaneCoordinates | null, StringMap];
-  OpenTerminal: FileToOpen; OpenTerminalFloating: [FileToOpen, FloatingPaneCoordinates | null];
-  OpenCommandPane: [CommandToRun, StringMap]; OpenCommandPaneFloating: [CommandToRun, FloatingPaneCoordinates | null, StringMap];
-  OpenCommandPaneOverlay: [CommandToRun, OverlayPlacement, StringMap];
-  SwitchTabTo: number; SetTimeout: number; ExecCmd: string[];
-  PostMessageTo: PluginMessage & {worker_name: string}; PostMessageToPlugin: PluginMessage;
-  HideSelf: undefined; ShowSelf: boolean; SwitchToMode: InputMode; NewTabsWithLayout: string;
-  NewTab: {name: string | null; cwd: string | null}; NewTabUnfocused: CommandArgs['NewTab'];
-  NewTiledPaneInTab: {tab_id: number}; ToggleFloatingPanes: {tab_id: number | null};
-  NewPane: undefined; GoToNextTab: undefined; GoToPreviousTab: undefined;
-  Resize: Resize; ResizeWithDirection: ResizeStrategy;
-  FocusNextPane: undefined; FocusPreviousPane: undefined; FocusLastPane: undefined;
-  MoveFocus: Direction; MoveFocusOrTab: Direction; Detach: undefined; EditScrollback: undefined;
-  Write: Bytes; WriteChars: string; ToggleTab: undefined; MovePane: undefined; MovePaneWithDirection: Direction;
-  ClearScreen: undefined; ScrollUp: undefined; ScrollDown: undefined; ScrollToTop: undefined; ScrollToBottom: undefined;
-  PageScrollUp: undefined; PageScrollDown: undefined; ToggleFocusFullscreen: undefined; ToggleFocusNoUiFullscreen: undefined;
-  TogglePaneFrames: undefined; SetPaneFrameStyle: PaneFrameStyle; TogglePaneEmbedOrEject: undefined;
-  UndoRenamePane: undefined; CloseFocus: undefined; ToggleActiveTabSync: undefined; CloseFocusedTab: undefined;
-  UndoRenameTab: undefined; QuitYinz: undefined; PreviousSwapLayout: undefined; NextSwapLayout: undefined;
-  GoToTabName: string; FocusOrCreateTab: string; GoToTab: number; StartOrReloadPlugin: string;
-  CloseTerminalPane: number; ClosePluginPane: number;
-  FocusTerminalPane: [number, boolean, boolean]; FocusPluginPane: [number, boolean, boolean];
-  RenameTerminalPane: [number, string]; RenamePluginPane: [number, string]; RenameTab: [number, string];
-  ReportPanic: string; RequestPluginPermissions: Permission[]; SwitchSession: ConnectToSession;
-  DeleteDeadSession: string; DeleteAllDeadSessions: undefined; OpenTerminalInPlace: FileToOpen;
-  OpenFileInPlace: [FileToOpen, StringMap]; OpenCommandPaneInPlace: [CommandToRun, StringMap];
-  SubscribePaneOutput: StringMap | null;
-  RunCommand: [string[], StringMap, string, StringMap, Integer | null] | [string[], StringMap, string, StringMap, Integer | null, boolean | null];
-  WebRequest: [string, HttpVerb, StringMap, Bytes, StringMap, string | null, string | null];
-  CancelWebRequest: string; RenameSession: string; Notify: [string, PaneId | null, NotifyClick | null];
-  UnblockCliPipeInput: string; BlockCliPipeInput: string; CliPipeOutput: [string, string];
-  MessageToPlugin: MessageToPlugin; DisconnectOtherClients: undefined; KillSessions: string[];
-  ScanHostFolder: string; WatchFilesystem: undefined;
-  FsRead: {path: string; max_bytes: Integer | null; offset?: Integer | null}; FsList: {path: string}; FsMetadata: {path: string; follow_symlinks?: boolean};
-  FsWrite: {path: string; contents: string | Bytes; append: boolean; create_dirs: boolean};
-  FsRemove: {path: string; recursive: boolean}; FsCreateDir: {path: string; all: boolean}; FsRename: {from: string; to: string};
-  GrantPluginPermissions: {plugin_url: string; permissions: Permission[]};
-  DumpSessionLayout: {tab_index: number | null}; CloseSelf: undefined; NewTabsWithLayoutInfo: LayoutInfo;
-  Reconfigure: [string, boolean]; HidePaneWithId: PaneId; ShowPaneWithId: [PaneId, boolean, boolean];
-  OpenCommandPaneBackground: [CommandToRun, StringMap]; RerunCommandPane: number;
-  RestartAgentPane: {pane_id: PaneId; prompt?: string | null; session: "resume" | "fresh"; context?: StringMap};
-  RunCommandInPane: {pane_id: PaneId; command: CommandToRun; context: StringMap; keep_scrollback?: boolean};
-  ResizePaneIdWithDirection: [ResizeStrategy, PaneId]; EditScrollbackForPaneWithId: PaneId;
-  GetPaneScrollback: {pane_id: PaneId; get_full_scrollback: boolean};
-  WriteToPaneId: [Bytes, PaneId]; WriteCharsToPaneId: [string, PaneId]; SendSigintToPaneId: PaneId; SendSigkillToPaneId: PaneId;
-  GetPanePid: {pane_id: PaneId}; GetPaneRunningCommand: {pane_id: PaneId}; GetPaneCwd: {pane_id: PaneId};
-  GetPaneGitProbe: {pane_id: PaneId; cwd: string; refresh_token: string | null};
-  MovePaneWithPaneId: PaneId; MovePaneWithPaneIdInDirection: [PaneId, Direction]; ClearScreenForPaneId: PaneId;
-  ScrollUpInPaneId: PaneId; ScrollDownInPaneId: PaneId; ScrollToTopInPaneId: PaneId; ScrollToBottomInPaneId: PaneId;
-  PageScrollUpInPaneId: PaneId; PageScrollDownInPaneId: PaneId; TogglePaneIdFullscreen: PaneId; TogglePaneEmbedOrEjectForPaneId: PaneId;
-  CloseTabWithIndex: number; BreakPanesToNewTab: [PaneId[], string | null, boolean]; BreakPanesToTabWithIndex: [PaneId[], number, boolean];
-  SwitchTabToId: number; GoToTabWithId: number; CloseTabWithId: number; RenameTabWithId: [number, string];
-  SetTabProjects: Record<string, string>; SetProjectContext: [string[], [PaneId, string][], Record<string, string>?]; BreakPanesToTabWithId: [PaneId[], number, boolean];
-  ReloadPlugin: number; LoadNewPlugin: {url: string; config: StringMap; load_in_background: boolean; skip_plugin_cache: boolean; cwd?: string | null};
-  RebindKeys: {keys_to_rebind: [InputMode, KeyWithModifier, Action[]][]; keys_to_unbind: [InputMode, KeyWithModifier][]; write_config_to_disk: boolean};
-  RegisterAgentProvider: AgentProvider; GetAgentProviders: undefined;
-  RegisterDefaultKeybindings: string; ListClients: undefined; ChangeHostFolder: string;
-  SetFloatingPanePinned: [PaneId, boolean]; StackPanes: PaneId[]; ChangeFloatingPanesCoordinates: [PaneId, FloatingPaneCoordinates][];
-  PaneTabs: PaneTabsCommand;
-  CreateMultipane: CreateMultipane;
-  UpdateMultipane: UpdateMultipane;
-  ReplaceMultipaneChild: ReplaceMultipaneChild;
-  ChangeOverlayCoordinates: {placements: [PaneId, FloatingPaneCoordinates][]; override_user_placement: boolean};
-  TogglePaneBorderless: PaneId; SetPaneBorderless: [PaneId, boolean];
-  OpenCommandPaneNearPlugin: [CommandToRun, StringMap]; OpenCommandPaneInGitCheckoutNearPlugin: [CommandToRun, string, GitCheckout];
-  OpenTerminalNearPlugin: FileToOpen; OpenTerminalFloatingNearPlugin: [FileToOpen, FloatingPaneCoordinates | null];
-  OpenTerminalInPlaceOfPlugin: [FileToOpen, boolean]; OpenCommandPaneFloatingNearPlugin: [CommandToRun, FloatingPaneCoordinates | null, StringMap];
-  OpenCommandPaneInPlaceOfPlugin: [CommandToRun, boolean, StringMap]; OpenFileNearPlugin: [FileToOpen, StringMap];
-  OpenFileFloatingNearPlugin: [FileToOpen, FloatingPaneCoordinates | null, StringMap]; OpenFileInPlaceOfPlugin: [FileToOpen, boolean, StringMap];
-  GroupAndUngroupPanes: [PaneId[], PaneId[], boolean]; HighlightAndUnhighlightPanes: [PaneId[], PaneId[]];
-  RevealPaneWithId: [PaneId, string | null]; CloseMultiplePanes: PaneId[]; FloatMultiplePanes: PaneId[]; EmbedMultiplePanes: PaneId[];
-  SetSelfMouseSelectionSupport: boolean; InterceptKeyPresses: undefined; ClearKeyPressesIntercepts: undefined;
-  ReplacePaneWithExistingPane: [PaneId, PaneId, boolean]; RunAction: [Action, StringMap]; CopyToClipboard: string;
-  OverrideLayout: [LayoutInfo, boolean, boolean, boolean, StringMap];
-  SaveLayout: {layout_name: string; layout_kdl: string; overwrite: boolean}; DeleteLayout: {layout_name: string};
-  RenameLayout: {old_layout_name: string; new_layout_name: string}; EditLayout: {layout_name: string; context: StringMap};
-  GenerateRandomName: undefined; DumpLayout: string; ParseLayout: string; GetLayoutDir: undefined; GetUserPluginDir: undefined;
-  GetFocusedPaneInfo: undefined; SaveSession: undefined; CurrentSessionLastSavedTime: undefined;
-  SetPaneMetadata: [PaneId, string, JsonValue]; RemovePaneMetadata: [PaneId, string];
-  GetPaneInfo: PaneId; GetTabInfo: number; GetSessionEnvironmentVariables: undefined; GetPluginAliasConfiguration: string;
-  OpenCommandPaneInNewTab: [CommandToRun, StringMap]; OpenPluginPaneInNewTab: {plugin_url: string; configuration: StringMap; context: StringMap};
-  OpenEditorPaneInNewTab: [FileToOpen, StringMap]; OpenCommandPaneInPlaceOfPaneId: [PaneId, CommandToRun, boolean, StringMap];
-  OpenTerminalPaneInPlaceOfPaneId: [PaneId, FileToOpen, boolean]; OpenEditPaneInPlaceOfPaneId: [PaneId, FileToOpen, boolean, StringMap];
-  HideFloatingPanes: {tab_id: number | null}; ShowFloatingPanes: {tab_id: number | null};
-  SetPaneColor: [PaneId, string | null, string | null]; SetPaneRegexHighlights: [PaneId, RegexHighlight[]];
-  SetContextMenu: {request_id: Integer; items: ContextMenuItem[]}; ClearPaneHighlights: PaneId;
-  OpenPluginPaneFloating: {plugin_url: string; configuration: StringMap; floating_pane_coordinates: FloatingPaneCoordinates | null; context: StringMap};
-  OpenPluginPaneInPlaceOfPaneId: {pane_id: PaneId; plugin_url: string; configuration?: StringMap; context?: StringMap};
-  GetDisconnectTargets: undefined; GetSessionList: undefined; KillSessionsAndReply: string[]; DeleteDeadSessionAndReply: string; DeleteAllDeadSessionsAndReply: undefined;
-  FocusHostSession: undefined; ListNotifications: undefined; ResolveNotification: {id: Integer; decision: NotificationDecision};
-  WarpPaneToSession: {pane_id: PaneId; to_session: string; placement: WarpPlacement};
-  WarpPaneFromSession: {pane_id: PaneId; from_session: string; placement: WarpPlacement};
-  WarpTabToSession: {tab_id: number; to_session: string}; WarpTabFromSession: {tab_id: number; from_session: string};
-  ListOrphanedPanes: undefined; AdoptOrphanedPane: {host_id: string; placement: WarpPlacement};
-  DataDefineEntity: {namespace: string | null; def: EntityDef; allow_destructive: boolean};
-  DataApply: {namespace: string | null; mutations: Mutation[]}; DataFetch: {request: FetchRequest}; DataCount: {request: FetchRequest};
-  DataWatch: {request: FetchRequest; mode: WatchMode}; DataUnwatch: {watch_id: Integer}; DataCatalog: {namespace: string | null};
-  SetPaneTitlePrefix: {pane_id: PaneId; prefix: string | null};
-  SetPaneSubtitle: {pane_id: PaneId; subtitle: string | null};
-  SetPaneAgent: {pane_id: PaneId; agent: AgentInfo | null}; SetPaneAgentRun: {pane_id: PaneId; run_id: string | null};
-  ResolveProject: {directory: string};
-  ProjectConfigRead: {directory: string}; ProjectConfigWrite: {directory: string; source: string; expected: string | null};
-  SpawnAgent: {spec: AgentSpawnSpec; source_directory?: string | null; cwd?: string | null; name?: string | null; context?: StringMap; start_suppressed?: boolean};
-  SetQuitNotice: {notice: string | null; guard: boolean}; ReloadPluginByUrl: string;
-  ReadPluginLog: {name: string; lines: Integer}; GetLocalUtcOffset: {epoch_ms: Integer; client_id?: number; timezone?: string}; GetLocalTime: {epoch_ms: Integer};
+  InterceptKeyPresses: undefined;
+  KillSessions: string[];
+  KillSessionsAndReply: string[];
+  ListClients: undefined;
+  ListNotifications: undefined;
+  ListOrphanedPanes: undefined;
+  LoadNewPlugin: { config: Record<string, string>; cwd?: string; load_in_background: boolean; skip_plugin_cache: boolean; url: string };
+  MessageToPlugin: Wire<"MessageToPlugin">;
+  MoveFocus: "Left" | "Right" | "Up" | "Down";
+  MoveFocusOrTab: "Left" | "Right" | "Up" | "Down";
+  MovePane: undefined;
+  MovePaneWithDirection: "Left" | "Right" | "Up" | "Down";
+  MovePaneWithPaneId: Wire<"PaneId">;
+  MovePaneWithPaneIdInDirection: [Wire<"PaneId">, "Left" | "Right" | "Up" | "Down"];
+  NewPane: undefined;
+  NewTab: { cwd: string | null; name: string | null };
+  NewTabUnfocused: { cwd: string | null; name: string | null };
+  NewTabsWithLayout: string;
+  NewTabsWithLayoutInfo: Wire<"LayoutInfo">;
+  NewTiledPaneInTab: { tab_id: Integer };
+  NextSwapLayout: undefined;
+  Notify: [string, Wire<"PaneId"> | null, Wire<"NotifyClick"> | null];
+  OpenCommandPane: [Wire<"CommandToRun">, Record<string, string>];
+  OpenCommandPaneBackground: [Wire<"CommandToRun">, Record<string, string>];
+  OpenCommandPaneFloating: [Wire<"CommandToRun">, Wire<"FloatingPaneCoordinates"> | null, Record<string, string>];
+  OpenCommandPaneFloatingNearPlugin: [Wire<"CommandToRun">, Wire<"FloatingPaneCoordinates"> | null, Record<string, string>];
+  OpenCommandPaneInGitCheckoutNearPlugin: [Wire<"CommandToRun">, string, Wire<"GitCheckout">];
+  OpenCommandPaneInNewTab: [Wire<"CommandToRun">, Record<string, string>];
+  OpenCommandPaneInPlace: [Wire<"CommandToRun">, Record<string, string>];
+  OpenCommandPaneInPlaceOfPaneId: [Wire<"PaneId">, Wire<"CommandToRun">, boolean, Record<string, string>];
+  OpenCommandPaneInPlaceOfPlugin: [Wire<"CommandToRun">, boolean, Record<string, string>];
+  OpenCommandPaneNearPlugin: [Wire<"CommandToRun">, Record<string, string>];
+  OpenCommandPaneOverlay: [Wire<"CommandToRun">, Wire<"OverlayPlacement">, Record<string, string>];
+  OpenEditPaneInPlaceOfPaneId: [Wire<"PaneId">, Wire<"FileToOpen">, boolean, Record<string, string>];
+  OpenEditorPaneInNewTab: [Wire<"FileToOpen">, Record<string, string>];
+  OpenFile: [Wire<"FileToOpen">, Record<string, string>];
+  OpenFileFloating: [Wire<"FileToOpen">, Wire<"FloatingPaneCoordinates"> | null, Record<string, string>];
+  OpenFileFloatingNearPlugin: [Wire<"FileToOpen">, Wire<"FloatingPaneCoordinates"> | null, Record<string, string>];
+  OpenFileInPlace: [Wire<"FileToOpen">, Record<string, string>];
+  OpenFileInPlaceOfPlugin: [Wire<"FileToOpen">, boolean, Record<string, string>];
+  OpenFileNearPlugin: [Wire<"FileToOpen">, Record<string, string>];
+  OpenPluginPaneFloating: { configuration: Record<string, string>; context: Record<string, string>; floating_pane_coordinates: Wire<"FloatingPaneCoordinates"> | null; plugin_url: string };
+  OpenPluginPaneInNewTab: { configuration: Record<string, string>; context: Record<string, string>; plugin_url: string };
+  OpenPluginPaneInPlaceOfPaneId: { configuration: Record<string, string>; context: Record<string, string>; pane_id: Wire<"PaneId">; plugin_url: string };
+  OpenTerminal: Wire<"FileToOpen">;
+  OpenTerminalFloating: [Wire<"FileToOpen">, Wire<"FloatingPaneCoordinates"> | null];
+  OpenTerminalFloatingNearPlugin: [Wire<"FileToOpen">, Wire<"FloatingPaneCoordinates"> | null];
+  OpenTerminalInPlace: Wire<"FileToOpen">;
+  OpenTerminalInPlaceOfPlugin: [Wire<"FileToOpen">, boolean];
+  OpenTerminalNearPlugin: Wire<"FileToOpen">;
+  OpenTerminalPaneInPlaceOfPaneId: [Wire<"PaneId">, Wire<"FileToOpen">, boolean];
+  OverrideLayout: [Wire<"LayoutInfo">, boolean, boolean, boolean, Record<string, string>];
+  PageScrollDown: undefined;
+  PageScrollDownInPaneId: Wire<"PaneId">;
+  PageScrollUp: undefined;
+  PageScrollUpInPaneId: Wire<"PaneId">;
+  PaneTabs: Wire<"PaneTabsCommand">;
+  ParseLayout: string;
+  Pick: Wire<"PickCommand">;
+  PostMessageTo: Wire<"PluginMessage">;
+  PostMessageToPlugin: Wire<"PluginMessage">;
+  PreviousSwapLayout: undefined;
+  ProjectConfigRead: { directory: string };
+  ProjectConfigWrite: { directory: string; expected: string | null; source: string };
+  PublishProjectLocations: JsonValue;
+  QuitYinz: undefined;
+  ReadPluginLog: { lines: Integer; name: string };
+  RebindKeys: { keys_to_rebind: [Wire<"InputMode">, Wire<"KeyWithModifier">, Wire<"Action">[]][]; keys_to_unbind: [Wire<"InputMode">, Wire<"KeyWithModifier">][]; write_config_to_disk: boolean };
+  Reconfigure: [string, boolean];
+  RegisterAgentProvider: Wire<"AgentProvider">;
+  RegisterDefaultKeybindings: string;
+  RegisterProjectProvider: Wire<"ProjectProvider">;
+  ReloadPlugin: Integer;
+  ReloadPluginByUrl: string;
+  RemovePaneMetadata: [Wire<"PaneId">, string];
+  RenameLayout: { new_layout_name: string; old_layout_name: string };
+  RenamePluginPane: [Integer, string];
+  RenameSession: string;
+  RenameTab: [Integer, string];
+  RenameTabWithId: [Integer, string];
+  RenameTerminalPane: [Integer, string];
+  ReplaceMultipaneChild: Wire<"ReplaceMultipaneChild">;
+  ReplacePaneWithExistingPane: [Wire<"PaneId">, Wire<"PaneId">, boolean];
+  ReportPanic: string;
+  RequestPluginPermissions: Wire<"PermissionType">[];
+  RerunCommandPane: Integer;
+  Resize: "Increase" | "Decrease";
+  ResizePaneIdWithDirection: [Wire<"ResizeStrategy">, Wire<"PaneId">];
+  ResizeWithDirection: Wire<"ResizeStrategy">;
+  ResolveNotification: { decision: Wire<"NotificationDecision">; id: Integer };
+  ResolveProject: { directory: string };
+  RestartAgentPane: { context: Record<string, string>; pane_id: Wire<"PaneId">; prompt: string | null; session: "resume" | "fresh" };
+  RevealPaneWithId: [Wire<"PaneId">, string | null];
+  RunAction: [Wire<"RunAction">, Record<string, string>];
+  RunCommand: [string[], Record<string, string>, string, Record<string, string>, Integer | null, boolean | null];
+  RunCommandInPane: { command: Wire<"CommandToRun">; context: Record<string, string>; keep_scrollback: boolean; pane_id: Wire<"PaneId"> };
+  SaveLayout: { layout_kdl: string; layout_name: string; overwrite: boolean };
+  SaveSession: undefined;
+  ScanHostFolder: string;
+  ScrollDown: undefined;
+  ScrollDownInPaneId: Wire<"PaneId">;
+  ScrollToBottom: undefined;
+  ScrollToBottomInPaneId: Wire<"PaneId">;
+  ScrollToTop: undefined;
+  ScrollToTopInPaneId: Wire<"PaneId">;
+  ScrollUp: undefined;
+  ScrollUpInPaneId: Wire<"PaneId">;
+  SendSigintToPaneId: Wire<"PaneId">;
+  SendSigkillToPaneId: Wire<"PaneId">;
+  SetContextMenu: { items: Wire<"CommandMenuItem">[]; request_id: Integer };
+  SetFloatingPanePinned: [Wire<"PaneId">, boolean];
+  SetPaneAgent: { agent: Wire<"AgentInfo"> | null; pane_id: Wire<"PaneId"> };
+  SetPaneAgentActivity: { expected: Wire<"AgentInfo">; pane_id: Wire<"PaneId">; state: Wire<"AgentState"> };
+  SetPaneAgentRun: { pane_id: Wire<"PaneId">; run_id: string | null };
+  SetPaneBorderless: [Wire<"PaneId">, boolean];
+  SetPaneColor: [Wire<"PaneId">, string | null, string | null];
+  SetPaneFrameStyle: "full" | "titles" | "none";
+  SetPaneMetadata: [Wire<"PaneId">, string, JsonValue];
+  SetPaneRegexHighlights: [Wire<"PaneId">, Wire<"RegexHighlight">[]];
+  SetPaneSubtitle: { pane_id: Wire<"PaneId">; subtitle: string | null };
+  SetPaneTitlePrefix: { pane_id: Wire<"PaneId">; prefix: string | null };
+  SetProjectContext: [string[], [Wire<"PaneId">, string][], Record<string, string>];
+  SetQuitNotice: { guard: boolean; notice: string | null };
+  SetSelectable: boolean;
+  SetSelfMouseSelectionSupport: boolean;
+  SetTabProjects: Record<DecimalKey, string>;
+  SetTimeout: number;
+  ShowCursor: [Integer, Integer] | null;
+  ShowFloatingPanes: { tab_id: Integer | null };
+  ShowPaneWithId: [Wire<"PaneId">, boolean, boolean];
+  ShowSelf: boolean;
+  SpawnAgent: { context: Record<string, string>; cwd: string | null; name: string | null; source_directory: string | null; spec: Wire<"AgentSpawnSpec">; start_suppressed: boolean };
+  StackPanes: Wire<"PaneId">[];
+  StartOrReloadPlugin: string;
+  Subscribe: Wire<"EventType">[];
+  SubscribePaneOutput: Record<string, string> | null;
+  SwitchSession: Wire<"ConnectToSession">;
+  SwitchSessionDestination: Wire<"SwitchRequest">;
+  SwitchTabTo: Integer;
+  SwitchTabToId: Integer;
+  SwitchToMode: Wire<"InputMode">;
+  TestPlugin: { name: string; options: Wire<"PluginTestOptions">; request_id: string };
+  ToggleActiveTabSync: undefined;
+  ToggleFloatingPanes: { tab_id: Integer | null };
+  ToggleFocusFullscreen: undefined;
+  ToggleFocusNoUiFullscreen: undefined;
+  TogglePaneBorderless: Wire<"PaneId">;
+  TogglePaneEmbedOrEject: undefined;
+  TogglePaneEmbedOrEjectForPaneId: Wire<"PaneId">;
+  TogglePaneFrames: undefined;
+  TogglePaneIdFullscreen: Wire<"PaneId">;
+  ToggleTab: undefined;
+  UnblockCliPipeInput: string;
+  UndoRenamePane: undefined;
+  UndoRenameTab: undefined;
+  Unsubscribe: Wire<"EventType">[];
+  UpdateMultipane: Wire<"UpdateMultipane">;
+  UpdateYinz: undefined;
+  UpdateYinzFromSource: undefined;
+  UpdateYinzPrerelease: undefined;
+  ValidateProjectMatch: JsonValue;
+  WarpPaneFromSession: { from_session: string; pane_id: Wire<"PaneId">; placement: Wire<"WarpPlacement"> };
+  WarpPaneToSession: { pane_id: Wire<"PaneId">; placement: Wire<"WarpPlacement">; to_session: string };
+  WarpTabFromSession: { from_session: string; tab_id: Integer };
+  WarpTabToSession: { tab_id: Integer; to_session: string };
+  WatchFilesystem: undefined;
+  WebRequest: [string, "Get" | "Post" | "Put" | "Delete" | "Patch", Record<string, string>, CompactBytes, Record<string, string>, string | null, string | null];
+  Write: CompactBytes;
+  WriteChars: string;
+  WriteCharsToPaneId: [string, Wire<"PaneId">];
+  WriteToPaneId: [CompactBytes, Wire<"PaneId">];
+  YinzUpdateStatus: undefined;
 }
+// END generated CommandArgs
 
+// BEGIN generated CommandReplies
 interface CommandReplies {
-  CheckPlugin: PluginCheckReport;
-  GetPluginIds: PluginIds; GetCellPixelSize: { width: Integer; height: Integer } | null; GetClientTimezone: string | null; GetPluginIdsForUrl: number[]; GetPluginInfo: PluginInfo | null; Pick: { options: PickOptions; cwd: string } | null; GetPluginIdsForUrlWithConfiguration: number[]; GetYinzVersion: string; GetUserPluginDir: string; GetLayoutDir: string;
-  GetLocalUtcOffset: number | null; GetLocalTime: string; GetSessionEnvironmentVariables: StringMap; GetPluginAliasConfiguration: StringMap;
-  SetPaneMetadata: boolean; RemovePaneMetadata: boolean;
-  GetFocusedPaneInfo: {tab_id: number; pane_id: PaneId}; GetPaneInfo: PaneInfo | null; GetTabInfo: TabInfo | null;
-  GetPaneCwd: string; GetPanePid: number; GetPaneRunningCommand: string[]; GetPaneGitProbe: PaneGitProbe | null;
-  GetPaneScrollback: PaneContents | null; GetDisconnectTargets: number[]; GetSessionList: SessionListSnapshot; CurrentSessionLastSavedTime: Integer | null;
-  SaveSession: boolean; DumpLayout: string; DumpSessionLayout: {layout: string; metadata: LayoutMetadata | null};
-  ParseLayout: LayoutMetadata; SaveLayout: boolean; DeleteLayout: boolean; RenameLayout: boolean; EditLayout: boolean;
-  ShowFloatingPanes: boolean; HideFloatingPanes: boolean; DeleteDeadSessionAndReply: boolean; DeleteAllDeadSessionsAndReply: boolean; KillSessionsAndReply: boolean;
-  WarpPaneToSession: string; WarpPaneFromSession: string; WarpTabToSession: string; WarpTabFromSession: string; AdoptOrphanedPane: string;
-  ListOrphanedPanes: OrphanedPane[]; DataDefineEntity: DataSchemaInfo; DataApply: ApplyReport; DataFetch: DataRows; DataCount: Integer;
-  DataWatch: DataWatchHandle; DataUnwatch: boolean; DataCatalog: DataEntityInfo[];
-  ListNotifications: NotificationInfo[];
-  NewTab: number | null; NewTabUnfocused: number | null; NewTabsWithLayout: number[]; NewTabsWithLayoutInfo: number[];
-  FocusOrCreateTab: number | null; BreakPanesToNewTab: number | null; BreakPanesToTabWithIndex: number | null; BreakPanesToTabWithId: number | null;
-  NewTiledPaneInTab: TerminalPaneId | null; OpenFile: TerminalPaneId | null; OpenFileFloating: TerminalPaneId | null; OpenFileInPlace: TerminalPaneId | null;
-  OpenFileNearPlugin: TerminalPaneId | null; OpenFileFloatingNearPlugin: TerminalPaneId | null; OpenFileInPlaceOfPlugin: TerminalPaneId | null;
-  OpenTerminal: TerminalPaneId | null; OpenTerminalFloating: TerminalPaneId | null; OpenTerminalInPlace: TerminalPaneId | null;
-  OpenTerminalNearPlugin: TerminalPaneId | null; OpenTerminalFloatingNearPlugin: TerminalPaneId | null; OpenTerminalInPlaceOfPlugin: TerminalPaneId | null;
-  OpenTerminalPaneInPlaceOfPaneId: TerminalPaneId | null; OpenEditPaneInPlaceOfPaneId: TerminalPaneId | null;
-  OpenCommandPane: TerminalPaneId | null; OpenCommandPaneFloating: TerminalPaneId | null; OpenCommandPaneInPlace: TerminalPaneId | null; OpenCommandPaneBackground: TerminalPaneId | null;
-  PaneTabs: PaneTabsInfo | null;
-  CreateMultipane: MultipaneInfo | null; UpdateMultipane: MultipaneInfo; ReplaceMultipaneChild: MultipaneInfo | null;
-  OpenCommandPaneNearPlugin: TerminalPaneId | null; OpenCommandPaneOverlay: TerminalPaneId | null; OpenCommandPaneFloatingNearPlugin: TerminalPaneId | null;
-  OpenCommandPaneInPlaceOfPlugin: TerminalPaneId | null; OpenCommandPaneInPlaceOfPaneId: TerminalPaneId | null; OpenPluginPaneFloating: PluginPaneId | null;
-  OpenPluginPaneInPlaceOfPaneId: PluginPaneId;
-  RegisterAgentProvider: AgentProvider[]; GetAgentProviders: AgentProvider[];
-  OpenCommandPaneInGitCheckoutNearPlugin: TerminalPaneId; SpawnAgent: SpawnedAgent;
-  RestartAgentPane: {pane_id: TerminalPaneId; session_id: string | null; command: [string, ...string[]]};
-  OpenCommandPaneInNewTab: PaneInNewTab | null; OpenPluginPaneInNewTab: PaneInNewTab; OpenEditorPaneInNewTab: PaneInNewTab;
-  InspectConfiguration: ConfigurationSnapshot; EditConfiguration: ConfigurationSnapshot;
-  GetSessionInventory: SessionInventory; SwitchSessionDestination: SessionSwitchReply;
-  RegisterProjectProvider: ProjectProvider[]; GetProjectProviders: ProjectProvider[];
-  ResolveProject: ResolvedProject | null; ValidateProjectMatch: ValidatedProjectMatch; PublishProjectLocations: null;
-  ReadPluginLog: string; ProjectConfigRead: ProjectConfigSnapshot; ProjectConfigWrite: ProjectConfigSnapshot;
-  FsRead: Bytes; FsList: FsEntry[]; FsMetadata: FileMetadata | null;
-  FsWrite: boolean; FsRemove: boolean; FsCreateDir: boolean; FsRename: boolean;
+  AdoptOrphanedPane: string;
+  AgentControl: null;
+  AgentView: null;
+  BlockCliPipeInput: null;
+  BreakPanesToNewTab: Integer | null;
+  BreakPanesToTabWithId: Integer | null;
+  BreakPanesToTabWithIndex: Integer | null;
+  CancelPluginTest: null;
+  CancelWebRequest: null;
+  ChangeFloatingPanesCoordinates: null;
+  ChangeHostFolder: null;
+  ChangeOverlayCoordinates: null;
+  CheckPlugin: Wire<"PluginCheckReport">;
+  ClearKeyPressesIntercepts: null;
+  ClearPaneHighlights: null;
+  ClearScreen: null;
+  ClearScreenForPaneId: null;
+  CliPipeOutput: null;
+  CloseFocus: null;
+  CloseFocusedTab: null;
+  CloseMultiplePanes: null;
+  ClosePluginPane: null;
+  CloseSelf: null;
+  CloseTabWithId: null;
+  CloseTabWithIndex: null;
+  CloseTerminalPane: null;
+  CommandPalette: null;
+  CopyToClipboard: null;
+  CreateMultipane: Wire<"ReplyNullableMultipane">;
+  CurrentSessionLastSavedTime: Integer | null;
+  DataApply: Wire<"ApplyReport">;
+  DataCatalog: Wire<"DataEntityInfo">[];
+  DataCount: Integer;
+  DataDefineEntity: Wire<"DataSchemaInfo">;
+  DataFetch: Wire<"DataRows">;
+  DataUnwatch: boolean;
+  DataWatch: Wire<"DataWatchHandle">;
+  DeleteAllDeadSessions: null;
+  DeleteAllDeadSessionsAndReply: boolean;
+  DeleteDeadSession: null;
+  DeleteDeadSessionAndReply: boolean;
+  DeleteLayout: boolean;
+  Detach: null;
+  DisconnectOtherClients: null;
+  DumpLayout: string;
+  DumpSessionLayout: Wire<"DumpSessionLayout">;
+  EditConfiguration: Wire<"ConfigurationSnapshot">;
+  EditLayout: boolean;
+  EditScrollback: null;
+  EditScrollbackForPaneWithId: null;
+  EmbedMultiplePanes: null;
+  ExecCmd: null;
+  FloatMultiplePanes: null;
+  FocusHostSession: null;
+  FocusLastPane: null;
+  FocusNextPane: null;
+  FocusOrCreateTab: Integer | null;
+  FocusPluginPane: null;
+  FocusPreviousPane: null;
+  FocusTerminalPane: null;
+  FsCreateDir: boolean;
+  FsList: Wire<"FsEntry">[];
+  FsMetadata: Wire<"FileMetadata"> | null;
+  FsRead: CompactBytes;
+  FsRemove: boolean;
+  FsRename: boolean;
+  FsWrite: boolean;
   GenerateRandomName: string;
+  GetAgentProviders: Wire<"ReplyAgentProviders">;
+  GetCellPixelSize: Wire<"ReplyCellPixelSize">;
+  GetClientTimezone: string | null;
+  GetDisconnectTargets: Integer[];
+  GetFocusedPaneInfo: Wire<"FocusedPaneInfo">;
+  GetLayoutDir: string;
+  GetLocalTime: string;
+  GetLocalUtcOffset: Integer | null;
+  GetPaneCwd: string;
+  GetPaneGitProbe: Wire<"PaneGitProbe"> | null;
+  GetPaneInfo: Wire<"ReplyPaneInfo">;
+  GetPanePid: Integer;
+  GetPaneRunningCommand: string[];
+  GetPaneScrollback: Wire<"ReplyScrollback">;
+  GetPluginAliasConfiguration: Record<string, string>;
+  GetPluginIds: Wire<"PluginIds">;
+  GetPluginIdsForUrl: Integer[];
+  GetPluginIdsForUrlWithConfiguration: Integer[];
+  GetPluginInfo: Wire<"PluginInstanceInfo"> | null;
+  GetProjectProviders: Wire<"ProjectProvider">[];
+  GetSessionEnvironmentVariables: Record<string, string>;
+  GetSessionInventory: Wire<"Inventory">;
+  GetSessionList: Wire<"ReplySessionList">;
+  GetTabInfo: Wire<"ReplyTabInfo">;
+  GetUserPluginDir: string;
+  GetYinzVersion: string;
+  GoToNextTab: null;
+  GoToPreviousTab: null;
+  GoToTab: null;
+  GoToTabName: null;
+  GoToTabWithId: null;
+  GrantPluginPermissions: null;
+  GroupAndUngroupPanes: null;
+  HideFloatingPanes: boolean;
+  HidePaneWithId: null;
+  HideSelf: null;
+  HighlightAndUnhighlightPanes: null;
+  HttpAssets: null;
+  HttpPublish: null;
+  HttpRespond: null;
+  InspectConfiguration: Wire<"ConfigurationSnapshot">;
+  InterceptKeyPresses: null;
+  KillSessions: null;
+  KillSessionsAndReply: boolean;
+  ListClients: null;
+  ListNotifications: Wire<"NotificationInfo">[];
+  ListOrphanedPanes: Wire<"OrphanedPane">[];
+  LoadNewPlugin: null;
+  MessageToPlugin: null;
+  MoveFocus: null;
+  MoveFocusOrTab: null;
+  MovePane: null;
+  MovePaneWithDirection: null;
+  MovePaneWithPaneId: null;
+  MovePaneWithPaneIdInDirection: null;
+  NewPane: null;
+  NewTab: Integer | null;
+  NewTabUnfocused: Integer | null;
+  NewTabsWithLayout: Integer[];
+  NewTabsWithLayoutInfo: Integer[];
+  NewTiledPaneInTab: { Terminal: Integer } | null;
+  NextSwapLayout: null;
+  Notify: null;
+  OpenCommandPane: { Terminal: Integer } | null;
+  OpenCommandPaneBackground: { Terminal: Integer } | null;
+  OpenCommandPaneFloating: { Terminal: Integer } | null;
+  OpenCommandPaneFloatingNearPlugin: { Terminal: Integer } | null;
+  OpenCommandPaneInGitCheckoutNearPlugin: { Terminal: Integer };
+  OpenCommandPaneInNewTab: Wire<"OpenPaneInNewTabResponse"> | null;
+  OpenCommandPaneInPlace: { Terminal: Integer } | null;
+  OpenCommandPaneInPlaceOfPaneId: { Terminal: Integer } | null;
+  OpenCommandPaneInPlaceOfPlugin: { Terminal: Integer } | null;
+  OpenCommandPaneNearPlugin: { Terminal: Integer } | null;
+  OpenCommandPaneOverlay: { Terminal: Integer } | null;
+  OpenEditPaneInPlaceOfPaneId: { Terminal: Integer } | null;
+  OpenEditorPaneInNewTab: Wire<"OpenPaneInNewTabResponse">;
+  OpenFile: { Terminal: Integer } | null;
+  OpenFileFloating: { Terminal: Integer } | null;
+  OpenFileFloatingNearPlugin: { Terminal: Integer } | null;
+  OpenFileInPlace: { Terminal: Integer } | null;
+  OpenFileInPlaceOfPlugin: { Terminal: Integer } | null;
+  OpenFileNearPlugin: { Terminal: Integer } | null;
+  OpenPluginPaneFloating: { Plugin: Integer } | null;
+  OpenPluginPaneInNewTab: Wire<"OpenPaneInNewTabResponse">;
+  OpenPluginPaneInPlaceOfPaneId: { Plugin: Integer };
+  OpenTerminal: { Terminal: Integer } | null;
+  OpenTerminalFloating: { Terminal: Integer } | null;
+  OpenTerminalFloatingNearPlugin: { Terminal: Integer } | null;
+  OpenTerminalInPlace: { Terminal: Integer } | null;
+  OpenTerminalInPlaceOfPlugin: { Terminal: Integer } | null;
+  OpenTerminalNearPlugin: { Terminal: Integer } | null;
+  OpenTerminalPaneInPlaceOfPaneId: { Terminal: Integer } | null;
+  OverrideLayout: null;
+  PageScrollDown: null;
+  PageScrollDownInPaneId: null;
+  PageScrollUp: null;
+  PageScrollUpInPaneId: null;
+  PaneTabs: Wire<"PaneTabsInfo"> | null;
+  ParseLayout: Wire<"LayoutMetadata">;
+  Pick: Wire<"ReplyPick">;
+  PostMessageTo: null;
+  PostMessageToPlugin: null;
+  PreviousSwapLayout: null;
+  ProjectConfigRead: Wire<"ProjectConfigSnapshot">;
+  ProjectConfigWrite: Wire<"ProjectConfigSnapshot">;
+  PublishProjectLocations: null;
+  QuitYinz: null;
+  ReadPluginLog: string;
+  RebindKeys: null;
+  Reconfigure: null;
+  RegisterAgentProvider: Wire<"ReplyAgentProviders">;
+  RegisterDefaultKeybindings: null;
+  RegisterProjectProvider: Wire<"ProjectProvider">[];
+  ReloadPlugin: null;
+  ReloadPluginByUrl: null;
+  RemovePaneMetadata: boolean;
+  RenameLayout: boolean;
+  RenamePluginPane: null;
+  RenameSession: null;
+  RenameTab: null;
+  RenameTabWithId: null;
+  RenameTerminalPane: null;
+  ReplaceMultipaneChild: Wire<"ReplyNullableMultipane">;
+  ReplacePaneWithExistingPane: null;
+  ReportPanic: null;
+  RequestPluginPermissions: null;
+  RerunCommandPane: null;
+  Resize: null;
+  ResizePaneIdWithDirection: null;
+  ResizeWithDirection: null;
+  ResolveNotification: null;
+  ResolveProject: Wire<"ReplyResolvedProject">;
+  RestartAgentPane: { command: [string, ...string[]]; pane_id: { Terminal: Integer }; session_id: string | null };
+  RevealPaneWithId: null;
+  RunAction: null;
+  RunCommand: null;
+  RunCommandInPane: null;
+  SaveLayout: boolean;
+  SaveSession: boolean;
+  ScanHostFolder: null;
+  ScrollDown: null;
+  ScrollDownInPaneId: null;
+  ScrollToBottom: null;
+  ScrollToBottomInPaneId: null;
+  ScrollToTop: null;
+  ScrollToTopInPaneId: null;
+  ScrollUp: null;
+  ScrollUpInPaneId: null;
+  SendSigintToPaneId: null;
+  SendSigkillToPaneId: null;
+  SetContextMenu: null;
+  SetFloatingPanePinned: null;
+  SetPaneAgent: null;
+  SetPaneAgentActivity: null;
+  SetPaneAgentRun: null;
+  SetPaneBorderless: null;
+  SetPaneColor: null;
+  SetPaneFrameStyle: null;
+  SetPaneMetadata: boolean;
+  SetPaneRegexHighlights: null;
+  SetPaneSubtitle: null;
+  SetPaneTitlePrefix: null;
+  SetProjectContext: null;
+  SetQuitNotice: null;
+  SetSelectable: null;
+  SetSelfMouseSelectionSupport: null;
+  SetTabProjects: null;
+  SetTimeout: null;
+  ShowCursor: null;
+  ShowFloatingPanes: boolean;
+  ShowPaneWithId: null;
+  ShowSelf: null;
+  SpawnAgent: { branch: string | null; cwd: string | null; pane_id: { Terminal: Integer } };
+  StackPanes: null;
+  StartOrReloadPlugin: null;
+  Subscribe: null;
+  SubscribePaneOutput: null;
+  SwitchSession: null;
+  SwitchSessionDestination: Wire<"ClientReply">;
+  SwitchTabTo: null;
+  SwitchTabToId: null;
+  SwitchToMode: null;
+  TestPlugin: null;
+  ToggleActiveTabSync: null;
+  ToggleFloatingPanes: null;
+  ToggleFocusFullscreen: null;
+  ToggleFocusNoUiFullscreen: null;
+  TogglePaneBorderless: null;
+  TogglePaneEmbedOrEject: null;
+  TogglePaneEmbedOrEjectForPaneId: null;
+  TogglePaneFrames: null;
+  TogglePaneIdFullscreen: null;
+  ToggleTab: null;
+  UnblockCliPipeInput: null;
+  UndoRenamePane: null;
+  UndoRenameTab: null;
+  Unsubscribe: null;
+  UpdateMultipane: Wire<"ReplyMultipane">;
+  UpdateYinz: null;
+  UpdateYinzFromSource: null;
+  UpdateYinzPrerelease: null;
+  ValidateProjectMatch: Wire<"ValidatedProjectMatch">;
+  WarpPaneFromSession: string;
+  WarpPaneToSession: string;
+  WarpTabFromSession: string;
+  WarpTabToSession: string;
+  WatchFilesystem: null;
+  WebRequest: null;
+  Write: null;
+  WriteChars: null;
+  WriteCharsToPaneId: null;
+  WriteToPaneId: null;
+  YinzUpdateStatus: null;
 }
+// END generated CommandReplies
 
 type Direction = 'Left' | 'Right' | 'Up' | 'Down';
 
@@ -786,7 +1242,7 @@ interface PickOptions {
   timeoutMs?: number | null;
 }
 
-type PickCommand = { Start: { request_id: string; options: PickOptions } } | { Cancel: { request_id: string; timeout: boolean } } | "Request" | { Attach: { pane_id: number } } | { Complete: { result: { Ok: string | null } | { Err: string } } };
+type PickCommand = { Start: { request_id: string; options: PickOptions } } | { Cancel: { request_id: string; timeout: boolean } } | "Request" | { Attach: { pane_id: PaneId } } | { Complete: { result: { Ok: string | null } | { Err: string } } };
 
 interface ConfigurationNode {name: string; arguments: JsonValue[]; properties: Record<string, JsonValue>; children: ConfigurationNode[];}
 

@@ -601,7 +601,7 @@ compiler, make and Perl. [Build instructions](../README.md#install)
 | Typed byte positions can use the existing `{"$yinz-bytes": base64}` marker at the command, event and reply positions below. An ordinary JSON object with the same key stays unchanged. #399 covers event positions. #400 covers command and reply positions. | **Decision** |
 | Limits are values the host advertises in `Hello`. The v1 defaults are a 96 MiB payload cap, 64 KiB stderr bound and 30 s call deadline. The host fails the call if a runner exceeds the advertised payload cap. | **Decision** |
 | Pending Steel issue #29 changes the render budget carried through worker IPC. Because limits are advertised, this document stays valid whatever #29 settles; the v1 default values may change with it. | **Open** (default: the values above; settled by #29) |
-| The [v1 schema](schema/plugin-protocol-v1.schema.json) specifies public message and event tags and field names. Serde external tags use a string for a unit variant and a single-key object for a payload. | **Decision** (#399) |
+| The [v1 schema](schema/plugin-protocol-v1.schema.json) specifies public messages, events, commands and granted replies. Serde external tags use a string for a unit variant and a single-key object for a payload. | **Decision** (#399, #400) |
 
 **Implemented (#390, #458)** · `yinz_plugin_protocol::encode_command` consumes
 a typed `PluginCommand` and returns a fallible bare `serde_json::Value`.
@@ -736,7 +736,7 @@ still receive `DecodedResponse`, with raw bytes for `FsRead` and JSON for
 other results. Steel compacts the file buffer at the callback boundary.
 Denied replies and errors remain separate from granted successes.
 The host test harnesses observe granted replies across direct and queued
-paths (#513). Generated schemas remain with #400.
+paths (#513). See the generated command and reply schemas (#400).
 
 For the listed command byte envelopes, Rust readers also accept the
 supported positional struct forms, mixed with named forms as needed. `DataRows.rows` and the initial
@@ -2174,7 +2174,7 @@ owning issue.
 | Typed command encoding | `yinz-plugin-protocol/src/encode.rs` | Encode an owned bare command for the matching decoder using shared byte positions | #458 | **Implemented** |
 | Typed synchronous success models and SDK codec | `yinz-plugin-protocol/src/reply_models.rs`, `reply.rs` | Select and project bare successes for every command | #398 | **Implemented** |
 | Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
-| Hand-written PLUGIN_PROTOCOL.md | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Decision** |
+| PLUGIN_PROTOCOL.md reference | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Implemented** |
 | Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest preparation follows separately. | #402, #406 | **Implemented** for Steel |
 | Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |

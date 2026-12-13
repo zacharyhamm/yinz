@@ -59,7 +59,7 @@ const KINDS: [CommandType; 5] = [
     CommandType::GetPaneGitProbe,
 ];
 
-fn rows(first: Vec<u8>, second: Vec<u8>) -> DataRows {
+pub(super) fn rows(first: Vec<u8>, second: Vec<u8>) -> DataRows {
     DataRows {
         columns: vec!["left".into(), "right".into()],
         rows: vec![
@@ -74,7 +74,7 @@ fn rows(first: Vec<u8>, second: Vec<u8>) -> DataRows {
     }
 }
 
-fn catalog(first: Vec<u8>, second: Vec<u8>) -> Vec<DataEntityInfo> {
+pub(super) fn catalog(first: Vec<u8>, second: Vec<u8>) -> Vec<DataEntityInfo> {
     vec![
         DataEntityInfo {
             namespace: "plugin:file:///own.scm".into(),
@@ -93,14 +93,14 @@ fn catalog(first: Vec<u8>, second: Vec<u8>) -> Vec<DataEntityInfo> {
     ]
 }
 
-fn watch(rows: DataRows) -> DataWatchHandle {
+pub(super) fn watch(rows: DataRows) -> DataWatchHandle {
     DataWatchHandle {
         rows,
         watch_id: DataWatchId::new(12),
     }
 }
 
-fn probe(metadata: Vec<u8>, config: Vec<u8>) -> PaneGitProbe {
+pub(super) fn probe(metadata: Vec<u8>, config: Vec<u8>) -> PaneGitProbe {
     PaneGitProbe {
         metadata,
         config,
@@ -575,7 +575,7 @@ fn sdk_new_tab_replies_keep_nullable_identity_keys() {
     );
 }
 
-fn scrollback() -> (Value, PaneContents) {
+pub(super) fn scrollback() -> (Value, PaneContents) {
     (
         json!({"lines_above_viewport":["older"],"lines_below_viewport":[],"viewport":["line"],
             "selected_text":{"start":{"line":-2,"column":3},"end":{"line":1,"column":8}},
@@ -1328,7 +1328,7 @@ fn check_multipane(mut check: impl FnMut(Value, MultipaneInfo, bool)) {
     }
 }
 
-fn pane_tabs() -> (Value, PaneTabsInfo) {
+pub(super) fn pane_tabs() -> (Value, PaneTabsInfo) {
     let wire = json!({"id":34,"pane_id":{"Plugin":9},"tabs":[{"descriptor":{
         "label":"Files","location":"yinz:strider","configuration":{"a":"b"},"initial_cwd":"/résumé",
         "metadata":{"scope":{"target":null,"$yinz-bytes":"ordinary"}}},
@@ -1485,7 +1485,9 @@ fn recorded_legacy_plugin_info_pane_default_survives_sdk_decode() {
     );
 }
 
-fn inventory(current_server_only: bool) -> (Value, yinz_types::session_destination::Inventory) {
+pub(super) fn inventory(
+    current_server_only: bool,
+) -> (Value, yinz_types::session_destination::Inventory) {
     use yinz_types::session_destination::{Destination, Entry, Inventory};
     (
         json!({"current_machine":"CurrentServer","entries":[{"destination":{"Remote":"builder"},"name":"work",
@@ -1937,7 +1939,7 @@ fn sdk_cell_pixel_size_enforces_projection_bounds() {
     }
 }
 
-fn tab() -> (Value, TabInfo) {
+pub(super) fn tab() -> (Value, TabInfo) {
     use yinz_types::tab_bar::TabGroupInfo;
     (
         json!({"group":{"id":4,"name":"Work"},"position":1,"name":"Source","active":true,"panes_to_hide":0,
@@ -2063,7 +2065,7 @@ fn sdk_tab_info_enforces_projection_bounds() {
     }
 }
 
-fn pane() -> (Value, PaneInfo) {
+pub(super) fn pane() -> (Value, PaneInfo) {
     use yinz_types::{
         command::PaneTarget,
         data::{PaneInfoGeometry, PaneInfoProcess, PaneInfoRect},
@@ -2105,7 +2107,7 @@ fn pane() -> (Value, PaneInfo) {
     (wire, native)
 }
 
-fn sessions() -> (Value, SessionListSnapshot) {
+pub(super) fn sessions() -> (Value, SessionListSnapshot) {
     let (pane_wire, pane) = pane();
     let (tab_wire, tab) = tab();
     let peer_wire = json!({

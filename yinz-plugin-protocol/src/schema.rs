@@ -8,6 +8,23 @@ use schemars::{
 use serde_json::{json, Value};
 use std::{borrow::Cow, fs, path::Path};
 
+mod commands;
+pub(crate) mod docs;
+pub(crate) mod replies;
+
+fn reference(name: &str) -> Value {
+    json!({"$ref":format!("#/definitions/{name}")})
+}
+
+fn define(defs: &mut Value, name: &str, body: Value) -> Result<()> {
+    let definitions = defs.as_object_mut().context("missing definitions")?;
+    ensure!(
+        definitions.insert(name.to_owned(), body).is_none(),
+        "conflicting definition {name}"
+    );
+    Ok(())
+}
+
 struct PluginProtocolV1;
 
 impl JsonSchema for PluginProtocolV1 {
@@ -61,7 +78,7 @@ fn canonical(schema: &mut Schema) {
     object.entry("maximum").or_insert(max);
 }
 
-pub(crate) fn render() -> Result<Vec<u8>> {
+pub(crate) fn document() -> Result<Value> {
     let generator = SchemaSettings::draft07()
         .for_serialize()
         .with_transform(RecursiveTransform(canonical))
@@ -69,34 +86,70 @@ pub(crate) fn render() -> Result<Vec<u8>> {
     let mut document = generator
         .into_root_schema_for::<PluginProtocolV1>()
         .to_value();
+    let defs = &mut document["definitions"];
+    commands::project(defs).context("project command writers")?;
+    replies::constrain(defs).context("project reply writers")?;
     document.sort_all_objects();
-    let mut bytes = serde_json::to_vec_pretty(&document).context("serialize plugin schema")?;
+    Ok(document)
+}
+
+pub(crate) fn render(document: &Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(document).context("serialize plugin schema")?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-pub(crate) fn update(path: &Path, check: bool) -> Result<()> {
-    let bytes = render()?;
-    let existing = fs::read(path);
+pub(crate) fn update(path: &Path, guide: &Path, check: bool) -> Result<()> {
+    let document = document()?;
+    let bytes = render(&document)?;
+    let tables = docs::tables(&document)?;
+    let restore = || {
+        format!(
+            "restore {} and its generated markers, then run cargo x plugin-schema",
+            guide.display()
+        )
+    };
+    let source = fs::read_to_string(guide).with_context(restore)?;
+    let (updated, changed) = docs::splice(&source, &tables).with_context(restore)?;
+    let existing = match fs::read(path) {
+        Ok(saved) => Some(saved),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let stale = existing.as_deref() != Some(bytes.as_slice());
     if check {
-        let repair = || format!("{}: run cargo x plugin-schema", path.display());
-        let saved = existing.with_context(repair)?;
-        ensure!(saved == bytes, "stale schema at {}", repair());
-    } else if existing.as_deref().ok() != Some(bytes.as_slice()) {
+        let mut drift = Vec::new();
+        if stale {
+            drift.push(path.display().to_string());
+        }
+        if !changed.is_empty() {
+            drift.push(format!("{} ({})", guide.display(), changed.join(", ")));
+        }
+        ensure!(
+            drift.is_empty(),
+            "stale {}: run cargo x plugin-schema",
+            drift.join(", ")
+        );
+        return Ok(());
+    }
+    if stale {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
+    if !changed.is_empty() {
+        fs::write(guide, updated).with_context(|| format!("write {}", guide.display()))?;
+    }
     Ok(())
 }
 
-/// Write the workspace artifact, or compare it without changing the filesystem.
+/// Regenerate the schema and reference tables, or check both without writing.
 pub fn generate(check: bool) -> Result<()> {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs");
     update(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../docs/schema/plugin-protocol-v1.schema.json")
-            .as_path(),
+        &docs.join("schema/plugin-protocol-v1.schema.json"),
+        &docs.join("PLUGIN_PROTOCOL.md"),
         check,
     )
 }

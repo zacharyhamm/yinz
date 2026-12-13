@@ -102,6 +102,7 @@ impl PaneTarget {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct CommandToRun {
@@ -159,6 +160,7 @@ impl<'de> Deserialize<'de> for CommandToRun {
 }
 
 /// Git setup Yinz performs before opening a command pane.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitCheckout {
     Current,

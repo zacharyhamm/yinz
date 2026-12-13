@@ -58,6 +58,7 @@ pub const RESERVED_ATTR_NAMES: &[&str] = &[
 ];
 
 /// The storage class of a declared attribute.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttrKind {
     Text,
@@ -268,6 +269,7 @@ impl<T: Into<DataValue>> From<Option<T>> for DataValue {
 /// AttrDef::text("summary").full_text();
 /// AttrDef::int("updated_at_ms").indexed().required().default(0i64);
 /// ```
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttrDef {
     pub name: String,
@@ -353,6 +355,7 @@ impl AttrDef {
 /// `version` is the plugin's own bookkeeping. The host migrates by diffing the stored definition
 /// against the incoming one, not by comparing versions, so bumping it is only required to
 /// authorise a destructive change.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityDef {
     pub name: String,
@@ -551,6 +554,7 @@ pub fn validate_namespace(namespace: Option<&str>) -> Result<(), DataError> {
 }
 
 /// Sort direction for a fetch.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortDir {
     Asc,
@@ -571,6 +575,7 @@ impl SortDir {
 /// Combine with [`Pred::and`], [`Pred::or`] and `!`. Every leaf names an attribute; the
 /// host checks that the attribute is declared before compiling anything, so a typo is an error
 /// rather than an empty result set.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Pred {
     Eq(String, DataValue),
@@ -774,6 +779,7 @@ impl std::ops::Not for Pred {
 /// `limit` is clamped to [`MAX_FETCH_ROWS`] and rows are additionally cut off at
 /// [`MAX_FETCH_BYTES`]; either truncation sets [`DataRows::truncated`] and supplies a
 /// `next_cursor` to pass back as `after_id`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FetchRequest {
     /// `None` for the calling plugin's own namespace.
@@ -885,6 +891,7 @@ impl FetchRequest {
 /// the row is still at the revision the caller read, and the whole batch is refused with
 /// [`DataError::Conflict`] otherwise. See [`REV_ABSENT`] for the "and it must not exist yet"
 /// case. Without it a write is unconditional, which is what every write was before this existed.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Mutation {
     /// Insert a row, or replace the one with this `uid` if it exists. With `uid` unset it always
@@ -1187,6 +1194,7 @@ impl DataRows {
 }
 
 /// What a batch of mutations did.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ApplyReport {
     pub rows_written: u64,
@@ -1244,6 +1252,7 @@ impl From<WriteError> for String {
 }
 
 /// What the store did in response to a schema declaration.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DataSchemaInfo {
     /// The namespace the entity ended up in — the resolved private one when the request left it
@@ -1267,6 +1276,7 @@ pub struct DataSchemaInfo {
 /// The whole definition rather than a summary: an author's next move after discovering an entity
 /// is to write a fetch against it, and that needs the attribute names, their kinds, and which of
 /// them are indexed or full-text searchable.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataEntityInfo {
     /// The namespace it lives in, always spelled out — a catalog spans namespaces, so an entity
@@ -1279,6 +1289,7 @@ pub struct DataEntityInfo {
 }
 
 /// How much a watch wants to be told when its results change.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WatchMode {
     /// Send the rows themselves, under the same limits as a fetch.
@@ -1293,6 +1304,7 @@ pub enum WatchMode {
 ///
 /// The initial rows come back with the handle so that a plugin doesn't have to fetch and watch
 /// separately, and can't miss a change in the gap between the two.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DataWatchHandle {
     pub watch_id: DataWatchId,

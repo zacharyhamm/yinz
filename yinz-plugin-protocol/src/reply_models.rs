@@ -28,6 +28,7 @@ use yinz_types::{
 use crate::{reply::Projection, reply_shape::WireShape, LaunchReply};
 
 /// The focused tab and pane reported by a granted `GetFocusedPaneInfo`.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusedPaneInfo {
     pub tab_id: u32,
@@ -35,6 +36,7 @@ pub struct FocusedPaneInfo {
 }
 
 /// The dumped layout text and its explicitly nullable metadata.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DumpSessionLayout {
     pub layout: String,
@@ -42,12 +44,14 @@ pub struct DumpSessionLayout {
 }
 
 /// The local repository match returned by `ValidateProjectMatch`.
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatedProjectMatch {
     pub root: String,
     pub provider_identity: String,
     pub display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "schema"), schemars(required))]
     pub branch: Option<String>,
 }
 
@@ -137,6 +141,20 @@ macro_rules! reply_models {
         }
 
         impl ReplyModel {
+            #[cfg(any(test, feature = "schema"))]
+            pub(crate) fn schema(self, generator: &mut schemars::SchemaGenerator) -> (&'static str, schemars::Schema) {
+                match self {
+                    $(Self::$model => (stringify!($model), generator.subschema_for::<$payload>()),)*
+                    Self::Pick => ("Pick", generator.subschema_for::<Option<PickRequest>>()),
+                    Self::Launch(model) => crate::schema::replies::launch(model),
+                    Self::FsRead => ("FsRead", generator.subschema_for::<yinz_types::data::CompactBytes>()),
+                    Self::DataFetch => ("DataFetch", generator.subschema_for::<DataRows>()),
+                    Self::DataWatch => ("DataWatch", generator.subschema_for::<DataWatchHandle>()),
+                    Self::DataCatalog => ("DataCatalog", generator.subschema_for::<Vec<DataEntityInfo>>()),
+                    Self::GitProbe => ("GitProbe", generator.subschema_for::<Option<PaneGitProbe>>()),
+                }
+            }
+
             pub(crate) fn decode(self, command: &CommandType, value: Value) -> Result<TypedReply> {
                 Ok(match self {
                     $(Self::$model => {

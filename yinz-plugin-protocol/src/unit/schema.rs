@@ -18,6 +18,17 @@ use yinz_types::{
     plugin_data::DataValue,
 };
 
+#[path = "schema/commands.rs"]
+mod commands;
+#[path = "schema/docs.rs"]
+mod docs;
+#[path = "schema/inventory.rs"]
+mod inventory;
+#[path = "schema/replies.rs"]
+mod replies;
+
+const GUIDE: &str = include_str!("../../../docs/PLUGIN_PROTOCOL.md");
+
 const HOST: &str = include_str!("v1/host.json");
 const RUNNER: &str = include_str!("v1/runner.json");
 
@@ -34,8 +45,10 @@ fn plugin_schema_is_current() {
 fn plugin_schema_is_deterministic_and_check_is_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("missing/schema.json");
+    let guide = tmp.path().join("PLUGIN_PROTOCOL.md");
+    fs::write(&guide, GUIDE).unwrap();
     let stale = || {
-        let error = schema::update(&path, true).unwrap_err();
+        let error = schema::update(&path, &guide, true).unwrap_err();
         let message = format!("{error:#}");
         assert!(
             message.contains("cargo x plugin-schema") && message.contains(path.to_str().unwrap()),
@@ -44,8 +57,8 @@ fn plugin_schema_is_deterministic_and_check_is_read_only() {
     };
     stale();
     assert!(!path.parent().unwrap().exists());
-    let bytes = schema::render().unwrap();
-    assert_eq!(bytes, schema::render().unwrap());
+    let bytes = schema::render(&schema::document().unwrap()).unwrap();
+    assert_eq!(bytes, schema::render(&schema::document().unwrap()).unwrap());
     assert!(bytes.ends_with(b"}\n"));
     let mut sorted: Value = serde_json::from_slice(&bytes).unwrap();
     sorted.sort_all_objects();
@@ -54,9 +67,9 @@ fn plugin_schema_is_deterministic_and_check_is_read_only() {
         &bytes[..bytes.len() - 1]
     );
     for _ in 0..2 {
-        schema::update(&path, false).unwrap();
+        schema::update(&path, &guide, false).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        schema::update(&path, true).unwrap();
+        schema::update(&path, &guide, true).unwrap();
     }
     for drift in [
         bytes[..bytes.len() - 1].to_vec(),
@@ -367,10 +380,26 @@ fn plugin_schema_host_omissions() {
     let mut extra = load.clone();
     extra["Call"]["extra"] = json!(true);
     message(&extra, true, false, "unknown field");
+    let path = "/HostCall/command";
+    message(
+        &replace(&runner[1], path, json!({MARKER:"%%%"})),
+        false,
+        false,
+        path,
+    );
+    message(
+        &replace(
+            &runner[1],
+            path,
+            json!({"ValidateProjectMatch":{MARKER:"%%%"}}),
+        ),
+        false,
+        true,
+        path,
+    );
     for (base, path, direction) in [
         (&host[1], "/Initialize/runner", true),
         (&host[23], "/HostReply/reply/Ok", true),
-        (&runner[1], "/HostCall/command", false),
     ] {
         message(
             &replace(base, path, json!({MARKER:"%%%"})),
@@ -1498,4 +1527,9 @@ fn plugin_schema_hooks_and_providers() {
         scroll["ActionComplete"][0]["ScrollUpAt"]["position"],
         json!({"line":-1,"column":2})
     );
+}
+
+#[test]
+fn plugin_schema_command_inventory_and_docs() {
+    inventory::inventory();
 }
