@@ -873,6 +873,7 @@ struct DiskSource {
     main: Option<PathBuf>,
     runner_main: Option<MainConfigRevision>,
     previous: Option<Config>,
+    runner_echo: bool,
     runner_only_baseline: PluginRunners,
 }
 
@@ -914,9 +915,10 @@ impl DiskSource {
         }
         // An in-place rewrite may temporarily omit unrelated settings. Compare
         // the fragment with the last accounted view too, since the candidate
-        // can include unrelated client overrides.
+        // can include unrelated client overrides. As in runner_projection, a
+        // second save can repeat the table while its echo is still pending.
         if let Some(old) = &self.previous
-            && old.plugin_runners != resolved.plugin_runners
+            && (self.runner_echo || old.plugin_runners != resolved.plugin_runners)
             && !SessionConfiguration::same_disk_settings(old, resolved)
             && self.settings_match(fragment, candidate, old)
         {
@@ -977,6 +979,7 @@ impl SessionMetaData {
             main: self.config_file_path.clone(),
             runner_main: state.runner_main.clone(),
             previous: state.disk_view.clone(),
+            runner_echo: state.runner_echo,
             runner_only_baseline: state.runner_only_baseline.clone().unwrap_or_default(),
         }
     }

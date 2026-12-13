@@ -1956,28 +1956,48 @@ mod rebind_saves {
         }
     }
 
+    enum MixedSaveSetup {
+        Initial,
+        ClientOverride,
+        PendingRunnerSave,
+    }
+
     #[test]
     fn plugin_runners_mixed_save_matching_echo() {
-        check_mixed_save_echo(None, false);
+        check_mixed_save_echo(None, MixedSaveSetup::Initial);
     }
 
     #[test]
     fn plugin_runners_mixed_save_during_main_rewrite() {
-        check_mixed_save_echo(Some("/bin/sh"), false);
-        check_mixed_save_echo(Some("/bin/sh"), true);
-        check_mixed_save_echo(Some("/bin/zsh"), false);
+        check_mixed_save_echo(Some("/bin/sh"), MixedSaveSetup::Initial);
+        check_mixed_save_echo(Some("/bin/sh"), MixedSaveSetup::ClientOverride);
+        check_mixed_save_echo(Some("/bin/zsh"), MixedSaveSetup::Initial);
     }
 
-    fn check_mixed_save_echo(rewritten_shell: Option<&str>, client_override: bool) {
+    #[test]
+    fn plugin_runners_mixed_save_during_main_rewrite_with_pending_echo() {
+        check_mixed_save_echo(Some("/bin/sh"), MixedSaveSetup::PendingRunnerSave);
+        check_mixed_save_echo(Some("/bin/zsh"), MixedSaveSetup::PendingRunnerSave);
+    }
+
+    fn check_mixed_save_echo(rewritten_shell: Option<&str>, setup: MixedSaveSetup) {
         use PluginInstruction::*;
 
         let f = Fixture::new(&[CLIENT]);
         let primary = |shell: &str| format!("default_shell \"{shell}\"\nmouse_mode false\n{A}");
         let seed = f.seed(&primary("/bin/sh"));
-        if client_override {
-            f.apply(CLIENT, r#"default_shell "/bin/zsh""#, false, false)
-                .unwrap();
-            f.drain();
+        match setup {
+            MixedSaveSetup::Initial => {},
+            MixedSaveSetup::ClientOverride => {
+                f.apply(CLIENT, r#"default_shell "/bin/zsh""#, false, false)
+                    .unwrap();
+                f.drain();
+            },
+            MixedSaveSetup::PendingRunnerSave => {
+                // Both saves see B/S before the watcher delivers either write.
+                // Keep the first publication queued to check for duplicates.
+                f.apply(CLIENT, B, true, false).unwrap();
+            },
         }
         let mixed = format!("{B}\nmouse_mode false");
         if let Some(shell) = rewritten_shell {
