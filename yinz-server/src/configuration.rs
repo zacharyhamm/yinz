@@ -1070,6 +1070,7 @@ impl DiskSource {
             // still shared if the winning aliases leave its inputs unchanged.
             let touches_tabs = overlay_identity_changed(active, &shared);
             reconcile_shadowed_settings(&mut shared, &replayed, resolved);
+            let retained_tabs = !overlay_identity_changed(active, &shared);
             // The host resolves load_plugins against the delivered alias map.
             // Restore its session dependencies before checking tabs that may
             // use the same names, leaving unrelated thread aliases intact.
@@ -1088,6 +1089,20 @@ impl DiskSource {
                 })
             };
             let overlays = match recovery {
+                _ if retained_tabs && tabs_changed => {
+                    // Only the restored background aliases changed the retained
+                    // group. Choose one reconciled replacement for the session:
+                    // detection reads the first map and the screen keeps the last.
+                    let source = save
+                        .staged
+                        .runtime_config
+                        .iter()
+                        .filter(|(id, _)| !failed_replays.contains(*id))
+                        .min_by_key(|(id, _)| **id)
+                        .map_or(&save.candidate, |(_, config)| config);
+                    copy_overlay(&mut shared, source);
+                    OverlayDelivery::Shared
+                },
                 Some(recovery) if recovery.explicit_tabs || tabs_changed => {
                     OverlayDelivery::ClientTabsOnly
                 },
@@ -1530,6 +1545,14 @@ fn reconcile_overlay(live: &mut Config, disk: &Config) {
             restore_overlay_aliases(live, disk);
         }
     }
+}
+
+fn copy_overlay(live: &mut Config, source: &Config) {
+    restore_overlay_aliases(live, source);
+    live.overlay_tab_plugins
+        .clone_from(&source.overlay_tab_plugins);
+    live.overlay_tab_fallback
+        .clone_from(&source.overlay_tab_fallback);
 }
 
 fn restore_overlay_aliases(live: &mut Config, source: &Config) {
@@ -2494,13 +2517,7 @@ impl OverlayDelivery {
         let Some(&(_, fallback)) = sources.first() else {
             return;
         };
-        restore_overlay_aliases(shared, fallback);
-        shared
-            .overlay_tab_plugins
-            .clone_from(&fallback.overlay_tab_plugins);
-        shared
-            .overlay_tab_fallback
-            .clone_from(&fallback.overlay_tab_fallback);
+        copy_overlay(shared, fallback);
         *self = Self::Shared;
     }
 
