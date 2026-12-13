@@ -1811,6 +1811,12 @@ A headless session switch ends the capture with a nonzero exit and reports the
 source, requested destination and last applied frame, or that the switch
 preceded the first repaint.
 
+During shutdown, a headless recorder may save a frame but fail to acknowledge
+it. It waits up to one second for the session to exit, within any remaining
+capture time. A normal exit still succeeds. If the recorder skips any later
+frames while waiting, it warns once on stderr with the recording path and
+last saved frame number. Replay ends at that frame.
+
 ```sh
 yinz terminal demo --create --headless --duration-secs 5 --record demo.frames
 ```

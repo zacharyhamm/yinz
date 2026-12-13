@@ -1059,12 +1059,17 @@ fn headless_frame_ack_failure_waits_for_the_attachments_exit() {
     let fixture = NativeFixture::new();
     let (proxy, listener) = scripted_listener(SESSION);
     let owner = [0x22; 16];
-    for (index, ending) in [
-        Ending::Exit(ExitReason::Normal),
-        Ending::Exit(ExitReason::NormalDetached),
-        Ending::Exit(ExitReason::Error("session failed during shutdown".into())),
-        Ending::Eof,
-        Ending::Silent,
+    for (index, (ending, last_saved, queued_frames)) in [
+        (Ending::Exit(ExitReason::Normal), 1, 0),
+        (Ending::Exit(ExitReason::Normal), 1, 1),
+        (Ending::Exit(ExitReason::NormalDetached), 9, 2),
+        (
+            Ending::Exit(ExitReason::Error("session failed during shutdown".into())),
+            1,
+            1,
+        ),
+        (Ending::Eof, 1, 1),
+        (Ending::Silent, 1, 1),
     ]
     .into_iter()
     .enumerate()
@@ -1094,19 +1099,21 @@ fn headless_frame_ack_failure_waits_for_the_attachments_exit() {
             Server::NativeRenderResult(caps::Decision::Selected(offer.select(None).unwrap())),
         );
 
-        let mut frame = yinz_types::structured_render::FrameBuilder::new(80, 24, 1);
+        let mut frame = yinz_types::structured_render::FrameBuilder::new(80, 24, last_saved);
         frame.set_full_repaint(true);
         let frame = frame.finish();
         let mut expected = (frame.len() as u32).to_le_bytes().to_vec();
         expected.extend_from_slice(&frame);
         send(&owner, Server::RenderFrame { frame });
         // Drain queued frames without resuming capture or retrying the failed ACK.
-        send(
-            &owner,
-            Server::RenderFrame {
-                frame: yinz_types::structured_render::FrameBuilder::new(80, 24, 2).finish(),
-            },
-        );
+        for seq in last_saved + 1..=last_saved + queued_frames {
+            send(
+                &owner,
+                Server::RenderFrame {
+                    frame: yinz_types::structured_render::FrameBuilder::new(80, 24, seq).finish(),
+                },
+            );
+        }
         // A stale exit cannot settle the failed write on this attachment.
         send(
             &[0x11; 16],
@@ -1125,8 +1132,19 @@ fn headless_frame_ack_failure_waits_for_the_attachments_exit() {
             Ending::Silent => {},
         }
         let output = child.wait_with_output().unwrap();
-        assert_eq!(fs::read(capture).unwrap(), expected);
+        assert_eq!(fs::read(&capture).unwrap(), expected);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if queued_frames == 0 {
+            assert!(stderr.is_empty(), "{stderr}");
+        } else {
+            let warning = format!(
+                "warning: recording {} ends at frame {last_saved}.",
+                capture.display()
+            );
+            assert_eq!(stderr.matches("warning: recording").count(), 1, "{stderr}");
+            assert!(stderr.contains(&warning), "{stderr}");
+            assert!(stderr.contains("Later frames were skipped"), "{stderr}");
+        }
         match ending {
             Ending::Exit(ExitReason::Error(reason)) => {
                 assert!(!output.status.success());

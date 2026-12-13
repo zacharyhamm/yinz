@@ -1328,7 +1328,18 @@ pub fn headless_since(
     args: &TerminalArgs,
     started: Instant,
 ) -> Result<()> {
-    let result = capture_headless(&mut connection, args, started);
+    let mut skipped_after = None;
+    let result = capture_headless(&mut connection, args, started, &mut skipped_after);
+    // Keep stderr I/O outside the bounded wait for the server's exit.
+    if let (Some(path), Some(seq)) = (&args.record, skipped_after) {
+        writeln!(
+            std::io::stderr(),
+            "warning: recording {} ends at frame {seq}. Later frames were skipped because Yinz could not acknowledge that frame.",
+            path.display()
+        )
+        .context("report incomplete headless recording")
+        .non_fatal();
+    }
     if connection.indexed {
         result.map_err(|error| indexed_attachment_error(&connection.name, error))
     } else {
@@ -1400,6 +1411,7 @@ fn capture_headless(
     connection: &mut Connection,
     args: &TerminalArgs,
     started: Instant,
+    skipped_after: &mut Option<u64>,
 ) -> Result<()> {
     let size = args.opening_size();
     let mut state = TerminalState::new(size.rows, size.cols);
@@ -1493,6 +1505,10 @@ fn capture_headless(
                         let until = Instant::now() + FRAME_ACK_EXIT_GRACE;
                         finish = Some(finish.map_or(until, |end| end.min(until)));
                     }
+                },
+                ServerToClientMsg::RenderFrame { .. } => {
+                    // The unacknowledged frame was saved. Only later frames are lost.
+                    *skipped_after = last_frame;
                 },
                 ServerToClientMsg::Exit {
                     exit_reason: yinz_ipc::ipc::ExitReason::Error(message),
