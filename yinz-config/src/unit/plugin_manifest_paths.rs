@@ -3215,6 +3215,9 @@ impl<'a> Monitor<'a> {
 impl Observations for Monitor<'_> {
     fn dispatch(&self, site: &Site, request: Request<'_>) -> NativeResult {
         self.reap();
+        if site.stage == Closing && site.operation == Op::WholeStat {
+            assert!(self.active.borrow().is_empty());
+        }
         #[cfg(target_os = "macos")]
         if matches!(request.call, Call::Filesystem) {
             let events = self.events.borrow();
@@ -5785,6 +5788,56 @@ fn sweep_cutoffs<'a>(control: &Run<'_>, run_at: impl Fn(usize) -> Run<'a>) {
         }
         i += count;
     }
+}
+
+#[test]
+fn confirmation_native_independent_passes() {
+    isolated("confirmation_native_independent_passes", |census| {
+        let tree = Layout::new();
+        let path = cstr(POPPED);
+        if !confirmation_capable(&tree.nested, &path) {
+            return;
+        }
+        let monitor = Monitor::new(
+            &census,
+            Script {
+                reads: Reads::Team,
+                ..Script::default()
+            },
+        );
+        let mut start = 0;
+        let mut costs = Vec::new();
+        super::paths::validation::independent_pass_fixture(
+            tree.nested.as_fd(),
+            tree.repo.as_fd(),
+            &path,
+            &monitor,
+            |spent| {
+                monitor.finish();
+                let events = monitor.events.borrow();
+                let pass = &events[start..];
+                assert!(pass[0].matches(Initial, Original, Op::WholeStat));
+                assert!(pass[1].matches(Initial, Original, Op::BaseHeldStat));
+                assert!(pass[1].site.expected.is_none());
+                assert!(pass
+                    .iter()
+                    .all(|e| e.site.stage == Initial && e.site.operation != Op::Replay));
+                for side in [Original, Rooted] {
+                    assert!(pass
+                        .iter()
+                        .any(|e| e.matches(Initial, side, Op::TerminalNamedStat)));
+                }
+                assert!(pass.iter().any(|e| e.matches(Initial, Recovery, Op::Adopt)));
+                assert_eq!(spent, events.iter().map(Event::units).sum::<usize>());
+                costs.push(pass.iter().map(Event::units).sum::<usize>());
+                start = events.len();
+            },
+        )
+        .unwrap();
+        assert_eq!(costs.len(), 2);
+        assert_eq!(monitor.peak.get(), 3);
+        eprintln!("independent passes restored, units {costs:?}");
+    });
 }
 
 #[test]

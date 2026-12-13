@@ -1,6 +1,9 @@
 //! Point-in-time named confirmation. All validation handles are temporary.
+mod owners;
+
 use super::*;
-use std::{collections::HashMap, os::fd::IntoRawFd, ptr::NonNull};
+use owners::{Cursor, Owner};
+use std::collections::HashMap;
 use ManifestPathStep as Step;
 use NativePathMetadata as Tuple;
 use ValidationOperation as Op;
@@ -688,6 +691,14 @@ impl Site {
         })
     }
 
+    fn required_selection(&self, selection: NativeSelection) -> ProofResult<Tuple> {
+        selection.required().map_err(|gap| {
+            let mut error = self.gap(gap, selection.metadata());
+            error.native = Some(NativeOperation::Statx);
+            error
+        })
+    }
+
     fn unexpected_presence(&self, observed: NativeSelection) -> Box<Self> {
         let mut error = match observed.required() {
             Ok(tuple) => {
@@ -812,6 +823,16 @@ impl Observations for Native {
     }
 }
 
+// Both roles stay borrowed. A Git declaration can have a different held
+// containment root, but selection and qualification always use the parent.
+#[derive(Clone, Copy)]
+struct Input<'base, 'root, 'path> {
+    manifest_parent: BorrowedFd<'base>,
+    containment_root: BorrowedFd<'root>,
+    path: &'path CStr,
+    pre_build: bool,
+}
+
 struct Proof<'a> {
     remaining: usize,
     observations: &'a dyn Observations,
@@ -820,6 +841,15 @@ struct Proof<'a> {
 }
 
 impl<'a> Proof<'a> {
+    fn new(remaining: usize, observations: &'a dyn Observations) -> Self {
+        Self {
+            remaining,
+            observations,
+            joins: Vec::new(),
+            scoped: Vec::new(),
+        }
+    }
+
     fn charge(&mut self, site: &Site, cost: usize) -> ProofResult<()> {
         let next = self.remaining.checked_sub(cost);
         #[cfg(test)]
@@ -846,14 +876,8 @@ impl<'a> Proof<'a> {
         // entry comparison and its stat are indivisible, even on failure.
         let hit = site.operation == Op::EntryNamedStat && site.original.is_some();
         let reply = native::acquire(request, |attempt| {
-            let extra = match attempt.call {
-                Call::OpenAt { .. } | Call::Scoped(_) => 1,
-                #[cfg(target_os = "linux")]
-                Call::Qualify(_) => 1,
-                Call::ReadLink { capacity, .. } => capacity.div_ceil(64),
-                _ => usize::from(hit),
-            };
-            self.charge(site, 1 + extra).ok()?;
+            self.charge(site, owners::attempt_cost(attempt.call, hit))
+                .ok()?;
             let result = self.observations.dispatch(site, attempt);
             if hit {
                 self.observations.comparison(site);
@@ -886,29 +910,9 @@ impl<'a> Proof<'a> {
         Ok(reply)
     }
 
-    fn selection(
-        &mut self,
-        site: &Site,
-        base: BorrowedFd<'_>,
-        path: &CStr,
-        initial: &mut Option<NativeSelection>,
-    ) -> ProofResult<Option<Tuple>> {
-        let selection = self.request(site, followed(base, path))?.selection();
-        if site.stage == Initial {
-            *initial = Some(selection);
-            if selection
-                .file_type()
-                .is_some_and(|kind| kind != libc::S_IFREG)
-            {
-                return Ok(None);
-            }
-        }
-        let metadata = selection.required().map_err(|gap| {
-            let mut error = site.gap(gap, selection.metadata());
-            error.native = Some(NativeOperation::Statx);
-            error
-        })?;
-        Ok(Some(metadata))
+    fn whole(&mut self, input: Input<'_, '_, '_>, site: &Site) -> ProofResult<NativeSelection> {
+        self.request(site, followed(input.manifest_parent, input.path))
+            .map(Reply::selection)
     }
 
     fn stat(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<Tuple> {
@@ -923,10 +927,6 @@ impl<'a> Proof<'a> {
         .map(Reply::metadata)
     }
 
-    fn open(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<Owner> {
-        self.open_fd(site, fd, call).map(Owner::new)
-    }
-
     // Both public proof records own a CString. Pay before copying even
     // for an edge later popped by .. or a scoped attempt that fails.
     fn copy_expanded_name(&mut self, site: &Site, name: &CStr) -> ProofResult<CString> {
@@ -935,52 +935,6 @@ impl<'a> Proof<'a> {
         #[cfg(test)]
         links::copied_name(&owned);
         Ok(owned)
-    }
-
-    fn open_fd(&mut self, site: &Site, fd: BorrowedFd<'_>, call: Call<'_>) -> ProofResult<OwnedFd> {
-        if site.side == Rooted
-            && site.operation == Op::ForwardSearchOpen
-            && let Call::OpenAt { name, .. } = call
-        {
-            let attempt_name = if let Some(expanded) = site.expanded_name() {
-                let mut copy = site.clone();
-                copy.operation = Op::CopyScopedName;
-                Some(self.copy_expanded_name(&copy, expanded)?)
-            } else {
-                None
-            };
-            let scoped = self.request(
-                site,
-                Request {
-                    fd: fd.as_raw_fd(),
-                    phase: None,
-                    call: Call::Scoped(name),
-                },
-            );
-            if !matches!(&scoped, Err(e) if e.reason == Reason::Exhausted) {
-                self.scoped.push(ScopedAttempt {
-                    stage: site.stage,
-                    recovered_prefix: site.recovered_prefix,
-                    position: site.position,
-                    name: attempt_name.unwrap_or_else(|| name.to_owned()),
-                    errno: scoped.as_ref().err().and_then(|e| e.errno),
-                });
-            }
-            match scoped {
-                Ok(fd) => return Ok(fd.directory()),
-                Err(e) if e.errno.is_some_and(native::unsupported) => {},
-                Err(e) => return Err(e),
-            }
-        }
-        self.request(
-            site,
-            Request {
-                fd: fd.as_raw_fd(),
-                phase: None,
-                call,
-            },
-        )
-        .map(Reply::directory)
     }
 
     fn compare(&mut self, site: &mut Site, expected: Tuple, observed: Tuple) -> ProofResult<()> {
@@ -1022,151 +976,6 @@ impl<'a> Proof<'a> {
         });
         Ok(())
     }
-
-    fn stream(&mut self, site: &mut Site, parent: BorrowedFd<'_>) -> ProofResult<Stream<'a>> {
-        site.operation = Op::ReadableOpen;
-        let fd = self.open_fd(
-            site,
-            parent,
-            Call::OpenAt {
-                name: c".",
-                flags: libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            },
-        )?;
-        site.operation = Op::Adopt;
-        let raw = fd.as_raw_fd();
-        let adopted = self.charge(site, 1).and_then(|()| {
-            #[cfg(test)]
-            let injected = self.observations.adoption_error(site, raw);
-            #[cfg(not(test))]
-            let injected: Option<i32> = None;
-            let ptr = if let Some(error) = injected {
-                // SAFETY: the test shim sets only this thread's native errno.
-                unsafe { *errno_slot() = error };
-                std::ptr::null_mut()
-            } else {
-                // SAFETY: fd remains owned until the stream takes it on success.
-                unsafe { libc::fdopendir(raw) }
-            };
-            NonNull::new(ptr).ok_or_else(|| site.io(errno()))
-        });
-        match adopted {
-            Err(error) => {
-                self.observations.release(raw, false, true);
-                drop(fd);
-                self.observations.release(raw, false, false);
-                Err(error)
-            },
-            Ok(dir) => {
-                let stream = Stream {
-                    dir,
-                    fd: fd.into_raw_fd(),
-                    observations: self.observations,
-                };
-                #[cfg(test)]
-                self.observations
-                    .adopted(raw, unsafe { libc::dirfd(dir.as_ptr()) });
-                Ok(stream)
-            },
-        }
-    }
-
-    fn read(&mut self, site: &Site, stream: &mut Stream<'_>) -> ProofResult<Option<CString>> {
-        self.charge(site, 1)?;
-        if let Some(result) = self.observations.read(site) {
-            let Some(name) = result.map_err(|e| site.io(e))? else {
-                return Ok(None);
-            };
-            let bytes = name.as_bytes_with_nul();
-            // SAFETY: scripted bytes remain owned throughout the copy.
-            return unsafe { self.record_name(site, bytes.as_ptr(), bytes.len()) }.map(Some);
-        }
-        stream.native_read(self, site)
-    }
-
-    // SAFETY: the caller must retain exclusive access to the record. Bytes
-    // through the first NUL are initialized and within the supplied extent.
-    unsafe fn record_name(
-        &mut self,
-        site: &Site,
-        ptr: *const u8,
-        extent: usize,
-    ) -> ProofResult<CString> {
-        let mut work = site.clone();
-        work.operation = Op::ScanEntry;
-        for index in 0..extent {
-            if index % 64 == 0 {
-                self.charge(&work, 1)?;
-            }
-            // SAFETY: stop before padding, within the checked record.
-            if unsafe { *ptr.add(index) } == 0 {
-                if index == 0 {
-                    break;
-                }
-                work.operation = Op::CopyEntry;
-                let len = index + 1;
-                self.charge(&work, len.div_ceil(64))?;
-                // SAFETY: exactly one final NUL, checked above.
-                let owned = unsafe {
-                    CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(ptr, len))
-                }
-                .to_owned();
-                #[cfg(test)]
-                self.observations.copied_entry(&owned);
-                return Ok(owned);
-            }
-        }
-        Err(work.stop(Reason::InvalidRecord))
-    }
-}
-
-// Keep validation-only owners separate from discovery's public handoff.
-// In tests bracket the actual close so even immediate fd reuse is observable.
-struct Owner(Option<OwnedFd>);
-impl Owner {
-    fn new(fd: OwnedFd) -> Self {
-        Self(Some(fd))
-    }
-}
-impl AsFd for Owner {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_ref().expect("live owner").as_fd()
-    }
-}
-#[cfg(test)]
-impl Drop for Owner {
-    fn drop(&mut self) {
-        let fd = self.as_fd().as_raw_fd();
-        audit::closing(fd, true);
-        drop(self.0.take());
-        audit::closing(fd, false);
-    }
-}
-enum Cursor<'a> {
-    Base(BorrowedFd<'a>),
-    Reached(Owner),
-}
-impl AsFd for Cursor<'_> {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Base(fd) => *fd,
-            Self::Reached(owner) => owner.as_fd(),
-        }
-    }
-}
-
-struct Stream<'a> {
-    dir: NonNull<libc::DIR>,
-    fd: RawFd,
-    observations: &'a dyn Observations,
-}
-impl Drop for Stream<'_> {
-    fn drop(&mut self) {
-        self.observations.release(self.fd, true, true);
-        // SAFETY: this guard uniquely owns the adopted directory stream.
-        unsafe { libc::closedir(self.dir.as_ptr()) };
-        self.observations.release(self.fd, true, false);
-    }
 }
 
 pub(in super::super) fn errno_slot() -> *mut libc::c_int {
@@ -1181,53 +990,10 @@ pub(in super::super) fn errno_slot() -> *mut libc::c_int {
     }
 }
 
-impl Stream<'_> {
-    fn native_read(&mut self, proof: &mut Proof<'_>, site: &Site) -> ProofResult<Option<CString>> {
-        // SAFETY: the current thread's errno slot remains valid through the call.
-        // No tracing, allocations, or even another errno accessor before capture.
-        unsafe {
-            let slot = errno_slot();
-            *slot = 0;
-            // SAFETY: the guard holds the adopted stream until the name is copied.
-            #[cfg(test)]
-            let injected = self.observations.raw_read_error(*slot);
-            #[cfg(not(test))]
-            let injected: Option<i32> = None;
-            let entry = if let Some(error) = injected {
-                *slot = error;
-                std::ptr::null_mut()
-            } else {
-                libc::readdir(self.dir.as_ptr())
-            };
-            if entry.is_null() {
-                let saved = *slot;
-                return if saved == 0 {
-                    Ok(None)
-                } else {
-                    Err(site.io(saved))
-                };
-            }
-            // d_reclen includes the header and any trailing padding. Avoid a
-            // reference to the whole dirent (the returned record can be shorter).
-            let offset = std::mem::offset_of!(libc::dirent, d_name);
-            let extent = usize::from((*entry).d_reclen)
-                .checked_sub(offset)
-                .filter(|&n| n > 0)
-                .ok_or_else(|| site.stop(Reason::InvalidRecord))?;
-            let ptr = entry.cast::<u8>().add(offset);
-            proof.record_name(site, ptr, extent).map(Some)
-        }
-    }
-}
 #[cfg(test)]
 pub(in super::super) fn copy_name_fixture(name: &CStr, remaining: usize) -> ProofResult<CString> {
-    Proof {
-        remaining,
-        observations: &Native,
-        joins: Vec::new(),
-        scoped: Vec::new(),
-    }
-    .copy_expanded_name(&Site::new(Initial, Rooted, Op::CopyEndpointName, 0), name)
+    Proof::new(remaining, &Native)
+        .copy_expanded_name(&Site::new(Initial, Rooted, Op::CopyEndpointName, 0), name)
 }
 
 #[cfg(test)]
@@ -1236,12 +1002,7 @@ pub(in super::super) fn read_fixture(
     remaining: usize,
     observations: &dyn Observations,
 ) -> ProofResult<Vec<CString>> {
-    let mut proof = Proof {
-        remaining,
-        observations,
-        joins: Vec::new(),
-        scoped: Vec::new(),
-    };
+    let mut proof = Proof::new(remaining, observations);
     let mut site = Site::new(Initial, Recovery, Op::ReadableOpen, 0);
     let mut stream = proof.stream(&mut site, parent)?;
     site.operation = Op::Read;
@@ -1250,6 +1011,36 @@ pub(in super::super) fn read_fixture(
         names.push(name);
     }
     Ok(names)
+}
+
+// Exercise independent starts on one allowance without entering ordinary replay.
+#[cfg(test)]
+pub(in super::super) fn independent_pass_fixture(
+    base: BorrowedFd<'_>,
+    root: BorrowedFd<'_>,
+    path: &CStr,
+    observations: &dyn Observations,
+    mut finished: impl FnMut(usize),
+) -> ProofResult<()> {
+    let input = Input {
+        manifest_parent: base,
+        containment_root: root,
+        path,
+        pre_build: false,
+    };
+    let mut proof = Proof::new(WORK_LIMIT, observations);
+    for _ in 0..2 {
+        let whole = Site::new(Initial, Original, Op::WholeStat, 0);
+        let selection = whole.required_selection(proof.whole(input, &whole)?)?;
+        let (OriginalWalk::Present(route), records) = proof.start_pass(input, Some(selection))?
+        else {
+            panic!("stationary regular file")
+        };
+        let contained = proof.contain(input, &records, route.replay())?;
+        assert!(contained.outside.is_none() && contained.gap.is_none());
+        finished(WORK_LIMIT - proof.remaining);
+    }
+    Ok(())
 }
 
 type Occurrences = Vec<(OriginalPosition, Tuple)>;
@@ -1269,13 +1060,7 @@ pub(in super::super) fn ascent_fixture(
         parents: HashMap::from([(child.object(), hops)]),
         ..Originals::default()
     };
-    Proof {
-        remaining: WORK_LIMIT,
-        observations,
-        joins: Vec::new(),
-        scoped: Vec::new(),
-    }
-    .ascend(base, &records, root, None)
+    Proof::new(WORK_LIMIT, observations).ascend(base, &records, root, None)
 }
 
 #[derive(Default)]
@@ -1434,6 +1219,25 @@ struct Route<'a> {
     endpoint: Vec<ManifestDirectoryEdge>,
 }
 
+struct Containment<'a> {
+    route: Route<'a>,
+    outside: Option<ManifestOutsideWitness>,
+    gap: Option<ManifestRootedGap>,
+}
+
+impl ManifestOriginalRoute {
+    fn replay(&self) -> Replay<'_> {
+        Replay {
+            base: self.base,
+            steps: &self.steps,
+            endpoint: &self.terminal,
+            parent: self.terminal_parent,
+            terminal: true,
+            named: Some(self.named),
+        }
+    }
+}
+
 impl ManifestAbsentRoute {
     fn replay(&self) -> Replay<'_> {
         Replay {
@@ -1562,41 +1366,6 @@ impl Source {
 }
 
 impl Proof<'_> {
-    #[cfg(target_os = "linux")]
-    fn qualify(
-        &mut self,
-        mut site: Site,
-        base: BorrowedFd<'_>,
-        path: &CStr,
-        selection: Option<Tuple>,
-    ) -> ProofResult<Option<ManifestNativeMiss>> {
-        site.operation = Op::QualificationOpen;
-        site.expected = selection;
-        let reply = self.request(
-            &site,
-            Request {
-                fd: base.as_raw_fd(),
-                phase: None,
-                call: Call::Qualify(path),
-            },
-        );
-        let owner = match reply {
-            Ok(Reply::Qualified(fd)) => Owner::new(fd),
-            Err(error) if selection.is_none() => return error.miss().map(Some),
-            Err(error) => return Err(error),
-            _ => unreachable!("qualification reply"),
-        };
-        let Some(selection) = selection else {
-            drop(owner);
-            site.native = Some(NativeOperation::QualificationOpen);
-            return Err(site.stop(Reason::Changed));
-        };
-        site.operation = Op::QualificationHeldStat;
-        let held = self.stat(&site, owner.as_fd(), Call::Stat)?;
-        self.compare(&mut site, selection, held)?;
-        Ok(None)
-    }
-
     fn compare_target(
         &mut self,
         mut site: Site,
@@ -1706,14 +1475,56 @@ impl Proof<'_> {
         Ok((owner, held))
     }
 
+    // Start after the whole observation, including an already observed miss.
+    // Independent starts spend the same allowance with fresh binding histories.
+    fn start_pass(
+        &mut self,
+        input: Input<'_, '_, '_>,
+        selection: Option<Tuple>,
+    ) -> ProofResult<(OriginalWalk, Originals)> {
+        let mut records = Originals {
+            pre_build: selection.is_none() && input.pre_build,
+            ..Originals::default()
+        };
+        let walk = self.original(input, selection, &mut records, None)?;
+        Ok((walk, records))
+    }
+
+    // Ordinary closing uses the initial history and an explicit chronology.
+    // Finish the original walk (and release its cursor) before touching root.
+    fn close_pass(
+        &mut self,
+        input: Input<'_, '_, '_>,
+        selection: Option<Tuple>,
+        records: &mut Originals,
+        replay: Replay<'_>,
+        containment: Option<&Containment<'_>>,
+    ) -> ProofResult<(OriginalWalk, Option<ManifestRootedGap>)> {
+        let walk = self.original(input, selection, records, Some(replay))?;
+        let gap = if let Some(first) = containment {
+            let repeated = match &walk {
+                OriginalWalk::Present(route) => route.replay(),
+                OriginalWalk::Absent(route) => route.replay(),
+            };
+            self.close_route(input, records, first, repeated)?
+        } else {
+            None
+        };
+        Ok((walk, gap))
+    }
+
     fn original(
         &mut self,
-        base: BorrowedFd<'_>,
-        path: &CStr,
+        input: Input<'_, '_, '_>,
         selection: Option<Tuple>,
         records: &mut Originals,
         replay: Option<Replay<'_>>,
     ) -> ProofResult<OriginalWalk> {
+        let Input {
+            manifest_parent: base,
+            path,
+            ..
+        } = input;
         let stage = if replay.is_some() { Closing } else { Initial };
         let mut start = Site::new(stage, Original, Op::BaseHeldStat, 0);
         start.expected = records.base;
@@ -1887,7 +1698,7 @@ impl Proof<'_> {
                 if named.file_type == libc::S_IFLNK {
                     #[cfg(target_os = "linux")]
                     if !qualified {
-                        qualification = self.qualify(site.clone(), base, path, selection)?;
+                        qualification = self.qualify(site.clone(), input, selection)?;
                         qualified = true;
                     }
                     let target = self.link_target(site.clone(), cursor.as_fd(), records, replay)?;
@@ -2023,52 +1834,40 @@ impl Proof<'_> {
 
     fn absence(
         &mut self,
-        base: BorrowedFd<'_>,
-        path: &CStr,
-        root: Option<BorrowedFd<'_>>,
+        input: Input<'_, '_, '_>,
         refusal: &mut Option<ManifestBuildRefusal>,
     ) -> ProofResult<(ManifestPathAbsence, Option<Box<ManifestBuildProof>>)> {
-        let mut records = Originals {
-            pre_build: root.is_some(),
-            ..Originals::default()
-        };
-        let OriginalWalk::Absent(initial) = self.original(base, path, None, &mut records, None)?
-        else {
+        let (OriginalWalk::Absent(initial), mut records) = self.start_pass(input, None)? else {
             unreachable!("a negative walk rejects a present endpoint")
         };
         let replay = initial.replay();
-        let pending = if let Some(root) = root.filter(|_| records.gap.is_some()) {
-            Some((root, self.contain(base, root, &records, replay)?))
+        let pending = if records.gap.is_some() {
+            Some(self.contain(input, &records, replay)?)
         } else {
             None
         };
         let whole = Site::new(Closing, Original, Op::WholeStat, 0);
-        let repeated_whole = match self.request(&whole, followed(base, path)) {
+        let repeated_whole = match self.whole(input, &whole) {
             Err(error) => error.miss()?,
-            Ok(reply) => return Err(whole.unexpected_presence(reply.selection())),
+            Ok(selection) => return Err(whole.unexpected_presence(selection)),
         };
         let after_repeat = |mut error: Box<Site>| {
             error.repeated_whole = Some(repeated_whole);
             error
         };
-        let OriginalWalk::Absent(closing) = self
-            .original(base, path, None, &mut records, Some(replay))
+        let (OriginalWalk::Absent(closing), last) = self
+            .close_pass(input, None, &mut records, replay, pending.as_ref())
             .map_err(after_repeat)?
         else {
             unreachable!("a negative replay rejects a present endpoint")
         };
         let mut output = None;
-        if let Some((root, (route, outside, first))) = pending {
-            let last = self
-                .close_route(
-                    base,
-                    root,
-                    &records,
-                    &route,
-                    closing.replay(),
-                    outside.as_ref(),
-                )
-                .map_err(after_repeat)?;
+        if let Some(Containment {
+            route,
+            outside,
+            gap: first,
+        }) = pending
+        {
             if let Some(witness) = outside {
                 *refusal = Some(ManifestBuildRefusal::Outside {
                     root: route.root,
@@ -2078,7 +1877,7 @@ impl Proof<'_> {
                 let first = first.expect("contained gap");
                 let last = last.expect("closing gap");
                 match self
-                    .suffix(path, &initial, &closing, &first, &last)
+                    .suffix(input.path, &initial, &closing, &first, &last)
                     .map_err(after_repeat)?
                 {
                     Err(reason) => *refusal = Some(reason),
@@ -2629,62 +2428,27 @@ impl Proof<'_> {
         self.rooted_walk(root, route, stage, false)
     }
 
-    fn validate<'fd>(
+    fn confirm<'fd>(
         &mut self,
-        base: BorrowedFd<'fd>,
-        root: BorrowedFd<'_>,
-        path: &CStr,
-        initial: &mut Option<NativeSelection>,
+        input: Input<'fd, '_, '_>,
+        selection: Tuple,
     ) -> ProofResult<ManifestValidationOutcome<'fd>> {
         use ManifestValidationOutcome::*;
-        let whole = Site::new(Initial, Original, Op::WholeStat, 0);
-        let Some(selection) = self.selection(&whole, base, path, initial)? else {
-            return Ok(Nonregular);
-        };
-        let mut records = Originals::default();
-        let OriginalWalk::Present(original) =
-            self.original(base, path, Some(selection), &mut records, None)?
+        let (OriginalWalk::Present(original), mut records) =
+            self.start_pass(input, Some(selection))?
         else {
             unreachable!("a positive walk rejects a missing endpoint")
         };
-        let replay = Replay {
-            base: original.base,
-            steps: &original.steps,
-            endpoint: &original.terminal,
-            parent: original.terminal_parent,
-            terminal: true,
-            named: Some(original.named),
-        };
-        let (route, outside, _) = self.contain(base, root, &records, replay)?;
-        if outside.is_none() || replay.linked() {
+        let replay = original.replay();
+        let first = self.contain(input, &records, replay)?;
+        if first.outside.is_none() || replay.linked() {
             let mut whole = Site::new(Closing, Original, Op::WholeStat, 0);
             whole.expected = Some(selection);
-            whole.check(
-                selection,
-                self.selection(&whole, base, path, initial)?
-                    .expect("closing checks even a nonregular result"),
-            )?;
-            let OriginalWalk::Present(repeated) =
-                self.original(base, path, Some(selection), &mut records, Some(replay))?
-            else {
-                unreachable!("a positive replay rejects a missing endpoint")
-            };
-            self.close_route(
-                base,
-                root,
-                &records,
-                &route,
-                Replay {
-                    base: repeated.base,
-                    steps: &repeated.steps,
-                    endpoint: &repeated.terminal,
-                    parent: repeated.terminal_parent,
-                    terminal: true,
-                    named: Some(repeated.named),
-                },
-                outside.as_ref(),
-            )?;
+            let repeated = self.whole(input, &whole)?;
+            whole.check(selection, whole.required_selection(repeated)?)?;
+            self.close_pass(input, Some(selection), &mut records, replay, Some(&first))?;
         }
+        let Containment { route, outside, .. } = first;
         if let Some(witness) = outside {
             return Ok(Outside {
                 root: route.root,
@@ -2705,27 +2469,46 @@ impl Proof<'_> {
         })))
     }
 
+    fn observe_root(
+        &mut self,
+        input: Input<'_, '_, '_>,
+        records: &Originals,
+        original: Replay<'_>,
+        prior: Option<&Route<'_>>,
+    ) -> ProofResult<(Site, Tuple, Option<usize>)> {
+        let stage = if prior.is_some() { Closing } else { Initial };
+        let site = Site::new(stage, Rooted, Op::RootHeldStat, 0);
+        let held = self.stat(&site, input.containment_root, Call::Stat)?;
+        if let Some(route) = prior {
+            site.check(route.root, held)?;
+        } else {
+            if input.manifest_parent.as_raw_fd() == input.containment_root.as_raw_fd() {
+                site.check(original.base, held)?;
+            }
+            records.corroborate(&site, held)?;
+        }
+        if original.named.is_none() {
+            self.live(&site, input.containment_root, held)?;
+        }
+        let arrival = original.arrival(&site, held)?;
+        if prior.is_some_and(|route| route.arrival != arrival) {
+            return Err(site.stop(Reason::Changed));
+        }
+        Ok((site, held, arrival))
+    }
+
     fn contain<'a>(
         &mut self,
-        base: BorrowedFd<'_>,
-        root: BorrowedFd<'_>,
+        input: Input<'_, '_, '_>,
         records: &Originals,
         original: Replay<'a>,
-    ) -> ProofResult<(
-        Route<'a>,
-        Option<ManifestOutsideWitness>,
-        Option<ManifestRootedGap>,
-    )> {
-        let root_stat = Site::new(Initial, Rooted, Op::RootHeldStat, 0);
-        let held = self.stat(&root_stat, root, Call::Stat)?;
-        if base.as_raw_fd() == root.as_raw_fd() {
-            root_stat.check(original.base, held)?;
-        }
-        records.corroborate(&root_stat, held)?;
-        if original.named.is_none() {
-            self.live(&root_stat, root, held)?;
-        }
-        let arrival = original.arrival(&root_stat, held)?;
+    ) -> ProofResult<Containment<'a>> {
+        let Input {
+            manifest_parent: base,
+            containment_root: root,
+            ..
+        } = input;
+        let (root_stat, held, arrival) = self.observe_root(input, records, original, None)?;
         let mut route = Route {
             original,
             arrival,
@@ -2764,27 +2547,28 @@ impl Proof<'_> {
         } else {
             None
         };
-        Ok((route, outside, gap))
+        Ok(Containment {
+            route,
+            outside,
+            gap,
+        })
     }
 
     fn close_route(
         &mut self,
-        base: BorrowedFd<'_>,
-        root: BorrowedFd<'_>,
+        input: Input<'_, '_, '_>,
         records: &Originals,
-        route: &Route<'_>,
+        first: &Containment<'_>,
         repeated: Replay<'_>,
-        outside: Option<&ManifestOutsideWitness>,
     ) -> ProofResult<Option<ManifestRootedGap>> {
-        let closing = Site::new(Closing, Rooted, Op::RootHeldStat, 0);
-        let observed = self.stat(&closing, root, Call::Stat)?;
-        closing.check(route.root, observed)?;
-        if repeated.named.is_none() {
-            self.live(&closing, root, observed)?;
-        }
-        if repeated.arrival(&closing, observed)? != route.arrival {
-            return Err(closing.stop(Reason::Changed));
-        }
+        let Input {
+            manifest_parent: base,
+            containment_root: root,
+            ..
+        } = input;
+        let route = &first.route;
+        let outside = first.outside.as_ref();
+        let (closing, observed, _) = self.observe_root(input, records, repeated, Some(route))?;
         if let Some(ManifestOutsideWitness::SelfParent { ancestry }) = outside {
             self.ascend(base, records, observed, Some(ancestry))?;
             return Ok(None);
@@ -2810,6 +2594,90 @@ impl Proof<'_> {
         // Replay::check_position joined every repeated position to this
         // chronology. Reuse the retained names, including popped edges.
         self.rooted(root, route, Closing)
+    }
+}
+
+// Auxiliary evidence is independent of the primary verdict. In particular,
+// even a stopped negative proof retains the original whole-operand errno.
+#[derive(Default)]
+struct Diagnostics {
+    initial: Option<NativeSelection>,
+    absence: Option<ManifestPathAbsence>,
+    build_refusal: Option<ManifestBuildRefusal>,
+}
+
+impl Diagnostics {
+    fn ordinary<'fd>(
+        &mut self,
+        mut proof: Proof<'_>,
+        input: Input<'fd, '_, '_>,
+    ) -> ManifestValidationOutcome<'fd> {
+        let whole = Site::new(Initial, Original, Op::WholeStat, 0);
+        let result = proof.whole(input, &whole).and_then(|selection| {
+            self.initial = Some(selection);
+            if selection
+                .file_type()
+                .is_some_and(|kind| kind != libc::S_IFREG)
+            {
+                return Ok(ManifestValidationOutcome::Nonregular);
+            }
+            proof.confirm(input, whole.required_selection(selection)?)
+        });
+        result.unwrap_or_else(|error| self.failure(proof, input, error))
+    }
+
+    fn failure<'fd>(
+        &mut self,
+        mut proof: Proof<'_>,
+        input: Input<'fd, '_, '_>,
+        mut error: Box<Site>,
+    ) -> ManifestValidationOutcome<'fd> {
+        use ManifestAbsenceUncertainty::*;
+        use ManifestValidationOutcome::*;
+        error.finish_name();
+        let original_error = error.reason == Reason::Native
+            && error.operation == Op::WholeStat
+            && matches!(
+                error.native,
+                Some(NativeOperation::Statx | NativeOperation::Fstatat)
+            );
+        if original_error && error.side == Original && error.errno == Some(libc::ENOENT) {
+            match error.stage {
+                Closing => {
+                    self.absence = Some(ManifestPathAbsence::Uncertain(ClosingSelectionLost))
+                },
+                Initial => match proof.absence(input, &mut self.build_refusal) {
+                    Ok((evidence, output)) => {
+                        self.absence = Some(evidence);
+                        if let Some(proof) = output {
+                            return BuildOutput {
+                                original_error: error,
+                                proof,
+                            };
+                        }
+                    },
+                    Err(mut stop) => {
+                        stop.finish_name();
+                        if input.pre_build {
+                            self.build_refusal = Some(match stop.reason {
+                                Reason::Changed
+                                | Reason::LostBinding
+                                | Reason::ListedThenMissing => ManifestBuildRefusal::Contradiction,
+                                _ => ManifestBuildRefusal::Insufficient,
+                            });
+                            stop.scoped = std::mem::take(&mut proof.scoped);
+                        }
+                        self.absence = Some(ManifestPathAbsence::Uncertain(Stopped(stop)));
+                    },
+                },
+            }
+        }
+        error.scoped = proof.scoped;
+        match error.reason {
+            _ if original_error => OriginalError(error),
+            Reason::Changed | Reason::LostBinding => Contradiction(error),
+            _ => Insufficient(error),
+        }
     }
 }
 
@@ -2859,81 +2727,25 @@ pub(in super::super) fn validate_with<'decl, 'fd>(
     remaining: usize,
     observations: &dyn Observations,
 ) -> Result<ManifestPathValidation<'decl, 'fd>, ManifestPathAdmissionError<'decl>> {
-    use ManifestValidationOutcome::*;
-    let mut absence = None;
-    let mut build_refusal = None;
-    let mut initial_selection = None;
+    let mut diagnostics = Diagnostics::default();
     let outcome = match admitted_path(declaration)? {
-        None => Lookup,
-        Some(path) => {
-            let mut proof = Proof {
-                remaining,
-                observations,
-                joins: Vec::new(),
-                scoped: Vec::new(),
-            };
-            proof
-                .validate(base, root, &path, &mut initial_selection)
-                .unwrap_or_else(|mut error| {
-                    error.finish_name();
-                    let original_error = error.reason == Reason::Native
-                        && error.operation == Op::WholeStat
-                        && matches!(
-                            error.native,
-                            Some(NativeOperation::Statx | NativeOperation::Fstatat)
-                        );
-                    if original_error && error.side == Original && error.errno == Some(libc::ENOENT)
-                    {
-                        use ManifestAbsenceUncertainty::*;
-                        absence = Some(match error.stage {
-                            Closing => ManifestPathAbsence::Uncertain(ClosingSelectionLost),
-                            Initial => match proof.absence(
-                                base,
-                                &path,
-                                declaration.pre_build.then_some(root),
-                                &mut build_refusal,
-                            ) {
-                                Ok((evidence, Some(proof))) => {
-                                    absence = Some(evidence);
-                                    return BuildOutput {
-                                        original_error: error,
-                                        proof,
-                                    };
-                                },
-                                Ok((evidence, None)) => evidence,
-                                Err(mut stop) => {
-                                    stop.finish_name();
-                                    if declaration.pre_build {
-                                        build_refusal = Some(match stop.reason {
-                                            Reason::Changed
-                                            | Reason::LostBinding
-                                            | Reason::ListedThenMissing => {
-                                                ManifestBuildRefusal::Contradiction
-                                            },
-                                            _ => ManifestBuildRefusal::Insufficient,
-                                        });
-                                        stop.scoped = std::mem::take(&mut proof.scoped);
-                                    }
-                                    ManifestPathAbsence::Uncertain(Stopped(stop))
-                                },
-                            },
-                        });
-                    }
-                    error.scoped = proof.scoped;
-                    match error.reason {
-                        _ if original_error => OriginalError(error),
-                        Reason::Changed | Reason::LostBinding => Contradiction(error),
-                        _ => Insufficient(error),
-                    }
-                })
-        },
+        None => ManifestValidationOutcome::Lookup,
+        Some(path) => diagnostics.ordinary(
+            Proof::new(remaining, observations),
+            Input {
+                manifest_parent: base,
+                containment_root: root,
+                path: &path,
+                pre_build: declaration.pre_build,
+            },
+        ),
     };
     Ok(ManifestPathValidation {
-        build_refusal,
-        absence,
+        build_refusal: diagnostics.build_refusal,
+        absence: diagnostics.absence,
         declaration,
-        initial_selection: initial_selection.and_then(NativeSelection::metadata),
-        initial_partial: match initial_selection {
+        initial_selection: diagnostics.initial.and_then(NativeSelection::metadata),
+        initial_partial: match diagnostics.initial {
             Some(NativeSelection::Partial(p)) => Some(p),
             _ => None,
         },

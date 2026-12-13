@@ -265,6 +265,9 @@ impl Log {
 
 pub(in super::super) fn payment(s: &Site, cost: usize, paid: bool) {
     with(|l| {
+        if s.stage == Closing && s.operation == Op::WholeStat {
+            assert!(l.live.is_empty());
+        }
         assert!(l.bills.last().is_none_or(|b| b.paid));
         let mut site = s.clone();
         if matches!(s.side, Original | Rooted)

@@ -228,6 +228,34 @@ fn outside(base: &File, root: &File, path: &str, departure: bool) {
     assert_eq!(matches!(witness, Outside::Departure { .. }), departure);
 }
 
+fn check_detached(
+    result: &Validation<'_, '_>,
+    stage: ValidationStage,
+    side: ValidationSide,
+    position: usize,
+    directory: Metadata,
+) {
+    let d = stopped(result);
+    assert_eq!((d.stage, d.side, d.position), (stage, side, position));
+    assert_eq!(
+        (d.operation, d.native, d.reason),
+        (Op::Liveness, Some(NativeOperation::Fstat), Stop::Detached)
+    );
+    assert_eq!(directory.file_type, libc::S_IFDIR);
+    assert_eq!(d.expected, Some(directory));
+    assert_eq!(d.observed.unwrap().object(), directory.object());
+    assert_eq!((d.errno, d.statx_errno), (None, None));
+    let Verdict::OriginalError(primary) = &result.outcome else {
+        unreachable!()
+    };
+    assert_eq!(
+        d.repeated_whole
+            .map(|m| (Some(m.native), m.errno, m.statx_errno)),
+        (stage == Closing).then_some((primary.native, libc::ENOENT, None))
+    );
+    assert!(matches!(result.build_refusal, Some(Refusal::Insufficient)));
+}
+
 pub(super) fn parents(_: &Census) {
     let t = Layout::new();
     let shared = File::open(t.dir.path().join("repo/shared")).unwrap();
@@ -258,7 +286,8 @@ pub(super) fn parents(_: &Census) {
     fs::remove_dir(detached).unwrap();
     assert_eq!(base.metadata().unwrap().nlink(), 0);
     let m = manifest("./gap");
-    assert_eq!(stopped(&validate(&base, &base, &m)).reason, Stop::Detached);
+    let result = validate(&base, &base, &m);
+    check_detached(&result, Initial, Original, 0, held(base.as_raw_fd()));
 }
 
 pub(super) fn linked(_: &Census) {
@@ -749,7 +778,15 @@ pub(super) fn conflicts(census: &Census) {
         if e.matches(Initial, Rooted, Op::RootHeldStat) {
             assert_eq!(d.operation, Op::Liveness);
         }
-        if e.matches(Initial, Original, Op::ForwardNamedStat)
+        if matches!(change, Change::Links(0)) {
+            check_detached(
+                &bad.result,
+                e.site.stage,
+                e.site.side,
+                e.site.position,
+                e.site.expected.unwrap(),
+            );
+        } else if e.matches(Initial, Original, Op::ForwardNamedStat)
             && e.site.absence_check == Some(super::super::AbsenceCheck::Candidate)
         {
             // A directory on the first lookup can be a real intermediate.
@@ -759,7 +796,7 @@ pub(super) fn conflicts(census: &Census) {
                 (Stop::LostBinding, Op::ForwardSearchOpen, Some(libc::ENOENT))
             );
         } else {
-            assert!(matches!(d.reason, Stop::Changed | Stop::Detached), "{d}");
+            assert_eq!(d.reason, Stop::Changed, "{d}");
         }
         edits += 1;
     }
