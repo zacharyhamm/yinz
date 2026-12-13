@@ -954,6 +954,12 @@ struct DiskSource {
     runner_only_baseline: PluginRunners,
 }
 
+#[derive(Default)]
+struct OverlayRecovery {
+    explicit_tabs: bool,
+    missing_aliases: HashSet<String>,
+}
+
 impl DiskSource {
     fn observe(&self) -> (Instant, Option<DiskConfigObservation>) {
         let started = Instant::now();
@@ -1035,11 +1041,11 @@ impl DiskSource {
                 Some(shared) => (shared, None),
                 None => {
                     let mut shared = active.clone();
-                    let explicit_tabs = self
+                    let recovery = self
                         .replay_thread_settings(fragment, &mut shared)
                         .to_log()
-                        .unwrap_or(false);
-                    (shared, Some(explicit_tabs))
+                        .unwrap_or_default();
+                    (shared, Some(recovery))
                 },
             };
             // A successful replay also tracks intermediate changes for clients
@@ -1050,14 +1056,19 @@ impl DiskSource {
             let tabs_changed = overlay_identity_changed(active, &shared);
             // Only compare directories after reconciliation. A losing cwd
             // edit must not displace the active group or its other aliases.
-            let cwd_changed = || {
+            let needs_dependency = |recovery: &OverlayRecovery| {
                 active.overlay_tab_plugins.iter().flatten().any(|tab| {
-                    alias_cwd(active, &tab.location) != alias_cwd(&shared, &tab.location)
+                    recovery.missing_aliases.contains(&tab.location)
+                        || alias_cwd(active, &tab.location) != alias_cwd(&shared, &tab.location)
                 })
             };
             let overlays = match recovery {
-                Some(explicit) if explicit || tabs_changed => OverlayDelivery::ClientTabsOnly,
-                Some(_) if cwd_changed() => OverlayDelivery::SharedIfSameTabs,
+                Some(recovery) if recovery.explicit_tabs || tabs_changed => {
+                    OverlayDelivery::ClientTabsOnly
+                },
+                Some(recovery) if needs_dependency(&recovery) => {
+                    OverlayDelivery::SharedIfSameTabs(recovery.missing_aliases)
+                },
                 None if touches_tabs || tabs_changed => OverlayDelivery::Client,
                 _ => OverlayDelivery::Shared,
             };
@@ -1065,7 +1076,7 @@ impl DiskSource {
                 OverlayDelivery::Shared => reconcile_overlay(&mut shared, resolved),
                 // The active targets are unchanged. Keep them for recipients
                 // with the same tabs, without repairing a potentially discarded list.
-                OverlayDelivery::SharedIfSameTabs => {},
+                OverlayDelivery::SharedIfSameTabs(_) => {},
                 OverlayDelivery::Client | OverlayDelivery::ClientTabsOnly => {
                     // The recipient supplies validated tabs and their dependencies.
                     // Drop the discarded list before editor validation so repairing
@@ -1096,7 +1107,11 @@ impl DiskSource {
     /// A departed client's web address or layout directory can invalidate another
     /// section of a validated save. Recover options independently and replay the
     /// plugin sections on the active aliases before reconciling later winners.
-    fn replay_thread_settings(&self, fragment: &str, shared: &mut Config) -> Result<bool> {
+    fn replay_thread_settings(
+        &self,
+        fragment: &str,
+        shared: &mut Config,
+    ) -> Result<OverlayRecovery> {
         use yinz_config::editor;
 
         let mut document = fragment.parse().context("reading saved thread settings")?;
@@ -1134,6 +1149,7 @@ impl DiskSource {
                     .is_some_and(plugin_section)
             });
         }
+        let mut missing_aliases = HashSet::new();
         if let Some(applied) = self.replay(&document.to_string(), shared) {
             shared.plugins = applied.plugins;
             shared.overlay_tab_plugins = applied.overlay_tab_plugins;
@@ -1146,7 +1162,7 @@ impl DiskSource {
                 .retain(|node| node.name().value() == "plugins");
             if let Some(declared) = self.replay(&document.to_string(), shared) {
                 shared.plugins = declared.plugins;
-                self.replay_alias_edits(&mut shared.plugins, &patches);
+                missing_aliases = self.replay_alias_edits(&mut shared.plugins, &patches);
             }
         }
         let catalog = editor::catalog();
@@ -1165,14 +1181,18 @@ impl DiskSource {
                 .context("applying saved option edits")?
                 .options;
         }
-        Ok(explicit_tabs)
+        Ok(OverlayRecovery {
+            explicit_tabs,
+            missing_aliases,
+        })
     }
 
     fn replay_alias_edits(
         &self,
         plugins: &mut PluginAliases,
         patches: &[yinz_types::configuration::Patch],
-    ) {
+    ) -> HashSet<String> {
+        let mut missing = HashSet::new();
         let edits: Vec<_> = patches
             .iter()
             .filter(|patch| patch.path.first().is_some_and(|root| root == "plugins"))
@@ -1216,9 +1236,28 @@ impl DiskSource {
             {
                 plugins.aliases.remove(&name);
                 plugins.merge(applied.plugins);
+            } else if !plugins.aliases.contains_key(&name) && needs_alias_base(&batch) {
+                missing.insert(name);
             }
         }
+        missing
     }
+}
+
+// A nested reset can leave an empty, invalid alias on an absent base even
+// when it canceled the only edit. Check for edits that still need a base.
+fn needs_alias_base(batch: &[yinz_types::configuration::Patch]) -> bool {
+    let mut resets = HashSet::new();
+    for edit in batch.iter().rev() {
+        if edit.reset {
+            resets.insert(edit.path.as_slice());
+        } else if edit.path.len() > 2
+            && !(1..=edit.path.len()).any(|end| resets.contains(&edit.path[..end]))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// RunPlugin equality tracks plugin identity. An alias also supplies the
@@ -2288,7 +2327,7 @@ struct PendingSave {
 
 enum OverlayDelivery {
     Shared,
-    SharedIfSameTabs,
+    SharedIfSameTabs(HashSet<String>),
     Client,
     // Take the validated tabs and their dependencies, keeping other shared aliases.
     ClientTabsOnly,
@@ -2298,18 +2337,30 @@ impl OverlayDelivery {
     fn apply(&self, payload: &mut Config, client: &mut Config) {
         match self {
             Self::Shared => return,
-            // With matching declarations, the reconciled aliases already
-            // supply the new cwd and preserve the active target and settings.
-            Self::SharedIfSameTabs
-                if payload.overlay_tab_plugins == client.overlay_tab_plugins
-                    && payload.resolved_overlay_tab_plugins().is_ok() =>
-            {
-                return;
-            },
             Self::Client => payload.plugins = std::mem::take(&mut client.plugins),
-            Self::SharedIfSameTabs | Self::ClientTabsOnly => {
-                restore_overlay_aliases(payload, client)
+            Self::SharedIfSameTabs(missing) => {
+                if payload.overlay_tab_plugins == client.overlay_tab_plugins {
+                    // A URL can still resolve literally after its alias disappears.
+                    // Supply only failed dependencies before validating the group.
+                    for tab in payload.overlay_tab_plugins.iter().flatten() {
+                        let name = &tab.location;
+                        if missing.contains(name)
+                            && let Some(alias) = client.plugins.aliases.get(name)
+                        {
+                            payload
+                                .plugins
+                                .aliases
+                                .entry(name.clone())
+                                .or_insert_with(|| alias.clone());
+                        }
+                    }
+                    if payload.resolved_overlay_tab_plugins().is_ok() {
+                        return;
+                    }
+                }
+                restore_overlay_aliases(payload, client);
             },
+            Self::ClientTabsOnly => restore_overlay_aliases(payload, client),
         }
         payload.overlay_tab_plugins = client.overlay_tab_plugins.take();
         payload.overlay_tab_fallback = client.overlay_tab_fallback.take();

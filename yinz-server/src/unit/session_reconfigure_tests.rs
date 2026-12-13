@@ -2734,6 +2734,167 @@ configuration_edits {{ set "plugins" "tool" "cwd" {{ cwd "/winner"; }}; }}"#
     }
 
     #[test]
+    fn plugin_runners_mixed_save_recovers_missing_url_alias_cwd() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            Direct,
+            Layered,
+            Collision,
+            Reset,
+        }
+        for all in [false, true] {
+            for case in [Case::Direct, Case::Layered, Case::Collision, Case::Reset] {
+                let collision = matches!(case, Case::Collision);
+                let layered = matches!(case, Case::Layered);
+                let reset = matches!(case, Case::Reset);
+                let peer = ClientId::new(2);
+                let f = Fixture::new(&[CLIENT, peer]);
+                if layered {
+                    // Only the missing dependency needs a change, and a later layer wins.
+                    let layers = f.dir.path().join("config.d");
+                    std::fs::create_dir_all(&layers).unwrap();
+                    std::fs::write(
+                        layers.join("zz.kdl"),
+                        r#"configuration_edits { set "plugins" "yinz:strider" "cwd" { cwd "/project"; }; }"#,
+                    )
+                    .unwrap();
+                }
+                let seed = f.seed(&format!(
+                    r#"{A}
+plugins {{
+    tool location="yinz:configuration" {{ cwd "/winner"; }}
+    "yinz:strider" location="yinz:strider" {{ cwd "/old"; }}
+}}
+overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
+                ));
+                if collision {
+                    f.apply(
+                        CLIENT,
+                        r#"plugins { "yinz:strider" location="file:/active.scm"; }"#,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                }
+                let saved_cwd = if reset { "/old" } else { "/project" };
+                let mut writer = f.client_config(CLIENT);
+                let strider = writer.plugins.aliases.get_mut("yinz:strider").unwrap();
+                strider.initial_cwd = Some(saved_cwd.into());
+                let peer_cwd = if layered { "/winner" } else { "/peer" };
+                let peer_target = if collision {
+                    "file:/active.scm"
+                } else {
+                    "yinz:configuration"
+                };
+                f.apply(
+                    peer,
+                    &format!(
+                        r#"plugins {{
+    tool location="{peer_target}" {{ cwd "{peer_cwd}"; view "active"; }}
+    unrelated location="file:/other.scm"
+}}
+configuration_edits {{ remove "plugins" "yinz:strider"; }}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+                let requested = if layered { "/lower" } else { "/project" };
+                let undo = if reset {
+                    r#"reset "plugins" "yinz:strider" "cwd""#
+                } else {
+                    ""
+                };
+                let fragment = format!(
+                    r#"{B}
+configuration_edits {{
+    set "plugins" "tool" "cwd" {{ cwd "/winner"; }}
+    set "plugins" "yinz:strider" "cwd" {{ cwd "{requested}"; }}
+    {undo}
+}}"#
+                );
+                f.state.write().unwrap().remove_client(peer);
+                let mut expected = f.with(|s| {
+                    s.session_configuration.remove_client(peer);
+                    s.senders.session.retire_attachment(peer);
+                    let active = &s.session_configuration.thread_config;
+                    assert!(!active.plugins.aliases.contains_key("yinz:strider"));
+                    assert!(active.resolved_overlay_tab_plugins().unwrap()[1]
+                        .initial_cwd
+                        .is_none());
+                    assert!(f
+                        .dirs()
+                        .replay_saved_settings(None, active, &fragment)
+                        .is_err());
+                    active.as_ref().clone()
+                });
+                let tool = expected.plugins.aliases.get_mut("tool").unwrap();
+                tool.initial_cwd = Some("/winner".into());
+                if !reset {
+                    expected.plugins.aliases.insert(
+                        "yinz:strider".into(),
+                        writer.plugins.aliases["yinz:strider"].clone(),
+                    );
+                }
+                if collision {
+                    // The composed tabs would open the peer's first target twice.
+                    assert!(expected.resolved_overlay_tab_plugins().is_err());
+                    expected
+                        .plugins
+                        .aliases
+                        .insert("tool".into(), writer.plugins.aliases["tool"].clone());
+                }
+                let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+                assert_eq!(tabs[0].initial_cwd.as_deref(), Some(Path::new("/winner")));
+                assert_eq!(
+                    tabs[1].initial_cwd.as_deref(),
+                    (!reset).then_some(Path::new("/project"))
+                );
+                f.drain();
+
+                f.apply(CLIENT, &fragment, true, all).unwrap();
+                let screen = mixed_save_screen(&f, &expected.plugins);
+                assert_eq!(screen.overlay_tab_plugins, tabs);
+                let check = || {
+                    let live = f.client_config(CLIENT);
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    assert_eq!(
+                        live.resolved_overlay_tab_plugins(),
+                        writer.resolved_overlay_tab_plugins()
+                    );
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        assert_eq!(
+                            alias_cwd(&state.saved_config, "yinz:strider"),
+                            Some(Path::new(saved_cwd))
+                        );
+                        assert_eq!(state.thread_config.plugins, expected.plugins);
+                        assert_eq!(
+                            state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                            tabs
+                        );
+                    });
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                assert_eq!(
+                    alias_cwd(&echo.config, "yinz:strider"),
+                    Some(Path::new(saved_cwd))
+                );
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";
         let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
