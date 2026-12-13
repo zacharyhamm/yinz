@@ -458,8 +458,8 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
         assert!(session.default_shell.is_some());
 
         if was_written_to_disk {
-            // A command applies its initiating client's runtime config before persisting it.
-            // With only that client, the saved-config diff is empty; it still needs notifying.
+            // Exercise the forced writer notification when the runtime already matches
+            // the candidate and the saved-config diff would be empty.
             let directory = tempfile::tempdir().unwrap();
             session.config_dir = Some(directory.path().to_path_buf());
             let fragment = "mouse_mode false".to_owned();
@@ -474,26 +474,29 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
                 )
                 .unwrap();
             assert!(changed);
-            let session = Arc::new(RwLock::new(Some(session)));
-            with_session_mut(&session, |session| {
-                let source = session
-                    .session_configuration
-                    .application_theme_source_with(
-                        &fragment,
-                        session.config_dir.as_deref(),
-                        &session.config_search()?,
-                    )?;
-                update_new_saved_config(
-                    session,
+            let source = session
+                .session_configuration
+                .application_theme_source_with(
                     &fragment,
-                    PendingSave {
-                        client: CLIENT,
-                        candidate: config.unwrap(),
-                        changed,
-                        source,
-                        fallback: None,
-                    },
+                    session.config_dir.as_deref(),
+                    &session.config_search().unwrap(),
                 )
+                .unwrap();
+            let save = PendingSave {
+                client: CLIENT,
+                candidate: config.unwrap(),
+                changed,
+                source,
+                fallback: None,
+            };
+            let (definitions, only) = Config::runner_fragment(&fragment).unwrap();
+            let disk = session.disk_source();
+            let session = Arc::new(RwLock::new(Some(session)));
+            let written = write_managed_config_fragment(&session, &fragment)
+                .unwrap()
+                .map(|_| disk.observe());
+            with_session_mut(&session, |session| {
+                update_new_saved_config(session, save, definitions, only, written)
             })
             .unwrap()
             .unwrap()
@@ -1747,6 +1750,183 @@ mod rebind_saves {
     }
 
     #[test]
+    fn plugin_runners_input_during_managed_save() {
+        use interprocess::local_socket::traits::Listener;
+        use std::fs::{File, TryLockError};
+        use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcSenderWithContext};
+
+        let other = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, other]);
+        f.seed(A);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        let path = overlay.join(format!(".{MANAGED_CONFIG_FILE_NAME}.lock"));
+        let lock = File::create(&path).unwrap();
+        lock.lock().unwrap();
+
+        let socket = f.dir.path().join("input.sock");
+        let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
+        let mut peer = IpcSenderWithContext::<ClientToServerMsg>::new(
+            yinz_ipc::consts::ipc_connect(&socket).unwrap(),
+        );
+        let router = IpcReceiverWithContext::new(listener.accept().unwrap());
+        let (to_server, server) = channels::unbounded();
+        let (waiting, ready) = channels::bounded(1);
+        thread::scope(|scope| {
+            // Release even on a failed assertion, before joining the blocked writer.
+            let held = lock;
+            let save = scope.spawn(|| {
+                reconfigure_target(
+                    ConfigurationTarget {
+                        client_id: CLIENT,
+                        save_only: false,
+                    },
+                    B.into(),
+                    Some(|fragment: &str| {
+                        // Fail before the writer's own path lookup if staging kept the lock.
+                        assert!(f.session.try_write().is_ok());
+                        // Signal only after staging, at a confirmed contended write.
+                        assert!(matches!(
+                            File::options().write(true).open(&path).unwrap().try_lock(),
+                            Err(TryLockError::WouldBlock)
+                        ));
+                        waiting.send(()).unwrap();
+                        write_managed_config_fragment(&f.session, fragment)
+                    }),
+                    &f.session,
+                )
+            });
+            ready.recv_timeout(RECONFIGURE_TEST_TIMEOUT).unwrap();
+            peer.send_client_msg(ClientToServerMsg::Text("still typing".into()))
+                .unwrap();
+            peer.send_client_msg(ClientToServerMsg::ClientExited)
+                .unwrap();
+            drop(peer);
+            let route = scope.spawn(|| {
+                crate::route::route_thread_main(
+                    f.session.clone(),
+                    f.state.clone(),
+                    Box::new(crate::capturing_os::CapturingOs::default()),
+                    SenderWithContext::new(to_server),
+                    router,
+                    other,
+                    RECONFIGURE_TEST_TIMEOUT,
+                )
+            });
+            let deadline = std::time::Instant::now() + RECONFIGURE_TEST_TIMEOUT;
+            loop {
+                let (instruction, _) = f
+                    .screen
+                    .recv_deadline(deadline)
+                    .expect("input blocked by save");
+                if let ScreenInstruction::TextFromClient(text, client, _) = instruction {
+                    assert_eq!((text.as_str(), client), ("still typing", other));
+                    break;
+                }
+            }
+            assert!(matches!(
+                server.recv_deadline(deadline).unwrap().0,
+                ServerInstruction::RemoveClient(id) if id == other
+            ));
+            assert!(!save.is_finished());
+            assert!(!f.managed().exists());
+            {
+                let guard = f
+                    .session
+                    .try_read()
+                    .expect("session locked during persistence");
+                let state = &guard.as_ref().unwrap().session_configuration;
+                assert_eq!(
+                    state.get_client_configuration(&other).plugin_runners["demo"].program,
+                    "A"
+                );
+                assert_eq!(state.saved_config.plugin_runners["demo"].program, "A");
+            }
+            assert!(!f
+                .messages()
+                .iter()
+                .any(|m| matches!(m, PluginInstruction::ReplacePluginRunners(_))));
+            drop(held);
+            route.join().unwrap().unwrap();
+            save.join().unwrap().unwrap().unwrap();
+        });
+        assert_eq!(f.reload().plugin_runners["demo"].program, "B");
+        assert_eq!(f.client_config(other).plugin_runners["demo"].program, "B");
+        assert!(matches!(f.messages().as_slice(), [
+            PluginInstruction::ReplacePluginRunners(table), PluginInstruction::ConfigWritten(CLIENT)
+        ] if table["demo"].program == "B"));
+    }
+
+    #[test]
+    fn plugin_runners_save_reports_delivery_failure() {
+        for (blocked, deferred) in [(true, false), (true, true), (false, false)] {
+            let f = Fixture::new(&[CLIENT]);
+            f.seed(A);
+            let overlay = f.dir.path().join("config.d");
+            if blocked {
+                std::fs::write(&overlay, "blocked").unwrap();
+            }
+            let (closed, receiver) = channels::unbounded();
+            drop(receiver);
+            let queue = f.with(|s| s.senders.to_plugin.replace(SenderWithContext::new(closed)));
+            let fragment = if deferred {
+                format!("{B}\nterminal {{ underline_offset 2; }}")
+            } else {
+                B.to_owned()
+            };
+            let error = f
+                .apply(CLIENT, &fragment, true, true)
+                .unwrap_err()
+                .to_string();
+            if blocked {
+                assert!(
+                    error.contains("failed to create") && error.contains(overlay.to_str().unwrap()),
+                    "{error}"
+                );
+            }
+            if deferred {
+                assert!(
+                    error.contains("Session settings unchanged")
+                        && error.contains("Could not notify plugins"),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    error.contains("Delivery to the plugin thread failed")
+                        && error.contains("publishing session plugin runners"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains(if blocked {
+                        "updated but not saved"
+                    } else {
+                        "Changes saved"
+                    }),
+                    "{error}"
+                );
+            }
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(
+                    state.runners["demo"].program,
+                    if deferred { "A" } else { "B" }
+                );
+                assert_eq!(
+                    state.saved_config.plugin_runners["demo"].program,
+                    if blocked { "A" } else { "B" }
+                );
+                assert_eq!(state.enqueued_runners["demo"].program, "A");
+                s.senders.to_plugin = queue;
+            });
+            if !deferred {
+                f.apply(CLIENT, B, false, true).unwrap();
+                assert!(matches!(f.messages().as_slice(),
+                    [PluginInstruction::ReplacePluginRunners(table)] if table["demo"].program == "B"));
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_failed_delivery_retries_an_identical_change() {
         let fixture = Fixture::new(&[CLIENT]);
         fixture.seed(A);
@@ -2098,8 +2278,23 @@ mod rebind_saves {
                 let live = !validation && matches!(mode, "mixed" | "pure");
                 let mut log = f.messages();
                 let mut batch = log.iter();
+                let Some(PluginInstruction::FailedToWriteConfigToDisk {
+                    file_path: Some(destination),
+                    reason: Some(reason),
+                }) = batch.next()
+                else {
+                    panic!("missing write failure for {mode} {fault}");
+                };
+                assert_eq!(destination, &f.managed());
+                assert!(reason.contains(fault));
+                assert_eq!(&format!("{err:#}"), reason);
                 assert!(
-                    matches!(batch.next(),Some(PluginInstruction::FailedToWriteConfigToDisk{file_path:Some(p),reason:Some(r)}) if p==&f.managed() && r.contains(fault))
+                    reason.starts_with(if live {
+                        "Changes applied to the session but not saved."
+                    } else {
+                        "Changes refused. Session settings unchanged."
+                    }),
+                    "{reason}"
                 );
                 if live {
                     assert!(
@@ -2296,12 +2491,30 @@ mod rebind_saves {
             let overlay = f.dir.path().join("config.d");
             std::fs::write(&overlay, "blocked").unwrap();
             let fragment = format!("{B}{extra}");
-            assert!(f.apply(client, &fragment, true, false).is_err());
+            let error = f
+                .apply(client, &fragment, true, false)
+                .unwrap_err()
+                .to_string();
             let messages = f.messages();
             assert!(matches!(
-                messages[0],
-                PluginInstruction::FailedToWriteConfigToDisk { .. }
+                &messages[0],
+                PluginInstruction::FailedToWriteConfigToDisk {
+                    file_path: Some(destination),
+                    reason: Some(reason),
+                } if *destination == f.managed() && *reason == error
             ));
+            assert!(
+                error.contains("failed to create") && error.contains(overlay.to_str().unwrap()),
+                "{error}"
+            );
+            assert!(
+                error.contains(if live {
+                    "applied to the session but not saved"
+                } else {
+                    "Session settings unchanged"
+                }),
+                "{error}"
+            );
             assert_eq!(
                 messages
                     .iter()
