@@ -2575,10 +2575,19 @@ impl CommandPalette {
     }
 
     fn footer_help(&self, layout: &CommandPaletteLayout, width: usize) -> String {
+        if self.frame.busy {
+            return [
+                "Working…  Esc stops waiting",
+                "Esc stops waiting",
+                "Working…",
+            ]
+            .into_iter()
+            .find(|hint| terminal_width(hint) <= width)
+            .unwrap_or("…")
+            .into();
+        }
         let form = self.frame.form();
-        let help = if self.frame.busy {
-            "Working…  Esc stops waiting"
-        } else if form.is_some_and(|f| f.confirmation) {
+        let help = if form.is_some_and(|f| f.confirmation) {
             "↑↓ Select  Enter Choose  PgUp/PgDn Details  Esc Back"
         } else if self.frame.metadata.is_some() && form.is_none() {
             "Tab Metadata/Timeline/Actions · ↑↓ PgUp/PgDn · Enter Open · Esc Back"
@@ -2600,8 +2609,7 @@ impl CommandPalette {
         } else {
             "↑↓/Ctrl+n/p Select  Enter Choose  Esc Close"
         };
-        let help = if !self.frame.busy && layout.description_total > layout.description_lines.len()
-        {
+        let help = if layout.description_total > layout.description_lines.len() {
             format!(
                 "Alt+PgUp/Dn Desc {}–{}/{} · {help}",
                 layout.description_offset + 1,
@@ -2611,16 +2619,13 @@ impl CommandPalette {
         } else {
             help.into()
         };
-        let help = if !self.frame.busy
-            && let Some((above, below)) = layout.result_overflow
-        {
+        let help = if let Some((above, below)) = layout.result_overflow {
             format!("↑ {above} above · ↓ {below} below · {help}")
         } else {
             help
         };
         let legend = " · ⌖ focused pane";
-        if !self.frame.busy
-            && self.has_visible_focus_marker(layout)
+        if self.has_visible_focus_marker(layout)
             && terminal_width(&help) + terminal_width(legend) <= width
         {
             format!("{help}{legend}")

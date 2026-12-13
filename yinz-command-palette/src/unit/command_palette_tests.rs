@@ -278,6 +278,7 @@ fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
     assert!(!footer(&palette, &layout).contains("above"));
     palette.set_error("Validation error".into());
     assert!(footer(&palette, &layout).contains("Validation error"));
+    assert!(footer(&palette, &narrow).contains("Validation error"));
     assert!(!footer(&palette, &layout).contains("Working"));
     assert!(!footer(&palette, &layout).contains("above"));
 }
@@ -759,9 +760,11 @@ fn plugin_close_shows_cancel_only_when_the_confirmation_accepts_keys() {
 fn submitted_plugin_confirmation_offers_to_stop_waiting() {
     let mut palette = CommandPalette::default();
     palette.push_view(1, "Delete all saved sessions…".into());
+    let title = "Delete saved sessions: first, second";
+    palette.set_metadata(Some(title.into()));
     palette.open_form(Form::new(
         "delete".into(),
-        "Delete saved sessions: first, second".into(),
+        title.into(),
         vec![],
         "Delete saved sessions",
         true,
@@ -777,12 +780,30 @@ fn submitted_plugin_confirmation_offers_to_stop_waiting() {
 
     // The provider may already be deleting sessions when Esc ends the wait.
     palette.set_busy(true);
-    let layout = palette.layout(Viewport {
-        cols: 80,
-        rows: 24,
-        ..Default::default()
-    });
-    assert!(footer(&palette, &layout).contains("Working…  Esc stops waiting"));
+    for (cols, expected) in [
+        (80, "Working…  Esc stops waiting"),
+        (29, "Working…  Esc stops waiting"),
+        (28, "Esc stops waiting"),
+        (24, "Esc stops waiting"),
+        (19, "Esc stops waiting"),
+        (18, "Working…"),
+        (10, "Working…"),
+        (9, "…"),
+    ] {
+        let layout = palette.layout(Viewport {
+            cols,
+            rows: 24,
+            ..Default::default()
+        });
+        let lines = rendered_lines(&palette, &layout);
+        assert!(lines[layout.options_y - layout.rect.y].contains("Cancel"));
+        let hint = &lines[layout.footer_y.unwrap() - layout.rect.y];
+        assert_eq!(
+            hint.trim_matches('│').trim_end(),
+            expected,
+            "{cols} columns"
+        );
+    }
     key(&mut palette, BareKey::Enter);
     assert_eq!(
         palette.handle_key(KeyWithModifier::new(BareKey::Esc)),
