@@ -2267,7 +2267,7 @@ struct PendingSave {
 enum OverlayDelivery {
     Shared,
     Client,
-    // A failed replay can recover explicit tabs without replacing unrelated aliases.
+    // Take the validated tabs and their dependencies, keeping other shared aliases.
     ClientTabsOnly,
 }
 
@@ -2420,7 +2420,11 @@ fn update_new_saved_config(
         .into_iter()
         .map(thread_bus::ThreadConfigChange::from)
         .collect();
-    if let SaveScope::Mixed { shared, overlays } = scope {
+    if let SaveScope::Mixed {
+        shared,
+        mut overlays,
+    } = scope
+    {
         // Plugin identity ignores cwd. If no client update will carry the
         // winning launch directories, deliver them once through the writer.
         if changes.is_empty()
@@ -2428,6 +2432,11 @@ fn update_new_saved_config(
                 alias_cwd(&state.thread_config, name) != alias.initial_cwd.as_deref()
             })
         {
+            // No client settings changed. If we need the writer's tabs, only
+            // their dependencies should override the reconciled shared aliases.
+            if matches!(overlays, OverlayDelivery::Client) {
+                overlays = OverlayDelivery::ClientTabsOnly;
+            }
             changes.push((client, state.get_client_configuration(&client)).into());
         }
         for change in &mut changes {

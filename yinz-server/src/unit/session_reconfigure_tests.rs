@@ -2629,8 +2629,10 @@ plugins {{
     #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";
-        let winner = r#"plugins { tool location="yinz:strider" { cwd "/winner"; }; }"#;
+        let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
         let tabs = r#"overlay_tab_plugins { tool; "yinz:configuration"; }"#;
+        let private = r#"plugins { unrelated location="file:/private.scm"; }"#;
+        let peer_view = r#"cwd "/peer"; view "peer";"#;
         let fragment = format!(
             r#"{B}
 mouse_mode false
@@ -2638,30 +2640,43 @@ mouse_mode false
 plugins {{ tool location="yinz:strider" {{ cwd "/lower"; }}; }}"#
         );
         for all in [false, true] {
-            // An unchanged winner keeps the active tabs. A real cwd change
-            // selects the recipient's validated tabs, even at the same URL.
+            // In recovery, a real cwd change selects the recipient's validated
+            // tabs even at the same URL. Successful replay also checks the view.
             let conflict = r#"web { address "192.0.2.1"; allow_non_loopback true; }"#;
-            for (peer_cwd, peer_web, label, change_mouse) in [
-                ("/winner", conflict, "Active", true),
-                ("/peer", conflict, "tool", true),
-                ("/winner", "", "Active", true),
+            let mouse = "mouse_mode true";
+            for (peer_settings, peer_web, label, writer_edit) in [
+                (r#"cwd "/winner";"#, conflict, "Active", mouse),
+                (r#"cwd "/peer";"#, conflict, "tool", mouse),
+                (r#"cwd "/winner";"#, "", "Active", mouse),
                 // The writer already has /winner. Only the threads need the new cwd.
-                ("/peer", "", "Active", false),
+                (r#"cwd "/peer";"#, "", "Active", ""),
+                // Clearing the peer's view selects the writer's tabs. The writer
+                // must neither remove the unrelated alias nor redirect it.
+                (peer_view, "", "tool", ""),
+                (peer_view, "", "tool", private),
             ] {
                 let peer = ClientId::new(2);
                 let f = Fixture::new(&[CLIENT, peer]);
                 let layers = f.dir.path().join("config.d");
                 std::fs::create_dir_all(&layers).unwrap();
-                std::fs::write(layers.join("zz.kdl"), winner).unwrap();
-                let seed = f.seed(&format!("{A}\nmouse_mode false\n{web}\n{winner}\n{tabs}"));
-                if change_mouse {
-                    f.apply(CLIENT, "mouse_mode true", false, false).unwrap();
+                std::fs::write(layers.join("zz.kdl"), format!("plugins {{ {winner} }}")).unwrap();
+                let sibling = if writer_edit == private {
+                    r#"unrelated location="file:/other.scm";"#
+                } else {
+                    ""
+                };
+                let seed = f.seed(&format!(
+                    "{A}\nmouse_mode false\n{web}\nplugins {{ {winner} {sibling} }}\n{tabs}"
+                ));
+                if !writer_edit.is_empty() {
+                    f.apply(CLIENT, writer_edit, false, false).unwrap();
                 }
+                let writer = f.client_config(CLIENT);
                 f.apply(
                     peer,
                     &format!(
                         r#"plugins {{
-    tool location="yinz:strider" {{ cwd "{peer_cwd}"; }}
+    tool location="yinz:strider" {{ {peer_settings} }}
     unrelated location="file:/other.scm"
 }}
 overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
@@ -2672,6 +2687,14 @@ overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
                 )
                 .unwrap();
                 let mut aliases = f.client_config(peer).plugins;
+                assert_eq!(
+                    writer.plugins.aliases.contains_key("unrelated"),
+                    writer_edit == private
+                );
+                assert_ne!(
+                    writer.plugins.aliases.get("unrelated"),
+                    aliases.aliases.get("unrelated")
+                );
                 aliases
                     .aliases
                     .insert("tool".into(), seed.resolved.plugins.aliases["tool"].clone());
@@ -2696,10 +2719,13 @@ overlay_tab_plugins {{ tool label="Active"; "yinz:configuration"; }}
                     assert_eq!(tabs[0].initial_cwd.as_deref(), cwd);
                 };
                 let check = || {
-                    check_cwd(&f.client_config(CLIENT));
+                    let live = f.client_config(CLIENT);
+                    check_cwd(&live);
+                    assert_eq!(live.plugins, writer.plugins);
                     f.with(|s| {
                         let state = &s.session_configuration;
                         check_cwd(&state.saved_config);
+                        assert_eq!(state.thread_config.plugins, aliases);
                         let retained = state.thread_config.resolved_overlay_tab_plugins().unwrap();
                         assert_eq!(retained, screen.overlay_tab_plugins);
                     });
