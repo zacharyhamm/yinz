@@ -96,11 +96,13 @@
 //! immediately. Otherwise the last published frame for this attachment and
 //! size (or Unchanged) stands until settlement requests a redraw. A completed
 //! frame is reused. An independent redraw refreshes it, even if requested
-//! during the wait or before publication. A redraw on the settling delivery
-//! coalesces with settlement for all recipients of a shared plugin. Use
-//! [Host::invalidate_frame] to supersede a specific frame even on that
-//! delivery. Resizing supersedes unshown work, keeping published
-//! fallbacks until the attachment retires.
+//! during the wait or before publication. When a frame settles, redraws
+//! from the ordinary hook and the frame callback coalesce across all
+//! recipients of a shared plugin. If a separate, non-frame callback calls
+//! [Host::request_render] on the same delivery, it refreshes every frame
+//! that did not settle on that delivery. Use [Host::invalidate_frame] to
+//! supersede a specific frame immediately. Resizing supersedes unshown
+//! work, keeping published fallbacks until the attachment retires.
 //!
 //! In [Plugin::unload], mark live command, web or timer waits with
 //! [Host::await_unload]. Marked callbacks may extend the chain. Only these

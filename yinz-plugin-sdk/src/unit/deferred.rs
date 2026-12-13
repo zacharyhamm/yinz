@@ -1011,6 +1011,81 @@ fn sdk_shared_frame_publication() {
 }
 
 #[test]
+fn sdk_batched_timer_redraw() {
+    #[derive(Default)]
+    struct Shared {
+        revision: Rc<Cell<u8>>,
+        hooks: Vec<u32>,
+    }
+    impl Plugin for Shared {
+        const CAPABILITIES: Capabilities = Frames::CAPABILITIES;
+        fn load(&mut self, _: BTreeMap<String, String>, h: &mut Host<'_>) {
+            let revision = self.revision.clone();
+            h.sleep(Duration::from_secs(2), move |h| {
+                revision.set(1);
+                h.request_render();
+                Ok(())
+            })
+            .unwrap();
+        }
+        fn render_frame(&mut self, _: usize, _: usize, h: &mut Host<'_>) -> Frame {
+            let client = h.actor().id;
+            self.hooks.push(client);
+            let revision = self.revision.get();
+            if client == 1 && revision == 0 {
+                return Frame::Pending(
+                    h.sleep(Duration::from_secs(1), |h| h.finish_frame("A0"))
+                        .unwrap(),
+                );
+            }
+            let name = if client == 1 { "A" } else { "B" };
+            Frame::Pending(
+                h.defer(move |h| h.finish_frame(format!("{name}{revision}")))
+                    .unwrap(),
+            )
+        }
+    }
+
+    for split in [true, false] {
+        let mut t = Harness::start(Shared::default(), parent()).unwrap();
+        let a = actor(1);
+        let b = Actor { id: 2, ..actor(2) };
+        for c in [sub(Timer), arm(2), arm(1), unsub(Timer)] {
+            unit(&mut t, c);
+        }
+        t.call(Some(a.clone()), load(false)).unwrap();
+        let draw = |t: &mut Harness<Shared>, client: &Actor| {
+            let f = t.call(Some(client.clone()), render()).unwrap();
+            f.value.unwrap()
+        };
+        assert_eq!(draw(&mut t, &a), Value::Unchanged);
+        assert_eq!(draw(&mut t, &b), Value::Frame("B0".into()));
+        t.advance(Duration::from_secs(1)).unwrap();
+        if split {
+            assert!(t.update(a.clone(), timer()).unwrap().render_requested);
+            assert_eq!(draw(&mut t, &a), Value::Frame("A0".into()));
+            assert_eq!(draw(&mut t, &b), Value::Frame("B0".into()));
+            assert_eq!(t.plugin().hooks, [1, 2]);
+        }
+        t.advance(Duration::from_secs(1)).unwrap();
+        assert!(t.update(a.clone(), timer()).unwrap().render_requested);
+        assert_eq!(t.plugin().revision.get(), 1);
+        // Only the combined wake settles A on this delivery. B must refresh
+        // on the first shared pass in either case, then reuse the new frame.
+        let first = if split { "A1" } else { "A0" };
+        assert_eq!(draw(&mut t, &a), Value::Frame(first.into()));
+        assert_eq!(draw(&mut t, &b), Value::Frame("B1".into()));
+        assert!(!t.update(a.clone(), timer()).unwrap().render_requested);
+        assert_eq!(draw(&mut t, &b), Value::Frame("B1".into()));
+        let expected: &[u32] = if split { &[1, 2, 1, 2] } else { &[1, 2, 2] };
+        assert_eq!(t.plugin().hooks, expected);
+        actors(&t, &vec![a; 4]);
+        empty(&t);
+        t.verify().unwrap();
+    }
+}
+
+#[test]
 fn sdk_frame_lifetime() {
     struct Legacy(usize);
     impl Plugin for Legacy {
