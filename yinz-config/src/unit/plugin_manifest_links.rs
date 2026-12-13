@@ -208,6 +208,8 @@ impl Log {
             Call::StatAt { name, flags: 0 } => whole(name),
             #[cfg(target_os = "linux")]
             Call::Fallback(name) | Call::Qualify(name) => whole(name),
+            #[cfg(target_os = "linux")]
+            Call::FilesystemType => panic!("private probe in ordinary proof"),
             Call::StatAt { name, flags } => {
                 assert_eq!(flags, NOFOLLOW);
                 single(name);
@@ -259,6 +261,8 @@ impl Log {
             Ok(Reply::Filesystem(words)) => ResultAt::Words(words.unwrap()),
             #[cfg(target_os = "linux")]
             Ok(Reply::Partial(_)) => ResultAt::Partial,
+            #[cfg(target_os = "linux")]
+            Ok(Reply::FilesystemType(_)) => unreachable!(),
         }
     }
 }
@@ -333,6 +337,8 @@ pub(in super::super) fn adopted(fd: RawFd) {
 pub(in super::super) fn closing(fd: RawFd, before: bool) {
     #[cfg(target_os = "linux")]
     super::roster::directory::closing(fd, before);
+    #[cfg(target_os = "linux")]
+    super::opaque::closing(fd, false, before);
     with(|l| {
         if before {
             let (id, tuple) = l.live[&fd];

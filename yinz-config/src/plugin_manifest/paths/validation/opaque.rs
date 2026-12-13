@@ -17,6 +17,8 @@ pub(crate) enum Role {
     Prefix,
     Qualified,
     LinkParent,
+    Local,
+    Restart,
     Parent,
     Reader,
 }
@@ -271,6 +273,9 @@ impl<'a, 'obs> Pass<'a, 'obs> {
         if let Some(expected) = expected {
             self.check(s, expected, m)?;
         }
+        if s.operation == Op::ParentHeldStat {
+            self.parent(s, s.from.expect("child"), m)?;
+        }
         self.proof.live(s, fd, m)?;
         Ok(m)
     }
@@ -296,7 +301,6 @@ impl<'a, 'obs> Pass<'a, 'obs> {
         self.history.role = Role::Parent;
         s.operation = Op::ParentHeldStat;
         let parent = self.held(&s, next.as_fd(), None)?;
-        self.parent(&s, child, parent)?;
         Ok((next, parent))
     }
 
@@ -484,6 +488,29 @@ impl<'a, 'obs> Pass<'a, 'obs> {
                 Some(self.held(&s, owner.as_fd(), None)?)
             },
             Err(e) if declared && e.errno == Some(libc::ELOOP) => {
+                // ELOOP applies to the entire expansion. Only support a
+                // decimal procfs descriptor link on this very parent mount.
+                // An ordinary wrapper may hide arbitrary cancelled edges.
+                let parent = s.from.expect("link parent");
+                let link = s.named.expect("link binding");
+                self.proof
+                    .charge(&s, 1 + name.as_bytes().len().div_ceil(64))?;
+                if link.device != parent.device
+                    || link.attachment != parent.attachment
+                    || !name.as_bytes().iter().all(u8::is_ascii_digit)
+                {
+                    return Err(e);
+                }
+                self.history.role = Role::LinkParent;
+                let Reply::FilesystemType(kind) =
+                    self.proof.request(&s, request(fd, Call::FilesystemType))?
+                else {
+                    unreachable!("fstatfs reply")
+                };
+                self.history.role = Role::ManifestParent;
+                if kind != libc::PROC_SUPER_MAGIC {
+                    return Err(e);
+                }
                 self.record(&s, Value::Jump).map_err(|mut stop| {
                     stop.native = e.native;
                     stop.errno = e.errno;
@@ -505,7 +532,9 @@ impl<'a, 'obs> Pass<'a, 'obs> {
         self.history.role = Role::LinkParent;
         let local = self.proof.open(&s, fd, follow(name.as_c_str()))?;
         s.operation = Op::ForwardHeldStat;
+        self.history.role = Role::Local;
         self.held(&s, local.as_fd(), Some(selected))?;
+        self.history.role = Role::LinkParent;
         s.operation = Op::LinkRecheck;
         self.named(&s, fd, &name.name, false)?;
         let target = if qualified.is_some() {
@@ -584,8 +613,10 @@ impl<'a, 'obs> Pass<'a, 'obs> {
                 };
                 drop(owner);
                 if target.as_bytes().starts_with(b"/") {
+                    self.history.role = Role::Cursor;
                     s.operation = Op::RestartOpen;
                     let root = self.proof.open(&s, cursor.as_fd(), search(c"/"))?;
+                    self.history.role = Role::Restart;
                     s.operation = Op::RestartHeldStat;
                     current = self.held(&s, root.as_fd(), self.links.restart)?;
                     self.links.restart = Some(current);
@@ -714,6 +745,7 @@ impl<'a, 'obs> Pass<'a, 'obs> {
             cursor = Cursor::Reached(owner);
             if side == Rooted && !dot {
                 let (_, back) = self.up(s.clone(), cursor.as_fd(), child)?;
+                self.history.role = Role::Cursor;
                 self.check(&s, parent, back)?;
             }
             if last {
@@ -749,6 +781,7 @@ impl<'a, 'obs> Pass<'a, 'obs> {
         let mut child = self.history.selected.expect("opaque selection");
         let mut cursor = Cursor::Base(start);
         for index in 0.. {
+            self.history.role = Role::Cursor;
             let mut s = self.site(Recovery, Op::ParentHeldStat, index);
             s.ancestry_witness = true;
             s.from = Some(child);
@@ -874,6 +907,7 @@ impl<'a, 'obs> Pass<'a, 'obs> {
             let (owner, held) = self.down(s.clone(), cursor.as_fd(), &name, named)?;
             cursor = Cursor::Reached(owner);
             let (_, back) = self.up(s.clone(), cursor.as_fd(), held)?;
+            self.history.role = Role::Cursor;
             self.check(&s, current, back)?;
             current = held;
         }
@@ -889,6 +923,7 @@ impl<'a, 'obs> Pass<'a, 'obs> {
             Rooted,
         )?;
         if let Some(prior) = self.prior {
+            self.history.role = Role::Cursor;
             self.proof.charge(&join, 1)?;
             if prior.facts.len() != self.history.facts.len() {
                 return Err(join.stop(Reason::Changed));

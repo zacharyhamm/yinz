@@ -136,6 +136,8 @@ impl Call<'_> {
             Self::ReadLink { .. } => Readlinkat,
             #[cfg(target_os = "linux")]
             Self::Qualify(_) => QualificationOpen,
+            #[cfg(target_os = "linux")]
+            Self::FilesystemType => Fstatfs,
         }
     }
 }
@@ -322,6 +324,16 @@ pub(in super::super) fn dispatch(request: Request<'_>) -> NativeResult {
             #[cfg(test)]
             audit::link_read(fd, name, capacity, &bytes);
             return Ok(Reply::Link(ManifestLinkTarget(Arc::new(bytes))));
+        },
+        #[cfg(target_os = "linux")]
+        Call::FilesystemType => {
+            let mut fs = MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: the caller holds fd and fstatfs initializes fs on success.
+            unsafe {
+                checked_return(libc::fstatfs(fd, fs.as_mut_ptr()))?;
+                // libc exposes f_type as unsigned on musl.
+                return Ok(Reply::FilesystemType(fs.assume_init().f_type as _));
+            }
         },
         #[cfg(target_os = "linux")]
         Call::Qualify(name) => {

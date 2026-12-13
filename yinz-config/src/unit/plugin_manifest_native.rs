@@ -212,7 +212,7 @@ impl Recorder {
             },
             Call::ReadLink { .. } => false,
             #[cfg(target_os = "linux")]
-            Call::Qualify(_) => false,
+            Call::Qualify(_) | Call::FilesystemType => false,
             Call::Scoped(name) => directory(name),
             Call::OpenAt { name, flags } => {
                 (flags == SEARCH && (name == c".." || directory(name)))

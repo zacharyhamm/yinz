@@ -516,6 +516,7 @@ type Handle = (i32, usize, Object);
 enum Action {
     Stat(Handle, String, i32, Result<(Object, u32), i32>),
     Live(Handle, u64),
+    FilesystemType(Handle, i64),
     Open(Handle, String, i32, String, Result<Handle, i32>),
     Link(Handle, String, usize, String),
     Adopt(Handle),
@@ -680,6 +681,12 @@ pub(in super::super) fn dispatch(site: &Site, r: Request<'_>) -> Option<NativeRe
         let action = match r.call {
             Call::Stat => Action::Stat(parent, String::new(), libc::AT_EMPTY_PATH, stat()),
             Call::StatAt { name: n, flags } => Action::Stat(parent, name(n), flags, stat()),
+            Call::FilesystemType => {
+                let Ok(Reply::FilesystemType(kind)) = &result else {
+                    panic!("{site:?}")
+                };
+                Action::FilesystemType(parent, *kind)
+            },
             Call::Liveness => {
                 let Ok(Reply::Liveness(m, count)) = &result else {
                     panic!("{site:?}")
@@ -907,7 +914,9 @@ impl ExpectedRun<'_> {
         if join {
             self.cmp(op)
         }
-        self.live(h);
+        if op != Op::ParentHeldStat {
+            self.live(h);
+        }
     }
     fn named(&mut self, op: Op, h: Handle, name: &str, key: &str) {
         let entry = op == Op::EntryNamedStat;
@@ -983,6 +992,7 @@ impl ExpectedRun<'_> {
         let next = self.open(Op::ParentSearchOpen, h, "..", SEARCH, parent);
         self.held(next, Op::ParentHeldStat, false);
         self.relation(Op::ParentHeldStat, h.2);
+        self.live(next);
         next
     }
     fn forward(&mut self, h: Handle, name: &str, key: &str) -> Handle {
@@ -1031,6 +1041,9 @@ impl ExpectedRun<'_> {
                 "qualify".into(),
                 Err(libc::ELOOP),
             ));
+            self.pay(Op::QualificationOpen, 2);
+            self.pay(Op::QualificationOpen, 1);
+            self.action(FilesystemType(h, self.s.filesystem[2]));
             self.fact(Op::QualificationOpen, false);
         }
         let q = self.open(Op::ForwardSearchOpen, base, path, FOLLOW, dest);

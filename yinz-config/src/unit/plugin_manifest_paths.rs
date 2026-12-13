@@ -113,6 +113,8 @@ enum CallRecord {
     ReadLink(CString, usize),
     #[cfg(target_os = "linux")]
     Qualify(CString),
+    #[cfg(target_os = "linux")]
+    FilesystemType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +134,8 @@ impl From<Request<'_>> for RequestRecord {
             Call::ReadLink { name, capacity } => CallRecord::ReadLink(name.to_owned(), capacity),
             #[cfg(target_os = "linux")]
             Call::Qualify(name) => CallRecord::Qualify(name.to_owned()),
+            #[cfg(target_os = "linux")]
+            Call::FilesystemType => CallRecord::FilesystemType,
             Call::Scoped(name) => CallRecord::OpenAt(name.to_owned(), SEARCH),
             #[cfg(target_os = "linux")]
             Call::Fallback(name) => CallRecord::StatAt(name.to_owned(), 0),
@@ -3267,7 +3271,7 @@ impl Observations for Monitor<'_> {
             Call::NameMax => assert_eq!(site.from, Some(current)),
             Call::ReadLink { .. } => panic!("link read in plain control"),
             #[cfg(target_os = "linux")]
-            Call::Qualify(_) => panic!("qualification in plain control"),
+            Call::Qualify(_) | Call::FilesystemType => panic!("unexpected private probe"),
             Call::Scoped(n) => {
                 assert_eq!((site.side, site.operation), (Rooted, Op::ForwardSearchOpen));
                 assert_eq!(Some(n), name);

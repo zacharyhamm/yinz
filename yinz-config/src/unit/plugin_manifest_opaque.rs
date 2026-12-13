@@ -6,6 +6,7 @@ use super::super::{
     ManifestPathAbsence as Absence, ManifestPathOrigin,
 };
 use super::*;
+use proof::Role;
 
 fn decl(path: &str) -> Declaration<'_> {
     Declaration::entrypoint(Path::new(LABEL), path)
@@ -79,19 +80,57 @@ pub(super) fn public() {
 }
 
 type Bill = (ValidationStage, ValidationSide, Op, usize, usize, bool);
+// Owner::drop has no observations argument. Scope its close hook to one
+// scripted run, independently of the qualifying roster capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Bill,
+    Dispatch(usize, NativeOperation),
+    Acquire(RawFd),
+    Adopt(RawFd),
+    Transfer(RawFd),
+    Read,
+    Close(RawFd, bool, bool),
+}
+
+thread_local! {
+    static TRACE: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+}
+
+fn event(e: Event) -> usize {
+    TRACE.with_borrow_mut(|trace| {
+        let events = trace.as_mut().unwrap();
+        events.push(e);
+        events.len() - 1
+    })
+}
+
+pub(super) fn closing(fd: RawFd, stream: bool, before: bool) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0, before);
+            if !before {
+                assert_eq!(errno(), libc::EBADF);
+            }
+            trace.push(Event::Close(fd, stream, before));
+        }
+    });
+}
+
 #[derive(Default)]
 struct Script {
+    trace: RefCell<Vec<Event>>,
     bills: RefCell<Vec<Bill>>,
     calls: RefCell<Vec<(Site, RequestRecord)>>,
     change: Cell<Option<usize>>,
     fault: Cell<Option<i32>>,
     partial: Cell<bool>,
     incomparable: Cell<bool>,
-    adoption: Cell<bool>,
-    read: Cell<bool>,
+    stream_fault: Cell<Option<usize>>,
 }
 impl Observations for Script {
     fn payment(&self, s: &Site, cost: usize, paid: bool) {
+        event(Event::Bill);
         self.bills
             .borrow_mut()
             .push((s.stage, s.side, s.operation, s.position, cost, paid));
@@ -99,11 +138,17 @@ impl Observations for Script {
     fn dispatch(&self, s: &Site, r: Request<'_>) -> NativeResult {
         let mut calls = self.calls.borrow_mut();
         calls.push((s.clone(), r.into()));
+        let index = calls.len() - 1;
+        event(Event::Dispatch(index, r.call.operation()));
+        let change = self.change.get() == Some(index);
+        if change && let Some(errno) = self.fault.get() {
+            return Err(errno);
+        }
         let mut result = native_dispatch(r);
-        if self.change.get() == Some(calls.len() - 1) {
-            if let Some(errno) = self.fault.get() {
-                return Err(errno);
-            }
+        if let Ok(Reply::Directory(fd) | Reply::Qualified(fd)) = &result {
+            event(Event::Acquire(fd.as_raw_fd()));
+        }
+        if change {
             if self.partial.get() {
                 return Ok(Reply::Partial(super::super::PartialStatx {
                     mask: 0x101,
@@ -140,11 +185,67 @@ impl Observations for Script {
         }
         result
     }
-    fn adoption_error(&self, _: &Site, _: RawFd) -> Option<i32> {
-        self.adoption.get().then_some(libc::EMFILE)
+    fn release(&self, fd: RawFd, stream: bool, before: bool) {
+        closing(fd, stream, before);
+    }
+    fn adopted(&self, fd: RawFd, stream: RawFd) {
+        assert_eq!(fd, stream);
+        event(Event::Transfer(fd));
+    }
+    fn adoption_error(&self, _: &Site, fd: RawFd) -> Option<i32> {
+        (Some(event(Event::Adopt(fd))) == self.stream_fault.get()).then_some(libc::EMFILE)
     }
     fn raw_read_error(&self, _: i32) -> Option<i32> {
-        self.read.get().then_some(libc::EIO)
+        (Some(event(Event::Read)) == self.stream_fault.get()).then_some(libc::EIO)
+    }
+}
+
+impl Script {
+    // Each acquisition index identifies a new generation, even on immediate
+    // slot reuse. Only the surviving generations unwind, newest first.
+    fn stopped(&self, baseline: &Script, end: usize) {
+        let trace = baseline.trace.borrow();
+        let prefix = &trace[..end];
+        let mut live = Vec::new();
+        let mut dispatched = 0;
+        for (generation, e) in prefix.iter().enumerate() {
+            match *e {
+                Event::Dispatch(i, _) => {
+                    assert_eq!(i, dispatched);
+                    dispatched += 1;
+                },
+                Event::Acquire(fd) => {
+                    assert!(!live.iter().any(|&(_, f, _)| f == fd));
+                    live.push((generation, fd, false));
+                    assert!(live.len() <= 3);
+                },
+                Event::Transfer(fd) => {
+                    let owner = live.last_mut().unwrap();
+                    assert_eq!((owner.1, owner.2), (fd, false));
+                    owner.2 = true;
+                },
+                Event::Close(fd, stream, false) => {
+                    assert_eq!(prefix[generation - 1], Event::Close(fd, stream, true));
+                    let index = live.iter().position(|&(_, f, _)| f == fd).unwrap();
+                    assert_eq!(live.remove(index).2, stream);
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(*self.calls.borrow(), baseline.calls.borrow()[..dispatched]);
+        let actual = self.trace.borrow();
+        assert_eq!(&actual[..end], prefix);
+        let cleanup: Vec<_> = live
+            .into_iter()
+            .rev()
+            .flat_map(|(_, fd, stream)| {
+                [
+                    Event::Close(fd, stream, true),
+                    Event::Close(fd, stream, false),
+                ]
+            })
+            .collect();
+        assert_eq!(&actual[end..], cleanup);
     }
 }
 
@@ -161,9 +262,12 @@ pub(super) fn controls() {
     let (dir, base) = fixture();
     let census = Census::capped();
     let run = |path: &str, root: &File, budget, script: &Script| {
-        proof::run(decl(path), base.as_fd(), root.as_fd(), budget, script)
+        assert!(TRACE.replace(Some(Vec::new())).is_none());
+        let report = proof::run(decl(path), base.as_fd(), root.as_fd(), budget, script)
             .unwrap()
-            .unwrap()
+            .unwrap();
+        script.trace.replace(TRACE.take().unwrap());
+        report
     };
     let script = Script::default();
     assert!(proof::run(decl("/abs"), base.as_fd(), base.as_fd(), LIMIT, &script).is_err());
@@ -213,6 +317,13 @@ pub(super) fn controls() {
     symlink("/proc/thread-self/fd", path.join("provider")).unwrap();
     symlink("detour/../provider", path.join("via")).unwrap();
     let operand = format!(".//via/{}/loop/../file", team.as_raw_fd());
+    for wrapper in ["wrapper", "12345"] {
+        symlink(
+            format!("detour/../via/{}", team.as_raw_fd()),
+            path.join(wrapper),
+        )
+        .unwrap();
+    }
     let before = census.inventory();
     let first = run(&operand, &base, LIMIT, &script);
     if first.stop.is_some() && !capable(&base, &operand) {
@@ -227,8 +338,45 @@ pub(super) fn controls() {
         assert!(r.closing.is_some());
     };
     success(&first);
+    for wrapper in ["wrapper", "12345"] {
+        let wrapped = Script::default();
+        let report = run(&format!("./{wrapper}/file"), &base, LIMIT, &wrapped);
+        assert_eq!(report.initial.whole, first.initial.whole);
+        assert!(report.closing.is_none() && report.initial.selected.is_none());
+        let stop = report.stop.unwrap();
+        assert_eq!(
+            (stop.operation, stop.errno),
+            (Op::QualificationOpen, Some(libc::ELOOP))
+        );
+        assert_eq!(
+            stop.original.unwrap().component.as_bytes(),
+            wrapper.as_bytes()
+        );
+        assert!(!wrapped
+            .calls
+            .borrow()
+            .iter()
+            .any(|(s, _)| s.operation == Op::LinkRead));
+        census.restored(&before, &[]);
+    }
     success(&run(&operand, &team, LIMIT, &Script::default()));
     let calls = script.calls.borrow();
+    let hop = calls
+        .iter()
+        .position(|(s, _)| s.stage == Initial && s.operation == Op::ParentHeldStat)
+        .unwrap();
+    let conflict = Script::default();
+    conflict.change.set(Some(hop));
+    let report = run(&operand, &base, LIMIT, &conflict);
+    let stop = report.stop.unwrap();
+    assert_eq!(
+        (stop.stage, stop.operation, stop.reason),
+        (Initial, Op::ParentHeldStat, Stop::Changed)
+    );
+    assert_eq!(stop.expected, Some(held(base.as_raw_fd())));
+    assert_eq!(report.initial.role, Role::Parent);
+    assert_eq!(conflict.calls.borrow().len(), hop + 1);
+    census.restored(&before, &[]);
     let mut cancelled = false;
     for (i, (s, _)) in calls.iter().enumerate() {
         let mutate = matches!(
@@ -244,7 +392,12 @@ pub(super) fn controls() {
                 | Op::RootHeldStat
                 | Op::ForwardHeldStat
         );
-        if !mutate || (s.stage == Initial && s.operation != Op::Liveness) {
+        // Unrelated siblings (including the wrapper controls) can precede
+        // team in readdir order. Only overlapping names constrain recovery.
+        if !mutate
+            || (s.stage == Initial && s.operation != Op::Liveness)
+            || (s.operation == Op::EntryNamedStat && s.named.is_none())
+        {
             continue;
         }
         if let Some(p) = &s.original
@@ -311,7 +464,77 @@ pub(super) fn controls() {
     );
     assert_eq!(departure.outside.unwrap().child, held(team.as_raw_fd()));
     assert!(departure.closing.is_none());
+    // Force a second rooted name after the first temporary parent has
+    // closed. Exercise the slash restart on this same path in both passes.
+    {
+        let nested = File::open(path.join("team/loop")).unwrap();
+        let deep = format!("./via/{}/missing", nested.as_raw_fd());
+        let baseline = Script::default();
+        success(&run(&deep, &base, LIMIT, &baseline));
+        for stage in [Initial, Closing] {
+            for (op, side, role) in [
+                (Op::RestartOpen, Original, Role::Cursor),
+                (Op::RestartHeldStat, Original, Role::Restart),
+                (Op::ForwardNamedStat, Rooted, Role::Cursor),
+            ] {
+                let index = baseline
+                    .calls
+                    .borrow()
+                    .iter()
+                    .position(|(s, _)| {
+                        s.stage == stage
+                            && s.operation == op
+                            && s.side == side
+                            && (side != Rooted || (s.recovered_prefix && s.position == 0))
+                    })
+                    .unwrap();
+                let fault = Script::default();
+                fault.change.set(Some(index));
+                fault.fault.set(Some(libc::EACCES));
+                let r = run(&deep, &base, LIMIT, &fault);
+                assert_eq!(r.closing.as_ref().unwrap_or(&r.initial).role, role);
+                let stop = r.stop.unwrap();
+                assert_eq!(
+                    (stop.stage, stop.operation, stop.errno),
+                    (stage, op, Some(libc::EACCES))
+                );
+                let end = baseline
+                    .trace
+                    .borrow()
+                    .iter()
+                    .position(|e| matches!(e, Event::Dispatch(i,_) if *i == index))
+                    .unwrap()
+                    + 1;
+                fault.stopped(&baseline, end);
+                let cost: usize = fault.bills.borrow().iter().map(|b| b.4).sum();
+                let cut = Script::default();
+                let r = run(&deep, &base, cost - 1, &cut);
+                assert_eq!(r.closing.as_ref().unwrap_or(&r.initial).role, role);
+                let stop = r.stop.unwrap();
+                assert_eq!(
+                    (stop.stage, stop.operation, stop.reason),
+                    (stage, op, Stop::Exhausted)
+                );
+                cut.stopped(&baseline, end - 1);
+            }
+        }
+    }
+    census.restored(&before, &[]);
     let bills = script.bills.borrow();
+    let trace = script.trace.borrow();
+    // Require actual slot reuse in the successful trace.
+    let mut slots = std::collections::BTreeSet::new();
+    assert!(trace
+        .iter()
+        .filter_map(|e| match e {
+            Event::Acquire(fd) => Some(*fd),
+            _ => None,
+        })
+        .any(|fd| !slots.insert(fd)));
+    let mut boundaries = trace
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (*e == Event::Bill).then_some(i + 1));
     let mut total = 0;
     for (i, &(stage, side, operation, position, cost, _)) in bills.iter().enumerate() {
         total += cost;
@@ -323,31 +546,51 @@ pub(super) fn controls() {
             (error.stage, error.side, error.operation, error.position),
             (stage, side, operation, position)
         );
+        cut.stopped(&script, boundaries.next().unwrap());
         let got = cut.bills.borrow();
         assert_eq!(&got[..i], &bills[..i]);
         assert_eq!(got[i], (stage, side, operation, position, cost, false));
         assert_eq!(got.len(), i + 1);
         census.restored(&before, &[]);
     }
-    let exact = run(&operand, &base, total, &Script::default());
+    assert!(boundaries.next().is_none());
+    let full = Script::default();
+    let exact = run(&operand, &base, total, &full);
+    full.stopped(&script, trace.len());
     success(&exact);
     assert_eq!(exact.remaining, 0);
-    for op in [
-        Op::Adopt,
-        Op::Read,
-        Op::ReadableOpen,
-        Op::QualificationOpen,
-        Op::ParentSearchOpen,
-    ] {
+    for (index, event) in trace.iter().enumerate() {
         let fail = Script::default();
-        fail.adoption.set(op == Op::Adopt);
-        fail.read.set(op == Op::Read);
-        fail.change
-            .set(calls.iter().position(|(s, _)| s.operation == op));
-        fail.fault.set(Some(libc::EACCES));
-        let stop = run(&operand, &base, LIMIT, &fail).stop.unwrap();
-        assert_eq!(stop.operation, op);
-        assert!(stop.errno.is_some());
+        let (op, errno) = match *event {
+            Event::Adopt(_) => {
+                fail.stream_fault.set(Some(index));
+                (Op::Adopt, libc::EMFILE)
+            },
+            Event::Read => {
+                fail.stream_fault.set(Some(index));
+                (Op::Read, libc::EIO)
+            },
+            Event::Dispatch(i, _) => {
+                fail.change.set(Some(i));
+                fail.fault.set(Some(libc::EACCES));
+                (calls[i].0.operation, libc::EACCES)
+            },
+            _ => continue,
+        };
+        let r = run(&operand, &base, LIMIT, &fail);
+        let stop = r.stop.unwrap();
+        assert_eq!((stop.operation, stop.errno), (op, Some(errno)));
+        let reached = fail.bills.borrow();
+        assert_eq!(*reached, bills[..reached.len()]);
+        let &(stage, side, _, position, _, _) = reached.last().unwrap();
+        assert_eq!(
+            (stop.stage, stop.side, stop.position),
+            (stage, side, position)
+        );
+        if let Event::Dispatch(_, native) = event {
+            assert_eq!(stop.native, Some(*native));
+        }
+        fail.stopped(&script, index + 1);
         census.restored(&before, &[]);
     }
     let miss = operand.replace("file", "missing");

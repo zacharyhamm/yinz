@@ -932,6 +932,8 @@ pub(super) enum Call<'a> {
     },
     #[cfg(target_os = "linux")]
     Qualify(&'a CStr),
+    #[cfg(target_os = "linux")]
+    FilesystemType,
     Scoped(&'a CStr),
     #[cfg(target_os = "linux")]
     Fallback(&'a CStr),
@@ -955,6 +957,8 @@ pub(super) enum Reply {
     Link(ManifestLinkTarget),
     #[cfg(target_os = "linux")]
     Qualified(OwnedFd),
+    #[cfg(target_os = "linux")]
+    FilesystemType(libc::c_long),
     #[cfg(target_os = "linux")]
     Partial(PartialStatx),
     #[cfg(target_os = "macos")]
