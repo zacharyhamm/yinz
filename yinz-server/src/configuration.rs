@@ -2334,6 +2334,42 @@ enum OverlayDelivery {
 }
 
 impl OverlayDelivery {
+    fn recover_shared_aliases(
+        &mut self,
+        shared: &mut Config,
+        changes: &mut [thread_bus::ThreadConfigChange],
+    ) {
+        let Self::SharedIfSameTabs(missing) = self else {
+            return;
+        };
+        let dependencies: Vec<_> = shared
+            .overlay_tab_plugins
+            .iter()
+            .flatten()
+            .filter(|tab| missing.contains(&tab.location))
+            .collect();
+        if dependencies.is_empty() {
+            return;
+        }
+        // Detection takes the first alias map and the screen retains the last.
+        // Compose the group once, preferring a recipient with the same tabs and
+        // all missing aliases. Client IDs break ties independently of map order.
+        if let Some(source) = changes.iter_mut().min_by_key(|change| {
+            let client = &change.config;
+            let incomplete = dependencies
+                .iter()
+                .any(|tab| !client.plugins.aliases.contains_key(&tab.location));
+            (
+                client.overlay_tab_plugins != shared.overlay_tab_plugins,
+                incomplete,
+                change.client_id,
+            )
+        }) {
+            self.apply(shared, &mut source.config);
+            *self = Self::Shared;
+        }
+    }
+
     fn apply(&self, payload: &mut Config, client: &mut Config) {
         match self {
             Self::Shared => return,
@@ -2505,7 +2541,7 @@ fn update_new_saved_config(
         .map(thread_bus::ThreadConfigChange::from)
         .collect();
     if let SaveScope::Mixed {
-        shared,
+        mut shared,
         mut overlays,
     } = scope
     {
@@ -2519,6 +2555,7 @@ fn update_new_saved_config(
             }
             changes.push((client, state.get_client_configuration(&client)).into());
         }
+        overlays.recover_shared_aliases(&mut shared, &mut changes);
         changes.retain_mut(|change| {
             let config = &mut change.config;
             // Merge only for delivery. Keep the saved and live client bases

@@ -2895,6 +2895,148 @@ configuration_edits {{
     }
 
     #[test]
+    fn plugin_runners_mixed_save_shares_recovered_url_alias_across_recipients() {
+        let other = ClientId::new(2);
+        let departed = ClientId::new(3);
+        let name = "yinz:strider";
+        let project = Path::new("/project");
+        for all in [false, true] {
+            let f = Fixture::new(&[other, CLIENT, departed]);
+            let seed = f.seed(&format!(
+                r#"{A}
+mouse_mode false
+plugins {{ "yinz:strider" location="yinz:strider" {{ cwd "/old"; }}; }}
+overlay_tab_plugins {{ "yinz:strider"; }}"#
+            ));
+            let clients = [(CLIENT, name, "one"), (other, "yinz:configuration", "two")];
+            for (id, target, view) in clients {
+                f.apply(
+                    id,
+                    &format!(
+                        r#"mouse_mode true
+plugins {{ "yinz:strider" location="{target}" {{ view "{view}"; }}; }}"#
+                    ),
+                    false,
+                    false,
+                )
+                .unwrap();
+            }
+            f.apply(
+                departed,
+                r#"plugins { unrelated location="file:/other.scm"; }
+configuration_edits { remove "plugins" "yinz:strider"; }"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.state.write().unwrap().remove_client(departed);
+            let mut expected = f.with(|s| {
+                s.session_configuration.remove_client(departed);
+                s.senders.session.retire_attachment(departed);
+                s.session_configuration.thread_config.as_ref().clone()
+            });
+            assert!(!expected.plugins.aliases.contains_key(name));
+            assert!(expected.plugins.aliases.contains_key("unrelated"));
+            let mut alias = f.client_config(CLIENT).plugins.aliases[name].clone();
+            alias.initial_cwd = Some(project.into());
+            expected.plugins.aliases.insert(name.into(), alias);
+            let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+            assert_eq!(tabs[0].location, name);
+            assert_eq!(tabs[0].configuration["view"], "one");
+            assert_eq!(tabs[0].initial_cwd.as_deref(), Some(project));
+            f.drain();
+
+            f.apply(
+                other,
+                &format!(
+                    r#"{B}
+mouse_mode false
+configuration_edits {{ set "plugins" "yinz:strider" "cwd" {{ cwd "/project"; }}; }}"#
+                ),
+                true,
+                all,
+            )
+            .unwrap();
+            let check_aliases = |aliases: &PluginAliases| {
+                assert_eq!(aliases.aliases[name], expected.plugins.aliases[name]);
+                assert_eq!(aliases, &expected.plugins);
+                assert_eq!(aliases.aliases[name].initial_cwd.as_deref(), Some(project));
+            };
+            let mut messages = f.messages().into_iter();
+            assert!(matches!(messages.next(),
+                Some(PluginInstruction::ReplacePluginRunners(table)) if table["demo"].program == "B"
+            ));
+            let mut recipients = HashSet::from([CLIENT, other]);
+            for (instruction, _) in f.screen.try_iter() {
+                let ScreenInstruction::Reconfigure {
+                    client_id, config, ..
+                } = instruction
+                else {
+                    panic!("expected a screen reconfigure");
+                };
+                assert!(recipients.remove(&client_id));
+                check_aliases(&config.plugin_aliases);
+                assert_eq!(config.overlay_tab_plugins, tabs);
+                let Some(PluginInstruction::Reconfigure {
+                    client_id: recipient,
+                    plugin_aliases,
+                    was_written_to_disk: true,
+                    ..
+                }) = messages.next()
+                else {
+                    panic!("expected a saved plugin reconfigure");
+                };
+                assert_eq!(recipient, client_id);
+                check_aliases(&plugin_aliases);
+            }
+            assert!(recipients.is_empty());
+            assert!(matches!(
+                messages.next(),
+                Some(PluginInstruction::ReconcileBackgroundPlugins { .. })
+            ));
+            let Some(PluginInstruction::DetectPluginConfigChanges(detected)) = messages.next()
+            else {
+                panic!("expected alias detection after both reconfigures");
+            };
+            check_aliases(&detected);
+            assert!(messages.next().is_none());
+            let check = || {
+                for (id, target, view) in clients {
+                    let live = f.client_config(id);
+                    assert_eq!(live.options.mouse_mode, Some(false));
+                    assert_eq!(live.plugin_runners["demo"].program, "B");
+                    let private = live.resolved_overlay_tab_plugins().unwrap();
+                    assert_eq!(private[0].location, target);
+                    assert_eq!(private[0].configuration["view"], view);
+                    assert_eq!(private[0].initial_cwd.as_deref(), Some(project));
+                }
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    check_aliases(&state.thread_config.plugins);
+                    assert_eq!(
+                        state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                        tabs
+                    );
+                    let saved = state.saved_config.resolved_overlay_tab_plugins().unwrap();
+                    assert!(saved[0].configuration.is_empty());
+                    assert_eq!(saved[0].initial_cwd.as_deref(), Some(project));
+                });
+            };
+            check();
+            f.drain();
+            let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";
         let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;
