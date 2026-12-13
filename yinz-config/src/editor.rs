@@ -1,5 +1,6 @@
 //! Configuration palette catalog and targeted overlays. The normal KDL parser validates edits.
 use crate::config::{Config, ConfigError, ConfigRead, WriteFailure};
+use crate::kdl::OverlayResolution;
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde::Serialize;
 use serde_json::Value;
@@ -801,9 +802,13 @@ pub fn validation_error(error: ConfigError) -> String {
 }
 
 pub fn apply(config: &Config, patches: &[Patch]) -> Result<Config, String> {
-    apply_with(config, patches, ConfigRead::Ordinary, |message| {
-        ConfigError::new_kdl_error(message, 0, 0)
-    })
+    apply_with(
+        config,
+        patches,
+        ConfigRead::Ordinary,
+        OverlayResolution::Immediate,
+        |message| ConfigError::new_kdl_error(message, 0, 0),
+    )
     .map_err(validation_error)
 }
 
@@ -811,6 +816,7 @@ pub(crate) fn apply_with(
     config: &Config,
     patches: &[Patch],
     mode: ConfigRead,
+    overlays: OverlayResolution,
     invalid: impl Fn(String) -> ConfigError,
 ) -> Result<Config, ConfigError> {
     let patches = normalize_patches(patches).map_err(&invalid)?;
@@ -905,11 +911,12 @@ pub(crate) fn apply_with(
         });
         // Named layouts in the patched sections resolve against the edited configuration's
         // own layout dir; the patch carries no config dir of its own.
-        let parsed = Config::from_kdl_with(
+        let (parsed, _) = Config::parse_config_layer(
             &document.to_string(),
             base,
             mode,
             config.options.layout_dir.as_deref(),
+            overlays,
         )
         .map_err(|error| {
             if mode != ConfigRead::Ordinary && matches!(error, ConfigError::IoPath(..)) {
@@ -950,7 +957,9 @@ pub(crate) fn apply_with(
             _ => result.options = parsed.options,
         }
     }
-    result.resolved_overlay_tab_plugins().map_err(invalid)?;
+    if matches!(overlays, OverlayResolution::Immediate) {
+        result.resolved_overlay_tab_plugins().map_err(invalid)?;
+    }
     Ok(result)
 }
 

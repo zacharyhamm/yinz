@@ -1121,8 +1121,10 @@ fn terminal_settings(document: &KdlDocument) -> Result<Option<TerminalConfig>, C
         .transpose()
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum OverlayResolution {
     Immediate,
+    /// The saved fragment is valid, but its aliases can still lose to a later layer.
     AfterReplay,
 }
 
@@ -1265,12 +1267,6 @@ impl Config {
             let config_env = environment_variables_from_kdl(env_config)?;
             config.env = config.env.merge(config_env);
         }
-        // During replay even explicit declarations can refer to aliases that
-        // will lose to a later layer. Keep them out of intermediate validation.
-        let deferred_tabs = match overlays {
-            OverlayResolution::Immediate => None,
-            OverlayResolution::AfterReplay => config.overlay_tab_plugins.take(),
-        };
         if let Some(edits) = single_top_level_block(&kdl_config, crate::editor::EDITS_BLOCK)? {
             let patches = crate::editor::patches_from_kdl(edits)?;
             // A reset restores the value from before the edits block, including any setting
@@ -1283,19 +1279,17 @@ impl Config {
             };
             layout.default_layout |= edits_select("default_layout");
             layout.layout_dir |= edits_select("layout_dir");
-            config = crate::editor::apply_with(&config, &patches, mode, |error| {
+            config = crate::editor::apply_with(&config, &patches, mode, overlays, |error| {
                 ConfigError::new_kdl_error(error, edits.span().offset(), edits.span().len())
             })?;
-        }
-        config.resolved_overlay_tab_plugins().map_err(|error| {
-            let span = kdl_config
-                .get("overlay_tab_plugins")
-                .map(|node| node.span())
-                .unwrap_or_else(|| kdl_config.span());
-            ConfigError::new_kdl_error(error, span.offset(), span.len())
-        })?;
-        if config.overlay_tab_plugins.is_none() {
-            config.overlay_tab_plugins = deferred_tabs;
+        } else if matches!(overlays, OverlayResolution::Immediate) {
+            config.resolved_overlay_tab_plugins().map_err(|error| {
+                let span = kdl_config
+                    .get("overlay_tab_plugins")
+                    .map(|node| node.span())
+                    .unwrap_or_else(|| kdl_config.span());
+                ConfigError::new_kdl_error(error, span.offset(), span.len())
+            })?;
         }
         Ok((config, layout))
     }

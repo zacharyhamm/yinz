@@ -618,7 +618,14 @@ impl SessionConfiguration {
         }
         changed.then_some(current)
     }
-    pub fn set_client_runtime_configuration(&mut self, client_id: ClientId, client_config: Config) {
+    pub fn set_client_runtime_configuration(
+        &mut self,
+        client_id: ClientId,
+        mut client_config: Config,
+    ) {
+        if let Some(background) = &self.background_plugins {
+            prepare_attachment_tabs(&mut client_config, &background.aliases);
+        }
         self.detached_runtime_config = None;
         self.runtime_config.insert(client_id, client_config);
         self.recompute_effective_keybinds();
@@ -1104,6 +1111,36 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
             bindings.insert(change.key, actions);
         } else {
             bindings.remove(&change.key);
+        }
+    }
+}
+
+/// After a mixed save, shared background aliases can work for all current
+/// clients but collide with the next attachment's saved tabs. In that case
+/// bind the shadowed tabs to their original targets in the new client's
+/// runtime baseline, leaving the saved and shared aliases intact.
+fn prepare_attachment_tabs(client: &mut Config, shared: &PluginAliases) {
+    let Some(tabs) = &mut client.overlay_tab_plugins else {
+        return;
+    };
+    let shadowed = |name: &str| {
+        shared
+            .aliases
+            .get(name)
+            .is_some_and(|alias| client.plugins.aliases.get(name) != Some(alias))
+    };
+    if !tabs.iter().any(|tab| shadowed(&tab.location)) {
+        return;
+    }
+    let mut overlay = Config {
+        plugins: client.plugins.clone(),
+        overlay_tab_plugins: Some(tabs.clone()),
+        ..Default::default()
+    };
+    overlay.plugins.merge(shared.clone());
+    if overlay.resolved_overlay_tab_plugins().is_err() {
+        for tab in tabs.iter_mut().filter(|tab| shadowed(&tab.location)) {
+            tab.populate_plugin_alias(&client.plugins);
         }
     }
 }

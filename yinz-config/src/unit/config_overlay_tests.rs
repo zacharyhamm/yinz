@@ -1302,19 +1302,25 @@ overlay_tab_plugins { custom; }"#,
     let fragment = r#"plugin_runners { demo "B"; }
 plugins { custom location="file:/c.scm"; }
 mouse_mode false"#;
-    let explicit = format!("{fragment}\noverlay_tab_plugins {{ custom; companion; }}");
-    assert!(Config::from_kdl(&explicit, Some(base.clone())).is_err());
-    let mut replay = dirs.replay_saved_settings(None, &base, &explicit).unwrap();
-    assert_eq!(replay.options.mouse_mode, Some(false));
-    assert!(replay.resolved_overlay_tab_plugins().is_err());
-    replay.plugins = base.plugins.clone();
-    assert_eq!(replay.resolved_overlay_tab_plugins().unwrap().len(), 2);
+    for tabs in [
+        "overlay_tab_plugins { custom; companion; }",
+        r#"configuration_edits { set "overlay_tab_plugins" { overlay_tab_plugins { custom; companion; }; }; }"#,
+    ] {
+        let explicit = format!("{fragment}\n{tabs}");
+        assert!(Config::from_kdl(&explicit, Some(base.clone())).is_err());
+        let mut replay = dirs.replay_saved_settings(None, &base, &explicit).unwrap();
+        assert_eq!(replay.options.mouse_mode, Some(false));
+        assert!(replay.resolved_overlay_tab_plugins().is_err());
+        replay.plugins = base.plugins.clone();
+        assert_eq!(replay.resolved_overlay_tab_plugins().unwrap().len(), 2);
+
+        let malformed = explicit.replace("companion;", "companion label=1;");
+        assert!(dirs.replay_saved_settings(None, &base, &malformed).is_err());
+    }
 
     let empty = format!("{fragment}\noverlay_tab_plugins {{}}");
     let replay = dirs.replay_saved_settings(None, &base, &empty).unwrap();
     assert_eq!(replay.overlay_tab_plugins, Some(vec![]));
-    let malformed = format!("{fragment}\noverlay_tab_plugins {{ custom label=1; }}");
-    assert!(dirs.replay_saved_settings(None, &base, &malformed).is_err());
 }
 
 #[test]
