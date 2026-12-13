@@ -1,4 +1,6 @@
-//! Invocation-local Linux evidence. Only the stationary ordinary child runs live.
+//! Invocation-local Linux evidence. Distinct stationary children have separate trusted profiles.
+#[path = "plugin_manifest_roster_opaque.rs"]
+pub(in super::super) mod directory;
 #[path = "plugin_manifest_roster_matrix.rs"]
 mod matrix;
 use super::super::{
@@ -373,6 +375,7 @@ impl Unavailable {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Preflight {
+    Directory(Box<directory::Suite>),
     Measured(Measured),
     Matrix(matrix::Probes),
     Unavailable(Unavailable),
@@ -380,6 +383,8 @@ enum Preflight {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Profile {
+    Directory,
+    DirectoryControl,
     Ordinary { guarded: bool },
     Control,
     Modeled,
@@ -388,6 +393,7 @@ enum Profile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
+    DirectoryChild(u32),
     OrdinaryChild,
     Inert,
 }
@@ -420,6 +426,17 @@ fn verify(
     ensure!(restored, "outer inventory or cleanup not restored");
     let Invocation { profile, origin } = invocation;
     let (guarded, kind) = match (profile, origin) {
+        (Profile::Directory, Origin::DirectoryChild(_))
+        | (Profile::DirectoryControl, Origin::Inert) => {
+            ensure!(
+                records.is_empty() && rows.is_empty(),
+                "mixed directory report"
+            );
+            let Preflight::Directory(suite) = preflight else {
+                bail!("missing directory prerequisites")
+            };
+            return directory::verify(suite, origin);
+        },
         (Profile::Native | Profile::Modeled, _) => {
             ensure!(records.is_empty(), "ordinary records in matrix");
             let Preflight::Matrix(probes) = preflight else {
@@ -443,7 +460,7 @@ fn verify(
     }
     ensure!(!pending.is_empty(), "empty required roster");
     let measured = match preflight {
-        Preflight::Matrix(_) => bail!("unexpected matrix preflight"),
+        Preflight::Directory(_) | Preflight::Matrix(_) => bail!("unexpected matrix preflight"),
         Preflight::Unavailable(problem) => {
             ensure!(records.is_empty(), "unavailable mixed with case records");
             ensure!(
@@ -665,7 +682,10 @@ struct Snapshot {
 
 impl Snapshot {
     fn take(census: &Census) -> Self {
-        let objects = census.inventory();
+        Self::from_inventory(census.inventory())
+    }
+
+    fn from_inventory(objects: Inventory) -> Self {
         let flags = objects
             .keys()
             .map(|&fd| {
@@ -1216,12 +1236,23 @@ enum Line {
     Preflight(Preflight),
     Case(Record),
     MatrixCase(matrix::Row),
+    DirectoryCase(Box<directory::Row>),
     Restored,
 }
 
 fn encode(preflight: &Preflight, records: &[Record], rows: &[matrix::Row]) -> Check<String> {
     let mut output = String::new();
-    for line in std::iter::once(Line::Preflight(preflight.clone()))
+    let mut header = preflight.clone();
+    let directory = match &mut header {
+        Preflight::Directory(suite) => std::mem::take(&mut suite.rows),
+        _ => Vec::new(),
+    };
+    for line in std::iter::once(Line::Preflight(header))
+        .chain(
+            directory
+                .into_iter()
+                .map(|r| Line::DirectoryCase(Box::new(r))),
+        )
         .chain(records.iter().cloned().map(Line::Case))
         .chain(rows.iter().cloned().map(Line::MatrixCase))
         .chain(std::iter::once(Line::Restored))
@@ -1246,6 +1277,12 @@ fn receive(invocation: Invocation, success: bool, stderr: &[u8]) -> Check<String
             .with_context(|| format!("malformed roster line {}", i + 1))?;
         match entry {
             Line::Preflight(p) if i == 0 => preflight = Some(p),
+            Line::DirectoryCase(row) if !restored => {
+                let Some(Preflight::Directory(suite)) = &mut preflight else {
+                    bail!("unexpected directory case")
+                };
+                suite.rows.push(*row);
+            },
             Line::Case(record) if preflight.is_some() && !restored => records.push(record),
             Line::MatrixCase(row) if preflight.is_some() && !restored => rows.push(row),
             Line::Restored if preflight.is_some() && !restored => restored = true,

@@ -17,7 +17,7 @@ pub(super) fn attempt_cost(call: Call<'_>, entry_comparison: bool) -> usize {
 // In tests bracket the actual close so even immediate fd reuse is observable.
 pub(super) struct Owner(Option<OwnedFd>);
 impl Owner {
-    fn new(fd: OwnedFd) -> Self {
+    pub(super) fn new(fd: OwnedFd) -> Self {
         Self(Some(fd))
     }
 }
@@ -52,6 +52,13 @@ pub(super) struct Stream<'a> {
     dir: NonNull<libc::DIR>,
     fd: RawFd,
     observations: &'a dyn Observations,
+}
+#[cfg(target_os = "linux")]
+impl AsFd for Stream<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: fdopendir owns this descriptor until the guard closes it.
+        unsafe { BorrowedFd::borrow_raw(self.fd) }
+    }
 }
 impl Drop for Stream<'_> {
     fn drop(&mut self) {

@@ -1872,7 +1872,9 @@ comparison, even on failure. With one left neither runs. Further overlaps
 pay individually. The negative walk also pays for declaration processing,
 components, held queries, limit comparisons and the suffix scan. Recovery
 drops the listing stream before opening the matched child. The same three
-extra descriptors suffice through closing. Opaque aliases remain #510.
+extra descriptors suffice through closing. Public validation still refuses
+opaque aliases. The private Linux check below cannot authorize a launch
+or a build.
 
 #### Native attachment checks
 
@@ -1947,6 +1949,57 @@ Choose the profile before reading the report. The ordinary child runs
 only the two stationary #603 cases below. The guard changes how to handle
 a missing prerequisite. It never changes the roster. A private two-row
 control checks the same accounting with inert values.
+
+**Private Linux directory proof (#731).** This separate profile checks a
+stationary directory jump followed by named directory steps and one exact
+regular, directory or missing terminal. Each pass starts with a followed
+lookup of the unchanged declaration at the borrowed manifest parent.
+It checks ordinary provider links component by component, including
+cancelled steps. A no-magic probe returning `ELOOP` requires independent
+selection of the prefix and of the link from its held parent. The proof
+never expands the opaque link's text.
+
+The proof ascends from the selected directory before listing anything.
+Once it reaches the separately held root, it ascends again to recover names
+and checks those names by descending from the root without following links.
+The exact suffix and endpoint must agree. A miss needs two no-follow
+`ENOENT` observations in the same live directory on each walk. All discovery
+owners are released before Closing repeats selection, ascent, enumeration
+and descent. Initial evidence can veto Closing observations. It supplies
+no Closing operands. Both passes share 65,536 work units and at most three
+additional descriptors, including qualification and adopted streams.
+
+Run the two ignored selectors below separately. The directory child needs
+an owned writable worktree target, a non-root user, working procfs,
+comparable statx mount IDs, openat2 and effective permission changes.
+`YINZ_TEST_TMPDIR` selects the fixture parent through xtask. Check the actual
+fixture device, mount and filesystem magic against the worktree target.
+The allocation cap is the smaller of 64 and the inherited soft limit.
+Require eleven simultaneous free slots after fixture holds. The caller
+inventory includes slots above the cap and checks both descriptor and
+file status flags.
+
+Require one `Directory` preflight, six `DirectoryCase` lines in this order
+with source `Native` and status `Complete`, then the final `Restored` line.
+Each case has its own private tree with root `repo`, manifest directory
+`repo/base` and link `via` to `/proc/thread-self/fd`. The decimal component
+`n` names a held directory, normally `repo/team`.
+
+| Case | Required observations |
+|---|---|
+| N-provider | Check absolute, provider-relative and declared forms of the alias and child. Scoped search of `team` succeeds. Scoped `n/.` and no-magic `./via/n` both return `ELOOP`. The regular terminal is `alias`. |
+| N-dir-existing | Resolve `detour/../detour/../via/n/loop/../existing` through both visits, the suffix reversal and the held directory terminal. |
+| N-dir-missing | Require two whole misses and four candidate/recheck pairs for `missing`. |
+| N-outside | Hold a sibling of `repo`. Require the independently measured chain to a self-parent short of the root, followed only by cleanup. |
+| N-restricted-success | Change the held directory from 0700 to 0100. Read-open fails, search and lookup of `allowed` succeed through Closing. |
+| N-restricted-unavailable | Change 0700 to 0400. Read-open succeeds, search fails and the first whole lookup of `denied` returns `EACCES`. |
+
+Both permission cases check the held directory, accessible sibling,
+effective read and search, and direct and aliased lookup before restriction,
+under restriction and after restoration. An expected refusal requires its
+full evidence. Missing prerequisites, partial traces or cleanup failures
+leave the run incomplete. Repeat the entire selector after correction.
+Keep the public comparison, inert controls and ordinary pair separate.
 
 The Modeled and Native profiles require the same 17 cases in order. The
 trusted source of a run is separate from the provenance reported on the
@@ -2067,6 +2120,12 @@ env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFE
 
 # strict-attachment
 env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::strict_linux_attachment)' --run-ignored only --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# private directory roster
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_TEST_TMPDIR=target/issue-731-fixtures YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::linux_opaque_directory_roster)' --run-ignored only --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
+
+# public discovery and refusal
+env -u YINZ_MANIFEST_PATH_CENSUS_CASE CARGO_NET_OFFLINE=true YINZ_TEST_TMPDIR=target/issue-731-fixtures YINZ_REQUIRE_MANIFEST_PATH_FIXTURES=1 python3 -I -B -c "${yinz_roster_preflight:?define preflight first}" cargo --locked --offline x test -- --locked --offline -p yinz-config --lib -E 'test(=plugin_manifest::path_tests::strict_linux_opaque_public)' --run-ignored only --user-config-file none --no-tests fail -j 1 --retries 0 --no-capture
 ```
 
 Record the commit, host, filesystem, command, output and status separately
@@ -2180,7 +2239,9 @@ stopped before dispatch. macOS and APFS were not exercised in this run.
 #405 owns manifest selection. #453 owns opening and reading manifest files and
 composing the completed validator. #522 owns named containment and closing
 confirmation, #518 platform attachment evidence, #517 link traversal, #514
-missing build outputs and #510 opaque aliases. #404 looks up and spawns runners,
+missing build outputs and #731 the private Linux directory proof.
+#510 owns public integration and must repeat all 17 Native cases together.
+#404 looks up and spawns runners,
 #407 interprets provider files, and #420 starts and routes named workers.
 #406 loads plugins, grants permissions and re-resolves the launch path after a
 build (#408), including when a launch target already existed.

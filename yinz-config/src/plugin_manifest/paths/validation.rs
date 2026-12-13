@@ -1,4 +1,13 @@
 //! Point-in-time named confirmation. All validation handles are temporary.
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "private opaque directory proof awaits #510 integration"
+    )
+)]
+pub(in super::super) mod opaque;
 mod owners;
 
 use super::*;
@@ -804,6 +813,10 @@ impl Observations for Native {
         audit::read();
         links::read(_site)
     }
+    #[cfg(all(test, target_os = "linux"))]
+    fn copied_entry(&self, name: &CStr) {
+        super::super::path_tests::roster::directory::entry(name);
+    }
     #[cfg(test)]
     fn adopted(&self, fd: RawFd, stream: RawFd) {
         assert_eq!(fd, stream);
@@ -874,7 +887,8 @@ impl<'a> Proof<'a> {
         }
         // Reserve cleanup before each possible acquisition. An original
         // entry comparison and its stat are indivisible, even on failure.
-        let hit = site.operation == Op::EntryNamedStat && site.original.is_some();
+        let hit = site.operation == Op::EntryNamedStat
+            && (site.original.is_some() || site.named.is_some());
         let reply = native::acquire(request, |attempt| {
             self.charge(site, owners::attempt_cost(attempt.call, hit))
                 .ok()?;
@@ -1391,24 +1405,17 @@ impl Proof<'_> {
         }
     }
 
-    fn link_target(
+    fn read_target(
         &mut self,
-        mut site: Site,
+        site: &Site,
         parent: BorrowedFd<'_>,
-        records: &mut Originals,
-        replay: Option<Replay<'_>>,
+        name: &CStr,
     ) -> ProofResult<ManifestLinkTarget> {
-        let original = site.original.clone().expect("link occurrence");
-        let from = site.from.expect("link parent");
-        let name = original.component.as_c_str();
-        let named = site.named.expect("link binding");
-        site.operation = Op::LinkRead;
-        site.expected = Some(named);
         let mut capacity = 256;
         let mut prefix = None;
         let target = loop {
             let Reply::Link(bytes) = self.request(
-                &site,
+                site,
                 Request {
                     fd: parent.as_raw_fd(),
                     phase: None,
@@ -1433,6 +1440,23 @@ impl Proof<'_> {
         if target.as_bytes().is_empty() {
             return Err(site.stop(Reason::Changed));
         }
+        Ok(target)
+    }
+
+    fn link_target(
+        &mut self,
+        mut site: Site,
+        parent: BorrowedFd<'_>,
+        records: &mut Originals,
+        replay: Option<Replay<'_>>,
+    ) -> ProofResult<ManifestLinkTarget> {
+        let original = site.original.clone().expect("link occurrence");
+        let from = site.from.expect("link parent");
+        let name = original.component.as_c_str();
+        let named = site.named.expect("link binding");
+        site.operation = Op::LinkRead;
+        site.expected = Some(named);
+        let target = self.read_target(&site, parent, name)?;
         site.operation = Op::LinkRecheck;
         site.check(named, self.stat(&site, parent, no_follow(name))?)?;
         site.operation = Op::LinkRead;

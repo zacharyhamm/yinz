@@ -264,6 +264,8 @@ impl Log {
 }
 
 pub(in super::super) fn payment(s: &Site, cost: usize, paid: bool) {
+    #[cfg(target_os = "linux")]
+    super::roster::directory::payment(s, cost, paid);
     with(|l| {
         if s.stage == Closing && s.operation == Op::WholeStat {
             assert!(l.live.is_empty());
@@ -310,6 +312,8 @@ pub(in super::super) fn copied_name(name: &CStr) {
     });
 }
 pub(in super::super) fn comparison(s: &Site) {
+    #[cfg(target_os = "linux")]
+    super::roster::directory::comparison(s);
     with(|l| {
         let b = l.last();
         assert_eq!(s.operation, b.site.operation);
@@ -318,6 +322,8 @@ pub(in super::super) fn comparison(s: &Site) {
     });
 }
 pub(in super::super) fn adopted(fd: RawFd) {
+    #[cfg(target_os = "linux")]
+    super::roster::directory::adopted(fd);
     with(|l| {
         assert!(l.live.contains_key(&fd));
         assert_eq!(l.stream.replace(fd), None);
@@ -325,6 +331,8 @@ pub(in super::super) fn adopted(fd: RawFd) {
     });
 }
 pub(in super::super) fn closing(fd: RawFd, before: bool) {
+    #[cfg(target_os = "linux")]
+    super::roster::directory::closing(fd, before);
     with(|l| {
         if before {
             let (id, tuple) = l.live[&fd];
@@ -381,6 +389,7 @@ pub(in super::super) fn qualification(
     how: &libc::open_how,
     size: usize,
 ) -> Result<(), i32> {
+    super::roster::directory::boundary(how.flags, how.resolve, how.mode, size);
     with(|l| {
         assert_eq!((fd, n), (l.base, l.path.as_c_str()));
         assert_eq!(
@@ -409,6 +418,8 @@ pub(in super::super) fn qualification(
     .unwrap_or(Ok(()))
 }
 pub(super) fn scoped(fd: RawFd, n: &CStr, flags: u64, resolve: u64) -> Result<(), i32> {
+    #[cfg(target_os = "linux")]
+    super::roster::directory::scoped_boundary(flags, resolve);
     with(|l| {
         let b = l.last();
         assert_eq!(b.fd(), fd);
@@ -427,6 +438,7 @@ pub(super) fn scoped(fd: RawFd, n: &CStr, flags: u64, resolve: u64) -> Result<()
 }
 #[cfg(target_os = "linux")]
 pub(in super::super) fn statx_request(fd: RawFd, n: &CStr, flags: i32, mask: u32) {
+    super::roster::directory::request_mask(mask);
     with(|l| {
         let b = l.last();
         assert!(!b.boundary);

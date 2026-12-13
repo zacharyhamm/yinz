@@ -260,6 +260,12 @@ pub(in super::super) fn stream(fd: RawFd, start: bool) {
 }
 
 pub(in super::super) fn dispatch(site: Option<&Site>, r: Request<'_>) -> NativeResult {
+    #[cfg(target_os = "linux")]
+    if let Some(s) = site
+        && let Some(reply) = super::roster::directory::dispatch(s, r)
+    {
+        return reply;
+    }
     let forced = recording(|log| {
         log.reap();
         assert!(log.admits(r), "denied {r:?}");
@@ -438,6 +444,7 @@ pub(in super::super) fn request_mask(
 #[cfg(target_os = "linux")]
 pub(in super::super) fn statx(st: &mut libc::statx) {
     super::links::statx_reply(st);
+    super::roster::directory::mask(st.stx_mask);
     recording(|log| {
         let call = log.calls.last_mut().unwrap();
         call.raw = Some((st.stx_mask, st.stx_mnt_id));

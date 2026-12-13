@@ -1605,12 +1605,17 @@ const FD_CEILING: usize = 2;
 const CALLER_HEADROOM: usize = 8;
 
 fn isolated_child(full_case: &str) -> Option<std::process::Output> {
+    child_process(full_case, false)
+}
+
+fn child_process(full_case: &str, ignored: bool) -> Option<std::process::Output> {
     if std::env::var(CENSUS_MARKER).as_deref() == Ok(full_case) {
         return None;
     }
     Some(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", full_case, "--nocapture"])
+            .args(ignored.then_some("--ignored"))
             .env(CENSUS_MARKER, full_case)
             .output()
             .unwrap(),
@@ -6506,7 +6511,7 @@ build_output_case!(build_output_resources, resources);
 
 #[cfg(target_os = "linux")]
 #[path = "plugin_manifest_roster.rs"]
-mod roster;
+pub(super) mod roster;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -6542,4 +6547,40 @@ fn linux_roster_resources() {
 #[test]
 fn linux_roster_reception() {
     roster::reception();
+}
+
+#[cfg(target_os = "linux")]
+#[path = "plugin_manifest_opaque.rs"]
+mod opaque;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_opaque_controls() {
+    opaque::controls();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "strict private fixture and native provider required"]
+fn strict_linux_opaque_public() {
+    opaque::public();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "six stationary native directory proofs on the worktree mount"]
+fn linux_opaque_directory_roster() {
+    roster::directory::run();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_opaque_controls_receipts() {
+    roster::directory::controls();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_opaque_controls_inventory() {
+    roster::directory::inventory_control();
 }

@@ -905,7 +905,7 @@ pub(super) fn verify(
     };
     let trusted = match origin {
         super::Origin::Inert => Some(Provenance::Modeled),
-        super::Origin::OrdinaryChild => None,
+        super::Origin::DirectoryChild(_) | super::Origin::OrdinaryChild => None,
     };
     if trusted != Some(expected)
         || probes.origin != expected
