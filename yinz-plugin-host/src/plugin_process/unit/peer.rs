@@ -737,6 +737,7 @@ pub(crate) mod registry {
                 (None, &i, false),
                 (Some("../B"), &i, true),
                 (Some("missing:../B"), &b, false),
+                (Some("entry.data:../B"), &b, false),
             ] {
                 success(root, name, expected, path, exec);
             }
@@ -763,7 +764,7 @@ pub(crate) mod registry {
             success(root, Path::new("rel/probe-404"), &rel, Some("../B"), false);
         });
     }
-    fn failure(spec: RunnerSpec, env: PluginEnv) -> String {
+    fn failure(spec: RunnerSpec, env: PluginEnv) -> (anyhow::Error, String) {
         let Recipe::Command { program, args, .. } = &spec.recipe else {
             panic!()
         };
@@ -779,10 +780,12 @@ pub(crate) mod registry {
         assert!(message.starts_with(&prefix), "{message}");
         assert!(!message.contains("Steel worker") && !message.contains("YINZ_FIXTURE_SENTINEL"));
         assert_eq!(runtime_count(), count);
-        message
+        (error, message)
     }
-    fn spawn_failure(spec: RunnerSpec, code: &str) {
-        let error = failure(spec, test_env());
+    fn spawn_failure(spec: RunnerSpec, errno: i32, code: &str) {
+        let (cause, error) = failure(spec, test_env());
+        let io = cause.root_cause().downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io.raw_os_error(), Some(errno), "{error}");
         assert!(
             error.contains(&format!("failed to spawn ({code},"))
                 && error.contains("stderr=<unavailable>"),
@@ -790,18 +793,45 @@ pub(crate) mod registry {
         );
     }
     #[test]
+    fn plugin_runners_path_direct_errno() {
+        isolated(|cwd, root| {
+            install(&cwd.join("I"));
+            let relative = Path::new("entry.data/probe-404");
+            for program in [relative, &root.join(relative)] {
+                for exec in [false, true] {
+                    spawn_failure(
+                        command(root, program, "registry-ok", Some("../I"), exec),
+                        libc::ENOTDIR,
+                        "ENOTDIR",
+                    );
+                }
+            }
+            assert!(!root.join("observed.json").exists());
+        });
+    }
+    #[test]
     fn plugin_runners_path_errors() {
         isolated(|cwd, root| {
-            let path = Some("../A:../B");
-            let spec = || command(root, Path::new("probe-404"), "registry-ok", path, false);
-            spawn_failure(spec(), "ENOENT");
+            let path = "../A:../B";
+            let spec = |path| {
+                command(
+                    root,
+                    Path::new("probe-404"),
+                    "registry-ok",
+                    Some(path),
+                    false,
+                )
+            };
+            spawn_failure(spec(path), libc::ENOENT, "ENOENT");
+            spawn_failure(spec("entry.data"), libc::ENOENT, "ENOENT");
             let a = cwd.join("A/probe-404");
             fs::write(&a, "no executable format").unwrap();
             fs::set_permissions(&a, fs::Permissions::from_mode(0o644)).unwrap();
-            spawn_failure(spec(), "EACCES");
+            spawn_failure(spec(path), libc::EACCES, "EACCES");
+            spawn_failure(spec("../A:entry.data:missing"), libc::EACCES, "EACCES");
             install(&cwd.join("B"));
             fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
-            spawn_failure(spec(), "ENOEXEC");
+            spawn_failure(spec(path), libc::ENOEXEC, "ENOEXEC");
             assert!(!root.join("observed.json").exists());
         });
     }
@@ -899,7 +929,7 @@ pub(crate) mod registry {
                             retired.set(runtime.reaped_status()().unwrap()).unwrap()
                         })
                     },
-                    || failure(spec, env),
+                    || failure(spec, env).1,
                 );
                 let status = reaped.get().unwrap();
                 if mode == "registry-exit" {
@@ -979,9 +1009,14 @@ pub(crate) mod registry {
         for exec in [false, true] {
             spawn_failure(
                 command(&root, &root.join("missing"), "registry-ok", None, exec),
+                libc::ENOENT,
                 "ENOENT",
             );
-            spawn_failure(command(&root, &file, "registry-ok", None, exec), "EACCES");
+            spawn_failure(
+                command(&root, &file, "registry-ok", None, exec),
+                libc::EACCES,
+                "EACCES",
+            );
         }
         startup_faults(&["registry-silent", "registry-late", "registry-overflow"]);
     }

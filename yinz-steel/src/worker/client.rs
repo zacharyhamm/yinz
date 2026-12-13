@@ -651,6 +651,7 @@ impl WorkerRuntime {
                 .and_then(|e| e.raw_os_error())
             {
                 Some(libc::ENOENT) => "ENOENT, ",
+                Some(libc::ENOTDIR) => "ENOTDIR, ",
                 Some(libc::EACCES) => "EACCES, ",
                 Some(libc::ENOEXEC) => "ENOEXEC, ",
                 _ => "",

@@ -52,13 +52,22 @@ impl Strings {
     }
 }
 
-fn candidates(program: &Path, root: &Path, path: Option<&OsStr>) -> Vec<PathBuf> {
-    if program.as_os_str().as_bytes().contains(&b'/') {
-        return vec![root.join(program)];
-    }
-    std::env::split_paths(path.unwrap_or_else(|| OsStr::new("/usr/bin:/bin")))
-        .map(|dir| root.join(dir).join(program))
-        .collect()
+struct Candidates {
+    direct: bool,
+    paths: Vec<PathBuf>,
+}
+
+fn candidates(program: &Path, root: &Path, path: Option<&OsStr>) -> Candidates {
+    // A single PATH entry still uses search error precedence.
+    let direct = program.as_os_str().as_bytes().contains(&b'/');
+    let paths = if direct {
+        vec![root.join(program)]
+    } else {
+        std::env::split_paths(path.unwrap_or_else(|| OsStr::new("/usr/bin:/bin")))
+            .map(|dir| root.join(dir).join(program))
+            .collect()
+    };
+    Candidates { direct, paths }
 }
 
 fn search_error(prior: i32, next: i32) -> io::Result<i32> {
@@ -78,17 +87,18 @@ impl CommandLaunch<'_> {
             .insert("YINZ_PLUGIN_ID".into(), self.id.into());
         self.inherited
             .insert("YINZ_PLUGIN_RUNNER".into(), self.label.into());
-        let paths = candidates(
+        let Candidates { direct, paths } = candidates(
             self.program,
             self.root,
             self.inherited
                 .get(OsStr::new("PATH"))
                 .map(|v| v.as_os_str()),
-        )
-        .into_iter()
-        .map(|p| CString::new(p.as_os_str().as_bytes()))
-        .collect::<Result<Vec<_>, _>>()
-        .context("invalid executable path")?;
+        );
+        let paths = paths
+            .into_iter()
+            .map(|p| CString::new(p.as_os_str().as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .context("invalid executable path")?;
         let argv = Strings::new(
             std::iter::once(self.program.as_os_str().to_owned()).chain(self.args.iter().cloned()),
         )?;
@@ -107,12 +117,11 @@ impl CommandLaunch<'_> {
                 let mut error = libc::ENOENT;
                 for path in &paths {
                     libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                    error = search_error(
-                        error,
-                        io::Error::last_os_error()
-                            .raw_os_error()
-                            .unwrap_or(libc::EIO),
-                    )?;
+                    let failure = io::Error::last_os_error();
+                    if direct {
+                        return Err(failure);
+                    }
+                    error = search_error(error, failure.raw_os_error().unwrap_or(libc::EIO))?;
                 }
                 Err(io::Error::from_raw_os_error(error))
             });
@@ -436,15 +445,23 @@ impl WorkerRuntime {
 fn plugin_runners_path_candidates() {
     let root = Path::new("/root");
     let program = Path::new("tool");
+    let default = candidates(program, root, None);
+    assert!(!default.direct);
     assert_eq!(
-        candidates(program, root, None),
+        default.paths,
         [Path::new("/usr/bin/tool"), Path::new("/bin/tool")]
     );
-    assert_eq!(
-        candidates(program, root, Some(OsStr::new(""))),
-        [root.join(program)]
-    );
-    let paths = candidates(program, root, Some(OsStr::from_bytes(b"rel::/\xff")));
+    for path in ["", "rel"] {
+        let search = candidates(program, root, Some(OsStr::new(path)));
+        assert!(!search.direct);
+        assert_eq!(search.paths, [root.join(path).join(program)]);
+    }
+    for program in [Path::new("rel/tool"), Path::new("/bin/tool")] {
+        let direct = candidates(program, root, Some(OsStr::new("other")));
+        assert!(direct.direct);
+        assert_eq!(direct.paths, [root.join(program)]);
+    }
+    let paths = candidates(program, root, Some(OsStr::from_bytes(b"rel::/\xff"))).paths;
     assert_eq!(paths[0], root.join("rel/tool"));
     assert_eq!(paths[1], root.join("tool"));
     assert_eq!(paths[2].as_os_str().as_bytes(), b"/\xff/tool");
