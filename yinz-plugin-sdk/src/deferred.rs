@@ -859,6 +859,7 @@ impl Tasks {
     fn complete(
         &mut self,
         id: u64,
+        wait: Wait,
         completion: Completion,
         result: &mut Result<(), Error>,
     ) -> Option<Key> {
@@ -868,10 +869,10 @@ impl Tasks {
             history.pending = None;
             if result.is_ok() {
                 if let Some(text) = completion.text {
-                    // A dirty key needs a fresh hook even if we return to
-                    // the original size. Signal settlement without retaining
-                    // text that the next render would discard.
-                    if !history.dirty {
+                    // A defer finishes in the Render that bound it. The hook
+                    // may have invalidated the old frame before binding this
+                    // one. Keep that refresh request for the next Render.
+                    if wait == Wait::Defer || !history.dirty {
                         history.candidate = Some(text);
                         history.reusable = true;
                     }
@@ -1031,7 +1032,7 @@ impl Host<'_> {
             let mut result = (task.action)(&mut scoped, input);
             self.redraw |= scoped.redraw;
             if let Some(completion) = scoped.frame {
-                if let Some(key) = self.tasks.complete(id, completion, &mut result) {
+                if let Some(key) = self.tasks.complete(id, task.wait, completion, &mut result) {
                     settled = true;
                     if independent_redraw {
                         refreshed.insert(key);

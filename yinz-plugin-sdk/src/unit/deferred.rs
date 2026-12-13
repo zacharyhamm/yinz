@@ -886,10 +886,15 @@ impl Plugin for Frames {
         render: true,
         ..Capabilities::NONE
     };
-    fn render_frame(&mut self, rows: usize, _: usize, h: &mut Host<'_>) -> Frame {
+    fn render_frame(&mut self, rows: usize, columns: usize, h: &mut Host<'_>) -> Frame {
         self.calls.push((h.actor().clone(), rows));
         let text = self.mode;
         let id = match text {
+            "replace" => {
+                h.invalidate_frame(rows, columns);
+                let fresh = format!("fresh {}", self.calls.len());
+                h.defer(move |h| h.finish_frame(fresh))
+            },
             "now" | "over" => h.defer(move |h| {
                 h.finish_frame(text)?;
                 assert!(h.finish_frame("twice").is_err());
@@ -938,7 +943,10 @@ fn draw(t: &mut Screen, a: u32, rows: usize, mode: &'static str, expected: Optio
         f.value,
         Ok(expected.map_or(Value::Unchanged, |s| Value::Frame(s.into())))
     );
-    assert_eq!(f.render_requested, matches!(mode, "now" | "over"));
+    assert_eq!(
+        f.render_requested,
+        matches!(mode, "now" | "over" | "replace")
+    );
 }
 fn start_frame(t: &mut Screen, n: u64, mode: &'static str, fallback: Option<&str>) {
     unit(t, sub(RunCommandResult));
@@ -1381,6 +1389,17 @@ fn sdk_frame_lifetime() {
     t.update(actor(2), Event::InputReceived).unwrap();
     draw(&mut t, 1, 1, "F", Some("F"));
     draw(&mut t, 1, 1, "over", Some("over"));
+    empty(&t);
+    t.verify().unwrap();
+
+    // Each Render must return its own replacement before any later grant.
+    let mut t = screen();
+    draw(&mut t, 1, 1, "F", Some("F"));
+    draw(&mut t, 1, 1, "replace", Some("fresh 2"));
+    draw(&mut t, 1, 1, "replace", Some("fresh 3"));
+    start_frame(&mut t, 3, "X", Some("fresh 3"));
+    settle(&mut t, 3);
+    draw(&mut t, 1, 1, "duplicate", Some("X"));
     empty(&t);
     t.verify().unwrap();
 
