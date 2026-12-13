@@ -3830,6 +3830,120 @@ overlay_tab_plugins { helper; }"#,
     }
 
     #[test]
+    fn plugin_runners_mixed_save_restores_background_alias_with_session_editor_tabs() {
+        use yinz_config::editor;
+        use yinz_types::configuration::{Destination, Edit, Patch};
+
+        let peer = ClientId::new(2);
+        let restore = "load_plugins clear-defaults=true { helper; }";
+        for all in [false, true] {
+            let f = Fixture::new(&[CLIENT, peer]);
+            std::fs::create_dir_all(f.managed().parent().unwrap()).unwrap();
+            std::fs::write(
+                f.managed(),
+                format!(
+                    r#"{A}
+plugins {{
+    helper location="yinz:strider"
+    companion location="yinz:configuration"
+}}
+{restore}
+overlay_tab_plugins {{}}"#
+                ),
+            )
+            .unwrap();
+            let seed = f.seed("");
+            let mut expected = Config::from_kdl(
+                "overlay_tab_plugins { helper; companion; }",
+                Some(seed.resolved.clone()),
+            )
+            .unwrap();
+            let tabs = expected.resolved_overlay_tab_plugins().unwrap();
+            assert_eq!(tabs[0].location, "yinz:strider");
+            assert_eq!(tabs[1].location, "yinz:configuration");
+            f.with(|s| {
+                let revision = s.configuration_editor(None).unwrap().revision;
+                let path = vec!["overlay_tab_plugins".into()];
+                let nodes = editor::document(&expected).unwrap();
+                s.configuration_editor(Some(Edit {
+                    destination: Destination::Session,
+                    revision,
+                    patches: vec![Patch {
+                        node: Some(editor::find_node(&nodes, &path).unwrap().clone()),
+                        path,
+                        reset: false,
+                    }],
+                    reset: vec![],
+                }))
+                .unwrap();
+            });
+            f.apply(
+                peer,
+                r#"load_plugins clear-defaults=true {}
+plugins {
+    helper location="yinz:configuration"
+    companion location="yinz:strider"
+    unrelated location="file:/other.scm"
+}"#,
+                false,
+                false,
+            )
+            .unwrap();
+            f.state.write().unwrap().remove_client(peer);
+            f.with(|s| {
+                s.session_configuration.remove_client(peer);
+                s.senders.session.retire_attachment(peer);
+                let active = &s.session_configuration.thread_config;
+                let reversed = active.resolved_overlay_tab_plugins().unwrap();
+                assert_eq!(reversed[0].location, tabs[1].location);
+                assert_eq!(reversed[1].location, tabs[0].location);
+                expected.plugins.aliases.insert(
+                    "unrelated".into(),
+                    active.plugins.aliases["unrelated"].clone(),
+                );
+            });
+            let writer = f.client_config(CLIENT);
+            assert!(writer.background_plugins.is_empty());
+            assert_eq!(writer.resolved_overlay_tab_plugins().unwrap(), tabs);
+            f.drain();
+
+            let messages = save_background_plugins(&f, format!("{B}\n{restore}"), all);
+            check_shared_overlay_deliveries(&f, &expected, messages);
+            let check = || {
+                let live = f.client_config(CLIENT);
+                assert_eq!(live.plugin_runners["demo"].program, "B");
+                assert_eq!(live.background_plugins, expected.background_plugins);
+                assert_eq!(live.plugins, writer.plugins);
+                assert_eq!(live.resolved_overlay_tab_plugins().unwrap(), tabs);
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    let shared = &state.thread_config;
+                    assert_eq!(shared.plugins, expected.plugins);
+                    assert_eq!(shared.background_plugins, live.background_plugins);
+                    assert_eq!(shared.resolved_overlay_tab_plugins().unwrap(), tabs);
+                    // The group is a session override, including after the save.
+                    for base in [&state.saved_config, &state.runtime_config[&CLIENT]] {
+                        assert_eq!(base.overlay_tab_plugins, Some(vec![]));
+                    }
+                });
+            };
+            check();
+            f.drain();
+            let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+            assert!(echo.requires_live_reload);
+            assert!(echo.config.overlay_tab_plugin_declarations().is_empty());
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_recovers_winning_alias_cwd() {
         let web = "web { allow_non_loopback false; }";
         let winner = r#"tool location="yinz:strider" { cwd "/winner"; };"#;

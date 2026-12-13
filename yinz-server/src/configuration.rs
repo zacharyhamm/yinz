@@ -1090,9 +1090,8 @@ impl DiskSource {
             };
             let overlays = match recovery {
                 _ if retained_tabs && tabs_changed => {
-                    // Only the restored background aliases changed the retained
-                    // group. Choose one reconciled replacement for the session:
-                    // detection reads the first map and the screen keeps the last.
+                    // Detection reads the first map and the screen keeps the
+                    // last. Choose one reconciled group for the session.
                     let source = save
                         .staged
                         .runtime_config
@@ -1100,7 +1099,11 @@ impl DiskSource {
                         .filter(|(id, _)| !failed_replays.contains(*id))
                         .min_by_key(|(id, _)| **id)
                         .map_or(&save.candidate, |(_, config)| config);
-                    copy_overlay(&mut shared, source);
+                    // The editor cache predates replay. Resolve overrides on the
+                    // reconciled base so editor-only tabs bring their aliases too.
+                    let effective = (!save.staged.editor_overrides.is_empty())
+                        .then(|| save.staged.apply_editor_overrides(source.clone()));
+                    copy_overlay(&mut shared, effective.as_ref().unwrap_or(source));
                     OverlayDelivery::Shared
                 },
                 Some(recovery) if recovery.explicit_tabs || tabs_changed => {
