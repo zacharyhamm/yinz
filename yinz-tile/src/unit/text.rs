@@ -190,3 +190,30 @@ fn input_wrap_covers_every_character() {
         }
     }
 }
+
+#[test]
+fn single_line_measurement_and_truncation_keep_clusters_intact() {
+    assert_eq!(width(""), 0);
+    assert_eq!(truncate("", 2), "");
+    assert_eq!(truncate("\u{301}", 0), "");
+    let line = "e\u{301}日👩‍💻x";
+    assert_eq!(width(line), 6);
+    assert_eq!(truncate(line, 6), line);
+    assert_eq!(truncate(line, 5), "e\u{301}日…");
+    assert_eq!(truncate(line, 2), "e\u{301}…");
+    assert_eq!(truncate(line, 1), "…");
+    assert_eq!(truncate_with_ellipsis(line, 5, ""), "e\u{301}日👩‍💻");
+    assert_eq!(truncate_with_ellipsis("abc", 2, "..."), "..");
+    assert_eq!(truncate_with_ellipsis("abc", 1, "日"), "");
+    assert_eq!(truncate_with_ellipsis("ab", 2, "..."), "ab");
+}
+
+#[test]
+fn measure_display_lines_after_sanitizing_and_wrapping() {
+    let raw = "a\t日\x1b\r\nxy";
+    assert_eq!(sanitize(raw), "a    日\nxy");
+    let lines = wrap(raw, 7);
+    assert_eq!(lines, ["a    日", "xy"]);
+    assert_eq!(width(&lines[0]), 7);
+    assert_eq!(truncate(&lines[0], 6), "a    …");
+}

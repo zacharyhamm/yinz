@@ -7731,6 +7731,8 @@ name = "yinz-plugin-sdk"
 version = "0.1.2-alpha.40"
 dependencies = [
  "yinz-plugin-protocol",
+ "yinz-tile",
+ "yinz-tile-markdown",
  "yinz-types",
 ]
 

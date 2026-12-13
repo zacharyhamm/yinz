@@ -34,6 +34,10 @@
 //! }
 //! ```
 //!
+//! Enable `ui` for native widgets, form events and cursor delivery in
+//! `yinz_plugin_sdk::ui`. The `markdown` feature includes `ui` and adds
+//! `ui::markdown`. Both are off by default.
+//!
 //! For distribution, run this in a checkout containing the SDK. Paste the
 //! printed line under `[dependencies]` and commit your consumer's Cargo.lock.
 //! Choose a revision reachable from that repository. A local branch commit
@@ -140,6 +144,8 @@ mod plugin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stdio;
 pub mod testing;
+#[cfg(feature = "ui")]
+pub mod ui;
 mod wire;
 
 pub use deferred::{CommandResult, TaskId, WebResult};

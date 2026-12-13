@@ -772,8 +772,14 @@ fn v1_runner_is_test_only() {
 }
 
 fn sdk_edges(deps: &[Value]) -> bool {
-    deps.len() == 2
-        && ["yinz-plugin-protocol", "yinz-types"].iter().all(|name| {
+    let paths = [
+        ("yinz-plugin-protocol", false),
+        ("yinz-types", false),
+        ("yinz-tile", true),
+        ("yinz-tile-markdown", true),
+    ];
+    deps.len() == paths.len()
+        && paths.iter().all(|(name, optional)| {
             deps.iter().any(|d| {
                 d["name"] == *name
                     && d["path"].as_str().map(Path::new)
@@ -781,7 +787,7 @@ fn sdk_edges(deps: &[Value]) -> bool {
                     && ["kind", "target", "rename", "source", "registry"]
                         .iter()
                         .all(|k| d[*k].is_null())
-                    && d["optional"] == false
+                    && d["optional"] == *optional
                     && d["uses_default_features"] == false
                     && d["features"] == json!([])
             })
@@ -801,45 +807,113 @@ fn resolved_yinz_plugin_sdk_graph_is_engine_free() {
         .iter()
         .find(|p| p["name"] == root)
         .unwrap();
-    assert_eq!(sdk["features"], json!({"test-support":[]}));
+    assert_eq!(
+        sdk["features"],
+        json!({
+            "test-support": [],
+            "ui": ["dep:yinz-tile"],
+            "markdown": ["ui", "dep:yinz-tile-markdown"],
+        })
+    );
     let deps = sdk["dependencies"].as_array().unwrap();
     assert!(sdk_edges(deps), "{deps:?}");
     let mut extra = deps.clone();
     extra.push(json!({"name":"external","kind":"dev"}));
     assert!(!sdk_edges(&extra));
-    extra.pop();
-    extra[0]["features"] = json!(["process-supervisor"]);
-    assert!(!sdk_edges(&extra));
+    for (name, key, invalid) in [
+        (
+            "yinz-plugin-protocol",
+            "features",
+            json!(["process-supervisor"]),
+        ),
+        ("yinz-types", "optional", json!(true)),
+        ("yinz-tile", "optional", json!(false)),
+        ("yinz-tile-markdown", "path", json!("../yinz-tile")),
+    ] {
+        let mut changed = deps.clone();
+        changed.iter_mut().find(|d| d["name"] == name).unwrap()[key] = invalid;
+        assert!(!sdk_edges(&changed));
+    }
+
+    // Retain indentation and repeated edges in the full normal tree comparison.
+    let normal = cmd!(
+        sh,
+        "{cargo} tree --locked -p {root} -e normal --color never"
+    );
+    assert_eq!(
+        normal.read().unwrap(),
+        normal.arg("--no-default-features").read().unwrap()
+    );
 
     let fmt = "{p}\t{f}";
-    for (edges, flags) in [
-        ("normal,build", &[][..]),
+    for (edges, flags, expected) in [
+        ("normal,build", &[][..], ""),
         (
             "normal,build,dev",
-            &["--target", "all", "--features", "test-support"][..],
+            &["--target", "all", "--features", "test-support"],
+            "test-support",
+        ),
+        ("normal", &[], ""),
+        ("normal", &["--no-default-features"], ""),
+        ("normal", &["--features", "ui"], "ui"),
+        (
+            "normal",
+            &["--no-default-features", "--features", "markdown"],
+            "markdown,ui",
+        ),
+        (
+            "normal",
+            &["--no-default-features", "--features", "ui,markdown"],
+            "markdown,ui",
         ),
     ] {
         let tree = cmd!(sh,"{cargo} tree --locked -p {root} --edges {edges} --prefix none --format {fmt} --color never").args(flags).read().unwrap();
         validate_resolved_graph(root, &tree, edges, ENGINES).unwrap();
+        validate_plugin_graph(root, &tree).unwrap();
         validate_resolved_graph(
             root,
             &tree,
             edges,
             &[
                 "yinz",
-                "yinz-runtime",
-                "yinz-agent-runtime",
                 "yinz-server",
-                "yinz-plugin-authoring",
                 "yinz-steel-builtins",
+                "yinz-test-support",
+                "yinz-integration-tests",
             ],
         )
         .unwrap();
-        let protocol = tree
+
+        let packages: Vec<_> = tree
             .lines()
-            .find(|line| line.starts_with("yinz-plugin-protocol "))
-            .unwrap();
-        assert_eq!(protocol.split_once('\t').map_or("", |(_, f)| f), "");
+            .map(|line| {
+                let (package, features) = line.split_once('\t').unwrap_or((line, ""));
+                (
+                    package.split_whitespace().next().unwrap(),
+                    features.trim_end_matches(" (*)"),
+                )
+            })
+            .collect();
+        let ui = expected.split(',').any(|f| f == "ui");
+        let markdown = expected.split(',').any(|f| f == "markdown");
+        for (name, features) in [
+            (root, Some(expected)),
+            ("yinz-plugin-protocol", Some("")),
+            ("yinz-tile", ui.then_some("")),
+            ("yinz-tile-markdown", markdown.then_some("")),
+        ] {
+            let actual: BTreeSet<_> = packages
+                .iter()
+                .filter(|(pkg, _)| *pkg == name)
+                .map(|(_, f)| *f)
+                .collect();
+            assert_eq!(actual, features.into_iter().collect(), "{flags:?}: {name}");
+        }
+        assert_eq!(
+            packages.iter().any(|(name, _)| *name == "pulldown-cmark"),
+            markdown,
+            "{flags:?}"
+        );
     }
 }
 

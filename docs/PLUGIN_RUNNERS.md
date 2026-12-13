@@ -1049,14 +1049,23 @@ of a batch when any result in it requested a render.
 
 ### Rust widgets in a runner
 
-Use ordinary `yinz-tile` and `yinz-tile-markdown` dependencies in your plugin's
-manifest. Both default dependency graphs omit the host runtime. On Linux x86_64
-with Cargo 1.100.0, the locked normal graph went from 164 to 81 packages for
-`yinz-tile` and from 168 to 86 for `yinz-tile-markdown`. Each count uses a
-separate `cargo tree --locked -p <package> -e normal --prefix none --format '{p}'`
-with default features and counts distinct package name and version pairs,
-including the selected package. The Rust SDK (#410) uses the split
-types from #206. Widget helpers and Rust workers belong to #413 and #412.
+Enable `features = ["ui"]` on `yinz-plugin-sdk` for the
+[native UI module and session-free example](../yinz-plugin-sdk/src/ui.rs) (#413).
+Use `features = ["markdown"]` to include both UI and the CommonMark parser.
+The Rust SDK uses the split types from #206. Both features use the pure
+`yinz-tile` libraries without the host runtime.
+See the [resolved dependency trees](../yinz-plugin-sdk/DEPENDENCIES.md).
+Rust worker support is separate (#412).
+
+Keep a `Form` or `Dialog` in the plugin and enable `Capabilities.render`.
+Subscribe to `EventType::Key` and `EventType::Mouse` during load. In update,
+pass the event to `form_event` or `dialog_event` and use the resulting
+`FormEvent::should_render()` for redraw. Rendering records hit rectangles.
+Forward the full gesture, including holds and release. A standalone editor
+uses `input_event` with the same prompt and one-row `Rect` used to draw its
+`viewport`. It returns an `InputAction`, including `NoAction` for missed clicks.
+For independent clients, key state by the full `Host::actor()` including its
+attachment generation and drop just that state in `retire_client`.
 
 Reserve stdout for v1 protocol frames, each with a four-byte big-endian length
 followed by UTF-8 JSON. Put the widget strings in the `render` result's frame
@@ -1069,11 +1078,20 @@ output, separately from the rendered frame.
   variants.
 - For buttons and labels, use `Button::serialize` and `Label::serialize`. For
   forms and dialogs, use `Form::render_buffer_in_viewport` and
-  `Dialog::render_buffer`. Use the buffer's `output` as render text. A `cursor`
-  of `None` preserves the current cursor. For `Some(None)`, send a `ShowCursor`
-  host call with `null` to hide it. For `Some(Some((x, y)))`, send `ShowCursor`
-  with `[x, y]` to place it. Complete the host call before returning the render
-  result.
+  `Dialog::render_buffer`. The render hook receives rows then columns.
+  Pass columns then rows to the viewport. In `Plugin::render`, call
+  `ui::finish_frame(host, buffer)` once on the final buffer.
+  It preserves the cursor for `None` and issues
+  `ShowCursor` with `null` for `Some(None)` or `[x, y]` for `Some(Some((x, y)))`.
+  It checks the synchronous reply before returning the frame string.
+  Handle errors without retrying. An empty frame clears the previous frame.
+  A transport failure still ends the connection. For [deferred rendering](#deferred-rendering),
+  use `Host::finish_frame` in the pending task's callback to supply its text.
+- For prose, use `ui::markdown::render` or cache `parse` results and `wrap`
+  on resize. Convert each visible line with `style_text` before serialization.
+  For plain text use `ui::text::sanitize` and `wrap`. The Rust single-line
+  `width` and `truncate` helpers measure whole grapheme clusters. Steel keeps
+  its whole-string width and character-based prefix fitting.
 - For images, include `png_transmit_sequence` once per image per client, then
   `place_image_sequence` to establish the virtual placement for that client.
   Include `image_row` for each row on every render. Prefix each row with a

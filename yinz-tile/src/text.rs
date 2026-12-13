@@ -1,4 +1,4 @@
-//! Wrapping text to a terminal pane's width.
+//! Measuring, truncating and wrapping text in terminal columns.
 //!
 //! Lived in `agent::ui` while the conversation was the only pane that wrapped anything. The
 //! agents pane wraps too now - the idle-summary box under its list is drawn from these lines -
@@ -6,6 +6,35 @@
 //! about how wide a character is does not close.
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use yinz_types::graphemes::{display_width, prefix_within};
+
+/// Sum the display widths of whole grapheme clusters on a single line.
+/// Use [`sanitize`] first for raw input, then measure each line separately.
+pub fn width(line: &str) -> usize {
+    display_width(line)
+}
+
+/// Fit a display-ready line into `columns`, marking truncation with an ellipsis.
+pub fn truncate(line: &str, columns: usize) -> String {
+    truncate_with_ellipsis(line, columns, "…")
+}
+
+/// Preserve a fitting line, or reserve space for `marker` and keep the longest
+/// fitting grapheme prefix. An overwide marker is itself clipped to fit.
+/// An empty marker simply clips the line. Zero columns always yields empty text.
+pub fn truncate_with_ellipsis(line: &str, columns: usize, marker: &str) -> String {
+    if columns == 0 {
+        return String::new();
+    }
+    if width(line) <= columns {
+        return line.to_owned();
+    }
+    let Some(room) = columns.checked_sub(width(marker)) else {
+        return prefix_within(marker, columns).0.to_owned();
+    };
+    let (head, _) = prefix_within(line, room);
+    format!("{head}{marker}")
+}
 
 /// Wrap `text` to `width` display columns.
 ///

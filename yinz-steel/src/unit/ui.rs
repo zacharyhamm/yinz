@@ -743,3 +743,17 @@ fn wrapped_dialog_height_is_width_aware_and_opt_in() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn sdk_shared_table_bytes() {
+    let mut runtime = runtime();
+    runtime
+        .eval(
+            r#"(define output
+                 (yinz-ui-table '(("a" "b") ("c" "d")) (yinz-ui-coordinates 1 2 10 4)))"#,
+        )
+        .unwrap();
+    let expected = include!("../../../yinz-tile/src/ui_components/unit/table_frame.in");
+    assert_eq!(runtime.value("output").unwrap(), json!(expected));
+    assert_eq!(runtime.take_output().unwrap(), "");
+}

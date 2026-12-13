@@ -10,10 +10,14 @@ workspace = true
 
 [dependencies]
 yinz-plugin-protocol = { path = "../yinz-plugin-protocol", default-features = false }
+yinz-tile = { path = "../yinz-tile", optional = true, default-features = false }
+yinz-tile-markdown = { path = "../yinz-tile-markdown", optional = true, default-features = false }
 yinz-types = { path = "../yinz-types", default-features = false }
 
 [features]
 test-support = []
+ui = ["dep:yinz-tile"]
+markdown = ["ui", "dep:yinz-tile-markdown"]
 
 [[bin]]
 name = "sdk_runner"
