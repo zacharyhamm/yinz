@@ -10,7 +10,7 @@ pub use agents::actions_from_hook_report;
 use std::path::PathBuf;
 use std::str::FromStr;
 use uuid::Uuid;
-use yinz_config::config::Config;
+use yinz_config::config::{Config, ConfigError};
 use yinz_types::data::{NewPanePlacement, PaneId};
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::input::actions::{warp_placement, Action};
@@ -931,6 +931,37 @@ pub fn actions_from_cli(
         ),
     }
 }
+
+fn reconfigure_error_position(fragment: &str, error: &ConfigError) -> Option<(usize, usize)> {
+    let ConfigError::KdlError(error) = error else {
+        return None;
+    };
+    // External sources and synthetic empty spans don't identify a fragment entry.
+    let len = error.len?;
+    if error.src.is_some() || len == 0 {
+        return None;
+    }
+    let offset = error.offset?;
+    let end = offset.checked_add(len)?;
+    fragment.get(offset..end)?;
+    let mut prefix = fragment.get(..offset)?.chars().peekable();
+    let (mut line, mut column) = (1, 1);
+    // KDL treats CRLF as one newline and accepts several Unicode separators.
+    while let Some(c) = prefix.next() {
+        match c {
+            '\r' | '\n' | '\u{85}' | '\u{c}' | '\u{2028}' | '\u{2029}' => {
+                if c == '\r' {
+                    prefix.next_if_eq(&'\n');
+                }
+                line += 1;
+                column = 1;
+            },
+            _ => column += 1,
+        }
+    }
+    Some((line, column))
+}
+
 fn reconfigure_action(
     fragment: String,
     write_to_disk: bool,
@@ -939,10 +970,13 @@ fn reconfigure_action(
     let base = config.unwrap_or_default();
     Config::from_kdl(&fragment, Some(base)).map_err(|e| {
         // KdlError's Display is a fixed headline; its message names the entry.
-        format!(
-            "the config fragment does not parse: {}",
-            yinz_config::editor::validation_error(e)
-        )
+        let position = reconfigure_error_position(&fragment, &e);
+        let detail = yinz_config::editor::validation_error(e);
+        let message = format!("the config fragment does not parse: {detail}");
+        match position {
+            Some((line, column)) => format!("{message} (at {line}:{column})"),
+            None => message,
+        }
     })?;
     Ok(Action::Reconfigure {
         config: fragment,

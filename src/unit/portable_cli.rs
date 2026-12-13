@@ -512,6 +512,46 @@ impl Drop for Session {
 }
 
 #[test]
+fn reconfigure_runner_stdin_diagnostic() {
+    let session = Session::new();
+    let runners = r#"plugin_runners {
+    python "python3" "-m" "yinz_runner" {
+        env {
+            MODE "plain"
+        }
+    }
+    tools "/opt/tools/runner" "--quiet"
+}
+"#;
+    for (entry, diagnostic) in [
+        (
+            "MODE 1",
+            "expected a positional string without NUL (at 4:18)",
+        ),
+        (
+            r#"MODE "plain"; MODE "two""#,
+            "plugin_runners: duplicate environment key (at 4:27)",
+        ),
+    ] {
+        let fragment = runners.replace(r#"MODE "plain""#, entry);
+        for args in [
+            &["action", "reconfigure"][..],
+            &["action", "reconfigure", "--write"],
+        ] {
+            let out = session.run(args, Some(&fragment));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{stderr}");
+            assert!(
+                stderr
+                    .trim_end()
+                    .ends_with(&format!("the config fragment does not parse: {diagnostic}")),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn close_pane_by_ref_targets_only_the_named_supervisor() {
     let session = Session::start(
         |dir| {

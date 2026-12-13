@@ -1489,6 +1489,128 @@ fn reconfigure_takes_a_fragment_and_refuses_one_that_does_not_parse() {
     }
 }
 
+// The two-runner example from docs/PLUGIN_RUNNERS.md.
+const RUNNERS: &str = r#"plugin_runners {
+    python "python3" "-m" "yinz_runner" {
+        env {
+            MODE "plain"
+        }
+    }
+    tools "/opt/tools/runner" "--quiet"
+}
+"#;
+
+#[test]
+fn reconfigure_locates_runner_errors_and_accepts_the_corrected_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runners.kdl");
+    for write in [false, true] {
+        for from_file in [false, true] {
+            let reconfigure = |fragment: &str| {
+                let (kdl, file) = if from_file {
+                    std::fs::write(&path, fragment).unwrap();
+                    (None, Some(path.clone()))
+                } else {
+                    (Some(fragment.to_owned()), None)
+                };
+                actions_from_cli(
+                    CliAction::Reconfigure { kdl, file, write },
+                    local_paths(),
+                    None,
+                )
+            };
+            for (entry, diagnostic) in [
+                (
+                    "MODE 1",
+                    "expected a positional string without NUL (at 4:18)",
+                ),
+                (
+                    r#"MODE "plain"; MODE "two""#,
+                    "plugin_runners: duplicate environment key (at 4:27)",
+                ),
+            ] {
+                let invalid = RUNNERS.replace(r#"MODE "plain""#, entry);
+                assert_eq!(
+                    reconfigure(&invalid).unwrap_err(),
+                    format!("the config fragment does not parse: {diagnostic}")
+                );
+            }
+            assert_eq!(
+                reconfigure(RUNNERS).unwrap(),
+                vec![Action::Reconfigure {
+                    config: RUNNERS.to_owned(),
+                    write_to_disk: write,
+                }]
+            );
+        }
+    }
+}
+
+#[test]
+fn reconfigure_counts_kdl_newlines_and_unicode_scalars() {
+    let invalid = RUNNERS.replace(r#"MODE "plain""#, "MODE 1");
+    let check = |fragment: String, column: usize| {
+        let refused = actions_from_cli(
+            CliAction::Reconfigure {
+                kdl: Some(fragment),
+                file: None,
+                write: false,
+            },
+            local_paths(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            format!("the config fragment does not parse: expected a positional string without NUL (at 4:{column})")
+        );
+    };
+    for newline in [
+        "\r\n", "\r", "\n", "\u{85}", "\u{c}", "\u{2028}", "\u{2029}",
+    ] {
+        check(invalid.replace("env {\n", &format!("env {{{newline}")), 18);
+    }
+    check(
+        invalid.replace('\n', "\r\n").replace("MODE", "/*é*/ MODE"),
+        24,
+    );
+}
+
+#[test]
+fn reconfigure_only_locates_valid_fragment_spans() {
+    let position = |offset, len, external| {
+        let mut error = yinz_config::config::KdlError {
+            error_message: "invalid".into(),
+            src: None,
+            offset,
+            len,
+            help_message: None,
+        };
+        if external {
+            error = error.add_src("layout.kdl".into(), "other".into());
+        }
+        reconfigure_error_position("aéb", &ConfigError::KdlError(error))
+    };
+    assert_eq!(position(Some(0), Some(1), false), Some((1, 1)));
+    assert_eq!(position(Some(0), Some(1), true), None);
+    assert_eq!(position(None, Some(1), false), None);
+    assert_eq!(position(Some(0), None, false), None);
+    for (offset, len) in [
+        (0, 0),
+        (1, usize::MAX),
+        (5, 1),
+        (3, 2),
+        (2, 1), // starts inside é
+        (1, 1), // ends inside é
+    ] {
+        assert_eq!(
+            position(Some(offset), Some(len), false),
+            None,
+            "{offset}, {len}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn underline_metrics_reconfigure_file_ignores_unused_switch_swap() {
