@@ -3387,6 +3387,180 @@ configuration_edits {{
     }
 
     #[test]
+    fn plugin_runners_mixed_save_recovers_keybinds_on_missing_peer_alias() {
+        for all in [false, true] {
+            for (bindings, edits) in [
+                (
+                    r#"keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
+                    "",
+                ),
+                (
+                    "",
+                    r#"set "keybinds" "normal" "bind:[\"Ctrl Alt y\"]" { bind "Ctrl Alt y" { NewPane; }; }
+    set "keybinds" "normal" "bind:[\"Ctrl Alt z\"]" { bind "Ctrl Alt z" { NewPane; }; }
+    reset "keybinds" "normal" "bind:[\"Ctrl Alt z\"]"
+    remove "keybinds" "normal" "bind:[\"Ctrl Alt u\"]""#,
+                ),
+            ] {
+                let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+                let seed = f.seed(&format!(
+                    r#"{A}
+keybinds {{ normal {{ bind "Ctrl Alt y" {{ NewPane; }}; }}; }}
+plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+                ));
+                let ids = f.state.read().unwrap().interactive_client_ids();
+                let (writer, peer) = (ids[0], ids[1]);
+                f.apply(
+                    peer,
+                    r#"configuration_edits { remove "plugins" "aux"; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let mode = InputMode::Normal;
+                let private = ["Ctrl Alt y", "Ctrl Alt z", "Ctrl Alt u", "Ctrl Alt x"]
+                    .map(|chord| (mode, key(chord), vec![Action::Quit]));
+                f.rebind(peer, private.into(), vec![], false).unwrap();
+                let mut expected = f.client_config(peer);
+                assert_eq!(
+                    bound(&expected.keybinds, mode, "Ctrl Alt y"),
+                    Some(vec![Action::Quit])
+                );
+                let fragment = format!(
+                    r#"{B}
+{bindings}
+configuration_edits {{
+    set "plugins" "aux" "cwd" {{ cwd "/old"; }}
+    {edits}
+}}"#
+                );
+                let error = f
+                    .dirs()
+                    .replay_saved_settings(None, &expected, &fragment)
+                    .unwrap_err();
+                assert!(error.diagnostic_message().contains("alias aux requires"));
+                f.drain();
+                f.apply(writer, &fragment, true, all).unwrap();
+                let written = f.dirs().observe(None).unwrap().resolved;
+                assert_eq!(written.plugin_runners["demo"].program, "B");
+                assert_eq!(written.keybinds, seed.resolved.keybinds);
+                assert_eq!(
+                    bound(&written.keybinds, mode, "Ctrl Alt y"),
+                    Some(vec![new_pane()])
+                );
+                expected.plugin_runners.clone_from(&written.plugin_runners);
+                // Reset restores the peer's z binding. The untouched x also
+                // stays private, while only the editor case removes u.
+                let keys = expected.keybinds.get_input_mode_mut(&mode);
+                keys.insert(key("Ctrl Alt y"), vec![new_pane()]);
+                if !edits.is_empty() {
+                    keys.remove(&key("Ctrl Alt u"));
+                }
+                let check = || {
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        assert_eq!(
+                            bound(state.get_client_keybinds(&peer), mode, "Ctrl Alt y"),
+                            Some(vec![new_pane()])
+                        );
+                        assert_eq!(state.get_client_keybinds(&peer), &expected.keybinds);
+                        assert!(state
+                            .get_client_configuration(&peer)
+                            .same_settings(&expected));
+                        assert!(state
+                            .get_client_configuration(&writer)
+                            .same_settings(&written));
+                        assert!(state.saved_config.same_settings(&written));
+                    });
+                };
+                check();
+                assert_eq!(f.screen_reconfigures(), [(peer, expected.keybinds.clone())]);
+                assert_eq!(
+                    f.plugin_messages(),
+                    (vec![(peer, Some(expected.keybinds.clone()), true)], vec![])
+                );
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.same_settings(&written));
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_resolves_peer_layout_and_honors_later_binding() {
+        let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+        let overlay = f.dir.path().join("config.d");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("zz.kdl"),
+            r#"keybinds { normal { bind "Ctrl Alt w" { NewPane; }; }; }"#,
+        )
+        .unwrap();
+        for dir in ["layouts", "private"] {
+            let path = f.dir.path().join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("dev.kdl"),
+                format!(r#"layout {{ tab name="{dir}" {{ pane; }}; }}"#),
+            )
+            .unwrap();
+        }
+        let layout = r#"bind "Ctrl Alt t" { NewTab { layout "dev"; }; }"#;
+        f.seed(&format!(
+            r#"{A}
+keybinds {{ normal {{ {layout}; }}; }}
+plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+        ));
+        let ids = f.state.read().unwrap().interactive_client_ids();
+        let (writer, peer) = (ids[0], ids[1]);
+        f.apply(
+            peer,
+            &format!(
+                r#"layout_dir {:?}
+configuration_edits {{ remove "plugins" "aux"; }}"#,
+                f.dir.path().join("private")
+            ),
+            false,
+            false,
+        )
+        .unwrap();
+        f.drain();
+        f.apply(
+            writer,
+            &format!(
+                r#"{B}
+keybinds {{ normal {{ {layout}; bind "Ctrl Alt w" {{ Quit; }}; }}; }}
+configuration_edits {{ set "plugins" "aux" "cwd" {{ cwd "/old"; }}; }}"#
+            ),
+            true,
+            true,
+        )
+        .unwrap();
+        // The same layout name resolves differently on the peer. Only the
+        // binding shadowed by zz.kdl must come back from disk.
+        let updates = f.screen_reconfigures();
+        for (id, name) in [(writer, "layouts"), (peer, "private")] {
+            let keys = f.client_config(id).keybinds;
+            assert!(matches!(
+                bound(&keys, InputMode::Normal, "Ctrl Alt t").as_deref(),
+                Some([Action::NewTab { tab_name: Some(tab), .. }]) if tab == name
+            ));
+            assert_eq!(
+                bound(&keys, InputMode::Normal, "Ctrl Alt w"),
+                Some(vec![new_pane()])
+            );
+            assert!(updates.contains(&(id, keys)));
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_skips_stale_alias_after_failed_peer_replay() {
         check_failed_peer_replay(None);
     }

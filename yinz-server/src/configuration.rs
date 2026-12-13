@@ -1032,7 +1032,7 @@ impl DiskSource {
                         *live = applied;
                     } else {
                         // An alias missing on this peer must not discard independent
-                        // options, even when the request repeats the disk winner.
+                        // options or bindings, even when the request repeats the disk winner.
                         self.recover_saved_settings(fragment, live, RecoveryTarget::Peer)
                             .non_fatal();
                         failed_replays.insert(*id);
@@ -1167,8 +1167,8 @@ impl DiskSource {
             })
     }
 
-    /// Apply independent options on the recipient's own base. Only the shared
-    /// thread payload also needs recovery of individual alias dependencies.
+    /// Recover options on both bases, bindings on each peer and alias
+    /// dependencies on the shared thread payload.
     fn recover_saved_settings(
         &self,
         fragment: &str,
@@ -1189,6 +1189,33 @@ impl DiskSource {
             .map_err(|e| anyhow!("{e}"))
             .context("reading saved edits")?
             .unwrap_or_default();
+        // Keep declarations and their ordered edits together so a reset sees
+        // the same base as it would during a successful replay.
+        let section = |name: &str| match target {
+            RecoveryTarget::Peer => name == "keybinds",
+            RecoveryTarget::Threads => matches!(name, "plugins" | "overlay_tab_plugins"),
+        };
+        document.nodes_mut().retain_mut(|node| {
+            if node.name().value() != editor::EDITS_BLOCK {
+                return section(node.name().value());
+            }
+            let edits = node.ensure_children().nodes_mut();
+            edits.retain(|edit| {
+                edit.entries()
+                    .first()
+                    .and_then(|entry| entry.value().as_string())
+                    .is_some_and(section)
+            });
+            !edits.is_empty()
+        });
+        // As in parse_config_layer, resolve actions with the peer's merged
+        // layout options before applying option edits from this layer.
+        if matches!(target, RecoveryTarget::Peer)
+            && !document.nodes().is_empty()
+            && let Some(applied) = self.replay(&document.to_string(), live)
+        {
+            live.keybinds = applied.keybinds;
+        }
         let catalog = editor::catalog();
         let edits: Vec<_> = patches
             .iter()
@@ -1220,20 +1247,6 @@ impl DiskSource {
                         .first()
                         .is_some_and(|root| root == "overlay_tab_plugins")
             });
-        // Keep the original order of sets, removals and resets. The winning tab
-        // list may be empty, but a saved alias still controls launches by name.
-        let plugin_section = |name: &str| matches!(name, "plugins" | "overlay_tab_plugins");
-        document.nodes_mut().retain(|node| {
-            plugin_section(node.name().value()) || node.name().value() == editor::EDITS_BLOCK
-        });
-        if let Some(edits) = document.get_mut(editor::EDITS_BLOCK) {
-            edits.ensure_children().nodes_mut().retain(|edit| {
-                edit.entries()
-                    .first()
-                    .and_then(|entry| entry.value().as_string())
-                    .is_some_and(plugin_section)
-            });
-        }
         let mut missing_aliases = HashSet::new();
         if let Some(applied) = self.replay(&document.to_string(), live) {
             live.plugins = applied.plugins;
