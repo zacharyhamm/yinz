@@ -964,9 +964,14 @@ enum RecoveryTarget {
     Threads,
 }
 
+enum TabEdit {
+    Child,
+    WholeList,
+}
+
 #[derive(Default)]
 struct OverlayRecovery {
-    explicit_tabs: bool,
+    tab_edit: Option<TabEdit>,
     edited_cwds: HashSet<String>,
     missing_aliases: HashSet<String>,
 }
@@ -1026,7 +1031,7 @@ impl DiskSource {
             reconcile_shadowed_settings(&mut save.candidate, &replayed, resolved);
             reconcile_shadowed_settings(&mut save.source, &replayed, resolved);
             let mut failed_replays = HashSet::new();
-            let mut failed_tab_replay = false;
+            let mut failed_peer_tabs = None;
             for (id, live) in &mut save.staged.runtime_config {
                 if *id != save.client {
                     if let Some(applied) = self.replay(fragment, live) {
@@ -1038,7 +1043,7 @@ impl DiskSource {
                             .recover_saved_settings(fragment, live, RecoveryTarget::Peer)
                             .to_log()
                         {
-                            failed_tab_replay |= recovery.explicit_tabs;
+                            failed_peer_tabs = recovery.tab_edit;
                         }
                         failed_replays.insert(*id);
                     }
@@ -1094,11 +1099,18 @@ impl DiskSource {
                 })
             };
             let overlays = match recovery {
-                _ if failed_tab_replay || (retained_tabs && tabs_changed) => {
+                // A child edit is relative to the active list. Keep its siblings
+                // across all deliveries even if a peer failed an unrelated edit.
+                None if matches!(failed_peer_tabs, Some(TabEdit::Child))
+                    && shared.resolved_overlay_tab_plugins().is_ok() =>
+                {
+                    OverlayDelivery::Shared
+                },
+                _ if failed_peer_tabs.is_some() || (retained_tabs && tabs_changed) => {
                     // Detection reads the first map and the screen keeps the
                     // last. Choose one reconciled group for the session.
                     let clients = &save.staged.runtime_config;
-                    let source = if failed_tab_replay {
+                    let source = if failed_peer_tabs.is_some() {
                         // A peer can receive recovered bindings while retaining
                         // private tabs. Take the explicit group from the writer
                         // even when its own bindings need no update.
@@ -1118,7 +1130,7 @@ impl DiskSource {
                     copy_overlay(&mut shared, effective.as_ref().unwrap_or(source));
                     OverlayDelivery::Shared
                 },
-                Some(recovery) if recovery.explicit_tabs || tabs_changed => {
+                Some(recovery) if recovery.tab_edit.is_some() || tabs_changed => {
                     OverlayDelivery::ClientTabsOnly
                 },
                 Some(recovery) if needs_dependency(&recovery) => {
@@ -1201,14 +1213,21 @@ impl DiskSource {
             .map_err(|e| anyhow!("{e}"))
             .context("reading saved edits")?
             .unwrap_or_default();
-        let explicit_tabs = document.get("overlay_tab_plugins").is_some()
-            || patches.iter().any(|patch| {
-                !patch.reset
-                    && patch
-                        .path
-                        .first()
-                        .is_some_and(|root| root == "overlay_tab_plugins")
-            });
+        let mut tab_edit = document
+            .get("overlay_tab_plugins")
+            .map(|_| TabEdit::WholeList);
+        for patch in patches.iter().filter(|patch| !patch.reset) {
+            match patch.path.as_slice() {
+                [root] if root == "overlay_tab_plugins" => {
+                    tab_edit = Some(TabEdit::WholeList);
+                    break;
+                },
+                [root, _, ..] if root == "overlay_tab_plugins" && tab_edit.is_none() => {
+                    tab_edit = Some(TabEdit::Child);
+                },
+                _ => {},
+            }
+        }
         // Keep declarations and their ordered edits together so a reset sees
         // the same base as it would during a successful replay.
         let section = |name: &str| match target {
@@ -1258,7 +1277,7 @@ impl DiskSource {
         }
         if matches!(target, RecoveryTarget::Peer) {
             return Ok(OverlayRecovery {
-                explicit_tabs,
+                tab_edit,
                 ..Default::default()
             });
         }
@@ -1297,7 +1316,7 @@ impl DiskSource {
             }
         }
         Ok(OverlayRecovery {
-            explicit_tabs,
+            tab_edit,
             edited_cwds,
             missing_aliases,
         })

@@ -3543,6 +3543,102 @@ configuration_edits {{
     }
 
     #[test]
+    fn plugin_runners_mixed_save_removes_only_the_named_shared_tab() {
+        for all in [false, true] {
+            for update_peer in [false, true] {
+                let f = Fixture::new(&[CLIENT, ClientId::new(2), ClientId::new(3)]);
+                // Exercise both a bystander and a peer needing a mouse update.
+                let mouse = if update_peer { "mouse_mode false" } else { "" };
+                let seed = f.seed(&format!(
+                    r#"{A}
+overlay_tab_plugins {{}}
+{mouse}
+plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+                ));
+                let ids = f.state.read().unwrap().interactive_client_ids();
+                let (writer, peer, owner) = (ids[0], ids[1], ids[2]);
+                let remove_aux = r#"configuration_edits { remove "plugins" "aux"; }"#;
+                f.apply(peer, remove_aux, false, false).unwrap();
+                if update_peer {
+                    f.apply(peer, "mouse_mode true", false, false).unwrap();
+                }
+                f.apply(
+                    owner,
+                    r#"overlay_tab_plugins { "yinz:strider"; "yinz:configuration"; "yinz:file-finder"; }"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let tabs = |client| {
+                    f.client_config(client)
+                        .resolved_overlay_tab_plugins()
+                        .unwrap()
+                };
+                let mut siblings = tabs(owner);
+                assert_eq!(siblings.len(), 3);
+                assert_eq!(siblings.remove(0).location, "yinz:strider");
+                let fragment = format!(
+                    r#"{B}
+{mouse}
+configuration_edits {{
+    set "plugins" "aux" "cwd" {{ cwd "/old"; }}
+    remove "overlay_tab_plugins" "yinz:strider"
+}}"#
+                );
+                let error = f
+                    .dirs()
+                    .replay_saved_settings(None, &f.client_config(peer), &fragment)
+                    .unwrap_err();
+                assert!(error.diagnostic_message().contains("alias aux requires"));
+                f.drain();
+                f.apply(writer, &fragment, true, all).unwrap();
+                let mut recipients = HashSet::from([owner]);
+                if update_peer {
+                    recipients.insert(peer);
+                }
+                for (instruction, _) in f.screen.try_iter() {
+                    let ScreenInstruction::Reconfigure {
+                        client_id, config, ..
+                    } = instruction
+                    else {
+                        panic!("expected a screen reconfigure");
+                    };
+                    assert_eq!(config.overlay_tab_plugins, siblings);
+                    assert!(recipients.remove(&client_id));
+                }
+                assert!(recipients.is_empty());
+                let check = || {
+                    assert_eq!(tabs(owner), siblings);
+                    assert!(tabs(writer).is_empty());
+                    assert!(tabs(peer).is_empty());
+                    if update_peer {
+                        assert_eq!(f.client_config(peer).options.mouse_mode, Some(false));
+                    }
+                    f.with(|s| {
+                        let state = &s.session_configuration;
+                        assert_eq!(
+                            state.thread_config.resolved_overlay_tab_plugins().unwrap(),
+                            siblings
+                        );
+                        assert_eq!(state.saved_config.plugin_runners["demo"].program, "B");
+                    });
+                };
+                check();
+                f.drain();
+                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                for _ in 0..2 {
+                    assert_eq!(
+                        handle_disk_change(&f.session, echo.clone()).unwrap(),
+                        DiskConfigDelivery::Accepted
+                    );
+                    check();
+                    f.silent();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plugin_runners_mixed_save_resolves_peer_layout_and_honors_later_binding() {
         let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
         let overlay = f.dir.path().join("config.d");
