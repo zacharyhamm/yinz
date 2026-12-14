@@ -249,10 +249,18 @@ impl PluginBridge {
         self.remember_plugin_location(&run);
         self.select_plugin(&run)
             .with_context(|| format!("Failed to resolve plugin: {}", run.location))?;
+        // A declaration can select a different script after a search root changes.
+        // Configuration adds that source even when the old one is still wanted.
+        let configured_location = (!independent).then(|| self.normalized_location(&run, false));
         let existing = self.identities().into_iter().find(|(id, other)| {
-            self.matches_location(*id, other, &run)
-                && other.configuration.without_caller_context()
-                    == run.configuration.without_caller_context()
+            other.configuration.without_caller_context()
+                == run.configuration.without_caller_context()
+                && match &configured_location {
+                    Some(location) => {
+                        self.loaded_plugin_identity(*id, other.clone()).location == *location
+                    },
+                    None => self.matches_location(*id, other, &run),
+                }
         });
         let (id, owner) = if let Some((id, _)) = existing {
             self.reserve_configured_web(id, &run);

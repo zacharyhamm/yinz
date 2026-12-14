@@ -4576,6 +4576,63 @@ fn manifest_location_runner_retry_and_git() {
 }
 
 #[test]
+fn background_reconciliation_splits_steel_sources_across_roots() {
+    let a = tempdir().unwrap();
+    let b = tempdir().unwrap();
+    let first = a.path().join("panel.scm");
+    let second = b.path().join("panel.scm");
+    std::fs::write(&first, "(void)").unwrap();
+    std::fs::write(&second, "(void)").unwrap();
+    let relative = RunPluginOrAlias::RunPlugin(
+        yinz_runtime::plugin_location::run_plugin_from_url("file:panel.scm").unwrap(),
+    );
+    let absolute = RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(first.clone()),
+        ..Default::default()
+    });
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    test.bridge.user_plugin_dir = Some(a.path().into());
+    let old = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins([relative.clone()].into(), client)
+        .unwrap();
+    test.finish_reload(old);
+
+    test.bridge.user_plugin_dir = Some(b.path().into());
+    let new = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins([absolute.clone(), relative].into(), client)
+        .unwrap();
+    assert_ne!(test.bridge.next_plugin_id(), new);
+    test.finish_reload(new);
+    let assert_running = |test: &TestBridge, id, source: &std::path::Path| {
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert!(map.get_running_plugin(id, None).is_some(), "{id}");
+        assert_eq!(
+            map.cached_metadata(id)
+                .unwrap()
+                .resolved_source_path
+                .as_ref(),
+            Some(&source.canonicalize().unwrap())
+        );
+    };
+    assert_running(&test, old, &first);
+    assert_running(&test, new, &second);
+
+    let next = test.bridge.next_plugin_id();
+    for _ in 0..2 {
+        test.bridge
+            .reconcile_background_plugins([absolute.clone()].into(), client)
+            .unwrap();
+        assert_running(&test, old, &first);
+        assert!(test.bridge.run_plugin_of_plugin_id(new).is_none());
+        assert_eq!(test.bridge.next_plugin_id(), next);
+    }
+}
+
+#[test]
 fn background_reconciliation_clears_converged_steel_ids() {
     use std::os::unix::fs::symlink;
 
