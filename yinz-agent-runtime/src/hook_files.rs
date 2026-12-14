@@ -1,4 +1,4 @@
-//! Installation of provider-owned hook files. Agent-specific content comes from Scheme providers.
+//! Installation of provider-owned hook files. Scheme modules and manifest JSON supply the hook content.
 use std::{
     io::Write,
     path::{Path, PathBuf},

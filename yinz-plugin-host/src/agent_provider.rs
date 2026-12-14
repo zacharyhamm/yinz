@@ -1,7 +1,26 @@
-//! Offline provider discovery in a supervised compilation subprocess.
+//! Offline provider discovery from manifest JSON or a supervised Scheme worker.
 use std::path::Path;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::provider::AgentProvider;
+
+fn manifest_provider(path: &Path) -> Result<AgentProvider> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let (name, bytes) = yinz_config::plugin_manifest::read_agent_provider(path, None)?;
+        let provider: AgentProvider = serde_json::from_slice(&bytes)
+            .map_err(|error| anyhow!("invalid agent-provider JSON in {name:?}: {error}"))?;
+        provider
+            .validate()
+            .map_err(|error| anyhow!("invalid agent-provider in {name:?}: {error}"))?;
+        Ok(provider)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    bail!(
+        "manifest plugins are unsupported on this platform: {}",
+        path.display()
+    )
+}
+
 /// Read metadata from the same source entrypoint used by the live plugin host.
 pub fn inspect_agent_provider(location: &str, data_dir: &Path) -> Result<AgentProvider> {
     let _source_generation = if let Some(tag) = location.strip_prefix("yinz:") {
@@ -16,14 +35,23 @@ pub fn inspect_agent_provider(location: &str, data_dir: &Path) -> Result<AgentPr
             crate::steel::preparation::read_entry(&crate::steel::source_root(&path, None)?)?;
         (path, source)
     } else {
-        let path = Path::new(location)
-            .canonicalize()
-            .context("resolve agent plugin")?;
+        use yinz_types::input::plugins::{plugin_entry, PluginEntry, MANIFEST_NAME};
+        let path = Path::new(location);
+        // Preserve the literal manifest leaf for the no-follow open, even
+        // when it links to a directory or a Scheme source.
+        let meta = path.symlink_metadata().context("resolve agent plugin")?;
+        if plugin_entry(path) == PluginEntry::Manifest && !meta.is_dir() {
+            return manifest_provider(path);
+        }
+        if meta.is_dir() || (meta.is_symlink() && path.is_dir()) {
+            return manifest_provider(&path.join(MANIFEST_NAME));
+        }
+        let path = path.canonicalize().context("resolve agent plugin")?;
         if !matches!(
             path.extension().and_then(|extension| extension.to_str()),
             Some("scm" | "ss" | "sld")
         ) {
-            bail!("agent plugins must be Steel Scheme (.scm, .ss or .sld)");
+            bail!("expected a Steel Scheme plugin (.scm, .ss or .sld), plugin.kdl or a plugin directory");
         }
         let source = yinz_plugin_authoring::limits::read_source(&path)?;
         (path, source)

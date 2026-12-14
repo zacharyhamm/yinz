@@ -1,11 +1,16 @@
-//! Provider hooks use the same CLI path for builtin aliases and arbitrary Scheme sources.
+//! Provider hooks use the same CLI path for builtin aliases, Scheme files and manifests.
 use std::{
     path::Path,
     process::{Command, Output},
 };
 
 fn hooks(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_yinz"))
+    hook_command(root, args).output().unwrap()
+}
+
+fn hook_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
+    command
         .arg("--data-dir")
         .arg(root.join("data"))
         .arg("hooks")
@@ -19,9 +24,8 @@ fn hooks(root: &Path, args: &[&str]) -> Output {
         .env("TMPDIR", root)
         .env_remove("YINZ_COMPILATION_WORKER")
         .env_remove("YINZ_PANE_REF")
-        .env_remove("YINZ_REMOTE_PANE_TOKEN")
-        .output()
-        .unwrap()
+        .env_remove("YINZ_REMOTE_PANE_TOKEN");
+    command
 }
 
 fn success(output: Output) -> String {
@@ -175,4 +179,67 @@ fn hooks_provider_project_rejection_and_all_failure_isolation_are_preserved() {
         "{output}"
     );
     assert_eq!(output.matches("pane:").count(), 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn hooks_provider_manifest_inspects_json_without_running_plugin_code() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for name in ["build", "runner", "worker"] {
+        yinz_test_support::write_warm_script(&root.join(name), "touch \"$0.called\"; exit 1");
+    }
+    fs::write(
+        root.join("plugin.kdl"),
+        r#"runner "exec"
+command "./runner"
+build "./build"
+agent-provider "./provider.json"
+"#,
+    )
+    .unwrap();
+    let descriptor = root.join("provider.json");
+    let hook = root.join("config/demo/hook.sh");
+    let json = r##"{
+        "kind":"demo-agent",
+        "executable":"demo-agent",
+        "hooks":[{"path":"demo/hook.sh","marker":"demo-hook","content":"# demo-hook\n__YINZ_SHELL__ --version\n"}]
+    }"##;
+    fs::write(&descriptor, json).unwrap();
+    let run = |args: &[&str]| {
+        hook_command(root, args)
+            .env("YINZ_COMPILATION_WORKER", root.join("worker"))
+            .output()
+            .unwrap()
+    };
+    let dry = success(run(&["install", "--agent", "./plugin.kdl", "--dry-run"]));
+    assert!(dry.contains("would write"));
+    assert!(!hook.exists());
+    success(run(&["install", "--agent", "./plugin.kdl"]));
+    let expected = format!("# demo-hook\n'{}' --version\n", env!("CARGO_BIN_EXE_yinz"));
+    assert_eq!(fs::read_to_string(&hook).unwrap(), expected);
+    assert!(success(run(&["status", "--agent", "."])).contains("current"));
+
+    for (bad, reason) in [
+        ("{".to_owned(), "JSON"),
+        (json.replace("demo-agent", "BAD"), "kind"),
+    ] {
+        fs::write(&descriptor, bad).unwrap();
+        let output = run(&["install", "--agent", "."]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("provider.json") && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&hook).unwrap(), expected);
+        assert!(!hook.with_extension("sh.bak").exists());
+    }
+    fs::write(&descriptor, json).unwrap();
+    success(run(&["uninstall", "--agent", "."]));
+    assert!(!hook.exists());
+    for name in ["build", "runner", "worker"] {
+        assert!(!root.join(format!("{name}.called")).exists(), "{name} ran");
+    }
 }

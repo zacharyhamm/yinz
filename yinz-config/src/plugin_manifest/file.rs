@@ -3,7 +3,7 @@ use super::{
     paths::binding::{self, Binding, Mode, Pass, Refusal, Relation, Role},
     reader, validate_manifest_path, Excerpt, ManifestPathDeclaration as Declaration,
     ManifestPathField as Field, ManifestTextError, ManifestValidationOutcome as Outcome,
-    PluginManifest,
+    NativePathMetadata, PluginManifest,
 };
 use std::{
     ffi::OsStr,
@@ -204,6 +204,38 @@ pub(super) fn read_with(
     pinned_root: Option<&Path>,
     after_validation: impl FnOnce(),
 ) -> Result<ManifestFile, ManifestFileError> {
+    read_selection(selected, pinned_root, |_, _| {
+        after_validation();
+        Ok(())
+    })
+    .map(|(file, ())| file)
+}
+
+/// Read the declared agent provider without executing the build or runner.
+/// Returns the original relative spelling and at most 64 KiB of descriptor bytes.
+pub fn read_agent_provider(
+    selected: &Path,
+    pinned_root: Option<&Path>,
+) -> Result<(String, Vec<u8>), ManifestFileError> {
+    read_selection(selected, pinned_root, |binding, provider| {
+        let (declaration, expected) =
+            provider.ok_or(Cause::Invalid("manifest has no agent-provider declaration"))?;
+        let name = declaration.spelling();
+        let bytes = reader::read_provider(binding.parent(), name, expected)
+            .map_err(|error| Cause::Declaration(format!("{declaration}: {error}")))?;
+        Ok((name.to_owned(), bytes))
+    })
+    .map(|(_, provider)| provider)
+}
+
+fn read_selection<T>(
+    selected: &Path,
+    pinned_root: Option<&Path>,
+    after_validation: impl FnOnce(
+        &Binding<'_>,
+        Option<(Declaration<'_>, NativePathMetadata)>,
+    ) -> Result<T, Cause>,
+) -> Result<(ManifestFile, T), ManifestFileError> {
     let error = |cause| ManifestFileError {
         selected: selected.to_owned(),
         pinned_root: pinned_root.map(Path::to_owned),
@@ -229,19 +261,26 @@ pub(super) fn read_with(
             .as_deref()
             .map(|path| Declaration::agent_provider(selected, path)),
     ];
+    let mut provider = None;
     for declaration in declarations.into_iter().flatten() {
-        validate(&binding, declaration, manifest.build.is_some()).map_err(&error)?;
+        let endpoint = validate(&binding, declaration, manifest.build.is_some()).map_err(&error)?;
+        if declaration.field() == Field::AgentProvider {
+            provider = endpoint.map(|expected| (declaration, expected));
+        }
     }
 
-    after_validation();
+    let extra = after_validation(&binding, provider).map_err(&error)?;
     let (manifest_dir, containment_root) = confirm(binding).map_err(&error)?;
-    Ok(ManifestFile {
-        manifest,
-        selected: selected.to_owned(),
-        pinned_root: pinned_root.map(Path::to_owned),
-        manifest_dir,
-        containment_root,
-    })
+    Ok((
+        ManifestFile {
+            manifest,
+            selected: selected.to_owned(),
+            pinned_root: pinned_root.map(Path::to_owned),
+            manifest_dir,
+            containment_root,
+        },
+        extra,
+    ))
 }
 
 fn bind<'a>(selected: &'a Path, pinned_root: Option<&'a Path>) -> Result<Binding<'a>, Cause> {
@@ -314,7 +353,7 @@ fn validate(
     binding: &Binding<'_>,
     declaration: Declaration<'_>,
     has_build: bool,
-) -> Result<(), Cause> {
+) -> Result<Option<NativePathMetadata>, Cause> {
     let result = validate_manifest_path(declaration, binding.parent(), binding.root())
         .map_err(|e| Cause::Declaration(e.to_string()))?;
     let lookup = matches!(declaration.field(), Field::Command | Field::Build)
@@ -322,9 +361,9 @@ fn validate(
     let provisional =
         has_build && !lookup && matches!(declaration.field(), Field::Command | Field::Entrypoint);
     match result.outcome {
-        Outcome::Confirmed(_) => Ok(()),
-        Outcome::Lookup if lookup => Ok(()),
-        Outcome::BuildOutput { .. } if provisional => Ok(()),
+        Outcome::Confirmed(proof) => Ok(Some(proof.original.named)),
+        Outcome::Lookup if lookup => Ok(None),
+        Outcome::BuildOutput { .. } if provisional => Ok(None),
         _ => {
             let rule = if provisional {
                 "expected a regular file or valid missing build output within the containment root"

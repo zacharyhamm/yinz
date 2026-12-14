@@ -1069,6 +1069,16 @@ fn event_types_are_named_in_either_spelling_and_only_if_streamable() {
 }
 #[test]
 fn neutral_agent_cli_keeps_hooks_separate_from_launchers() {
+    for action in ["install", "status", "uninstall"] {
+        let help = try_parse_cli(["yinz", "hooks", action, "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            help.contains("plugin.kdl") && help.contains("AGENT_OR_PLUGIN"),
+            "{help}"
+        );
+        assert!(try_parse_cli(["yinz", "hooks", action, "--agent", "./plugin.kdl"]).is_ok());
+    }
     for args in [
         vec!["yinz", "hooks", "status"],
         vec!["yinz", "agent", "codex", "--", "--model", "local"],

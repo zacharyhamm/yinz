@@ -81,7 +81,7 @@ fn provider_location(agent: HookAgent) -> Option<&'static str> {
     }
 }
 
-/// Provider metadata is evaluated from Scheme in a worker with no host authority.
+/// Read manifest JSON directly or evaluate Scheme in a worker with no host authority.
 /// The CLI, after explicit install/uninstall, performs only the declared file operations.
 fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<()> {
     if matches!(
@@ -98,7 +98,7 @@ fn provider_command(command: &Hooks, location: &str, data_dir: &Path) -> Result<
             }
     ) {
         return Err(anyhow!(
-            "Scheme provider hook files are installed at their declared home or config paths"
+            "Provider hook files are installed at their declared home or config paths"
         ));
     }
     let provider = yinz_server::inspect_agent_provider(location, data_dir)?;

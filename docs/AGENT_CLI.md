@@ -227,7 +227,7 @@ attempt provenance. Destination metadata alone does not imply ownership.
 `agent spawn --help` describes every launch option. Recognized kinds are
 `muse`, `codex`, `claude`, `cursor`, `qwen`, `gemini`, `aider`, `cline`,
 `opencode`, `pi` and `agy`. Recognition does not imply prompt support.
-Loaded Scheme agent plugins add their own kinds and executable aliases.
+Loaded Scheme and manifest agent plugins add their own kinds and executable aliases.
 Kind names ignore case. Recognized executable aliases, such as `cursor-agent`,
 remain valid.
 
@@ -1256,9 +1256,57 @@ and retains at most 2 MiB of assistant text. Reasoning and tool payloads are exc
 Partial tails carry explicit incomplete-content markers. Worker completion and session
 recovery also ingest bounded transcript prose to cover message-hook gaps.
 
+## Manifest agent plugins
+
+For offline hook installation, put an `agent-provider` declaration in
+`plugin.kdl`. This example assumes an existing runner executable named
+`runner` alongside the manifest.
+
+```kdl
+runner "exec"
+command "./runner"
+agent-provider "./provider.json"
+```
+
+Save the following [AgentProvider](../yinz-agent-types/src/provider.rs) JSON
+as `provider.json` in the same directory. This sample hook prints the installed
+Yinz version. The marker identifies the file for updates and removal.
+
+```json
+{
+  "kind": "demo-agent",
+  "executable": "demo-agent",
+  "hooks": [{
+    "path": "demo/hook.sh",
+    "marker": "demo-hook",
+    "content": "# demo-hook\n__YINZ_SHELL__ --version\n"
+  }]
+}
+```
+
+```sh
+yinz hooks install --agent ./plugin.kdl --dry-run
+yinz hooks install --agent ./plugin.kdl
+yinz hooks status --agent .
+yinz hooks uninstall --agent .
+```
+
+All three commands accept the manifest file or its directory. The installer
+reads the declared relative path under the [manifest path rules](PLUGIN_RUNNERS.md#manifest).
+The JSON file has its own 65,536-byte limit. Read errors, malformed JSON and
+invalid provider fields identify the file before any hook is written. Inspection
+runs no build, runner or compilation worker and needs no configured runner.
+
+To register a provider in a session, load the plugin with `shared true`, include
+`permissions "RunCommands"` in its manifest and send `RegisterAgentProvider` or
+`RegisterProjectProvider` from the running plugin. The offline file is optional
+and grants no permissions. Installing hooks does not register a provider.
+Project providers are runtime-only. Reload and unload remove the generation's
+registrations.
+
 ## Scheme agent plugins
 
-Agent plugins are Scheme modules in the Steel runtime.
+Scheme agent plugins run in Steel.
 They register a descriptor with `yinz-agent-register-provider`. The host validates the
 data and uses it for detection, launch, restart, and guarded terminal input.
 The agent chooser and plugin APIs receive the same provider definitions.

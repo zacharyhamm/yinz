@@ -2316,6 +2316,20 @@ The ordinary file reader requires neither #510 nor #732.
 #406 loads plugins, grants permissions and revalidates the prepared launch
 operand before each spawn.
 
+### Agent provider metadata
+
+On Linux and macOS, `yinz hooks install`, `status` and `uninstall` accept
+`--agent ./plugin.kdl` or the containing directory. The optional `agent-provider`
+path resolves relative to the manifest under the same containment rules.
+Hook inspection reads up to 65,536 bytes of JSON in a separate file, validates
+the decoded `AgentProvider` and reports the filename on failure. It runs no
+build or plugin code. See the [hook example](AGENT_CLI.md#manifest-agent-plugins).
+
+Live registration is independent of this file. A plugin loaded with
+`shared true` and granted `RunCommands` can issue `RegisterAgentProvider` and
+`RegisterProjectProvider`. Both registrations expire with their generation.
+Project providers have no offline descriptor.
+
 ### Configured runner example
 
 This manifest requires a configured runner named `python` that speaks the runner

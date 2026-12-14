@@ -466,3 +466,28 @@ pub(super) fn acquire(
     }
     result
 }
+
+/// Query the opened companion with the same attachment evidence as path validation.
+pub(in super::super) fn held_file(
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<NativePathMetadata> {
+    use std::io::Error;
+    let request = Request {
+        fd: fd.as_raw_fd(),
+        call: Call::Stat,
+        phase: None,
+    };
+    let reply =
+        acquire(request, |request| Some(dispatch(request))).map_err(|failure| {
+            match failure.cause {
+                Cause::Io(errno) => Error::from_raw_os_error(errno),
+                #[cfg(target_os = "macos")]
+                Cause::Gap(gap) => Error::other(format!("missing filesystem evidence: {gap:?}")),
+                Cause::Exhausted => unreachable!("always dispatch"),
+            }
+        })?;
+    reply
+        .selection()
+        .required()
+        .map_err(|gap| Error::other(format!("missing file identity: {gap:?}")))
+}

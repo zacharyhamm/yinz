@@ -657,6 +657,37 @@ fn manifest(
                     json!({"Subscribe":["Key","ConfigWasWrittenToDisk","BeforeClose"]}),
                     None,
                 )??;
+                if mode == "manifest-providers" {
+                    for (label, command) in [
+                        (
+                            "agent",
+                            json!({"RegisterAgentProvider":{"kind":"peer-agent","executable":"peer-agent"}}),
+                        ),
+                        (
+                            "project",
+                            json!({"RegisterProjectProvider":{"id":"peer-project","priority":3,"plugin_id":999,"generation":999}}),
+                        ),
+                    ] {
+                        let kind = (&decode_command(command.clone())?).into();
+                        match callback(command, None)? {
+                            Ok(response) => {
+                                match decode_typed_reply(&kind, response)? {
+                                    TypedReply::AgentProviders(list) if label == "agent" => {
+                                        assert!(list.iter().any(|p| p.kind == "peer-agent"));
+                                    },
+                                    TypedReply::ProjectProviders(list) if label == "project" => {
+                                        assert!(list.iter().any(|p| p.id == "peer-project"
+                                            && p.generation == init.plugin.generation
+                                            && p.plugin_id == init.plugin.id));
+                                    },
+                                    _ => panic!("unexpected {label} provider reply"),
+                                }
+                                writeln!(log, "{label} registered")?;
+                            },
+                            Err(reason) => writeln!(log, "{label} denied: {reason}")?,
+                        }
+                    }
+                }
                 if mode == "manifest-key-crash" {
                     callback(json!({"Subscribe":["InterceptedKeyPress"]}), None)??;
                     callback(json!("InterceptKeyPresses"), None)??;

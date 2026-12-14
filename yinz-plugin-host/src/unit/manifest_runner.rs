@@ -1112,3 +1112,72 @@ fn manifest_runner_registration_requires_ready_capabilities() {
         );
     }
 }
+
+#[test]
+fn manifest_runner_provider_registration_and_disposal() {
+    use yinz_types::{agent::provider::provider, project_provider::providers};
+    let project = || providers().into_iter().find(|p| p.id == "peer-project");
+    for (shared, granted) in [(true, true), (false, true), (true, false)] {
+        let permissions = if granted {
+            r#"permissions "RunCommands""#
+        } else {
+            ""
+        };
+        let (_dir, root) = fixture("providers", permissions);
+        let mut test = TestBridge::new();
+        let events = Watched::new(Vec::new());
+        let trace = events.clone();
+        let _probe =
+            discovery::observe(&root.join("plugin.kdl"), move |_, generation, _, event| {
+                trace.lock().push((generation, event))
+            });
+        let plugin =
+            run(&root).with_configuration(BTreeMap::from([("shared".into(), shared.to_string())]));
+        let id = start(&mut test, plugin);
+        let log = calls(&root);
+        if shared && granted {
+            assert!(
+                log.contains("agent registered") && log.contains("project registered"),
+                "{log}"
+            );
+            assert!(provider("peer-agent").is_some());
+            let owner = project().unwrap();
+            assert_eq!(owner.plugin_id, id.get());
+            assert!(
+                log.contains(&format!(
+                    "init one argument {} {}\n",
+                    id.get(),
+                    owner.generation
+                )),
+                "{log}"
+            );
+            test.bridge.unload_plugin(id).unwrap();
+            events.wait_until(
+                "provider generation disposed",
+                rv::default_timeout(),
+                |log| {
+                    log.contains(&(owner.generation, discovery::Event::Disposed))
+                        .then_some(())
+                },
+            );
+        } else {
+            for (label, command) in [
+                ("agent", "RegisterAgentProvider"),
+                ("project", "RegisterProjectProvider"),
+            ] {
+                let reason = if granted {
+                    format!("{label} provider plugins require shared true in their configuration")
+                } else {
+                    format!("'{command}' requires 'RunCommands'; request it with RequestPluginPermissions")
+                };
+                assert!(
+                    log.lines()
+                        .any(|line| line == format!("{label} denied: {reason}")),
+                    "{log}"
+                );
+            }
+        }
+        assert!(provider("peer-agent").is_none());
+        assert!(project().is_none());
+    }
+}

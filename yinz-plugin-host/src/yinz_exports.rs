@@ -190,6 +190,20 @@ use yinz_types::own_pane::{own_pane_command, own_pane_refusal};
 /// has one configured or defaulted; a write under it needs `AuthorPlugins` on top of `WriteFiles`.
 pub const PLUGINS_FS_ROOT: &str = "/plugins";
 
+fn supports_providers(env: &PluginEnv) -> bool {
+    env.plugin_config.is_builtin()
+        || env
+            .plugin_config
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.runner.is_some())
+        || yinz_plugin_authoring::authoring::is_script_plugin(
+            env.resolved_source_path
+                .as_deref()
+                .unwrap_or(&env.plugin_config.path),
+        )
+}
+
 /// Run one host command on behalf of a plugin, after checking that the plugin is permitted to.
 ///
 /// This is the complete host capability surface. The runtime decodes a typed command,
@@ -287,19 +301,15 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     .context("sending palette command")?;
             },
             PluginCommand::RegisterProjectProvider(provider) => {
-                let supported_source = env.plugin_config.is_builtin()
-                    || yinz_plugin_authoring::authoring::is_script_plugin(
-                        env.resolved_source_path
-                            .as_deref()
-                            .unwrap_or(&env.plugin_config.path),
-                    );
-                let result = match env.generation.filter(|_| supported_source) {
+                let result = match env.generation.filter(|_| supports_providers(env)) {
                     _ if env.unavailable.load(atomic::Ordering::Acquire)
                         || env.cancel.load(atomic::Ordering::Acquire) =>
                     {
                         Err("project provider plugin is no longer available".to_owned())
                     },
-                    None => Err("project providers require a Scheme plugin instance".to_owned()),
+                    None => Err(
+                        "project providers require a Scheme or manifest plugin instance".to_owned(),
+                    ),
                     Some(_) if !env.plugin_config.is_shared() => Err(
                         "project provider plugins require shared true in their configuration"
                             .to_owned(),
@@ -361,19 +371,15 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 return granted(&kind, TypedReply::Unit(()));
             },
             PluginCommand::RegisterAgentProvider(provider) => {
-                let supported_source = env.plugin_config.is_builtin()
-                    || yinz_plugin_authoring::authoring::is_script_plugin(
-                        env.resolved_source_path
-                            .as_deref()
-                            .unwrap_or(&env.plugin_config.path),
-                    );
-                let result = match env.generation.filter(|_| supported_source) {
+                let result = match env.generation.filter(|_| supports_providers(env)) {
                     _ if env.unavailable.load(atomic::Ordering::Acquire)
                         || env.cancel.load(atomic::Ordering::Acquire) =>
                     {
                         Err("agent provider plugin is no longer available".to_owned())
                     },
-                    None => Err("agent providers require a Scheme plugin instance".to_owned()),
+                    None => Err(
+                        "agent providers require a Scheme or manifest plugin instance".to_owned(),
+                    ),
                     Some(_) if !env.plugin_config.is_shared() => Err(
                         "agent provider plugins require shared true in their configuration"
                             .to_owned(),

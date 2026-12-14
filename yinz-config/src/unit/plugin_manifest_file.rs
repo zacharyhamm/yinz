@@ -792,3 +792,63 @@ fn manifest_runner_rechecks_only_the_prepared_launch() {
         .validate_launch()
         .unwrap();
 }
+
+#[test]
+fn provider_read_bounds_nested_links_and_rechecks_identity() {
+    use std::os::fd::AsFd;
+    let Some(t) = reader_fixture() else { return };
+    let root = t.path();
+    let manifest = root.join("plugin.kdl");
+    let name = "./metadata/link";
+    fs::write(&manifest, format!("{LOOKUP}agent-provider \"{name}\"\n")).unwrap();
+    fs::create_dir(root.join("metadata")).unwrap();
+    let target = root.join("metadata/data");
+    symlink("data", root.join("metadata/link")).unwrap();
+    let bytes = vec![b'x'; leaf::MAX_SOURCE_BYTES];
+    fs::write(&target, &bytes).unwrap();
+    assert_eq!(
+        read_agent_provider(&manifest, None).unwrap(),
+        (name.into(), bytes)
+    );
+    fs::write(&target, vec![0; leaf::MAX_SOURCE_BYTES + 1]).unwrap();
+    read_manifest(&manifest, None).unwrap();
+    let error = read_agent_provider(&manifest, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(name) && error.contains("65536"), "{error}");
+
+    let parent = File::open(root).unwrap();
+    let original = File::open(&target).unwrap();
+    let expected = paths::native::held_file(original.as_fd()).unwrap();
+    fs::rename(&target, root.join("old")).unwrap();
+    fs::write(&target, "{}").unwrap();
+    let error = reader::read_provider(parent.as_fd(), name, expected).unwrap_err();
+    assert!(error.to_string().contains("identity changed"), "{error}");
+}
+
+#[test]
+fn provider_read_requires_existing_regular_file_inside_selected_boundary() {
+    let Some(t) = reader_fixture() else { return };
+    let root = t.path();
+    let plugin = root.join("plugin");
+    fs::create_dir(&plugin).unwrap();
+    let manifest = plugin.join("plugin.kdl");
+    fs::write(
+        &manifest,
+        format!("{LOOKUP}agent-provider \"provider.json\"\n"),
+    )
+    .unwrap();
+    let target = root.join("data");
+    symlink("../data", plugin.join("provider.json")).unwrap();
+    let refused = |pin| {
+        let error = read_agent_provider(&manifest, pin).unwrap_err().to_string();
+        assert!(error.contains("provider.json"), "{error}");
+    };
+    refused(Some(root));
+    fs::create_dir(&target).unwrap();
+    refused(Some(root));
+    fs::remove_dir(&target).unwrap();
+    fs::write(&target, "{}").unwrap();
+    refused(None);
+    assert_eq!(read_agent_provider(&manifest, Some(root)).unwrap().1, b"{}");
+}
