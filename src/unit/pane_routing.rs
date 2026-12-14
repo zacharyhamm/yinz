@@ -1,6 +1,7 @@
 //! Executable routing checks with supervisor and session peers.
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
 use std::{
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -19,6 +20,17 @@ use yinz_types::{
     input::actions::Action,
     internal_ids::{ProcessId, SupervisorId, TerminalId},
 };
+
+// The hook watchdog can exit at any point during the query. Only ignore
+// transport errors, so a complete but malformed frame still fails the test.
+fn reporter_disconnected(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+        )
+    })
+}
 
 pub(super) struct Supervisor {
     pub status: Arc<Mutex<HostStatus>>,
@@ -55,23 +67,16 @@ impl Supervisor {
             if done.load(Ordering::SeqCst) {
                 break;
             }
-            assert!(matches!(
-                read_msg::<ServerToHostMsg, _>(&mut stream).unwrap(),
-                Some(ServerToHostMsg::Query)
-            ));
+            match read_msg(&mut stream) {
+                Ok(Some(ServerToHostMsg::Query)) => {},
+                Ok(None) => continue,
+                Err(error) if reporter_disconnected(&error) => continue,
+                Err(error) => panic!("{error:#}"),
+                Ok(Some(_)) => panic!("expected a supervisor query"),
+            }
             let status = HostToServerMsg::Status(state.lock().unwrap().clone());
-            // The hook watchdog can close this query before we reply. Keep
-            // serving later queries, but surface any other fixture failure.
             if let Err(error) = write_msg(&mut stream, &status) {
-                assert!(
-                    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                        matches!(
-                            e.kind(),
-                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                        )
-                    }),
-                    "{error:#}"
-                );
+                assert!(reporter_disconnected(&error), "{error:#}");
             }
         });
         Self {
@@ -86,14 +91,37 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = std::os::unix::net::UnixStream::connect(&self.path);
-        self.thread.take().unwrap().join().unwrap();
+        if let Err(panic) = self.thread.take().unwrap().join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 #[test]
+fn supervisor_rejects_invalid_json_in_a_complete_frame() {
+    // JSON EOF inside a fully received body is a protocol error.
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&3u32.to_le_bytes());
+    frame.extend_from_slice(b"\"Qu");
+    let error = read_msg::<ServerToHostMsg, _>(&mut frame.as_slice()).unwrap_err();
+    assert!(!reporter_disconnected(&error));
+}
+
+#[test]
 fn supervisor_answers_after_a_reporter_abandons_its_query() {
+    use std::{io::Write, os::unix::net::UnixStream};
+
     let dir = tempfile::tempdir().unwrap();
     let supervisor = Supervisor::new(dir.path(), "owner", 42);
-    let mut abandoned = std::os::unix::net::UnixStream::connect(&supervisor.path).unwrap();
+    // The watchdog can exit before the header or partway through the body.
+    drop(UnixStream::connect(&supervisor.path).unwrap());
+    let mut truncated = UnixStream::connect(&supervisor.path).unwrap();
+    truncated.write_all(&7u32.to_le_bytes()).unwrap();
+    truncated.write_all(b"\"Qu").unwrap();
+    drop(truncated);
+
+    let mut abandoned = UnixStream::connect(&supervisor.path).unwrap();
     // Close the reply direction before sending so the supervisor cannot win the race.
     abandoned.shutdown(std::net::Shutdown::Read).unwrap();
     write_msg(&mut abandoned, &ServerToHostMsg::Query).unwrap();
