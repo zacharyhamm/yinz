@@ -14,6 +14,10 @@ mod leaf;
 mod text;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod file;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use file::{read_manifest, ManifestFile, ManifestFileError};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reader;
@@ -689,3 +693,7 @@ mod text_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "unit/plugin_manifest_paths.rs"]
 mod path_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "unit/plugin_manifest_file.rs"]
+mod file_tests;

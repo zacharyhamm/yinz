@@ -12,13 +12,6 @@ use std::{
     sync::Arc,
 };
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "private directory binding awaits the #453 manifest reader"
-    )
-)]
 pub(super) mod binding;
 pub(super) mod native;
 pub(super) mod validation;
@@ -966,7 +959,7 @@ pub(super) enum Reply {
 }
 
 impl NativeSelection {
-    fn required(self) -> Result<NativePathMetadata, EvidenceGap> {
+    pub(super) fn required(self) -> Result<NativePathMetadata, EvidenceGap> {
         match self {
             Self::Partial(p) => Err(EvidenceGap::Partial(p)),
             Self::Complete(NativePathMetadata {

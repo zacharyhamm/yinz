@@ -1086,3 +1086,45 @@ fn manifest_cargo_build_output() {
 fn manifest_cargo_fixture_cleanup() {
     build_output::cleanup();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn read_manifest_public_api() {
+    use std::fs;
+    use yinz_config::plugin_manifest::{read_manifest, ManifestFile, ManifestFileError};
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    fs::create_dir(root.join("tools")).unwrap();
+    let text = "runner \"python\"\nentrypoint \"../shared\"";
+    let (result, error): (ManifestFile, ManifestFileError) = {
+        let path = root.join("tools//./plugin.kdl");
+        let pin = root.join("./");
+        fs::write(&path, text).unwrap();
+        fs::write(root.join("shared"), "").unwrap();
+        (
+            read_manifest(&path, Some(&pin)).unwrap(),
+            read_manifest(&path, None).unwrap_err(),
+        )
+    };
+    assert_eq!(
+        result.selected.as_os_str(),
+        root.join("tools//./plugin.kdl").as_os_str()
+    );
+    assert_eq!(
+        result.pinned_root.unwrap().as_os_str(),
+        root.join("./").as_os_str()
+    );
+    assert_eq!(
+        result.manifest_dir,
+        root.join("tools").canonicalize().unwrap()
+    );
+    assert_eq!(result.containment_root, root.canonicalize().unwrap());
+    assert_eq!(
+        result.manifest,
+        parse_manifest(&result.selected, text).unwrap()
+    );
+    assert_eq!(error.selected.as_os_str(), result.selected.as_os_str());
+    assert!(error.to_string().contains("entrypoint ../shared"));
+    assert!(error.to_string().contains("Outside"));
+}

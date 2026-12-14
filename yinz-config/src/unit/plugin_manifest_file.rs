@@ -1,0 +1,592 @@
+use super::{
+    file::read_with,
+    paths::binding::{Relation, Role},
+    tests::documentation_example,
+    *,
+};
+use std::{
+    error::Error,
+    ffi::CString,
+    fs::{self, File, Metadata, Permissions},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{symlink, MetadataExt, PermissionsExt},
+        },
+    },
+    process::Command,
+};
+use tempfile::tempdir;
+
+const LOOKUP: &str =
+    "runner \"exec\"\ncommand \"demo\" \"\" \"two words\"\nbuild \"make\" \"\" \"a b\"\n";
+const FILES: &str =
+    "runner \"exec\"\ncommand \"./app\"\nbuild \"./make\"\nagent-provider \"provider\"\n";
+
+fn success(path: &Path, pin: Option<&Path>, text: &str) {
+    let result = read_manifest(path, pin).unwrap();
+    assert_eq!(result.selected.as_os_str(), path.as_os_str());
+    assert_eq!(
+        result.pinned_root.as_deref().map(Path::as_os_str),
+        pin.map(Path::as_os_str)
+    );
+    let parent = path.parent().unwrap();
+    assert_eq!(
+        result.manifest_dir.as_os_str(),
+        parent.canonicalize().unwrap()
+    );
+    assert_eq!(
+        result.containment_root.as_os_str(),
+        pin.unwrap_or(parent).canonicalize().unwrap()
+    );
+    assert_eq!(result.manifest, parse_manifest(path, text).unwrap());
+}
+
+fn refused(path: &Path, pin: Option<&Path>, rule: &str) -> ManifestFileError {
+    let err = read_manifest(path, pin).unwrap_err();
+    assert_eq!(err.selected.as_os_str(), path.as_os_str());
+    assert_eq!(
+        err.pinned_root.as_deref().map(Path::as_os_str),
+        pin.map(Path::as_os_str)
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains(&Excerpt::path(path).to_string()) && message.contains(rule),
+        "expected {rule} in {message}"
+    );
+    err
+}
+
+#[test]
+fn complete_examples_and_exact_context() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let pin = root.join("./");
+    let path = root.join("plugin.kdl");
+    let configured = documentation_example("Configured runner example");
+    fs::write(&path, configured).unwrap();
+    fs::write(root.join("provider.json"), "{}").unwrap();
+    fs::write(root.join("plugin.py"), "").unwrap();
+    success(&path, None, configured);
+    success(&path, Some(&pin), configured);
+
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    symlink("tools", root.join("alias")).unwrap();
+    let path = root.join("alias//./plugin.kdl");
+    let exec = documentation_example("Exec with build example");
+    fs::write(&path, exec).unwrap();
+    success(&path, Some(&pin), exec);
+    fs::create_dir_all(tools.join("target/release")).unwrap();
+    fs::write(tools.join("target/release/my-plugin"), "").unwrap();
+    success(&path, Some(&pin), exec);
+    success(&path, None, exec);
+    let chosen = tools.join("explicit.kdl");
+    fs::write(&chosen, LOOKUP).unwrap();
+    success(&chosen, None, LOOKUP);
+}
+
+#[test]
+fn selection_and_descriptor_rules() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let path = root.join("plugin.kdl");
+    refused(&path, None, "cannot open manifest");
+    let native_error = std::io::Error::from_raw_os_error(libc::ENOENT);
+    refused(
+        &root.join("missing/plugin.kdl"),
+        None,
+        &native_error.to_string(),
+    );
+    refused(&root.join("missing/plugin.kdl"), None, "manifest parent");
+    refused(&path, Some(&root.join("missing")), "pinned root named");
+    let other = tempdir().unwrap();
+    refused(&path, Some(other.path()), "fresh parent outside");
+    for bad in ["", "a\0b"] {
+        refused(&path, Some(Path::new(bad)), "pinned root must");
+    }
+    refused(Path::new(""), None, "filename");
+    refused(Path::new("x\0y"), None, "NUL");
+    fs::write(&path, LOOKUP).unwrap();
+    for suffix in ["plugin.kdl/", "plugin.kdl/.", "plugin.kdl/.."] {
+        refused(&root.join(suffix), None, "trailing slash");
+    }
+    let link = root.join("link");
+    symlink("plugin.kdl", &link).unwrap();
+    for pin in [None, Some(root)] {
+        refused(&link, pin, "without following symlinks");
+    }
+    refused(root, None, "regular file");
+    let fifo = root.join("fifo");
+    let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: live NUL-terminated name in the owned fixture.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    refused(&fifo, None, "regular file");
+}
+
+#[test]
+fn byte_limit_and_original_parser_diagnostics() {
+    let t = tempdir().unwrap();
+    let path = t.path().join("plugin.kdl");
+    let mut text = format!("{LOOKUP}{}", " ".repeat(65536 - LOOKUP.len()));
+    fs::write(&path, &text).unwrap();
+    success(&path, None, &text);
+    text.push(' ');
+    fs::write(&path, text).unwrap();
+    refused(&path, None, "65536 bytes");
+    fs::write(&path, [0xff]).unwrap();
+    refused(&path, None, "UTF-8");
+    for source in ["runner \"exec\" /-", "runner \"exec\"\ncommand 123"] {
+        fs::write(&path, source).unwrap();
+        let expected = parse_manifest(&path, source).unwrap_err();
+        let err = refused(&path, None, &expected.to_string());
+        assert_eq!(
+            err.source()
+                .unwrap()
+                .source()
+                .unwrap()
+                .downcast_ref::<ManifestTextError>(),
+            Some(&expected)
+        );
+    }
+}
+
+#[test]
+fn all_declarations_precede_completion() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let path = root.join("plugin.kdl");
+    fs::write(&path, FILES).unwrap();
+    let mut calls = 0;
+    for (field, file) in [("build", "make"), ("agent-provider", "provider")] {
+        let err = read_with(&path, None, || calls += 1).unwrap_err();
+        let message = err.to_string();
+        for part in [
+            path.to_str().unwrap(),
+            field,
+            file,
+            "existing regular file",
+            "OriginalError",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert_eq!(calls, 0);
+        fs::write(root.join(file), "").unwrap();
+    }
+    fs::write(root.join("app"), "").unwrap();
+    read_with(&path, None, || calls += 1).unwrap();
+    assert_eq!(calls, 1);
+    fs::remove_file(root.join("provider")).unwrap();
+    fs::create_dir(root.join("provider")).unwrap();
+    refused(&path, None, "Nonregular");
+}
+
+#[test]
+fn missing_launch_and_native_links() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let tools = root.join("tools");
+    fs::create_dir_all(tools.join("nested/subdir")).unwrap();
+    let path = tools.join("plugin.kdl");
+    let pin = Some(root);
+    for launch in [
+        "runner \"exec\"\ncommand \"./absent\"",
+        "runner \"python\"\nentrypoint \"absent\"",
+    ] {
+        fs::write(&path, launch).unwrap();
+        refused(&path, pin, "existing regular file");
+        let generated = format!("{launch}\nbuild \"make\"");
+        fs::write(&path, &generated).unwrap();
+        success(&path, pin, &generated);
+    }
+    fs::write(root.join("shared"), "").unwrap();
+    fs::write(tools.join("target"), "").unwrap();
+    symlink("nested/subdir", tools.join("link")).unwrap();
+    symlink("missing", tools.join("dangling")).unwrap();
+    symlink("../shared", tools.join("ordinary")).unwrap();
+    let outside = tempdir().unwrap();
+    fs::write(outside.path().join("external"), "").unwrap();
+    symlink(outside.path(), tools.join("out")).unwrap();
+    symlink(root.join("shared"), outside.path().join("back")).unwrap();
+    let source = |program: &str| {
+        format!("runner \"exec\"\ncommand \"{program}\" \"\" \"a b\"\nbuild \"make\"")
+    };
+    for program in [
+        "../shared",
+        "./ordinary",
+        "out/back",
+        "link/../target/output",
+    ] {
+        let text = source(program);
+        fs::write(&path, &text).unwrap();
+        success(&path, pin, &text);
+        if program == "../shared" {
+            refused(&path, None, "Outside");
+        }
+    }
+    for (program, rule) in [
+        ("./dangling", "Dangling"),
+        ("./nested", "Nonregular"),
+        ("missing/../output", "unresolved parent"),
+        ("out/external", "Outside"),
+        ("target/output", "OriginalError"),
+    ] {
+        fs::write(&path, source(program)).unwrap();
+        let err = refused(&path, pin, rule).to_string();
+        assert!(
+            err.contains(program) && err.contains("command") && !err.contains("a b"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn native_byte_limits() {
+    let t = tempdir().unwrap();
+    let path = t.path().join("plugin.kdl");
+    let parent = File::open(t.path()).unwrap();
+    // SAFETY: the directory stays open throughout the query.
+    let limit = unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_NAME_MAX) };
+    assert!(limit > 0);
+    let limit = limit as usize;
+    let exact = "é".repeat(limit / 2) + &"x".repeat(limit % 2);
+    let source =
+        |suffix: &str| format!("runner \"exec\"\ncommand \"missing/{suffix}\"\nbuild \"make\"");
+    let text = source(&exact);
+    fs::write(&path, &text).unwrap();
+    success(&path, None, &text);
+    fs::write(&path, source(&(exact + "x"))).unwrap();
+    refused(&path, None, &format!("bytes, limit {limit}"));
+    fs::write(&path, source(&("x/".repeat(libc::PATH_MAX as usize) + "z"))).unwrap();
+    refused(&path, None, &format!("errno Some({})", libc::ENAMETOOLONG));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn public_validator_still_refuses_descriptor_aliases() {
+    let t = tempdir().unwrap();
+    let path = t.path().join("plugin.kdl");
+    let parent = File::open(t.path()).unwrap();
+    fs::write(t.path().join("app"), "").unwrap();
+    symlink(
+        format!("/proc/self/fd/{}", parent.as_raw_fd()),
+        t.path().join("alias"),
+    )
+    .unwrap();
+    assert!(t.path().join("alias/app").is_file());
+    fs::write(&path, "runner \"exec\"\ncommand \"alias/app\"").unwrap();
+    let message = refused(&path, None, "Insufficient").to_string();
+    assert!(message.contains("QualificationOpen"), "{message}");
+    fs::write(
+        &path,
+        "runner \"exec\"\ncommand \"alias/missing\"\nbuild \"make\"",
+    )
+    .unwrap();
+    refused(&path, None, "QualificationOpen");
+}
+
+type Identity = (libc::dev_t, u64);
+
+fn identity(m: Metadata) -> Identity {
+    (m.dev() as libc::dev_t, m.ino())
+}
+
+struct Witness {
+    file: File,
+    id: Identity,
+    path: PathBuf,
+}
+
+impl Witness {
+    fn new(path: &Path) -> Self {
+        let file = File::open(path).unwrap();
+        Self {
+            id: identity(file.metadata().unwrap()),
+            path: path.canonicalize().unwrap(),
+            file,
+        }
+    }
+
+    fn check(&self, role: &Role, held_path: &Path, fresh: &Self) {
+        let observed = |s: NativeSelection| {
+            let m = s.metadata().unwrap();
+            (m.device, m.inode)
+        };
+        assert_eq!(identity(self.file.metadata().unwrap()), self.id);
+        assert_eq!(observed(role.named.unwrap()), fresh.id);
+        for (dir, id, path) in [
+            (&role.held, self.id, held_path),
+            (&role.fresh, fresh.id, fresh.path.as_path()),
+        ] {
+            let dir = dir.as_ref().unwrap();
+            assert_eq!(observed(dir.identity.unwrap()), id);
+            assert_eq!(dir.spelling.as_ref().unwrap().as_os_str(), path.as_os_str());
+        }
+    }
+}
+
+fn write_files(dir: &Path) {
+    fs::write(dir.join("plugin.kdl"), FILES).unwrap();
+    for name in ["app", "make", "provider"] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+}
+
+#[test]
+fn completion_distinguishes_identity_spelling_and_containment() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Change {
+        ReplaceParent,
+        ReplacePin,
+        RenameParent,
+        LeavePin,
+        MoveRepo,
+    }
+    use Change::*;
+    for change in [ReplaceParent, ReplacePin, RenameParent, LeavePin, MoveRepo] {
+        let t = tempdir().unwrap();
+        let root = t.path().join("repo");
+        let tools = root.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        write_files(&tools);
+        let path = tools.join("plugin.kdl");
+        let parent = Witness::new(&tools);
+        let pin = Witness::new(&root);
+        let moved = if matches!(change, ReplaceParent | RenameParent) {
+            root.join("moved")
+        } else {
+            t.path().join("moved")
+        };
+        success(&path, Some(&root), FILES);
+        let error = read_with(&path, Some(&root), || match change {
+            ReplaceParent => {
+                fs::rename(&tools, &moved).unwrap();
+                fs::create_dir(&tools).unwrap();
+                write_files(&tools);
+            },
+            ReplacePin => {
+                fs::rename(&root, &moved).unwrap();
+                fs::create_dir(&root).unwrap();
+                fs::rename(moved.join("tools"), &tools).unwrap();
+            },
+            RenameParent | LeavePin | MoveRepo => {
+                let old = if change == MoveRepo { &root } else { &tools };
+                fs::rename(old, &moved).unwrap();
+                symlink(&moved, old).unwrap();
+            },
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(path.to_str().unwrap()) && message.contains("completion"));
+        let (first, last) = error.passes();
+        let new_pin = Witness::new(&root);
+        let new_parent = Witness::new(&tools);
+        parent.check(&first.parent, &parent.path, &parent);
+        pin.check(first.pin.as_ref().unwrap(), &pin.path, &pin);
+        let moved = moved.canonicalize().unwrap();
+        let held_parent = if change == ReplaceParent {
+            &moved
+        } else {
+            &new_parent.path
+        };
+        let held_pin = if change == ReplacePin {
+            &moved
+        } else {
+            &new_pin.path
+        };
+        parent.check(&last.parent, held_parent, &new_parent);
+        pin.check(last.pin.as_ref().unwrap(), held_pin, &new_pin);
+        assert_eq!(new_parent.id != parent.id, change == ReplaceParent);
+        assert_eq!(new_pin.id != pin.id, change == ReplacePin);
+        assert_eq!(
+            new_parent.path != parent.path,
+            matches!(change, RenameParent | LeavePin | MoveRepo)
+        );
+        assert_eq!(new_pin.path != pin.path, change == MoveRepo);
+        assert_eq!(first.held_relation, Some(Relation::Descendant));
+        assert_eq!(first.fresh_relation, first.held_relation);
+        assert_eq!(
+            last.fresh_relation,
+            Some(if change == LeavePin {
+                Relation::Outside
+            } else {
+                Relation::Descendant
+            })
+        );
+        assert_eq!(
+            last.held_relation,
+            Some(if matches!(change, LeavePin | ReplacePin) {
+                Relation::Outside
+            } else {
+                Relation::Descendant
+            })
+        );
+        for (diagnostic, expected) in [
+            (
+                "manifest parent fresh identity changed",
+                change == ReplaceParent,
+            ),
+            ("pinned root fresh identity changed", change == ReplacePin),
+            (
+                "manifest parent fresh physical spelling changed",
+                new_parent.path != parent.path,
+            ),
+            (
+                "pinned root fresh physical spelling changed",
+                change == MoveRepo,
+            ),
+            ("fresh parent outside", change == LeavePin),
+        ] {
+            assert_eq!(
+                message.contains(diagnostic),
+                expected,
+                "{change:?}: {message}"
+            );
+        }
+    }
+}
+
+struct Restore {
+    ancestor: File,
+    mode: Permissions,
+}
+
+impl Restore {
+    fn new(path: &Path) -> Self {
+        let ancestor = File::open(path).unwrap();
+        let meta = ancestor.metadata().unwrap();
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        Self {
+            ancestor,
+            mode: meta.permissions(),
+        }
+    }
+
+    fn key(&self) -> String {
+        format!("{:?}", identity(self.ancestor.metadata().unwrap()))
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.ancestor.set_permissions(self.mode.clone()).unwrap();
+    }
+}
+
+#[test]
+fn restricted_relative_selection() {
+    const TEST: &str = "plugin_manifest::file_tests::restricted_relative_selection";
+    const OWNER: &str = "YINZ_MANIFEST_FILE_ANCESTOR";
+    if let Ok(owner) = std::env::var(OWNER) {
+        let guard = Restore::new(Path::new("../.."));
+        assert_eq!(guard.key(), owner);
+        let repo = Witness::new(Path::new("."));
+        let tools = Witness::new(Path::new("tools"));
+        guard
+            .ancestor
+            .set_permissions(Permissions::from_mode(0o600))
+            .unwrap();
+        if fs::metadata(&repo.path).is_ok() {
+            assert_ne!(
+                std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+                Ok("1"),
+                "effective search denial required"
+            );
+            println!("unavailable: effective search denial");
+            return;
+        }
+        for (relative, base, relation) in [
+            ("plugin.kdl", &repo, Relation::Equal),
+            ("tools//./plugin.kdl", &tools, Relation::Descendant),
+        ] {
+            let path = Path::new(relative);
+            let bare = relation == Relation::Equal;
+            let (old, new) = if bare {
+                ("../repo", "../moved")
+            } else {
+                ("tools", "renamed")
+            };
+            let moved = base
+                .path
+                .with_file_name(if bare { "moved" } else { "renamed" });
+            for pin in [None, Some(Path::new("."))] {
+                assert_eq!(
+                    fs::metadata(&base.path).unwrap_err().raw_os_error(),
+                    Some(libc::EACCES)
+                );
+                assert_eq!(fs::read_to_string(path).unwrap(), FILES);
+                let result = read_manifest(path, pin).unwrap();
+                assert_eq!(result.selected.as_os_str(), path.as_os_str());
+                assert_eq!(result.pinned_root.as_deref(), pin);
+                assert_eq!(result.manifest_dir, base.path);
+                assert_eq!(
+                    result.containment_root,
+                    if pin.is_some() { &repo } else { base }.path
+                );
+                let err = read_with(path, pin, || {
+                    // Both rename operands resolve through the accessible parent below the restriction.
+                    fs::rename(old, new).unwrap();
+                    if !bare {
+                        symlink(new, old).unwrap();
+                    }
+                    assert_eq!(
+                        fs::metadata(&moved).unwrap_err().raw_os_error(),
+                        Some(libc::EACCES)
+                    );
+                    assert_eq!(fs::read_to_string(path).unwrap(), FILES);
+                })
+                .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("manifest parent fresh physical spelling changed"),
+                    "{err}"
+                );
+                let (initial, closing) = err.passes();
+                base.check(&initial.parent, &base.path, base);
+                let fresh = Witness {
+                    file: File::open(if bare { "." } else { old }).unwrap(),
+                    id: base.id,
+                    path: moved.clone(),
+                };
+                fresh.check(&closing.parent, &moved, &fresh);
+                assert_eq!(closing.fresh_relation, pin.map(|_| relation));
+                if pin.is_some() {
+                    let root = if bare { &fresh } else { &repo };
+                    repo.check(closing.pin.as_ref().unwrap(), &root.path, root);
+                }
+                if !bare {
+                    fs::remove_file(old).unwrap();
+                }
+                fs::rename(new, old).unwrap();
+            }
+        }
+        drop(guard);
+        println!("completed restricted reader matrix");
+        return;
+    }
+
+    let t = tempdir().unwrap();
+    let repo = t.path().join("accessible/repo");
+    fs::create_dir_all(repo.join("tools")).unwrap();
+    write_files(&repo);
+    write_files(&repo.join("tools"));
+    // Restore independently even if the child aborts.
+    let guard = Restore::new(t.path());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(OWNER, guard.key())
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    drop(guard);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && (stdout.contains("completed restricted reader matrix")
+                || stdout.contains("unavailable: effective search denial")),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    t.close().unwrap();
+}

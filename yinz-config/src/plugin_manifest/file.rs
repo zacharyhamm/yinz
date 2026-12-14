@@ -1,0 +1,292 @@
+//! Compose the directory, file and declaration checks for a single selection.
+use super::{
+    paths::binding::{self, Binding, Mode, Pass, Refusal, Relation, Role},
+    reader, validate_manifest_path, Excerpt, ManifestPathDeclaration as Declaration,
+    ManifestPathField as Field, ManifestValidationOutcome as Outcome, PluginManifest,
+};
+use std::{
+    ffi::OsStr,
+    fmt, io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+/// Owned observations from one successful read. No directory handles are retained.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManifestFile {
+    pub manifest: PluginManifest,
+    /// The caller's exact spelling, including any relative components.
+    pub selected: PathBuf,
+    /// The caller's original Git boundary, if supplied.
+    pub pinned_root: Option<PathBuf>,
+    /// Physical directory used as the base for all declarations.
+    pub manifest_dir: PathBuf,
+    /// Physical Git root or, for local files, the manifest directory.
+    pub containment_root: PathBuf,
+}
+
+/// A diagnostic with the original selection, even when its display is abbreviated.
+pub struct ManifestFileError {
+    pub selected: PathBuf,
+    pub pinned_root: Option<PathBuf>,
+    cause: Cause,
+}
+
+enum Cause {
+    Invalid(&'static str),
+    Binding(Box<Pass>, Option<Box<Pass>>),
+    Read(Box<reader::ManifestReadError>),
+    Declaration(String),
+}
+
+impl std::error::Error for ManifestFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.cause {
+            Cause::Read(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for ManifestFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for ManifestFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cause {
+            Cause::Read(error) => return write!(f, "{error}"),
+            Cause::Declaration(message) => return f.write_str(message),
+            _ => {},
+        }
+        write!(f, "{}: ", Excerpt::path(&self.selected))?;
+        if let Some(pin) = &self.pinned_root {
+            write!(f, "pinned root {}: ", Excerpt::path(pin))?;
+        }
+        match &self.cause {
+            Cause::Invalid(rule) => f.write_str(rule),
+            Cause::Binding(initial, closing) => {
+                let stage = if closing.is_some() {
+                    "completion"
+                } else {
+                    "initial"
+                };
+                write!(f, "{stage} binding failed: directory identity, physical spelling and containment must be confirmed")?;
+                describe_pass(f, initial, closing.as_deref().unwrap_or(initial))
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+// Report each disagreement independently. Only Binding and Completion decide
+// acceptance. The passes contain owned observations, including failed probes.
+fn describe_pass(f: &mut fmt::Formatter<'_>, initial: &Pass, current: &Pass) -> fmt::Result {
+    describe_role(f, "manifest parent", &initial.parent, &current.parent)?;
+    if let (Some(before), Some(now)) = (&initial.pin, &current.pin) {
+        describe_role(f, "pinned root", before, now)?;
+        for (name, relation) in [
+            ("held", current.held_relation),
+            ("fresh", current.fresh_relation),
+        ] {
+            match relation {
+                Some(Relation::Outside) => write!(f, ", {name} parent outside pinned root")?,
+                None => write!(f, ", {name} containment unavailable")?,
+                Some(_) if relation != initial.fresh_relation => {
+                    write!(f, ", {name} containment changed")?
+                },
+                _ => {},
+            }
+        }
+    }
+    Ok(())
+}
+
+fn describe_role(f: &mut fmt::Formatter<'_>, name: &str, before: &Role, now: &Role) -> fmt::Result {
+    let baseline = before.held.as_ref().ok();
+    let identity = baseline.and_then(|d| d.identity.ok()?.required().ok());
+    let spelling = baseline.and_then(|d| d.spelling.as_deref().ok());
+    let gap = |f: &mut fmt::Formatter<'_>, which: &str, error: &binding::Gap| {
+        write!(f, ", {name} {which} unavailable")?;
+        match error {
+            binding::Gap::Native {
+                operation, errno, ..
+            } => write!(
+                f,
+                " ({operation:?}: {})",
+                io::Error::from_raw_os_error(*errno)
+            ),
+            _ => write!(f, " ({error:?})"),
+        }
+    };
+    let check = |f: &mut fmt::Formatter<'_>,
+                 which: &str,
+                 result: Result<super::NativeSelection, binding::Gap>| {
+        match result {
+            Err(error) => gap(f, which, &error),
+            Ok(selection) => match selection.required() {
+                Err(reason) => write!(f, ", {name} {which} identity unavailable ({reason:?})"),
+                Ok(value) if identity.is_some_and(|id| id.agrees(value) == Ok(true)) => Ok(()),
+                Ok(_) => write!(f, ", {name} {which} identity changed or unconfirmed"),
+            },
+        }
+    };
+    check(f, "named", now.named)?;
+    for (which, dir) in [("held", &now.held), ("fresh", &now.fresh)] {
+        let dir = match dir {
+            Ok(dir) => dir,
+            Err(error) => {
+                gap(f, which, error)?;
+                continue;
+            },
+        };
+        check(f, which, dir.identity)?;
+        check(f, "search", dir.search)?;
+        match dir.live {
+            Err(error) => gap(f, "liveness", &error)?,
+            Ok((live, links))
+                if links == 0 || Some(live.object()) != identity.map(|i| i.object()) =>
+            {
+                write!(f, ", {name} {which} liveness unconfirmed")?
+            },
+            _ => {},
+        }
+        match &dir.spelling {
+            Err(error) => gap(f, "physical spelling", error)?,
+            Ok(path) if Some(path.as_os_str()) != spelling.map(Path::as_os_str) => write!(
+                f,
+                ", {name} {which} physical spelling changed to {}",
+                Excerpt::path(path)
+            )?,
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+/// Read an explicitly selected regular file (at most 64 KiB of UTF-8 KDL).
+/// Both inputs resolve independently from cwd. Preserve the final filename
+/// for the no-follow open. The parent is the declaration base even with a Git pin.
+///
+/// Checks launch, build and provider paths before confirming directory bindings.
+/// A build may provisionally explain a missing launch file. Revalidate after
+/// building and before launch. These observations are neither atomic nor lasting,
+/// and the physical paths need not be accessible from the filesystem root.
+pub fn read_manifest(
+    selected: &Path,
+    pinned_root: Option<&Path>,
+) -> Result<ManifestFile, ManifestFileError> {
+    read_with(selected, pinned_root, || {})
+}
+
+pub(super) fn read_with(
+    selected: &Path,
+    pinned_root: Option<&Path>,
+    after_validation: impl FnOnce(),
+) -> Result<ManifestFile, ManifestFileError> {
+    let error = |cause| ManifestFileError {
+        selected: selected.to_owned(),
+        pinned_root: pinned_root.map(Path::to_owned),
+        cause,
+    };
+    let binding = binding::bind(selected, pinned_root.map_or(Mode::Local, Mode::Git))
+        .map_err(|failure| error(match failure {
+            Refusal::Invalid { selected, mode } => {
+                let bytes = selected.as_os_str().as_bytes();
+                let rule = match bytes.rsplit(|&b| b == b'/').next() {
+                    Some(b"" | b"." | b"..") => "selected manifest must end in a filename without a trailing slash, . or ..",
+                    _ if bytes.contains(&0) => "selected manifest must not contain NUL",
+                    _ => {
+                        debug_assert!(matches!(mode, Mode::Git(_)));
+                        "pinned root must be nonempty and contain no NUL"
+                    }
+                };
+                Cause::Invalid(rule)
+            }
+            Refusal::Unproven(initial) => Cause::Binding(Box::new(initial.pass), None),
+        }))?;
+    let operands = &binding.initial().operands;
+    let manifest = reader::read_manifest(
+        binding.parent(),
+        OsStr::from_bytes(operands.leaf.as_bytes()),
+        operands.selected,
+    )
+    .map_err(|e| error(Cause::Read(Box::new(e))))?;
+
+    let declarations = [
+        Some(Declaration::pre_build_launch(selected, &manifest)),
+        manifest
+            .build
+            .as_ref()
+            .map(|cmd| Declaration::build(selected, cmd)),
+        manifest
+            .agent_provider
+            .as_deref()
+            .map(|path| Declaration::agent_provider(selected, path)),
+    ];
+    for declaration in declarations.into_iter().flatten() {
+        validate(&binding, declaration, manifest.build.is_some()).map_err(&error)?;
+    }
+
+    fn physical(role: &Role) -> Option<&PathBuf> {
+        role.held.as_ref().ok()?.spelling.as_ref().ok()
+    }
+    after_validation();
+    let done = binding.complete();
+    let parent = physical(&done.closing.parent);
+    let root = done.closing.pin.as_ref().map_or(parent, physical);
+    let (manifest_dir, containment_root) = match (parent, root) {
+        (Some(parent), Some(root)) if done.confirmed() => (parent.clone(), root.clone()),
+        _ => {
+            return Err(error(Cause::Binding(
+                Box::new(done.initial.pass),
+                Some(Box::new(done.closing)),
+            )))
+        },
+    };
+    Ok(ManifestFile {
+        manifest,
+        selected: selected.to_owned(),
+        pinned_root: pinned_root.map(Path::to_owned),
+        manifest_dir,
+        containment_root,
+    })
+}
+
+fn validate(
+    binding: &Binding<'_>,
+    declaration: Declaration<'_>,
+    has_build: bool,
+) -> Result<(), Cause> {
+    let result = validate_manifest_path(declaration, binding.parent(), binding.root())
+        .map_err(|e| Cause::Declaration(e.to_string()))?;
+    let lookup = matches!(declaration.field(), Field::Command | Field::Build)
+        && !declaration.spelling().contains('/');
+    let provisional =
+        has_build && !lookup && matches!(declaration.field(), Field::Command | Field::Entrypoint);
+    match result.outcome {
+        Outcome::Confirmed(_) => Ok(()),
+        Outcome::Lookup if lookup => Ok(()),
+        Outcome::BuildOutput { .. } if provisional => Ok(()),
+        _ => {
+            let rule = if provisional {
+                "expected a regular file or valid missing build output within the containment root"
+            } else {
+                "expected an existing regular file within the containment root"
+            };
+            Err(Cause::Declaration(format!("{result}: {rule}")))
+        },
+    }
+}
+
+#[cfg(test)]
+impl ManifestFileError {
+    pub(super) fn passes(&self) -> (&Pass, &Pass) {
+        match &self.cause {
+            Cause::Binding(initial, Some(closing)) => (initial, closing),
+            _ => panic!("expected completion failure, got {self}"),
+        }
+    }
+}

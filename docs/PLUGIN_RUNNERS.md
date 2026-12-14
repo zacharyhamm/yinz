@@ -1531,6 +1531,28 @@ location names it explicitly. There is no automatic discovery.
   path today. The manifest reader needs the selected final component to apply
   its file-opening policy.
 
+On Linux and macOS, call
+`yinz_config::plugin_manifest::read_manifest(selected, pinned_root)` with
+`None` for local selections or `Some(repo)` for pinned Git selections.
+Both arguments are native paths relative to the caller's working directory
+unless absolute. For example, pass `checkout/tools/plugin.kdl` and
+`checkout` separately. The reader neither joins them nor discovers a filename.
+
+The reader holds the manifest parent and any Git root (#734), opens the
+exact final name without following a link, and reads up to 65,536 bytes of
+UTF-8 KDL from a regular file (#733). It checks the launch, build and
+provider declarations against those same directories, then confirms
+directory identities, physical spellings and containment again. A declared
+build can explain a missing launch file provisionally. Path-based build
+programs and provider files must already exist.
+
+The returned `ManifestFile` contains the original typed declarations in
+`manifest`, the exact `selected` and `pinned_root` inputs and the physical
+`manifest_dir` and `containment_root`. These are point-in-time observations.
+A physical spelling may be inaccessible from the filesystem root. The
+reader retains no handles, runs no build and loads no plugin. Revalidate
+launch paths after building and before launch.
+
 #403 provides the engine-free `yinz_config::plugin_manifest::validate_manifest`
 API. It borrows the caller's parsed KDL document and returns owned typed
 declarations, including validated permission names, or a structured error with
@@ -1873,8 +1895,10 @@ pay individually. The negative walk also pays for declaration processing,
 components, held queries, limit comparisons and the suffix scan. Recovery
 drops the listing stream before opening the matched child. The same three
 extra descriptors suffice through closing. Public validation still refuses
-opaque aliases. The private Linux check below cannot authorize a launch
-or a build.
+opaque aliases, including Linux procfs descriptor aliases. Ordinary paths
+and ordinary symlinks use the public validator. The private Linux check
+below applies only to optional alias work (#510 and #732) and cannot
+authorize a launch or a build.
 
 #### Native attachment checks
 
@@ -2007,7 +2031,7 @@ wire. Only Modeled can accept the inert matrix, even if someone changes
 every provenance field. This split contributes **0 of 17** qualifying
 native observations. #510 owns production discovery, named binding,
 exact liveness, native execution, full resource acceptance and all 17
-qualifying native observations before #453 can rely on that proof.
+qualifying native observations before public alias support can use that proof.
 
 | Case | Required evidence |
 |---|---|
@@ -2236,11 +2260,12 @@ with forced scoped retries, and peaked at three extra descriptors. The
 listed gap required two units after a 49-unit prefix. Each one-short case
 stopped before dispatch. macOS and APFS were not exercised in this run.
 
-#405 owns manifest selection. #453 owns opening and reading manifest files and
-composing the completed validator. #522 owns named containment and closing
-confirmation, #518 platform attachment evidence, #517 link traversal, #514
+#405 owns manifest selection. #453 composes directory binding (#734),
+bounded file reading (#733) and public declaration validation. #522 owns named
+containment and closing confirmation, #518 platform attachment evidence, #517 link traversal, #514
 missing build outputs and #731 the private Linux directory proof.
-#510 owns public integration and must repeat all 17 Native cases together.
+Optional alias integration (#510) must repeat all 17 Native cases together.
+The ordinary file reader requires neither #510 nor #732.
 #404 looks up and spawns runners,
 #407 interprets provider files, and #420 starts and routes named workers.
 #406 loads plugins, grants permissions and re-resolves the launch path after a

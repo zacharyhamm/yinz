@@ -53,13 +53,6 @@ pub(super) enum FileError {
 
 /// Only the name is looked up. The selected path preserves the caller's spelling
 /// for diagnostics, even if the parent has since moved.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "manifest composition in #453 will call this reader"
-    )
-)]
 pub(super) fn read_manifest(
     parent: BorrowedFd<'_>,
     name: &OsStr,
