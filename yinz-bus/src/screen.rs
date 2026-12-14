@@ -611,6 +611,10 @@ pub enum ScreenInstruction {
     /// the sibling; any other pane closes as `ClosePane` closes it. Either way the pty frees what
     /// the slot held.
     GiveUpSlot(PaneId),
+    /// Effective file search order used by the plugin host for this session.
+    PluginSearchDirectories(Vec<PathBuf>),
+    /// Physical local manifest for focus matching, independent of the reload declaration.
+    ManifestIdentity(PluginId, PathBuf),
     UpdatePluginLocation(PluginId, yinz_types::input::layout::RunPluginLocation),
     UpdatePluginLoadingStage(PluginId, LoadingIndication), // u32 - plugin_id
     StartPluginLoadingIndication(PluginId, LoadingIndication), // u32 - plugin_id

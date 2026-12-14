@@ -920,6 +920,51 @@ fn an_add_plugin_parked_for_a_client_is_dropped_when_the_plugin_goes_paneless() 
 }
 
 #[test]
+fn manifest_focus_uses_site_until_shadowed_by_user_install() {
+    let mut harness = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let user = root.join("user");
+    let site = root.join("site");
+    let install = |base: &std::path::Path| {
+        let tools = base.join("focus-tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let manifest = tools.join("plugin.kdl");
+        std::fs::write(&manifest, "runner \"exec\"\ncommand \"./peer\"\n").unwrap();
+        manifest
+    };
+    let site_manifest = install(&site);
+    harness.screen.core.plugin_search_directories = vec![user.clone(), site];
+    harness
+        .screen
+        .core
+        .manifest_identities
+        .insert(PLUGIN, site_manifest);
+    harness
+        .screen
+        .plugin_paneless(PLUGIN, run("file:focus-tools"), None, &mut harness.pending)
+        .unwrap();
+    harness.pty_instructions();
+    for url in ["file:focus-tools/plugin.kdl", "file:focus-tools"] {
+        let result = answer(launch_or_focus(&mut harness, run(url)));
+        assert_eq!(result.affected_pane_id, Some(PaneId::Plugin(PLUGIN)));
+    }
+    assert!(!loads_another(&harness.pty_instructions()));
+
+    // The original spelling now selects another plugin. The running site
+    // instance keeps the identity the host published for it.
+    install(&user);
+    let _pending = launch_or_focus(&mut harness, run("file:focus-tools"));
+    assert!(loads_another(&harness.pty_instructions()));
+    harness.unloaded(PLUGIN, &mut HashMap::new());
+    assert!(!harness
+        .screen
+        .core
+        .manifest_identities
+        .contains_key(&PLUGIN));
+}
+
+#[test]
 fn launch_or_focus_answers_with_the_running_headless_instance() {
     let mut harness = Harness::new();
     harness.paneless(PLUGIN);

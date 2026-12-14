@@ -200,6 +200,8 @@ impl ScreenInstruction {
             | Self::PluginRecovered(..)
             | Self::PluginUnloaded(..)
             | Self::GiveUpSlot(..)
+            | Self::PluginSearchDirectories(..)
+            | Self::ManifestIdentity(..)
             | Self::UpdatePluginLocation(..)
             | Self::UpdatePluginLoadingStage(..)
             | Self::StartPluginLoadingIndication(..)

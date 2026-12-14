@@ -2065,6 +2065,8 @@ mod admission {
             (I::PluginFailed(PLUGIN), true, FINISHING),
             (I::PluginRecovered(PLUGIN), true, FINISHING),
             (I::PluginUnloaded(PLUGIN), true, FINISHING),
+            (I::PluginSearchDirectories(vec![]), true, FINISHING),
+            (I::ManifestIdentity(PLUGIN, PathBuf::new()), true, FINISHING),
             (
                 I::UpdatePluginLocation(PLUGIN, RunPluginLocation::File(PathBuf::new())),
                 true,

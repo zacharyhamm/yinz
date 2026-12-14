@@ -63,6 +63,20 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
             .unwrap(),
     );
     let guide = response["content"].as_str().unwrap();
+    let (_, locations) = guide.split_once("## File locations and manifests").unwrap();
+    let (locations, _) = locations.split_once("\n## ").unwrap();
+    let locations = locations.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "`file:tools` and `file:tools/plugin.kdl`",
+        "same configuration",
+        "`LaunchOrFocusPlugin`",
+        "edits intact",
+        "running headless instance",
+        "user or site plugin directory",
+    ] {
+        assert!(locations.contains(phrase), "missing {phrase}");
+    }
+
     let (_, panes) = guide.split_once("## Panes are declared").unwrap();
     let (panes, _) = panes.split_once("\n## ").unwrap();
     assert!(panes.contains("`pane`"));

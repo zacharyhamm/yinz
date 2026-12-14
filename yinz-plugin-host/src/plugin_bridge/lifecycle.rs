@@ -670,6 +670,18 @@ impl PluginBridge {
                     },
                 };
 
+                // Layout panes can land independently of the ledger. Publish by id
+                // before any launch completion, leaving the declaration intact.
+                if let Some(manifest) = plugin_config.local_manifest() {
+                    self.senders
+                        .send_to_screen(ScreenInstruction::ManifestIdentity(
+                            plugin_id,
+                            manifest.identity(),
+                        ))
+                        .context("publish selected manifest identity")
+                        .non_fatal();
+                }
+
                 if plugin_config.is_shared() {
                     self.shared_plugin_ids.insert(plugin_id);
                 }
@@ -1410,7 +1422,20 @@ impl PluginBridge {
             plugin_map.reload_data_dirs.remove(&plugin_id);
             match loaded {
                 Ok(_) => {
-                    if let Some(location) = plugin_map.update_reloaded_file_location(plugin_id) {
+                    if let Some(manifest) = plugin_map
+                        .cached_metadata(plugin_id)
+                        .and_then(|metadata| metadata.config.local_manifest())
+                    {
+                        senders
+                            .send_to_screen(ScreenInstruction::ManifestIdentity(
+                                plugin_id,
+                                manifest.identity(),
+                            ))
+                            .context("publish reloaded manifest identity")
+                            .non_fatal();
+                    } else if let Some(location) =
+                        plugin_map.update_reloaded_file_location(plugin_id)
+                    {
                         senders
                             .send_to_screen(ScreenInstruction::UpdatePluginLocation(
                                 plugin_id, location,

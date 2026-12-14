@@ -913,6 +913,8 @@ struct ScreenCore {
     /// Those of `paneless_plugins` whose load failed or that crashed: they run no more, so a
     /// launch replaces one instead of finding it.
     pub(super) failed_paneless_plugins: HashSet<PluginId>,
+    pub(super) plugin_search_directories: Vec<PathBuf>,
+    pub(super) manifest_identities: HashMap<PluginId, PathBuf>,
     /// Plugins loading whose declaration waits for their repository (git plugins), with what
     /// each was loaded from. They have no pane record yet; a launch finds one instead of
     /// loading another.
@@ -1661,6 +1663,8 @@ impl Screen {
                 background_plugin_subscriptions: HashMap::new(),
                 paneless_plugins: HashMap::new(),
                 failed_paneless_plugins: HashSet::new(),
+                plugin_search_directories: Vec::new(),
+                manifest_identities: HashMap::new(),
                 resolving_plugins: HashMap::new(),
                 unloaded_plugins: HashSet::new(),
                 next_forward_token: 1, // 0 is reserved as the startup sentinel
@@ -2869,9 +2873,10 @@ impl Screen {
         let can_replace_active_pane = focused_tab_id
             .and_then(|tab_id| self.core.tabs.get(&tab_id))
             .is_some_and(|tab| tab.can_replace_active_pane(client_id));
-        let all_tabs = self.get_tabs_mut();
-        for (tab_id, tab) in all_tabs.iter_mut() {
-            if let Some(plugin_pane_id) = tab.find_plugin(run_plugin) {
+        for (tab_id, tab) in &self.core.tabs {
+            if let Some(plugin_pane_id) = tab.find_plugin_by(|id, running| {
+                plugins::matches_focus(&self.core.manifest_identities, run_plugin, id, running)
+            }) {
                 tab_id_and_plugin_pane_id = Some((*tab_id, plugin_pane_id));
                 if move_to_focused_tab && focused_tab_id.is_some_and(|focused| focused != *tab_id) {
                     if tab.pane_is_overlay(plugin_pane_id) {

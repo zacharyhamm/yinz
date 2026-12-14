@@ -3723,18 +3723,19 @@ impl Tab {
     }
 
     pub fn find_plugin(&self, run_plugin_or_alias: &RunPluginOrAlias) -> Option<PaneId> {
-        self.tiled_panes
-            .get_plugin_pane_id(run_plugin_or_alias)
-            .or_else(|| self.floating_panes.get_plugin_pane_id(run_plugin_or_alias))
-            .or_else(|| self.overlay_panes.get_plugin_pane_id(run_plugin_or_alias))
-            .or_else(|| {
+        self.find_plugin_by(|_, run| run_plugin_or_alias.is_equivalent_to_run(run))
+    }
+
+    /// Include suppressed panes and return the displayed member of a pane-tab group.
+    pub fn find_plugin_by(&self, matches: impl Fn(PaneId, &Option<Run>) -> bool) -> Option<PaneId> {
+        self.rendered_panes()
+            .chain(
                 self.suppressed_panes
                     .iter()
-                    .find(|(_id, suppressed)| {
-                        run_plugin_or_alias.is_equivalent_to_run(suppressed.pane.invoked_with())
-                    })
-                    .map(|(pane_id, _)| *pane_id)
-            })
+                    .map(|(id, entry)| (id, &entry.pane)),
+            )
+            .find(|(id, pane)| matches(**id, pane.invoked_with()))
+            .map(|(id, _)| *id)
             .map(|pane| {
                 self.pane_tabs_of(pane)
                     .map(|id| self.pane_tabs[&id].info.pane_id)

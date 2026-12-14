@@ -1475,7 +1475,14 @@ pub(super) fn dispatch(
         ScreenInstruction::GiveUpSlot(slot) => {
             screen.give_up_slot(slot, &mut state.pending)?;
         },
+        ScreenInstruction::PluginSearchDirectories(directories) => {
+            screen.core.plugin_search_directories = directories;
+        },
+        ScreenInstruction::ManifestIdentity(pid, path) => {
+            screen.core.manifest_identities.insert(pid, path);
+        },
         ScreenInstruction::UpdatePluginLocation(pid, location) => {
+            screen.core.manifest_identities.remove(&pid);
             screen.update_plugin_location(pid, location);
             screen.log_and_report_session_state()?;
         },

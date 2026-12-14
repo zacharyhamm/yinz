@@ -260,6 +260,8 @@ impl ScreenInstruction {
             | I::PluginFailed(..)
             | I::PluginRecovered(..)
             | I::PluginUnloaded(..)
+            | I::PluginSearchDirectories(..)
+            | I::ManifestIdentity(..)
             | I::UpdatePluginLocation(..)
             | I::UpdatePluginLoadingStage(..)
             | I::StartPluginLoadingIndication(..)

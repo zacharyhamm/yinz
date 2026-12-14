@@ -34,28 +34,42 @@ pub(super) struct PendingOverlayTabs {
     launches: Vec<(usize, ClientId, Option<NotificationEnd>)>,
 }
 
-/// Screen records retain the original launch location. Also look up the other
-/// spelling of a selected local manifest without changing the load or reload path.
-fn alternate_manifest_location(request: &RunPluginOrAlias) -> Option<RunPluginOrAlias> {
+/// Match the host's published manifest identity. Keep the original request for
+/// a miss so that reload can repeat selection from the declaration.
+fn focus_location(request: &RunPluginOrAlias, directories: &[PathBuf]) -> Option<RunPluginOrAlias> {
     use yinz_config::plugins::{FileSelection, PluginConfig};
 
     let RunPluginOrAlias::RunPlugin(run) = request else {
         return None;
     };
-    let RunPluginLocation::File(path) = &run.location else {
+    if !matches!(run.location, RunPluginLocation::File(_)) {
         return None;
-    };
-    let FileSelection::Manifest(selection) = PluginConfig::select_file(run, []).ok()? else {
+    }
+    let FileSelection::Manifest(selection) =
+        PluginConfig::select_file(run, directories.iter().map(PathBuf::as_path)).ok()?
+    else {
         return None;
-    };
-    let alternate = if *path == selection.root {
-        selection.identity()
-    } else {
-        selection.root
     };
     let mut lookup = run.clone();
-    lookup.location = RunPluginLocation::File(alternate);
+    lookup.location = RunPluginLocation::File(selection.identity());
     Some(RunPluginOrAlias::RunPlugin(lookup))
+}
+
+pub(super) fn matches_focus(
+    identities: &HashMap<PluginId, PathBuf>,
+    request: &RunPluginOrAlias,
+    id: PaneId,
+    running: &Option<Run>,
+) -> bool {
+    if let PaneId::Plugin(id) = id
+        && let Some(identity) = identities.get(&id)
+        && let RunPluginOrAlias::RunPlugin(request) = request
+        && let Some(Run::Plugin(RunPluginOrAlias::RunPlugin(running))) = running
+    {
+        return matches!(&request.location, RunPluginLocation::File(path) if path == identity)
+            && request.configuration == running.configuration;
+    }
+    request.is_equivalent_to_run(running)
 }
 
 impl Screen {
@@ -256,37 +270,31 @@ impl Screen {
                 {
                     return Ok(());
                 }
-                let alternate = alternate_manifest_location(&run_plugin);
-                let lookups = std::iter::once(&run_plugin).chain(alternate.as_ref());
-                for lookup in lookups.clone() {
-                    match self.focus_plugin_pane(
-                        lookup,
-                        should_float,
-                        move_to_focused_tab,
-                        should_open_in_place,
-                        client_id,
-                        &mut completion_tx,
-                    ) {
-                        Ok(false) => continue,
-                        Ok(true) => {
-                            self.render()?;
-                            return self.log_and_report_session_state();
-                        },
-                        Err(error) => {
-                            if let Some(completion) = completion_tx.as_mut() {
-                                completion.set_exit_status(1);
-                                completion.set_error_message(format!("{error:#}"));
-                            }
-                            Err::<(), _>(error).non_fatal();
-                            return Ok(());
-                        },
-                    }
+                let manifest = focus_location(&run_plugin, &self.core.plugin_search_directories);
+                let lookup = manifest.as_ref().unwrap_or(&run_plugin);
+                match self.focus_plugin_pane(
+                    lookup,
+                    should_float,
+                    move_to_focused_tab,
+                    should_open_in_place,
+                    client_id,
+                    &mut completion_tx,
+                ) {
+                    Ok(false) => {},
+                    Ok(true) => {
+                        self.render()?;
+                        return self.log_and_report_session_state();
+                    },
+                    Err(error) => {
+                        if let Some(completion) = completion_tx.as_mut() {
+                            completion.set_exit_status(1);
+                            completion.set_error_message(format!("{error:#}"));
+                        }
+                        Err::<(), _>(error).non_fatal();
+                        return Ok(());
+                    },
                 }
-                if let Some(plugin_id) = lookups
-                    .clone()
-                    .filter_map(|lookup| self.running_headless(lookup))
-                    .min()
-                {
+                if let Some(plugin_id) = self.running_headless(lookup) {
                     // The instance runs without a pane: there is nothing to focus, and loading
                     // another would run it twice. It hears it was asked for again instead.
                     if let Some(completion) = completion_tx.as_mut() {
@@ -310,10 +318,8 @@ impl Screen {
                 } else {
                     // A headless instance that failed or crashed runs no more: this launch
                     // replaces it rather than leaving it behind.
-                    for lookup in lookups {
-                        for plugin_id in self.failed_headless(lookup) {
-                            self.unload_paneless_plugin(plugin_id);
-                        }
+                    for plugin_id in self.failed_headless(lookup) {
+                        self.unload_paneless_plugin(plugin_id);
                     }
                     self.fill_plugin_cwd(
                         should_float,
@@ -977,22 +983,35 @@ impl Screen {
     /// The running headless instance of `run_plugin`, matched the way `Tab::find_plugin`
     /// matches a pane's plugin. The lowest id wins, so the answer does not depend on hash order.
     fn running_headless(&self, run_plugin: &RunPluginOrAlias) -> Option<PluginId> {
-        instances_of(&self.core.paneless_plugins, run_plugin)
-            .filter(|plugin_id| !self.core.failed_paneless_plugins.contains(plugin_id))
-            .min()
+        instances_of(
+            &self.core.manifest_identities,
+            &self.core.paneless_plugins,
+            run_plugin,
+        )
+        .filter(|plugin_id| !self.core.failed_paneless_plugins.contains(plugin_id))
+        .min()
     }
 
     /// The headless instances of `run_plugin` that failed or crashed.
     fn failed_headless(&self, run_plugin: &RunPluginOrAlias) -> Vec<PluginId> {
-        instances_of(&self.core.paneless_plugins, run_plugin)
-            .filter(|plugin_id| self.core.failed_paneless_plugins.contains(plugin_id))
-            .collect()
+        instances_of(
+            &self.core.manifest_identities,
+            &self.core.paneless_plugins,
+            run_plugin,
+        )
+        .filter(|plugin_id| self.core.failed_paneless_plugins.contains(plugin_id))
+        .collect()
     }
 
     /// An instance of `run_plugin` still resolving its repository, matched as
     /// `running_headless` matches.
     fn resolving_plugin(&self, run_plugin: &RunPluginOrAlias) -> Option<PluginId> {
-        instances_of(&self.core.resolving_plugins, run_plugin).min()
+        instances_of(
+            &self.core.manifest_identities,
+            &self.core.resolving_plugins,
+            run_plugin,
+        )
+        .min()
     }
 
     /// A launch-or-focus found `plugin_id` running headless, with nothing to focus: it hears so
@@ -1168,6 +1187,7 @@ impl Screen {
         self.core.paneless_plugins.remove(&plugin_id);
         self.core.failed_paneless_plugins.remove(&plugin_id);
         self.core.resolving_plugins.remove(&plugin_id);
+        self.core.manifest_identities.remove(&plugin_id);
         self.core.unloaded_plugins.insert(plugin_id);
         self.core
             .background_plugin_subscriptions
@@ -1251,12 +1271,20 @@ pub(super) const RELAUNCH_PIPE: &str = "launch_or_focus";
 /// The plugins of `plugins` loaded from what `run_plugin` names, matched the way
 /// `Tab::find_plugin` matches a pane's plugin.
 fn instances_of<'a>(
+    identities: &'a HashMap<PluginId, PathBuf>,
     plugins: &'a HashMap<PluginId, RunPluginOrAlias>,
     run_plugin: &'a RunPluginOrAlias,
 ) -> impl Iterator<Item = PluginId> + 'a {
     plugins
         .iter()
-        .filter(|(_, run)| run_plugin.is_equivalent_to_run(&Some(Run::Plugin((*run).clone()))))
+        .filter(|(id, run)| {
+            matches_focus(
+                identities,
+                run_plugin,
+                PaneId::Plugin(**id),
+                &Some(Run::Plugin((*run).clone())),
+            )
+        })
         .map(|(plugin_id, _)| *plugin_id)
 }
 

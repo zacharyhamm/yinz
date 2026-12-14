@@ -866,16 +866,14 @@ impl PluginMap {
         if !matches!(metadata.config.location, RunPluginLocation::File(_)) {
             return None;
         }
-        // A relative declaration may load from user_plugin_dir while its declared path is
-        // absent. Keep that identity so the next relative launch still finds this pane.
+        if metadata.config.manifest.is_some() {
+            // Manifest identities are published separately from the declaration.
+            return None;
+        }
+        // Keep Steel's declared identity even when it loads through a fallback.
         let path = &metadata.config.path;
         let location =
             RunPluginLocation::File(path.canonicalize().unwrap_or_else(|_| path.clone()));
-        if metadata.config.manifest.is_some() {
-            // Only the screen needs the declared path. The instance and its metadata
-            // already carry the physical plugin.kdl selected during preparation.
-            return Some(location);
-        }
         metadata.config.location = location.clone();
         for ((id, _), host) in &mut self.instance_hosts {
             if *id == plugin_id {

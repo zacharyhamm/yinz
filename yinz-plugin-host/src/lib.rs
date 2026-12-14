@@ -190,6 +190,7 @@ pub fn plugin_thread_main(
     assign_worker(&mut plugin_bridge, worker_generation);
     plugin_bridge.registry = Arc::new(runner_registry::RunnerRegistry(runners, server_environment));
     plugin_bridge.set_log_selection(&plugin_aliases, user_plugin_dir, site_plugin_dir);
+    plugin_bridge.publish_plugin_search_directories()?;
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.
     plugin_bridge.reserve_client(initiating_client_id);
@@ -1743,6 +1744,9 @@ pub fn plugin_thread_main(
                         layout_dir,
                         user_plugin_dir,
                     )
+                    .non_fatal();
+                plugin_bridge
+                    .publish_plugin_search_directories()
                     .non_fatal();
                 if notification_binding_changed
                     && (hooks.get(HookPoint::Notification).is_some()

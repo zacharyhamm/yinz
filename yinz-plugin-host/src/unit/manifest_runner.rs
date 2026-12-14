@@ -333,6 +333,55 @@ fn manifest_runner_background_symlink_keeps_instance() {
 }
 
 #[test]
+fn manifest_runner_focus_publishes_site_then_user_on_reload() {
+    let (_dir, root) = fixture("pane", "pane");
+    let site = root.join("site");
+    let user = root.join("user");
+    let install = |base: &Path| {
+        let tools = base.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::copy(root.join("peer"), tools.join("peer")).unwrap();
+        write(&tools, "pane", "pane");
+        tools.join("plugin.kdl")
+    };
+    let mut test = TestBridge::new();
+    test.bridge.user_plugin_dir = Some(user.clone());
+    test.bridge.site_plugin_dir = Some(site.clone());
+    let screen = test.receiver::<ScreenInstruction>();
+    test.bridge.publish_plugin_search_directories().unwrap();
+    assert!(screen.try_iter().any(|(i, _)| matches!(i,
+        ScreenInstruction::PluginSearchDirectories(dirs) if dirs == [user.clone(), site.clone()]
+    )));
+    let declared = root.join("cwd/tools");
+    let site_file = install(&site);
+    let id = start(
+        &mut test,
+        RunPlugin {
+            relative_path: Some("tools".into()),
+            ..run(&declared)
+        },
+    );
+    let published = || {
+        screen
+            .try_iter()
+            .filter_map(|(i, _)| match i {
+                ScreenInstruction::ManifestIdentity(pid, path) if pid == id => Some(path),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(published(), [site_file]);
+
+    let user_file = install(&user);
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert_eq!(published(), [user_file]);
+    let config = test.bridge.plugin_config_of_plugin_id(id).unwrap();
+    assert_eq!(config.path, declared);
+    assert_eq!(config.relative_path, Some("tools".into()));
+}
+
+#[test]
 fn manifest_runner_directory_identity_on_reload_and_attachment() {
     let (_dir, root) = fixture("pane", "pane");
     let mut test = TestBridge::new();

@@ -2012,6 +2012,16 @@ impl PluginBridge {
         }
     }
 
+    pub(crate) fn publish_plugin_search_directories(&self) -> Result<()> {
+        let directories = [self.user_plugin_dir.clone(), self.site_plugin_dir.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.senders
+            .send_to_screen(ScreenInstruction::PluginSearchDirectories(directories))
+            .context("publish plugin search directories for launch or focus")
+    }
+
     /// Reconfigure `client_id`'s plugins, or with [`ClientId::NONE`] the session's. The keybinds
     /// and base mode also become the session-wide ones, as the screen's `default_mode_info` does:
     /// a plugin whose owner has none of its own runs with those, so its instances are

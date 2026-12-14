@@ -1574,6 +1574,22 @@ permissions "ReadApplicationState"
     session.wait_until("manifest key update", |s| {
         s.contains("size ORIGINAL edited;")
     });
+    let focus_layout = || {
+        let (status, output) = session.run_cli_action_reporting(CliAction::LaunchOrFocusPlugin {
+            floating: false,
+            in_place: false,
+            close_replaced_pane: false,
+            move_to_focused_tab: false,
+            url: format!("{url}/plugin.kdl"),
+            configuration: None,
+            configuration_json: None,
+            skip_plugin_cache: false,
+            tab_id: None,
+        });
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output.trim(), format!("plugin_{id}"));
+    };
+    focus_layout();
     let cli = |operation: &str, session: &yinz_integration_tests::TestSession| {
         let mut child = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
             .args([
@@ -1616,6 +1632,7 @@ permissions "ReadApplicationState"
         wait_for_plugin_state(&session, &root, PluginState::Running).id,
         id
     );
+    focus_layout();
     assert_eq!(cli("stop", &session), PluginState::Stopped);
     session.wait_until("manifest stopped", |s| {
         s.contains("Companion ready") && !s.contains("REPLACEMENT") && !s.contains("ORIGINAL")
@@ -1630,17 +1647,32 @@ permissions "ReadApplicationState"
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn manifest_launch_or_focus_reuses_both_spellings() {
+    check_manifest_focus(false);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_launch_or_focus_reuses_fallback_both_spellings() {
+    check_manifest_focus(true);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_manifest_focus(fallback: bool) {
     use yinz_types::cli::{PluginOperation, PluginState};
 
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = dir.path().canonicalize().unwrap();
     let mut session = TestRunner::new(TERMINAL_SIZE)
-        .with_config("load_plugins clear-defaults=true {}")
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{}}\nuser_plugin_dir \"{}\"",
+            plugins.display()
+        ))
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
         .start();
     session.expect_pty_spawn().output(b"READY\r\n");
     session.wait_until("terminal ready", |s| s.contains("READY"));
-    let dir = tempfile::tempdir().unwrap();
     for (label, file_first) in [("DIR", false), ("FILE", true)] {
-        let root = dir.path().canonicalize().unwrap().join(label);
+        let root = plugins.join(label);
         fs::create_dir(&root).unwrap();
         fs::copy(
             std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
@@ -1658,7 +1690,12 @@ permissions "ReadApplicationState"
             ),
         )
         .unwrap();
-        let directory = format!("file:{}", root.display());
+        let directory = if fallback {
+            assert!(!std::env::current_dir().unwrap().join(label).exists());
+            format!("file:{label}")
+        } else {
+            format!("file:{}", root.display())
+        };
         let file = format!("{directory}/plugin.kdl");
         let (first, second) = if file_first {
             (&file, &directory)

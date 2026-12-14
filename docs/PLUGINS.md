@@ -57,11 +57,18 @@ the user plugin directory and finally the site plugin directory. Setting
 `user_plugin_dir` explicitly disables site lookup. An existing invalid candidate
 stops the search. Absolute paths have no fallback.
 
-On Linux and macOS, `file:tools` naming a directory containing `plugin.kdl`
-and `file:tools/plugin.kdl` select the same plugin. They share ownership, cache
-and permission grants. With the same configuration, `LaunchOrFocusPlugin`
-reuses the instance with either spelling. Parent directories may be symlinks. The final manifest
-must be a regular file with that exact name and cannot be a symlink.
+On Linux and macOS, when `file:tools` and `file:tools/plugin.kdl` select the
+same `plugin.kdl`, they share ownership, cache and permission grants. With the
+same configuration, `LaunchOrFocusPlugin` accepts either spelling in either
+order. It focuses the existing pane with its edits intact or reuses the running
+headless instance. This also works from an unrelated working directory when
+only the user or site plugin directory contains `tools`. A different
+configuration can start a separate instance. If the search order now selects
+a different manifest, the running instance keeps its original identity until
+a successful reload selects the new file.
+
+Parent directories may be symlinks. The final manifest must be a regular
+file named exactly `plugin.kdl` and cannot be a symlink.
 [Git plugins](GIT_PLUGINS.md) require an explicit manifest entrypoint.
 
 The host accepts `exec` or a configured runner name. Names are case-sensitive.
