@@ -181,6 +181,9 @@ pub struct ManifestPathDiagnostic {
 
 impl fmt::Display for ManifestPathDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(errno) = self.errno {
+            write!(f, "{}: ", io::Error::from_raw_os_error(errno))?;
+        }
         write!(
             f,
             "{:?} {:?} {:?} at {} {:?} {:?} {:?} ({:?}), expected {:?}, observed {:?}, native {:?}, errno {:?}, auxiliary statx errno {:?}",

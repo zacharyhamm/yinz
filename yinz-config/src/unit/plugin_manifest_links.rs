@@ -1212,6 +1212,27 @@ fn strict() -> bool {
     std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref() == Ok("1")
 }
 
+#[cfg(target_os = "linux")]
+pub(in super::super) fn probe_qualification(base: &File, operand: &CStr) -> Result<(), i32> {
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = 2;
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            base.as_raw_fd(),
+            operand.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    } as RawFd;
+    if raw < 0 {
+        return Err(errno());
+    }
+    drop(unsafe { OwnedFd::from_raw_fd(raw) });
+    Ok(())
+}
+
 fn capable(force: bool) -> bool {
     let (dir, base) = fixture();
     File::create(dir.path().join("dest")).unwrap();
@@ -1227,20 +1248,7 @@ fn capable(force: bool) -> bool {
     }
     #[cfg(target_os = "linux")]
     if ok {
-        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
-        how.resolve = 2;
-        let raw = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                base.as_raw_fd(),
-                operand.as_ptr(),
-                &how,
-                size_of_val(&how),
-            )
-        } as RawFd;
-        if raw < 0 {
-            let e = errno();
+        if let Err(e) = probe_qualification(&base, operand) {
             let d = Declaration::entrypoint(Path::new(LABEL), "./ordinary");
             let result = validate_manifest_path(d, base.as_fd(), base.as_fd()).unwrap();
             let Verdict::Insufficient(site) = result.outcome else {
@@ -1258,8 +1266,6 @@ fn capable(force: bool) -> bool {
             ));
             eprintln!("measured qualification unavailable errno {e}");
             ok = false;
-        } else {
-            drop(unsafe { OwnedFd::from_raw_fd(raw) });
         }
     }
     assert!(ok || !(strict() || force));

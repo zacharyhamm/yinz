@@ -182,12 +182,25 @@ fn all_declarations_precede_completion() {
     refused(&path, None, "Nonregular");
 }
 
+fn build_source(program: &str) -> String {
+    format!("runner \"exec\"\ncommand \"{program}\" \"\" \"a b\"\nbuild \"make\"")
+}
+
+fn check_refusal(path: &Path, pin: Option<&Path>, program: &str, rule: &str) {
+    fs::write(path, build_source(program)).unwrap();
+    let err = refused(path, pin, rule).to_string();
+    assert!(
+        err.contains(program) && err.contains("command") && !err.contains("a b"),
+        "{err}"
+    );
+}
+
 #[test]
-fn missing_launch_and_native_links() {
+fn missing_launch_and_non_link_paths() {
     let t = tempdir().unwrap();
     let root = t.path();
     let tools = root.join("tools");
-    fs::create_dir_all(tools.join("nested/subdir")).unwrap();
+    fs::create_dir_all(tools.join("nested")).unwrap();
     let path = tools.join("plugin.kdl");
     let pin = Some(root);
     for launch in [
@@ -202,6 +215,25 @@ fn missing_launch_and_native_links() {
     }
     fs::write(root.join("shared"), "").unwrap();
     fs::write(tools.join("target"), "").unwrap();
+    let shared = build_source("../shared");
+    fs::write(&path, &shared).unwrap();
+    success(&path, pin, &shared);
+    refused(&path, None, "Outside");
+    check_refusal(&path, pin, "./nested", "Nonregular");
+    check_refusal(&path, pin, "missing/../output", "unresolved parent");
+    check_refusal(&path, pin, "target/output", "OriginalError");
+}
+
+#[test]
+fn native_links() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let tools = root.join("tools");
+    fs::create_dir_all(tools.join("nested/subdir")).unwrap();
+    let path = tools.join("plugin.kdl");
+    let pin = Some(root);
+    fs::write(root.join("shared"), "").unwrap();
+    fs::write(tools.join("target"), "").unwrap();
     symlink("nested/subdir", tools.join("link")).unwrap();
     symlink("missing", tools.join("dangling")).unwrap();
     symlink("../shared", tools.join("ordinary")).unwrap();
@@ -209,35 +241,49 @@ fn missing_launch_and_native_links() {
     fs::write(outside.path().join("external"), "").unwrap();
     symlink(outside.path(), tools.join("out")).unwrap();
     symlink(root.join("shared"), outside.path().join("back")).unwrap();
-    let source = |program: &str| {
-        format!("runner \"exec\"\ncommand \"{program}\" \"\" \"a b\"\nbuild \"make\"")
-    };
-    for program in [
-        "../shared",
-        "./ordinary",
-        "out/back",
-        "link/../target/output",
-    ] {
-        let text = source(program);
+    #[cfg(target_os = "linux")]
+    if let Err(errno) =
+        path_tests::links::probe_qualification(&File::open(&tools).unwrap(), c"./ordinary")
+    {
+        fs::write(&path, build_source("./ordinary")).unwrap();
+        let message = refused(&path, pin, "Insufficient").to_string();
+        for part in [
+            "command ./ordinary",
+            "QualificationOpen",
+            &format!("errno Some({errno})"),
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert_ne!(
+            std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+            Ok("1"),
+            "ordinary link qualification required: {message}"
+        );
+        return;
+    }
+    for program in ["./ordinary", "out/back", "link/../target/output"] {
+        let text = build_source(program);
         fs::write(&path, &text).unwrap();
         success(&path, pin, &text);
-        if program == "../shared" {
-            refused(&path, None, "Outside");
-        }
     }
-    for (program, rule) in [
-        ("./dangling", "Dangling"),
-        ("./nested", "Nonregular"),
-        ("missing/../output", "unresolved parent"),
-        ("out/external", "Outside"),
-        ("target/output", "OriginalError"),
+    check_refusal(&path, pin, "./dangling", "Dangling");
+    check_refusal(&path, pin, "out/external", "Outside");
+}
+
+#[test]
+fn native_declaration_error_includes_platform_reason() {
+    let t = tempdir().unwrap();
+    let path = t.path().join("plugin.kdl");
+    fs::write(&path, "runner \"exec\"\ncommand \"./plugin.kdl/app\"").unwrap();
+    let message = refused(&path, None, "existing regular file").to_string();
+    let reason = std::io::Error::from_raw_os_error(libc::ENOTDIR);
+    for part in [
+        "command ./plugin.kdl/app",
+        "OriginalError",
+        &format!("errno Some({})", libc::ENOTDIR),
+        &reason.to_string(),
     ] {
-        fs::write(&path, source(program)).unwrap();
-        let err = refused(&path, pin, rule).to_string();
-        assert!(
-            err.contains(program) && err.contains("command") && !err.contains("a b"),
-            "{err}"
-        );
+        assert!(message.contains(part), "{message}");
     }
 }
 
