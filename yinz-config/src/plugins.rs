@@ -319,9 +319,15 @@ impl PluginConfig {
                     continue;
                 },
                 Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("failed to read the plugin at '{}'", path.display())
-                    })
+                    let message = format!("failed to read the plugin at '{}'", path.display());
+                    // A stale alias can have a former directory replaced by a file.
+                    // Preserve the native error for check and other selection callers.
+                    if kind != PluginEntry::Manifest
+                        && e.kind() == std::io::ErrorKind::NotADirectory
+                    {
+                        return Err(e).context(NonManifestFile(message));
+                    }
+                    return Err(e).context(message);
                 },
             };
             // Never canonicalize or follow the final manifest name, even for a dangling link.

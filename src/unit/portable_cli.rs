@@ -1692,25 +1692,6 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
             "unsupported",
         );
     }
-    // The stale alias still wins for check, but cannot redirect managed operations.
-    manifests::exercise_scheme_destination(root, "wasm", &managed.join("wasm.scm"));
-    std::fs::create_dir(managed.join("wasm")).unwrap();
-    std::fs::write(managed.join("wasm/plugin.kdl"), "invalid").unwrap();
-    failure(
-        command(root)
-            .args([
-                "--config",
-                "config.kdl",
-                "plugins",
-                "write",
-                "wasm",
-                "--file",
-                "missing",
-            ])
-            .output()
-            .unwrap(),
-        "unknown manifest field",
-    );
     success(
         command(root)
             .args([
@@ -2277,7 +2258,7 @@ mod manifests {
         cmd
     }
 
-    pub(super) fn exercise_scheme_destination(root: &Path, name: &str, path: &Path) {
+    fn exercise_scheme_destination(root: &Path, name: &str, path: &Path) {
         let run = |args: &[&str]| cli(root, args).output().unwrap();
         fs::write(root.join("source.scm"), "(define value 1)\n").unwrap();
         let replacing = path.exists();
@@ -2385,6 +2366,50 @@ plugins {{
             &["check", "file:./plugin.kdl"],
         ] {
             failure(run(args), "without following symlinks");
+        }
+    }
+
+    #[test]
+    fn manifest_cli_stale_alias_keeps_managed_scheme_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let managed = root.join("managed");
+        fs::create_dir(&managed).unwrap();
+        fs::write(root.join("old"), "former directory").unwrap();
+        fs::write(
+            root.join("config.kdl"),
+            format!(
+                r#"user_plugin_dir "{}"
+plugins {{
+  wasm location="file:missing.wasm"
+  stale location="file:{}/old/demo.scm"
+  broken location="file:{}/old/plugin.kdl"
+}}
+"#,
+                managed.display(),
+                root.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let run = |args: &[&str]| cli(&root, args).output().unwrap();
+        let reason = std::io::Error::from_raw_os_error(nix::libc::ENOTDIR).to_string();
+        for name in ["wasm", "stale", "broken"] {
+            fs::write(managed.join(format!("{name}.scm")), "(define valid 1)").unwrap();
+        }
+        failure(run(&["check", "wasm"]), "unsupported");
+        failure(run(&["check", "stale"]), &reason);
+        failure(run(&["write", "broken", "--file", "missing"]), &reason);
+        for name in ["wasm", "stale"] {
+            let path = managed.join(format!("{name}.scm"));
+            exercise_scheme_destination(&root, name, &path);
+            let destination = managed.join(name);
+            fs::create_dir(&destination).unwrap();
+            fs::write(destination.join("plugin.kdl"), "invalid").unwrap();
+            failure(
+                run(&["write", name, "--file", "missing"]),
+                "unknown manifest field",
+            );
         }
     }
 
