@@ -292,8 +292,8 @@ The explicit `action start-or-reload-plugin` command retains its pane behavior f
 Targets accept managed names, configured aliases, paths, URLs, and IDs such as `plugin_10`.
 An identity consists of the normalized location and its configuration. File URLs, relative paths, percent encoding, and symlinks resolve to the same location.
 
-Without `--configuration-json`, selection uses a unique existing identity first, then a unique `load_plugins` declaration, then alias defaults or empty configuration.
-The CLI includes declarations freshly read from disk. A new declaration can supply `shared true` before reconfiguration.
+For `plugins start` without `--configuration-json`, selection uses a unique existing identity first, then a unique `load_plugins` declaration, then alias defaults or empty configuration.
+For launch selection the CLI includes declarations freshly read from disk. A new declaration can supply `shared true` before reconfiguration.
 If more than one configuration matches, the command fails and lists the candidates. Select an exact configuration with:
 
 ```sh
@@ -318,6 +318,33 @@ A failed identity remains available for inspection and reload, including after i
 
 `plugins log TARGET` reports runtime status and labels existing log lines as historical output.
 It distinguishes `not loaded` from a loaded plugin with no log lines. Without an available session, runtime status is unknown.
+
+For a plugin directory named `tools` with alias `my-tools` configured as
+`location="file:tools"`, these look up the same historical manifest marker.
+
+```sh
+yinz plugins log ./tools
+yinz plugins log ./tools/plugin.kdl
+yinz plugins log file:tools
+yinz plugins log my-tools --configuration-json '{"shared":"true"}'
+yinz plugins log plugin_10
+```
+
+Use the configuration that matches your instance if the name is ambiguous.
+A session returns the selected instance's recorded location. Use its ID
+after an alias or symlink moves. An ID without session metadata returns no
+lines. The configuration selects an instance. Historical lines for its
+location can span multiple runs and configurations.
+
+Without a matching instance, the CLI uses the configuration it can find
+now. The host log call uses the current session configuration. Relative
+paths start at the CLI working directory or the calling plugin's working
+directory. For relative manifests, lookup tries the declaration, then the
+user plugin directory, then the selected site plugin directory, if any.
+An explicit `user_plugin_dir` disables site fallback. Offline lookup cannot
+recover an earlier site selection and can fail if the manifest disappeared.
+An explicit Scheme path such as `./keys.scm` keeps its own history after
+deletion even if another plugin directory contains `keys.scm`.
 
 Steel startup and call failures and worker disposal can leave historical
 `[stderr]` lines under the owning source. Each line includes the Steel path,

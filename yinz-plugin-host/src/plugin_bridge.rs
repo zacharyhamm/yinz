@@ -206,6 +206,7 @@ pub struct PluginBridge {
     /// is answered with what the user just wrote rather than with what was on disk at
     /// server start.
     pub plugin_aliases: Arc<Mutex<PluginAliases>>,
+    pub(crate) log_roots: Arc<Mutex<crate::LogRoots>>,
     #[cfg(test)]
     after_reconfigure_snapshot: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -234,6 +235,19 @@ pub(crate) fn executor_threads() -> usize {
 }
 
 impl PluginBridge {
+    // Session-wide, including queued loaders and workers skipped by client reconfiguration.
+    pub(crate) fn set_log_selection(
+        &mut self,
+        aliases: &PluginAliases,
+        user: Option<PathBuf>,
+        site: Option<PathBuf>,
+    ) {
+        self.site_plugin_dir = site.clone();
+        let mut current = self.plugin_aliases.lock().unwrap();
+        *current = aliases.clone();
+        *self.log_roots.lock().unwrap() = crate::LogRoots { user, site };
+    }
+
     pub(super) fn update_pending_loads(&self) -> HashSet<PluginId> {
         self.loading_plugins
             .iter()
@@ -385,6 +399,7 @@ impl PluginBridge {
             pane_render_report_wanted: false,
             last_host_terminal_theme_mode: None,
             last_session_save_time: Arc::new(Mutex::new(None)),
+            log_roots: Default::default(),
             plugin_aliases: Arc::new(Mutex::new(plugin_aliases)),
             #[cfg(test)]
             after_reconfigure_snapshot: None,

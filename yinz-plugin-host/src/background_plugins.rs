@@ -479,13 +479,36 @@ impl PluginBridge {
             .strip_prefix("plugin_")
             .and_then(|id| id.parse::<u32>().ok())
             .map(PluginId::new);
-        let fallback = request
-            .fallback
-            .inspect(|run| self.remember_plugin_location(run));
+        let fallback = request.fallback;
+        // Only the session knows the search roots. Probe plain relative paths
+        // for manifests without adding a Scheme fallback or pinning the probe.
+        let manifest = fallback
+            .as_ref()
+            .filter(|run| {
+                request.operation == PluginOperation::Inspect
+                    && by_id.is_none()
+                    && (target.starts_with("./") || target.starts_with("../"))
+                    && matches!(run.location, RunPluginLocation::File(_))
+                    && run.declared_path.is_none()
+                    && run.relative_path.is_none()
+            })
+            .and_then(|run| {
+                let mut probe = run.clone();
+                probe.relative_path = Some(target.into());
+                self.select_plugin(&probe).ok()?.local_manifest_key()
+            });
+        if manifest.is_none()
+            && let Some(run) = &fallback
+        {
+            self.remember_plugin_location(run);
+        }
         let matches: Vec<_> = existing
             .iter()
             .filter(|(id, run)| {
                 let location_matches = by_id.map(|wanted| **id == wanted).unwrap_or_else(|| {
+                    if let Some(key) = manifest.as_deref() {
+                        return self.matches_manifest(**id, Some(key)) == Some(true);
+                    }
                     fallback
                         .as_ref()
                         .is_some_and(|fallback| self.matches_location(**id, run, fallback))

@@ -75,3 +75,245 @@ fn symlink_file_url_preserves_declaration_for_identity_refresh() {
     assert_eq!(refreshed.declared_path, Some(link));
     assert_eq!(refreshed.location, RunPluginLocation::File(second));
 }
+
+fn wire_inspect(name: &str, config: &super::Config) -> yinz_types::cli::PluginRequest {
+    use prost::Message;
+    use yinz_ipc::{
+        client_server_contract::client_server_contract::ClientToServerMsg as Wire,
+        ipc::ClientToServerMsg,
+    };
+    let caller = Some(super::TerminalId::new(7));
+    let request = plugin_lifecycle_request(
+        PluginOperation::Inspect,
+        Some(name),
+        Some(r#"{"variant":"one"}"#),
+        Some(config),
+        None,
+        caller,
+    )
+    .unwrap();
+    let proto: Wire = ClientToServerMsg::PluginRequest {
+        request_id: "query".into(),
+        request,
+    }
+    .try_into()
+    .unwrap();
+    let message: ClientToServerMsg = Wire::decode(proto.encode_to_vec().as_slice())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let ClientToServerMsg::PluginRequest { request, .. } = message else {
+        panic!("missing Inspect")
+    };
+    assert_eq!(request.operation, PluginOperation::Inspect);
+    assert_eq!(request.target.as_deref(), Some(name));
+    assert_eq!(request.caller, caller);
+    assert_eq!(request.configuration.as_ref().unwrap()["variant"], "one");
+    assert!(request.candidates.is_empty());
+    request
+}
+
+#[test]
+#[cfg(unix)]
+fn inspect_native_destination_and_retained_status_preserve_bytes() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    use yinz_server::plugin_authoring::LogIdentity;
+    use yinz_types::{
+        cli::{PluginResponse, PluginState, PluginStatus},
+        input::layout::RunPluginOrAlias,
+        internal_ids::PluginId,
+    };
+    let cwd = std::env::current_dir().unwrap();
+    let tmp = tempfile::tempdir_in(&cwd).unwrap();
+    let root = tmp.path();
+    let [first, second] =
+        [254, 255].map(|byte| root.join(std::ffi::OsString::from_vec(vec![b'%', b' ', byte])));
+    let log = root.join("log");
+    let markers = [&first, &second].map(|dir| {
+        fs::create_dir(dir).unwrap();
+        let file = dir.join("plugin.kdl");
+        fs::write(&file, "invalid").unwrap();
+        LogIdentity::manifest(&RunPluginLocation::File(file.clone()), &file).marker()
+    });
+    fs::write(&log, markers.join("\n")).unwrap();
+    let link = root.join("tools");
+    symlink(&first, &link).unwrap();
+    let relative = link.strip_prefix(&cwd).unwrap().to_str().unwrap();
+    let url = format!("file:{relative}");
+    let mut config = super::Config::default();
+    let run = yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap();
+    assert_eq!(run.location, RunPluginLocation::File(first.clone()));
+    config
+        .background_plugins
+        .insert(RunPluginOrAlias::RunPlugin(run.clone()));
+    for name in ["tools", "plugin_7"] {
+        config.plugins.aliases.insert(name.into(), run.clone());
+    }
+    for name in ["tools", &format!("./{relative}"), &url] {
+        let decoded = wire_inspect(name, &config).fallback.unwrap();
+        if !name.starts_with("./") {
+            assert_eq!(decoded.declared_path.as_ref(), Some(&link));
+            assert_eq!(decoded.relative_path, Some(relative.into()));
+        }
+        assert_eq!(
+            PluginConfig::select_in(&decoded, [])
+                .unwrap()
+                .local_manifest()
+                .unwrap()
+                .identity(),
+            first.join("plugin.kdl")
+        );
+    }
+    assert!(wire_inspect("plugin_7", &config).fallback.is_none());
+    let plain = wire_inspect("./keys.scm", &config).fallback.unwrap();
+    assert!(plain.relative_path.is_none() && plain.declared_path.is_none());
+    let start = plugin_lifecycle_request(
+        PluginOperation::Start,
+        Some("tools"),
+        None,
+        Some(&config),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(start.candidates.contains(&run));
+    let mut response = PluginResponse {
+        plugins: vec![PluginStatus {
+            id: PluginId::new(7),
+            location: url::Url::from_file_path(first.join("plugin.kdl"))
+                .unwrap()
+                .into(),
+            state: PluginState::Failed,
+            configuration: Default::default(),
+            background: true,
+            shared: false,
+            clients: vec![],
+            pending_permissions: vec![],
+            latest_error: None,
+            pane: None,
+        }],
+    };
+    fs::remove_file(&link).unwrap();
+    symlink(&second, &link).unwrap();
+    config.plugins.aliases.insert(
+        "tools".into(),
+        yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap(),
+    );
+    fs::rename(&first, root.join("old")).unwrap();
+    symlink(&second, &first).unwrap();
+    let output = |name, status: Option<&PluginResponse>| {
+        super::plugin_log_output(name, status, Some(&config), None, None, &log, 10).unwrap()
+    };
+    assert_eq!(
+        output("plugin_7", Some(&response)),
+        markers[0].clone() + "\n"
+    );
+    assert_eq!(output("tools", Some(&response)), markers[0].clone() + "\n");
+    assert_eq!(output("tools", None), markers[1].clone() + "\n");
+    assert_eq!(output("plugin_7", None), "");
+    response.plugins[0].location = "file:relative".into();
+    assert!(super::plugin_log_output(
+        "tools",
+        Some(&response),
+        Some(&config),
+        None,
+        None,
+        &log,
+        10
+    )
+    .is_err());
+    response.plugins.clear();
+    assert_eq!(output("plugin_7", Some(&response)), "");
+    assert_eq!(output("tools", Some(&response)), markers[1].clone() + "\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn inspect_keeps_distinct_scheme_keys_on_retarget() {
+    let cwd = std::env::current_dir().unwrap();
+    let tmp = tempfile::tempdir_in(&cwd).unwrap();
+    let link = tmp.path().join("link.scm");
+    let url = format!("file:{}", link.strip_prefix(&cwd).unwrap().display());
+    for name in ["a.scm", "b.scm"] {
+        let file = tmp.path().join(name);
+        fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let mut config = super::Config::default();
+        config.plugins.aliases.insert(
+            "alias".into(),
+            yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap(),
+        );
+        for target in ["alias", &url] {
+            let run = wire_inspect(target, &config).fallback.unwrap();
+            assert_eq!(run.location, RunPluginLocation::File(file.clone()));
+            assert_eq!(run.declared_path.as_ref(), Some(&link));
+        }
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn offline_log_uses_selected_site_and_bootstrap() {
+    use yinz_server::plugin_authoring::LogIdentity;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let site = root.join("site");
+    let search =
+        yinz_runtime::ConfigSearch::new(Some(home.clone()), root.join("platform"), site.clone());
+    let overlay = site.join("config.d");
+    fs::create_dir_all(&overlay).unwrap();
+    fs::write(
+        overlay.join("plugins.kdl"),
+        "plugins { example location=\"file:tools\"; }\n",
+    )
+    .unwrap();
+    let (mut config, choice) = super::Config::select_named_config(None, None, &search).unwrap();
+    assert_eq!(choice.site_dir(), Some(site.as_path()));
+    let log = root.join("log");
+    let custom = root.join("custom");
+    let cwd = std::env::current_dir().unwrap();
+    let original = cwd.join("keys.scm");
+    let location = RunPluginLocation::File(original.clone());
+    let deleted = LogIdentity::new(&location, &original, &cwd).marker();
+    let mut markers = vec![deleted.clone()];
+    for (index, base) in [site.join("plugins"), home.join("plugins"), custom.clone()]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 2 {
+            config.options.user_plugin_dir = Some(custom.clone());
+        }
+        let (user, site) = super::plugin_search_dirs(&search, Some(&config), Some(&choice), None);
+        let lookup = |name| {
+            super::plugin_log_output(
+                name,
+                None,
+                Some(&config),
+                user.as_deref(),
+                site.as_deref(),
+                &log,
+                10,
+            )
+        };
+        if index == 2 {
+            assert!(site.is_none());
+            assert!(lookup("example").is_err());
+        }
+        let file = base.join("tools/plugin.kdl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "invalid").unwrap();
+        let marker = LogIdentity::manifest(&RunPluginLocation::File(file.clone()), &file).marker();
+        markers.push(marker.clone());
+        let script = base.join("keys.scm");
+        fs::write(&script, "").unwrap();
+        markers.push(LogIdentity::new(&location, &script, &cwd).marker());
+        fs::write(&log, markers.join("\n")).unwrap();
+        assert_eq!(lookup("./keys.scm").unwrap(), deleted.clone() + "\n");
+        for target in ["./tools", "./tools/plugin.kdl", "file:tools", "example"] {
+            assert_eq!(lookup(target).unwrap(), marker.clone() + "\n");
+        }
+    }
+    let (_, fresh) = super::Config::select_named_config(None, None, &search).unwrap();
+    assert!(fresh.site_dir().is_none());
+}

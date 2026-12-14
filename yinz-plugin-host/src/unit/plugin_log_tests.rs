@@ -383,7 +383,7 @@ fn file_alias_fallback_logs_match_through_cli_and_host() {
     )).unwrap();
     let mut env = test_env();
     env.plugin_cwd = cwd.clone();
-    env.user_plugin_dir = Some(scripts);
+    env.log_roots.lock().unwrap().user = Some(scripts);
     *env.plugin_aliases.lock().unwrap() = aliases;
     for (alias, expected) in ["script", "local"].into_iter().zip(entries) {
         let api = plugin_log_lines(&env, alias, 100, &log_file).unwrap();
@@ -2642,4 +2642,116 @@ fn v1_reporter_phases_and_source_tags() {
     assert_eq!(host.logs(), ["update", "diagnostic"]);
     host.plugin.dispose_with_cleanup(false);
     assert!(host.logs().is_empty());
+}
+
+#[test]
+fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
+    use crate::plugin_authoring::LogIdentity;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let log_dir = cwd.join(format!("yinz-{}/yinz-log", nix::unistd::Uid::current()));
+    let log = log_dir.join("yinz.log");
+    let data = cwd.join("data");
+    let config = cwd.join("config.kdl");
+    let user = cwd.join("user");
+    let site = cwd.join("site");
+    let custom = cwd.join("custom");
+    let mut env = test_env();
+    env.plugin_cwd = cwd.clone();
+    for (name, url) in [("example", "file:tools"), ("script", "file:keys.scm")] {
+        env.plugin_aliases.lock().unwrap().aliases.insert(
+            name.into(),
+            yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(url, Some(cwd.clone()))
+                .unwrap(),
+        );
+    }
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::create_dir_all(data.join("plugins")).unwrap();
+    let mut markers = std::collections::HashMap::new();
+    for base in [&site, &user, &custom, &cwd] {
+        fs::create_dir_all(base.join("tools")).unwrap();
+        let file = base.join("tools/plugin.kdl");
+        fs::write(&file, "invalid").unwrap();
+        let location = RunPluginLocation::File(file.clone());
+        markers.insert(
+            file.clone(),
+            LogIdentity::manifest(&location, &file).marker(),
+        );
+        let script = base.join("keys.scm");
+        fs::write(&script, "").unwrap();
+        markers.insert(
+            script.clone(),
+            LogIdentity::new(&location, &script, &cwd).marker(),
+        );
+    }
+    fs::remove_file(cwd.join("keys.scm")).unwrap();
+    fs::rename(cwd.join("tools"), cwd.join("original")).unwrap();
+    fs::write(
+        &log,
+        markers.values().cloned().collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+    let missing = cwd.join("missing");
+    for (user_root, site_root, selected, linked) in [
+        (&missing, Some(&site), &site, false),
+        (&user, Some(&site), &user, false),
+        (&custom, None, &custom, false),
+        (&custom, None, &custom, true),
+    ] {
+        if linked {
+            std::os::unix::fs::symlink(user.join("tools"), cwd.join("tools")).unwrap();
+        }
+        *env.log_roots.lock().unwrap() = crate::LogRoots {
+            user: Some(user_root.clone()),
+            site: site_root.cloned(),
+        };
+        fs::write(&config,format!(
+            "user_plugin_dir {selected:?}\nplugins {{ example location=\"file:tools\"; script location=\"file:keys.scm\"; }}\n"
+        )).unwrap();
+        let manifest = if linked { &user } else { selected }.join("tools/plugin.kdl");
+        for (name, path) in [
+            ("./tools", manifest.clone()),
+            ("./tools/plugin.kdl", manifest.clone()),
+            ("example", manifest),
+            ("./keys.scm", cwd.join("keys.scm")),
+            ("script", selected.join("keys.scm")),
+        ] {
+            let api = plugin_log_lines(&env, name, 100, &log).unwrap();
+            assert_eq!(api, markers[&path].clone() + "\n", "{name} {selected:?}");
+            let output =
+                std::process::Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
+                    .current_dir(&cwd)
+                    .env("TMPDIR", &cwd)
+                    .env("YINZ_SOCKET_DIR", cwd.join("no-sessions"))
+                    .env_remove("YINZ_SESSION_NAME")
+                    .env_remove("YINZ_PANE_REF")
+                    .arg("--data-dir")
+                    .arg(&data)
+                    .arg("--config")
+                    .arg(&config)
+                    .args(["plugins", "log", name, "--json"])
+                    .output()
+                    .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["output"], api);
+            assert_eq!(result["historical"], true);
+            assert!(result["runtime"].as_str().unwrap().contains("unknown"));
+        }
+    }
+}
+
+impl crate::plugin_map::PluginEnv {
+    pub(crate) fn test_log_lines(
+        &self,
+        name: &str,
+        log: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        plugin_log_lines(self, name, 100, log)
+    }
 }

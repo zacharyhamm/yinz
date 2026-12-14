@@ -177,7 +177,7 @@ pub fn plugin_thread_main(
         session_env_vars,
         default_shell,
         layout_dir,
-        user_plugin_dir,
+        user_plugin_dir.clone(),
         available_layouts,
         available_layout_errors,
         default_mode,
@@ -187,7 +187,7 @@ pub fn plugin_thread_main(
     )?;
     assign_worker(&mut plugin_bridge, worker_generation);
     plugin_bridge.registry = Arc::new(runner_registry::RunnerRegistry(runners, server_environment));
-    plugin_bridge.site_plugin_dir = site_plugin_dir;
+    plugin_bridge.set_log_selection(&plugin_aliases, user_plugin_dir, site_plugin_dir);
     // The background plugins below and the first layout's plugins are loaded for the first
     // client before its `AddClient`, and must share its attachment token.
     plugin_bridge.reserve_client(initiating_client_id);
@@ -1727,8 +1727,11 @@ pub fn plugin_thread_main(
                     != new_hooks.get(HookPoint::Notification)
                     || plugin_aliases != new_aliases;
                 plugin_aliases = new_aliases;
-                *plugin_bridge.plugin_aliases.lock().unwrap() = plugin_aliases.clone();
-                plugin_bridge.site_plugin_dir = site_plugin_dir;
+                plugin_bridge.set_log_selection(
+                    &plugin_aliases,
+                    user_plugin_dir.clone(),
+                    site_plugin_dir,
+                );
                 plugin_bridge
                     .reconfigure(
                         client_id,
@@ -2849,3 +2852,9 @@ mod plugin_tests;
 mod test_env;
 
 mod session_destinations;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LogRoots {
+    user: Option<PathBuf>,
+    site: Option<PathBuf>,
+}

@@ -1049,6 +1049,7 @@ pub struct PluginEnv {
     /// The `plugins { }` alias table, shared with `PluginBridge` so it stays current across
     /// config reloads. Used by alias configuration queries and plugin loading.
     pub plugin_aliases: Arc<Mutex<PluginAliases>>,
+    pub(crate) log_roots: Arc<Mutex<crate::LogRoots>>,
     pub input_pipes_to_unblock: Arc<Mutex<HashSet<String>>>,
     pub input_pipes_to_block: Arc<Mutex<HashSet<String>>>,
     pub default_mode: InputMode,

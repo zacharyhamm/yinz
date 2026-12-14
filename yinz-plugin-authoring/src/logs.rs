@@ -1,8 +1,11 @@
 //! Source-aware log selection, shared by the CLI and plugin host.
 use std::path::{Path, PathBuf};
-use yinz_config::plugins::PluginConfig;
+use yinz_config::plugins::{FileSelection, PluginConfig};
 use yinz_runtime::errors::prelude::*;
-use yinz_types::input::{layout::RunPluginLocation, plugins::PluginAliases};
+use yinz_types::input::{
+    layout::{RunPlugin, RunPluginLocation},
+    plugins::{plugin_entry, PluginAliases, PluginEntry},
+};
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LogIdentity {
@@ -93,15 +96,20 @@ pub fn resolve_explicit_plugin_path(target: &str, cwd: &Path) -> Result<Option<P
 pub fn resolve_log_target(
     name: &str,
     dir: Option<&Path>,
+    site: Option<&Path>,
     aliases: &PluginAliases,
     cwd: &Path,
 ) -> Result<LogTarget> {
+    let roots = [dir, site].into_iter().flatten();
     if let Some(plugin) = aliases.aliases.get(name) {
         return Ok(match &plugin.location {
             RunPluginLocation::File(path) => {
-                let config = PluginConfig::from_run_plugin(plugin)
+                let config = PluginConfig::select_in(plugin, roots.clone())
                     .context("resolve file alias configuration")?;
-                let resolved = config.resolve_source(dir).map(|(path, _)| path);
+                if let Some(manifest) = config.local_manifest() {
+                    return Ok(LogTarget::File(manifest.identity()));
+                }
+                let resolved = config.resolve_source_in(roots).map(|(path, _)| path);
                 // Keep diagnostics accessible when the source can no longer be read.
                 LogTarget::File(source_path(resolved.as_deref().unwrap_or(path), cwd))
             },
@@ -109,8 +117,40 @@ pub fn resolve_log_target(
             RunPluginLocation::Yinz(tag) => LogTarget::Builtin(tag.to_string()),
         });
     }
-    if let Some(path) = resolve_explicit_plugin_path(name, cwd)? {
-        return Ok(LogTarget::File(source_path(&path, cwd)));
+    let probe = if name.starts_with("file:") {
+        Some(
+            yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(name, Some(cwd.to_owned()))
+                .context("resolve plugin URL")?,
+        )
+    } else {
+        resolve_explicit_plugin_path(name, cwd)?.map(|path| RunPlugin {
+            location: RunPluginLocation::File(path),
+            relative_path: Path::new(name).is_relative().then(|| name.into()),
+            ..Default::default()
+        })
+    };
+    if let Some(run) = probe
+        && let RunPluginLocation::File(path) = &run.location
+    {
+        // Only a manifest may redirect explicit history. A missing script still
+        // owns its original diagnostics even if another root has a namesake.
+        let declared = run.declared_path.as_ref().unwrap_or(path);
+        match PluginConfig::select_file(&run, roots.clone()) {
+            Ok(FileSelection::Manifest(manifest)) => {
+                return Ok(LogTarget::File(manifest.identity()))
+            },
+            Ok(FileSelection::Steel(_)) => {},
+            // Even a Scheme-suffixed directory requires a manifest. Keep the
+            // selector's first error when that directory is in a fallback root.
+            Err(_)
+                if plugin_entry(declared) == PluginEntry::Steel
+                    && !declared.is_dir()
+                    && !run.relative_path.as_ref().is_some_and(|relative| {
+                        roots.clone().any(|root| root.join(relative).is_dir())
+                    }) => {},
+            Err(error) => return Err(error).context("resolve plugin manifest"),
+        }
+        return Ok(LogTarget::File(source_path(path, cwd)));
     }
     if name.contains(':') {
         let location =

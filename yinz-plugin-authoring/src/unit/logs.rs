@@ -54,29 +54,29 @@ fn paths_aliases_and_missing_sources_resolve_without_loading() {
             cwd.clone()
         };
         assert!(
-            matches!(resolve_log_target(name, None, &aliases, &base).unwrap(), LogTarget::File(found) if found == path),
+            matches!(resolve_log_target(name, None, None, &aliases, &base).unwrap(), LogTarget::File(found) if found == path),
             "{name}"
         );
     }
     for name in ["repo", &repository.descriptor()] {
         assert!(
-            matches!(resolve_log_target(name, None, &aliases, &cwd).unwrap(), LogTarget::Repository(found) if found == repository.descriptor())
+            matches!(resolve_log_target(name, None, None, &aliases, &cwd).unwrap(), LogTarget::Repository(found) if found == repository.descriptor())
         );
     }
     for name in ["builtin", "yinz:agent"] {
         assert!(
-            matches!(resolve_log_target(name, None, &aliases, &cwd).unwrap(), LogTarget::Builtin(found) if found == "agent")
+            matches!(resolve_log_target(name, None, None, &aliases, &cwd).unwrap(), LogTarget::Builtin(found) if found == "agent")
         );
     }
     assert!(
-        matches!(resolve_log_target("nested/main", Some(&cwd), &aliases, &cwd).unwrap(), LogTarget::Legacy(found) if found == path)
+        matches!(resolve_log_target("nested/main", Some(&cwd), None, &aliases, &cwd).unwrap(), LogTarget::Legacy(found) if found == path)
     );
     std::fs::remove_file(&path).unwrap();
     assert!(
-        matches!(resolve_log_target("./linked/main.scm", None, &aliases, &cwd).unwrap(), LogTarget::File(found) if found == path)
+        matches!(resolve_log_target("./linked/main.scm", None, None, &aliases, &cwd).unwrap(), LogTarget::File(found) if found == path)
     );
     assert!(
-        matches!(resolve_log_target("./absent/../main.scm", None, &aliases, &cwd).unwrap(), LogTarget::File(found) if found == cwd.join("main.scm"))
+        matches!(resolve_log_target("./absent/../main.scm", None, None, &aliases, &cwd).unwrap(), LogTarget::File(found) if found == cwd.join("main.scm"))
     );
 }
 
@@ -224,7 +224,7 @@ fn file_aliases_select_the_loaders_fallback_and_preferred_sources() {
             std::fs::write(expected, "source").unwrap();
             let loaded = config.resolve_source(Some(&scripts)).unwrap().0;
             assert_eq!(&loaded, expected);
-            let target = resolve_log_target("alias", Some(&scripts), &aliases, &cwd).unwrap();
+            let target = resolve_log_target("alias", Some(&scripts), None, &aliases, &cwd).unwrap();
             assert!(matches!(&target, LogTarget::File(path) if path == &loaded));
             let selected = LogIdentity::new(&config.location, &loaded, &cwd).marker() + " selected";
             let unrelated = LogIdentity::new(&config.location, &root.join(name), &cwd).marker();
@@ -235,7 +235,7 @@ fn file_aliases_select_the_loaders_fallback_and_preferred_sources() {
         std::fs::remove_file(&fallback).unwrap();
         std::fs::remove_file(&preferred).unwrap();
         assert!(matches!(
-            resolve_log_target("alias", Some(&scripts), &aliases, &cwd).unwrap(),
+            resolve_log_target("alias", Some(&scripts), None, &aliases, &cwd).unwrap(),
             LogTarget::File(path) if path == cwd.join(name)
         ));
     }
@@ -263,7 +263,7 @@ fn plugin_cli_explicit_targets_match_log_resolution() {
             .unwrap();
         assert_eq!(source_path(&resolved, &cwd), path, "{target}");
         assert!(
-            matches!(resolve_log_target(&target, None, &PluginAliases::default(), &cwd).unwrap(), LogTarget::File(found) if found == path)
+            matches!(resolve_log_target(&target, None, None, &PluginAliases::default(), &cwd).unwrap(), LogTarget::File(found) if found == path)
         );
     }
     for name in ["foo", "foo.scm", "folder/foo", " space.scm "] {
@@ -273,4 +273,96 @@ fn plugin_cli_explicit_targets_match_log_resolution() {
         resolve_explicit_plugin_path("./ missing.scm ", &cwd).unwrap(),
         Some(cwd.join(" missing.scm "))
     );
+}
+
+#[test]
+fn manifest_selection_preserves_native_markers_and_first_candidate_errors() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [cwd, user, site] = ["cwd", "user", "site"].map(|name| root.join(name));
+    let aliases = PluginAliases::from_data(
+        [(
+            "alias".into(),
+            yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+                "file:tools.scm",
+                Some(cwd.clone()),
+            )
+            .unwrap(),
+        )]
+        .into(),
+    );
+    let lookup = |name| resolve_log_target(name, Some(&user), Some(&site), &aliases, &cwd);
+    let log = root.join("log");
+    let mut entries = vec![];
+    for (index, base) in [&site, &user, &cwd].into_iter().enumerate() {
+        let physical = root.join(std::ffi::OsString::from_vec(vec![0xfd + index as u8]));
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::create_dir_all(base).unwrap();
+        symlink(&physical, base.join("tools.scm")).unwrap();
+        assert!(lookup("alias").is_err());
+        assert!(lookup("./tools.scm").is_err());
+        let path = physical.join("plugin.kdl");
+        if index == 1 {
+            symlink(root.join("missing"), &path).unwrap();
+        } else {
+            std::fs::write(&path, "invalid").unwrap();
+        }
+        let marker = LogIdentity::manifest(&RunPluginLocation::File(path.clone()), &path).marker();
+        entries.push(marker.clone());
+        std::fs::write(&log, entries.join("\n")).unwrap();
+        for target in [
+            "alias",
+            "./tools.scm",
+            "file:tools.scm",
+            "./tools.scm/plugin.kdl",
+        ] {
+            assert_eq!(
+                log_target_tail(&log, &lookup(target).unwrap(), 10).unwrap(),
+                format!("{marker}\n")
+            );
+        }
+    }
+    let absolute = site.join("tools.scm");
+    assert_eq!(
+        log_target_tail(&log, &lookup(absolute.to_str().unwrap()).unwrap(), 10).unwrap(),
+        entries[0].clone() + "\n"
+    );
+}
+
+#[test]
+fn explicit_scheme_history_ignores_competing_scripts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [cwd, user, site] = ["cwd", "user", "site"].map(|name| root.join(name).join("child"));
+    let log = root.join("log");
+    for name in ["./keys.scm", "../keys.ss", "file:keys.sld"] {
+        let relative = name.strip_prefix("file:").unwrap_or(name);
+        let mut markers = vec![];
+        for base in [&cwd, &site, &user] {
+            std::fs::create_dir_all(base).unwrap();
+            let path = base.join(relative);
+            std::fs::write(&path, "").unwrap();
+            markers.push(
+                LogIdentity::new(&RunPluginLocation::File(path.clone()), &path, &cwd).marker(),
+            );
+            if base == &cwd {
+                std::fs::remove_file(path).unwrap();
+                continue;
+            }
+            std::fs::write(&log, markers.join("\n")).unwrap();
+            let target = resolve_log_target(
+                name,
+                Some(&user),
+                Some(&site),
+                &PluginAliases::default(),
+                &cwd,
+            )
+            .unwrap();
+            assert_eq!(
+                log_target_tail(&log, &target, 10).unwrap(),
+                markers[0].clone() + "\n"
+            );
+        }
+    }
 }

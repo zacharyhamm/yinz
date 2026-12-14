@@ -377,14 +377,20 @@ pub(super) fn plugin_log_lines(
     lines: usize,
     log_file: &Path,
 ) -> Result<String> {
-    let dir = env
-        .user_plugin_dir
-        .clone()
+    // Same lock order as set_log_selection. Release both before filesystem access.
+    let (aliases, roots) = {
+        let aliases = env.plugin_aliases.lock().unwrap();
+        let roots = env.log_roots.lock().unwrap();
+        (aliases.clone(), roots.clone())
+    };
+    let dir = roots
+        .user
         .or_else(|| env.paths.config().default_user_plugin_dir());
     crate::plugin_authoring::resolve_log_target(
         name,
         dir.as_deref(),
-        &env.plugin_aliases.lock().unwrap(),
+        roots.site.as_deref(),
+        &aliases,
         &env.plugin_cwd,
     )
     .and_then(|target| crate::plugin_authoring::log_target_tail(log_file, &target, lines))

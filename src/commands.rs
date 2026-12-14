@@ -1474,7 +1474,19 @@ pub(crate) fn plugins(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use yinz_cli::args::Plugins as PluginsCli;
-    let config = if matches!(
+    let selection = if matches!(command, PluginsCli::Log { .. }) {
+        Config::select_named_config(
+            opts.config.as_deref(),
+            opts.config_dir.as_deref(),
+            paths.config(),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let (config, choice) = if let Some((config, choice)) = selection {
+        (Some(config), Some(choice))
+    } else if matches!(
         command,
         PluginsCli::Install { .. }
             | PluginsCli::Update { .. }
@@ -1490,28 +1502,29 @@ pub(crate) fn plugins(
             paths.config(),
         )
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        Some(
-            yinz_cli::setup::load_config(opts, paths)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+        (
+            Some(
+                yinz_cli::setup::load_config(opts, paths)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+            ),
+            None,
         )
     } else {
-        yinz_cli::setup::load_config(opts, paths).ok()
+        (yinz_cli::setup::load_config(opts, paths).ok(), None)
     };
+    let (user_dir, site_dir) = plugin_search_dirs(
+        paths.config(),
+        config.as_ref(),
+        choice.as_ref(),
+        opts.config_dir.as_deref(),
+    );
     let plugin_dir = || {
-        paths
-            .config()
-            .user_plugin_dir_or_default(
-                config
-                    .as_ref()
-                    .and_then(|config| config.options.user_plugin_dir.clone()),
-                opts.config_dir.clone(),
-            )
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no plugin folder is configured; set `user_plugin_dir` in the config or pass \
+        user_dir.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "no plugin folder is configured; set `user_plugin_dir` in the config or pass \
              --config-dir"
-                )
-            })
+            )
+        })
     };
     if let PluginsCli::Test {
         name,
@@ -2025,28 +2038,15 @@ pub(crate) fn plugins(
                     target_error.as_deref().unwrap_or("no available session")
                 ),
             };
-            let log_name = status
-                .as_ref()
-                .and_then(|status| status.as_ref().ok())
-                .and_then(|response| response.plugins.first())
-                .map(|plugin| plugin.location.as_str())
-                .unwrap_or(&name);
-
-            let target = yinz_server::plugin_authoring::resolve_log_target(
-                log_name,
-                plugin_dir().ok().as_deref(),
-                &config
-                    .as_ref()
-                    .map(|config| config.plugins.clone())
-                    .unwrap_or_default(),
-                &std::env::current_dir().context("resolve log working directory")?,
+            let output = plugin_log_output(
+                &name,
+                status.as_ref().and_then(|result| result.as_ref().ok()),
+                config.as_ref(),
+                user_dir.as_deref(),
+                site_dir.as_deref(),
+                paths.log_file(),
+                lines,
             )?;
-            let log_file = paths.log_file().to_path_buf();
-            let output = if log_file.exists() {
-                yinz_server::plugin_authoring::log_target_tail(&log_file, &target, lines)?
-            } else {
-                String::new()
-            };
             if json {
                 println!(
                     "{}",
@@ -2066,6 +2066,89 @@ pub(crate) fn plugins(
     }
 }
 
+fn plugin_search_dirs(
+    search: &yinz_runtime::ConfigSearch,
+    config: Option<&Config>,
+    choice: Option<&yinz_runtime::session_checkpoint::NamedConfig>,
+    config_dir: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let configured = config.and_then(|config| config.options.user_plugin_dir.clone());
+    let layers = choice
+        .and_then(|choice| choice.session_layers())
+        .or(config_dir);
+    let site = choice
+        .filter(|_| configured.is_none())
+        .and_then(|choice| choice.site_dir());
+    (
+        search.user_plugin_dir_or_default(configured, layers.map(Path::to_owned)),
+        yinz_runtime::home::get_user_plugin_dir(site.map(Path::to_owned)),
+    )
+}
+
+fn plugin_id_target(target: &str) -> bool {
+    target
+        .strip_prefix("plugin_")
+        .is_some_and(|id| id.parse::<u32>().is_ok())
+}
+
+fn plugin_log_output(
+    name: &str,
+    response: Option<&yinz_types::cli::PluginResponse>,
+    config: Option<&Config>,
+    user: Option<&Path>,
+    site: Option<&Path>,
+    log_file: &Path,
+    lines: usize,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use yinz_server::plugin_authoring::{log_target_tail, resolve_log_target, LogTarget};
+    use yinz_types::input::layout::RunPluginLocation;
+    let target = if let Some(status) = response.and_then(|response| response.plugins.first()) {
+        // Status contains the published identity. The filesystem may have changed.
+        let location = &status.location;
+        if location.starts_with("file:") {
+            anyhow::ensure!(
+                location.starts_with("file:/"),
+                "expected absolute plugin status URL"
+            );
+            let url = url::Url::parse(location).context("parse plugin status URL")?;
+            anyhow::ensure!(
+                url.query().is_none() && url.fragment().is_none(),
+                "invalid plugin status URL"
+            );
+            LogTarget::File(
+                url.to_file_path()
+                    .map_err(|_| anyhow::anyhow!("invalid plugin status file URL"))?,
+            )
+        } else {
+            match yinz_runtime::plugin_location::parse_plugin_location(location, None)
+                .context("parse plugin status location")?
+            {
+                RunPluginLocation::Yinz(tag) => LogTarget::Builtin(tag.to_string()),
+                RunPluginLocation::Git(repo) => LogTarget::Repository(repo.descriptor()),
+                RunPluginLocation::File(_) => anyhow::bail!("expected absolute plugin status URL"),
+            }
+        }
+    } else if plugin_id_target(name) {
+        return Ok(String::new());
+    } else {
+        resolve_log_target(
+            name,
+            user,
+            site,
+            &config
+                .map(|config| config.plugins.clone())
+                .unwrap_or_default(),
+            &std::env::current_dir().context("resolve log working directory")?,
+        )?
+    };
+    if log_file.exists() {
+        log_target_tail(log_file, &target, lines)
+    } else {
+        Ok(String::new())
+    }
+}
+
 fn plugin_lifecycle_request(
     operation: yinz_types::cli::PluginOperation,
     target: Option<&str>,
@@ -2076,17 +2159,17 @@ fn plugin_lifecycle_request(
 ) -> anyhow::Result<yinz_types::cli::PluginRequest> {
     use anyhow::Context;
     use yinz_types::input::layout::{RunPlugin, RunPluginLocation};
-    let cwd = std::env::current_dir().context("resolve plugin working directory")?;
-    let aliases = config
-        .map(|config| config.plugins.clone())
-        .unwrap_or_default();
-    let fallback = if let Some(target) = target.filter(|target| {
-        !target
-            .strip_prefix("plugin_")
-            .is_some_and(|id| id.parse::<u32>().is_ok())
-    }) {
-        Some(if let Some(run) = aliases.aliases.get(target) {
-            run.clone()
+    let inspect = operation == yinz_types::cli::PluginOperation::Inspect;
+    let fallback = if let Some(target) = target.filter(|target| !plugin_id_target(target)) {
+        let cwd = std::env::current_dir().context("resolve plugin working directory")?;
+        let mut run = if let Some(run) =
+            config.and_then(|config| config.plugins.aliases.get(target))
+        {
+            let mut run = run.clone();
+            if inspect && let RunPluginLocation::File(path) = &run.location {
+                run.declared_path.get_or_insert_with(|| path.clone());
+            }
+            run
         } else if target.starts_with("file:") {
             yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(target, Some(cwd.clone()))?
         } else if let Some(path) =
@@ -2114,15 +2197,35 @@ fn plugin_lifecycle_request(
                 location: RunPluginLocation::File(path),
                 ..Default::default()
             }
-        })
+        };
+        if inspect {
+            // Preserve canonical Scheme cache keys whenever JSON can carry them.
+            if let RunPluginLocation::File(path) = &mut run.location
+                && path.to_str().is_none()
+            {
+                *path = run
+                    .declared_path
+                    .as_ref()
+                    .filter(|p| p.to_str().is_some())
+                    .context("plugin location has no UTF-8 declaration")?
+                    .clone();
+            }
+            run = RunPlugin {
+                location: run.location,
+                declared_path: run.declared_path,
+                relative_path: run.relative_path,
+                ..Default::default()
+            };
+        }
+        Some(run)
     } else {
         None
     };
     let mut candidates = vec![];
-    if let Some(config) = config {
+    if let Some(config) = config.filter(|_| !inspect) {
         for declaration in &config.background_plugins {
             let mut declaration = declaration.clone();
-            declaration.populate_run_plugin_if_needed(&aliases);
+            declaration.populate_run_plugin_if_needed(&config.plugins);
             candidates.push(
                 declaration
                     .get_run_plugin()
