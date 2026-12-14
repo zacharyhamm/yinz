@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use yinz_bus::screen::AddPluginRequest;
 use yinz_types::data::{NewPanePlacement, OverlayPlacement};
 use yinz_types::geometry::FloatingPaneCoordinates;
-use yinz_types::input::layout::{Run, RunPluginOrAlias};
+use yinz_types::input::layout::{Run, RunPluginLocation, RunPluginOrAlias};
 use yinz_types::pane_size::Size;
 use yinz_types::pane_tabs::{PaneTabsId, PaneTabsLayout};
 
@@ -32,6 +32,30 @@ pub(super) struct PendingOverlayTabs {
     focus_client: ClientId,
     tab: TabId,
     launches: Vec<(usize, ClientId, Option<NotificationEnd>)>,
+}
+
+/// Screen records retain the original launch location. Also look up the other
+/// spelling of a selected local manifest without changing the load or reload path.
+fn alternate_manifest_location(request: &RunPluginOrAlias) -> Option<RunPluginOrAlias> {
+    use yinz_config::plugins::{FileSelection, PluginConfig};
+
+    let RunPluginOrAlias::RunPlugin(run) = request else {
+        return None;
+    };
+    let RunPluginLocation::File(path) = &run.location else {
+        return None;
+    };
+    let FileSelection::Manifest(selection) = PluginConfig::select_file(run, []).ok()? else {
+        return None;
+    };
+    let alternate = if *path == selection.root {
+        selection.identity()
+    } else {
+        selection.root
+    };
+    let mut lookup = run.clone();
+    lookup.location = RunPluginLocation::File(alternate);
+    Some(RunPluginOrAlias::RunPlugin(lookup))
 }
 
 impl Screen {
@@ -232,28 +256,37 @@ impl Screen {
                 {
                     return Ok(());
                 }
-                let found_plugin = match self.focus_plugin_pane(
-                    &run_plugin,
-                    should_float,
-                    move_to_focused_tab,
-                    should_open_in_place,
-                    client_id,
-                    &mut completion_tx,
-                ) {
-                    Ok(found) => found,
-                    Err(error) => {
-                        if let Some(completion) = completion_tx.as_mut() {
-                            completion.set_exit_status(1);
-                            completion.set_error_message(format!("{error:#}"));
-                        }
-                        Err::<(), _>(error).non_fatal();
-                        return Ok(());
-                    },
-                };
-                if found_plugin {
-                    self.render()?;
-                    self.log_and_report_session_state()?;
-                } else if let Some(plugin_id) = self.running_headless(&run_plugin) {
+                let alternate = alternate_manifest_location(&run_plugin);
+                let lookups = std::iter::once(&run_plugin).chain(alternate.as_ref());
+                for lookup in lookups.clone() {
+                    match self.focus_plugin_pane(
+                        lookup,
+                        should_float,
+                        move_to_focused_tab,
+                        should_open_in_place,
+                        client_id,
+                        &mut completion_tx,
+                    ) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            self.render()?;
+                            return self.log_and_report_session_state();
+                        },
+                        Err(error) => {
+                            if let Some(completion) = completion_tx.as_mut() {
+                                completion.set_exit_status(1);
+                                completion.set_error_message(format!("{error:#}"));
+                            }
+                            Err::<(), _>(error).non_fatal();
+                            return Ok(());
+                        },
+                    }
+                }
+                if let Some(plugin_id) = lookups
+                    .clone()
+                    .filter_map(|lookup| self.running_headless(lookup))
+                    .min()
+                {
                     // The instance runs without a pane: there is nothing to focus, and loading
                     // another would run it twice. It hears it was asked for again instead.
                     if let Some(completion) = completion_tx.as_mut() {
@@ -277,8 +310,10 @@ impl Screen {
                 } else {
                     // A headless instance that failed or crashed runs no more: this launch
                     // replaces it rather than leaving it behind.
-                    for plugin_id in self.failed_headless(&run_plugin) {
-                        self.unload_paneless_plugin(plugin_id);
+                    for lookup in lookups {
+                        for plugin_id in self.failed_headless(lookup) {
+                            self.unload_paneless_plugin(plugin_id);
+                        }
                     }
                     self.fill_plugin_cwd(
                         should_float,

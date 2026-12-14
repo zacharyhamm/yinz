@@ -38,15 +38,24 @@ fn wait_for_plugin_state(
     plugin: &std::path::Path,
     state: yinz_types::cli::PluginState,
 ) -> yinz_types::cli::PluginStatus {
-    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
-    loop {
-        // Each correlated IPC reply observes the plugin thread after its preceding work.
-        let response = lifecycle(
+    wait_for_status(state, || {
+        lifecycle(
             session,
             yinz_types::cli::PluginOperation::Inspect,
             plugin,
             None,
-        );
+        )
+    })
+}
+
+fn wait_for_status(
+    state: yinz_types::cli::PluginState,
+    inspect: impl Fn() -> yinz_types::cli::PluginResponse,
+) -> yinz_types::cli::PluginStatus {
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    loop {
+        // Each correlated IPC reply observes the plugin thread after its preceding work.
+        let response = inspect();
         if let Some(status) = response
             .plugins
             .first()
@@ -1615,5 +1624,93 @@ permissions "ReadApplicationState"
         .plugins
         .iter()
         .all(|p| p.id != id || p.state == PluginState::Stopped));
+    session.quit();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_launch_or_focus_reuses_both_spellings() {
+    use yinz_types::cli::{PluginOperation, PluginState};
+
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    session.expect_pty_spawn().output(b"READY\r\n");
+    session.wait_until("terminal ready", |s| s.contains("READY"));
+    let dir = tempfile::tempdir().unwrap();
+    for (label, file_first) in [("DIR", false), ("FILE", true)] {
+        let root = dir.path().canonicalize().unwrap().join(label);
+        fs::create_dir(&root).unwrap();
+        fs::copy(
+            std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+            root.join("peer"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugin.kdl"),
+            format!(
+                r#"runner "exec"
+command "./peer" "manifest-pipe" "{label}"
+pane unless="view" value="headless"
+permissions "ReadApplicationState"
+"#
+            ),
+        )
+        .unwrap();
+        let directory = format!("file:{}", root.display());
+        let file = format!("{directory}/plugin.kdl");
+        let (first, second) = if file_first {
+            (&file, &directory)
+        } else {
+            (&directory, &file)
+        };
+        let launch = |url: &str, view: &str| {
+            let (status, output) =
+                session.run_cli_action_reporting(CliAction::LaunchOrFocusPlugin {
+                    floating: true,
+                    in_place: false,
+                    close_replaced_pane: false,
+                    move_to_focused_tab: false,
+                    url: url.into(),
+                    configuration: Some(format!("view={view}").parse().unwrap()),
+                    configuration_json: None,
+                    skip_plugin_cache: false,
+                    tab_id: None,
+                });
+            assert_eq!(status, 0, "{output}");
+            output.lines().last().unwrap().to_owned()
+        };
+        for view in ["pane", "headless"] {
+            let id = launch(first, view);
+            let inspect = || {
+                lifecycle(
+                    &session,
+                    PluginOperation::Inspect,
+                    &root,
+                    Some([("view".into(), view.into())].into()),
+                )
+            };
+            let original = wait_for_status(PluginState::Running, inspect);
+            assert_eq!(format!("plugin_{}", original.id), id);
+            assert_eq!(original.pane, Some(view == "pane"));
+            let edited = format!("size {label} edited;");
+            if view == "pane" {
+                session.wait_until("first frame", |s| s.contains(&format!("size {label};")));
+                session.send_stdin(b"x");
+                session.wait_until("edited frame", |s| s.contains(&edited));
+            }
+            assert_eq!(launch(second, view), id);
+            let response = inspect();
+            assert_eq!(response.plugins.len(), 1, "{response:?}");
+            let plugin = &response.plugins[0];
+            assert_eq!(plugin.id, original.id);
+            assert_eq!(plugin.state, PluginState::Running);
+            assert_eq!(plugin.pane, Some(view == "pane"));
+            if view == "pane" {
+                session.wait_until("preserved frame", |s| s.contains(&edited));
+            }
+        }
+    }
     session.quit();
 }

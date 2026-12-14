@@ -54,6 +54,30 @@ fn success(out: Output) -> Value {
     serde_json::from_slice(&out.stdout).expect("exactly one JSON value")
 }
 #[test]
+fn plugins_docs_guide_distinguishes_manifest_and_steel() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = success(
+        command(dir.path())
+            .args(["plugins", "docs", "guide"])
+            .output()
+            .unwrap(),
+    );
+    let guide = response["content"].as_str().unwrap();
+    let (_, panes) = guide.split_once("## Panes are declared").unwrap();
+    let (panes, _) = panes.split_once("\n## ").unwrap();
+    assert!(panes.contains("`pane`"));
+    assert!(panes.contains(r#"pane unless="view" value="headless""#));
+    assert!(panes.contains("Steel") && panes.contains("(yinz-declare-pane)"));
+
+    let (_, permissions) = guide.split_once("## Answer a permission request").unwrap();
+    let (manifest, steel) = permissions.split_once("### Steel plugins").unwrap();
+    assert!(manifest.contains("without a dialog"));
+    assert!(manifest.contains(r#"permissions "ReadApplicationState""#));
+    assert!(manifest.contains("yinz plugins reload file:tools"));
+    assert!(steel.contains("host-owned modal"));
+}
+
+#[test]
 fn plugins_docs_protocol_matches_committed_document() {
     let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path())

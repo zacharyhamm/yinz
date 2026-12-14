@@ -59,7 +59,8 @@ stops the search. Absolute paths have no fallback.
 
 On Linux and macOS, `file:tools` naming a directory containing `plugin.kdl`
 and `file:tools/plugin.kdl` select the same plugin. They share ownership, cache
-and permission grants. Parent directories may be symlinks. The final manifest
+and permission grants. With the same configuration, `LaunchOrFocusPlugin`
+reuses the instance with either spelling. Parent directories may be symlinks. The final manifest
 must be a regular file with that exact name and cannot be a symlink.
 [Git plugins](GIT_PLUGINS.md) require an explicit manifest entrypoint.
 
@@ -209,7 +210,16 @@ the test, including when the test fails.
 
 ## Panes are declared
 
-A plugin gets a pane only when its entrypoint declares one with a literal top-level form:
+For a manifest plugin, put one of these declarations in `plugin.kdl`.
+
+- `pane` always gives the plugin a pane.
+- `pane unless="view" value="headless"` gives it a pane unless the load configuration
+  sets `view` to exactly `headless`.
+
+Omit `pane` to run headless. The runner must support `render` whenever the
+declaration gives the plugin a pane. Reload after editing the manifest.
+
+For a Steel plugin, use one literal top-level form in the Scheme entrypoint.
 
 ```scheme
 (yinz-declare-pane)
@@ -221,8 +231,9 @@ Use one form, once. See the [SDK reference](PLUGIN_SDK.md#pane-declaration) for 
 
 An ordinary open of a plugin without a declaration runs it headless. It has no pane record
 and is absent from `ListPanes`, `PaneUpdate`, the floating layer, and saved layouts. It never receives
-`render`, `Resize`, or `PluginTick`. It still receives subscribed events, pipes, plugin
-requests, permission prompts, and hooks, but not the events tied to a pane: `Key`, `Mouse`,
+`render`, `Resize`, or `PluginTick`. It still receives subscribed events, supported pipes, plugin
+requests, and hooks. Headless Steel plugins can still prompt for permissions.
+Events tied to a pane such as `Key`, `Mouse`,
 `PastedText`, and `Visible` never arrive, even when subscribed. `InterceptKeyPresses`
 delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane fail.
 
@@ -380,7 +391,19 @@ returns and displays invalid or split UTF-8 as `�`.
 
 ## Answer a permission request
 
-All plugin permission requests use a host-owned modal above the current tab, including requests from headless plugins.
+### Manifest plugins
+
+Yinz grants only the permissions listed in `plugin.kdl` at load time. It answers
+requests privately without a dialog or a change to `permissions.kdl`. If a request
+includes any undeclared permission, Yinz denies the whole request and keeps the
+original grants. Review what the plugin needs before editing its `permissions`
+declaration, for example `permissions "ReadApplicationState"`. Then reload the
+plugin with `yinz plugins reload file:tools` using your plugin's location.
+
+### Steel plugins
+
+Steel requests that need your decision open a host-owned modal above the current tab,
+including requests from headless Steel plugins.
 The modal does not reveal a plugin pane or change the underlying focus, geometry, or input mode.
 It closes an open command palette or context menu. Other clients remain usable.
 
