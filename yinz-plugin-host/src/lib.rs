@@ -2481,10 +2481,7 @@ fn deliver_to_headless_hook(
         .select_plugin(&run_plugin)
         .map(|plugin| plugin.is_shared())
         .unwrap_or(false);
-    let plugin_ids = plugin_bridge.all_plugin_and_client_ids_for_plugin_location(
-        &run_plugin.location,
-        &run_plugin.configuration,
-    );
+    let plugin_ids = plugin_bridge.instances_for_run(&run_plugin);
     // A non-shared hook has one instance per client, so an instance existing for some other
     // client says nothing about this one - only an instance this client owns (or a shared
     // instance, which every client can reach) counts. A shared hook still has to have been loaded
@@ -2501,17 +2498,13 @@ fn deliver_to_headless_hook(
         // split one hook's firings across two plugins whenever a second point fired within the
         // first load's time - `agent_start` and `agent_waiting` a hundred milliseconds apart
         // was enough.
-        let in_flight = plugin_bridge.loading_plugin_ids_for_plugin_location(
-            &run_plugin.location,
-            &run_plugin.configuration,
-        );
-        if let Some(plugin_id) = in_flight
-            .first()
+        if let Some(plugin_id) = plugin_bridge
+            .plugin_id_of_loading_plugin(&run_plugin)
             .filter(|_| is_shared || plugin_bridge.client_is_connected(&client_id))
         {
             plugin_bridge
                 .update_plugins(
-                    vec![(Some(*plugin_id), Some(client_id), event)],
+                    vec![(Some(plugin_id), Some(client_id), event)],
                     shutdown_send.clone(),
                 )
                 .non_fatal();

@@ -333,6 +333,65 @@ fn manifest_runner_background_symlink_keeps_instance() {
 }
 
 #[test]
+fn manifest_runner_fallback_headless_hook_keeps_the_firing_client() {
+    use yinz_types::input::hooks::{HookPoint, Hooks};
+
+    let (_dir, root) = fixture("hook", "");
+    let mut test = TestBridge::new();
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    test.connect(&[first, second]);
+    test.bridge.user_plugin_dir = Some(root.parent().unwrap().to_owned());
+    let url = format!("file:{}", root.file_name().unwrap().to_str().unwrap());
+    let run = yinz_runtime::plugin_location::run_plugin_from_url(&url)
+        .unwrap()
+        .with_configuration(BTreeMap::from([("shared".into(), "true".into())]));
+    let point = HookPoint::PaneExit;
+    let hooks = Hooks::from_data(BTreeMap::from([(point, RunPluginOrAlias::RunPlugin(run))]));
+    let bus = crate::Bus::new(vec![], None, None, None, None, None, None, None);
+    let fire = |bridge: &mut PluginBridge, client, pane| {
+        crate::run_hook(
+            point,
+            None,
+            crate::HookFiring::Headless(crate::HookPayload::PaneExit {
+                pane_id: crate::TerminalId::new(pane),
+                exit_code: Some(0),
+                cwd: None,
+                command: None,
+                held: false,
+            }),
+            client,
+            &hooks,
+            bridge,
+            &bus,
+            &Default::default(),
+            &tokio::sync::mpsc::channel(1).0,
+        );
+    };
+
+    // A second client fires once during startup and once with the shared hook live.
+    let id = test.bridge.next_plugin_id();
+    test.bridge.plugin_executor.register_plugin(id);
+    let release = test.hold_executor(id);
+    fire(&mut test.bridge, first, 7);
+    fire(&mut test.bridge, second, 8);
+    release.send(()).unwrap();
+    test.finish_reload(id);
+    fire(&mut test.bridge, second, 9);
+    test.settle(id);
+    let log = calls(&root);
+    assert_eq!(test.bridge.all_plugin_ids(), [(id, first)]);
+    assert_eq!(log.matches("init ").count(), 1, "{log}");
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("hook "))
+            .collect::<Vec<_>>(),
+        ["hook 1", "hook 2", "hook 2"],
+        "{log}"
+    );
+}
+
+#[test]
 fn manifest_runner_focus_publishes_site_then_user_on_reload() {
     let (_dir, root) = fixture("pane", "pane");
     let site = root.join("site");

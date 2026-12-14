@@ -6194,17 +6194,16 @@ fn background_identity_survives_url_spelling_and_deleted_symlinks() {
     );
     std::fs::remove_file(&link).unwrap();
     std::fs::remove_file(&source).unwrap();
-    for (location, url) in [
-        (&run.location, url::Url::from_file_path(&link).unwrap()),
-        (&encoded.location, url),
+    for (target, url) in [
+        (&run, url::Url::from_file_path(&link).unwrap()),
+        (&encoded, url),
     ] {
         assert_eq!(
             test.bridge.get_plugin_ids_for_url(url.as_str()).unwrap(),
             vec![first]
         );
         assert_eq!(
-            test.bridge
-                .all_plugin_and_client_ids_for_plugin_location(location, &run.configuration),
+            test.bridge.instances_for_run(target),
             vec![(first, Some(client))]
         );
     }

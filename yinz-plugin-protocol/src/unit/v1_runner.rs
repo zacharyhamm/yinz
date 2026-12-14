@@ -658,6 +658,9 @@ fn manifest(
                     json!({"Subscribe":["Key","ConfigWasWrittenToDisk","BeforeClose"]}),
                     None,
                 )??;
+                if mode == "manifest-hook" {
+                    callback(json!({"Subscribe":["Hook"]}), None)??;
+                }
                 if mode == "manifest-grants" {
                     callback(json!("GetLayoutDir"), None)??;
                     let denial = callback(json!("CloseFocus"), None)?.unwrap_err();
@@ -697,6 +700,9 @@ fn manifest(
             },
             Operation::Update(e) => {
                 writeln!(log, "update {}", e.event)?;
+                if e.event.get("Hook").is_some() {
+                    writeln!(log, "hook {}", call.actor.unwrap().id)?;
+                }
                 if e.event == "ConfigWasWrittenToDisk" {
                     if mode == "manifest-crash" {
                         return Ok(());

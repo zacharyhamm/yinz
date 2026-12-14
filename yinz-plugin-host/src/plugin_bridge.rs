@@ -2319,7 +2319,7 @@ impl PluginBridge {
         }
         Ok(())
     }
-    fn plugin_id_of_loading_plugin(&self, run: &RunPlugin) -> Option<PluginId> {
+    pub(crate) fn plugin_id_of_loading_plugin(&self, run: &RunPlugin) -> Option<PluginId> {
         let location = self.normalize_plugin(run.clone()).location;
         let wanted = run.configuration.without_caller_context();
         self.loading_plugins
@@ -2487,25 +2487,9 @@ impl PluginBridge {
         }
     }
 
-    pub fn all_plugin_and_client_ids_for_plugin_location(
-        &mut self,
-        plugin_location: &RunPluginLocation,
-        plugin_configuration: &PluginUserConfiguration,
-    ) -> Vec<(PluginId, Option<ClientId>)> {
-        let normalized = self
-            .normalize_plugin(RunPlugin {
-                location: plugin_location.clone(),
-                ..Default::default()
-            })
-            .location;
-        self.instances_at_location(&normalized, plugin_configuration)
-    }
-
-    fn instances_at_location(
-        &self,
-        plugin_location: &RunPluginLocation,
-        plugin_configuration: &PluginUserConfiguration,
-    ) -> Vec<(PluginId, Option<ClientId>)> {
+    /// Hooks and directed pipes must keep the relative declaration for user/site fallback.
+    pub(crate) fn instances_for_run(&self, run: &RunPlugin) -> Vec<(PluginId, Option<ClientId>)> {
+        let target = self.normalize_plugin(run.clone());
         let identities = self.plugin_map.lock().unwrap().clone_plugin_assets();
         let destinations: Vec<_> = identities
             .iter()
@@ -2515,38 +2499,12 @@ impl PluginBridge {
                     ..Default::default()
                 })
                 .location
-                    == *plugin_location
+                    == target.location
             })
-            .flat_map(|(_, configurations)| instances_of(configurations, plugin_configuration))
+            .flat_map(|(_, configurations)| instances_of(configurations, &target.configuration))
             .map(|(plugin, client)| (*plugin, Some(*client)))
             .collect();
         destinations
-    }
-    /// The plugins at `plugin_location` with `plugin_configuration` whose load is still in
-    /// flight, so not yet in the plugin map. An event addressed to one of these is held in its
-    /// cache and applied when the load completes - which makes a loading plugin an instance to
-    /// address, not a reason to load another.
-    pub fn loading_plugin_ids_for_plugin_location(
-        &self,
-        plugin_location: &RunPluginLocation,
-        plugin_configuration: &PluginUserConfiguration,
-    ) -> Vec<PluginId> {
-        let normalized = self
-            .normalize_plugin(RunPlugin {
-                location: plugin_location.clone(),
-                ..Default::default()
-            })
-            .location;
-        let plugin_location = &normalized;
-        let wanted = plugin_configuration.without_caller_context();
-        self.loading_plugins
-            .iter()
-            .filter(|(_, run_plugin)| {
-                &self.normalize_plugin(run_plugin.clone()).location == plugin_location
-                    && run_plugin.configuration.without_caller_context() == wanted
-            })
-            .map(|(plugin_id, _)| *plugin_id)
-            .collect()
     }
     #[cfg(test)]
     pub fn all_plugin_ids(&self) -> Vec<(PluginId, ClientId)> {
@@ -2801,11 +2759,7 @@ impl PluginBridge {
         let run_plugin = run_plugin_or_alias.get_run_plugin();
         match run_plugin {
             Some(run_plugin) => {
-                // A relative file: target may exist only under a user or site plugin root.
-                // Resolve the full declaration just as we do for in-flight loads.
-                let target = self.normalize_plugin(run_plugin.clone());
-                let all_plugin_ids =
-                    self.instances_at_location(&target.location, &target.configuration);
+                let all_plugin_ids = self.instances_for_run(&run_plugin);
                 if all_plugin_ids.is_empty() {
                     if let Some(loading_plugin_id) = self.plugin_id_of_loading_plugin(&run_plugin) {
                         return Ok(vec![(loading_plugin_id, None)]);
