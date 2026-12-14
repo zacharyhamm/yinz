@@ -1181,13 +1181,9 @@ fn multiline_unknown_field_is_escaped_but_keeps_its_source_span() {
 }
 
 pub(super) fn assert_context(error: &anyhow::Error, direct: &str, path: &Path, reason: &str) {
+    let label = Excerpt::path(path).to_string();
     for message in [format!("{error:#}"), format!("{error:?}")] {
-        for part in [
-            "loading test plugin",
-            direct,
-            path.to_str().unwrap(),
-            reason,
-        ] {
+        for part in ["loading test plugin", direct, &label, reason] {
             assert_eq!(message.matches(part).count(), 1, "{message}");
         }
     }

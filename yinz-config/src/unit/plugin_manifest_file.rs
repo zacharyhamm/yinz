@@ -735,7 +735,7 @@ fn byte_limit_and_original_parser_diagnostics_native_causes() {
             assert!(file.text_error().is_none());
             let direct = file.to_string();
             assert!(
-                direct.starts_with(&format!("{}: {operation}", path.display())),
+                direct.starts_with(&format!("{}: {operation}", Excerpt::path(&path))),
                 "{direct}"
             );
             text_tests::assert_context(&error, &direct, &path, operation);
