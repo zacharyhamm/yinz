@@ -12,6 +12,9 @@ pub(crate) struct Process(
     #[cfg(test)] pub(super) Option<Arc<Guard>>,
 );
 impl Process {
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.stopped()
+    }
     pub(super) fn admit(&self, diagnostics: &Diagnostics) -> Result<()> {
         if !self.0.stopped() {
             return Ok(());

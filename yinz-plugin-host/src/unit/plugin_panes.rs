@@ -330,7 +330,7 @@ fn manifest_location_toast_omits_backtrace_but_completion_keeps_it() {
     let mut ledger = PaneLedger::default();
     let (request, mut rx) = show_request(1, Some(CLIENT), None);
     ledger.request(P1, 1, request);
-    let reason = "manifest plugins cannot be started yet (runner \"exec\")";
+    let reason = "manifest workers are unsupported (runner \"exec\")";
     let error = format!("[plugin-source:tools] tools/plugin.kdl\nReason: {reason}\n\nStack backtrace:\n   0: anyhow");
     assert_eq!(
         kinds(&ledger.fail(P1, 1, &error)),

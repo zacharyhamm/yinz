@@ -192,6 +192,24 @@ impl background_worker::Workers {
         loop {
             let request = self.permissions.lock().to_anyhow()?.next();
             let Some(request) = request else { break };
+            if env.fixed_grants {
+                let granted = env
+                    .permissions
+                    .lock()
+                    .to_anyhow()?
+                    .as_ref()
+                    .is_some_and(|fixed| request.permissions.iter().all(|p| fixed.contains(p)));
+                let status = if granted {
+                    PermissionStatus::Granted
+                } else {
+                    PermissionStatus::Denied
+                };
+                let completion = self.permissions.lock().to_anyhow()?.finish(Ok(status));
+                if let Some(completion) = completion {
+                    self.complete_permission(env, completion);
+                }
+                continue;
+            }
             // Never hold the coordinator lock across the shared command dispatcher.
             let previous = std::mem::replace(&mut env.client_id, request.client);
             #[cfg(test)]

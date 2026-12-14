@@ -4031,6 +4031,7 @@ pub(crate) mod describe_observation {
         Describe(Value),
         Names,
         Invoke(String),
+        CleanupAttempt(&'static str),
         Command(String),
         Finish(bool),
         Published,

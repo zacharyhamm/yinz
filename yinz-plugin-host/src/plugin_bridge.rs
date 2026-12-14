@@ -70,10 +70,22 @@ pub enum EventOrPipeMessage {
         Option<yinz_bus::thread_bus::PluginReplyId>,
     ),
     // The cached delivery owns the pipe until replay registers the actual instances.
-    PipeMessage(Option<ClientId>, PipeMessage, Option<PipeRequestId>, u64),
+    PipeMessage(
+        Option<ClientId>,
+        PipeMessage,
+        Option<PipeRequestId>,
+        CachedPipeRoute,
+    ),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPipeRoute {
+    load: u64,
+    // Replay narrows even a broadcast to one destination.
+    directed: bool,
+}
 struct PipeDelivery {
+    directed: bool,
     plugin: PluginId,
     instance_id: PluginInstanceId,
     instance: Arc<Mutex<RunningPlugin>>,
@@ -1172,7 +1184,14 @@ impl PluginBridge {
             if let (Some(id), Some(r)) = (plugin, request) {
                 self.pending_pipes.target(r, id);
             }
-            self.admit_pipe(plugin, client, message, request, &mut deliveries);
+            self.admit_pipe(
+                plugin,
+                plugin.is_some(),
+                client,
+                message,
+                request,
+                &mut deliveries,
+            );
         }
         self.schedule_pipes(deliveries, shutdown_sender, notification_end);
         self.finish_pipe_requests();
@@ -1197,6 +1216,7 @@ impl PluginBridge {
     fn admit_pipe(
         &mut self,
         plugin: Option<PluginId>,
+        directed: bool,
         client: Option<ClientId>,
         message: PipeMessage,
         request: Option<PipeRequestId>,
@@ -1219,6 +1239,7 @@ impl PluginBridge {
                 self.pending_pipes.processing(request, id, instance_id);
             }
             deliveries.push(PipeDelivery {
+                directed,
                 plugin: id,
                 instance_id,
                 instance,
@@ -1274,7 +1295,7 @@ impl PluginBridge {
                 client,
                 message.clone(),
                 request,
-                load,
+                CachedPipeRoute { load, directed },
             ));
         }
         if let (false, Some(plugin), Some(request)) = (admitted, plugin, request) {
@@ -1291,6 +1312,7 @@ impl PluginBridge {
     ) {
         for delivery in deliveries {
             let PipeDelivery {
+                directed,
                 plugin,
                 instance_id,
                 instance,
@@ -1319,6 +1341,7 @@ impl PluginBridge {
                         &mut instance,
                         &message,
                         owner.as_ref(),
+                        directed,
                         request,
                         &mut assets,
                         &senders,
@@ -2093,15 +2116,27 @@ impl PluginBridge {
         if let Some(messages) = self.cached_events_for_pending_plugins.remove(&plugin_id) {
             let mut events = vec![];
             for message in messages {
-                if let EventOrPipeMessage::PipeMessage(client, message, request, load) = message {
+                if let EventOrPipeMessage::PipeMessage(
+                    client,
+                    message,
+                    request,
+                    CachedPipeRoute { load, directed },
+                ) = message
+                {
                     self.replay_events(
                         plugin_id,
                         std::mem::take(&mut events),
                         shutdown_sender.clone(),
                     );
                     let mut deliveries = vec![];
-                    let admitted =
-                        self.admit_pipe(Some(plugin_id), client, message, request, &mut deliveries);
+                    let admitted = self.admit_pipe(
+                        Some(plugin_id),
+                        directed,
+                        client,
+                        message,
+                        request,
+                        &mut deliveries,
+                    );
                     if let Some(request) = request {
                         self.pending_pipes.finish_cached(
                             request,
@@ -2674,7 +2709,7 @@ impl PluginBridge {
         let running: Vec<PluginId> = hosts
             .into_iter()
             .filter_map(|(plugin_id, _client_id, host)| {
-                if host.manifest_key != manifest_key {
+                if host.fixed_grants || host.manifest_key != manifest_key {
                     return None;
                 }
                 if manifest_key.is_some() {

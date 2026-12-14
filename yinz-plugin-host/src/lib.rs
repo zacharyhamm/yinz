@@ -1,4 +1,4 @@
-//! The plugin host: loads Steel Scheme plugins, runs them on the plugin thread, and turns their
+//! The plugin host: runs Steel and manifest plugins on pinned executors and turns their
 //! commands into instructions for the other server threads. It talks to the rest of the server
 //! over [`yinz_bus`], using [`yinz_routing`] to dispatch actions. It owns plugin job queues.
 mod agent_provider;
@@ -12,6 +12,8 @@ mod permissions;
 pub use compilation_worker::run_compilation_worker;
 mod event;
 mod host_bridge;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod manifest;
 mod plugin_process;
 mod runner;
 mod runner_registry;

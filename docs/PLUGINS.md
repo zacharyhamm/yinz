@@ -66,8 +66,12 @@ must be a regular file with that exact name and cannot be a symlink.
 The host accepts `exec` or a configured runner name. Names are case-sensitive.
 An unknown runner diagnostic names the manifest and lists the session's configured
 runners. For example, if the list includes `python`, change `runner "Python"`
-to `runner "python"`. After validation, Yinz reports “manifest plugins cannot be
-started yet”. It runs neither the build nor the launch command.
+to `runner "python"`. Yinz starts the runner in the manifest directory.
+Only run trusted plugins. External programs run with the server user's access.
+The manifest grants exactly the listed host permissions without a prompt.
+Cached grants cannot change that set. Prepare any build output yourself and
+omit named workers. After editing, use `yinz plugins reload file:tools` to
+read the new declarations. Use `yinz plugins stop file:tools` to stop it.
 
 ## Steel Scheme
 
@@ -77,7 +81,7 @@ work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
 unit tests and disposable-session tests.
 
 [Plugin runners and protocol v1](PLUGIN_RUNNERS.md#runners) describes how to
-register external commands. Only Steel plugins can currently start.
+register external commands for manifest plugins.
 
 Save this source as `hello.scm`:
 

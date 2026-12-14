@@ -791,6 +791,10 @@ impl PluginProcess {
 
     pub fn update(&mut self, event: &Event) -> Result<bool> {
         #[cfg(test)]
+        if matches!(event, Event::BeforeClose) {
+            self.probe.record(Report::CleanupAttempt("BeforeClose"));
+        }
+        #[cfg(test)]
         let _callback = crate::reply_verifier::callback(format!(
             "Update({:?})",
             yinz_types::data::EventType::from(event)
@@ -940,12 +944,9 @@ impl PluginProcess {
         Ok(frame)
     }
 
-    pub fn dispose_with_cleanup(&mut self, run_unload: bool) {
-        if self.disposed {
-            return;
-        }
-        self.env().close_web();
-        if run_unload
+    pub(crate) fn cleanup_eligible(&self) -> bool {
+        !self.interrupt.process_stopped()
+            && self.env().generation == Some(self.generation)
             && self.thread == thread::current().id()
             && !self.is_disposed()
             && !self.env().cancel_tripped.load(Ordering::Acquire)
@@ -954,7 +955,14 @@ impl PluginProcess {
                 .workers
                 .as_ref()
                 .is_none_or(|workers| workers.parent_generation == self.generation)
-        {
+    }
+
+    pub fn dispose_with_cleanup(&mut self, run_unload: bool) {
+        if self.disposed {
+            return;
+        }
+        self.env().close_web();
+        if run_unload && self.cleanup_eligible() {
             self.env().cancel.store(false, Ordering::Release);
             let replies = self
                 .replies
@@ -985,6 +993,8 @@ impl PluginProcess {
             });
             #[cfg(test)]
             let _callback = crate::reply_verifier::callback("Unload");
+            #[cfg(test)]
+            self.probe.record(Report::CleanupAttempt("Unload"));
             let cleanup = self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {

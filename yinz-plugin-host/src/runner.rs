@@ -34,6 +34,9 @@ pub(crate) struct PreparedEntry {
 }
 
 pub(crate) trait Runner: Debug + Send + Sync {
+    fn grants(&self) -> Option<&[yinz_types::data::PermissionType]> {
+        None
+    }
     fn read_entry(
         &self,
         config: &PluginConfig,

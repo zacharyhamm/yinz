@@ -1,0 +1,676 @@
+use super::*;
+use crate::plugin_process::{describe_observation as discovery, source_observation as source};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
+};
+use yinz_test_support::Watched;
+
+fn fixture(mode: &str, pane: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::copy(
+        std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+        root.join("peer"),
+    )
+    .unwrap();
+    write(&root, mode, pane);
+    (dir, root)
+}
+
+fn write(root: &Path, mode: &str, pane: &str) {
+    fs::write(
+        root.join("plugin.kdl"),
+        format!(
+            "runner \"exec\"\ncommand \"./peer\" \"manifest-{mode}\" \"one argument\"\n{pane}\n"
+        ),
+    )
+    .unwrap();
+}
+fn calls(root: &Path) -> String {
+    fs::read_to_string(root.join("calls")).unwrap()
+}
+fn run(root: &Path) -> RunPlugin {
+    RunPlugin {
+        location: RunPluginLocation::File(root.into()),
+        ..Default::default()
+    }
+}
+fn start(test: &mut TestBridge, run: RunPlugin) -> PluginId {
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let PaneRequest::Show(mut show) = shown() else {
+        unreachable!()
+    };
+    show.run = RunPluginOrAlias::RunPlugin(run.clone());
+    let (id, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run),
+            None,
+            Size { rows: 5, cols: 40 },
+            None,
+            false,
+            Some(client),
+            PaneRequest::Show(show),
+        )
+        .unwrap();
+    let instructions = test.receiver::<PluginInstruction>();
+    let deadline = Instant::now() + rv::default_timeout();
+    loop {
+        match instructions
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .0
+        {
+            PluginInstruction::PluginFailed { error, .. } => panic!("{error}"),
+            PluginInstruction::PluginTick(pid, _, generation) => {
+                assert_eq!(pid, id);
+                test.bridge
+                    .plugin_tick(pid, generation, tokio::sync::mpsc::channel(1).0);
+            },
+            PluginInstruction::ApplyCachedEvents { plugin_ids, .. } if plugin_ids.contains(&id) => {
+                break
+            },
+            _ => {},
+        }
+    }
+    test.finish_reload(id);
+    id
+}
+
+fn update(test: &mut TestBridge, id: PluginId) {
+    test.bridge
+        .update_plugins(
+            vec![(
+                Some(id),
+                Some(ClientId::new(1)),
+                Event::ConfigWasWrittenToDisk,
+            )],
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    test.settle(id);
+}
+
+#[test]
+fn manifest_runner_panes_and_initial_ticket() {
+    for (mode, pane, view, visible) in [
+        ("pane", "pane", "on", true),
+        ("pane", "", "on", false),
+        (
+            "describe",
+            r#"pane unless="view" value="off""#,
+            "off",
+            false,
+        ),
+        ("describe", r#"pane unless="view" value="off""#, "on", true),
+    ] {
+        let (_dir, root) = fixture(mode, pane);
+        let mut test = TestBridge::new();
+        let next = test.bridge.next_plugin_id();
+        let panes = test.bridge.panes.clone();
+        let screen = test.receiver::<ScreenInstruction>();
+        let publication = Arc::new(OnceLock::new());
+        let observed = publication.clone();
+        let _hook = test.bridge.plugin_executor.before_load(next, move || {
+            let declared = panes.try_lock().unwrap().scanned(next);
+            let added = screen
+                .try_iter()
+                .any(|(i, _)| matches!(i,ScreenInstruction::AddPlugin(r) if r.plugin_id==next));
+            observed.set((declared, added)).unwrap();
+        });
+        let id = start(
+            &mut test,
+            run(&root).with_configuration(BTreeMap::from([("view".into(), view.into())])),
+        );
+        assert_eq!(publication.get(), Some(&(Some(visible), visible)));
+        assert_eq!(
+            frames(&mut test, id).contains(&"size one argument".into()),
+            visible
+        );
+        update(&mut test, id);
+        test.bridge
+            .resize_plugin(id, 60, 10, tokio::sync::mpsc::channel(1).0)
+            .unwrap();
+        test.settle(id);
+        let log = calls(&root);
+        assert!(
+            log.contains(&format!("load {visible}"))
+                && log.contains("tick")
+                && log.contains("ConfigWasWrittenToDisk"),
+            "{log}"
+        );
+        assert_eq!(log.contains("render"), visible, "{log}");
+        assert_eq!(log.contains("describe"), mode == "describe");
+    }
+}
+
+#[test]
+fn manifest_runner_prepared_peers_and_attachment() {
+    let (_dir, root) = fixture("pane", "pane");
+    let mut test = TestBridge::new();
+    let id = test.bridge.next_plugin_id();
+    test.connect(&[ClientId::new(1), ClientId::new(2)]);
+    let path = root.join("plugin.kdl");
+    let _guard = source::observe(&path.clone(), move |_, phase| {
+        if matches!(phase, source::Phase::Ready(_)) {
+            fs::write(
+                &path,
+                "runner \"exec\"\ncommand \"./peer\" \"manifest-pane\" \"new\"\n",
+            )
+            .unwrap();
+        }
+    });
+    test.bridge
+        .load_plugin(
+            &Some(run(&root)),
+            None,
+            Size { rows: 5, cols: 40 },
+            None,
+            false,
+            Some(ClientId::new(1)),
+            shown(),
+        )
+        .unwrap();
+    test.finish_reload(id);
+    assert_eq!(calls(&root).matches("init one argument").count(), 2);
+    let context = LoadingContext::new(
+        &test.bridge,
+        None,
+        test.bridge.select_plugin(&run(&root)).unwrap(),
+        id,
+        ClientId::new(3),
+        None,
+        Size::default(),
+    )
+    .unwrap();
+    assert!(format!("{:#}", test.load(context).unwrap_err()).contains("declaration changed"));
+    assert!(!calls(&root).contains("init new"));
+}
+
+#[test]
+fn manifest_runner_rejects_before_load() {
+    for (mode, pane, reason) in [
+        ("no-render", "pane", "lacks capability render"),
+        ("describe-false", "pane", "disagrees"),
+        ("describe", "", "disagrees"),
+        ("describe-bad", "pane", "boolean"),
+        ("describe-host", "pane", "forbidden HostCall"),
+        ("init-host", "pane", "forbidden HostCall"),
+    ] {
+        let (_dir, root) = fixture(mode, pane);
+        let mut test = TestBridge::new();
+        let mut context = test.context(1, 1, if pane.is_empty() { "" } else { SOURCE });
+        context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+        let generation = Arc::new(OnceLock::new());
+        let observed = generation.clone();
+        let _guard = source::observe(&root.join("plugin.kdl"), move |g, phase| {
+            if matches!(phase, source::Phase::Ready(_)) {
+                observed.set(g).unwrap();
+            }
+        });
+        let error = format!("{:#}", test.load(context).unwrap_err());
+        assert!(
+            error.contains(reason) && error.contains("exec"),
+            "{mode}: {error}"
+        );
+        assert!(!calls(&root).contains("load"));
+        assert!(matches!(
+            crate::test_env::notification(
+                *generation.get().unwrap(),
+                ClientId::new(1),
+                Event::InputReceived
+            ),
+            PluginInstruction::PluginEvent(..)
+        ));
+        assert!(test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .running_plugins()
+            .is_empty());
+    }
+}
+
+#[test]
+fn manifest_runner_grants() {
+    let (_dir, root) = fixture(
+        "grants",
+        "permissions \"ReadApplicationState\" \"ReadFiles\"",
+    );
+    let mut test = TestBridge::new();
+    let path = test.bridge.permission_cache_path(None).unwrap();
+    let grant = |test: &mut TestBridge| {
+        test.bridge
+            .grant_permissions_to_location(
+                &format!("file:{}", root.display()),
+                vec![PermissionType::ChangeApplicationState],
+                tokio::sync::mpsc::channel(1).0,
+            )
+            .unwrap()
+    };
+    grant(&mut test);
+    let prior = fs::read(&path).unwrap();
+    let id = start(&mut test, run(&root));
+    let log = calls(&root);
+    for answer in ["read Granted", "empty Granted", "mixed Denied"] {
+        assert_eq!(
+            log.matches(&format!("answer {answer} 1")).count(),
+            1,
+            "{log}"
+        );
+    }
+    assert!(log.contains(
+        "'CloseFocus' requires 'ChangeApplicationState'; request it with RequestPluginPermissions"
+    ));
+    assert_eq!(fs::read(path).unwrap(), prior);
+    grant(&mut test);
+    assert!(test.bridge.permission_requests.is_empty());
+    assert!(!test
+        .receiver::<ScreenInstruction>()
+        .try_iter()
+        .any(|(i, _)| matches!(i, ScreenInstruction::RequestPluginPermissions(..))));
+    let host = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .instance_hosts()
+        .into_iter()
+        .find(|(p, _, _)| *p == id)
+        .unwrap()
+        .2;
+    assert_eq!(
+        host.permissions(),
+        Some(HashSet::from([
+            PermissionType::ReadApplicationState,
+            PermissionType::ReadFiles
+        ]))
+    );
+}
+
+#[test]
+fn manifest_runner_configured_and_git() {
+    let (dir, root) = fixture("pane", "");
+    let mut test = TestBridge::new();
+    fs::write(root.join("entry.data"), "input").unwrap();
+    fs::write(
+        root.join("plugin.kdl"),
+        "runner \"example\"\nentrypoint \"entry.data\"\npane\n",
+    )
+    .unwrap();
+    let config = format!(
+        r#"plugin_runners {{ example "{}" "manifest-pane" "configured label"; }}"#,
+        root.join("peer").display()
+    );
+    let table = yinz_config::config::Config::from_kdl(&config, None)
+        .unwrap()
+        .plugin_runners;
+    test.bridge.registry = Arc::new(crate::runner_registry::RunnerRegistry(
+        table,
+        std::env::vars_os,
+    ));
+    let git = RunPlugin {
+        location: RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
+            repo: dir.path().to_str().unwrap().into(),
+            entrypoint: "plugin.kdl".into(),
+            revision: None,
+        }),
+        ..Default::default()
+    };
+    let id = start(&mut test, git);
+    assert!(frames(&mut test, id).contains(&"size configured label".into()));
+    let map = test.bridge.plugin_map.lock().unwrap();
+    let metadata = map.reload_metadata(id).unwrap();
+    assert_eq!(
+        metadata
+            .config
+            .repository_root
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        root
+    );
+    let host = map.instance_hosts().pop().unwrap().2;
+    assert!(host.fixed_grants);
+    assert_eq!(host.permissions(), Some(HashSet::new()));
+}
+
+#[test]
+fn manifest_runner_directed_and_broadcast_pipes() {
+    for cached in [false, true] {
+        let (_dir, root) = fixture("pane", "");
+        let mut test = TestBridge::new();
+        let id = start(&mut test, run(&root));
+        let (_other, peer) = fixture("pipe", "");
+        let shutdown = tokio::sync::mpsc::channel(1).0;
+        for (name, directed, mixed) in [
+            ("direct", true, false),
+            ("skip", false, false),
+            ("mixed", false, true),
+        ] {
+            let mut ids = vec![id];
+            if mixed {
+                ids.push(start(&mut test, run(&peer)));
+            }
+            if cached {
+                for &id in &ids {
+                    test.bridge.cache_plugin_events(id);
+                }
+            }
+            test.bridge
+                .pipe_messages(
+                    vec![(
+                        directed.then_some(id),
+                        None,
+                        PipeMessage::new(
+                            PipeSource::Cli(name.into()),
+                            name,
+                            &None,
+                            &None,
+                            directed,
+                        ),
+                    )],
+                    shutdown.clone(),
+                    None,
+                )
+                .unwrap();
+            if cached {
+                assert!(test.pipe_outcomes().is_empty());
+                test.bridge
+                    .apply_cached_events(ids.clone(), true, shutdown.clone())
+                    .unwrap();
+            }
+            for &id in &ids {
+                test.settle(id);
+            }
+            let mut results = test.pipe_outcomes();
+            assert_eq!(results.len(), 1, "{results:?}");
+            let (stream, result) = results.pop().unwrap();
+            assert_eq!(stream, name);
+            if directed {
+                let error = result.unwrap_err();
+                for part in [
+                    format!("plugin {id}"),
+                    "exec".into(),
+                    "script".into(),
+                    "lacks capability pipe".into(),
+                ] {
+                    assert!(error.contains(&part), "{error}");
+                }
+            } else {
+                result.unwrap();
+            }
+            for id in ids {
+                assert!(!test.bridge.pending_pipes.has_recipient(id));
+            }
+        }
+        assert!(!calls(&root).lines().any(|l| l == "pipe"));
+        assert_eq!(calls(&peer).lines().filter(|l| *l == "pipe").count(), 1);
+    }
+}
+
+#[test]
+fn manifest_runner_cleanup_attempts_and_replacement() {
+    for (reload, interrupt, mode) in [
+        (false, false, "pane"),
+        (false, true, "pane"),
+        (true, true, "pane"),
+        (true, false, "pane"),
+        (false, false, "hang"),
+    ] {
+        let (_dir, root) = fixture(mode, "pane\npermissions \"ReadFiles\"");
+        let mut test = TestBridge::new();
+        let path = root.join("plugin.kdl");
+        let events = Watched::new(Vec::new());
+        let trace = events.clone();
+        let _probe = discovery::observe(&path, move |_, generation, _, event| {
+            trace.lock().push((generation, event))
+        });
+        let process = Arc::new(OnceLock::new());
+        let observed = process.clone();
+        let _guard = source::observe(&path, move |generation, phase| {
+            if let source::Phase::Ready(w) = phase {
+                let _ = observed.set((generation, w.interruption_handle(), w.reaped_status()));
+            }
+        });
+        let id = start(&mut test, run(&root));
+        let (old, handle, status) = process.get().unwrap();
+        let client = ClientId::new(1);
+        let notification =
+            crate::test_env::notification(*old, client, Event::ConfigWasWrittenToDisk);
+        let PluginInstruction::PluginReply(_, _, _, event, reply) = notification else {
+            panic!()
+        };
+        if interrupt {
+            handle.interrupt();
+        }
+        if reload {
+            write(&root, "pipe", "permissions \"ReadApplicationState\"");
+            test.bridge.reload_plugin_with_id(id).unwrap();
+            test.finish_reload(id);
+        } else {
+            test.bridge.unload_plugin(id).unwrap();
+        }
+        use discovery::Event::*;
+        events.wait_until("old runner disposed", rv::default_timeout(), |log| {
+            log.contains(&(*old, Disposed)).then_some(())
+        });
+        assert!(status().is_some());
+        assert!(reply.claim().is_none());
+        let attempts: Vec<_> = events
+            .lock()
+            .iter()
+            .filter_map(|(g, e)| match e {
+                CleanupAttempt(s) if g == old => Some(*s),
+                _ => None,
+            })
+            .collect();
+        if interrupt {
+            assert!(attempts.is_empty());
+        } else {
+            assert_eq!(attempts, ["BeforeClose", "Unload"]);
+        }
+        let log = calls(&root);
+        assert_eq!(
+            log.matches("unload").count(),
+            usize::from(!interrupt),
+            "{log}"
+        );
+        if !interrupt {
+            assert!(log.contains("BeforeClose"), "{log}");
+        }
+        if mode == "hang" {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(status().unwrap().signal().is_some());
+            assert!(!log.contains("cancel"));
+        }
+        if reload {
+            let log = events.lock();
+            let disposed = log.iter().position(|(_, e)| *e == Disposed).unwrap();
+            assert!(
+                log[disposed + 1..]
+                    .iter()
+                    .any(|(g, e)| g != old && *e == Registered),
+                "{log:?}"
+            );
+            drop(log);
+            assert_eq!(test.bridge.panes.lock().unwrap().scanned(id), Some(false));
+            let host = test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .instance_hosts()
+                .pop()
+                .unwrap()
+                .2;
+            assert_eq!(
+                host.permissions(),
+                Some(HashSet::from([PermissionType::ReadApplicationState]))
+            );
+            let shutdown = tokio::sync::mpsc::channel(1).0;
+            test.bridge
+                .plugin_replies(
+                    id,
+                    *old,
+                    vec![(client, event, Some(reply))],
+                    shutdown.clone(),
+                )
+                .unwrap();
+            test.bridge.plugin_tick(id, *old, shutdown);
+            test.settle(id);
+            assert!(!calls(&root).contains("ConfigWasWrittenToDisk"));
+            test.pipe(id, "replacement");
+            test.settle(id);
+            assert_eq!(test.pipe_acknowledgements(), ["replacement"]);
+            assert!(calls(&root).contains("pipe"));
+        }
+    }
+}
+
+#[test]
+fn manifest_runner_failed_update_is_retired() {
+    for mode in ["crash", "timeout"] {
+        let (_dir, root) = fixture(mode, "");
+        let mut test = TestBridge::new();
+        let process = Arc::new(OnceLock::new());
+        let observed = process.clone();
+        let expire = Arc::new(AtomicBool::new(false));
+        let armed = expire.clone();
+        let _guard = source::observe(&root.join("plugin.kdl"), move |g, phase| {
+            if let source::Phase::Ready(w) = phase {
+                assert!(observed
+                    .set((g, w.interruption_handle(), w.reaped_status()))
+                    .is_ok());
+                let armed = armed.clone();
+                let expired = AtomicBool::new(false);
+                w.observe(move |event| {
+                    if armed.load(Ordering::Acquire)
+                        && matches!(event, yinz_steel::worker::Observation::Read)
+                    {
+                        expired.store(true, Ordering::Release);
+                    }
+                    Instant::now()
+                        + if expired.load(Ordering::Acquire) {
+                            Duration::from_secs(31)
+                        } else {
+                            Duration::ZERO
+                        }
+                });
+            }
+        });
+        let id = start(&mut test, run(&root));
+        let (g, handle, status) = process.get().unwrap();
+        let instance = test.instance_id(id, ClientId::new(1));
+        expire.store(mode == "timeout", Ordering::Release);
+        update(&mut test, id);
+        let failure = test
+            .receiver::<PluginInstruction>()
+            .try_iter()
+            .find_map(|(i, _)| match i {
+                PluginInstruction::PluginFailed {
+                    plugin_id,
+                    generation,
+                    instance_id,
+                    error,
+                    failed_to_load: false,
+                    ..
+                } => {
+                    assert_eq!(
+                        (plugin_id, generation, instance_id),
+                        (id, Some(*g), Some(instance))
+                    );
+                    Some(error)
+                },
+                _ => None,
+            })
+            .expect("update failure");
+        if mode == "timeout" {
+            assert!(failure.contains("deadline"), "{failure}");
+        }
+        assert!(handle.process_stopped() && status().is_some());
+        test.bridge
+            .plugin_failed(id, None, Some(*g), Some(instance), failure, false)
+            .unwrap();
+        test.settle(id);
+        update(&mut test, id);
+        test.pipe(id, "retired");
+        test.settle(id);
+        assert_eq!(test.pipe_failures(), ["retired"]);
+        let log = calls(&root);
+        assert_eq!(log.matches("ConfigWasWrittenToDisk").count(), 1, "{log}");
+        assert!(!log.contains("unload"));
+    }
+}
+
+#[test]
+fn manifest_runner_missing_build_output_is_not_launchable() {
+    let (_dir, root) = fixture("pane", "");
+    fs::write(
+        root.join("plugin.kdl"),
+        r#"runner "exec"
+command "./missing"
+build "./peer" "manifest-pane" "build"
+"#,
+    )
+    .unwrap();
+    let mut test = TestBridge::new();
+    let mut context = test.context(1, 1, "");
+    context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+    let error = format!("{:#}", test.load(context).unwrap_err());
+    assert!(
+        error.contains("existing regular file") && error.contains("missing"),
+        "{error}"
+    );
+    assert!(!root.join("calls").exists());
+}
+
+#[test]
+fn manifest_runner_registration_requires_ready_capabilities() {
+    use yinz_types::{command_palette::Command, data::PluginCommand};
+    let (_dir, root) = fixture(
+        "pane",
+        "permissions \"ReadApplicationState\" \"RunCommands\"",
+    );
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let running = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(id, None)
+        .unwrap();
+    let mut instance = running.lock().unwrap();
+    for (command, capability) in [
+        (
+            PluginCommand::CommandPalette(Command::Register {
+                id: "action".into(),
+                title: "Action".into(),
+                registration: "test".into(),
+                static_actions: true,
+            }),
+            "palette",
+        ),
+        (
+            PluginCommand::HttpAssets {
+                prefix: "/".into(),
+                directory: "static".into(),
+            },
+            "web",
+        ),
+    ] {
+        let error = crate::yinz_exports::run_plugin_command(instance.env_mut(), command)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains(&format!("lacks capability {capability}")),
+            "{error:#}"
+        );
+    }
+}

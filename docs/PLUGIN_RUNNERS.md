@@ -15,8 +15,8 @@ parent with synchronous hooks and optional owned callbacks. Its
 [session-free test host](../yinz-plugin-sdk/src/testing.rs) uses the same driver.
 See [dependencies and native checks](../yinz-plugin-sdk/DEPENDENCIES.md).
 
-Non-Steel plugin loading follows in the staged work below. [PLUGINS.md](PLUGINS.md)
-describes the current Steel runtime. The runner-author walk-through and examples
+Linux and macOS sessions load manifest parents and Steel plugins.
+[PLUGINS.md](PLUGINS.md) covers selection, reload and stop. The runner-author walk-through and examples
 belong to #418.
 
 A *runner* is a supervised child process that runs one plugin instance or one
@@ -464,8 +464,8 @@ OS arguments, root, optional entry and opaque JSON. The host supplies identity,
 role, generation and server metadata. The [registry](#runners) supplies a
 fresh spec for each role. Only a retained, verified Steel image can offer
 native compatibility. Paths and overrides use public v1 even for Steel.
-The source loader still selects Steel exclusively. The independent v1 peer
-also exercises ordinary registry launches with supplied inputs.
+The host selects Steel for Scheme files and uses public v1 for manifest
+parents. The independent v1 peer exercises both manifest launch forms.
 
 **Attached Steel worker.** Before reading the typed Ready response,
 `WorkerRuntime` attaches to a fresh Steel-compatible exchange. The runtime
@@ -1340,7 +1340,8 @@ deadline. Failed or interrupted instances skip guest cleanup.
 | Capability | Enables | Host behaviour when the runner lacks it | Status |
 |---|---|---|---|
 | `render` | `render` calls | A plugin that declares a pane fails to load. | **Decision** |
-| `pipe` | `pipe` calls | The host never sends `pipe`; messages to the plugin are refused with a logged diagnostic. | **Decision** |
+| `pipe` | `pipe` calls | A directed pipe fails with the plugin, runner and missing capability in the diagnostic. Broadcasts skip this recipient and continue, succeeding even if every recipient is skipped. Cached pipes keep their original targeting. | **Implemented** |
+| `describe` | Optional pane confirmation for manifest parents | The host uses the manifest alone. | **Implemented** |
 | `palette` | `palette` calls | The host never sends `palette`; the plugin offers no palette entries. | **Decision** |
 | `web` | `web` calls | The host never sends `web`; the plugin offers no web routes. | **Decision** |
 | `workers` | the `worker {name}` role | A plugin that declares workers fails to load. | **Decision** |
@@ -1400,7 +1401,7 @@ disconnects. Queued loads, their workers and running instances keep their
 selection. Repeated notifications from a permanent editor save preserve
 runtime overrides unless the resolved disk table changes. Explicit plugin
 reload creates a new instance. Registration alone starts nothing. Manifest
-selection and loading are separate work.
+reload reads the declarations again and selects from the current registry.
 
 Ordinary runners use the supplied absolute plugin root. A program with a
 slash is absolute or relative to that root. Bare names search the child's
@@ -1468,6 +1469,22 @@ Owners: #391 (runner transport), #401 (runner handle), #404 (runner registry,
 configuration and spawn).
 
 ## Manifest
+
+**Implemented (#406)** · The host prepares one manifest per load and shares
+it across the initial clients. It applies `pane` to the load configuration
+before scheduling initialization. A pane requires `render` and receives
+`initial_render: true`. Headless instances never render, including when
+`unless` matches. The host sends JSON null for the opaque runner payload.
+
+A manifest parent may advertise `describe` in Ready. After Initialize and
+before Load, the host then sends one actorless Describe with the same
+configuration. Return a boolean in `Value::Pane`. Any disagreement with the
+effective declaration, malformed result or host call fails startup. Omit the
+capability to rely on the manifest alone.
+
+Launch targets must already exist or be available through PATH. Yinz does
+not run `build` yet (#408). Nonempty `workers` lists fail before launch
+until #420. Provider discovery is separate (#407).
 
 **Decision** (Q5): `plugin.kdl` describes non-Steel plugins only. Steel plugins
 keep their source declarations and get no manifest.
@@ -2296,14 +2313,14 @@ Optional alias integration (#510) must repeat all 17 Native cases together.
 The ordinary file reader requires neither #510 nor #732.
 #404 looks up and spawns runners,
 #407 interprets provider files, and #420 starts and routes named workers.
-#406 loads plugins, grants permissions and re-resolves the launch path after a
-build (#408), including when a launch target already existed.
+#406 loads plugins, grants permissions and revalidates the prepared launch
+operand before each spawn.
 
 ### Configured runner example
 
 This manifest requires a configured runner named `python` that speaks the runner
 protocol and a `plugin.py` file alongside `plugin.kdl`. The provider declaration
-names a companion JSON file in the same directory.
+names a companion JSON file in the same directory. Omit the workers line to run it today.
 
 ```kdl
 runner "python"
@@ -2346,7 +2363,10 @@ build. The fixture never launched the binary.
 
 **Decision** (Q7): a non-Steel plugin declares its permissions in the manifest
 and receives exactly that set at load, without a prompt. Nothing is written to
-permissions.kdl.
+permissions.kdl. Runtime requests for subsets, including the empty set,
+receive a private Granted result. A request containing any undeclared
+permission receives Denied for the entire request. Neither result changes
+the original grants, and cached grants never override the manifest.
 
 **Decision**: the host check is unchanged. A command outside the set is refused
 by the existing path (`dispatch` → `dispatch_command` →
@@ -2395,7 +2415,7 @@ owning issue.
 | Typed synchronous success models and SDK codec | `yinz-plugin-protocol/src/reply_models.rs`, `reply.rs` | Select and project bare successes for every command | #398 | **Implemented** |
 | Production typed replies | `yinz-plugin-host/src/response.rs`, `yinz_exports.rs` | Check granted results and preserve the decoded Rust API and Steel wire | #516 | **Implemented** |
 | PLUGIN_PROTOCOL.md reference | `docs/PLUGIN_PROTOCOL.md` | #400 generates its `CommandArgs`, `EventPayloads` and `CommandReplies` tables from the typed schema (Q9) | #399, #400 | **Implemented** |
-| Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest preparation follows separately. | #402, #406 | **Implemented** for Steel |
+| Pre-load pane scan | `runner.rs`, `steel/preparation.rs`, `yinz-steel/src/manifest.rs` | Steel prepares the entry and declaration before enqueue and confirms the scan after Initialize. Manifest parents use the same ledger and confirm only when advertising describe. | #402, #406 | **Implemented** |
 | Worker names read after evaluation | `steel/workers.rs` | Steel `DescribeNames` after pane comparison or without a scan, manifest `workers` for other runners | #607, #420 | **Implemented** for private Steel |
 | Agent provider read through the compilation worker | `yinz-plugin-authoring` | Kept for Steel; the manifest's JSON file for other runners | #407 | **Decision** |
 | Extension gates: `PluginConfig::from_run_plugin`, `is_script_plugin`, `main.scm` defaults | `yinz-config`, `yinz-plugin-authoring`, `yinz-types` | Widened to accept `plugin.kdl`; the `main.scm` default stays | #405, #414 | **Decision** |

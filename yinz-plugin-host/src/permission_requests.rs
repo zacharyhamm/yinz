@@ -99,6 +99,9 @@ impl PluginBridge {
         else {
             return Ok(());
         };
+        if instance.host.fixed_grants {
+            return Ok(());
+        }
         let run = self
             .run_plugin_of_plugin_id(plugin_id)
             .context("permission request plugin disappeared")?;
@@ -264,6 +267,9 @@ impl PluginBridge {
             else {
                 continue;
             };
+            if host.fixed_grants {
+                continue;
+            }
             // Never the instance's guest lock: a guest call holds it for as long as it runs, and
             // only this thread can deliver the cancellation that stops one. The permission set
             // and the worker coordinator are shared with the runtime and change here at once,

@@ -766,3 +766,29 @@ fn byte_limit_and_original_parser_diagnostics_native_causes() {
         }
     }
 }
+
+#[test]
+fn manifest_runner_rechecks_only_the_prepared_launch() {
+    let Some(dir) = reader_fixture() else { return };
+    let path = dir.path().join("plugin.kdl");
+    fs::write(
+        &path,
+        "runner \"exec\"\ncommand \"./output\"\nbuild \"make\"\n",
+    )
+    .unwrap();
+    let file = read_manifest(&path, None).unwrap();
+    fs::write(&path, LOOKUP).unwrap();
+    assert!(file
+        .validate_launch()
+        .unwrap_err()
+        .to_string()
+        .contains("existing regular file"));
+    fs::write(dir.path().join("output"), "").unwrap();
+    file.validate_launch().unwrap();
+    fs::remove_file(dir.path().join("output")).unwrap();
+    assert!(file.validate_launch().is_err());
+    read_manifest(&path, None)
+        .unwrap()
+        .validate_launch()
+        .unwrap();
+}

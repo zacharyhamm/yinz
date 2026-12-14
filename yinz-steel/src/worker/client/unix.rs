@@ -129,6 +129,13 @@ impl Owner {
     }
 }
 impl Process {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn stopped(&self) -> bool {
+        !matches!(
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).phase,
+            Retirement::Live
+        )
+    }
     fn poll(&self, probe: bool) -> io::Result<Option<std::process::ExitStatus>> {
         let mut owner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let result = owner.retire(probe);

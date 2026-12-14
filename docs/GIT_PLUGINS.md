@@ -79,7 +79,8 @@ Saved layouts preserve repository declarations with an encoded `git://plugin?rep
 
 Managed revisions remain immutable. Edit a local repository to develop a plugin, or use the existing commands for authored plugin files.
 Yinz reads explicitly selected manifests and validates their declarations on Linux and macOS.
-The host checks runner names against the session configuration. A valid selection still
-reports “manifest plugins cannot be started yet”. No build or launch command runs.
+The host launches the selected [runner](PLUGIN_RUNNERS.md#runners) in the
+manifest directory. Relative launch paths may reach siblings inside the pinned
+repository. Prepare any build output before launch. Yinz skips the build step.
 There is no automatic reload, revision cleanup, or rollback command.
 Builtin Scheme sources must be installed in `<data-dir>/plugins/builtins/` with `cargo x install`.

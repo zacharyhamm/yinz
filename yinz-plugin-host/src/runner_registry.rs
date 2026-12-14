@@ -37,13 +37,6 @@ impl Default for RunnerRegistry {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "ordinary launch inputs will be supplied by the manifest loader"
-    )
-)]
 pub(crate) enum Input {
     Steel(Arc<str>),
     Exec {
@@ -60,12 +53,12 @@ pub(crate) enum Input {
 }
 
 impl RunnerRegistry {
-    /// Validate against this load's snapshot without constructing a runner or scanning Scheme.
-    pub(crate) fn check_manifest(
+    /// Select a manifest runner once per load. Other entries keep the caller's runner.
+    pub(crate) fn manifest(
         &self,
         config: &mut yinz_config::plugins::PluginConfig,
         attempt: Option<&std::sync::OnceLock<String>>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<dyn crate::runner::Runner>>> {
         use yinz_types::input::plugins::{plugin_entry, PluginEntry};
         if config.manifest.is_none() && plugin_entry(&config.path) == PluginEntry::Manifest {
             if matches!(
@@ -80,43 +73,54 @@ impl RunnerRegistry {
             )?);
         }
         let Some(selection) = &mut config.manifest else {
-            return Ok(());
+            return Ok(None);
         };
         let path = selection.identity();
         let marker = yinz_plugin_authoring::LogIdentity::manifest(&config.location, &path).marker();
         if let Some(attempt) = attempt {
             let _ = attempt.set(marker.clone());
         }
-        selection
-            .read(config.repository_root.as_deref())
-            .context(marker.clone())?;
-        let name = selection
-            .runner
-            .as_deref()
-            .context("missing manifest runner")?;
-        let reason = if name != "exec" && !self.0.contains_key(name) {
-            let configured = if self.0.is_empty() {
-                "(none)".to_owned()
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        bail!("{marker} manifest plugins are unsupported on this platform");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let file = selection
+                .read_file(config.repository_root.as_deref())
+                .context(marker.clone())?;
+            let name = selection
+                .runner
+                .as_deref()
+                .context("missing manifest runner")?;
+            let reason = if name != "exec" && !self.0.contains_key(name) {
+                let configured = if self.0.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    // A quoted KDL name can contain a newline followed by another Reason line.
+                    self.0
+                        .keys()
+                        .map(|name| {
+                            if name.contains(char::is_control) {
+                                format!("{name:?}")
+                            } else {
+                                name.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!("unknown plugin runner {name:?}\nconfigured runners: {configured}")
             } else {
-                // A quoted KDL name can contain a newline followed by another Reason line.
-                self.0
-                    .keys()
-                    .map(|name| {
-                        if name.contains(char::is_control) {
-                            format!("{name:?}")
-                        } else {
-                            name.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                if file.manifest.workers.is_empty() {
+                    return Ok(Some(Arc::new(crate::manifest::Manifest {
+                        file,
+                        name: name.to_owned(),
+                    })));
+                }
+                format!("manifest workers are unsupported (runner {name:?})")
             };
-            format!("unknown plugin runner {name:?}\nconfigured runners: {configured}")
-        } else {
-            format!("manifest plugins cannot be started yet (runner {name:?})")
-        };
-        // Keep the source prefix for log attribution and the short reason on its own line.
-        bail!("{marker} {}{MANIFEST_REASON}{reason}", path.display());
+            // Keep the source prefix for log attribution and the short reason on its own line.
+            bail!("{marker} {}{MANIFEST_REASON}{reason}", path.display());
+        }
     }
 
     pub fn steel(&self, source: Arc<str>, path: &Path) -> Result<RunnerSpec> {

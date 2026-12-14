@@ -27,29 +27,38 @@ impl ManifestSelection {
     }
 
     pub fn read(&mut self, repository: Option<&Path>) -> Result<()> {
-        self.runner = None;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            use crate::plugin_manifest::{read_manifest, ManifestLaunch};
-            let file = read_manifest(&self.selected, repository)
-                .with_context(|| format!("read manifest {}", self.selected.display()))?;
-            if file.manifest_dir != self.root {
-                bail!(
-                    "manifest directory changed during selection: {}",
-                    self.selected.display()
-                );
-            }
-            self.runner = Some(match file.manifest.launch {
-                ManifestLaunch::Exec(_) => "exec".into(),
-                ManifestLaunch::Configured { runner, .. } => runner,
-            });
-            Ok(())
+            self.read_file(repository).map(drop)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
+            self.runner = None;
             let _ = repository;
             bail!("manifest plugins are unsupported on this platform")
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn read_file(
+        &mut self,
+        repository: Option<&Path>,
+    ) -> Result<crate::plugin_manifest::ManifestFile> {
+        self.runner = None;
+        use crate::plugin_manifest::{read_manifest, ManifestLaunch};
+        let file = read_manifest(&self.selected, repository)
+            .with_context(|| format!("read manifest {}", self.selected.display()))?;
+        if file.manifest_dir != self.root {
+            bail!(
+                "manifest directory changed during selection: {}",
+                self.selected.display()
+            );
+        }
+        self.runner = Some(match &file.manifest.launch {
+            ManifestLaunch::Exec(_) => "exec".into(),
+            ManifestLaunch::Configured { runner, .. } => runner.clone(),
+        });
+        Ok(file)
     }
 
     pub fn new(selected: PathBuf) -> Result<Self> {

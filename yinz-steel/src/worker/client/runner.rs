@@ -215,7 +215,7 @@ impl Client {
         Group(self.0.group())
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_runtime(&mut self) -> &mut WorkerRuntime {
         &mut self.0
     }
@@ -280,6 +280,23 @@ impl<'a> Group<'a> {
         runtime.initialize_staged(state, init, deadline)
     }
 
+    /// Optional, actorless manifest discovery. Never grant callback authority.
+    pub fn describe(&mut self, configuration: Value) -> Result<Outcome<bool>> {
+        let deadline = self.0.now() + DEADLINE;
+        ensure!(self.0.ordinary, "expected an ordinary runner");
+        self.0
+            .ready()
+            .context("missing runner handshake")?
+            .require("describe")?;
+        let operation = v::Operation::Describe(v::Configuration { configuration });
+        Ok(self
+            .ordinary_call(None, operation, deadline, ResultKind::Value)?
+            .map_result(|r| match r? {
+                Output::Value(Value::Bool(value)) => Ok(value),
+                _ => bail!("expected boolean pane declaration"),
+            }))
+    }
+
     pub fn call(
         &mut self,
         entry: Option<Entry>,
@@ -306,6 +323,26 @@ impl<'a> Group<'a> {
             });
         }
         let deadline = runtime.now() + DEADLINE;
+        let kind = if render {
+            ResultKind::Render
+        } else {
+            ResultKind::Lifecycle
+        };
+        Ok(self
+            .ordinary_call(entry, operation, deadline, kind)?
+            .map_result(|r| match r? {
+                Output::Lifecycle(state) => Ok(state),
+                _ => bail!("expected lifecycle result"),
+            }))
+    }
+    fn ordinary_call(
+        &mut self,
+        entry: Option<Entry>,
+        operation: v::Operation,
+        deadline: Instant,
+        kind: ResultKind,
+    ) -> Result<Outcome<Output>> {
+        let runtime = &mut self.0;
         ensure!(!runtime.failed, "retired runner");
         runtime.admit_process()?;
         let charges = runtime.group.unwrap_or_default();
@@ -327,18 +364,9 @@ impl<'a> Group<'a> {
             entry,
             actor,
         };
-        let kind = if render {
-            ResultKind::Render
-        } else {
-            ResultKind::Lifecycle
-        };
         Ok(runtime
             .submit_call(state, call, deadline, kind, charges)?
-            .ordinary()
-            .map_result(|r| match r? {
-                Output::Lifecycle(state) => Ok(state),
-                _ => bail!("expected lifecycle result"),
-            }))
+            .ordinary())
     }
 }
 
@@ -368,16 +396,23 @@ impl Charges {
         };
         let result = match f.value {
             Ok(value) => {
-                match value {
-                    v::Value::Unit | v::Value::Unchanged => {},
-                    v::Value::Status(s) => state.unloaded = Some(s.finished),
-                    v::Value::Frame(text) => {
-                        // The public frame codec has already bounded the result independently of display.
-                        state.frame = Some(text);
-                    },
-                    _ => bail!("unexpected lifecycle result"),
+                if kind == ResultKind::Value {
+                    let v::Value::Pane(value @ Value::Bool(_)) = value else {
+                        bail!("expected boolean pane declaration")
+                    };
+                    Ok(Output::Value(value))
+                } else {
+                    match value {
+                        v::Value::Unit | v::Value::Unchanged => {},
+                        v::Value::Status(s) => state.unloaded = Some(s.finished),
+                        v::Value::Frame(text) => {
+                            // The public frame codec has already bounded the result independently of display.
+                            state.frame = Some(text);
+                        },
+                        _ => bail!("unexpected lifecycle result"),
+                    }
+                    Ok(Output::Lifecycle(state))
                 }
-                Ok(Output::Lifecycle(state))
             },
             Err(message) => Err(match f.error_detail {
                 Some(v::ErrorDetail::Setup(causes)) => FinishedError::Setup {

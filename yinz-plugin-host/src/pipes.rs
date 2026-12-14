@@ -236,24 +236,23 @@ pub(crate) fn apply_pipe_message_to_plugin(
     running_plugin: &mut RunningPlugin,
     pipe_message: &PipeMessage,
     repl: Option<&ReplDelivery>,
+    directed: bool,
     request: Option<PipeRequestId>,
     plugin_render_assets: &mut Vec<PluginRenderAsset>,
     senders: &ThreadSenders,
 ) -> Result<()> {
     let unavailable = running_plugin.is_unavailable();
-    if let (Some(request), PipeSource::Cli(stream)) = (request, &pipe_message.source) {
-        if !unavailable
-            && repl.is_some_and(|decision| !decision.accepts(stream, &pipe_message.name))
-        {
-            report_pipe_changes(
-                running_plugin,
-                HashMap::new(),
-                Some((request, Err("REPL belongs to a different CLI pipe".into()))),
-                senders,
-            );
-            return Ok(());
-        }
-        running_plugin.pipe_requests.insert(stream.clone(), request);
+    if let (Some(request), PipeSource::Cli(stream)) = (request, &pipe_message.source)
+        && !unavailable
+        && repl.is_some_and(|decision| !decision.accepts(stream, &pipe_message.name))
+    {
+        report_pipe_changes(
+            running_plugin,
+            HashMap::new(),
+            Some((request, Err("REPL belongs to a different CLI pipe".into()))),
+            senders,
+        );
+        return Ok(());
     }
     let env = running_plugin.env();
     let reserved = matches!(&env.plugin_config.location,yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.to_string()=="repl")
@@ -265,14 +264,29 @@ pub(crate) fn apply_pipe_message_to_plugin(
         && !reserved
         && let Err(error) = env.require_capability("pipe")
     {
-        log::error!("{error:#}");
+        let result = if directed {
+            let selected = env
+                .plugin_config
+                .manifest
+                .as_ref()
+                .and_then(|m| m.runner.as_deref())
+                .unwrap_or("steel");
+            let message = format!("plugin {plugin_id} selected runner {selected:?}: {error:#}");
+            log::error!("{message}");
+            Err(message)
+        } else {
+            Ok(())
+        };
         report_pipe_changes(
             running_plugin,
             HashMap::new(),
-            request.map(|r| (r, Err(format!("{error:#}")))),
+            request.map(|r| (r, result)),
             senders,
         );
         return Ok(());
+    }
+    if let (Some(request), PipeSource::Cli(stream)) = (request, &pipe_message.source) {
+        running_plugin.pipe_requests.insert(stream.clone(), request);
     }
     let result = (|| {
         anyhow::ensure!(

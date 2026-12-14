@@ -34,6 +34,14 @@ fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir:
 }
 
 pub(crate) fn script_start_error(config: &PluginConfig) -> String {
+    if let Some(selection) = &config.manifest
+        && let Some(name) = &selection.runner
+    {
+        return format!(
+            "failed to start {} with runner {name:?}",
+            selection.identity().display()
+        );
+    }
     format!(
         "failed to start the script plugin at '{}'",
         config.path.display()
@@ -201,8 +209,12 @@ impl PluginLoader {
     }
 
     pub fn start_plugin(&mut self) -> Result<()> {
-        self.registry
-            .check_manifest(&mut self.plugin_config, None)?;
+        if self.prefetched_source.is_none()
+            && self.runner.grants().is_none()
+            && let Some(runner) = self.registry.manifest(&mut self.plugin_config, None)?
+        {
+            self.runner = runner;
+        }
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             anyhow::ensure!(
@@ -564,7 +576,12 @@ impl PluginLoader {
         // Read before the literal: a guard taken inside it would be held to its end.
         let background = self.panes.lock().unwrap().background(self.plugin_id);
         let surface = self.surface();
+        let grants = self
+            .runner
+            .grants()
+            .map(|permissions| permissions.iter().copied().collect());
         PluginEnv {
+            fixed_grants: grants.is_some(),
             worker_image: self.worker_image.clone(),
             runner: None,
             paths: self.paths.clone(),
@@ -591,7 +608,7 @@ impl PluginLoader {
             owner_client_id: self.client_id,
             plugin_config: self.plugin_config.clone(),
             data_owner: self.data_owner.clone(),
-            permissions: Arc::new(Mutex::new(None)),
+            permissions: Arc::new(Mutex::new(grants)),
             permissions_requested: Arc::new(AtomicBool::new(false)),
             senders: self.senders.clone(),
             plugin_own_data_dir: self.plugin_own_data_dir.clone(),

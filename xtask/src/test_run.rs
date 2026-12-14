@@ -72,6 +72,19 @@ impl TestRun {
         self.witness(&worker)?;
         Ok(worker)
     }
+
+    pub fn retain_v1_runner(&self, sh: &xshell::Shell) -> anyhow::Result<PathBuf> {
+        use xshell::cmd;
+        let cargo = crate::cargo()?;
+        cmd!(sh, "{cargo} build --locked --offline -p yinz-plugin-protocol --bin v1_runner --features test-support")
+            .run()
+            .context("build public protocol test runner")?;
+        let peer = self.path().join("worker/v1_runner");
+        std::fs::copy(crate::project_root().join("target/debug/v1_runner"), &peer)
+            .context("retain public protocol test runner")?;
+
+        Ok(peer)
+    }
 }
 
 #[cfg(test)]

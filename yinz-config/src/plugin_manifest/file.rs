@@ -209,22 +209,7 @@ pub(super) fn read_with(
         pinned_root: pinned_root.map(Path::to_owned),
         cause,
     };
-    let binding = binding::bind(selected, pinned_root.map_or(Mode::Local, Mode::Git))
-        .map_err(|failure| error(match failure {
-            Refusal::Invalid { selected, mode } => {
-                let bytes = selected.as_os_str().as_bytes();
-                let rule = match bytes.rsplit(|&b| b == b'/').next() {
-                    Some(b"" | b"." | b"..") => "selected manifest must end in a filename without a trailing slash, . or ..",
-                    _ if bytes.contains(&0) => "selected manifest must not contain NUL",
-                    _ => {
-                        debug_assert!(matches!(mode, Mode::Git(_)));
-                        "pinned root must be nonempty and contain no NUL"
-                    }
-                };
-                Cause::Invalid(rule)
-            }
-            Refusal::Unproven(initial) => Cause::Binding(Box::new(initial.pass), None),
-        }))?;
+    let binding = bind(selected, pinned_root).map_err(&error)?;
     let operands = &binding.initial().operands;
     let manifest = reader::read_manifest(
         binding.parent(),
@@ -248,22 +233,8 @@ pub(super) fn read_with(
         validate(&binding, declaration, manifest.build.is_some()).map_err(&error)?;
     }
 
-    fn physical(role: &Role) -> Option<&PathBuf> {
-        role.held.as_ref().ok()?.spelling.as_ref().ok()
-    }
     after_validation();
-    let done = binding.complete();
-    let parent = physical(&done.closing.parent);
-    let root = done.closing.pin.as_ref().map_or(parent, physical);
-    let (manifest_dir, containment_root) = match (parent, root) {
-        (Some(parent), Some(root)) if done.confirmed() => (parent.clone(), root.clone()),
-        _ => {
-            return Err(error(Cause::Binding(
-                Box::new(done.initial.pass),
-                Some(Box::new(done.closing)),
-            )))
-        },
-    };
+    let (manifest_dir, containment_root) = confirm(binding).map_err(&error)?;
     Ok(ManifestFile {
         manifest,
         selected: selected.to_owned(),
@@ -271,6 +242,72 @@ pub(super) fn read_with(
         manifest_dir,
         containment_root,
     })
+}
+
+fn bind<'a>(selected: &'a Path, pinned_root: Option<&'a Path>) -> Result<Binding<'a>, Cause> {
+    binding::bind(selected, pinned_root.map_or(Mode::Local, Mode::Git)).map_err(|failure| {
+        match failure {
+            Refusal::Invalid { selected, mode } => {
+                let bytes = selected.as_os_str().as_bytes();
+                let rule = match bytes.rsplit(|&b| b == b'/').next() {
+                    Some(b"" | b"." | b"..") => {
+                        "selected manifest must end in a filename without a trailing slash, . or .."
+                    },
+                    _ if bytes.contains(&0) => "selected manifest must not contain NUL",
+                    _ => {
+                        debug_assert!(matches!(mode, Mode::Git(_)));
+                        "pinned root must be nonempty and contain no NUL"
+                    },
+                };
+                Cause::Invalid(rule)
+            },
+            Refusal::Unproven(initial) => Cause::Binding(Box::new(initial.pass), None),
+        }
+    })
+}
+
+fn confirm(binding: Binding<'_>) -> Result<(PathBuf, PathBuf), Cause> {
+    fn physical(role: &Role) -> Option<&PathBuf> {
+        role.held.as_ref().ok()?.spelling.as_ref().ok()
+    }
+    let done = binding.complete();
+    let parent = physical(&done.closing.parent);
+    let root = done.closing.pin.as_ref().map_or(parent, physical);
+    let (manifest_dir, containment_root) = match (parent, root) {
+        (Some(parent), Some(root)) if done.confirmed() => (parent.clone(), root.clone()),
+        _ => {
+            return Err(Cause::Binding(
+                Box::new(done.initial.pass),
+                Some(Box::new(done.closing)),
+            ))
+        },
+    };
+    Ok((manifest_dir, containment_root))
+}
+
+impl ManifestFile {
+    /// Validate the prepared operand again without reading a different manifest.
+    pub fn validate_launch(&self) -> Result<(), ManifestFileError> {
+        let error = |cause| ManifestFileError {
+            selected: self.selected.clone(),
+            pinned_root: self.pinned_root.clone(),
+            cause,
+        };
+        let binding = bind(&self.selected, self.pinned_root.as_deref()).map_err(&error)?;
+        validate(
+            &binding,
+            Declaration::pre_build_launch(&self.selected, &self.manifest).existing_only(),
+            false,
+        )
+        .map_err(&error)?;
+        let (parent, root) = confirm(binding).map_err(&error)?;
+        if parent != self.manifest_dir || root != self.containment_root {
+            return Err(error(Cause::Invalid(
+                "manifest directories changed before launch",
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn validate(

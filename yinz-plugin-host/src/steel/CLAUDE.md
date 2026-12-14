@@ -1,6 +1,6 @@
 # Steel plugins
 
-Yinz plugins are Scheme modules executed by `yinz-steel`. The user guides are
+Steel plugins are Scheme modules executed by `yinz-steel`. The user guides are
 `docs/PLUGINS.md`, `docs/PLUGIN_SDK.md`, and `docs/PLUGIN_TESTING.md`.
 
 This directory builds the Steel `RunnerSpec` and owns Scheme source preparation,
@@ -10,6 +10,21 @@ process lifetime, actor scopes and delivery and [the worker loop](../plugin_proc
 for named jobs. The engine and guest SDK
 live in `yinz-steel/src`; builtin source assets live in
 `yinz-steel-builtins/assets/plugins`.
+
+## Rules for every runner
+
+Host command checks, actor identity, generation and mailbox routing, pinned
+execution, bounded frames and deadlines, interrupt and group reaping, pane
+publication, rendering and retirement below apply to every runner. Check actual
+supervisor retirement before attempting either BeforeClose or Unload.
+Manifest parents use the prepared manifest and fixed grants, including an
+empty set. Complete permission requests privately through the FIFO without
+prompting or updating the cache. Only an advertised describe confirms the
+effective pane. Skip unsupported broadcast pipes and diagnose directed ones.
+
+Scheme scanning, source guards, confinement, the prompt and grant cache,
+named workers, native compatibility and REPL extensions are Steel-specific.
+External runners are trusted programs.
 
 ## Host authority
 
@@ -35,7 +50,7 @@ replaced through guest configuration.
 
 ## Process and source confinement
 
-Live plugins and named workers run in separate supervised processes, using
+Live Steel plugins and named workers run in separate supervised processes, using
 `yinz_steel::runner_client::Client` with a Steel worker in each. Only the retained
 verified executable may offer native compatibility in production. A path or an
 explicit worker override uses public v1. Do not replace this with the in-process
@@ -116,7 +131,7 @@ deferred job to finish before starting the next job. One rejected job is logged
 without dropping later jobs. Parent disposal cancels and joins every worker before
 replacement. Worker replies and timers carry the worker's generation.
 
-A plugin's pane follows its declaration. The prepare step scans the entry source
+A plugin's pane follows its declaration. Steel preparation scans the entry source
 and records the result in the pane ledger (`plugin_panes.rs`) before the executor
 job is queued, so `AddPlugin` precedes anything `load` sends. After evaluation,
 `PluginProcess::pane_declared` must agree with a readable scan or the load fails.

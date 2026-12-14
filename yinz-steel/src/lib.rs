@@ -40,6 +40,10 @@ enum InterruptTarget {
 }
 
 impl InterruptHandle {
+    pub fn process_stopped(&self) -> bool {
+        matches!(&self.0,InterruptTarget::Process(process) if process.stopped())
+    }
+
     pub fn interrupt(&self) {
         match &self.0 {
             InterruptTarget::Thread(thread) => thread.interrupt(),

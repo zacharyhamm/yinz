@@ -4144,14 +4144,14 @@ fn runner_preparation_attachment() {
     assert_eq!(test.bridge.all_plugin_ids().len(), 2);
 }
 
-const REFUSAL: &str = "manifest plugins cannot be started yet";
+const REFUSAL: &str = "manifest workers are unsupported";
 
 fn manifest_fixture(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("launch"), "").unwrap();
     std::fs::write(
         dir.join("plugin.kdl"),
-        "runner \"exec\"\ncommand \"./launch\"\nbuild \"never-run\"\n",
+        "runner \"exec\"\ncommand \"./launch\"\nworkers \"job\"\nbuild \"never-run\"\n",
     )
     .unwrap();
 }
@@ -4298,8 +4298,8 @@ fn manifest_location_git_toast_shows_runner_failure() {
     let long_manifest = format!("runner \"{long_name}\"\nentrypoint \"launch\"\n");
     for (manifest, reason, expect_list) in [
         (
-            "runner \"exec\"\ncommand \"./launch\"\n",
-            "manifest plugins cannot be started yet (runner \"exec\")",
+            "runner \"exec\"\ncommand \"./launch\"\nworkers \"job\"\n",
+            "manifest workers are unsupported (runner \"exec\")",
             false,
         ),
         (
@@ -4587,7 +4587,11 @@ fn manifest_location_runner_retry_and_git() {
         .contains("(none)"));
     test.bridge.reload_plugin_with_id(id).unwrap();
     manifest_error(&mut test, id, "Demo, alpha");
-    std::fs::write(&path, "runner \"alpha\"\nentrypoint \"launch\"\n").unwrap();
+    std::fs::write(
+        &path,
+        "runner \"alpha\"\nentrypoint \"launch\"\nworkers \"job\"\n",
+    )
+    .unwrap();
     test.bridge.reload_plugin_with_id(id).unwrap();
     manifest_error(&mut test, id, REFUSAL);
     let git = yinz_types::input::git_plugin::GitPlugin {
@@ -4978,7 +4982,7 @@ fn manifest_location_pending_grant_retains_selected_identity() {
     let client = ClientId::new(1);
     let context = test.context(1, 1, "(void)");
     test.load(context).unwrap();
-    // Use a registered fixture for the permission channel only. Manifest execution is disabled.
+    // Exercise cache identity with a prompt-capable Steel fixture under a manifest key.
     let root = tempdir().unwrap();
     let link = root.path().join("alias");
     let first = root.path().join("a");
@@ -5246,3 +5250,7 @@ fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
         RunPluginLocation::File(first)
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "manifest_runner.rs"]
+mod manifest_runner;

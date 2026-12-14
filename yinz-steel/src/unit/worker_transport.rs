@@ -2842,3 +2842,173 @@ read()
     assert!(reply.reply.unwrap_err().contains("unavailable"));
     assert!(input.is_empty());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod manifest_runner_describe_tests {
+    use super::*;
+    use crate::runner_client::{Client, CommandLaunch, Payload};
+
+    fn peer(mode: &str) -> (tempfile::TempDir, Client) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let program = std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap();
+        let mut client = Client::command(
+            CommandLaunch {
+                program: Path::new(&program),
+                args: &[mode.into(), "wire".into()],
+                root: &root,
+                label: "exec",
+                id: "1".into(),
+                overlay: Default::default(),
+                inherited: Default::default(),
+            },
+            Default::default(),
+            |_, _, _| panic!("discovery dispatched a callback"),
+            |_| Ok(()),
+        )
+        .unwrap();
+        client
+            .group()
+            .initialize(
+                Initialization {
+                    plugin: v1::Plugin {
+                        id: 1,
+                        generation: 7,
+                        location: super::super::super::tests::file_params(root.join("plugin.kdl"))
+                            .location,
+                    },
+                    role: v1::Role::Parent,
+                    server: v1::ServerMetadata {
+                        binary: "yinz".into(),
+                        session: None,
+                        incarnation: None,
+                    },
+                },
+                Payload {
+                    root,
+                    entry: None,
+                    runner: Value::Null,
+                },
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        (dir, client)
+    }
+
+    #[test]
+    fn manifest_runner_describe_frame_fit_and_unsent_over() {
+        let (_dir, mut client) = peer("manifest-describe");
+        let call = |configuration| {
+            v1::HostMessage::Call(v1::Call {
+                exchange_id: 3,
+                generation: 7,
+                group: v1::Group::Start,
+                entry: v1::Entry::Enter,
+                actor: None,
+                operation: v1::Operation::Describe(v1::Configuration { configuration }),
+            })
+        };
+        let base = v1::measure(&call(json!({"x":""}))).unwrap();
+        let trace = record_wire(client.test_runtime());
+        for extra in [1, 0] {
+            let cfg = json!({"x":escaped_value(PAYLOAD_CAP+extra,&" ".repeat(base))});
+            assert_eq!(
+                v1::measure(&call(cfg.clone())).unwrap(),
+                PAYLOAD_CAP + extra
+            );
+            let result = client.group().describe(cfg);
+            if extra == 1 {
+                assert!(format!("{:#}", result.unwrap_err()).contains("96 MiB"));
+                assert!(trace.lock().unwrap()[1].is_empty());
+            } else {
+                assert!(result.unwrap().result.unwrap());
+                assert_eq!(trace.lock().unwrap()[1].len(), 4 + PAYLOAD_CAP);
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_runner_describe_retirement() {
+        for (mode, cause) in [
+            ("manifest-describe-host", "forbidden HostCall"),
+            (
+                "manifest-describe-size",
+                "frame payload exceeds 100663296 bytes",
+            ),
+            ("manifest-describe-bad", "boolean"),
+            ("manifest-describe", "exited"),
+        ] {
+            let (_dir, mut client) = peer(mode);
+            let pid = client.test_runtime().process_id();
+            let trace = record_wire(client.test_runtime());
+            if cause == "exited" {
+                client.interruption_handle().interrupt();
+            }
+            let error = client.group().describe(json!({})).unwrap_err();
+            assert!(format!("{error:#}").contains(cause), "{error:#}");
+            let sent = trace.lock().unwrap()[1].len();
+            assert_eq!(sent == 0, cause == "exited");
+            assert!(client.interruption_handle().process_stopped());
+            reaped(pid);
+            assert!(client.group().describe(json!({})).is_err());
+            assert_eq!(trace.lock().unwrap()[1].len(), sent);
+        }
+    }
+
+    #[test]
+    fn manifest_runner_describe_absolute_deadline() {
+        use Observation::*;
+        for stage in ["encoded", "send", "receive", "inside"] {
+            let (_dir, mut client) = peer("manifest-describe");
+            let pid = client.test_runtime().process_id();
+            let start = Instant::now();
+            let deadline = start + DEADLINE;
+            let clock = Arc::new(Mutex::new((start, false)));
+            let observed = clock.clone();
+            client.test_runtime().observe(move |event| {
+                let mut state = observed.lock().unwrap();
+                match event {
+                    Encoded => {
+                        state.0 = if stage == "encoded" {
+                            deadline
+                        } else {
+                            start + Duration::from_secs(7)
+                        }
+                    },
+                    Send(d) => {
+                        assert_eq!(d, deadline);
+                        if stage == "send" {
+                            state.0 = deadline;
+                        }
+                    },
+                    Receive(d) => {
+                        assert_eq!(d, deadline);
+                        state.0 = if stage == "receive" {
+                            deadline
+                        } else {
+                            deadline - Duration::from_nanos(1)
+                        };
+                    },
+                    Validated => state.1 = true,
+                    _ => {},
+                }
+                state.0
+            });
+            let result = client.group().describe(json!({}));
+            assert_eq!(
+                clock.lock().unwrap().1,
+                stage == "inside",
+                "{stage}: {result:?}"
+            );
+            if stage == "inside" {
+                assert!(result.unwrap().result.unwrap());
+            } else {
+                assert!(format!("{:#}", result.unwrap_err()).contains("deadline"));
+                assert!(client.interruption_handle().process_stopped());
+                reaped(pid);
+                assert!(client.group().describe(json!({})).is_err());
+            }
+        }
+    }
+}

@@ -240,10 +240,12 @@ impl LoadingContext {
                 .flatten(),
             )?;
         }
-        self.registry.check_manifest(
+        if let Some(runner) = self.registry.manifest(
             &mut self.plugin_config,
             self.pane_ticket.and(self.manifest_attempt.as_deref()),
-        )?;
+        )? {
+            self.runner = runner;
+        }
         let Some(ticket) = self.pane_ticket else {
             return Ok(true);
         };
@@ -472,36 +474,25 @@ fn close_plugin_instance(
         rp.mark_failed();
     }
 
-    if needs_before_close && !rp.is_disposed() {
-        // Holding the lock means the guest is not running. If the token was set but
-        // never tripped, the guest was idle and `BeforeClose` gets a normal call. If
-        // it tripped, the guest was stopped mid-call, and is not called again: see
-        // `PluginEnv::cancel_tripped`.
-        let was_stopped_mid_call = rp.env().cancel_tripped.load(Ordering::Relaxed);
-        rp.env().cancel.store(false, Ordering::Relaxed);
-        if was_stopped_mid_call || rp.failed {
-            log::warn!(
-                "plugin {plugin_id} was cancelled mid-call, so its BeforeClose is \
-                             skipped"
-            );
-        } else {
-            match apply_before_close_event_to_plugin(plugin_id, client_id, &mut rp, senders.clone())
-            {
-                Ok(()) => {},
-                Err(e) => {
-                    log::error!("{:?}", e);
-                    let stringified_error = format!("{:?}", e).replace("\n", "\n\r");
-                    if !rp.is_disposed() {
-                        handle_plugin_crash(
-                            plugin_id,
-                            rp.env().generation,
-                            Some(rp.instance_id),
-                            stringified_error,
-                            senders.clone(),
-                        );
-                    }
-                },
-            }
+    if needs_before_close && rp.cleanup_eligible() {
+        // An idle cancellation token is safe to clear after taking the guest lock.
+        rp.env().cancel.store(false, Ordering::Release);
+        match apply_before_close_event_to_plugin(plugin_id, client_id, &mut rp, senders.clone()) {
+            Ok(()) => {},
+            Err(e) => {
+                log::error!("{:?}", e);
+                rp.mark_failed();
+                let stringified_error = format!("{:?}", e).replace("\n", "\n\r");
+                if !rp.is_disposed() {
+                    handle_plugin_crash(
+                        plugin_id,
+                        rp.env().generation,
+                        Some(rp.instance_id),
+                        stringified_error,
+                        senders.clone(),
+                    );
+                }
+            },
         }
     }
 
@@ -1079,7 +1070,12 @@ impl PluginBridge {
             let shared = self.plugin_is_shared(&plugin_id);
             if let Some(cache) = self.cached_events_for_pending_plugins.get_mut(&plugin_id) {
                 cache.retain(|message| {
-                    if let EventOrPipeMessage::PipeMessage(client, _, request, load) = message
+                    if let EventOrPipeMessage::PipeMessage(
+                        client,
+                        _,
+                        request,
+                        CachedPipeRoute { load, .. },
+                    ) = message
                         && !instances.iter().any(|((id, owner, _, _), _)| {
                             Self::message_is_directed_at_plugin(
                                 Some(plugin_id),
@@ -1334,7 +1330,7 @@ impl PluginBridge {
                     "failed"
                 } else if !wants_before_close {
                     "unsubscribed"
-                } else if running_plugin.env().cancel_tripped.load(Ordering::Acquire) {
+                } else if !running_plugin.cleanup_eligible() {
                     "interrupted"
                 } else {
                     "deliver"
@@ -1353,38 +1349,23 @@ impl PluginBridge {
                 } else {
                     None
                 };
-                if wants_before_close && !running_plugin.is_disposed() && !running_plugin.failed {
-                    // As in the unload job: holding the lock means the guest is not
-                    // running, and the new instance shares this token, so a set one
-                    // would trap `BeforeClose` here and the new `load()` after it.
-                    // And as there, an instance that was stopped mid-call is not
-                    // called again — see `PluginEnv::cancel_tripped`.
-                    let was_stopped_mid_call = running_plugin
-                        .env()
-                        .cancel_tripped
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    if was_stopped_mid_call {
-                        log::warn!(
-                            "plugin {plugin_id} was cancelled mid-call, so its BeforeClose \
-                                 is skipped before its reload"
-                        );
-                    } else {
-                        running_plugin.env().cancel.store(false, Ordering::Release);
-                        if running_plugin.env().generation.is_some() {
-                            arm_unload_watchdog(
-                                plugin_id,
-                                running_plugin.env().cancel.clone(),
-                                vec![old_instance],
-                            );
-                        }
-                        if let Err(e) = apply_before_close_event_to_plugin(
+                if wants_before_close && running_plugin.cleanup_eligible() {
+                    running_plugin.env().cancel.store(false, Ordering::Release);
+                    if running_plugin.env().generation.is_some() {
+                        arm_unload_watchdog(
                             plugin_id,
-                            client_id,
-                            &mut running_plugin,
-                            senders.clone(),
-                        ) {
-                            log::error!("{:?}", e);
-                        }
+                            running_plugin.env().cancel.clone(),
+                            vec![old_instance],
+                        );
+                    }
+                    if let Err(e) = apply_before_close_event_to_plugin(
+                        plugin_id,
+                        client_id,
+                        &mut running_plugin,
+                        senders.clone(),
+                    ) {
+                        running_plugin.mark_failed();
+                        log::error!("{:?}", e);
                     }
                 }
                 running_plugin.dispose();

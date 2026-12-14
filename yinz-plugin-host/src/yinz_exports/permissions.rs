@@ -40,6 +40,8 @@ pub(super) fn grant_plugin_permissions(
 }
 
 pub(super) fn request_permission(env: &PluginEnv, permissions: Vec<PermissionType>) -> Result<()> {
+    // Fixed requests finish privately at the coordinator, before this cache path.
+    anyhow::ensure!(!env.fixed_grants, "manifest grants are fixed at load");
     // Before either branch: from here on this plugin is waiting for an answer, and a denial it
     // meets in the meantime is a timing problem rather than a missing request. See
     // [`permission_answer_pending`].

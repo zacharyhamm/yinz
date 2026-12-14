@@ -33,6 +33,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         capabilities: vec!["workers".into(), "render".into(), "unknown".into()],
     };
+    if mode.starts_with("manifest-") {
+        ready.capabilities.clear();
+        if mode != "manifest-no-render" {
+            ready.capabilities.push("render".into());
+        }
+        if mode == "manifest-pipe" {
+            ready.capabilities.push("pipe".into());
+        }
+        if mode.starts_with("manifest-describe") {
+            ready.capabilities.push("describe".into());
+        }
+    }
     match mode.as_str() {
         "version" => ready.version = 2,
         "missing" => ready.capabilities.remove(1).clear(),
@@ -49,6 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("expected Initialize")
     };
     assert_eq!(init.exchange_id, 2);
+    if mode.starts_with("manifest-") {
+        return manifest(&mode, init, &mut input, &mut output);
+    }
     if mode.starts_with("host-") {
         return host_script(&mode, init, &mut input, &mut output);
     }
@@ -525,4 +540,187 @@ mod registry {
         }
         Ok(())
     }
+}
+
+fn manifest(
+    mode: &str,
+    init: Initialize,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::current_dir()?;
+    assert_eq!(root, init.root);
+    assert_eq!(init.role, Role::Parent);
+    assert_ne!(init.plugin.generation, 0);
+    assert!(!init.server.binary.is_empty());
+    assert_eq!(init.runner, Json::Null);
+    let mut args = std::env::args().skip(2);
+    let label = args.next().expect("label");
+    if let Some(entry) = init.entry {
+        assert_eq!(entry, root.join("entry.data"));
+        assert_eq!(args.next().as_deref(), entry.to_str());
+    }
+    assert!(args.next().is_none());
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("calls")?;
+    writeln!(
+        log,
+        "init {label} {} {}",
+        init.plugin.id, init.plugin.generation
+    )?;
+    let mut id = 2;
+    let forbidden = |id| {
+        RunnerMessage::HostCall(HostCall {
+            exchange_id: id,
+            actor: None,
+            permission_id: None,
+            command: json!("GetPluginIds"),
+        })
+    };
+    if mode == "manifest-init-host" {
+        CODEC.write_json(output, &forbidden(id))?;
+        let _: HostMessage = CODEC.read_json(input)?;
+        return Ok(());
+    }
+    CODEC.write_json(
+        output,
+        &RunnerMessage::Finished(Finished::success(id, Value::Unit)),
+    )?;
+    let mut changed = false;
+    let mut loaded = false;
+    let mut described = false;
+    let mut dirty = false;
+    while let Ok(HostMessage::Call(call)) = CODEC.read_json(input) {
+        id += 1;
+        assert_eq!(call.exchange_id, id);
+        assert_eq!(call.generation, init.plugin.generation);
+        let mut value = Value::Unit;
+        let mut redraw = false;
+        match call.operation {
+            Operation::Describe(d) => {
+                assert!(!loaded && call.actor.is_none() && mode.starts_with("manifest-describe"));
+                described = true;
+                writeln!(log, "describe")?;
+                if mode == "manifest-describe-host" {
+                    CODEC.write_json(output, &forbidden(id))?;
+                    let _: HostMessage = CODEC.read_json(input)?;
+                    return Ok(());
+                }
+                if mode == "manifest-describe-size" {
+                    output.write_all(&100663297u32.to_be_bytes())?;
+                    output.flush()?;
+                    input.read_exact(&mut [0])?;
+                    return Ok(());
+                }
+                value = Value::Pane(match mode {
+                    "manifest-describe-bad" => json!("true"),
+                    "manifest-describe-false" => json!(false),
+                    _ => json!(d.configuration["view"] != "off"),
+                });
+            },
+            Operation::Load(l) => {
+                assert!(!loaded);
+                assert_eq!(described, mode.starts_with("manifest-describe"));
+                loaded = true;
+                dirty = true;
+                writeln!(log, "load {}", l.initial_render)?;
+                let mut callback =
+                    |command, permission_id| -> Result<_, Box<dyn std::error::Error>> {
+                        CODEC.write_json(
+                            output,
+                            &RunnerMessage::HostCall(HostCall {
+                                exchange_id: id,
+                                actor: Some(call.actor.clone()),
+                                permission_id,
+                                command,
+                            }),
+                        )?;
+                        let HostMessage::HostReply(r) = CODEC.read_json(input)? else {
+                            panic!()
+                        };
+                        assert_eq!(id, r.exchange_id);
+                        id += 1;
+                        assert_eq!(id, r.next_id);
+                        Ok(r.reply)
+                    };
+                callback(
+                    json!({"Subscribe":["Key","ConfigWasWrittenToDisk","BeforeClose"]}),
+                    None,
+                )??;
+                if mode == "manifest-grants" {
+                    callback(json!("GetLayoutDir"), None)??;
+                    let denial = callback(json!("CloseFocus"), None)?.unwrap_err();
+                    assert_eq!(denial,"'CloseFocus' requires 'ChangeApplicationState'; request it with RequestPluginPermissions");
+                    writeln!(log, "{denial}")?;
+                    for (name, list) in [
+                        ("read", json!(["ReadApplicationState"])),
+                        ("empty", json!([])),
+                        (
+                            "mixed",
+                            json!(["ReadApplicationState", "ChangeApplicationState"]),
+                        ),
+                    ] {
+                        callback(json!({"RequestPluginPermissions":list}), Some(name.into()))??;
+                    }
+                    callback(json!("GetLayoutDir"), None)??;
+                }
+            },
+            Operation::PermissionResult(p) => writeln!(
+                log,
+                "answer {} {:?} {}",
+                p.id,
+                p.outcome?,
+                call.actor.unwrap().id
+            )?,
+            Operation::Tick => {
+                writeln!(log, "tick")?;
+                redraw = std::mem::take(&mut dirty);
+            },
+            Operation::Render(_) => {
+                assert!(loaded);
+                writeln!(log, "render")?;
+                value = Value::Frame(format!(
+                    "size {label}{};",
+                    if changed { " edited" } else { "" }
+                ));
+            },
+            Operation::Update(e) => {
+                writeln!(log, "update {}", e.event)?;
+                if e.event == "ConfigWasWrittenToDisk" {
+                    if mode == "manifest-crash" {
+                        return Ok(());
+                    }
+                    if mode == "manifest-timeout" {
+                        output.write_all(&[0])?;
+                        output.flush()?;
+                        input.read_exact(&mut [0])?;
+                        return Ok(());
+                    }
+                }
+                if e.event.get("Key").is_some() || e.event == "ConfigWasWrittenToDisk" {
+                    changed = true;
+                    redraw = true;
+                }
+            },
+            Operation::Pipe(_) => writeln!(log, "pipe")?,
+            Operation::Unload => {
+                writeln!(log, "unload")?;
+                if mode == "manifest-hang" {
+                    input.read_exact(&mut [0])?;
+                    return Ok(());
+                }
+            },
+            Operation::UnloadStatus => value = Value::Status(Status { finished: true }),
+            Operation::Cancel => writeln!(log, "cancel")?,
+            Operation::RetireClient(_) => {},
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut finished = Finished::success(id, value);
+        finished.render_requested = redraw;
+        finished.loaded = loaded;
+        CODEC.write_json(output, &RunnerMessage::Finished(finished))?;
+    }
+    Ok(())
 }

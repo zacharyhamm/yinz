@@ -64,6 +64,7 @@ pub(crate) struct InstanceHost {
     /// The instance's `PluginEnv::plugin_config.location`, refreshed along with it.
     pub location: RunPluginLocation,
     pub manifest_key: Option<String>,
+    pub fixed_grants: bool,
     /// The instance's `PluginEnv::resolved_source_path`.
     pub resolved_source_path: Option<PathBuf>,
     pub shared: bool,
@@ -78,6 +79,9 @@ impl InstanceHost {
     /// Replace the instance's permission set, which its runtime and workers check before each
     /// command and event.
     pub fn set_permissions(&self, permissions: HashSet<PermissionType>) {
+        if self.fixed_grants {
+            return;
+        }
         self.permissions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -749,6 +753,7 @@ impl PluginMap {
                 InstanceHost {
                     location: env.plugin_config.location.clone(),
                     manifest_key: env.plugin_config.local_manifest_key(),
+                    fixed_grants: env.fixed_grants,
                     resolved_source_path: env.resolved_source_path.clone(),
                     shared: env.plugin_config.is_shared(),
                     permissions: env.permissions.clone(),
@@ -957,6 +962,7 @@ pub const CANCELLED_BY_HOST: &str = "plugin cancelled by the host";
 pub type WatchGenerations = Arc<Mutex<HashMap<yinz_types::internal_ids::DataWatchId, u64>>>;
 
 pub struct PluginEnv {
+    pub(crate) fixed_grants: bool,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,
@@ -1400,6 +1406,9 @@ impl RunningPlugin {
         self.runtime.tick()
     }
 
+    pub(crate) fn cleanup_eligible(&self) -> bool {
+        !self.failed && !self.is_disposed() && self.runtime.cleanup_eligible()
+    }
     /// Release thread-bound runtime state while still on the assigned executor.
     pub fn dispose(&mut self) {
         self.runtime.dispose_with_cleanup(!self.failed);
