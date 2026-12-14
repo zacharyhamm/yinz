@@ -346,6 +346,38 @@ fn check_manifest_selection(siblings: [u8; 3]) {
 }
 
 #[test]
+fn extensionless_scheme_link_and_manifest_link_keep_separate_histories() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let script = cwd.join("keys.scm");
+    let manifest = cwd.join("plugin.kdl");
+    std::fs::write(&script, "").unwrap();
+    symlink("keys.scm", cwd.join("current")).unwrap();
+    symlink("keys.scm", &manifest).unwrap();
+    let scheme = LogIdentity::new(&RunPluginLocation::File(script.clone()), &script, &cwd).marker();
+    let selected =
+        LogIdentity::manifest(&RunPluginLocation::File(manifest.clone()), &manifest).marker();
+    let log = cwd.join("log");
+    std::fs::write(&log, format!("{scheme}\n{selected}\n")).unwrap();
+
+    for (name, expected) in [
+        ("./current", &scheme),
+        ("file:current", &scheme),
+        ("./plugin.kdl", &selected),
+        ("file:plugin.kdl", &selected),
+    ] {
+        let target = resolve_log_target(name, None, None, &PluginAliases::default(), &cwd).unwrap();
+        assert_eq!(
+            log_target_tail(&log, &target, 10).unwrap(),
+            format!("{expected}\n"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn explicit_scheme_history_ignores_competing_scripts() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();

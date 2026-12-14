@@ -320,7 +320,8 @@ A failed identity remains available for inspection and reload, including after i
 It distinguishes `not loaded` from a loaded plugin with no log lines. Without an available session, runtime status is unknown.
 
 For a plugin directory named `tools` with alias `my-tools` configured as
-`location="file:tools"`, these look up the same historical manifest marker.
+`location="file:tools"`, these queries share history when they select the
+same manifest. The last example assumes that `plugin_10` is that instance.
 
 ```sh
 yinz plugins log ./tools
@@ -343,6 +344,16 @@ directory. For relative manifests, lookup tries the declaration, then the
 user plugin directory, then the selected site plugin directory, if any.
 An explicit `user_plugin_dir` disables site fallback. Offline lookup cannot
 recover an earlier site selection and can fail if the manifest disappeared.
+
+Each relative spelling resolves independently. If `./tools` exists but
+has no `plugin.kdl`, both `./tools` and `file:tools` stop there and report
+the missing manifest. The full relative path `./tools/plugin.kdl` can
+still find another installation in the user plugin directory. To check
+only the local copy, use an absolute path.
+
+```sh
+yinz plugins log "$PWD/tools/plugin.kdl"
+```
 
 After you delete `keys.scm` from the working directory, `yinz plugins log ./keys.scm`
 still shows the deleted script's history if the fallback search finds

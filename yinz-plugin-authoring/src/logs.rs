@@ -148,7 +148,17 @@ pub fn resolve_log_target(
                     && !run.relative_path.as_ref().is_some_and(|relative| {
                         roots.clone().any(|root| root.join(relative).is_dir())
                     }) => {},
-            Err(error) => return Err(error).context("resolve plugin manifest"),
+            Err(error) => {
+                // An extensionless link can name a Scheme source even though
+                // the selector classifies only the literal declaration.
+                if declared.extension().is_none() && declared.is_file() {
+                    let source = source_path(declared, cwd);
+                    if plugin_entry(&source) == PluginEntry::Steel {
+                        return Ok(LogTarget::File(source));
+                    }
+                }
+                return Err(error).context("resolve plugin manifest");
+            },
         }
         return Ok(LogTarget::File(source_path(path, cwd)));
     }
