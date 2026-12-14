@@ -90,6 +90,21 @@ pub fn declaration(path: &Path, pin: Option<&Path>) -> Result<String> {
     }
 }
 
+/// File errors already display the selection and the complete nested diagnostic.
+pub fn file_diagnostic(error: &anyhow::Error) -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        error
+            .downcast_ref::<ManifestFileError>()
+            .map(ToString::to_string)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = error;
+        None
+    }
+}
+
 fn refusal(operation: &str, name: &str) -> String {
     let alternative = match operation {
         "format" => "use the runner's formatter",
@@ -179,11 +194,10 @@ pub fn check(
             inspect_manifest(&selection.selected, pin, source, true, |manifest, lines| {
                 report = declarations(manifest, lines)
             })
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            .context("inspect manifest")?;
         anyhow::ensure!(
             file.manifest_dir == selection.root,
-            "manifest directory changed during selection: {}",
-            selection.selected.display()
+            "manifest directory changed during selection"
         );
         let root = file.manifest_dir;
         let manifest = file.manifest;
@@ -202,7 +216,10 @@ pub fn check(
             ManifestLaunch::Configured { runner, .. } => {
                 let cmd = runners
                     .get(runner)
-                    .with_context(|| format!("unknown plugin runner {runner:?}"))?;
+                    .with_context(|| {
+                        let names = runners.keys().collect::<Vec<_>>();
+                        format!("unknown plugin runner {runner:?}. Check plugin_runners in your configuration. Configured runners: {names:?}")
+                    })?;
                 executable(
                     &root,
                     &cmd.program,
@@ -228,9 +245,10 @@ pub fn check(
     match result {
         Ok(launch) => (report, launch),
         Err(error) => {
-            report
-                .diagnostics
-                .push(format!("{}: {error:#}", selection.selected.display()));
+            report.diagnostics.push(
+                file_diagnostic(&error)
+                    .unwrap_or_else(|| format!("{}: {error:#}", selection.selected.display())),
+            );
             (report, None)
         },
     }

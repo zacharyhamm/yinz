@@ -2289,6 +2289,83 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_direct_scheme_link_preserves_manifest_leaf_rules() {
+        use std::os::unix::fs::symlink;
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("current");
+        symlink("plugins/demo.scm", &link).unwrap();
+        let url = format!("file:{}", link.display());
+        let run = |args: &[&str]| cli(&root, args).output().unwrap();
+        let text = output_text(run(&["check", &url]));
+        assert!(text.contains("demo.scm checks successfully"), "{text}");
+        assert_eq!(
+            success(run(&["check", &url, "--json"]))["diagnostics"],
+            json!([])
+        );
+
+        let leaf = root.join("plugin.kdl");
+        symlink("plugins/demo.scm", &leaf).unwrap();
+        failure(
+            run(&["check", &format!("file:{}", leaf.display())]),
+            "without following symlinks",
+        );
+    }
+
+    #[test]
+    fn manifest_cli_diagnostics_and_runner_recovery() {
+        let dir = fixture();
+        let root = dir.path();
+        let file = root.join("plugins/demo/plugin.kdl");
+        let diagnostic = |args: &[&str]| {
+            let out = cli(root, args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}");
+            if args.contains(&"--json") {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let errors = report["diagnostics"].as_array().unwrap();
+                assert_eq!(errors.len(), 1, "{report}");
+                errors[0].as_str().unwrap().to_owned()
+            } else {
+                String::from_utf8(out.stderr).unwrap()
+            }
+        };
+        fs::write(&file, "invalid").unwrap();
+        for args in [
+            &["format", "demo", "--check"][..],
+            &["write", "demo", "--file", "missing"],
+            &["edit", "demo", "--file", "missing"],
+            &["test", "demo", "--kind", "unit"],
+            &["check", "demo"],
+            &["check", "demo", "--json"],
+        ] {
+            let msg = diagnostic(args);
+            for part in [
+                "plugins/demo/plugin.kdl",
+                "at byte 0",
+                "unknown manifest field",
+                "expected",
+            ] {
+                assert_eq!(msg.matches(part).count(), 1, "{args:?}: {msg}");
+            }
+        }
+        fs::write(&file, "runner \"Custom\"\nentrypoint \"entry\"").unwrap();
+        for names in [r#"["custom"]"#, "[]"] {
+            if names == "[]" {
+                fs::write(root.join("config.kdl"), "user_plugin_dir \"./plugins\"").unwrap();
+            }
+            for args in [&["check", "demo"][..], &["check", "demo", "--json"]] {
+                let msg = diagnostic(args);
+                assert!(
+                    msg.contains("unknown plugin runner \"Custom\"")
+                        && msg.contains("plugin_runners")
+                        && msg.contains(&format!("Configured runners: {names}")),
+                    "{msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn manifest_cli_selection_reports_and_refusals() {
         let dir = fixture();
         let root = dir.path();
@@ -2615,7 +2692,10 @@ build "./build""#,
         )
         .unwrap();
         for name in ["file:demo", "file:demo/plugin.kdl"] {
+            fs::remove_file(root.join("started")).unwrap();
+            fs::remove_file(folder.join("observed.json")).unwrap();
             success(run(name));
+            assert!(root.join("started").exists(), "{name}");
             assert_eq!(observed(&folder)["config"], json!({}));
         }
         let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();

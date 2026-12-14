@@ -48,6 +48,14 @@ impl Targets<'_> {
                     Some(std::env::current_dir().context("resolve plugin working directory")?),
                 )
                 .context("resolve plugin URL")?;
+                // Direct Scheme URLs use the resolved filename, even for an
+                // extensionless link. The URL parser preserves a plugin.kdl leaf.
+                if let RunPluginLocation::File(path) = &url.location
+                    && yinz_server::plugin_authoring::authoring::is_script_plugin(path)
+                    && path.is_file()
+                {
+                    return Ok(None);
+                }
                 Some(&url)
             } else {
                 alias

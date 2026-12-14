@@ -12,6 +12,10 @@ fn manifest_check_selection_and_mutations() {
     fs::write(&scheme, "original").unwrap();
     assert_eq!(managed(dir, "demo", true).unwrap(), scheme);
     fs::write(&target, "invalid").unwrap();
+    let error = require_scheme(&target, None, "write").unwrap_err();
+    let file_error = error.downcast_ref::<ManifestFileError>().unwrap();
+    assert_eq!(file_error.selected, target);
+    assert_eq!(file_diagnostic(&error), Some(file_error.to_string()));
     for name in ["demo", "demo/plugin.kdl"] {
         assert_eq!(managed(dir, name, true).unwrap(), target);
         assert!(crate::write(dir, name, "new", true, false, dir).is_err());

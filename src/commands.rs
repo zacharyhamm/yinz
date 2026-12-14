@@ -1475,6 +1475,25 @@ pub(crate) fn plugins(
     command: yinz_cli::args::Plugins,
     opts: &CliArgs,
 ) -> anyhow::Result<()> {
+    use yinz_cli::args::Plugins::{Edit, Format, Test, Write};
+    let scheme_operation = matches!(
+        command,
+        Edit { .. } | Format { .. } | Test { .. } | Write { .. }
+    );
+    run_plugins(paths, command, opts).map_err(|error| {
+        // Render refusal diagnostics only here so library callers retain typed errors.
+        if scheme_operation && let Some(message) = manifest::file_diagnostic(&error) {
+            return anyhow::Error::msg(message);
+        }
+        error
+    })
+}
+
+fn run_plugins(
+    paths: &yinz_runtime::RuntimePaths,
+    command: yinz_cli::args::Plugins,
+    opts: &CliArgs,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     use yinz_cli::args::Plugins as PluginsCli;
     let selection = if matches!(command, PluginsCli::Log { .. }) {
@@ -1851,13 +1870,8 @@ pub(crate) fn plugins(
                 .map(|path| match manifest::declaration(path, None) {
                     Ok(runner) => serde_json::json!({"path":path,"runner":runner}),
                     Err(error) => {
-                        // The file error already renders its path and nested read or parse error.
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        let diagnostic = error
-                            .downcast_ref::<yinz_config::plugin_manifest::ManifestFileError>()
-                            .map_or_else(|| error.to_string(), ToString::to_string);
-                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                        let diagnostic = error.to_string();
+                        let diagnostic =
+                            manifest::file_diagnostic(&error).unwrap_or_else(|| error.to_string());
                         serde_json::json!({"path":path,"diagnostic":diagnostic})
                     },
                 })

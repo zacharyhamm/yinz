@@ -72,8 +72,10 @@ file named exactly `plugin.kdl` and cannot be a symlink.
 [Git plugins](GIT_PLUGINS.md) require an explicit manifest entrypoint.
 
 The host accepts `exec` or a configured runner name. Names are case-sensitive.
-An unknown runner diagnostic names the manifest and lists the session's configured
-runners. For example, if the list includes `python`, change `runner "Python"`
+When a runner is unknown, `plugins check` lists the names in the effective
+`plugin_runners` configuration. An empty list (`[]`) means no runners are
+configured. Add the runner to `plugin_runners` or correct the spelling in the
+manifest. For example, if the list includes `python`, change `runner "Python"`
 to `runner "python"`. Yinz starts the runner in the manifest directory.
 Only run trusted plugins. External programs run with the server user's access.
 The manifest grants exactly the listed host permissions without a prompt.
