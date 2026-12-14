@@ -346,7 +346,7 @@ fn check_manifest_selection(siblings: [u8; 3]) {
 }
 
 #[test]
-fn extensionless_scheme_link_and_manifest_link_keep_separate_histories() {
+fn scheme_links_and_manifest_link_keep_separate_histories() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -354,7 +354,9 @@ fn extensionless_scheme_link_and_manifest_link_keep_separate_histories() {
     let script = cwd.join("keys.scm");
     let manifest = cwd.join("plugin.kdl");
     std::fs::write(&script, "").unwrap();
-    symlink("keys.scm", cwd.join("current")).unwrap();
+    for name in ["current", "current.v2", "current.lua"] {
+        symlink("keys.scm", cwd.join(name)).unwrap();
+    }
     symlink("keys.scm", &manifest).unwrap();
     let scheme = LogIdentity::new(&RunPluginLocation::File(script.clone()), &script, &cwd).marker();
     let selected =
@@ -365,6 +367,8 @@ fn extensionless_scheme_link_and_manifest_link_keep_separate_histories() {
     for (name, expected) in [
         ("./current", &scheme),
         ("file:current", &scheme),
+        ("./current.v2", &scheme),
+        ("file:current.v2", &scheme),
         ("./plugin.kdl", &selected),
         ("file:plugin.kdl", &selected),
     ] {
@@ -374,6 +378,9 @@ fn extensionless_scheme_link_and_manifest_link_keep_separate_histories() {
             format!("{expected}\n"),
             "{name}"
         );
+    }
+    for name in ["./current.lua", "file:current.lua"] {
+        assert!(resolve_log_target(name, None, None, &PluginAliases::default(), &cwd).is_err());
     }
 }
 

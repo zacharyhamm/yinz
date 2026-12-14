@@ -2686,7 +2686,9 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
         );
     }
     fs::remove_file(cwd.join("keys.scm")).unwrap();
-    std::os::unix::fs::symlink(user.join("keys.scm"), cwd.join("current")).unwrap();
+    for name in ["current", "current.v2"] {
+        std::os::unix::fs::symlink(user.join("keys.scm"), cwd.join(name)).unwrap();
+    }
     fs::rename(cwd.join("tools"), cwd.join("original")).unwrap();
     fs::write(
         &log,
@@ -2718,6 +2720,8 @@ fn manifest_log_host_and_offline_cli_select_only_the_declared_marker() {
             ("./keys.scm", cwd.join("keys.scm")),
             ("./current", user.join("keys.scm")),
             ("file:current", user.join("keys.scm")),
+            ("./current.v2", user.join("keys.scm")),
+            ("file:current.v2", user.join("keys.scm")),
             ("script", selected.join("keys.scm")),
         ] {
             let api = plugin_log_lines(&env, name, 100, &log).unwrap();

@@ -149,9 +149,8 @@ pub fn resolve_log_target(
                         roots.clone().any(|root| root.join(relative).is_dir())
                     }) => {},
             Err(error) => {
-                // An extensionless link can name a Scheme source even though
-                // the selector classifies only the literal declaration.
-                if declared.extension().is_none() && declared.is_file() {
+                // A link with an unrecognized name can still point to a Scheme source.
+                if plugin_entry(declared) == PluginEntry::Other && declared.is_file() {
                     let source = source_path(declared, cwd);
                     if plugin_entry(&source) == PluginEntry::Steel {
                         return Ok(LogTarget::File(source));
