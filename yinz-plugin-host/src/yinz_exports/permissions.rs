@@ -47,14 +47,17 @@ pub(super) fn request_permission(env: &PluginEnv, permissions: Vec<PermissionTyp
         .store(true, atomic::Ordering::SeqCst);
     // Cached grants take effect synchronously; every answer still carries its runtime identity.
     use yinz_types::input::layout::RunPluginLocation;
-    let location = match (&env.plugin_config.location, &env.resolved_source_path) {
-        (RunPluginLocation::File(_), Some(path)) => RunPluginLocation::File(
-            yinz_runtime::common_path::source_path(path, &env.plugin_cwd),
-        ),
-        (location, _) => location.clone(),
-    };
+    let key = env.plugin_config.local_manifest_key().unwrap_or_else(|| {
+        match (&env.plugin_config.location, &env.resolved_source_path) {
+            (RunPluginLocation::File(_), Some(path)) => RunPluginLocation::File(
+                yinz_runtime::common_path::source_path(path, &env.plugin_cwd),
+            ),
+            (location, _) => location.clone(),
+        }
+        .to_string()
+    });
     if PermissionCache::from_path(env.paths.permissions_cache().to_path_buf())
-        .check_permissions(location.to_string(), &permissions)
+        .check_permissions(key, &permissions)
     {
         env.permissions
             .lock()

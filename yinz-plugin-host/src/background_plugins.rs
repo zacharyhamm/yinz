@@ -27,33 +27,44 @@ fn status_error(error: &str) -> String {
 }
 
 impl PluginBridge {
+    pub(crate) fn select_plugin(&self, run: &RunPlugin) -> Result<PluginConfig> {
+        PluginConfig::select_in(
+            run,
+            [
+                self.user_plugin_dir.as_deref(),
+                self.site_plugin_dir.as_deref(),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+    }
+
     pub(super) fn normalize_plugin(&self, mut run: RunPlugin) -> RunPlugin {
-        if let Some(location) = self.resolved_plugin_locations.get(&run.location) {
-            run.location = location.clone();
-            return run;
-        }
+        use yinz_config::plugins::FileSelection;
         if let RunPluginLocation::File(path) = &run.location {
-            // Identity lookup must not read source bytes on the plugin thread.
-            let resolved = PluginConfig::from_run_plugin(&run).and_then(|config| {
-                let directories = [
-                    self.user_plugin_dir.as_deref(),
-                    self.site_plugin_dir.as_deref(),
-                ];
-                let paths = std::iter::once(config.path.clone())
-                    .chain(config.fallback_paths(directories.into_iter().flatten()));
-                for path in paths {
-                    match std::fs::metadata(&path) {
-                        Ok(metadata) => return metadata.is_file().then_some(path),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                        Err(_) => return None,
-                    }
-                }
-                None
-            });
-            run.location = RunPluginLocation::File(yinz_runtime::common_path::source_path(
-                resolved.as_deref().unwrap_or(path),
-                &self.yinz_cwd,
-            ));
+            let directories = [
+                self.user_plugin_dir.as_deref(),
+                self.site_plugin_dir.as_deref(),
+            ];
+            let selection = PluginConfig::select_file(&run, directories.into_iter().flatten());
+            run.location = match selection {
+                Ok(FileSelection::Manifest(manifest)) => {
+                    RunPluginLocation::File(manifest.identity())
+                },
+                _ if self.resolved_plugin_locations.contains_key(&run.location) => {
+                    self.resolved_plugin_locations[&run.location].clone()
+                },
+                Ok(FileSelection::Steel(Some(selected))) if selected.is_file() => {
+                    RunPluginLocation::File(yinz_runtime::common_path::source_path(
+                        &selected,
+                        &self.yinz_cwd,
+                    ))
+                },
+                _ => RunPluginLocation::File(yinz_runtime::common_path::source_path(
+                    path,
+                    &self.yinz_cwd,
+                )),
+            };
         }
         run
     }
@@ -96,7 +107,14 @@ impl PluginBridge {
                 .unwrap()
                 // Identity is fixed at load; the guest may be waiting for this thread's reply.
                 .cached_metadata(id)
-                .and_then(|metadata| metadata.resolved_source_path.clone())
+                .and_then(|metadata| {
+                    metadata
+                        .config
+                        .manifest
+                        .as_ref()
+                        .map(|manifest| manifest.identity())
+                        .or_else(|| metadata.resolved_source_path.clone())
+                })
         {
             // This belongs to this load, even if its declaration's symlink has moved.
             return RunPlugin {
@@ -108,6 +126,16 @@ impl PluginBridge {
     }
 
     fn matches_location(&self, id: PluginId, run: &RunPlugin, target: &RunPlugin) -> bool {
+        let loaded_key = self
+            .plugin_config_of_plugin_id(id)
+            .and_then(|config| config.local_manifest_key());
+        let target_key = self
+            .select_plugin(target)
+            .ok()
+            .and_then(|config| config.local_manifest_key());
+        if loaded_key.is_some() || target_key.is_some() {
+            return loaded_key == target_key;
+        }
         let declaration = |run: &RunPlugin| match &run.location {
             RunPluginLocation::File(path) => Some(
                 self.yinz_cwd.join(
@@ -176,7 +204,7 @@ impl PluginBridge {
             .get_run_plugin()
             .context("unknown plugin alias")?;
         self.remember_plugin_location(&run);
-        PluginConfig::from_run_plugin(&run)
+        self.select_plugin(&run)
             .with_context(|| format!("Failed to resolve plugin: {}", run.location))?;
         let existing = self.identities().into_iter().find(|(id, other)| {
             self.matches_location(*id, other, &run)

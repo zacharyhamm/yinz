@@ -65,6 +65,9 @@ impl PermissionCache {
         granted.get(plugin_name).or_else(|| {
             let cwd = std::env::current_dir().ok()?;
             let normalize = |name: &str| {
+                if name.starts_with("yinz-manifest:") || name.starts_with("yinz-native-file:") {
+                    return None;
+                }
                 let location =
                     yinz_runtime::plugin_location::parse_plugin_location(name, Some(cwd.clone()))
                         .ok();

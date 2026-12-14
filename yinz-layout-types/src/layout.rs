@@ -754,11 +754,10 @@ impl RunPluginLocation {
 impl fmt::Display for RunPluginLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
         match self {
-            Self::File(path) => write!(
-                f,
-                "{}",
-                path.clone().into_os_string().into_string().unwrap()
-            ),
+            Self::File(path) => match path.to_str() {
+                Some(path) => f.write_str(path),
+                None => f.write_str(&crate::plugins::native_key("yinz-native-file", path)),
+            },
             Self::Yinz(tag) => write!(f, "{}", tag),
             Self::Git(plugin) => write!(f, "{}", plugin.descriptor()),
         }

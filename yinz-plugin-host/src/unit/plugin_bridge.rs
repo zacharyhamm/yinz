@@ -57,6 +57,7 @@ fn plugin_config(configuration: &[(&str, &str)]) -> PluginConfig {
     PluginConfig {
         repository_root: None,
         installed_commit: None,
+        manifest: None,
         path: PathBuf::from("test-plugin"),
         _allow_exec_host_cmd: false,
         location: yinz_runtime::plugin_location::parse_plugin_location("yinz:tab-bar", None)

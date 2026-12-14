@@ -12,16 +12,10 @@ mod git_plugin;
 pub use git_plugin::{git_plugin_from_descriptor, validate_git_plugin};
 
 /// The URL a plugin location names; the host keys plugin data and identities by it.
-///
-/// # Panics
-///
-/// Panics if a file location's path is not valid UTF-8.
 pub fn location_url(location: &RunPluginLocation) -> Url {
     let url = match location {
-        RunPluginLocation::File(path) => format!(
-            "file:{}",
-            path.clone().into_os_string().into_string().unwrap()
-        ),
+        RunPluginLocation::File(path) if path.to_str().is_none() => location.to_string(),
+        RunPluginLocation::File(_) => format!("file:{location}"),
         RunPluginLocation::Yinz(tag) => format!("yinz:{}", tag),
         RunPluginLocation::Git(plugin) => plugin.descriptor(),
     };
@@ -123,11 +117,8 @@ fn parse_location(
         .decode_utf8_lossy()
         .into_owned();
 
-    if std::path::Path::new(decoded_path.as_str())
-        .extension()
-        .and_then(|ext| ext.to_str())
-        == Some("lua")
-    {
+    use yinz_layout_types::plugins::{plugin_entry, PluginEntry};
+    if plugin_entry(std::path::Path::new(&decoded_path)) == PluginEntry::Lua {
         return Err(PluginsConfigError::UnsupportedLuaPlugin(
             location.to_owned(),
         ));
@@ -180,7 +171,7 @@ fn parse_location(
             let declared_path = Some(path.clone());
             #[cfg(not(target_arch = "wasm32"))]
             let path = if resolve {
-                path.canonicalize().unwrap_or(path)
+                canonical_location(path)
             } else {
                 path
             };
@@ -198,6 +189,21 @@ fn parse_location(
         _ => Err(PluginsConfigError::InvalidUrlScheme(url.to_string())),
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn canonical_location(path: PathBuf) -> PathBuf {
+    use yinz_layout_types::plugins::{plugin_entry, PluginEntry, MANIFEST_NAME};
+    if plugin_entry(&path) == PluginEntry::Manifest {
+        // Preserve the reader's final-component policy even for location-only callers.
+        return path
+            .parent()
+            .and_then(|dir| dir.canonicalize().ok())
+            .map(|dir| dir.join(MANIFEST_NAME))
+            .unwrap_or(path);
+    }
+    path.canonicalize().unwrap_or(path)
+}
+
 /// Refresh an incoming launch request without changing identities of running instances.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refresh_file_identity(request: &mut RunPluginOrAlias) {
@@ -209,7 +215,7 @@ pub fn refresh_file_identity(request: &mut RunPluginOrAlias) {
         && let RunPluginLocation::File(location) = &mut plugin.location
     {
         let declared = path_on_this_host(plugin.declared_path.as_ref().unwrap_or(location));
-        *location = declared.canonicalize().unwrap_or(declared);
+        *location = canonical_location(declared);
     }
 }
 
@@ -225,7 +231,10 @@ pub fn path_on_this_host(declared: &std::path::Path) -> PathBuf {
 
 /// Expand a plugin path using the home directory of the machine loading it.
 fn expand_plugin_path(path: PathBuf) -> PathBuf {
-    match shellexpand::full(&path.to_string_lossy()) {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    match shellexpand::full(text) {
         Ok(expanded) => PathBuf::from(expanded.as_ref()),
         Err(e) => {
             log::error!("Failed to shell expand plugin path: {}", e);

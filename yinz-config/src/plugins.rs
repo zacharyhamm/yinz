@@ -11,13 +11,77 @@ use {
     yinz_types::input::layout::RunPluginLocation,
 };
 
+use yinz_types::input::plugins::{native_key, plugin_entry, PluginEntry, MANIFEST_NAME};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct ManifestSelection {
+    pub selected: PathBuf,
+    pub root: PathBuf,
+    /// Set only after the manifest and its declarations have been validated.
+    pub runner: Option<String>,
+}
+
+impl ManifestSelection {
+    pub fn identity(&self) -> PathBuf {
+        self.root.join(MANIFEST_NAME)
+    }
+
+    pub fn read(&mut self, repository: Option<&Path>) -> Result<()> {
+        self.runner = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use crate::plugin_manifest::{read_manifest, ManifestLaunch};
+            let file = read_manifest(&self.selected, repository)
+                .with_context(|| format!("read manifest {}", self.selected.display()))?;
+            if file.manifest_dir != self.root {
+                bail!(
+                    "manifest directory changed during selection: {}",
+                    self.selected.display()
+                );
+            }
+            self.runner = Some(match file.manifest.launch {
+                ManifestLaunch::Exec(_) => "exec".into(),
+                ManifestLaunch::Configured { runner, .. } => runner,
+            });
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = repository;
+            bail!("manifest plugins are unsupported on this platform")
+        }
+    }
+
+    pub fn new(selected: PathBuf) -> Result<Self> {
+        let parent = selected.parent().context("missing manifest parent")?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let root = parent
+            .canonicalize()
+            .with_context(|| format!("resolve manifest directory {}", parent.display()))?;
+        Ok(Self {
+            selected,
+            root,
+            runner: None,
+        })
+    }
+}
+
+pub enum FileSelection {
+    Steel(Option<PathBuf>),
+    Manifest(ManifestSelection),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PluginConfig {
     /// Path of the plugin, see resolve_source for lookup semantics
     pub path: PathBuf,
     /// Allow command execution from plugin
     pub _allow_exec_host_cmd: bool,
-    /// Original location of the
+    /// Stable repository descriptor, builtin tag or selected file identity.
     pub location: RunPluginLocation,
     /// Custom configuration for this plugin
     pub initial_userspace_configuration: PluginUserConfiguration,
@@ -32,6 +96,8 @@ pub struct PluginConfig {
     pub repository_root: Option<PathBuf>,
     #[serde(default)]
     pub installed_commit: Option<String>,
+    #[serde(default)]
+    pub manifest: Option<ManifestSelection>,
 }
 
 /// Read one candidate script source. `Ok(None)` means only that nothing is there, so the search can
@@ -101,74 +167,183 @@ impl PluginConfig {
             },
         }
     }
-    pub fn from_run_plugin(run_plugin: &RunPlugin) -> Option<PluginConfig> {
-        let configured = match &run_plugin.location {
-            RunPluginLocation::Git(plugin) => Some(PluginConfig {
-                repository_root: None,
-                installed_commit: None,
-                path: plugin.entrypoint.clone(),
-                _allow_exec_host_cmd: run_plugin._allow_exec_host_cmd,
-                location: run_plugin.location.clone(),
-                initial_userspace_configuration: run_plugin.configuration.clone(),
-                initial_cwd: run_plugin.initial_cwd.clone(),
-                relative_path: None,
-            }),
-            RunPluginLocation::File(path) => {
-                let declared = run_plugin.declared_path.as_ref().unwrap_or(path);
-                let resolved = yinz_runtime::plugin_location::path_on_this_host(declared);
-                // Ownership and cache paths are created before source loading canonicalizes
-                // the entrypoint. Every spelling of an existing file must share its identity.
-                let location = match resolved.canonicalize() {
-                    Ok(path) => RunPluginLocation::File(path),
-                    Err(_) if resolved != *declared => RunPluginLocation::File(resolved.clone()),
-                    Err(_) => run_plugin.location.clone(),
-                };
-                Some(PluginConfig {
-                    repository_root: None,
-                    installed_commit: None,
-                    location,
-                    path: resolved,
-                    _allow_exec_host_cmd: run_plugin._allow_exec_host_cmd,
-                    initial_userspace_configuration: run_plugin.configuration.clone(),
-                    initial_cwd: run_plugin.initial_cwd.clone(),
-                    relative_path: run_plugin.relative_path.clone(),
-                })
+    pub fn from_run_plugin(run: &RunPlugin) -> Option<Self> {
+        Self::resolve_in(run, []).ok()
+    }
+
+    pub fn resolve_in<'a>(
+        run: &RunPlugin,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Self> {
+        let mut config = Self::select_in(run, directories)?;
+        if let Some(manifest) = &mut config.manifest {
+            manifest.read(None)?;
+        }
+        Ok(config)
+    }
+
+    /// Select by metadata alone, before assigning ownership or consulting the runner registry.
+    pub fn select_in<'a>(
+        run: &RunPlugin,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Self> {
+        let mut config = Self::declaration(run)?;
+        if let RunPluginLocation::File(path) = &run.location {
+            match config.candidate(directories)? {
+                FileSelection::Manifest(manifest) => {
+                    config.location = RunPluginLocation::File(manifest.identity());
+                    config.manifest = Some(manifest);
+                },
+                FileSelection::Steel(_) => {
+                    // Preserve the declared Steel identity until source publication.
+                    if let Ok(canonical) = config.path.canonicalize() {
+                        config.location = RunPluginLocation::File(canonical);
+                    } else if config.path != *run.declared_path.as_ref().unwrap_or(path) {
+                        config.location = RunPluginLocation::File(config.path.clone());
+                    }
+                },
+            }
+        }
+        Ok(config)
+    }
+
+    fn declaration(run: &RunPlugin) -> Result<Self> {
+        let path = match &run.location {
+            RunPluginLocation::Git(source) => {
+                yinz_runtime::plugin_location::validate_git_plugin(source)
+                    .map_err(|e| anyhow!(e))?;
+                source.entrypoint.clone()
             },
-            RunPluginLocation::Yinz(tag) => {
-                let tag = tag.to_string();
-                if BUILTIN_PLUGIN_NAMES.contains(&tag.as_str()) {
-                    Some(PluginConfig {
-                        repository_root: None,
-                        installed_commit: None,
-                        path: PathBuf::from(&tag),
-                        _allow_exec_host_cmd: run_plugin._allow_exec_host_cmd,
-                        location: yinz_runtime::plugin_location::parse_plugin_location(
-                            &format!("yinz:{}", tag),
-                            None,
-                        )
-                        .ok()?,
-                        initial_userspace_configuration: run_plugin.configuration.clone(),
-                        initial_cwd: run_plugin.initial_cwd.clone(),
-                        // A builtin is named by a tag, not by a path, so there is no relative
-                        // form of it to keep.
-                        relative_path: None,
-                    })
-                } else {
-                    None
-                }
+            RunPluginLocation::Yinz(tag) if BUILTIN_PLUGIN_NAMES.contains(&tag.as_str()) => {
+                tag.as_str().into()
             },
+            RunPluginLocation::Yinz(tag) => bail!("unknown builtin {tag}"),
+            RunPluginLocation::File(path) => yinz_runtime::plugin_location::path_on_this_host(
+                run.declared_path.as_ref().unwrap_or(path),
+            ),
         };
-        configured.filter(|plugin| {
-            plugin.is_builtin()
-                || matches!(
-                    plugin
-                        .path
-                        .extension()
-                        .and_then(|extension| extension.to_str()),
-                    Some("scm" | "ss" | "sld")
-                )
+        Ok(Self {
+            path,
+            location: run.location.clone(),
+            relative_path: run.relative_path.clone(),
+            initial_cwd: run.initial_cwd.clone(),
+            _allow_exec_host_cmd: run._allow_exec_host_cmd,
+            initial_userspace_configuration: run.configuration.clone(),
+            repository_root: None,
+            installed_commit: None,
+            manifest: None,
         })
     }
+
+    /// Metadata-only lookup for a fresh file identity. A selected manifest's
+    /// final component must never be passed through source_path.
+    pub fn select_file<'a>(
+        run: &RunPlugin,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<FileSelection> {
+        Self::declaration(run)?.candidate(directories)
+    }
+
+    pub fn local_manifest(&self) -> Option<&ManifestSelection> {
+        match self.location {
+            RunPluginLocation::File(_) => self.manifest.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn local_manifest_key(&self) -> Option<String> {
+        self.local_manifest()
+            .map(|m| native_key("yinz-manifest", &m.identity()))
+    }
+
+    /// A rootless overlay may refer to a directory available only on the loading host.
+    pub fn overlay_identity(run: &RunPlugin) -> Result<Option<PathBuf>> {
+        if let RunPluginLocation::File(path) = &run.location {
+            let declared = run.declared_path.as_ref().unwrap_or(path);
+            if run
+                .relative_path
+                .as_ref()
+                .is_some_and(|p| p.is_relative() && !p.as_os_str().is_empty())
+                && plugin_entry(declared) != PluginEntry::Lua
+                && fs::symlink_metadata(declared)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Self::select_in(run, [])?.manifest.map(|m| m.identity()))
+    }
+
+    fn candidate<'a>(
+        &self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<FileSelection> {
+        let kind = plugin_entry(&self.path);
+        if kind == PluginEntry::Lua {
+            bail!("Lua plugins are no longer supported; migrate to Steel Scheme");
+        }
+        let mut tried = Vec::new();
+        for path in std::iter::once(self.path.clone()).chain(self.fallback_paths(directories)) {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tried.push(format!("'{}'", path.display()));
+                    continue;
+                },
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to read the plugin at '{}'", path.display())
+                    })
+                },
+            };
+            // Never canonicalize or follow the final manifest name, even for a dangling link.
+            let selected = if kind == PluginEntry::Manifest && !meta.is_dir() {
+                path
+            } else if meta.is_dir() || (meta.is_symlink() && path.is_dir()) {
+                let selected = path.join(MANIFEST_NAME);
+                fs::symlink_metadata(&selected)
+                    .with_context(|| format!("expected manifest {}", selected.display()))?;
+                selected
+            } else if kind == PluginEntry::Steel {
+                // Steel has always followed the final link and searched again on ENOENT.
+                if meta.is_symlink()
+                    && fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    tried.push(format!("'{}'", path.display()));
+                    continue;
+                }
+                return Ok(FileSelection::Steel(Some(path)));
+            } else {
+                bail!("unsupported plugin file {}", path.display());
+            };
+            return ManifestSelection::new(selected).map(FileSelection::Manifest);
+        }
+        if kind == PluginEntry::Steel {
+            // A missing Scheme source is still a valid declaration.
+            return Ok(FileSelection::Steel(None));
+        }
+        bail!(
+            "failed to find the plugin '{}'; looked in: {}",
+            self.path.display(),
+            tried.join(", ")
+        )
+    }
+
+    /// Revisit the saved declaration when retrying. Keep the published identity
+    /// until a replacement has actually loaded.
+    pub fn reselect_manifest<'a>(
+        &mut self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<()> {
+        if matches!(self.location, RunPluginLocation::File(_)) {
+            self.manifest = match self.candidate(directories)? {
+                FileSelection::Manifest(manifest) => Some(manifest),
+                FileSelection::Steel(_) => None,
+            };
+        }
+        Ok(())
+    }
+
     /// Read Scheme source, trying the declared path first and the user plugin directory only
     /// when a relative declaration is missing. Explicit absolute paths never fall back.
     /// Return the selected path so reload and diagnostics retain the same source identity.
@@ -178,7 +353,7 @@ impl PluginConfig {
 
     /// Candidate paths after the declared path, in the caller's search order.
     pub fn fallback_paths<'a>(
-        &'a self,
+        &self,
         directories: impl IntoIterator<Item = &'a Path>,
     ) -> impl Iterator<Item = PathBuf> {
         let relative = self.relative_path.as_deref().unwrap_or(&self.path);
@@ -189,9 +364,12 @@ impl PluginConfig {
     }
 
     pub fn resolve_source_in<'a>(
-        &'a self,
+        &self,
         directories: impl IntoIterator<Item = &'a Path>,
     ) -> Result<(PathBuf, String)> {
+        if self.manifest.is_some() || plugin_entry(&self.path) == PluginEntry::Manifest {
+            bail!("a plugin manifest is not Scheme source");
+        }
         if matches!(self.location, RunPluginLocation::Git(_)) {
             let root = self
                 .repository_root
@@ -216,28 +394,25 @@ impl PluginConfig {
             ));
         }
 
-        let mut tried = vec![self.path.clone()];
-        if let Some(source) = read_source_file(&self.path)? {
-            return Ok((self.path.clone(), source));
+        let directories: Vec<_> = directories.into_iter().collect();
+        let FileSelection::Steel(path) = self.candidate(directories.iter().copied())? else {
+            bail!("a plugin manifest is not Scheme source");
+        };
+        if let Some(path) = path
+            && let Some(source) = read_source_file(&path)?
+        {
+            return Ok((path, source));
         }
-
-        for path in self.fallback_paths(directories) {
-            if let Some(source) = read_source_file(&path)? {
-                return Ok((path, source));
-            }
-            tried.push(path);
-        }
-
-        let tried = tried
-            .iter()
+        let tried = std::iter::once(self.path.clone())
+            .chain(self.fallback_paths(directories))
             .map(|path| format!("'{}'", path.display()))
             .collect::<Vec<_>>()
             .join(", ");
-        Err(anyhow!(
+        bail!(
             "failed to find the plugin '{}'; looked in: {}",
             self.path.display(),
             tried
-        ))
+        )
     }
 
     pub fn is_builtin(&self) -> bool {

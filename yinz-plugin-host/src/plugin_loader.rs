@@ -199,6 +199,7 @@ impl PluginLoader {
     }
 
     pub fn start_plugin(&mut self) -> Result<()> {
+        self.registry.check_manifest(&mut self.plugin_config)?;
         {
             let mut plugin_map = self.plugin_map.lock().unwrap();
             anyhow::ensure!(

@@ -5973,6 +5973,59 @@ plugins {{ custom location="file:/c.scm"; }}"#
     }
 
     #[test]
+    fn manifest_location_overlay_shared_alias() {
+        let peer = ClientId::new(2);
+        let f = Fixture::new(&[CLIENT, peer]);
+        let tools = f.dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(
+            tools.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"demo\"\n",
+        )
+        .unwrap();
+        let alias = |name: &str| {
+            format!(
+                r#"plugins {{ panel location="file:{name}"; }}
+load_plugins {{ panel; }}"#
+            )
+        };
+        f.apply(CLIENT, &alias("/first.scm"), false, false).unwrap();
+        f.apply(
+            peer,
+            &format!(
+                r#"overlay_tab_plugins {{ "file:{}"; panel; }}"#,
+                tools.display()
+            ),
+            false,
+            false,
+        )
+        .unwrap();
+        let before = [CLIENT, peer].map(|id| f.client_config(id));
+        let error = f
+            .apply(
+                CLIENT,
+                &alias(tools.join("plugin.kdl").to_str().unwrap()),
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("Duplicate resolved plugin in overlay_tab_plugins: panel"),
+            "{error:#}"
+        );
+        assert_eq!([CLIENT, peer].map(|id| f.client_config(id)), before);
+        f.apply(CLIENT, &alias("/other.scm"), false, false).unwrap();
+        assert_eq!(
+            f.client_config(peer)
+                .resolved_overlay_tab_plugins()
+                .unwrap()[1]
+                .location,
+            "file:///other.scm"
+        );
+    }
+
+    #[test]
     fn plugin_runners_attachment_revalidates_changed_aliases() {
         for all in [true, false] {
             check_shadowed_client_tabs(
@@ -10916,5 +10969,62 @@ mod named_layout_reconfigure {
         )
         .unwrap();
         assert_saved(&fixture);
+    }
+}
+
+#[test]
+fn manifest_location_background_search_and_atomic_rejection() {
+    for name in ["tools", "tools/plugin.kdl"] {
+        for site in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut session = SessionConfiguration::default();
+            let dir = if site {
+                session.site_plugin_dir = Some(root.path().join("site"));
+                root.path().join("site/tools")
+            } else {
+                root.path().join("plugins/tools")
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("plugin.kdl"),
+                "runner \"exec\"\ncommand \"demo\"\n",
+            )
+            .unwrap();
+            let apply = |session: &mut SessionConfiguration, fragment: String| {
+                session.reconfigure_runtime_config(
+                    &CLIENT,
+                    fragment,
+                    None,
+                    Some(root.path()),
+                    &yinz_runtime::ConfigSearch::empty(),
+                )
+            };
+            apply(
+                &mut session,
+                format!(
+                    r#"plugins {{ panel location="file:{name}"; }}
+load_plugins {{ panel; }}"#
+                ),
+            )
+            .unwrap();
+            apply(&mut session, r#"plugin_runners { demo "ok"; }"#.into()).unwrap();
+            let before = session.get_client_configuration(&CLIENT);
+            assert_eq!(before.plugin_runners["demo"].program, "ok");
+            assert_eq!(before.background_plugins.len(), 1);
+            let error = apply(
+                &mut session,
+                format!(
+                    r#"user_plugin_dir "{}/empty"
+plugin_runners {{ demo "changed"; }}"#,
+                    root.path().display()
+                ),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Failed to resolve plugin"),
+                "{error:#}"
+            );
+            assert_eq!(session.get_client_configuration(&CLIENT), before);
+        }
     }
 }

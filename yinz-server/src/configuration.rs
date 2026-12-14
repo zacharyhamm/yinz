@@ -258,15 +258,28 @@ fn effective_font_features(
         .collect()
 }
 
-fn validate_background_plugins(config: &Config) -> Result<()> {
+fn validate_background_plugins(
+    config: &Config,
+    config_dir: Option<&Path>,
+    search: &yinz_runtime::ConfigSearch,
+    site: Option<&Path>,
+) -> Result<()> {
+    let site = site.filter(|_| config.options.user_plugin_dir.is_none());
+    let user = search.user_plugin_dir_or_default(
+        config.options.user_plugin_dir.clone(),
+        config_dir.map(Path::to_owned),
+    );
     for declaration in &config.background_plugins {
         let mut declaration = declaration.clone();
         declaration.populate_run_plugin_if_needed(&config.plugins);
         let run = declaration
             .get_run_plugin()
             .with_context(|| format!("unknown load_plugins alias: {declaration:?}"))?;
-        yinz_config::plugins::PluginConfig::from_run_plugin(&run)
-            .with_context(|| format!("Failed to resolve plugin: {}", run.location))?;
+        yinz_config::plugins::PluginConfig::select_in(
+            &run,
+            [user.as_deref(), site].into_iter().flatten(),
+        )
+        .with_context(|| format!("Failed to resolve plugin: {}", run.location))?;
     }
     Ok(())
 }
@@ -768,7 +781,12 @@ impl SessionConfiguration {
                     config.resolve_plugin_repositories(config_file_path, config_dir, search)
                 })
                 .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))?;
-        validate_background_plugins(&new_config)?;
+        validate_background_plugins(
+            &new_config,
+            config_dir,
+            search,
+            self.site_plugin_dir.as_deref(),
+        )?;
         let (definitions, only) =
             Config::runner_fragment(&stringified_config).map_err(|e| anyhow!("{e}"))?;
         for name in definitions.keys() {

@@ -196,6 +196,11 @@ impl Config {
         &self,
         mut tabs: Vec<PaneTabDescriptor>,
     ) -> Result<Vec<PaneTabDescriptor>, String> {
+        #[derive(Eq, PartialEq, Ord, PartialOrd)]
+        enum Target {
+            Manifest(std::path::PathBuf),
+            Location(yinz_types::input::layout::RunPluginLocation),
+        }
         let mut seen = BTreeSet::new();
         for (tab, declaration) in tabs
             .iter_mut()
@@ -204,10 +209,10 @@ impl Config {
             let name = &declaration.location;
             let run = yinz_runtime::plugin_location::run_plugin_from_url(&tab.location)
                 .map_err(|error| format!("Invalid overlay_tab_plugins entry {name:?}: {error}"))?;
-            if crate::plugins::PluginConfig::from_run_plugin(&run).is_none() {
-                return Err(format!("Invalid overlay_tab_plugins plugin: {name}"));
-            }
-            if !seen.insert(run.location.clone()) {
+            let identity = crate::plugins::PluginConfig::overlay_identity(&run)
+                .map_err(|_| format!("Invalid overlay_tab_plugins plugin: {name}"))?
+                .map_or_else(|| Target::Location(run.location.clone()), Target::Manifest);
+            if !seen.insert(identity) {
                 return Err(format!(
                     "Duplicate resolved plugin in overlay_tab_plugins: {name}"
                 ));

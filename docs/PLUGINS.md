@@ -14,7 +14,14 @@ overlay_tab_plugins {
 
 Entries follow the configured order. Each entry names a plugin alias or location.
 Aliases provide plugin configuration and the working directory. An omitted label
-uses the entry name. Duplicate resolved locations and invalid entries are configuration errors.
+uses the entry name. Malformed entries, invalid aliases, known unsupported files
+and duplicate resolved locations are configuration errors. A known directory
+and an alias for its `plugin.kdl` count as one location.
+
+When a relative `file:` target is absent at parse time, the parser lacks the
+session's plugin directories. Even `file:missing.wasm` could name a directory.
+Yinz keeps that spelling for lookup when the tab loads. A still missing or
+unsupported target fails then, before runner validation.
 Use `overlay_tab_plugins {}` to disable grouping.
 
 `LaunchPlugin` and `LaunchOrFocusPlugin` open the group and select the requested
@@ -43,6 +50,25 @@ Reloading configuration leaves an existing group's descriptors and running plugi
 unchanged. Hiding and revealing the group preserves it. Close the group and launch
 it again, or restart the session, to apply a changed list.
 
+## File locations and manifests
+
+Yinz tries the declared path first. For a missing relative path it then tries
+the user plugin directory and finally the site plugin directory. Setting
+`user_plugin_dir` explicitly disables site lookup. An existing invalid candidate
+stops the search. Absolute paths have no fallback.
+
+On Linux and macOS, `file:tools` naming a directory containing `plugin.kdl`
+and `file:tools/plugin.kdl` select the same plugin. They share ownership, cache
+and permission grants. Parent directories may be symlinks. The final manifest
+must be a regular file with that exact name and cannot be a symlink.
+[Git plugins](GIT_PLUGINS.md) require an explicit manifest entrypoint.
+
+The host accepts `exec` or a configured runner name. Names are case-sensitive.
+An unknown runner diagnostic names the manifest and lists the session's configured
+runners. For example, if the list includes `python`, change `runner "Python"`
+to `runner "python"`. After validation, Yinz reports “manifest plugins cannot be
+started yet”. It runs neither the build nor the launch command.
+
 ## Steel Scheme
 
 Scheme sources use `.scm`, `.ss`, or `.sld`. All builtin plugins use Steel.
@@ -51,8 +77,7 @@ work, workers, data, and terminal UI. Read [the test API](PLUGIN_TESTING.md) for
 unit tests and disposable-session tests.
 
 [Plugin runners and protocol v1](PLUGIN_RUNNERS.md#runners) describes how to
-register external commands. The source loader currently selects only Steel.
-Registering a runner does not enable manifest loading.
+register external commands. Only Steel plugins can currently start.
 
 Save this source as `hello.scm`:
 

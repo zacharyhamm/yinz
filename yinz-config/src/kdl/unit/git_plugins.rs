@@ -187,3 +187,41 @@ fn server_assets_resolve_config_and_layout_repository_aliases() {
         );
     }
 }
+
+#[test]
+fn manifest_location_aliases() {
+    for name in ["plugin.kdl", "tools/plugin.kdl"] {
+        let config = Config::from_kdl(
+            &format!(r#"plugins {{ panel repo="./tools" entrypoint="{name}"; }}"#),
+            None,
+        )
+        .unwrap();
+        let RunPluginLocation::Git(source) = &config.plugins.aliases["panel"].location else {
+            panic!()
+        };
+        assert_eq!(source.entrypoint, std::path::Path::new(name));
+        assert_eq!(
+            Config::from_kdl(&config.to_string(false).unwrap(), None)
+                .unwrap()
+                .plugins,
+            config.plugins
+        );
+    }
+    for name in [
+        "",
+        "tools",
+        "../plugin.kdl",
+        "plugin.kdl/",
+        "Plugin.kdl",
+        "other.kdl",
+    ] {
+        assert!(
+            Config::from_kdl(
+                &format!(r#"plugins {{ panel repo="./tools" entrypoint="{name}"; }}"#),
+                None
+            )
+            .is_err(),
+            "{name}"
+        );
+    }
+}

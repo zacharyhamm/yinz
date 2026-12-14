@@ -2,6 +2,7 @@
 use std::path::{Component, Path, PathBuf};
 use url::Url;
 use yinz_layout_types::git_plugin::{GitPlugin, GitRevision};
+use yinz_layout_types::plugins::{plugin_entry, PluginEntry, DEFAULT_GIT_ENTRY};
 
 /// Check a Git plugin declaration: its repository, entrypoint and revision.
 pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
@@ -27,8 +28,8 @@ pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
             .components()
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
         || !matches!(
-            plugin.entrypoint.extension().and_then(|ext| ext.to_str()),
-            Some("scm" | "ss" | "sld")
+            plugin_entry(&plugin.entrypoint),
+            PluginEntry::Steel | PluginEntry::Manifest
         )
     {
         return Err("entrypoint must be a relative Scheme file inside the repository");
@@ -102,7 +103,7 @@ pub fn git_plugin_from_descriptor(value: &str) -> Result<GitPlugin, &'static str
     }
     let plugin = GitPlugin {
         repo: repo.ok_or("Git plugin requires repo")?,
-        entrypoint: entrypoint.unwrap_or_else(|| Path::new("main.scm").to_owned()),
+        entrypoint: entrypoint.unwrap_or_else(|| Path::new(DEFAULT_GIT_ENTRY).to_owned()),
         revision,
     };
     validate_git_plugin(&plugin)?;

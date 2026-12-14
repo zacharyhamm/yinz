@@ -228,6 +228,17 @@ impl LoadingContext {
     ///
     /// Answers whether to queue the load; the caller reports preparation failures.
     pub(super) fn declare_pane(&mut self, senders: &ThreadSenders) -> Result<bool> {
+        if self.pane_ticket.is_some_and(|ticket| ticket.reload) {
+            self.plugin_config.reselect_manifest(
+                [
+                    self.user_plugin_dir.as_deref(),
+                    self.site_plugin_dir.as_deref(),
+                ]
+                .into_iter()
+                .flatten(),
+            )?;
+        }
+        self.registry.check_manifest(&mut self.plugin_config)?;
         let Some(ticket) = self.pane_ticket else {
             return Ok(true);
         };
@@ -300,6 +311,11 @@ impl LoadingContext {
             .child()
             .context("failed to create plugin /data")?;
         let plugin_own_data_dir = temporary_data_dir.path().to_path_buf();
+        let manifest_key = plugin_config.local_manifest_key();
+        let owner = match &manifest_key {
+            Some(key) => Url::parse(key).context("encode manifest identity")?,
+            None => yinz_runtime::plugin_location::location_url(&plugin_config.location),
+        };
         // Canonical file identity can change on reload; /cache belongs to the existing plugin.
         let plugin_own_cache_dir = plugin_bridge
             .plugin_map
@@ -309,10 +325,19 @@ impl LoadingContext {
             .unwrap_or_else(|| {
                 paths
                     .cache_dir()
-                    .join(make_plugin_url_path_safe(
-                        yinz_runtime::plugin_location::location_url(&plugin_config.location)
-                            .to_string(),
-                    ))
+                    .join(match &manifest_key {
+                        Some(key) => {
+                            use sha2::{Digest, Sha256};
+                            format!(
+                                "manifest-{}",
+                                Sha256::digest(key.as_bytes())
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect::<String>()
+                            )
+                        },
+                        None => make_plugin_url_path_safe(owner.to_string()),
+                    })
                     .join("plugin_cache")
             });
         let configuration = plugin_bridge.plugin_configuration(client_id);
@@ -333,9 +358,7 @@ impl LoadingContext {
             data_owner = previous
                 .as_ref()
                 .map(|metadata| metadata.data_owner.clone())
-                .unwrap_or_else(|| {
-                    yinz_runtime::plugin_location::location_url(&plugin_config.location)
-                });
+                .unwrap_or(owner);
             let resolved_source_path = previous.and_then(|metadata| metadata.resolved_source_path);
             plugin_map.remember_plugin(
                 plugin_id,
@@ -629,9 +652,9 @@ impl PluginBridge {
                 // Even resolution failures complete asynchronously. Keep their initial
                 // pipes pending until the failure instruction supplies the diagnostic.
                 self.loading_plugins.insert((plugin_id, run.clone()));
-                let plugin_config = match PluginConfig::from_run_plugin(&run) {
-                    Some(plugin_config) => plugin_config,
-                    None => {
+                let plugin_config = match self.select_plugin(&run) {
+                    Ok(plugin_config) => plugin_config,
+                    Err(error) => {
                         self.panes
                             .lock()
                             .unwrap()
@@ -640,7 +663,7 @@ impl PluginBridge {
                             &self.senders,
                             None,
                             plugin_id,
-                            format!("Failed to resolve plugin: {}", run.location),
+                            format!("Failed to resolve plugin: {}: {error:#}", run.location),
                             Some(client_id),
                         );
                         return Ok((plugin_id, client_id));
@@ -1153,6 +1176,7 @@ impl PluginBridge {
             plugin_config.path = source.entrypoint.clone();
             plugin_config.repository_root = None;
             plugin_config.installed_commit = None;
+            plugin_config.manifest = None;
         }
         let tab_index = self.tab_index_of_plugin_id(plugin_id);
         let Some((rows, columns)) = self.size_of_plugin_id(plugin_id) else {
@@ -1458,17 +1482,14 @@ impl PluginBridge {
     }
     pub fn reload_plugin(&mut self, run_plugin: &RunPlugin) -> Result<()> {
         self.remember_plugin_location(run_plugin);
-        if let Some(id) =
-            self.plugin_id_of_loading_plugin(&run_plugin.location, &run_plugin.configuration)
-        {
+        if let Some(id) = self.plugin_id_of_loading_plugin(run_plugin) {
             if let Some(loading) = self.run_plugin_of_loading_plugin_id(id) {
                 self.pending_plugin_reloads.insert(loading.clone());
             }
             return Ok(());
         }
 
-        let plugin_ids = self
-            .all_plugin_ids_for_plugin_location(&run_plugin.location, &run_plugin.configuration)?;
+        let plugin_ids = self.ids_for_run(run_plugin)?;
         // One instance that fails to reload must not leave the others on the old code.
         let mut result = Ok(());
         for plugin_id in &plugin_ids {

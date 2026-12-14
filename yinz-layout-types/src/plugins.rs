@@ -2,6 +2,47 @@ use crate::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
+
+pub const DEFAULT_GIT_ENTRY: &str = "main.scm";
+pub const MANIFEST_NAME: &str = "plugin.kdl";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginEntry {
+    Steel,
+    Manifest,
+    Lua,
+    Other,
+}
+
+/// Classify the literal selector. Only local resolution can also select a directory.
+pub fn plugin_entry(path: &Path) -> PluginEntry {
+    let leaf = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .rsplit(|&b| b == b'/')
+        .next();
+    if leaf == Some(MANIFEST_NAME.as_bytes()) {
+        return PluginEntry::Manifest;
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("lua") => PluginEntry::Lua,
+        Some("scm" | "ss" | "sld") if leaf == path.file_name().map(|n| n.as_encoded_bytes()) => {
+            PluginEntry::Steel
+        },
+        _ => PluginEntry::Other,
+    }
+}
+
+/// An opaque key, never parsed as a file declaration.
+pub fn native_key(tag: &str, path: &Path) -> String {
+    use std::fmt::Write;
+    let mut key = format!("{tag}:");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        write!(key, "{byte:02x}").expect("writing to a String");
+    }
+    key
+}
 
 /// Tag used to identify the plugin in layout and config kdl files
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

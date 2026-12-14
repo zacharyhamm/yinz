@@ -2845,3 +2845,36 @@ fn pane_metadata_in_focus_replies_requires_read_application_state() {
     }
     worker.join().unwrap();
 }
+
+#[test]
+fn manifest_location_synchronous_grant_uses_selected_identity() {
+    let mut env = crate::test_env::test_env();
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("plugin.kdl");
+    fs::write(&manifest, "runner \"exec\"\ncommand \"demo\"\n").unwrap();
+    let config = |path: &Path| {
+        let run =
+            yinz_runtime::plugin_location::run_plugin_from_url(&format!("file:{}", path.display()))
+                .unwrap();
+        yinz_config::plugins::PluginConfig::from_run_plugin(&run).unwrap()
+    };
+    fs::create_dir_all(env.paths.permissions_cache().parent().unwrap()).unwrap();
+    let mut cache = yinz_config::permission::PermissionCache::from_path(
+        env.paths.permissions_cache().to_owned(),
+    );
+    cache.grant(
+        config(root.path()).local_manifest_key().unwrap(),
+        vec![PermissionType::ReadFiles],
+    );
+    cache.write_to_file().unwrap();
+    env.plugin_config = config(&manifest);
+    env.resolved_source_path = Some(root.path().join("unrelated.scm"));
+    super::request_permission(&env, vec![PermissionType::ReadFiles]).unwrap();
+    assert!(env
+        .permissions
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .contains(&PermissionType::ReadFiles));
+}

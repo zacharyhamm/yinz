@@ -262,3 +262,38 @@ fn plugin_location_url_errors_keep_their_messages() {
         "Failed to parse url: IdnaError"
     );
 }
+
+#[test]
+fn manifest_location_descriptors() {
+    let omitted = git_plugin_from_descriptor("git://plugin?repo=.%2Ftools").unwrap();
+    assert_eq!(omitted.entrypoint, std::path::Path::new("main.scm"));
+    for name in ["plugin.kdl", "a b&c=?%/plugin.kdl"] {
+        let plugin = GitPlugin {
+            entrypoint: name.into(),
+            ..omitted.clone()
+        };
+        assert_eq!(
+            git_plugin_from_descriptor(&plugin.descriptor()).unwrap(),
+            plugin
+        );
+    }
+    for name in [
+        "",
+        "tools",
+        "Plugin.kdl",
+        "plugin.kdl/",
+        "plugin.kdl/.",
+        "../plugin.kdl",
+        "/plugin.kdl",
+        "notplugin.kdl",
+    ] {
+        let plugin = GitPlugin {
+            entrypoint: name.into(),
+            ..omitted.clone()
+        };
+        assert!(
+            git_plugin_from_descriptor(&plugin.descriptor()).is_err(),
+            "{name}"
+        );
+    }
+}

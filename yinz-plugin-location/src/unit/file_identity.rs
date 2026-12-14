@@ -303,3 +303,25 @@ fn deferred_home_locations_take_their_identity_on_the_loading_host() {
     assert_eq!(location, expand_plugin_path("~/plugin.scm".into()));
     assert!(location.is_absolute(), "{location:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn manifest_location_native_format() {
+    use std::os::unix::ffi::OsStrExt;
+    let file = |bytes: &[u8]| RunPluginLocation::File(std::ffi::OsStr::from_bytes(bytes).into());
+    for (bytes, expected) in [
+        (b"/a\xff", "yinz-native-file:2f61ff"),
+        (b"/a\xfe", "yinz-native-file:2f61fe"),
+    ] {
+        let location = file(bytes);
+        assert_eq!(location.to_string(), expected);
+        assert_eq!(location_url(&location).as_str(), expected);
+        assert_ne!(location.to_string(), file(br"/a\xff").to_string());
+    }
+    let path = "/a %20ü.scm";
+    assert_eq!(file(path.as_bytes()).to_string(), path);
+    assert_eq!(
+        location_url(&file(path.as_bytes())),
+        Url::parse(&format!("file:{path}")).unwrap()
+    );
+}

@@ -4138,3 +4138,410 @@ fn runner_preparation_attachment() {
     test.load(second).unwrap();
     assert_eq!(test.bridge.all_plugin_ids().len(), 2);
 }
+
+const REFUSAL: &str = "manifest plugins cannot be started yet";
+
+fn manifest_fixture(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("launch"), "").unwrap();
+    std::fs::write(
+        dir.join("plugin.kdl"),
+        "runner \"exec\"\ncommand \"./launch\"\nbuild \"never-run\"\n",
+    )
+    .unwrap();
+}
+
+fn manifest_error(test: &mut TestBridge, id: PluginId, expected: &str) -> String {
+    let instructions = test.receiver::<PluginInstruction>();
+    let deadline = std::time::Instant::now() + rv::default_timeout();
+    loop {
+        let (instruction, _) = instructions
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        if let PluginInstruction::PluginFailed {
+            plugin_id,
+            load_id,
+            generation,
+            instance_id,
+            error,
+            failed_to_load,
+            ..
+        } = instruction
+        {
+            assert_eq!(plugin_id, id);
+            assert!(failed_to_load && error.contains(expected), "{error}");
+            test.bridge
+                .plugin_failed(id, load_id, generation, instance_id, error.clone(), true)
+                .unwrap();
+            // A failed declaration retains the retry placement, with no scan or outstanding load.
+            assert_eq!(test.bridge.panes.lock().unwrap().scanned(id), None);
+            assert!(test.bridge.run_plugin_of_loading_plugin_id(id).is_none());
+            assert!(test
+                .bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(id, None)
+                .is_none());
+            assert!(!test
+                .receiver::<ScreenInstruction>()
+                .try_iter()
+                .any(|(i, _)| matches!(i, ScreenInstruction::AddPlugin(..))));
+            return error;
+        }
+    }
+}
+
+fn load_manifest(test: &mut TestBridge, run: RunPlugin, expected: &str) -> (PluginId, String) {
+    let git = matches!(run.location, RunPluginLocation::Git(_));
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+    let PaneRequest::Show(mut show) = shown() else {
+        unreachable!()
+    };
+    show.completion = Some(yinz_bus::route::NotificationEnd::new(sender));
+    let (id, _) = test
+        .bridge
+        .load_plugin(
+            &Some(run),
+            None,
+            Size::default(),
+            None,
+            false,
+            Some(ClientId::new(1)),
+            PaneRequest::Show(show),
+        )
+        .unwrap();
+    let error = manifest_error(test, id, expected);
+    let reply = receiver.try_recv().unwrap();
+    if git {
+        assert_eq!(reply.exit_status, None);
+    } else {
+        assert_eq!(reply.exit_status, Some(1));
+        assert_eq!(reply.error_message.as_deref(), Some(error.as_str()));
+    }
+    (id, error)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn manifest_location_native_identity() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    use yinz_runtime::plugin_location::run_plugin_from_url;
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1)]);
+    let recorder = Arc::new(preparation::Recording::default());
+    test.bridge.runner = recorder.clone();
+    let user = tempdir().unwrap();
+    test.bridge.user_plugin_dir = Some(user.path().into());
+    let [first, other] = [254, 255].map(|byte| {
+        user.path()
+            .join(std::ffi::OsString::from_vec(vec![b'x', byte]))
+    });
+    for (dir, alias) in [(&first, "tools"), (&other, "other")] {
+        manifest_fixture(dir);
+        symlink(dir, user.path().join(alias)).unwrap();
+    }
+    let urls = ["file:tools", "file:tools/plugin.kdl", "file:other"];
+    let mut identities = vec![];
+    let mut ids = vec![];
+    for (index, url) in urls.iter().enumerate() {
+        let run = run_plugin_from_url(url)
+            .unwrap()
+            .with_configuration(BTreeMap::from([("variant".into(), index.to_string())]));
+        test.bridge
+            .plugin_aliases
+            .lock()
+            .unwrap()
+            .aliases
+            .insert(format!("alias{index}"), run.clone());
+        let (id, error) = load_manifest(&mut test, run, REFUSAL);
+        let metadata = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .reload_metadata(id)
+            .unwrap();
+        let selected = if index == 2 { &other } else { &first }
+            .join("plugin.kdl")
+            .canonicalize()
+            .unwrap();
+        let marker =
+            yinz_plugin_authoring::LogIdentity::manifest(&metadata.config.location, &selected)
+                .marker();
+        assert!(error.contains(&marker), "{error}");
+        assert_eq!(
+            test.bridge.plugin_map.lock().unwrap().log_identity(id),
+            Some(marker.clone())
+        );
+        assert_eq!(
+            metadata.config.local_manifest_key().unwrap(),
+            metadata.data_owner.as_str()
+        );
+        identities.push((metadata.data_owner, metadata.cache_dir, marker));
+        ids.push(id);
+    }
+    assert_eq!(identities[0], identities[1]);
+    assert_ne!(identities[0].0, identities[2].0);
+    assert_ne!(identities[0].1, identities[2].1);
+    assert_ne!(identities[0].2, identities[2].2);
+    for url in &urls[..2] {
+        let mut found = test.bridge.get_plugin_ids_for_url(url).unwrap();
+        found.sort();
+        assert_eq!(found, ids[..2]);
+    }
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(
+            test.bridge
+                .get_plugin_ids_for_url(&format!("alias{index}"))
+                .unwrap(),
+            vec![*id]
+        );
+    }
+    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
+    for (index, permission) in [PermissionType::ReadFiles, PermissionType::WriteFiles]
+        .into_iter()
+        .enumerate()
+    {
+        test.bridge
+            .grant_permissions_to_location(urls[index], vec![permission], shutdown.clone())
+            .unwrap();
+        let cache = PermissionCache::from_path(test.bridge.permission_cache_path(None).unwrap());
+        assert!(cache.check_permissions(identities[1 - index].0.to_string(), &vec![permission]));
+        assert!(cache.get_permissions(identities[2].0.to_string()).is_none());
+    }
+    let cwd = std::env::current_dir().unwrap();
+    let local = tempfile::tempdir_in(&cwd).unwrap();
+    symlink(&first, local.path().join("linked")).unwrap();
+    let local_url = format!(
+        "file:{}/linked",
+        local.path().strip_prefix(&cwd).unwrap().display()
+    );
+    let mut found = test.bridge.get_plugin_ids_for_url(&local_url).unwrap();
+    found.sort();
+    assert_eq!(found, ids[..2]);
+    std::fs::remove_file(user.path().join("tools")).unwrap();
+    symlink(&other, user.path().join("tools")).unwrap();
+    assert_eq!(
+        test.bridge.get_plugin_ids_for_url(urls[0]).unwrap(),
+        vec![ids[2]]
+    );
+    assert!(test
+        .bridge
+        .get_plugin_ids_for_url("alias0")
+        .unwrap()
+        .is_empty());
+    assert!(recorder.trace.lock().is_empty());
+}
+
+#[test]
+fn manifest_location_long_cache_path() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("long".repeat(40));
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1)]);
+    let mut paths = vec![];
+    for dir in [root.join("a"), root.join("b")] {
+        manifest_fixture(&dir);
+    }
+    for path in [root.join("a"), root.join("a/plugin.kdl"), root.join("b")] {
+        let (id, _) = load_manifest(
+            &mut test,
+            RunPlugin {
+                location: RunPluginLocation::File(path),
+                ..Default::default()
+            },
+            REFUSAL,
+        );
+        let metadata = test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .reload_metadata(id)
+            .unwrap();
+        let key = metadata.data_owner.as_str();
+        assert!(key.starts_with("yinz-manifest:") && key.len() > 255);
+        let digest = Sha256::digest(key.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let expected = crate::test_env::test_paths()
+            .cache_dir()
+            .join(format!("manifest-{digest}"))
+            .join("plugin_cache");
+        assert_eq!(metadata.cache_dir, expected);
+        std::fs::create_dir_all(&expected).unwrap();
+        std::fs::write(expected.join("sentinel"), key).unwrap();
+        paths.push(expected);
+    }
+    assert_eq!(paths[0], paths[1]);
+    assert_ne!(paths[0], paths[2]);
+    assert_ne!(
+        std::fs::read(paths[0].join("sentinel")).unwrap(),
+        std::fs::read(paths[2].join("sentinel")).unwrap()
+    );
+}
+
+#[test]
+fn manifest_location_runner_retry_and_git() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("tools");
+    manifest_fixture(&dir);
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1)]);
+    let path = dir.join("plugin.kdl");
+    let run = RunPlugin {
+        location: RunPluginLocation::File(dir.clone()),
+        ..Default::default()
+    };
+    std::fs::write(&path, "runner \"demo\"\nentrypoint \"launch\"\n").unwrap();
+    let (id, error) = load_manifest(&mut test, run.clone(), "unknown plugin runner");
+    assert!(
+        error.contains("demo") && error.contains("plugin.kdl") && error.contains("(none)"),
+        "{error}"
+    );
+    let mut context = test.context(99, 1, "");
+    context.plugin_config = test.bridge.select_plugin(&run).unwrap();
+    let runners = yinz_config::config::Config::from_kdl(
+        r#"plugin_runners { Demo "never"; alpha "never"; }"#,
+        None,
+    )
+    .unwrap()
+    .plugin_runners;
+    test.bridge.registry = Arc::new(crate::runner_registry::RunnerRegistry(
+        runners,
+        std::env::vars_os,
+    ));
+    assert!(context
+        .declare_pane(&test.bridge.senders)
+        .unwrap_err()
+        .to_string()
+        .contains("(none)"));
+    assert!(test
+        .load(context)
+        .unwrap_err()
+        .to_string()
+        .contains("(none)"));
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    manifest_error(&mut test, id, "Demo, alpha");
+    std::fs::write(&path, "runner \"alpha\"\nentrypoint \"launch\"\n").unwrap();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    manifest_error(&mut test, id, REFUSAL);
+    let git = yinz_types::input::git_plugin::GitPlugin {
+        repo: tmp.path().to_str().unwrap().into(),
+        entrypoint: "tools/plugin.kdl".into(),
+        revision: None,
+    };
+    let (_, error) = load_manifest(
+        &mut test,
+        RunPlugin {
+            location: RunPluginLocation::Git(git.clone()),
+            ..Default::default()
+        },
+        REFUSAL,
+    );
+    assert!(error.contains(&git.descriptor()), "{error}");
+    std::fs::write(&path, "runner \"missing\"\n").unwrap();
+    let (_, error) = load_manifest(&mut test, run, "plugin.kdl");
+    assert!(!error.contains("unknown plugin runner") && !error.contains(REFUSAL));
+}
+
+#[test]
+fn manifest_location_background_and_lazy_overlay() {
+    for name in ["tools", "tools/plugin.kdl"] {
+        let tmp = tempdir().unwrap();
+        manifest_fixture(&tmp.path().join("tools"));
+        let mut test = TestBridge::new();
+        let client = ClientId::new(1);
+        test.connect(&[client]);
+        test.bridge.site_plugin_dir = Some(tmp.path().into());
+        let config = yinz_config::config::Config::from_kdl(
+            &format!(
+                r#"plugins {{ panel location="file:{name}"; }}
+overlay_tab_plugins {{ panel; "file:absent.wasm"; }}"#
+            ),
+            None,
+        )
+        .unwrap();
+        let saved =
+            yinz_config::config::Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
+        let tabs = saved.resolved_overlay_tab_plugins().unwrap();
+        let run = |index: usize| {
+            yinz_runtime::plugin_location::run_plugin_from_url(&tabs[index].location).unwrap()
+        };
+        *test.bridge.plugin_aliases.lock().unwrap() = saved.plugins.clone();
+        let id = test.bridge.next_plugin_id();
+        let alias = yinz_types::input::layout::PluginAlias::new("panel", &None, None);
+        test.bridge
+            .reconcile_background_plugins(
+                std::collections::BTreeSet::from([RunPluginOrAlias::Alias(alias)]),
+                client,
+            )
+            .unwrap();
+        manifest_error(&mut test, id, REFUSAL);
+        load_manifest(&mut test, run(0), REFUSAL);
+        load_manifest(&mut test, run(1), "Failed to resolve plugin");
+    }
+}
+
+#[test]
+fn manifest_location_pending_grant_retains_selected_identity() {
+    let mut test = TestBridge::new();
+    let id = PluginId::new(1);
+    let client = ClientId::new(1);
+    let context = test.context(1, 1, "(void)");
+    test.load(context).unwrap();
+    // Use a registered fixture for the permission channel only. Manifest execution is disabled.
+    let root = tempdir().unwrap();
+    let link = root.path().join("alias");
+    let first = root.path().join("a");
+    let other = root.path().join("b");
+    manifest_fixture(&first);
+    manifest_fixture(&other);
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let url = format!("file:{}", link.display());
+    let select = || {
+        PluginConfig::from_run_plugin(
+            &yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap(),
+        )
+        .unwrap()
+    };
+    let key = select().local_manifest_key().unwrap();
+    {
+        let mut map = test.bridge.plugin_map.lock().unwrap();
+        let (plugin, subscriptions) = map
+            .get_running_plugin_and_subscriptions(id, client)
+            .unwrap();
+        plugin.lock().unwrap().env_mut().plugin_config = select();
+        map.insert(id, client, plugin, subscriptions);
+    }
+    let (shutdown, _rx) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .request_permissions(
+            id,
+            test.instance_id(id, client),
+            client,
+            vec![PermissionType::ReadFiles],
+            shutdown.clone(),
+        )
+        .unwrap();
+    let token = *test.bridge.permission_requests.keys().next().unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let file = root.path().join("permissions.kdl");
+    test.bridge
+        .answer_permissions(
+            token,
+            PermissionStatus::Granted,
+            Some(file.clone()),
+            shutdown,
+        )
+        .unwrap();
+    let cache = PermissionCache::from_path(file);
+    assert!(cache.check_permissions(key, &vec![PermissionType::ReadFiles]));
+    assert!(cache
+        .get_permissions(select().local_manifest_key().unwrap())
+        .is_none());
+}

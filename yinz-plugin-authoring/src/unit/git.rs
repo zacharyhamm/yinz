@@ -473,3 +473,136 @@ fn local_git_plugins_are_read_only_and_reject_symlink_escapes() {
     std::os::unix::fs::symlink(outside.path().join("main.scm"), &installed.entrypoint).unwrap();
     assert!(resolve(data.path(), &plugin, &[], &AtomicBool::new(false)).is_err());
 }
+
+#[test]
+fn manifest_location_local_selectors_and_siblings() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let main = yinz_runtime::plugin_location::git_plugin_from_descriptor(&format!(
+        "git://plugin?repo={}",
+        root.display()
+    ))
+    .unwrap();
+    let manifest = GitPlugin {
+        entrypoint: "plugin.kdl".into(),
+        ..main.clone()
+    };
+    let nested = GitPlugin {
+        entrypoint: "tools/plugin.kdl".into(),
+        ..main.clone()
+    };
+    let install_local = |plugin: &GitPlugin, siblings: &[GitPlugin]| {
+        install(data.path(), plugin, siblings, false, &cancel)
+    };
+    fs::write(root.join("main.scm"), "(void)").unwrap();
+    assert_eq!(
+        install_local(&main, &[]).unwrap().entrypoint,
+        root.join("main.scm")
+    );
+    assert!(install_local(&main, std::slice::from_ref(&manifest)).is_err());
+    fs::write(
+        root.join("plugin.kdl"),
+        "runner \"exec\"\ncommand \"demo\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
+    fs::write(
+        root.join(&nested.entrypoint),
+        "runner \"demo\"\nentrypoint \"../main.scm\"\n",
+    )
+    .unwrap();
+    for plugin in [&main, &manifest, &nested] {
+        let installed =
+            install_local(plugin, &[main.clone(), manifest.clone(), nested.clone()]).unwrap();
+        assert_eq!(installed.entrypoint, root.join(&plugin.entrypoint));
+        assert_eq!(
+            status(data.path(), plugin).unwrap(),
+            Some(installed.clone())
+        );
+        assert_eq!(
+            resolve(data.path(), plugin, &[], &cancel).unwrap(),
+            installed
+        );
+        if plugin != &main {
+            assert!(crate::check_repository(&installed)
+                .unwrap_err()
+                .to_string()
+                .contains("Scheme"));
+        }
+    }
+    fs::remove_file(root.join("main.scm")).unwrap();
+    let error = format!("{:#}", install_local(&main, &[]).unwrap_err());
+    assert!(error.contains("resolve repository entrypoint") && error.contains("main.scm"));
+    assert!(resolve(data.path(), &manifest, std::slice::from_ref(&main), &cancel).is_err());
+    assert!(install_local(&manifest, &[]).is_ok());
+    fs::remove_file(root.join("plugin.kdl")).unwrap();
+    std::os::unix::fs::symlink("tools/plugin.kdl", root.join("plugin.kdl")).unwrap();
+    assert!(status(data.path(), &manifest).is_err());
+    fs::write(
+        data.path().join("plugin.kdl"),
+        "runner \"exec\"\ncommand \"demo\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(data.path(), root.join("outside")).unwrap();
+    assert!(install_local(
+        &GitPlugin {
+            entrypoint: "outside/plugin.kdl".into(),
+            ..manifest
+        },
+        &[]
+    )
+    .is_err());
+}
+
+#[test]
+fn manifest_location_pinned_updates_and_offline_siblings() {
+    let mut remote = Remote::new();
+    let data = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let main = remote.plugin(None);
+    let manifest = GitPlugin {
+        entrypoint: "src/plugin.kdl".into(),
+        ..main.clone()
+    };
+    let path = remote.directory.path().join(&manifest.entrypoint);
+    let initial = resolve(data.path(), &main, &[], &cancel).unwrap();
+    fs::write(&path, "runner \"exec\"\ncommand \"demo\"\n").unwrap();
+    remote.commit("(void)");
+    let pinned = install(
+        data.path(),
+        &manifest,
+        std::slice::from_ref(&main),
+        true,
+        &cancel,
+    )
+    .unwrap();
+    assert_ne!(pinned.commit, initial.commit);
+    assert_eq!(pinned.entrypoint, pinned.root.join(&manifest.entrypoint));
+    fs::write(&path, "broken").unwrap();
+    remote.commit("(define changed #t)");
+    assert!(install(
+        data.path(),
+        &main,
+        std::slice::from_ref(&manifest),
+        true,
+        &cancel
+    )
+    .is_err());
+    remote.stop();
+    let mut sibling = GitPlugin {
+        entrypoint: "missing/plugin.kdl".into(),
+        ..main.clone()
+    };
+    assert!(resolve(data.path(), &main, std::slice::from_ref(&sibling), &cancel).is_err());
+    sibling.revision = Some(GitRevision::Tag("v1".into()));
+    assert_eq!(
+        resolve(data.path(), &manifest, &[sibling], &cancel).unwrap(),
+        pinned
+    );
+    cancel.store(true, Ordering::Release);
+    assert!(install(data.path(), &main, &[], true, &cancel).is_err());
+    assert_eq!(status(data.path(), &manifest).unwrap(), Some(pinned));
+    assert!(initial.entrypoint.exists());
+}

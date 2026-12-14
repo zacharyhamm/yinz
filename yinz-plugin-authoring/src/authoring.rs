@@ -28,10 +28,8 @@ pub const MAX_PLUGIN_NAME_LEN: usize = 64;
 /// assert!(apply_edits("(load)", &[]).is_err());
 /// ```
 pub fn is_script_plugin(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("scm" | "ss" | "sld")
-    )
+    use yinz_types::input::plugins::{plugin_entry, PluginEntry};
+    plugin_entry(path) == PluginEntry::Steel
 }
 
 /// `<dir>/<name>.scm`, or an explicit Scheme filename, after validating the name.

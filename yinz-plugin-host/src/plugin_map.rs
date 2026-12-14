@@ -63,6 +63,7 @@ pub struct PluginMap {
 pub(crate) struct InstanceHost {
     /// The instance's `PluginEnv::plugin_config.location`, refreshed along with it.
     pub location: RunPluginLocation,
+    pub manifest_key: Option<String>,
     /// The instance's `PluginEnv::resolved_source_path`.
     pub resolved_source_path: Option<PathBuf>,
     pub shared: bool,
@@ -569,6 +570,32 @@ impl PluginMap {
         }
     }
 
+    // Every manifest has the same literal final component. Compare the selected
+    // physical parents without resolving a retained declaration again.
+    pub(crate) fn manifest_ids(
+        &self,
+        root: &std::path::Path,
+        configuration: &PluginUserConfiguration,
+    ) -> Result<Vec<PluginId>> {
+        let ids: Vec<_> = self
+            .plugin_metadata
+            .iter()
+            .filter_map(|(id, metadata)| {
+                let config = &metadata.config;
+                (config.local_manifest().is_some_and(|m| m.root == root)
+                    && configuration_matches_for_reload(
+                        &config.initial_userspace_configuration,
+                        configuration,
+                    ))
+                .then_some(*id)
+            })
+            .collect();
+        if ids.is_empty() {
+            return Err(YinzError::PluginDoesNotExist).context("failed to get manifest plugin ids");
+        }
+        Ok(ids)
+    }
+
     pub fn all_plugin_ids_for_plugin_location(
         &self,
         plugin_location: &RunPluginLocation,
@@ -581,6 +608,9 @@ impl PluginMap {
             .iter()
             .filter(|(_, metadata)| {
                 let plugin_config = &metadata.config;
+                if plugin_config.local_manifest().is_some() {
+                    return false;
+                }
                 let running_plugin_location = &plugin_config.location;
                 let running_plugin_configuration = &plugin_config.initial_userspace_configuration;
                 let loaded_location =
@@ -718,6 +748,7 @@ impl PluginMap {
                 (plugin_id, client_id),
                 InstanceHost {
                     location: env.plugin_config.location.clone(),
+                    manifest_key: env.plugin_config.local_manifest_key(),
                     resolved_source_path: env.resolved_source_path.clone(),
                     shared: env.plugin_config.is_shared(),
                     permissions: env.permissions.clone(),
@@ -868,6 +899,20 @@ impl PluginMap {
     }
     pub(crate) fn log_identity(&self, plugin_id: PluginId) -> Option<String> {
         self.plugin_metadata.get(&plugin_id).map(|metadata| {
+            if let Some(manifest) = &metadata.config.manifest {
+                return crate::plugin_authoring::LogIdentity::manifest(
+                    &metadata.config.location,
+                    &manifest.identity(),
+                )
+                .marker();
+            }
+            if let RunPluginLocation::Git(source) = &metadata.config.location
+                && metadata.config.repository_root.is_none()
+                && yinz_types::input::plugins::plugin_entry(&source.entrypoint)
+                    == yinz_types::input::plugins::PluginEntry::Manifest
+            {
+                return crate::plugin_authoring::LogIdentity::repository(source).marker();
+            }
             crate::plugin_authoring::LogIdentity::new(
                 &metadata.config.location,
                 metadata
@@ -1101,6 +1146,13 @@ impl PluginEnv {
     }
 
     pub fn log_identity(&self) -> String {
+        if let Some(manifest) = &self.plugin_config.manifest {
+            return crate::plugin_authoring::LogIdentity::manifest(
+                &self.plugin_config.location,
+                &manifest.identity(),
+            )
+            .marker();
+        }
         crate::plugin_authoring::LogIdentity::new(
             &self.plugin_config.location,
             self.resolved_source_path

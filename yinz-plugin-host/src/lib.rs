@@ -83,16 +83,15 @@ use yinz_types::diagnostics::ErrorContext;
 use yinz_types::geometry::FloatingPaneCoordinates;
 use yinz_types::pane_size::Size;
 use {
-    yinz_config::plugins::PluginConfig, yinz_session::session_serialization,
-    yinz_types::data::ClientInfo, yinz_types::data::CommandOrPlugin,
-    yinz_types::data::ContextMenuContext, yinz_types::data::Event, yinz_types::data::EventType,
-    yinz_types::data::HookPayload, yinz_types::data::InputMode, yinz_types::data::LayoutInfo,
-    yinz_types::data::LayoutWithError, yinz_types::data::Mouse, yinz_types::data::PipeMessage,
-    yinz_types::data::PipeSource, yinz_types::input::command::TerminalAction,
-    yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::Layout,
-    yinz_types::input::layout::Run, yinz_types::input::layout::RunPlugin,
-    yinz_types::input::layout::RunPluginLocation, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::plugins::PluginAliases,
+    yinz_session::session_serialization, yinz_types::data::ClientInfo,
+    yinz_types::data::CommandOrPlugin, yinz_types::data::ContextMenuContext,
+    yinz_types::data::Event, yinz_types::data::EventType, yinz_types::data::HookPayload,
+    yinz_types::data::InputMode, yinz_types::data::LayoutInfo, yinz_types::data::LayoutWithError,
+    yinz_types::data::Mouse, yinz_types::data::PipeMessage, yinz_types::data::PipeSource,
+    yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
+    yinz_types::input::layout::Layout, yinz_types::input::layout::Run,
+    yinz_types::input::layout::RunPlugin, yinz_types::input::layout::RunPluginLocation,
+    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::plugins::PluginAliases,
 };
 
 fn pin_generation(
@@ -2469,7 +2468,8 @@ fn deliver_to_headless_hook(
         log::error!("hook '{point}' names a plugin that could not be resolved");
         return false;
     };
-    let is_shared = PluginConfig::from_run_plugin(&run_plugin)
+    let is_shared = plugin_bridge
+        .select_plugin(&run_plugin)
         .map(|plugin| plugin.is_shared())
         .unwrap_or(false);
     let plugin_ids = plugin_bridge.all_plugin_and_client_ids_for_plugin_location(

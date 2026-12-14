@@ -10,6 +10,7 @@ use std::{
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::plugin_location::validate_git_plugin;
 use yinz_types::input::git_plugin::{GitPlugin, GitRevision};
+use yinz_types::input::plugins::{plugin_entry, PluginEntry};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -89,10 +90,19 @@ fn git(directory: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Result<S
 fn entrypoint(root: &Path, plugin: &GitPlugin, commit: Option<String>) -> Result<InstalledPlugin> {
     validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     let root = root.canonicalize().context("resolve repository root")?;
-    let entrypoint = root
-        .join(&plugin.entrypoint)
+    let selected = root.join(&plugin.entrypoint);
+    if plugin_entry(&plugin.entrypoint) == PluginEntry::Manifest {
+        let mut manifest = yinz_config::plugins::ManifestSelection::new(selected)?;
+        manifest.read(Some(&root))?;
+        return Ok(InstalledPlugin {
+            root,
+            entrypoint: manifest.selected,
+            commit,
+        });
+    }
+    let entrypoint = selected
         .canonicalize()
-        .context("resolve repository entrypoint")?;
+        .with_context(|| format!("resolve repository entrypoint {}", selected.display()))?;
     if !entrypoint.starts_with(&root) || !entrypoint.is_file() {
         bail!(
             "plugin entrypoint escapes repository or is not a file: {}",
@@ -134,6 +144,22 @@ pub fn status(data_dir: &Path, plugin: &GitPlugin) -> Result<Option<InstalledPlu
     entrypoint(&directory.join(&selected), plugin, Some(commit.to_owned())).map(Some)
 }
 
+fn validate_siblings(
+    installed: InstalledPlugin,
+    plugin: &GitPlugin,
+    entries: &[GitPlugin],
+    cancel: &AtomicBool,
+) -> Result<InstalledPlugin> {
+    for entry in entries {
+        check_cancel(cancel)?;
+        if entry.repo == plugin.repo && entry.revision == plugin.revision && entry != plugin {
+            entrypoint(&installed.root, entry, installed.commit.clone())?;
+        }
+    }
+    check_cancel(cancel)?;
+    Ok(installed)
+}
+
 /// Install on first use. Existing installs work offline. Local repositories are read only.
 pub fn resolve(
     data_dir: &Path,
@@ -143,7 +169,7 @@ pub fn resolve(
 ) -> Result<InstalledPlugin> {
     check_cancel(cancel)?;
     if let Some(installed) = status(data_dir, plugin)? {
-        return Ok(installed);
+        return validate_siblings(installed, plugin, entries, cancel);
     }
     install(data_dir, plugin, entries, false, cancel)
 }
@@ -159,7 +185,12 @@ pub fn install(
     validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     check_cancel(cancel)?;
     if plugin.is_local() {
-        return entrypoint(Path::new(&plugin.repo), plugin, None);
+        return validate_siblings(
+            entrypoint(Path::new(&plugin.repo), plugin, None)?,
+            plugin,
+            entries,
+            cancel,
+        );
     }
     let directory = installation(data_dir, plugin);
     fs::create_dir_all(&directory).context("create plugin repository directory")?;
@@ -182,10 +213,7 @@ pub fn install(
         }
     }
     if !update && let Some(installed) = status(data_dir, plugin)? {
-        for entry in entries {
-            entrypoint(&installed.root, entry, installed.commit.clone())?;
-        }
-        return Ok(installed);
+        return validate_siblings(installed, plugin, entries, cancel);
     }
     let repository = directory.join("repository.git");
     let retry = repository.exists() && !directory.join("current").exists();
@@ -275,10 +303,12 @@ pub fn install(
             ],
             cancel,
         )?;
-        for entry in entries {
-            entrypoint(&checkout, entry, Some(commit.clone()))?;
-        }
-        entrypoint(&checkout, plugin, Some(commit.clone()))?;
+        validate_siblings(
+            entrypoint(&checkout, plugin, Some(commit.clone()))?,
+            plugin,
+            entries,
+            cancel,
+        )?;
         check_cancel(cancel)?;
         git(
             Some(&repository),
@@ -291,10 +321,12 @@ pub fn install(
             cancel,
         )?;
     }
-    for entry in entries {
-        entrypoint(&root, entry, Some(commit.clone()))?;
-    }
-    let installed = entrypoint(&root, plugin, Some(commit.clone()))?;
+    let installed = validate_siblings(
+        entrypoint(&root, plugin, Some(commit.clone()))?,
+        plugin,
+        entries,
+        cancel,
+    )?;
     let selection = tempfile::tempdir_in(&directory).context("stage repository selection")?;
     let selected = selection.path().join("current");
     std::os::unix::fs::symlink(Path::new("revisions").join(&commit), &selected)

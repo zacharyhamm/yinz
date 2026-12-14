@@ -198,3 +198,28 @@ fn legacy_permission_migration_respects_concurrent_and_pending_revocations() {
         );
     }
 }
+
+#[test]
+fn manifest_location_keys_merge_only_exact_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = || PermissionCache::from_path(dir.path().join("permissions.kdl"));
+    let mut first = load();
+    let mut second = load();
+    let key = "yinz-manifest:2fff";
+    first.grant(key.into(), vec![PermissionType::ReadFiles]);
+    second.grant(key.into(), vec![PermissionType::WriteFiles]);
+    first.write_to_file().unwrap();
+    second.write_to_file().unwrap();
+    assert!(load().check_permissions(
+        key.into(),
+        &vec![PermissionType::ReadFiles, PermissionType::WriteFiles]
+    ));
+    for other in [
+        "yinz-manifest:2ffe",
+        "yinz-native-file:2fff",
+        "file:2fff",
+        "2fff",
+    ] {
+        assert!(load().get_permissions(other.into()).is_none());
+    }
+}

@@ -294,6 +294,15 @@ impl SessionMetaData {
             None
         };
         let mut changes = vec![];
+        let search = self.config_search().map_err(|error| format!("{error:#}"))?;
+        let validate_background_plugins = |config: &Config| {
+            validate_background_plugins(
+                config,
+                self.config_dir.as_deref(),
+                &search,
+                staged.site_plugin_dir.as_deref(),
+            )
+        };
         staged.editor_effective.clear();
         for client in staged.runtime_config.keys().chain(
             staged
@@ -310,7 +319,7 @@ impl SessionMetaData {
                 .resolve_plugin_repositories(
                     self.config_file_path.as_deref(),
                     self.config_dir.as_deref(),
-                    &self.config_search().map_err(|error| format!("{error:#}"))?,
+                    &search,
                 )
                 .map_err(|e| e.to_string())?;
             validate_background_plugins(&effective).map_err(|e| format!("{e:#}"))?;

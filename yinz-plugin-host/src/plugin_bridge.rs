@@ -2256,18 +2256,9 @@ impl PluginBridge {
         }
         Ok(())
     }
-    fn plugin_id_of_loading_plugin(
-        &self,
-        plugin_location: &RunPluginLocation,
-        plugin_configuration: &PluginUserConfiguration,
-    ) -> Option<PluginId> {
-        let location = self
-            .normalize_plugin(RunPlugin {
-                location: plugin_location.clone(),
-                ..Default::default()
-            })
-            .location;
-        let wanted = plugin_configuration.without_caller_context();
+    fn plugin_id_of_loading_plugin(&self, run: &RunPlugin) -> Option<PluginId> {
+        let location = self.normalize_plugin(run.clone()).location;
+        let wanted = run.configuration.without_caller_context();
         self.loading_plugins
             .iter()
             .find_map(|(plugin_id, run_plugin)| {
@@ -2284,13 +2275,10 @@ impl PluginBridge {
     ///
     /// Retry metadata also counts here: a failed hook keeps its pane until explicit reload.
     pub(crate) fn plugin_instance_exists(&self, run_plugin: &RunPlugin) -> bool {
-        if self
-            .plugin_id_of_loading_plugin(&run_plugin.location, &run_plugin.configuration)
-            .is_some()
-        {
+        if self.plugin_id_of_loading_plugin(run_plugin).is_some() {
             return true;
         }
-        self.all_plugin_ids_for_plugin_location(&run_plugin.location, &run_plugin.configuration)
+        self.ids_for_run(run_plugin)
             .map(|plugin_ids| !plugin_ids.is_empty())
             .unwrap_or(false)
     }
@@ -2335,7 +2323,7 @@ impl PluginBridge {
         .get_run_plugin()
         .ok_or_else(|| format!("{url} is not a plugin or a known alias"))?;
         drop(aliases);
-        match self.all_plugin_ids_for_plugin_location(&plugin.location, &plugin.configuration) {
+        match self.ids_for_run(&plugin) {
             Ok(ids) => Ok(ids),
             Err(error)
                 if matches!(
@@ -2347,6 +2335,19 @@ impl PluginBridge {
             },
             Err(error) => Err(format!("{error:#}")),
         }
+    }
+
+    fn ids_for_run(&self, run: &RunPlugin) -> Result<Vec<PluginId>> {
+        if let Ok(config) = self.select_plugin(run)
+            && let Some(manifest) = config.local_manifest()
+        {
+            return self
+                .plugin_map
+                .lock()
+                .unwrap()
+                .manifest_ids(&manifest.root, &run.configuration);
+        }
+        self.all_plugin_ids_for_plugin_location(&run.location, &run.configuration)
     }
 
     fn all_plugin_ids_for_plugin_location(
@@ -2530,7 +2531,7 @@ impl PluginBridge {
             .reload_metadata(plugin_id)
             .map(|metadata| metadata.cwd)
     }
-    fn plugin_config_of_plugin_id(&self, plugin_id: PluginId) -> Option<PluginConfig> {
+    pub(super) fn plugin_config_of_plugin_id(&self, plugin_id: PluginId) -> Option<PluginConfig> {
         self.plugin_map
             .lock()
             .unwrap()
@@ -2616,8 +2617,8 @@ impl PluginBridge {
     }
     /// Grant `permissions` to the plugin at `plugin_url`, on top of whatever it already has.
     ///
-    /// The cache is keyed the way `answer_permissions` keys it - by the location's string
-    /// form - so the plugin's own later `request_permission` finds the grant and never prompts.
+    /// Use the same key as the permission request, including the selected local manifest
+    /// identity, so a later request finds the grant without prompting.
     /// An instance already running is told too, with the same event a prompt's answer sends,
     /// so it does not have to be reloaded to use what it was given.
     pub fn grant_permissions_to_location(
@@ -2627,16 +2628,17 @@ impl PluginBridge {
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
         let err_context = || format!("Failed to grant permissions to {plugin_url}");
-        let location = yinz_runtime::plugin_location::parse_plugin_location(plugin_url, None)
+        let run = yinz_runtime::plugin_location::run_plugin_from_url(plugin_url)
             .map_err(|e| anyhow!("{}", e))
             .with_context(err_context)?;
-        let location = self
-            .normalize_plugin(RunPlugin {
-                location,
-                ..Default::default()
-            })
-            .location;
-        let key = location.to_string();
+        let selected = self.select_plugin(&run).with_context(err_context)?;
+        let manifest_key = selected.local_manifest_key();
+        let location = if manifest_key.is_some() {
+            selected.location
+        } else {
+            self.normalize_plugin(run).location
+        };
+        let key = manifest_key.clone().unwrap_or_else(|| location.to_string());
 
         let mut permission_cache = PermissionCache::from_path(self.permission_cache_path(None)?);
         permission_cache.grant(key.clone(), permissions);
@@ -2654,6 +2656,13 @@ impl PluginBridge {
         let running: Vec<PluginId> = hosts
             .into_iter()
             .filter_map(|(plugin_id, _client_id, host)| {
+                if host.manifest_key != manifest_key {
+                    return None;
+                }
+                if manifest_key.is_some() {
+                    host.set_permissions(HashSet::from_iter(granted.clone()));
+                    return Some(plugin_id);
+                }
                 let loaded_location = match (&host.location, &host.resolved_source_path) {
                     (RunPluginLocation::File(_), Some(path)) => {
                         RunPluginLocation::File(path.clone())
@@ -2727,10 +2736,7 @@ impl PluginBridge {
                     &run_plugin.configuration,
                 );
                 if all_plugin_ids.is_empty() {
-                    if let Some(loading_plugin_id) = self.plugin_id_of_loading_plugin(
-                        &run_plugin.location,
-                        &run_plugin.configuration,
-                    ) {
+                    if let Some(loading_plugin_id) = self.plugin_id_of_loading_plugin(&run_plugin) {
                         return Ok(vec![(loading_plugin_id, None)]);
                     }
                     if !allow_load {

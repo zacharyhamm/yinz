@@ -39,6 +39,16 @@ impl LogIdentity {
         }
     }
 
+    /// Already selected physical parent with the original final component.
+    pub fn manifest(location: &RunPluginLocation, path: &Path) -> Self {
+        let mut identity = match location {
+            RunPluginLocation::Git(repo) => Self::repository(repo),
+            _ => Self::default(),
+        };
+        identity.path = Some(path_identity(path));
+        identity
+    }
+
     /// Repository failures before installation have no resolved source file.
     pub fn repository(repository: &yinz_types::input::git_plugin::GitPlugin) -> Self {
         Self {

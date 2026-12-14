@@ -100,6 +100,10 @@ pub fn check_source(
 pub fn check_repository(
     installed: &crate::git::InstalledPlugin,
 ) -> anyhow::Result<yinz_types::authoring::PluginCheckReport> {
+    anyhow::ensure!(
+        crate::authoring::is_script_plugin(&installed.entrypoint),
+        "plugins check requires a Scheme entrypoint"
+    );
     let source = crate::limits::read_source(&installed.entrypoint)?;
     Ok(crate::analysis::check_with_root(
         &installed.entrypoint,

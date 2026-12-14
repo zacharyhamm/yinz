@@ -191,3 +191,75 @@ fn equivalent_relative_and_absolute_overlay_plugins_are_duplicates() {
         "{error:?}"
     );
 }
+
+#[test]
+fn manifest_location_overlay_duplicates() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let tools = tmp.path().join("tools");
+    let other = tmp.path().join("other");
+    for dir in [&tools, &other] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("launch"), "").unwrap();
+        fs::write(
+            dir.join("plugin.kdl"),
+            "runner \"exec\"\ncommand \"./launch\"\n",
+        )
+        .unwrap();
+    }
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&tools, &link).unwrap();
+    let literal = format!("file:{}", tools.display());
+    let parse = |target: &std::path::Path, reverse| {
+        let tabs = if reverse {
+            format!("panel; \"{literal}\";")
+        } else {
+            format!("\"{literal}\"; panel;")
+        };
+        Config::from_kdl(
+            &format!(
+                r#"plugins {{ panel location="file:{}" {{ cwd "/work"; setting "ok"; }}; }}
+overlay_tab_plugins {{ {tabs} }}"#,
+                target.display()
+            ),
+            None,
+        )
+    };
+    for dir in [&tools, &link] {
+        for reverse in [false, true] {
+            let error = format!("{:?}", parse(&dir.join("plugin.kdl"), reverse).unwrap_err());
+            assert!(
+                error.contains(&format!(
+                    "Duplicate resolved plugin in overlay_tab_plugins: {}",
+                    if reverse { &literal } else { "panel" }
+                )),
+                "{error}"
+            );
+        }
+    }
+    for target in [other.join("plugin.kdl"), tmp.path().join("file.scm")] {
+        let config = parse(&target, false).unwrap();
+        let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
+        assert_eq!(saved.overlay_tab_plugins, config.overlay_tab_plugins);
+        let tabs = saved.resolved_overlay_tab_plugins().unwrap();
+        assert_eq!(tabs, config.resolved_overlay_tab_plugins().unwrap());
+        assert_eq!(tabs[0].label, literal);
+        assert_eq!(tabs[1].label, "panel");
+        assert_eq!(tabs[1].configuration["setting"], "ok");
+        assert_eq!(tabs[1].initial_cwd, Some("/work".into()));
+    }
+}
+
+#[test]
+fn manifest_location_lazy_overlay() {
+    let config = Config::from_kdl(
+        r#"plugins { panel location="file:missing.wasm/plugin.kdl"; }
+overlay_tab_plugins { "file:missing.wasm"; panel; }"#,
+        None,
+    )
+    .unwrap();
+    let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
+    let tabs = saved.resolved_overlay_tab_plugins().unwrap();
+    assert_eq!(tabs[0].location, "file:missing.wasm");
+    assert_eq!(tabs[1].location, "file:missing.wasm/plugin.kdl");
+}

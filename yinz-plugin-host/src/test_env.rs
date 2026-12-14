@@ -55,6 +55,7 @@ pub(crate) fn test_env() -> PluginEnv {
         plugin_config: PluginConfig {
             repository_root: None,
             installed_commit: None,
+            manifest: None,
             path: PathBuf::from("test.scm"),
             _allow_exec_host_cmd: false,
             location: RunPluginLocation::File(PathBuf::from("test.scm")),

@@ -41,6 +41,53 @@ pub(crate) enum Input {
 }
 
 impl RunnerRegistry {
+    /// Validate against this load's snapshot without constructing a runner or scanning Scheme.
+    pub(crate) fn check_manifest(
+        &self,
+        config: &mut yinz_config::plugins::PluginConfig,
+    ) -> Result<()> {
+        use yinz_types::input::plugins::{plugin_entry, PluginEntry};
+        if config.manifest.is_none() && plugin_entry(&config.path) == PluginEntry::Manifest {
+            if matches!(
+                config.location,
+                yinz_types::input::layout::RunPluginLocation::Git(_)
+            ) && config.repository_root.is_none()
+            {
+                bail!("repository plugin was not prepared");
+            }
+            config.manifest = Some(yinz_config::plugins::ManifestSelection::new(
+                config.path.clone(),
+            )?);
+        }
+        let Some(selection) = &mut config.manifest else {
+            return Ok(());
+        };
+        let path = selection.identity();
+        let marker = yinz_plugin_authoring::LogIdentity::manifest(&config.location, &path).marker();
+        selection
+            .read(config.repository_root.as_deref())
+            .context(marker.clone())?;
+        let name = selection
+            .runner
+            .as_deref()
+            .context("missing manifest runner")?;
+        if name != "exec" && !self.0.contains_key(name) {
+            let configured = if self.0.is_empty() {
+                "(none)".to_owned()
+            } else {
+                self.0.keys().cloned().collect::<Vec<_>>().join(", ")
+            };
+            bail!(
+                "{marker} {}: unknown plugin runner {name:?}, configured runners: {configured}",
+                path.display()
+            );
+        }
+        bail!(
+            "{marker} {}: manifest plugins cannot be started yet (runner {name:?})",
+            path.display()
+        );
+    }
+
     pub fn steel(&self, source: Arc<str>, path: &Path) -> Result<RunnerSpec> {
         self.resolve("steel", path, Input::Steel(source), &[])
     }

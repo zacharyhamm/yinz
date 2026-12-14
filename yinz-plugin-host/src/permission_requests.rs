@@ -37,6 +37,7 @@ fn request_permission_cache_path() -> Option<PathBuf> {
 
 pub(super) struct PendingPermission {
     identity: RunPlugin,
+    cache_key: String,
     pub permissions: Vec<PermissionType>,
     recipients: HashSet<(PluginId, PluginInstanceId, ClientId)>,
     /// An answer was already decided, by a person or the permission cache, and its delivery
@@ -90,21 +91,25 @@ impl PluginBridge {
         permissions: Vec<PermissionType>,
         shutdown: Sender<()>,
     ) -> Result<()> {
-        if self
+        let Some(instance) = self
             .plugin_map
             .lock()
             .unwrap()
             .permission_instance(plugin_id, instance_id)
-            .is_none()
-        {
+        else {
             return Ok(());
-        }
+        };
         let run = self
             .run_plugin_of_plugin_id(plugin_id)
             .context("permission request plugin disappeared")?;
         let run = self.loaded_plugin_identity(plugin_id, run);
+        let cache_key = instance
+            .host
+            .manifest_key
+            .unwrap_or_else(|| run.location.to_string());
         if let Some(pending) = self.permission_requests.values_mut().find(|pending| {
-            pending.identity.location == run.location
+            pending.cache_key == cache_key
+                && pending.identity.location == run.location
                 && pending.identity.configuration.without_caller_context()
                     == run.configuration.without_caller_context()
                 && pending.permissions.iter().copied().collect::<HashSet<_>>()
@@ -124,6 +129,7 @@ impl PluginBridge {
             request_id,
             PendingPermission {
                 identity: run.clone(),
+                cache_key: cache_key.clone(),
                 permissions: permissions.clone(),
                 recipients: HashSet::from([(plugin_id, instance_id, client_id)]),
                 decided: false,
@@ -134,7 +140,7 @@ impl PluginBridge {
         let caller = self.plugin_callers.remove(&plugin_id);
         let cache_path = request_permission_cache_path();
         if PermissionCache::from_path(self.permission_cache_path(cache_path.clone())?)
-            .check_permissions(run.location.to_string(), &permissions)
+            .check_permissions(cache_key, &permissions)
         {
             return self.answer_permissions(
                 request_id,
@@ -279,10 +285,7 @@ impl PluginBridge {
                         let mut cache = PermissionCache::from_path(
                             self.permission_cache_path(cache_path.clone())?,
                         );
-                        cache.grant(
-                            pending.identity.location.to_string(),
-                            pending.permissions.clone(),
-                        );
+                        cache.grant(pending.cache_key.clone(), pending.permissions.clone());
                         cache
                             .write_to_file()
                             .context("save plugin permission grant")

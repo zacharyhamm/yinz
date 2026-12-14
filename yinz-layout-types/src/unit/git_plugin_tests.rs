@@ -25,6 +25,8 @@ fn descriptors_match_the_url_serializer() {
     ];
     let entrypoints = [
         "main.scm",
+        "plugin.kdl",
+        "a b&c=?%/plugin.kdl",
         "src/my panel.scm",
         "a&b=c%d+e.ss",
         "ünï/cødé.sld",
