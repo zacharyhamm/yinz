@@ -2341,6 +2341,36 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_unit_discovers_scheme_in_lua_directory() {
+        let dir = fixture();
+        let root = dir.path();
+        let suite = root.join("demo.lua");
+        fs::create_dir(&suite).unwrap();
+        fs::write(
+            suite.join("example.test.scm"),
+            r#"(test "example" (lambda () (assert #t)))"#,
+        )
+        .unwrap();
+        let run = || {
+            cli(
+                root,
+                &["test", "--file", "./demo.lua", "--kind", "unit", "--json"],
+            )
+            .output()
+            .unwrap()
+        };
+        let report = success(run());
+        assert_eq!(report["tests"][0]["status"], "passed");
+
+        fs::copy(
+            root.join("plugins/demo/plugin.kdl"),
+            suite.join("plugin.kdl"),
+        )
+        .unwrap();
+        failure(run(), "custom");
+    }
+
+    #[test]
     fn manifest_cli_lua_directory_requires_explicit_manifest() {
         let dir = fixture();
         let root = dir.path();

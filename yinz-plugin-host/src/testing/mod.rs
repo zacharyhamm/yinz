@@ -18,6 +18,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     authoring::{PluginTestKind, PluginTestOptions, PluginTestReport, PluginTestResult},
     data::PermissionType,
+    input::plugins::MANIFEST_NAME,
 };
 
 const OUTPUT_LIMIT: usize = 32 * 1024;
@@ -73,7 +74,13 @@ pub fn run(
         bail!("test selection refuses symlinks");
     }
     if options.kind == PluginTestKind::Unit {
-        let selected = yinz_plugin_authoring::manifest::file(path)?;
+        // A suite directory can have any suffix. Only its child manifest
+        // can preempt recursive discovery.
+        let selected = if path.is_dir() {
+            path.join(MANIFEST_NAME)
+        } else {
+            yinz_plugin_authoring::manifest::file(path)?
+        };
         if selected == path || selected.try_exists()? || selected.is_symlink() {
             yinz_plugin_authoring::manifest::require_scheme(&selected, None, "test")?;
         }
