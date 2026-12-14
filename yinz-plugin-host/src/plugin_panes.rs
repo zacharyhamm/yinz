@@ -793,13 +793,15 @@ impl PaneLedger {
                     .into_iter()
                     .collect();
                 if client_id.is_some() {
-                    effects.push(toast(
-                        plugin_id,
-                        format!(
-                            "{location} failed to load: {} (yinz plugins log plugin_{plugin_id})",
-                            summary(error)
-                        ),
-                    ));
+                    let hint = format!("yinz plugins log plugin_{plugin_id}");
+                    let text = if let Some(reason) = crate::runner_registry::manifest_reason(error)
+                    {
+                        // The source marker and even the location can exceed the entire toast.
+                        format!("{reason} ({hint})\n{location}")
+                    } else {
+                        format!("{location} failed to load: {} ({hint})", summary(error))
+                    };
+                    effects.push(toast(plugin_id, text));
                 }
                 effects
             },

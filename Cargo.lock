@@ -7681,6 +7681,7 @@ dependencies = [
  "yinz-config",
  "yinz-ipc",
  "yinz-key-codec",
+ "yinz-panes",
  "yinz-plugin-authoring",
  "yinz-plugin-protocol",
  "yinz-process",

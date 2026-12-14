@@ -9,6 +9,14 @@ use yinz_config::config::PluginRunners;
 use yinz_runtime::errors::prelude::*;
 use yinz_steel::runner_client::Payload;
 
+const MANIFEST_REASON: &str = "\nReason: ";
+
+/// Extract only the runner diagnostic, leaving the full source in logs and status.
+pub(crate) fn manifest_reason(error: &str) -> Option<&str> {
+    let attributed = error.strip_prefix("[plugin-source:")?;
+    Some(attributed.rsplit_once(MANIFEST_REASON)?.1)
+}
+
 #[derive(Debug)]
 pub(crate) struct RunnerRegistry(pub PluginRunners, pub fn() -> std::env::VarsOs);
 
@@ -75,21 +83,18 @@ impl RunnerRegistry {
             .runner
             .as_deref()
             .context("missing manifest runner")?;
-        if name != "exec" && !self.0.contains_key(name) {
+        let reason = if name != "exec" && !self.0.contains_key(name) {
             let configured = if self.0.is_empty() {
                 "(none)".to_owned()
             } else {
                 self.0.keys().cloned().collect::<Vec<_>>().join(", ")
             };
-            bail!(
-                "{marker} {}: unknown plugin runner {name:?}, configured runners: {configured}",
-                path.display()
-            );
-        }
-        bail!(
-            "{marker} {}: manifest plugins cannot be started yet (runner {name:?})",
-            path.display()
-        );
+            format!("unknown plugin runner {name:?}, configured runners: {configured}")
+        } else {
+            format!("manifest plugins cannot be started yet (runner {name:?})")
+        };
+        // Keep the source prefix for log attribution and the short reason on its own line.
+        bail!("{marker} {}{MANIFEST_REASON}{reason}", path.display());
     }
 
     pub fn steel(&self, source: Arc<str>, path: &Path) -> Result<RunnerSpec> {

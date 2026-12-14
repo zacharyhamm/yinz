@@ -4157,6 +4157,14 @@ fn manifest_fixture(dir: &std::path::Path) {
 }
 
 fn manifest_error(test: &mut TestBridge, id: PluginId, expected: &str) -> String {
+    manifest_failure(test, id, expected).0
+}
+
+fn manifest_failure(
+    test: &mut TestBridge,
+    id: PluginId,
+    expected: &str,
+) -> (String, Option<String>) {
     let instructions = test.receiver::<PluginInstruction>();
     let deadline = std::time::Instant::now() + rv::default_timeout();
     loop {
@@ -4188,21 +4196,40 @@ fn manifest_error(test: &mut TestBridge, id: PluginId, expected: &str) -> String
                 .unwrap()
                 .get_running_plugin(id, None)
                 .is_none());
-            assert!(!test
-                .receiver::<ScreenInstruction>()
-                .try_iter()
-                .any(|(i, _)| matches!(i, ScreenInstruction::AddPlugin(..))));
-            return error;
+            let mut toast = None;
+            for (instruction, _) in test.receiver::<ScreenInstruction>().try_iter() {
+                match instruction {
+                    ScreenInstruction::AddPlugin(..) => panic!("manifest published a pane"),
+                    ScreenInstruction::PluginNotify {
+                        plugin_id, text, ..
+                    } if plugin_id == id => {
+                        assert!(toast.replace(text).is_none(), "duplicate failure toast");
+                    },
+                    _ => {},
+                }
+            }
+            return (error, toast);
         }
     }
 }
 
 fn load_manifest(test: &mut TestBridge, run: RunPlugin, expected: &str) -> (PluginId, String) {
+    let (id, error, _) = show_manifest(test, run, expected);
+    (id, error)
+}
+
+fn show_manifest(
+    test: &mut TestBridge,
+    run: RunPlugin,
+    expected: &str,
+) -> (PluginId, String, Option<String>) {
     let git = matches!(run.location, RunPluginLocation::Git(_));
     let (sender, mut receiver) = tokio::sync::oneshot::channel();
     let PaneRequest::Show(mut show) = shown() else {
         unreachable!()
     };
+    show.client_id = Some(ClientId::new(1));
+    show.run = RunPluginOrAlias::RunPlugin(run.clone());
     show.completion = Some(yinz_bus::route::NotificationEnd::new(sender));
     let (id, _) = test
         .bridge
@@ -4216,7 +4243,7 @@ fn load_manifest(test: &mut TestBridge, run: RunPlugin, expected: &str) -> (Plug
             PaneRequest::Show(show),
         )
         .unwrap();
-    let error = manifest_error(test, id, expected);
+    let (error, toast) = manifest_failure(test, id, expected);
     let reply = receiver.try_recv().unwrap();
     if git {
         assert_eq!(reply.exit_status, None);
@@ -4224,7 +4251,55 @@ fn load_manifest(test: &mut TestBridge, run: RunPlugin, expected: &str) -> (Plug
         assert_eq!(reply.exit_status, Some(1));
         assert_eq!(reply.error_message.as_deref(), Some(error.as_str()));
     }
-    (id, error)
+    (id, error, toast)
+}
+
+#[test]
+fn manifest_location_git_toast_shows_runner_failure() {
+    use yinz_panes::ui::notification::{notification_lines, notification_width};
+    let tmp = tempdir().unwrap();
+    // Use a local checkout with a managed revision's full path, without fetching anything.
+    let root = tmp
+        .path()
+        .join("plugin-repositories")
+        .join("a".repeat(64))
+        .join("revisions")
+        .join("b".repeat(40));
+    let dir = root.join("tools");
+    manifest_fixture(&dir);
+    let run = RunPlugin {
+        location: RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
+            repo: root.to_str().unwrap().into(),
+            entrypoint: "tools/plugin.kdl".into(),
+            revision: None,
+        }),
+        ..Default::default()
+    };
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1)]);
+    for (manifest, reason) in [
+        (
+            "runner \"exec\"\ncommand \"./launch\"\n",
+            "manifest plugins cannot be started yet (runner \"exec\")",
+        ),
+        (
+            "runner \"typo\"\nentrypoint \"launch\"\n",
+            "unknown plugin runner \"typo\"",
+        ),
+    ] {
+        std::fs::write(dir.join("plugin.kdl"), manifest).unwrap();
+        let (id, error, toast) = show_manifest(&mut test, run.clone(), reason);
+        assert!(error.starts_with("[plugin-source:"), "{error}");
+        let toast = toast.expect("interactive Git load must report failure after acknowledgement");
+        let width = notification_width(&toast, 100).unwrap();
+        let visible = notification_lines(&toast, width).join(" ");
+        assert!(visible.starts_with(reason), "{visible}");
+        assert!(
+            visible.contains(&format!("yinz plugins log plugin_{id}")),
+            "{visible}"
+        );
+        assert!(!toast.contains("[plugin-source:"), "{toast}");
+    }
 }
 
 #[cfg(target_os = "linux")]

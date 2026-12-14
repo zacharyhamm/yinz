@@ -225,3 +225,17 @@ fn manifest_location_aliases() {
         );
     }
 }
+
+#[test]
+fn manifest_location_guide_uses_same_absolute_checkout() {
+    let guide = include_str!("../../../../docs/GIT_PLUGINS.md");
+    let (_, example) = guide.split_once("```kdl\n").unwrap();
+    let (plugins, _) = example.split_once("```").unwrap();
+    let config = Config::from_kdl(plugins, None).unwrap();
+    let RunPluginLocation::Git(panel) = &config.plugins.aliases["panel"].location else {
+        panic!("expected a Git panel alias");
+    };
+    assert!(std::path::Path::new(&panel.repo).is_absolute());
+    assert_eq!(panel.entrypoint, std::path::Path::new("tools/plugin.kdl"));
+    assert!(guide.contains(&format!("`{}`", panel.descriptor())));
+}

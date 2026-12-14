@@ -5,7 +5,7 @@ Declare repository plugins in the `plugins` block of your configuration:
 ```kdl
 plugins {
     my-panel repo="https://github.com/example/yinz-panel.git" branch="main"
-    panel repo="./tools" entrypoint="tools/plugin.kdl"
+    panel repo="/home/alex/src/yinz-panel" entrypoint="tools/plugin.kdl"
     local-tools repo="~/src/yinz-tools" entrypoint="src/main.scm" {
         greeting "Hello"
     }
@@ -16,7 +16,7 @@ Omitting `entrypoint` always selects `main.scm`, even when `plugin.kdl` is prese
 If only the manifest exists, Yinz reports the missing `main.scm`. Choose a relative
 Scheme file (`.scm`, `.ss`, or `.sld`) or explicitly name `plugin.kdl` at the root
 or in a subdirectory. The `panel` alias above selects the same manifest as
-`git://plugin?repo=.%2Ftools&entrypoint=tools%2Fplugin.kdl`. The manifest's own
+`git://plugin?repo=%2Fhome%2Falex%2Fsrc%2Fyinz-panel&entrypoint=tools%2Fplugin.kdl`. The manifest's own
 `entrypoint` names the launch file relative to its directory. Both must stay
 inside the selected repository. The final manifest file cannot be a symlink.
 
@@ -28,7 +28,8 @@ Remote repositories support HTTPS, SSH URLs, SSH paths such as `git@github.com:o
 Yinz uses native Git and your existing authentication. Git runs without interactive prompts or checkout hooks.
 Installations and lock waits have a 120-second limit per operation. Ctrl-C cancels CLI installations and updates.
 
-Local paths and `file:` URLs load directly. Relative paths use the active configuration directory, including declarations from `config.d`.
+Local paths and `file:` URLs load directly. Relative paths in aliases use the active configuration directory, including declarations from `config.d`.
+Use an absolute path in a literal Git descriptor to select the same checkout from any working directory.
 Local repositories remain under your control. Yinz does not fetch, checkout, reset, or write them.
 Revision properties are invalid for local repositories.
 

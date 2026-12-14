@@ -368,6 +368,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
         &[
             // Read-only local account quota RPC through Codex's app-server transport.
             "yinz-codex",
+            "yinz-panes",
             "yinz-terminal",
             "yinz-types",
             "yinz-runtime",
@@ -455,7 +456,9 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// and native producer into its consumer; the client itself never links the server emulator.
 /// Its prepared-attachment tests drive a stub SSH forward with test-support's warm scripts and waits.
 /// Routing's production code needs only the error prelude; its tests build thread channels.
+/// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
+    ("yinz-plugin-host", &["yinz-panes"]),
     ("yinz-routing", &["yinz-runtime"]),
     ("yinz-muse", &["yinz-test-support"]),
     (
