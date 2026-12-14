@@ -1090,7 +1090,9 @@ impl SavedEdits {
         if surviving.is_empty() {
             managed.nodes_mut().clear();
         }
-        if let Some(declaration) = declaration {
+        if let Some(mut declaration) = declaration {
+            // EOF can terminate the original declaration, but edits may now follow it.
+            declaration.set_trailing("\n");
             managed.nodes_mut().insert(0, declaration);
         }
         Ok(Self {

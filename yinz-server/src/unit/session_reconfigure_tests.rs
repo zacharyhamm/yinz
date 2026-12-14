@@ -3632,6 +3632,49 @@ configuration_edits {{
     }
 
     #[test]
+    fn mixed_save_preserves_peer_binding_with_overlay_declaration_at_eof() {
+        for all in [false, true] {
+            let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+            f.seed(&format!("{A}\noverlay_tab_plugins {{}}"));
+            let ids = f.state.read().unwrap().interactive_client_ids();
+            let (writer, peer) = (ids[0], ids[1]);
+            f.rebind(
+                peer,
+                vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+                vec![],
+                false,
+            )
+            .unwrap();
+            let private = f.client_config(peer).keybinds;
+            let original = f.client_config(writer).keybinds;
+            assert_ne!(private, original);
+            f.drain();
+
+            // The final declaration has no terminator until replay moves it before the edits.
+            let fragment = format!(
+                "{B}\nconfiguration_edits {{ {REMOVE_FINDER}; }}\noverlay_tab_plugins {{}}"
+            );
+            f.apply(writer, &fragment, true, all).unwrap();
+            let written = f.dirs().observe(None).unwrap().resolved;
+            assert_eq!(written.plugin_runners["demo"].program, "B");
+            assert_eq!(written.overlay_tab_plugins, Some(vec![]));
+            assert_eq!(written.keybinds, original);
+            for (id, keys) in [(peer, private), (writer, original)] {
+                let live = f.client_config(id);
+                assert_eq!(
+                    bound(&live.keybinds, InputMode::Normal, "Ctrl Alt y"),
+                    bound(&keys, InputMode::Normal, "Ctrl Alt y")
+                );
+                assert_eq!(live.keybinds, keys);
+                assert_eq!(live.plugin_runners, written.plugin_runners);
+                assert_eq!(live.overlay_tab_plugins, written.overlay_tab_plugins);
+            }
+            assert!(f.screen_reconfigures().is_empty());
+            assert_eq!(f.plugin_messages(), (vec![], vec![]));
+        }
+    }
+
+    #[test]
     fn mixed_save_overlay_intent_follows_managed_order() {
         let f = Fixture::new(&[CLIENT]);
         let disk = f.with(|s| s.disk_source());
