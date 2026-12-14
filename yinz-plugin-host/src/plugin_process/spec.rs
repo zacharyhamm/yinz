@@ -163,12 +163,12 @@ pub fn probe_manifest(
             program: program(cmd).into(),
             args: cmd.args.iter().map(OsString::from).collect(),
             root,
-            runner: serde_json::json!({}),
+            runner: serde_json::Value::Null,
         },
         ManifestLaunch::Configured { entrypoint, .. } => Input::Configured {
             entry: root.join(entrypoint),
             root,
-            runner: serde_json::json!({}),
+            runner: serde_json::Value::Null,
         },
     };
     let spec =

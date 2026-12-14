@@ -2302,8 +2302,9 @@ plugin_runners {{
 }}
 plugins {{
   chosen location="file:{0}/plugins/demo" {{ hide "yes"; }}
+  fallback location="file:demo" {{ hide "yes"; }}
   local repo="{0}/plugins" entrypoint="demo/plugin.kdl"
-  pinned repo="https://example.invalid/demo.git" entrypoint="demo/plugin.kdl"
+  pinned repo="https://example.invalid/demo.git" entrypoint="demo/plugin.kdl" {{ hide "yes"; }}
 }}
 "#,
                 root.display()
@@ -2922,6 +2923,21 @@ build "./build""#,
             }
             failure(out, "custom");
         }
+        success(
+            cli(root, &["check", "pinned", "--handshake", "--json"])
+                .output()
+                .unwrap(),
+        );
+        let record = observed(&checkout.join("demo"));
+        assert_eq!(
+            record["location"],
+            json!({"Git": {
+                "repo": "https://example.invalid/demo.git",
+                "entrypoint": "demo/plugin.kdl",
+                "revision": null,
+            }})
+        );
+        assert_eq!(record["config"]["hide"], "yes");
         fs::remove_file(checkout.join("entry")).unwrap();
         let out = run();
         assert!(!out.status.success());
@@ -2975,6 +2991,13 @@ build "./build""#,
             json!(["probe-ok", "two words", folder.join("entry")])
         );
         assert_eq!(record["runner"], "custom");
+        let location = json!({"File": folder.join("plugin.kdl")});
+        assert_eq!(record["location"], location);
+        fs::remove_file(folder.join("observed.json")).unwrap();
+        success(run("fallback"));
+        let fallback = observed(&folder);
+        assert_eq!(fallback["location"], location);
+        assert_eq!(fallback["config"]["hide"], "yes");
         fs::write(
             folder.join("plugin.kdl"),
             "runner \"custom\"\nentrypoint \"entry\"",
@@ -2985,7 +3008,9 @@ build "./build""#,
             fs::remove_file(folder.join("observed.json")).unwrap();
             success(run(name));
             assert!(root.join("started").exists(), "{name}");
-            assert_eq!(observed(&folder)["config"], json!({}));
+            let direct = observed(&folder);
+            assert_eq!(direct["location"], location);
+            assert_eq!(direct["config"], json!({}));
         }
         let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
         for (mode, reason) in [

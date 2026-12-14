@@ -129,9 +129,10 @@ impl Targets<'_> {
             None => ManifestSelection::new(path)?,
         };
         Ok(Some(Selected {
-            location: alias
-                .map(|a| a.location.clone())
-                .unwrap_or_else(|| RunPluginLocation::File(selection.identity())),
+            location: match alias.map(|a| &a.location) {
+                Some(location @ RunPluginLocation::Git(_)) => location.clone(),
+                _ => RunPluginLocation::File(selection.identity()),
+            },
             configuration: alias
                 .map(|a| a.configuration.inner().clone())
                 .unwrap_or_default(),

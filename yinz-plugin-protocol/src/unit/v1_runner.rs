@@ -92,6 +92,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(init.role, Role::Parent);
         assert!(init.server.session.is_none() && init.server.incarnation.is_none());
         assert_eq!(init.root, std::env::current_dir()?);
+        assert_eq!(init.runner, Json::Null);
+        if let RunPluginLocation::File(path) = &init.plugin.location {
+            assert_eq!(path, &init.root.join("plugin.kdl"));
+        }
         CODEC.write_json(
             &mut output,
             &RunnerMessage::Finished(Finished::success(2, Value::Unit)),
@@ -107,6 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "ops": ["Hello", "Initialize", "Describe"],
             "pid": std::process::id(),
             "cwd": init.root,
+            "location": init.plugin.location,
             "entry": init.entry,
             "argv": std::env::args().skip(1).collect::<Vec<_>>(),
             "config": config.configuration,
