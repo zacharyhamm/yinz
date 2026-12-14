@@ -1529,9 +1529,29 @@ pub(crate) fn plugins(
             )
         })
     };
+    let dir = plugin_dir().ok();
+    // On implicit first startup, system layers can supply site assets while the
+    // per-user bootstrap directory is still absent (Config::select_named_config).
+    let bootstrap = if opts.config.is_none()
+        && opts.config_dir.is_none()
+        && config
+            .as_ref()
+            .is_some_and(|c| c.options.user_plugin_dir.is_none())
+        && let Some(layers) = dir.as_deref().and_then(std::path::Path::parent)
+        && let Some(user) = paths.config().user_bootstrap_dir(Some(layers))
+        && user != layers
+        && !layers
+            .join(yinz_config::config::DEFAULT_CONFIG_FILE_NAME)
+            .exists()
+    {
+        yinz_runtime::home::user_plugin_dir_for(None, Some(user))
+    } else {
+        None
+    };
     let offline = manifest_check::Targets {
         config: config.as_ref(),
-        dir: plugin_dir().ok(),
+        dir,
+        bootstrap,
         data: opts.data_dir.as_deref().unwrap_or_else(|| paths.data_dir()),
     };
     if let PluginsCli::Test {
@@ -1831,7 +1851,14 @@ pub(crate) fn plugins(
                 .map(|path| match manifest::declaration(path, None) {
                     Ok(runner) => serde_json::json!({"path":path,"runner":runner}),
                     Err(error) => {
-                        serde_json::json!({"path":path,"diagnostic":format!("{error:#}")})
+                        // The file error already renders its path and nested read or parse error.
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        let diagnostic = error
+                            .downcast_ref::<yinz_config::plugin_manifest::ManifestFileError>()
+                            .map_or_else(|| error.to_string(), ToString::to_string);
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        let diagnostic = error.to_string();
+                        serde_json::json!({"path":path,"diagnostic":diagnostic})
                     },
                 })
                 .collect::<Vec<_>>();

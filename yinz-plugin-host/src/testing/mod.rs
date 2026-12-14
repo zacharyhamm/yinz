@@ -235,7 +235,7 @@ pub fn run_named(
         bail!("no plugin folder is configured; set user_plugin_dir or pass --config-dir");
     }
     if options.kind == PluginTestKind::Unit {
-        let target = yinz_plugin_authoring::manifest::managed(dir, name, true)?;
+        let target = yinz_plugin_authoring::manifest::managed(dir, name, false)?;
         yinz_plugin_authoring::manifest::require_scheme(&target, None, "test")?;
     }
     let path = yinz_plugin_authoring::authoring::resolve_plugin_file(dir, name)

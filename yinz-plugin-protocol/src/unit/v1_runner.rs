@@ -8,6 +8,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mode.starts_with("registry-") || mode == "--steel-runtime-worker" {
         return registry::run(&mode);
     }
+    if mode.starts_with("probe-")
+        && let Some(marker) = std::env::var_os("MANIFEST_START_MARKER")
+    {
+        std::fs::write(marker, "started")?;
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let HostMessage::Hello(h) = CODEC.read_json(&mut input)? else {

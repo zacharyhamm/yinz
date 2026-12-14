@@ -2269,7 +2269,7 @@ mod manifests {
                 r#"user_plugin_dir "{0}/plugins"
 plugin_runners {{
   custom "{peer}" "probe-ok" "two words" {{
-    env {{ MANIFEST_OVERLAY "yes"; }}
+    env {{ MANIFEST_OVERLAY "yes"; MANIFEST_START_MARKER "{0}/started"; }}
   }}
 }}
 plugins {{
@@ -2301,6 +2301,8 @@ plugins {{
             "demo/plugin.kdl",
             "./plugins/demo",
             "file:./plugins/demo/plugin.kdl",
+            "file:demo",
+            "file:demo/plugin.kdl",
             "chosen",
             "local",
         ] {
@@ -2322,7 +2324,15 @@ plugins {{
         fs::write(root.join("plugins/plugin.kdl"), "invalid").unwrap();
         let listing = success(run(&["list"]));
         assert_eq!(listing["manifests"][0]["runner"], "custom");
-        assert!(listing["manifests"][1]["diagnostic"].is_string());
+        let diagnostic = listing["manifests"][1]["diagnostic"].as_str().unwrap();
+        for part in [
+            "plugins/plugin.kdl",
+            "at byte",
+            "unknown manifest field",
+            "expected",
+        ] {
+            assert_eq!(diagnostic.matches(part).count(), 1, "{diagnostic}");
+        }
         assert_eq!(listing["files"].as_array().unwrap().len(), 3);
         fs::write(&file, "runner \"custom\"\nentrypoint \"absent\"").unwrap();
         // A shared file description lets us observe whether the CLI read stdin.
@@ -2391,7 +2401,6 @@ plugins {{
             fs::read_to_string(&file).unwrap(),
             "runner \"custom\"\nentrypoint \"absent\""
         );
-        assert!(!folder.join("observed.json").exists());
         for (path, reason, details) in [
             ("absent", "No such file", "errno Some(2)"),
             ("entry/missing", "Not a directory", "OriginalError"),
@@ -2420,6 +2429,12 @@ plugins {{
             }
         }
         fs::write(&file, original).unwrap();
+        fs::create_dir(root.join("demo")).unwrap();
+        fs::write(root.join("demo/plugin.kdl"), "invalid").unwrap();
+        for name in ["file:demo", "file:demo/plugin.kdl"] {
+            failure(run(&["check", name]), "unknown manifest field");
+        }
+        assert!(!root.join("started").exists());
         output_text(run(&["format", "demo.scm"]));
         output_text(run(&["format", "demo.scm", "--check"]));
         fs::write(
@@ -2443,6 +2458,29 @@ plugins {{
                 "passed"
             );
         }
+    }
+
+    #[test]
+    fn manifest_cli_unit_with_linked_root() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::rename(root.join("plugins"), root.join("sources")).unwrap();
+        std::os::unix::fs::symlink("sources", root.join("plugins")).unwrap();
+        fs::write(root.join("sources/plain.scm"), "(define value 1)").unwrap();
+        fs::write(
+            root.join("sources/plain.test.scm"),
+            r#"(test "linked" (lambda () (assert #t)))"#,
+        )
+        .unwrap();
+        let unit = |name: &str| {
+            cli(root, &["test", name, "--kind", "unit", "--json"])
+                .output()
+                .unwrap()
+        };
+        assert_eq!(success(unit("plain"))["tests"][0]["status"], "passed");
+        failure(unit("demo"), "custom");
+        std::os::unix::fs::symlink("plain.scm", root.join("sources/linked-leaf.scm")).unwrap();
+        failure(unit("linked-leaf"), "test selection refuses symlinks");
     }
 
     #[test]
@@ -2478,7 +2516,7 @@ build "./build""#,
         assert!(!out.status.success());
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(r["diagnostics"].to_string().contains("build"));
-        assert!(!folder.join("built").exists() && !folder.join("observed.json").exists());
+        assert!(!folder.join("built").exists() && !root.join("started").exists());
         failure(run(&["check", "demo.scm", "--handshake"]), "plugin.kdl");
         fs::write(folder.join("plugin.kdl"), "invalid").unwrap();
         failure(
@@ -2517,6 +2555,7 @@ build "./build""#,
         .unwrap();
         let run = || cli(root, &["check", "pinned", "--json"]).output().unwrap();
         assert_eq!(success(run())["diagnostics"], json!([]));
+        assert!(!root.join("started").exists());
         fs::remove_file(checkout.join("entry")).unwrap();
         let out = run();
         assert!(!out.status.success());
@@ -2549,6 +2588,7 @@ build "./build""#,
                 .unwrap()
         };
         let report = success(run("chosen"));
+        assert!(root.join("started").exists());
         let text = report["outline"][0]["text"].as_str().unwrap();
         for part in [
             "protocol v1",
@@ -2569,6 +2609,15 @@ build "./build""#,
             json!(["probe-ok", "two words", folder.join("entry")])
         );
         assert_eq!(record["runner"], "custom");
+        fs::write(
+            folder.join("plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"",
+        )
+        .unwrap();
+        for name in ["file:demo", "file:demo/plugin.kdl"] {
+            success(run(name));
+            assert_eq!(observed(&folder)["config"], json!({}));
+        }
         let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
         for (mode, reason) in [
             ("ok", ""),

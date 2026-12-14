@@ -15,6 +15,7 @@ use yinz_types::{authoring::PluginCheckReport, input::layout::RunPluginLocation}
 pub(super) struct Targets<'a> {
     pub config: Option<&'a Config>,
     pub dir: Option<PathBuf>,
+    pub bootstrap: Option<PathBuf>,
     pub data: &'a Path,
 }
 struct Selected {
@@ -40,7 +41,18 @@ impl Targets<'_> {
             alias = self
                 .config
                 .and_then(|config| config.plugins.aliases.get(name));
-            match alias.map(|plugin| &plugin.location) {
+            let url;
+            let run = if alias.is_none() && name.starts_with("file:") {
+                url = yinz_runtime::plugin_location::run_plugin_from_url_with_cwd(
+                    name,
+                    Some(std::env::current_dir().context("resolve plugin working directory")?),
+                )
+                .context("resolve plugin URL")?;
+                Some(&url)
+            } else {
+                alias
+            };
+            match run.map(|plugin| &plugin.location) {
                 Some(RunPluginLocation::Git(source)) if manifest::explicit(&source.entrypoint) => {
                     let installed = git::select(self.data, source)?
                         .context("repository is not installed. Use plugins install")?;
@@ -48,10 +60,15 @@ impl Targets<'_> {
                     installed.entrypoint
                 },
                 Some(RunPluginLocation::File(_)) => {
-                    let run = alias.context("missing file alias")?;
-                    match PluginConfig::select_file(run, self.dir.as_deref()).with_context(
-                        || format!("unsupported or missing source for alias {name:?}"),
-                    )? {
+                    let run = run.context("missing file location")?;
+                    match PluginConfig::select_file(
+                        run,
+                        [self.bootstrap.as_deref(), self.dir.as_deref()]
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .with_context(|| format!("unsupported or missing source for {name:?}"))?
+                    {
                         FileSelection::Steel(_) => return Ok(None),
                         FileSelection::Manifest(selection) => {
                             let path = selection.selected.clone();
@@ -100,7 +117,9 @@ impl Targets<'_> {
     }
 
     pub fn guard(&self, name: &str, operation: &str) -> Result<()> {
-        if let Some(target) = self.select(Some(name), None, true)? {
+        // Unit tests check the selected leaf in testing::run and allow linked parents.
+        let guard_links = operation != "test";
+        if let Some(target) = self.select(Some(name), None, guard_links)? {
             manifest::require_scheme(&target.selection.selected, target.pin.as_deref(), operation)?;
         } else if self
             .config
@@ -108,7 +127,7 @@ impl Targets<'_> {
             && let Some(dir) = self.dir.as_deref()
         {
             // A Scheme or builtin alias does not redirect a managed mutation.
-            let destination = manifest::managed(dir, name, true)?;
+            let destination = manifest::managed(dir, name, guard_links)?;
             manifest::require_scheme(&destination, None, operation)?;
         }
         Ok(())
