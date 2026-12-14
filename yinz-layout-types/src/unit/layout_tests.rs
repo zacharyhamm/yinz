@@ -356,6 +356,29 @@ mod file_locations {
     }
 
     #[test]
+    fn manifest_pane_url_uses_selected_native_bytes_only_for_metadata() {
+        let path = Path::new(OsStr::from_bytes(b"/tmp/\xff #?%/plugin.kdl"));
+        let plugin = RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File(path.to_owned()),
+            declared_path: Some("/declared/tools".into()),
+            ..Default::default()
+        });
+        let url = url::Url::parse(&plugin.pane_url()).unwrap();
+        assert_eq!(url.to_file_path().unwrap(), path);
+        assert_eq!(plugin.location_string(), format!("file:{}", path.display()));
+        assert_eq!(
+            plugin.location_for_serialization(),
+            "file:///declared/tools"
+        );
+
+        let steel = RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File("/tmp/a #?%/main.scm".into()),
+            ..Default::default()
+        });
+        assert_eq!(steel.pane_url(), "file:/tmp/a #?%/main.scm");
+    }
+
+    #[test]
     fn relative_and_missing_file_locations_keep_their_fallbacks() {
         let relative = Path::new("rel/x #?.scm");
         assert!(url::Url::from_file_path(relative).is_err());

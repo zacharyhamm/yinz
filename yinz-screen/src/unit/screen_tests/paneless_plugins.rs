@@ -942,7 +942,7 @@ fn manifest_identity_precedes_floating_and_layout_placement() {
             .unwrap();
         assert_eq!(
             info.process.plugin_url.as_deref(),
-            Some("file:/selected/plugin.kdl")
+            Some("file:///selected/plugin.kdl")
         );
     }
 }

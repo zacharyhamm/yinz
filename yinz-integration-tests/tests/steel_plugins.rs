@@ -1670,11 +1670,47 @@ fn manifest_launch_or_focus_reuses_fallback_both_spellings() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn file_pane_urls(session: &yinz_integration_tests::TestSession) -> Vec<String> {
+    let (code, output) = session.run_cli_action_reporting(CliAction::ListPanes {
+        tab: false,
+        command: false,
+        state: true,
+        geometry: false,
+        all: true,
+        json: true,
+    });
+    assert_eq!(code, 0, "{output}");
+    let panes: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+    panes
+        .iter()
+        .filter_map(|p| p["plugin_url"].as_str())
+        .filter(|url| url.starts_with("file:"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_manifest_focus(fallback: bool) {
     use yinz_types::cli::{PluginOperation, PluginState};
 
     let dir = tempfile::tempdir().unwrap();
-    let plugins = dir.path().canonicalize().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let plugins = if fallback {
+        // An unescaped fragment would direct focus to this other installation.
+        let other = base.join("plugins");
+        fs::create_dir(&other).unwrap();
+        fs::copy(
+            std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+            other.join("peer"),
+        )
+        .unwrap();
+        write_manifest_pane(&other, "OTHER");
+        let plugins = base.join("plugins#dev ?%23");
+        fs::create_dir(&plugins).unwrap();
+        plugins
+    } else {
+        base
+    };
     let mut session = TestRunner::new(TERMINAL_SIZE)
         .with_config(&format!(
             "load_plugins clear-defaults=true {{}}\nuser_plugin_dir \"{}\"",
@@ -1749,6 +1785,15 @@ permissions "ReadApplicationState"
                 session.wait_until("first frame", |s| s.contains(&format!("size {label};")));
                 session.send_stdin(b"x");
                 session.wait_until("edited frame", |s| s.contains(&edited));
+            }
+            if fallback && !file_first && view == "pane" {
+                let urls = file_pane_urls(&session);
+                assert_eq!(urls.len(), 1, "{urls:?}");
+                let reported = &urls[0];
+                let url = url::Url::parse(reported).unwrap();
+                assert_eq!(url.to_file_path().unwrap(), root.join("plugin.kdl"));
+                assert_eq!(launch(reported, view), id);
+                session.wait_until("reported URL preserved edits", |s| s.contains(&edited));
             }
             if !file_first && view == "pane" {
                 session.run_cli_action(CliAction::ToggleFloatingPanes { tab_id: None });
@@ -1841,24 +1886,6 @@ fn manifest_runner_session_retargets_pane_url_on_reload_by_id() {
     };
     let id = wait_for_status(PluginState::Running, file_plugins).id;
     assert_eq!(target, format!("plugin_{id}"));
-    let pane_urls = || {
-        let (code, output) = session.run_cli_action_reporting(CliAction::ListPanes {
-            tab: false,
-            command: false,
-            state: true,
-            geometry: false,
-            all: true,
-            json: true,
-        });
-        assert_eq!(code, 0, "{output}");
-        let panes: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
-        panes
-            .iter()
-            .filter_map(|p| p["plugin_url"].as_str())
-            .filter(|url| url.starts_with("file:"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
     // Keep both installations. Switch back through the original declaration
     // after both a retained pane and a pane recreated at an unchanged identity.
     for (label, headless) in [
@@ -1888,7 +1915,7 @@ permissions "ReadApplicationState"
             session.wait_until("pane removed", |s| {
                 s.contains("READY") && !s.contains("size FIRST")
             });
-            assert!(pane_urls().is_empty());
+            assert!(file_pane_urls(&session).is_empty());
             write_manifest_pane(&current, label);
         }
         manifest_cli(&session, "reload", &target, id);
@@ -1902,10 +1929,14 @@ permissions "ReadApplicationState"
             response
         });
         assert_eq!(running.id, id);
-        let urls = pane_urls();
+        let urls = file_pane_urls(&session);
         assert_eq!(
             urls,
-            [format!("file:{}/{label}/plugin.kdl", root.display())]
+            [
+                url::Url::from_file_path(root.join(label).join("plugin.kdl"))
+                    .unwrap()
+                    .to_string()
+            ]
         );
         if headless {
             // The restored floating pane starts unfocused.

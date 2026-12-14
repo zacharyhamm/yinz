@@ -35,6 +35,19 @@ impl RunPluginOrAlias {
             RunPluginOrAlias::Alias(plugin_alias) => plugin_alias.name.clone(),
         }
     }
+    /// Pane metadata refers to the selected manifest, even when reload follows
+    /// a different declaration. Other locations keep their display spelling.
+    pub fn pane_url(&self) -> String {
+        if let Self::RunPlugin(plugin) = self
+            && let RunPluginLocation::File(path) = &plugin.location
+            && crate::plugins::plugin_entry(path) == crate::plugins::PluginEntry::Manifest
+            && let Some(url) = file_url(path)
+        {
+            return url;
+        }
+        self.location_string()
+    }
+
     pub fn location_for_serialization(&self) -> String {
         match self {
             RunPluginOrAlias::RunPlugin(plugin) => plugin.location_for_serialization(),

@@ -1017,7 +1017,7 @@ pub fn pane_info_for_pane(
         PaneId::Plugin(plugin_id) => {
             pane_info.id = PaneId::Plugin(*plugin_id);
             pane_info.process.plugin_url = pane.invoked_with().as_ref().and_then(|c| match c {
-                Run::Plugin(run_plugin_or_alias) => Some(run_plugin_or_alias.location_string()),
+                Run::Plugin(run_plugin_or_alias) => Some(run_plugin_or_alias.pane_url()),
                 _ => None,
             });
         },
