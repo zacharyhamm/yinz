@@ -1692,6 +1692,25 @@ fn plugin_cli_targets_resolve_managed_names_and_explicit_paths() {
             "unsupported",
         );
     }
+    // The stale alias still wins for check, but cannot redirect managed operations.
+    manifests::exercise_scheme_destination(root, "wasm", &managed.join("wasm.scm"));
+    std::fs::create_dir(managed.join("wasm")).unwrap();
+    std::fs::write(managed.join("wasm/plugin.kdl"), "invalid").unwrap();
+    failure(
+        command(root)
+            .args([
+                "--config",
+                "config.kdl",
+                "plugins",
+                "write",
+                "wasm",
+                "--file",
+                "missing",
+            ])
+            .output()
+            .unwrap(),
+        "unknown manifest field",
+    );
     success(
         command(root)
             .args([
@@ -2258,6 +2277,34 @@ mod manifests {
         cmd
     }
 
+    pub(super) fn exercise_scheme_destination(root: &Path, name: &str, path: &Path) {
+        let run = |args: &[&str]| cli(root, args).output().unwrap();
+        fs::write(root.join("source.scm"), "(define value 1)\n").unwrap();
+        let replacing = path.exists();
+        let written = run(&["write", name, "--overwrite", "--file", "source.scm"]);
+        let stderr = String::from_utf8_lossy(&written.stderr);
+        assert!(written.status.success(), "{stderr}");
+        assert_eq!(stderr.contains("kept the version it replaced"), replacing);
+        assert_eq!(fs::read_to_string(path).unwrap(), "(define value 1)\n");
+        output_text(run(&["format", name, "--check"]));
+        fs::write(
+            root.join("changes.json"),
+            r#"[{"old_string":"value 1","new_string":"value 2"}]"#,
+        )
+        .unwrap();
+        success(run(&["edit", name, "--file", "changes.json"]));
+        assert!(fs::read_to_string(path).unwrap().contains("value 2"));
+        fs::write(
+            path.with_extension("test.scm"),
+            r#"(test "ok" (lambda () (assert #t)))"#,
+        )
+        .unwrap();
+        assert_eq!(
+            success(run(&["test", name, "--kind", "unit", "--json"]))["tests"][0]["status"],
+            "passed"
+        );
+    }
+
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2309,6 +2356,53 @@ plugins {{
         failure(
             run(&["check", &format!("file:{}", leaf.display())]),
             "without following symlinks",
+        );
+    }
+
+    #[test]
+    fn manifest_cli_directory_named_like_manifest() {
+        let dir = fixture();
+        let root = dir.path();
+        let run = |args: &[&str]| cli(root, args).output().unwrap();
+        fs::rename(root.join("plugins/demo"), root.join("plugin.kdl")).unwrap();
+        for args in [
+            &["check", "./plugin.kdl"][..],
+            &["check", "--file", "./plugin.kdl"],
+            &["check", "file:./plugin.kdl"],
+        ] {
+            assert!(output_text(run(args)).contains("runner custom"));
+        }
+        failure(run(&["format", "--file", "./plugin.kdl"]), "custom");
+        failure(
+            run(&["test", "--file", "./plugin.kdl", "--kind", "unit"]),
+            "custom",
+        );
+        fs::rename(root.join("plugin.kdl"), root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("plugin.kdl")).unwrap();
+        for args in [
+            &["check", "./plugin.kdl"][..],
+            &["check", "--file", "./plugin.kdl"],
+            &["check", "file:./plugin.kdl"],
+        ] {
+            failure(run(args), "without following symlinks");
+        }
+    }
+
+    #[test]
+    fn manifest_cli_alias_manifest_errors_precede_input() {
+        let dir = fixture();
+        let root = dir.path();
+        let run = |args: &[&str]| cli(root, args).output().unwrap();
+        let file = root.join("plugins/demo/plugin.kdl");
+        fs::write(&file, "invalid").unwrap();
+        failure(
+            run(&["edit", "chosen", "--file", "missing"]),
+            "unknown manifest field",
+        );
+        fs::remove_file(file).unwrap();
+        failure(
+            run(&["write", "chosen", "--file", "missing"]),
+            "expected manifest",
         );
     }
 
@@ -2461,6 +2555,13 @@ plugins {{
         ] {
             let out = run(args);
             let err = String::from_utf8_lossy(&out.stderr);
+            if matches!(args[0], "edit" | "write") {
+                assert!(
+                    err.contains("plugin source or plugin.kdl")
+                        && err.contains("yinz plugins check --file ./plugin.kdl"),
+                    "{err}"
+                );
+            }
             assert!(
                 !out.status.success()
                     && err.contains("custom")
@@ -2543,6 +2644,10 @@ plugins {{
         let root = dir.path();
         fs::rename(root.join("plugins"), root.join("sources")).unwrap();
         std::os::unix::fs::symlink("sources", root.join("plugins")).unwrap();
+        fs::create_dir(root.join("sources/folder")).unwrap();
+        for name in ["folder/foo", "folder/foo.scm"] {
+            exercise_scheme_destination(root, name, &root.join("sources/folder/foo.scm"));
+        }
         fs::write(root.join("sources/plain.scm"), "(define value 1)").unwrap();
         fs::write(
             root.join("sources/plain.test.scm"),

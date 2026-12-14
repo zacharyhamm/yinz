@@ -987,3 +987,20 @@ fn manifest_check_dispatch_and_inline_parity() {
     );
     assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
 }
+
+#[test]
+fn manifest_check_linked_root_scheme_module() {
+    let roots = Roots::new();
+    let source = roots.data.path().join("sources");
+    std::fs::create_dir_all(source.join("folder")).unwrap();
+    std::fs::remove_dir(roots.plugins.path()).unwrap();
+    std::os::unix::fs::symlink(&source, roots.plugins.path()).unwrap();
+    for name in ["folder/foo", "folder/foo.scm"] {
+        let request =
+            json!({"CheckPlugin":{"name":name,"source":"(define value 1)","mode":"Semantic"}});
+        assert_eq!(
+            run(&roots, permissions(), &[request]).unwrap()["diagnostics"],
+            json!([])
+        );
+    }
+}

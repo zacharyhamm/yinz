@@ -24,17 +24,30 @@ pub fn managed(dir: &Path, name: &str, guard_links: bool) -> Result<PathBuf> {
         return Ok(scheme);
     }
     let candidate = if explicit(&target) {
-        target.clone()
+        file(&target)
     } else {
-        target.join(MANIFEST_NAME)
+        let candidate = target.join(MANIFEST_NAME);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => candidate,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(scheme)
+            },
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", candidate.display())),
+        }
     };
+    // Only selected manifests need the ancestor guard. Scheme operations
+    // retain their own checks on the source and its immediate parent.
     if guard_links {
         let parent = candidate.parent().context("missing manifest parent")?;
         let mut folders = parent
             .ancestors()
             .take_while(|folder| folder.starts_with(dir))
             .collect::<Vec<_>>();
-        // Check from the managed root down before probing a nested component.
         while let Some(folder) = folders.pop() {
             if folder.is_symlink() {
                 bail!(
@@ -44,25 +57,18 @@ pub fn managed(dir: &Path, name: &str, guard_links: bool) -> Result<PathBuf> {
             }
         }
     }
-    if explicit(&target) {
-        return Ok(target);
-    }
-    match fs::symlink_metadata(&candidate) {
-        Ok(_) => Ok(candidate),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(scheme)
-        },
-        Err(e) => Err(e).with_context(|| format!("inspect {}", candidate.display())),
-    }
+    Ok(candidate)
 }
 
 pub fn file(path: &Path) -> PathBuf {
-    if !explicit(path) && path.is_dir() {
+    // A directory can itself be called plugin.kdl. Never follow a link
+    // with that name to decide whether it is a directory.
+    let directory = if explicit(path) {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    } else {
+        path.is_dir()
+    };
+    if directory {
         path.join(MANIFEST_NAME)
     } else {
         path.to_owned()
@@ -109,9 +115,9 @@ fn refusal(operation: &str, name: &str) -> String {
     let alternative = match operation {
         "format" => "use the runner's formatter",
         "test" => "use the runner's unit test command",
-        _ => "edit the runner source directly",
+        _ => "edit the plugin source or plugin.kdl directly",
     };
-    format!("{operation} is Scheme-only. For manifest runner {name:?}, {alternative}, then run yinz plugins check")
+    format!("{operation} is Scheme-only. For manifest runner {name:?}, {alternative}, then run yinz plugins check --file ./plugin.kdl from the plugin directory")
 }
 
 pub fn require_scheme(path: &Path, pin: Option<&Path>, operation: &str) -> Result<()> {

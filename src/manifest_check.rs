@@ -7,7 +7,7 @@ use std::{
 };
 use yinz_config::{
     config::Config,
-    plugins::{FileSelection, ManifestSelection, PluginConfig},
+    plugins::{FileSelection, ManifestSelection, NonManifestFile, PluginConfig},
 };
 use yinz_server::plugin_authoring::{git, manifest, resolve_explicit_plugin_path};
 use yinz_types::{authoring::PluginCheckReport, input::layout::RunPluginLocation};
@@ -127,13 +127,22 @@ impl Targets<'_> {
     pub fn guard(&self, name: &str, operation: &str) -> Result<()> {
         // Unit tests check the selected leaf in testing::run and allow linked parents.
         let guard_links = operation != "test";
-        if let Some(target) = self.select(Some(name), None, guard_links)? {
-            manifest::require_scheme(&target.selection.selected, target.pin.as_deref(), operation)?;
-        } else if self
+        let alias = self
             .config
-            .is_some_and(|config| config.plugins.aliases.contains_key(name))
-            && let Some(dir) = self.dir.as_deref()
-        {
+            .is_some_and(|config| config.plugins.aliases.contains_key(name));
+        match self.select(Some(name), None, guard_links) {
+            Ok(Some(target)) => {
+                return manifest::require_scheme(
+                    &target.selection.selected,
+                    target.pin.as_deref(),
+                    operation,
+                )
+            },
+            Err(error) if alias && error.is::<NonManifestFile>() => {},
+            Err(error) => return Err(error),
+            Ok(None) => {},
+        }
+        if alias && let Some(dir) = self.dir.as_deref() {
             // A Scheme or builtin alias does not redirect a managed mutation.
             let destination = manifest::managed(dir, name, guard_links)?;
             manifest::require_scheme(&destination, None, operation)?;

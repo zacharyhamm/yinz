@@ -41,6 +41,29 @@ fn manifest_check_selection_and_mutations() {
 }
 
 #[test]
+fn manifest_check_linked_root_only_guards_selected_manifests() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("linked");
+    symlink("real", &dir).unwrap();
+    fs::create_dir_all(temp.path().join("real/folder/foo")).unwrap();
+    for name in ["folder/foo", "folder/foo.scm"] {
+        assert_eq!(
+            managed(&dir, name, true).unwrap(),
+            dir.join("folder/foo.scm")
+        );
+    }
+    fs::write(dir.join("folder/foo/plugin.kdl"), "invalid").unwrap();
+    assert!(managed(&dir, "folder/foo", true)
+        .unwrap_err()
+        .to_string()
+        .contains("symlink"));
+    assert_eq!(
+        managed(&dir, "folder/foo.scm", true).unwrap(),
+        dir.join("folder/foo.scm")
+    );
+}
+
+#[test]
 fn manifest_check_paths_provider_and_lines() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

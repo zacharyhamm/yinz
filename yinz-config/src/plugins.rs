@@ -90,6 +90,12 @@ impl std::fmt::Display for MissingDirectoryManifest {
     }
 }
 
+/// File lookup ended without selecting a manifest or encountering a manifest error.
+/// Scheme-only commands may still have an independent managed destination.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NonManifestFile(String);
+
 pub enum FileSelection {
     Steel(Option<PathBuf>),
     Manifest(ManifestSelection),
@@ -300,7 +306,9 @@ impl PluginConfig {
     ) -> Result<FileSelection> {
         let kind = plugin_entry(&self.path);
         if kind == PluginEntry::Lua {
-            bail!("Lua plugins are no longer supported; migrate to Steel Scheme");
+            bail!(NonManifestFile(
+                "Lua plugins are no longer supported; migrate to Steel Scheme".into()
+            ));
         }
         let mut tried = Vec::new();
         for path in std::iter::once(self.path.clone()).chain(self.fallback_paths(directories)) {
@@ -339,7 +347,10 @@ impl PluginConfig {
                 }
                 return Ok(FileSelection::Steel(Some(path)));
             } else {
-                bail!("unsupported plugin file {}", path.display());
+                bail!(NonManifestFile(format!(
+                    "unsupported plugin file {}",
+                    path.display()
+                )));
             };
             return ManifestSelection::new(selected).map(FileSelection::Manifest);
         }
@@ -347,11 +358,15 @@ impl PluginConfig {
             // A missing Scheme source is still a valid declaration.
             return Ok(FileSelection::Steel(None));
         }
-        bail!(
+        let message = format!(
             "failed to find the plugin '{}'; looked in: {}",
             self.path.display(),
             tried.join(", ")
-        )
+        );
+        if kind == PluginEntry::Manifest {
+            bail!(message);
+        }
+        bail!(NonManifestFile(message))
     }
 
     /// Revisit the saved declaration when retrying. Keep the published identity
