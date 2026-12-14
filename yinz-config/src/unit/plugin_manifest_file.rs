@@ -300,6 +300,27 @@ fn native_links() {
 }
 
 #[test]
+fn declaration_refusal_explains_target_before_native_metadata() {
+    let Some(t) = reader_fixture() else { return };
+    let tools = t.path().join("tools");
+    fs::create_dir_all(tools.join("dir")).unwrap();
+    fs::write(t.path().join("shared"), "").unwrap();
+    let path = tools.join("plugin.kdl");
+    for (program, reason, outcome) in [
+        ("./dir", "not a regular file", "Nonregular"),
+        ("../shared", "outside the containment root", "Outside"),
+    ] {
+        fs::write(&path, build_source(program)).unwrap();
+        let message = refused(&path, None, outcome).to_string();
+        let prefix = format!("{}: command {program}: {reason}", Excerpt::path(&path));
+        let details = message
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{message}"));
+        assert!(details.contains("NativePathMetadata"), "{message}");
+    }
+}
+
+#[test]
 fn native_declaration_error_includes_platform_reason() {
     let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");

@@ -570,11 +570,17 @@ impl fmt::Display for ManifestValidationOutcome<'_> {
 }
 impl fmt::Display for ManifestPathValidation<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: {:?} {}",
-            self.declaration, self.initial_selection, self.outcome
-        )?;
+        write!(f, "{}: {}", self.declaration, self.details())
+    }
+}
+
+impl ManifestPathValidation<'_, '_> {
+    pub(in super::super) fn details(&self) -> impl fmt::Display {
+        fmt::from_fn(|f| self.fmt_details(f))
+    }
+
+    fn fmt_details(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} {}", self.initial_selection, self.outcome)?;
         if let Some(reason) = &self.build_refusal {
             write!(f, ", {reason}")?;
         }

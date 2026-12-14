@@ -276,7 +276,15 @@ fn validate(
             } else {
                 "expected an existing regular file within the containment root"
             };
-            Err(Cause::Declaration(format!("{result}: {rule}")))
+            let reason = match result.outcome {
+                Outcome::Nonregular => "not a regular file, ",
+                Outcome::Outside { .. } => "outside the containment root, ",
+                _ => "",
+            };
+            Err(Cause::Declaration(format!(
+                "{declaration}: {reason}{rule} ({})",
+                result.details()
+            )))
         },
     }
 }
