@@ -1,5 +1,6 @@
 //! Each supervised client lives on its pinned thread. Only host-owned state travels.
 mod spec;
+pub use spec::probe_manifest;
 pub(crate) mod workers;
 pub(crate) use spec::{Recipe, RunnerSpec};
 use std::cell::RefCell;

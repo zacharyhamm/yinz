@@ -1,0 +1,217 @@
+//! Offline CLI selection, reporting and optional runner discovery.
+use anyhow::{Context, Result};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc},
+};
+use yinz_config::{
+    config::Config,
+    plugins::{FileSelection, ManifestSelection, PluginConfig},
+};
+use yinz_server::plugin_authoring::{git, manifest, resolve_explicit_plugin_path};
+use yinz_types::{authoring::PluginCheckReport, input::layout::RunPluginLocation};
+
+pub(super) struct Targets<'a> {
+    pub config: Option<&'a Config>,
+    pub dir: Option<PathBuf>,
+    pub data: &'a Path,
+}
+struct Selected {
+    selection: ManifestSelection,
+    pin: Option<PathBuf>,
+    location: RunPluginLocation,
+    configuration: BTreeMap<String, String>,
+}
+
+impl Targets<'_> {
+    fn select(
+        &self,
+        name: Option<&str>,
+        file: Option<&Path>,
+        guard: bool,
+    ) -> Result<Option<Selected>> {
+        let mut alias = None;
+        let mut pin = None;
+        let mut selected = None;
+        let path = if let Some(path) = file {
+            manifest::file(path)
+        } else if let Some(name) = name {
+            alias = self
+                .config
+                .and_then(|config| config.plugins.aliases.get(name));
+            match alias.map(|plugin| &plugin.location) {
+                Some(RunPluginLocation::Git(source)) if manifest::explicit(&source.entrypoint) => {
+                    let installed = git::select(self.data, source)?
+                        .context("repository is not installed. Use plugins install")?;
+                    pin = Some(installed.root);
+                    installed.entrypoint
+                },
+                Some(RunPluginLocation::File(_)) => {
+                    let run = alias.context("missing file alias")?;
+                    match PluginConfig::select_file(run, self.dir.as_deref()).with_context(
+                        || format!("unsupported or missing source for alias {name:?}"),
+                    )? {
+                        FileSelection::Steel(_) => return Ok(None),
+                        FileSelection::Manifest(selection) => {
+                            let path = selection.selected.clone();
+                            selected = Some(selection);
+                            path
+                        },
+                    }
+                },
+                Some(_) => return Ok(None),
+                None => {
+                    if let Some(path) =
+                        resolve_explicit_plugin_path(name, &std::env::current_dir()?)?
+                    {
+                        manifest::file(&path)
+                    } else {
+                        manifest::managed(
+                            self.dir
+                                .as_deref()
+                                .context("no plugin folder is configured")?,
+                            name,
+                            guard,
+                        )?
+                    }
+                },
+            }
+        } else {
+            return Ok(None);
+        };
+        if !manifest::explicit(&path) {
+            return Ok(None);
+        }
+        let selection = match selected {
+            Some(selection) => selection,
+            None => ManifestSelection::new(path)?,
+        };
+        Ok(Some(Selected {
+            location: alias
+                .map(|a| a.location.clone())
+                .unwrap_or_else(|| RunPluginLocation::File(selection.identity())),
+            configuration: alias
+                .map(|a| a.configuration.inner().clone())
+                .unwrap_or_default(),
+            selection,
+            pin,
+        }))
+    }
+
+    pub fn guard(&self, name: &str, operation: &str) -> Result<()> {
+        if let Some(target) = self.select(Some(name), None, true)? {
+            manifest::require_scheme(&target.selection.selected, target.pin.as_deref(), operation)?;
+        } else if self
+            .config
+            .is_some_and(|config| config.plugins.aliases.contains_key(name))
+            && let Some(dir) = self.dir.as_deref()
+        {
+            // A Scheme or builtin alias does not redirect a managed mutation.
+            let destination = manifest::managed(dir, name, true)?;
+            manifest::require_scheme(&destination, None, operation)?;
+        }
+        Ok(())
+    }
+
+    pub fn check(
+        &self,
+        name: Option<&str>,
+        file: Option<&Path>,
+        json: bool,
+        handshake: bool,
+    ) -> Result<bool> {
+        let target = match self.select(name, file, false) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                if handshake {
+                    return print_report(
+                        &manifest::failure("--handshake requires a plugin.kdl manifest"),
+                        json,
+                        None,
+                    )
+                    .map(|_| true);
+                }
+                return Ok(false);
+            },
+            Err(error) => {
+                return print_report(&manifest::failure(format!("{error:#}")), json, None)
+                    .map(|_| true)
+            },
+        };
+        let runners = &self
+            .config
+            .context("missing plugin configuration")?
+            .plugin_runners;
+        let (mut report, launch) = manifest::check(
+            &target.selection,
+            target.pin.as_deref(),
+            None,
+            runners,
+            std::env::var_os("PATH").as_deref(),
+        );
+        if handshake && report.diagnostics.is_empty() {
+            let result = (|| -> Result<()> {
+                let launch = launch.context("run the declared build before --handshake")?;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let mut signals = Signals(Vec::new());
+                for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                    signals
+                        .0
+                        .push(signal_hook::flag::register(signal, cancel.clone())?);
+                }
+                yinz_server::probe_manifest(
+                    launch,
+                    runners,
+                    target.location,
+                    &target.configuration,
+                    cancel,
+                    &mut report,
+                )
+            })();
+            if let Err(error) = result {
+                report.diagnostics.push(format!("handshake: {error:#}"))
+            }
+        }
+        print_report(&report, json, Some(&target.selection.selected))?;
+        Ok(true)
+    }
+}
+
+struct Signals(Vec<signal_hook::SigId>);
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for signal in self.0.drain(..) {
+            signal_hook::low_level::unregister(signal);
+        }
+    }
+}
+
+fn print_report(report: &PluginCheckReport, json: bool, path: Option<&Path>) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(report)?)
+    } else {
+        for entry in &report.outline {
+            println!("{}: {}", entry.line, entry.text)
+        }
+        if let Some(pane) = &report.pane {
+            println!("pane: {pane}")
+        }
+        for permission in &report.permissions {
+            println!("permission: {permission}")
+        }
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}")
+        }
+    }
+    if !report.diagnostics.is_empty() {
+        if json {
+            anyhow::bail!("plugin checks failed")
+        }
+        anyhow::bail!("{}", report.diagnostics.join("\n"))
+    }
+    if !json && let Some(path) = path {
+        println!("{} checks successfully", path.display())
+    }
+    Ok(())
+}

@@ -62,6 +62,13 @@ impl Recipe {
                     Launch::Steel(steel::Launch::resolve(env)?),
                 )
             },
+            command @ Self::Command { .. } => command.prepare_command()?,
+        };
+        Ok((module, launch, role))
+    }
+    fn prepare_command(self) -> Result<(Module, Launch)> {
+        match self {
+            Self::Steel(_) => bail!("expected ordinary runner"),
             Self::Command {
                 server_environment,
                 env: overlay,
@@ -75,7 +82,7 @@ impl Recipe {
                     "expected absolute runner paths"
                 );
                 let root = payload.root.clone();
-                (
+                Ok((
                     Module::Command(payload),
                     Launch::Command {
                         server_environment,
@@ -84,10 +91,9 @@ impl Recipe {
                         args,
                         root,
                     },
-                )
+                ))
             },
-        };
-        Ok((module, launch, role))
+        }
     }
 }
 impl Launch {
@@ -135,6 +141,96 @@ impl Module {
             Self::Command(payload) => worker.initialize(identity, payload),
         }
     }
+}
+
+/// Offline parent only. The client and its process group retire on every return.
+pub fn probe_manifest(
+    launch: yinz_plugin_authoring::manifest::Launch,
+    runners: &yinz_config::config::PluginRunners,
+    location: yinz_types::input::layout::RunPluginLocation,
+    configuration: &BTreeMap<String, String>,
+    cancel: Arc<AtomicBool>,
+    report: &mut yinz_types::authoring::PluginCheckReport,
+) -> Result<()> {
+    use crate::runner_registry::{Input, RunnerRegistry};
+    use yinz_config::plugin_manifest::ManifestLaunch;
+    use yinz_plugin_authoring::manifest::{program, runner};
+    let name = runner(&launch.manifest);
+    let root = launch.root;
+    let path = root.join("plugin.kdl");
+    let input = match &launch.manifest.launch {
+        ManifestLaunch::Exec(cmd) => Input::Exec {
+            program: program(cmd).into(),
+            args: cmd.args.iter().map(OsString::from).collect(),
+            root,
+            runner: serde_json::json!({}),
+        },
+        ManifestLaunch::Configured { entrypoint, .. } => Input::Configured {
+            entry: root.join(entrypoint),
+            root,
+            runner: serde_json::json!({}),
+        },
+    };
+    let spec =
+        RunnerRegistry(runners.clone(), std::env::vars_os).resolve(name, &path, input, &[])?;
+    let (Module::Command(payload), command) = spec.recipe.prepare_command()? else {
+        bail!("expected command payload")
+    };
+    let identity = Initialization {
+        plugin: v::Plugin {
+            id: 1,
+            location,
+            generation: 1,
+        },
+        role: v::Role::Parent,
+        server: v::ServerMetadata {
+            binary: yinz_runtime::own_binary::server_binary()
+                .context("resolve server binary")?
+                .to_string_lossy()
+                .into_owned(),
+            session: None,
+            incarnation: None,
+        },
+    };
+    let cancellation = [cancel.clone(), cancel];
+    let client = command.start(
+        name,
+        "1".into(),
+        cancellation.clone(),
+        |_, _, _| bail!("host commands are unavailable during handshake"),
+        |_| Ok(()),
+    )?;
+    let ready = client.ready().context("missing Ready")?;
+    let line = report
+        .outline
+        .first_mut()
+        .context("missing runner declaration")?;
+    line.text.push_str(&format!(
+        " (protocol v{}, runner {:?}, version {:?}, capabilities {:?})",
+        ready.version, ready.runner.name, ready.runner.version, ready.capabilities
+    ));
+    let expected = launch.manifest.pane.applies(configuration);
+    for (required, capability) in [
+        (expected, "render"),
+        (!launch.manifest.workers.is_empty(), "workers"),
+    ] {
+        if required && !ready.capabilities.iter().any(|value| value == capability) {
+            report
+                .diagnostics
+                .push(format!("manifest requires missing {capability} capability"));
+        }
+    }
+    let pane = client.probe(
+        identity,
+        payload,
+        serde_json::to_value(configuration)?,
+        cancellation,
+    )?;
+    anyhow::ensure!(
+        pane == expected,
+        "Describe pane {pane} disagrees with manifest pane {expected}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

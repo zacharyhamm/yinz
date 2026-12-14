@@ -138,7 +138,8 @@ pub fn write(
     check: bool,
     cache_dir: &Path,
 ) -> anyhow::Result<Written> {
-    let path = crate::authoring::resolve_plugin_file(dir, name).map_err(|e| anyhow::anyhow!(e))?;
+    let path = crate::manifest::managed(dir, name, true)?;
+    crate::manifest::require_scheme(&path, None, "write")?;
     if source.trim().is_empty() {
         anyhow::bail!("the plugin source is empty");
     }
@@ -201,7 +202,8 @@ pub fn edit(
     edits: &[crate::authoring::edits::EditPair],
     cache_dir: &Path,
 ) -> anyhow::Result<Written> {
-    let path = crate::authoring::resolve_plugin_file(dir, name).map_err(anyhow::Error::msg)?;
+    let path = crate::manifest::managed(dir, name, true)?;
+    crate::manifest::require_scheme(&path, None, "edit")?;
     let original = crate::limits::read_source(&path)?;
     let edited =
         crate::authoring::edits::apply_edits(&original, edits).map_err(anyhow::Error::msg)?;
@@ -232,6 +234,7 @@ pub fn format_file(path: &Path, check: bool, cache_dir: &Path) -> anyhow::Result
     if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
         anyhow::bail!("refusing to format through a symlink");
     }
+    crate::manifest::require_scheme(&crate::manifest::file(path), None, "format")?;
     let source = crate::limits::read_source(path)?;
     let report = check_source(
         path,

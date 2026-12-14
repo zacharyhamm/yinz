@@ -72,6 +72,12 @@ pub fn run(
     if path.is_symlink() {
         bail!("test selection refuses symlinks");
     }
+    if options.kind == PluginTestKind::Unit {
+        let selected = yinz_plugin_authoring::manifest::file(path);
+        if selected == path || selected.try_exists()? || selected.is_symlink() {
+            yinz_plugin_authoring::manifest::require_scheme(&selected, None, "test")?;
+        }
+    }
     let path = path.canonicalize().context("resolve test selection")?;
     let root = if path.is_dir() {
         path.clone()
@@ -227,6 +233,10 @@ pub fn run_named(
     }
     if dir.as_os_str().is_empty() {
         bail!("no plugin folder is configured; set user_plugin_dir or pass --config-dir");
+    }
+    if options.kind == PluginTestKind::Unit {
+        let target = yinz_plugin_authoring::manifest::managed(dir, name, true)?;
+        yinz_plugin_authoring::manifest::require_scheme(&target, None, "test")?;
     }
     let path = yinz_plugin_authoring::authoring::resolve_plugin_file(dir, name)
         .map_err(|error| anyhow!(error))?;

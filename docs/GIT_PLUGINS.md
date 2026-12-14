@@ -47,7 +47,11 @@ Omit aliases from `install`, `update`, or `status` to select all configured repo
 Remote plugins also install on first use. Installed plugins load without network access.
 `status` shows the source, selector, entrypoint, and selected commit without fetching.
 `yinz plugins check my-panel` checks installed Scheme source with the repository import boundary.
-This check supports only Scheme. Install and load validate all configured entrypoints
+For an explicit `plugin.kdl` entrypoint, `yinz plugins check panel` validates the
+local or installed pinned selection without fetching. The manifest directory is
+the launch directory and the repository bounds declared files. Use `--handshake`
+to execute the selected runner through `Describe` after building any missing output.
+Install and load validate all configured entrypoints
 sharing the repository and revision, including on local and offline reuse.
 Status validates the requested entrypoint without changing the selection.
 
@@ -79,7 +83,8 @@ Saved layouts preserve repository declarations with an encoded `git://plugin?rep
 
 Managed revisions remain immutable. Edit a local repository to develop a plugin, or use the existing commands for authored plugin files.
 Yinz reads explicitly selected manifests and validates their declarations on Linux and macOS.
-The host launches the selected [runner](PLUGIN_RUNNERS.md#runners) in the
+The host checks runner names against the session configuration and launches
+the selected [runner](PLUGIN_RUNNERS.md#runners) in the
 manifest directory. Relative launch paths may reach siblings inside the pinned
 repository. Prepare any build output before launch. Yinz skips the build step.
 There is no automatic reload, revision cleanup, or rollback command.

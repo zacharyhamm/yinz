@@ -1,6 +1,8 @@
 //! Read one selected manifest relative to a directory the caller already holds.
 
-use super::{leaf::MAX_SOURCE_BYTES, parse_manifest, Excerpt, ManifestTextError, PluginManifest};
+use super::{leaf::MAX_SOURCE_BYTES, Excerpt, ManifestTextError};
+#[cfg(test)]
+use super::{parse_manifest, PluginManifest};
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::fs::File;
@@ -53,11 +55,23 @@ pub(super) enum FileError {
 
 /// Only the name is looked up. The selected path preserves the caller's spelling
 /// for diagnostics, even if the parent has since moved.
+#[cfg(test)]
 pub(super) fn read_manifest(
     parent: BorrowedFd<'_>,
     name: &OsStr,
     selected_path: &Path,
 ) -> Result<PluginManifest, ManifestReadError> {
+    Ok(parse_manifest(
+        selected_path,
+        &read_text(parent, name, selected_path)?,
+    )?)
+}
+
+pub(super) fn read_text(
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+    selected_path: &Path,
+) -> Result<String, ManifestReadError> {
     let file_error = |source| ManifestReadError::File {
         path: selected_path.to_owned(),
         source,
@@ -65,7 +79,7 @@ pub(super) fn read_manifest(
     let mut file = open_manifest(parent, name, selected_path).map_err(file_error)?;
     let bytes = read_source(&mut file).map_err(file_error)?;
     let text = std::str::from_utf8(&bytes).map_err(|error| file_error(FileError::Utf8(error)))?;
-    Ok(parse_manifest(selected_path, text)?)
+    Ok(text.to_owned())
 }
 
 fn open_manifest(

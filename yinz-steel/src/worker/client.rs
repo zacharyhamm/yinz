@@ -121,6 +121,7 @@ pub struct WorkerRuntime {
     native: bool,
     checkpoint: bool,
     startup_cancel: Option<Cancellation>,
+    startup_deadline: Option<Instant>,
     binding: Option<Outcome<LifecycleResult>>,
     #[cfg(any(test, feature = "test-support"))]
     observer: Option<Observer>,
@@ -680,6 +681,7 @@ impl WorkerRuntime {
             limits,
             checkpoint: false,
             startup_cancel: None,
+            startup_deadline: None,
             #[cfg(any(test, feature = "test-support"))]
             observer: None,
             #[cfg(test)]
@@ -726,6 +728,7 @@ impl WorkerRuntime {
                     runtime.diagnostics.retained()
                 );
             }
+            runtime.startup_deadline = Some(deadline);
             runtime.startup_cancel = None;
             return Ok(runtime);
         }

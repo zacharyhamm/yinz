@@ -6,6 +6,7 @@ use std::path::Path;
 use yinz_types::data::PluginCommand;
 
 struct Roots {
+    runners: yinz_config::config::PluginRunners,
     host: tempfile::TempDir,
     data: tempfile::TempDir,
     cache: tempfile::TempDir,
@@ -14,6 +15,7 @@ struct Roots {
 impl Roots {
     fn new() -> Self {
         Self {
+            runners: Default::default(),
             host: tempdir().unwrap(),
             data: tempdir().unwrap(),
             cache: tempdir().unwrap(),
@@ -63,6 +65,10 @@ fn run_in(
     "#
     );
     let mut env = crate::test_env::test_env();
+    env.registry = Arc::new(crate::runner_registry::RunnerRegistry(
+        roots.runners.clone(),
+        std::env::vars_os,
+    ));
     env.plugin_cwd = host.to_owned();
     env.plugin_own_data_dir = roots.data.path().to_owned();
     env.plugin_own_cache_dir = roots.cache.path().to_owned();
@@ -926,4 +932,58 @@ fn steel_ordinary_file_mutations_return_true_after_effects() {
     assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"data");
     check(remove("/host/saved/b", false));
     assert!(!dir.join("b").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_check_dispatch_and_inline_parity() {
+    let mut roots = Roots::new();
+    roots.runners = yinz_config::config::Config::from_kdl(
+        r#"plugin_runners { configured "/usr/bin/true"; }"#,
+        None,
+    )
+    .unwrap()
+    .plugin_runners;
+    let source = "runner \"exec\"\ncommand \"./absent\"";
+    let check =
+        |name: &str, mode: &str| json!({"CheckPlugin":{"name":name,"source":source,"mode":mode}});
+    let syntax = run(
+        &roots,
+        HashSet::new(),
+        &[check("demo/plugin.kdl", "Syntax")],
+    )
+    .unwrap();
+    assert_eq!(syntax["diagnostics"], json!([]));
+    assert!(run(&roots, HashSet::new(), &[check("demo", "Semantic")])
+        .unwrap_err()
+        .contains("ReadFiles"));
+    let root = roots.plugins.path();
+    std::fs::create_dir(root.join("demo")).unwrap();
+    let file = root.join("demo/plugin.kdl");
+    std::fs::write(&file, "invalid").unwrap();
+    std::fs::write(root.join("demo.scm"), "invalid").unwrap();
+    let selection = yinz_config::plugins::ManifestSelection::new(file.clone()).unwrap();
+    let expected = yinz_plugin_authoring::manifest::check(
+        &selection,
+        None,
+        Some(source),
+        &Default::default(),
+        None,
+    )
+    .0;
+    for mode in ["Semantic", "Prepare"] {
+        let report = run(&roots, permissions(), &[check("demo", mode)]).unwrap();
+        assert_eq!(report, serde_json::to_value(&expected).unwrap());
+    }
+    let report = run(&roots, permissions(), &[check("demo", "Format")]).unwrap();
+    assert!(report["diagnostics"][0].as_str().unwrap().contains("exec"));
+    std::fs::write(root.join("demo/entry"), "").unwrap();
+    let inline = "runner \"configured\"\nentrypoint \"entry\"";
+    let request =
+        json!({"CheckPlugin":{"name":"demo/plugin.kdl","source":inline,"mode":"Semantic"}});
+    assert_eq!(
+        run(&roots, permissions(), &[request]).unwrap()["diagnostics"],
+        json!([])
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
 }

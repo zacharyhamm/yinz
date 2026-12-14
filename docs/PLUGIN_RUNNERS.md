@@ -1428,6 +1428,13 @@ runtime overrides unless the resolved disk table changes. Explicit plugin
 reload creates a new instance. Registration alone starts nothing. Manifest
 reload reads the declarations again and selects from the current registry.
 
+Offline `yinz plugins check` validates declarations without running a build or
+runner. With `--handshake`, a launch-ready plugin uses public v1 through parent
+Initialize and actorless Describe under one startup deadline. The check compares
+the effective pane and required render and workers capabilities. Worker names
+come from the manifest. Unsupported discovery fails this optional check.
+The runner stops before Load. See [Manage a plugin](PLUGINS.md#manage-a-plugin).
+
 Ordinary runners use the supplied absolute plugin root. A program with a
 slash is absolute or relative to that root. Bare names search the child's
 effective PATH in order. Relative and empty components start at the root.

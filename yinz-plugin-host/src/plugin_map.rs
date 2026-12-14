@@ -966,6 +966,7 @@ pub type WatchGenerations = Arc<Mutex<HashMap<yinz_types::internal_ids::DataWatc
 
 pub struct PluginEnv {
     pub(crate) fixed_grants: bool,
+    pub(crate) registry: Arc<crate::runner_registry::RunnerRegistry>,
     pub(crate) worker_image:
         Option<std::sync::Arc<crate::plugin_authoring::worker::PinnedExecutable>>,
     pub(crate) runner: Option<yinz_plugin_protocol::v1::Ready>,

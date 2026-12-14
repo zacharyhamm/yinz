@@ -16,7 +16,7 @@ mod text;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use file::{read_agent_provider, read_manifest, ManifestFile, ManifestFileError};
+pub use file::{inspect_manifest, read_agent_provider, read_manifest, ManifestFile, ManifestFileError};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -336,8 +336,39 @@ pub fn parse_manifest(
     source_path: &Path,
     source: &str,
 ) -> Result<PluginManifest, ManifestTextError> {
+    parse_with_lines(source_path, source).map(|(manifest, _)| manifest)
+}
+
+#[derive(Default)]
+pub struct DeclarationLines {
+    pub runner: usize,
+    pub workers: Vec<usize>,
+}
+
+/// Positions in the original source, excluding disabled declarations.
+pub fn parse_with_lines(
+    source_path: &Path,
+    source: &str,
+) -> Result<(PluginManifest, DeclarationLines), ManifestTextError> {
     let document = text::parse_document(source_path, source)?;
-    validate_manifest(source_path, &document).map_err(ManifestTextError::Validation)
+    let manifest =
+        validate_manifest(source_path, &document).map_err(ManifestTextError::Validation)?;
+    let line = |offset| text::source_location(&source[..offset]).0;
+    let mut lines = DeclarationLines::default();
+    for node in document.nodes() {
+        match node.name().value() {
+            "runner" => lines.runner = line(node.name().span().offset()),
+            "workers" => {
+                lines.workers = node
+                    .entries()
+                    .iter()
+                    .map(|entry| line(entry.span().offset()))
+                    .collect()
+            },
+            _ => {},
+        }
+    }
+    Ok((manifest, lines))
 }
 
 /// Validate the live top-level declarations of a parsed or constructed KDL document.

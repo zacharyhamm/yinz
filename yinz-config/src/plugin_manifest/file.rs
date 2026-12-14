@@ -204,10 +204,17 @@ pub(super) fn read_with(
     pinned_root: Option<&Path>,
     after_validation: impl FnOnce(),
 ) -> Result<ManifestFile, ManifestFileError> {
-    read_selection(selected, pinned_root, |_, _| {
-        after_validation();
-        Ok(())
-    })
+    read_selection(
+        selected,
+        pinned_root,
+        None,
+        true,
+        |_, _| {},
+        |_, _| {
+            after_validation();
+            Ok(())
+        },
+    )
     .map(|(file, ())| file)
 }
 
@@ -217,24 +224,57 @@ pub fn read_agent_provider(
     selected: &Path,
     pinned_root: Option<&Path>,
 ) -> Result<(String, Vec<u8>), ManifestFileError> {
-    read_selection(selected, pinned_root, |binding, provider| {
-        let (declaration, expected) =
-            provider.ok_or(Cause::Invalid("manifest has no agent-provider declaration"))?;
-        let name = declaration.spelling();
-        let bytes = reader::read_provider(binding.parent(), name, expected)
-            .map_err(|error| Cause::Declaration(format!("{declaration}: {error}")))?;
-        Ok((name.to_owned(), bytes))
-    })
+    read_selection(
+        selected,
+        pinned_root,
+        None,
+        true,
+        |_, _| {},
+        |binding, validation| {
+            let (declaration, expected) = validation
+                .provider
+                .ok_or(Cause::Invalid("manifest has no agent-provider declaration"))?;
+            let name = declaration.spelling();
+            let bytes = reader::read_provider(binding.parent(), name, expected)
+                .map_err(|error| Cause::Declaration(format!("{declaration}: {error}")))?;
+            Ok((name.to_owned(), bytes))
+        },
+    )
     .map(|(_, provider)| provider)
+}
+
+/// Observe declarations before any path refusal. A supplied source replaces only
+/// the disk read. The returned flag identifies a proven provisional launch output.
+pub fn inspect_manifest(
+    selected: &Path,
+    pinned_root: Option<&Path>,
+    source: Option<&str>,
+    validate_paths: bool,
+    parsed: impl FnOnce(&PluginManifest, super::DeclarationLines),
+) -> Result<(ManifestFile, bool), ManifestFileError> {
+    read_selection(
+        selected,
+        pinned_root,
+        source,
+        validate_paths,
+        parsed,
+        |_, validation| Ok(validation.pending),
+    )
+}
+
+#[derive(Default)]
+struct Validation<'a> {
+    pending: bool,
+    provider: Option<(Declaration<'a>, NativePathMetadata)>,
 }
 
 fn read_selection<T>(
     selected: &Path,
     pinned_root: Option<&Path>,
-    after_validation: impl FnOnce(
-        &Binding<'_>,
-        Option<(Declaration<'_>, NativePathMetadata)>,
-    ) -> Result<T, Cause>,
+    source: Option<&str>,
+    validate_paths: bool,
+    parsed: impl FnOnce(&PluginManifest, super::DeclarationLines),
+    after_validation: impl FnOnce(&Binding<'_>, Validation<'_>) -> Result<T, Cause>,
 ) -> Result<(ManifestFile, T), ManifestFileError> {
     let error = |cause| ManifestFileError {
         selected: selected.to_owned(),
@@ -243,33 +283,47 @@ fn read_selection<T>(
     };
     let binding = bind(selected, pinned_root).map_err(&error)?;
     let operands = &binding.initial().operands;
-    let manifest = reader::read_manifest(
-        binding.parent(),
-        OsStr::from_bytes(operands.leaf.as_bytes()),
-        operands.selected,
-    )
-    .map_err(|e| error(Cause::Read(Box::new(e))))?;
+    let disk;
+    let text = if let Some(text) = source {
+        text
+    } else {
+        disk = reader::read_text(
+            binding.parent(),
+            OsStr::from_bytes(operands.leaf.as_bytes()),
+            operands.selected,
+        )
+        .map_err(|e| error(Cause::Read(Box::new(e))))?;
 
-    let declarations = [
-        Some(Declaration::pre_build_launch(selected, &manifest)),
-        manifest
-            .build
-            .as_ref()
-            .map(|cmd| Declaration::build(selected, cmd)),
-        manifest
-            .agent_provider
-            .as_deref()
-            .map(|path| Declaration::agent_provider(selected, path)),
-    ];
-    let mut provider = None;
-    for declaration in declarations.into_iter().flatten() {
-        let endpoint = validate(&binding, declaration, manifest.build.is_some()).map_err(&error)?;
-        if declaration.field() == Field::AgentProvider {
-            provider = endpoint.map(|expected| (declaration, expected));
+        &disk
+    };
+    let (manifest, lines) = super::parse_with_lines(selected, text)
+        .map_err(|e| error(Cause::Read(Box::new(e.into()))))?;
+    parsed(&manifest, lines);
+    let mut validation = Validation::default();
+    if validate_paths {
+        let declarations = [
+            Some(Declaration::pre_build_launch(selected, &manifest)),
+            manifest
+                .build
+                .as_ref()
+                .map(|cmd| Declaration::build(selected, cmd)),
+            manifest
+                .agent_provider
+                .as_deref()
+                .map(|path| Declaration::agent_provider(selected, path)),
+        ];
+        for declaration in declarations.into_iter().flatten() {
+            validate(
+                &binding,
+                declaration,
+                manifest.build.is_some(),
+                &mut validation,
+            )
+            .map_err(&error)?;
         }
     }
 
-    let extra = after_validation(&binding, provider).map_err(&error)?;
+    let extra = after_validation(&binding, validation).map_err(&error)?;
     let (manifest_dir, containment_root) = confirm(binding).map_err(&error)?;
     Ok((
         ManifestFile {
@@ -349,11 +403,12 @@ impl ManifestFile {
     }
 }
 
-fn validate(
+fn validate<'a>(
     binding: &Binding<'_>,
-    declaration: Declaration<'_>,
+    declaration: Declaration<'a>,
     has_build: bool,
-) -> Result<Option<NativePathMetadata>, Cause> {
+    validation: &mut Validation<'a>,
+) -> Result<(), Cause> {
     let result = validate_manifest_path(declaration, binding.parent(), binding.root())
         .map_err(|e| Cause::Declaration(e.to_string()))?;
     let lookup = matches!(declaration.field(), Field::Command | Field::Build)
@@ -361,9 +416,17 @@ fn validate(
     let provisional =
         has_build && !lookup && matches!(declaration.field(), Field::Command | Field::Entrypoint);
     match result.outcome {
-        Outcome::Confirmed(proof) => Ok(Some(proof.original.named)),
-        Outcome::Lookup if lookup => Ok(None),
-        Outcome::BuildOutput { .. } if provisional => Ok(None),
+        Outcome::Confirmed(proof) => {
+            if declaration.field() == Field::AgentProvider {
+                validation.provider = Some((declaration, proof.original.named));
+            }
+            Ok(())
+        },
+        Outcome::Lookup if lookup => Ok(()),
+        Outcome::BuildOutput { .. } if provisional => {
+            validation.pending = true;
+            Ok(())
+        },
         _ => {
             let rule = if provisional {
                 "expected a regular file or valid missing build output within the containment root"

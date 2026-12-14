@@ -405,7 +405,7 @@ fn newline_len(tail: &str) -> usize {
         .map_or(0, char::len_utf8)
 }
 
-fn source_location(mut prefix: &str) -> (usize, usize) {
+pub(super) fn source_location(mut prefix: &str) -> (usize, usize) {
     let mut line = 1;
     let mut column = 1;
     while let Some(c) = prefix.chars().next() {

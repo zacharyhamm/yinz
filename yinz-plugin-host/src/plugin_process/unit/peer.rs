@@ -1021,6 +1021,71 @@ pub(crate) mod registry {
         startup_faults(&["registry-silent", "registry-late", "registry-overflow"]);
     }
     #[test]
+    fn manifest_check_deadline_through_silent_describe() {
+        use yinz_plugin_authoring::manifest;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("entry"), "").unwrap();
+        let selection =
+            yinz_config::plugins::ManifestSelection::new(root.join("plugin.kdl")).unwrap();
+        let config = Config::from_kdl(
+            &format!(
+                r#"plugin_runners {{ custom {:?} "manifest-stall"; }}"#,
+                peer()
+            ),
+            None,
+        )
+        .unwrap();
+        let (mut report, launch) = manifest::check(
+            &selection,
+            None,
+            Some("runner \"custom\"\nentrypoint \"entry\""),
+            &config.plugin_runners,
+            None,
+        );
+        let receives = Arc::new(AtomicUsize::new(0));
+        let phases = receives.clone();
+        let error = with_startup_probe(
+            move |runtime, start, deadline| {
+                assert_eq!(deadline - start, Duration::from_secs(30));
+                let expired = AtomicBool::new(false);
+                runtime.observe(move |event| {
+                    match event {
+                        Observation::Send(d) => assert_eq!(d, deadline),
+                        Observation::Receive(d) => {
+                            assert_eq!(d, deadline);
+                            phases.fetch_add(1, Ordering::Relaxed);
+                        },
+                        Observation::Blocked if phases.load(Ordering::Relaxed) == 3 => {
+                            expired.store(true, Ordering::Relaxed)
+                        },
+                        _ => {},
+                    }
+                    if expired.load(Ordering::Relaxed) {
+                        deadline + Duration::from_secs(1)
+                    } else {
+                        Instant::now()
+                    }
+                });
+                Box::new(|_| {})
+            },
+            || {
+                crate::probe_manifest(
+                    launch.unwrap(),
+                    &config.plugin_runners,
+                    yinz_types::input::layout::RunPluginLocation::File(selection.selected),
+                    &BTreeMap::new(),
+                    Arc::default(),
+                    &mut report,
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(receives.load(Ordering::Relaxed), 3);
+        assert!(format!("{error:#}").contains("deadline"), "{error:#}");
+    }
+
+    #[test]
     fn plugin_runners_ordinary_deadlines() {
         startup_faults(&["registry-cancel"]);
         let _direct = rv::direct().unwrap();

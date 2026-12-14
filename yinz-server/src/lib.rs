@@ -24,7 +24,7 @@ use configuration::{
 };
 mod locked_escape;
 pub(crate) use yinz_bus::pty;
-pub use yinz_plugin_host::plugin_authoring;
+pub use yinz_plugin_host::{plugin_authoring, probe_manifest};
 #[cfg(unix)]
 pub use yinz_process::pty_host;
 mod client_router;

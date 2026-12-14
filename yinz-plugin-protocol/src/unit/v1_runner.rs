@@ -63,6 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     match mode.as_str() {
+        "probe-exit" => return Ok(()),
+        "probe-disagree" => ready.capabilities.clear(),
         "version" => ready.version = 2,
         "missing" => ready.capabilities.remove(1).clear(),
         "malformed" => {
@@ -80,6 +82,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(init.exchange_id, 2);
     if mode.starts_with("manifest-") {
         return manifest(&mode, init, &mut input, &mut output);
+    }
+    if mode.starts_with("probe-") {
+        assert_eq!(init.role, Role::Parent);
+        assert!(init.server.session.is_none() && init.server.incarnation.is_none());
+        assert_eq!(init.root, std::env::current_dir()?);
+        CODEC.write_json(
+            &mut output,
+            &RunnerMessage::Finished(Finished::success(2, Value::Unit)),
+        )?;
+        let HostMessage::Call(call) = CODEC.read_json(&mut input)? else {
+            panic!("expected Call")
+        };
+        assert!(call.actor.is_none());
+        let Operation::Describe(config) = call.operation else {
+            panic!("expected Describe")
+        };
+        let record = serde_json::json!({
+            "ops": ["Hello", "Initialize", "Describe"],
+            "pid": std::process::id(),
+            "cwd": init.root,
+            "entry": init.entry,
+            "argv": std::env::args().skip(1).collect::<Vec<_>>(),
+            "config": config.configuration,
+            "env": std::env::var("MANIFEST_OVERLAY").ok(),
+            "runner": std::env::var("YINZ_PLUGIN_RUNNER")?,
+        });
+        std::fs::write("observed.tmp", record.to_string())?;
+        std::fs::rename("observed.tmp", "observed.json")?;
+        if mode != "probe-stall" {
+            let mut finished = Finished::success(call.exchange_id, Value::Pane(false.into()));
+            if mode == "probe-unsupported" {
+                finished.value = Err("discovery unsupported".into());
+            }
+            CODEC.write_json(&mut output, &RunnerMessage::Finished(finished))?;
+        }
+        if input.read(&mut [0])? != 0 {
+            std::fs::write("unexpected-call", "after Describe")?;
+        }
+        return Ok(());
     }
     if mode.starts_with("host-") {
         return host_script(&mode, init, &mut input, &mut output);

@@ -1457,6 +1457,14 @@ newline strings are LF, CR and CRLF. Hooks require `path`, `content`, and
 named entries, including defaults. `CheckPlugin` omits unavailable
 `formatted_source` and `pane` and writes strings when available.
 
+For a managed `plugin.kdl`, `CheckPlugin` parses the supplied source. Use the
+explicit manifest filename for permission-free `Syntax`. A bare syntax name
+selects Scheme. With `ReadFiles`, `Semantic` and `Prepare` also find managed
+manifest directories before implicit Scheme files and check paths relative to the
+selected directory using the session's runner configuration. `Format` reports
+the runner's formatter as the alternative. These checks never build or launch
+a manifest runner. Only the CLI offers `--handshake`.
+
 ### Picker and binary replies
 
 For a granted `Pick`, a populated bare object is the `Pick(Request)` result

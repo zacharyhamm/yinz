@@ -2242,3 +2242,415 @@ fn v1_repl_reports_missing_eval_capability() {
     let out = session.run(&["repl", "-e", "42"], None);
     failure(out, "runner strict 1 lacks capability eval");
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod manifests {
+    use super::*;
+    use nix::{
+        sys::signal::{kill, killpg, Signal},
+        unistd::Pid,
+    };
+    use std::fs;
+
+    fn cli(root: &Path, args: &[&str]) -> Command {
+        let mut cmd = command(root);
+        cmd.args(["--config", "config.kdl", "plugins"]).args(args);
+        cmd
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
+        fs::create_dir_all(root.join("plugins/demo")).unwrap();
+        fs::write(
+            root.join("config.kdl"),
+            format!(
+                r#"user_plugin_dir "{0}/plugins"
+plugin_runners {{
+  custom "{peer}" "probe-ok" "two words" {{
+    env {{ MANIFEST_OVERLAY "yes"; }}
+  }}
+}}
+plugins {{
+  chosen location="file:{0}/plugins/demo" {{ hide "yes"; }}
+  local repo="{0}/plugins" entrypoint="demo/plugin.kdl"
+  pinned repo="https://example.invalid/demo.git" entrypoint="demo/plugin.kdl"
+}}
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("plugins/demo.scm"), "(define value 1)\n").unwrap();
+        fs::write(root.join("plugins/demo/entry"), "entry").unwrap();
+        fs::write(root.join("plugins/demo/plugin.kdl"),"runner \"custom\"\nentrypoint \"entry\"\npane unless=\"hide\" value=\"yes\"\nworkers \"job\"\npermissions \"ReadFiles\"").unwrap();
+        dir
+    }
+
+    #[test]
+    fn manifest_cli_selection_reports_and_refusals() {
+        let dir = fixture();
+        let root = dir.path();
+        let run = |args: &[&str]| cli(root, args).output().unwrap();
+        let folder = root.join("plugins/demo");
+        let file = folder.join("plugin.kdl");
+        let original = fs::read(&file).unwrap();
+        for name in [
+            "demo",
+            "demo/plugin.kdl",
+            "./plugins/demo",
+            "file:./plugins/demo/plugin.kdl",
+            "chosen",
+            "local",
+        ] {
+            let r = success(run(&["check", name, "--json"]));
+            assert_eq!(r["pane"], "unless hide=yes");
+            assert_eq!(r["permissions"], json!(["ReadFiles"]));
+            assert_eq!(r["outline"][1]["text"], "worker job");
+            assert!(r.get("formatted_source").is_none());
+        }
+        let text = output_text(run(&["check", "--file", "plugins/demo"]));
+        for part in [
+            "runner custom",
+            "worker job",
+            "ReadFiles",
+            "pane: unless hide=yes",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        fs::write(root.join("plugins/plugin.kdl"), "invalid").unwrap();
+        let listing = success(run(&["list"]));
+        assert_eq!(listing["manifests"][0]["runner"], "custom");
+        assert!(listing["manifests"][1]["diagnostic"].is_string());
+        assert_eq!(listing["files"].as_array().unwrap().len(), 3);
+        fs::write(&file, "runner \"custom\"\nentrypoint \"absent\"").unwrap();
+        // A shared file description lets us observe whether the CLI read stdin.
+        use std::io::Seek;
+        for args in [
+            &["write", "demo", "--overwrite", "--no-check"][..],
+            &["edit", "demo", "--file", "-"],
+        ] {
+            let mut input = fs::File::open(&file).unwrap();
+            failure(
+                cli(root, args)
+                    .stdin(input.try_clone().unwrap())
+                    .output()
+                    .unwrap(),
+                "custom",
+            );
+            assert_eq!(input.stream_position().unwrap(), 0);
+        }
+        for (args, hint) in [
+            (&["format", "demo"][..], "formatter"),
+            (
+                &["format", "--file", "plugins/demo", "--check"],
+                "formatter",
+            ),
+            (
+                &[
+                    "write",
+                    "demo",
+                    "--file",
+                    "missing",
+                    "--overwrite",
+                    "--no-check",
+                ],
+                "edit",
+            ),
+            (&["write", "chosen", "--file", "missing"], "edit"),
+            (&["edit", "demo", "--file", "missing"], "edit"),
+            (&["test", "demo", "--kind", "unit"], "unit test"),
+            (
+                &[
+                    "test",
+                    "--file",
+                    "plugins/demo/plugin.kdl",
+                    "--kind",
+                    "unit",
+                ],
+                "unit test",
+            ),
+        ] {
+            let out = run(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && err.contains("custom")
+                    && err.contains(hint)
+                    && err.contains("plugins check"),
+                "{args:?}: {err}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("plugins/demo.scm")).unwrap(),
+            "(define value 1)\n"
+        );
+        assert!(!root.join("plugins/demo.bak.scm").exists());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "runner \"custom\"\nentrypoint \"absent\""
+        );
+        assert!(!folder.join("observed.json").exists());
+        for (path, reason, details) in [
+            ("absent", "No such file", "errno Some(2)"),
+            ("entry/missing", "Not a directory", "OriginalError"),
+            ("dir", "not a regular file", "NativePathMetadata"),
+        ] {
+            fs::create_dir_all(folder.join("dir")).unwrap();
+            fs::write(&file, format!("runner \"custom\"\nentrypoint \"{path}\"")).unwrap();
+            for json in [false, true] {
+                let out = if json {
+                    run(&["check", "demo", "--json"])
+                } else {
+                    run(&["check", "demo"])
+                };
+                assert!(!out.status.success());
+                let msg = if json {
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap()["diagnostics"][0]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                } else {
+                    String::from_utf8(out.stderr).unwrap()
+                };
+                for part in [path, reason, details] {
+                    assert!(msg.contains(part), "{msg}");
+                }
+            }
+        }
+        fs::write(&file, original).unwrap();
+        output_text(run(&["format", "demo.scm"]));
+        output_text(run(&["format", "demo.scm", "--check"]));
+        fs::write(
+            root.join("plugins/demo.test.scm"),
+            "(test \"ok\" (lambda () (assert #t)))",
+        )
+        .unwrap();
+        let builtin = root.join("yinz/plugins/builtins");
+        fs::create_dir_all(&builtin).unwrap();
+        fs::create_dir(root.join("plugins/agent-opencode")).unwrap();
+        fs::copy(&file, root.join("plugins/agent-opencode/plugin.kdl")).unwrap();
+        fs::write(builtin.join("agent-opencode.scm"), "; builtin").unwrap();
+        fs::copy(
+            root.join("plugins/demo.test.scm"),
+            builtin.join("agent-opencode.test.scm"),
+        )
+        .unwrap();
+        for name in ["demo.scm", "agent-opencode"] {
+            assert_eq!(
+                success(run(&["test", name, "--kind", "unit", "--json"]))["tests"][0]["status"],
+                "passed"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_cli_help_and_static_build() {
+        let dir = fixture();
+        let root = dir.path();
+        let run = |args: &[&str]| cli(root, args).output().unwrap();
+        let help = output_text(run(&["check", "--help"]));
+        for part in ["plugin.kdl", "--handshake", "Describe", "Load"] {
+            assert!(help.contains(part), "{help}");
+        }
+        for (section, part) in [
+            ("guide", "--handshake"),
+            ("repositories", "installed pinned selection"),
+            ("testing", "takes precedence over implicit"),
+            ("protocol", "permission-free `Syntax`"),
+        ] {
+            let doc = success(run(&["docs", section]));
+            assert!(doc["content"].as_str().unwrap().contains(part));
+        }
+        let folder = root.join("plugins/demo");
+        yinz_test_support::write_warm_script(&folder.join("build"), "touch built");
+        fs::write(
+            folder.join("plugin.kdl"),
+            r#"runner "custom"
+entrypoint "pending"
+build "./build""#,
+        )
+        .unwrap();
+        let r = success(run(&["check", "demo", "--json"]));
+        assert_eq!(r["warnings"].as_array().unwrap().len(), 1);
+        let out = run(&["check", "demo", "--json", "--handshake"]);
+        assert!(!out.status.success());
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(r["diagnostics"].to_string().contains("build"));
+        assert!(!folder.join("built").exists() && !folder.join("observed.json").exists());
+        failure(run(&["check", "demo.scm", "--handshake"]), "plugin.kdl");
+        fs::write(folder.join("plugin.kdl"), "invalid").unwrap();
+        failure(
+            run(&[
+                "write",
+                "demo",
+                "--no-check",
+                "--overwrite",
+                "--file",
+                "absent",
+            ]),
+            "plugin.kdl",
+        );
+    }
+
+    #[test]
+    fn manifest_cli_offline_pin() {
+        use sha2::{Digest, Sha256};
+        let dir = fixture();
+        let root = dir.path();
+        let key = Sha256::digest(b"https://example.invalid/demo.git\0None");
+        let repo = root.join("yinz/plugin-repositories").join(
+            key.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+        let revision = format!("revisions/{}", "a".repeat(40));
+        let checkout = repo.join(&revision);
+        fs::create_dir_all(checkout.join("demo")).unwrap();
+        std::os::unix::fs::symlink(&revision, repo.join("current")).unwrap();
+        fs::write(checkout.join("entry"), "").unwrap();
+        fs::write(
+            checkout.join("demo/plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"../entry\"",
+        )
+        .unwrap();
+        let run = || cli(root, &["check", "pinned", "--json"]).output().unwrap();
+        assert_eq!(success(run())["diagnostics"], json!([]));
+        fs::remove_file(checkout.join("entry")).unwrap();
+        let out = run();
+        assert!(!out.status.success());
+        assert!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains("../entry")
+        );
+    }
+
+    fn observed(folder: &Path) -> Value {
+        let record: Value =
+            serde_json::from_slice(&fs::read(folder.join("observed.json")).unwrap()).unwrap();
+        assert_eq!(record["ops"], json!(["Hello", "Initialize", "Describe"]));
+        assert!(!folder.join("unexpected-call").exists());
+        let pid = Pid::from_raw(record["pid"].as_i64().unwrap() as i32);
+        assert_eq!(killpg(pid, None), Err(nix::errno::Errno::ESRCH));
+        record
+    }
+
+    #[test]
+    fn manifest_cli_handshake() {
+        let dir = fixture();
+        let root = dir.path();
+        let folder = root.join("plugins/demo").canonicalize().unwrap();
+        let run = |name: &str| {
+            cli(root, &["check", name, "--handshake", "--json"])
+                .output()
+                .unwrap()
+        };
+        let report = success(run("chosen"));
+        let text = report["outline"][0]["text"].as_str().unwrap();
+        for part in [
+            "protocol v1",
+            "script",
+            "version",
+            "2",
+            "capabilities",
+            "render",
+            "workers",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        let record = observed(&folder);
+        assert_eq!(record["config"]["hide"], "yes");
+        assert_eq!(record["env"], "yes");
+        assert_eq!(
+            record["argv"],
+            json!(["probe-ok", "two words", folder.join("entry")])
+        );
+        assert_eq!(record["runner"], "custom");
+        let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
+        for (mode, reason) in [
+            ("ok", ""),
+            ("exit", "Ready"),
+            ("unsupported", "Describe"),
+            ("disagree", "workers"),
+        ] {
+            let extra = if mode == "disagree" {
+                "\npane\nworkers \"a\""
+            } else {
+                ""
+            };
+            fs::write(
+                folder.join("plugin.kdl"),
+                format!(
+                    "runner \"exec\"\ncommand \"peer\" \"probe-{mode}\" \"$literal\"{extra}"
+                ),
+            )
+            .unwrap();
+            let mut cmd = cli(root, &["check", "demo", "--handshake", "--json"]);
+            let bin = std::path::PathBuf::from(&peer);
+            let path = std::env::join_paths([folder.as_path(), Path::new("/usr/bin")]).unwrap();
+            if mode == "ok" {
+                std::os::unix::fs::symlink(bin, folder.join("peer")).unwrap();
+            }
+            let out = cmd.env("PATH", path).output().unwrap();
+            if reason.is_empty() {
+                success(out);
+                assert_eq!(
+                    observed(&folder)["argv"],
+                    json!(["probe-ok", "$literal"])
+                );
+            } else {
+                assert!(!out.status.success());
+                let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let msg = r["diagnostics"].to_string();
+                assert!(msg.contains(reason), "{msg}");
+                if mode == "disagree" {
+                    assert!(msg.contains("render") && msg.contains("disagrees"), "{msg}");
+                    assert!(r["outline"][0]["text"].as_str().unwrap().contains("script"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_cli_interrupt_after_ready() {
+        let dir = fixture();
+        let root = dir.path();
+        let folder = root.join("plugins/demo");
+        let peer = std::env::var("YINZ_TEST_V1_RUNNER").unwrap();
+        fs::write(
+            root.join("config.kdl"),
+            format!("plugin_runners {{ custom \"{peer}\" \"probe-stall\"; }}"),
+        )
+        .unwrap();
+        let child = cli(
+            root,
+            &["check", "--file", "plugins/demo", "--handshake", "--json"],
+        )
+        .spawn()
+        .unwrap();
+        let seen = yinz_test_support::Watched::new(false);
+        std::thread::scope(|scope| {
+            let trace = folder.join("observed.json");
+            let state = seen.clone();
+            scope.spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+                while !trace.exists() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                *state.lock() = trace.exists();
+            });
+            seen.wait_until("Describe", std::time::Duration::from_secs(15), |v| {
+                v.then_some(())
+            });
+        });
+        kill(Pid::from_raw(child.id() as i32), Signal::SIGINT).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(r["diagnostics"].to_string().contains("cancel"), "{r}");
+        observed(&folder);
+    }
+}

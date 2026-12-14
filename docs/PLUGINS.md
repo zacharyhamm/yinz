@@ -308,7 +308,35 @@ yinz plugins stop plugin_10
 ```
 
 Use `--session NAME` before `plugins` to select a session. These commands work without the Agent plugin.
-Plain `plugins list` lists source files in the plugin directory.
+Plain `plugins list` includes Scheme files and `plugin.kdl` in sorted `files`.
+Each item in `manifests` has a path and either its declared runner or a parse diagnostic.
+
+### Check a manifest
+
+```sh
+yinz plugins check panel
+yinz plugins check --file ./panel/plugin.kdl --json
+yinz plugins check ./panel --handshake
+```
+
+For a managed name, `panel/plugin.kdl` takes precedence over implicit `panel.scm`.
+Use an explicit `.scm`, `.ss` or `.sld` suffix to select Scheme. Checks also accept
+a configured alias or a file URL. An alias supplies its configuration to discovery.
+
+The static check validates the manifest, effective runner, launch and build commands,
+entrypoint and provider JSON. It runs no build or runner. A missing launch file
+that the build can produce gives a warning. Run the build yourself before probing.
+The JSON report includes diagnostics, warnings, permissions, pane and outline entries
+for the runner and workers when available. Errors return a failing exit status.
+
+`--handshake` executes your selected runner. It reports the protocol version,
+runner identity and capabilities, initializes the parent and requests `Describe`
+within one 30-second startup deadline. It stops before `Load`. Unsupported
+discovery, a different effective pane or missing required capabilities fail the check.
+
+`format`, `write`, `edit` and `test --kind unit` work on Scheme. For a manifest
+plugin, edit the sources directly and use the runner's formatter and unit tests.
+Run `yinz plugins check` again after changing the manifest.
 
 `start` creates a background instance or returns the existing identity, including an instance that is loading or has failed.
 `reload` replaces an existing runtime and rereads its source. It preserves the plugin ID, configuration, sharing, and pane placement.

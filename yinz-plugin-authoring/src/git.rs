@@ -88,15 +88,31 @@ fn git(directory: Option<&Path>, args: &[&str], cancel: &AtomicBool) -> Result<S
 }
 
 fn entrypoint(root: &Path, plugin: &GitPlugin, commit: Option<String>) -> Result<InstalledPlugin> {
+    let installed = select_entry(root, plugin, commit)?;
+    validate_selected(&installed)?;
+    Ok(installed)
+}
+
+fn validate_selected(installed: &InstalledPlugin) -> Result<()> {
+    if plugin_entry(&installed.entrypoint) == PluginEntry::Manifest {
+        yinz_config::plugins::ManifestSelection::new(installed.entrypoint.clone())?
+            .read(Some(&installed.root))?;
+    }
+    Ok(())
+}
+
+fn select_entry(
+    root: &Path,
+    plugin: &GitPlugin,
+    commit: Option<String>,
+) -> Result<InstalledPlugin> {
     validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     let root = root.canonicalize().context("resolve repository root")?;
     let selected = root.join(&plugin.entrypoint);
     if plugin_entry(&plugin.entrypoint) == PluginEntry::Manifest {
-        let mut manifest = yinz_config::plugins::ManifestSelection::new(selected)?;
-        manifest.read(Some(&root))?;
         return Ok(InstalledPlugin {
             root,
-            entrypoint: manifest.selected,
+            entrypoint: selected,
             commit,
         });
     }
@@ -121,9 +137,18 @@ fn entrypoint(root: &Path, plugin: &GitPlugin, commit: Option<String>) -> Result
 
 /// Read the selected commit without Git, locking, fetching or creating directories.
 pub fn status(data_dir: &Path, plugin: &GitPlugin) -> Result<Option<InstalledPlugin>> {
+    let installed = select(data_dir, plugin)?;
+    if let Some(plugin) = &installed {
+        validate_selected(plugin)?;
+    }
+    Ok(installed)
+}
+
+/// Read-only selection for checks that report declaration errors themselves.
+pub fn select(data_dir: &Path, plugin: &GitPlugin) -> Result<Option<InstalledPlugin>> {
     validate_git_plugin(plugin).map_err(|e| anyhow!(e))?;
     if plugin.is_local() {
-        return entrypoint(Path::new(&plugin.repo), plugin, None).map(Some);
+        return select_entry(Path::new(&plugin.repo), plugin, None).map(Some);
     }
     let directory = installation(data_dir, plugin);
     let selected = match fs::read_link(directory.join("current")) {
@@ -141,7 +166,7 @@ pub fn status(data_dir: &Path, plugin: &GitPlugin) -> Result<Option<InstalledPlu
     {
         bail!("invalid installed plugin selection");
     }
-    entrypoint(&directory.join(&selected), plugin, Some(commit.to_owned())).map(Some)
+    select_entry(&directory.join(&selected), plugin, Some(commit.to_owned())).map(Some)
 }
 
 fn validate_siblings(

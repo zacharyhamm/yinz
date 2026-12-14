@@ -254,8 +254,8 @@ impl CliArgs {
     }
 }
 
-/// Authoring Steel Scheme plugins in the user's plugin folder from a shell.
-/// Extensionless names use .scm; explicit .scm, .ss and .sld names retain their extension.
+/// Manage Scheme and manifest plugins.
+/// Managed plugin.kdl directories take precedence over implicit .scm.
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Plugins {
     /// Install configured repository plugins; omit aliases to select all.
@@ -269,7 +269,7 @@ pub enum Plugins {
         #[clap(default_value = "index")]
         section: String,
     },
-    /// List source files, or session plugin lifecycle records with --running.
+    /// List Scheme files and manifests with runners, or session plugin lifecycle records with --running.
     List {
         #[clap(long)]
         running: bool,
@@ -294,13 +294,13 @@ pub enum Plugins {
         #[clap(long)]
         json: bool,
     },
-    /// Apply an exact-text edit JSON array, then format and check before writing.
+    /// Apply an exact-text edit JSON array to Scheme, then format and check before writing.
     Edit {
         name: String,
         #[clap(long)]
         file: PathBuf,
     },
-    /// Run adjacent plugin unit and integration tests using the installed runtime.
+    /// Run adjacent Scheme tests. Use the manifest runner’s test command for unit tests.
     Test {
         #[clap(required_unless_present = "file")]
         name: Option<String>,
@@ -328,9 +328,13 @@ pub enum Plugins {
         #[clap(long)]
         no_check: bool,
     },
-    /// Check a Scheme plugin by managed name, alias, absolute path, ./path, ../path,
-    /// file: URL, or --file.
+    /// Check Scheme or plugin.kdl by managed name, alias, absolute path, ./path, ../path,
+    /// file: URL, or --file. A managed directory with plugin.kdl wins over implicit .scm.
+    /// Manifest checks never build and only launch code with --handshake.
     Check {
+        /// Launch the manifest runner through Describe under the startup deadline, stopping before Load.
+        #[clap(long)]
+        handshake: bool,
         name: Option<String>,
         #[clap(short, long, value_parser, conflicts_with = "name")]
         file: Option<PathBuf>,
@@ -699,7 +703,7 @@ pub enum Command {
     #[clap(override_usage("yinz [--session <OTHER SESSION NAME>] events [--type <EVENT>]..."))]
     Events(EventsCli),
 
-    /// Write, check, reload and read logs of Scheme plugins.
+    /// Manage Scheme plugins and check or list plugin.kdl manifests.
     #[clap(subcommand)]
     Plugins(Plugins),
 

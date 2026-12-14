@@ -223,6 +223,52 @@ impl Client {
             .with_context(|| format!("{tag} invalid command, stderr=<unavailable>"))?;
         WorkerRuntime::launch_exact(command, false, Some(&tag), cancel, host, sink).map(Self)
     }
+    /// Consume a fresh ordinary client without granting access to lifecycle calls.
+    pub fn probe(
+        mut self,
+        identity: Initialization,
+        payload: Payload,
+        configuration: Value,
+        cancel: Cancellation,
+    ) -> Result<bool> {
+        let deadline = self
+            .0
+            .startup_deadline
+            .context("missing startup deadline")?;
+        self.0.startup_cancel = Some(cancel);
+        let mut group = self.group();
+        group
+            .initialize_until(identity, payload, deadline)
+            .context("Initialize")?
+            .result
+            .map_err(EvalError::into_error)
+            .context("Initialize")?;
+        let runtime = &mut group.0;
+        let state = runtime.wire.clone().context("missing runner handshake")?;
+        let charges = runtime.group.unwrap_or_default();
+        let call = v::Call {
+            exchange_id: state.next_id()?,
+            generation: state.generation().context("runner has not initialized")?,
+            group: if charges.completed {
+                v::Group::Continue
+            } else {
+                v::Group::Start
+            },
+            operation: v::Operation::Describe(v::Configuration { configuration }),
+            entry: v::Entry::Enter,
+            actor: None,
+        };
+        let output = runtime
+            .submit_call(state, call, deadline, ResultKind::Value, charges)
+            .context("Describe")?
+            .ordinary()
+            .result
+            .context("Describe")?;
+        let Output::Value(Value::Bool(pane)) = output else {
+            bail!("Describe expected a boolean pane result")
+        };
+        Ok(pane)
+    }
     pub fn ready(&self) -> Option<&v::Ready> {
         self.0.ready()
     }
@@ -279,8 +325,16 @@ impl<'a> Group<'a> {
         identity: Initialization,
         payload: Payload,
     ) -> Result<Outcome<(), EvalError>> {
+        self.initialize_until(identity, payload, self.0.now() + DEADLINE)
+    }
+
+    fn initialize_until(
+        &mut self,
+        identity: Initialization,
+        payload: Payload,
+        deadline: Instant,
+    ) -> Result<Outcome<(), EvalError>> {
         let runtime = &mut self.0;
-        let deadline = runtime.now() + DEADLINE;
         ensure!(
             runtime.ordinary && !runtime.failed,
             "invalid runner initialization"
@@ -449,6 +503,7 @@ impl Charges {
             ..Default::default()
         };
         let result = match f.value {
+            Ok(v::Value::Pane(pane)) if kind == ResultKind::Value => Ok(Output::Value(pane)),
             Ok(value) => {
                 if kind == ResultKind::Value {
                     // Session matches the variant to the pending discovery operation.

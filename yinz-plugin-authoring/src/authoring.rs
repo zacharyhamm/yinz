@@ -34,6 +34,20 @@ pub fn is_script_plugin(path: &Path) -> bool {
 
 /// `<dir>/<name>.scm`, or an explicit Scheme filename, after validating the name.
 pub fn resolve_plugin_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let (name, extension) = validated_name(name)?;
+    if !dir.is_absolute() {
+        return Err("the plugin folder is not an absolute path".to_owned());
+    }
+    let path = dir.join(format!("{name}.{extension}"));
+    // Belt and braces: the rules above admit no `..`, and this says so a second way.
+    if path.components().any(|c| matches!(c, Component::ParentDir)) || !path.starts_with(dir) {
+        return Err(format!("{name:?} is not a plugin name"));
+    }
+    Ok(path)
+}
+
+/// Validate managed input independently of any configured filesystem root.
+pub fn validated_name(name: &str) -> Result<(&str, &str), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("name is required and must not be empty".to_owned());
@@ -76,15 +90,7 @@ pub fn resolve_plugin_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
             return Err("a plugin name may not start with '-'".to_owned());
         }
     }
-    if !dir.is_absolute() {
-        return Err("the plugin folder is not an absolute path".to_owned());
-    }
-    let path = dir.join(format!("{name}.{extension}"));
-    // Belt and braces: the rules above admit no `..`, and this says so a second way.
-    if path.components().any(|c| matches!(c, Component::ParentDir)) || !path.starts_with(dir) {
-        return Err(format!("{name:?} is not a plugin name"));
-    }
-    Ok(path)
+    Ok((name, extension))
 }
 
 /// The backup a write keeps of the file it replaces: `keys` becomes `keys.bak`, which is

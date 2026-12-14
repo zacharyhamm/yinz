@@ -651,6 +651,7 @@ impl PluginLoader {
             .map(|permissions| permissions.iter().copied().collect());
         PluginEnv {
             fixed_grants: grants.is_some(),
+            registry: self.registry.clone(),
             worker_image: self.worker_image.clone(),
             runner: None,
             paths: self.paths.clone(),

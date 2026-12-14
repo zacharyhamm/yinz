@@ -1,9 +1,12 @@
+#[path = "manifest_check.rs"]
+mod manifest_check;
 use dialoguer::Confirm;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 use yinz_runtime::logging::startup_stage;
+use yinz_server::plugin_authoring::manifest;
 use yinz_types::internal_ids::SessionName;
 use yinz_types::internal_ids::TerminalId;
 
@@ -1526,6 +1529,11 @@ pub(crate) fn plugins(
             )
         })
     };
+    let offline = manifest_check::Targets {
+        config: config.as_ref(),
+        dir: plugin_dir().ok(),
+        data: opts.data_dir.as_deref().unwrap_or_else(|| paths.data_dir()),
+    };
     if let PluginsCli::Test {
         name,
         file,
@@ -1540,6 +1548,12 @@ pub(crate) fn plugins(
             filter,
             timeout_ms,
         };
+        if options.kind == yinz_types::authoring::PluginTestKind::Unit
+            && let Some(name) = name.as_deref()
+            && !yinz_runtime::consts::BUILTIN_PLUGIN_NAMES.contains(&name)
+        {
+            offline.guard(name, "test")?;
+        }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signals = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM]
             .map(|signal| signal_hook::flag::register(signal, cancel.clone()))
@@ -1798,7 +1812,9 @@ pub(crate) fn plugins(
                     if kind.is_dir() {
                         sources(&entry.path(), paths)?;
                     } else if kind.is_file()
-                        && yinz_server::plugin_authoring::authoring::is_script_plugin(&entry.path())
+                        && (yinz_server::plugin_authoring::authoring::is_script_plugin(
+                            &entry.path(),
+                        ) || manifest::explicit(&entry.path()))
                     {
                         paths.push(entry.path());
                     }
@@ -1809,13 +1825,24 @@ pub(crate) fn plugins(
             let mut files = Vec::new();
             sources(&directory, &mut files)?;
             files.sort();
+            let manifests = files
+                .iter()
+                .filter(|path| manifest::explicit(path))
+                .map(|path| match manifest::declaration(path, None) {
+                    Ok(runner) => serde_json::json!({"path":path,"runner":runner}),
+                    Err(error) => {
+                        serde_json::json!({"path":path,"diagnostic":format!("{error:#}")})
+                    },
+                })
+                .collect::<Vec<_>>();
             println!(
                 "{}",
-                serde_json::json!({"directory":directory,"files":files})
+                serde_json::json!({"directory":directory,"files":files,"manifests":manifests})
             );
             Ok(())
         },
         PluginsCli::Edit { name, file } => {
+            offline.guard(&name, "edit")?;
             let edits: Vec<yinz_server::plugin_authoring::authoring::edits::EditPair> =
                 serde_json::from_str(&read_source(Some(&file))?)?;
             let written = yinz_server::plugin_authoring::edit(
@@ -1840,6 +1867,7 @@ pub(crate) fn plugins(
             overwrite,
             no_check,
         } => {
+            offline.guard(&name, "write")?;
             let source = read_source(file.as_deref())?;
             let written = yinz_server::plugin_authoring::write(
                 &plugin_dir()?,
@@ -1867,7 +1895,15 @@ pub(crate) fn plugins(
             );
             Ok(())
         },
-        PluginsCli::Check { name, file, json } => {
+        PluginsCli::Check {
+            name,
+            file,
+            json,
+            handshake,
+        } => {
+            if offline.check(name.as_deref(), file.as_deref(), json, handshake)? {
+                return Ok(());
+            }
             if file.is_none()
                 && let Some(yinz_types::input::layout::RunPluginLocation::Git(source)) = name
                     .as_ref()
@@ -1954,6 +1990,9 @@ pub(crate) fn plugins(
             Ok(())
         },
         PluginsCli::Format { name, file, check } => {
+            if let Some(name) = name.as_deref() {
+                offline.guard(name, "format")?;
+            }
             let path = match (name, file) {
                 (_, Some(file)) => file,
                 (Some(name), None) => {

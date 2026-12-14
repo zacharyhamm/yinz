@@ -17,6 +17,7 @@ mod manifest;
 mod plugin_process;
 mod runner;
 mod runner_registry;
+pub use plugin_process::probe_manifest;
 mod steel;
 #[doc(hidden)]
 pub use steel::dispatch_steel_worker;

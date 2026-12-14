@@ -36,8 +36,8 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         _ => true,
     };
     // Cargo only provides CARGO_BIN_EXE_v1_runner to the protocol crate's tests.
-    // Retain the same independent peer for the Steel client and host process checks.
-    let _peer = if selects("yinz-steel") || selects("yinz-plugin-host") {
+    // Retain the same independent peer for the CLI, Steel client and host process checks.
+    let _peer = if selects("yinz") || selects("yinz-steel") || selects("yinz-plugin-host") {
         let peer = run.retain_v1_runner(sh)?;
         Some(sh.push_env("YINZ_TEST_V1_RUNNER", peer))
     } else {
