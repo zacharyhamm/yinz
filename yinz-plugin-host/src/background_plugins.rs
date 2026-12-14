@@ -313,13 +313,24 @@ impl PluginBridge {
             self.stop_plugin(id)?;
         }
         let mut reconciled: Vec<ConfiguredPlugin> = vec![];
+        let mut retained = HashSet::new();
         for (run, location) in desired {
-            let id = if let Some(old) = self
-                .configured_plugins
-                .iter()
-                .chain(&reconciled)
-                .find(|old| old.matches(&run, &location))
-            {
+            // Reloading a symlink can bring several IDs to the same source.
+            // Keep each ID reachable for removal, even with one declaration.
+            let previous_len = reconciled.len();
+            for old in &self.configured_plugins {
+                if old.matches(&run, &location) && retained.insert(old.id) {
+                    reconciled.push(ConfiguredPlugin {
+                        id: old.id,
+                        run: run.clone(),
+                        location: location.clone(),
+                    });
+                }
+            }
+            if reconciled.len() != previous_len {
+                continue;
+            }
+            let id = if let Some(old) = reconciled.iter().find(|old| old.matches(&run, &location)) {
                 old.id
             } else {
                 match self.start_background_plugin(

@@ -4454,6 +4454,66 @@ fn manifest_location_runner_retry_and_git() {
 }
 
 #[test]
+fn background_reconciliation_clears_converged_steel_ids() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let a = tmp.path().join("a.scm");
+    let b = tmp.path().join("b.scm");
+    let link = tmp.path().join("link.scm");
+    std::fs::write(&a, "(void)").unwrap();
+    std::fs::write(&b, "(void)").unwrap();
+    symlink(&a, &link).unwrap();
+    let declaration = |path| {
+        RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::File(path),
+            ..Default::default()
+        })
+    };
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let mut desired = std::collections::BTreeSet::from([declaration(link.clone())]);
+    let first = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins(desired.clone(), client)
+        .unwrap();
+    test.finish_reload(first);
+    let second = test.bridge.next_plugin_id();
+    desired.insert(declaration(b.clone()));
+    test.bridge
+        .reconcile_background_plugins(desired, client)
+        .unwrap();
+    test.finish_reload(second);
+
+    std::fs::remove_file(&link).unwrap();
+    symlink(&b, &link).unwrap();
+    test.bridge.reload_plugin_with_id(first).unwrap();
+    test.finish_reload(first);
+    let resolved = b.canonicalize().unwrap();
+    for id in [first, second] {
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert!(map.get_running_plugin(id, None).is_some());
+        assert_eq!(
+            map.cached_metadata(id)
+                .unwrap()
+                .resolved_source_path
+                .as_ref(),
+            Some(&resolved)
+        );
+    }
+    test.bridge
+        .reconcile_background_plugins([declaration(b)].into(), client)
+        .unwrap();
+    test.bridge
+        .reconcile_background_plugins(Default::default(), client)
+        .unwrap();
+    for id in [first, second] {
+        assert!(test.bridge.run_plugin_of_plugin_id(id).is_none(), "{id}");
+    }
+}
+
+#[test]
 fn manifest_location_background_replaces_steel_across_roots() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
