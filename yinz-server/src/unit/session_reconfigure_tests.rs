@@ -483,6 +483,7 @@ fn a_config_change_reconfigures_every_thread_with_plugin_default_keybinds() {
                 )
                 .unwrap();
             let save = PendingSave {
+                writer_tabs: WriterTabs::default(),
                 client: CLIENT,
                 candidate: config.unwrap(),
                 force_writer: changed,
@@ -3448,17 +3449,37 @@ configuration_edits {{
     #[test]
     fn plugin_runners_mixed_save_recovers_keybinds_on_missing_peer_alias() {
         for all in [false, true] {
-            for (tabs, declarations, edits) in [
+            for (tabs, declarations, edits, remove_binding, writer_alias) in [
                 (
                     "",
                     r#"keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
                     "",
+                    false,
+                    false,
                 ),
                 (
                     "overlay_tab_plugins {}",
                     r#"overlay_tab_plugins {}
 keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
                     "",
+                    false,
+                    false,
+                ),
+                (
+                    "overlay_tab_plugins {}",
+                    r#"keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
+                    r#"reset "overlay_tab_plugins"
+    set "overlay_tab_plugins" { overlay_tab_plugins {}; }"#,
+                    false,
+                    false,
+                ),
+                (
+                    r#"overlay_tab_plugins { strider label="Saved"; }"#,
+                    r#"overlay_tab_plugins { strider label="Saved"; }
+keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
+                    CANCEL_LIST,
+                    false,
+                    true,
                 ),
                 (
                     r#"overlay_tab_plugins { strider label="Saved"; }"#,
@@ -3468,6 +3489,8 @@ keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#,
     set "keybinds" "normal" "bind:[\"Ctrl Alt z\"]" { bind "Ctrl Alt z" { NewPane; }; }
     reset "keybinds" "normal" "bind:[\"Ctrl Alt z\"]"
     remove "keybinds" "normal" "bind:[\"Ctrl Alt u\"]""#,
+                    true,
+                    true,
                 ),
             ] {
                 let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
@@ -3525,6 +3548,13 @@ configuration_edits {{
                 let written = f.dirs().observe(None).unwrap().resolved;
                 assert_eq!(written.plugin_runners["demo"].program, "B");
                 assert_eq!(written.resolved_overlay_tab_plugins().unwrap(), saved_tabs);
+                assert_eq!(
+                    written.overlay_tab_plugins,
+                    seed.resolved.overlay_tab_plugins
+                );
+                if tabs == "overlay_tab_plugins {}" {
+                    assert_eq!(written.overlay_tab_plugins, Some(vec![]));
+                }
                 assert_eq!(written.keybinds, seed.resolved.keybinds);
                 assert_eq!(
                     bound(&written.keybinds, mode, "Ctrl Alt y"),
@@ -3535,7 +3565,7 @@ configuration_edits {{
                 // stays private, while only the editor case removes u.
                 let keys = expected.keybinds.get_input_mode_mut(&mode);
                 keys.insert(key("Ctrl Alt y"), vec![new_pane()]);
-                if !edits.is_empty() {
+                if remove_binding {
                     keys.remove(&key("Ctrl Alt u"));
                 }
                 let check = || {
@@ -3572,7 +3602,7 @@ configuration_edits {{
                 assert_eq!(keybinds, expected.keybinds);
                 assert_eq!(&config.overlay_tab_plugins, shared_tabs);
                 let strider = &config.plugin_aliases.aliases["strider"];
-                if edits.is_empty() {
+                if !writer_alias {
                     // Neither list uses the alias, so its private cwd survives.
                     assert_eq!(strider.initial_cwd.as_deref(), Some(Path::new("/private")));
                 } else {
@@ -3597,6 +3627,492 @@ configuration_edits {{
                     check();
                     f.silent();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_save_overlay_intent_follows_managed_order() {
+        let f = Fixture::new(&[CLIENT]);
+        let disk = f.with(|s| s.disk_source());
+        let base =
+            Config::from_kdl(r#"overlay_tab_plugins { "yinz:configuration"; }"#, None).unwrap();
+        for (declaration, patches, intent, locations) in [
+            (
+                "",
+                r#"set "overlay_tab_plugins" "a" { a; }
+reset "overlay_tab_plugins""#,
+                None,
+                vec!["yinz:configuration"],
+            ),
+            (
+                "",
+                r#"set "overlay_tab_plugins" { overlay_tab_plugins { a; }; }
+reset "overlay_tab_plugins" "yinz:configuration""#,
+                Some(TabEdit::WholeList),
+                vec!["a", "yinz:configuration"],
+            ),
+            (
+                "",
+                r#"set "overlay_tab_plugins" "a" { a; }
+set "overlay_tab_plugins" "b" { b; }
+set "overlay_tab_plugins" "a" { a label="Last"; }"#,
+                Some(TabEdit::Child),
+                vec!["yinz:configuration", "b", "a"],
+            ),
+            (
+                "overlay_tab_plugins { declared; }",
+                CANCEL_LIST,
+                Some(TabEdit::WholeList),
+                vec!["declared"],
+            ),
+        ] {
+            let saved = SavedEdits::read(&format!(
+                "{declaration}\nconfiguration_edits {{\n{patches}\n}}"
+            ))
+            .unwrap();
+            assert_eq!(saved.tab_edit, intent);
+            let projected = saved.project(&disk, &base).unwrap().unwrap();
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|tab| tab.location.as_str())
+                    .collect::<Vec<_>>(),
+                locations
+            );
+        }
+    }
+
+    const CANCEL_LIST: &str = r#"set "overlay_tab_plugins" { overlay_tab_plugins { strider; }; }
+    reset "overlay_tab_plugins""#;
+    const CANCEL_CHILD: &str = r#"remove "overlay_tab_plugins" "yinz:strider"
+    set "overlay_tab_plugins" "yinz:strider" { "yinz:strider" label="Temporary"; }
+    reset "overlay_tab_plugins" "yinz:strider""#;
+    const REMOVE_FINDER: &str = r#"remove "overlay_tab_plugins" "yinz:file-finder""#;
+
+    enum TabSave {
+        CanceledList,
+        CanceledListThreadFailure,
+        CanceledChild,
+        CanceledChildOwnerLast,
+        RemoveSibling,
+        RemoveSiblingThreadFailure,
+        ShadowedRemoval,
+        ShadowedList,
+    }
+
+    #[test]
+    fn mixed_save_canceled_list() {
+        for all in [false, true] {
+            check_saved_tabs(all, TabSave::CanceledList);
+            check_saved_tabs(all, TabSave::CanceledListThreadFailure);
+            check_saved_tabs(all, TabSave::ShadowedList);
+        }
+    }
+
+    #[test]
+    fn mixed_save_canceled_child() {
+        for all in [false, true] {
+            check_saved_tabs(all, TabSave::CanceledChild);
+            check_saved_tabs(all, TabSave::CanceledChildOwnerLast);
+        }
+    }
+
+    #[test]
+    fn mixed_save_canceled_child_with_surviving_sibling() {
+        for all in [false, true] {
+            check_saved_tabs(all, TabSave::RemoveSibling);
+            check_saved_tabs(all, TabSave::RemoveSiblingThreadFailure);
+            check_saved_tabs(all, TabSave::ShadowedRemoval);
+        }
+    }
+
+    fn check_saved_tabs(all: bool, case: TabSave) {
+        use TabSave::*;
+        let f = Fixture::new(&[CLIENT, ClientId::new(2), ClientId::new(3)]);
+        let ids = f.state.read().unwrap().interactive_client_ids();
+        let (writer, peer, owner) = (ids[0], ids[1], ids[2]);
+        let omitted = matches!(case, CanceledList | CanceledListThreadFailure);
+        let later = matches!(case, ShadowedRemoval | ShadowedList);
+        let missing_peer = !matches!(case, CanceledListThreadFailure);
+        let missing_active = matches!(case, CanceledListThreadFailure | RemoveSiblingThreadFailure);
+        let remove = matches!(
+            case,
+            RemoveSibling | RemoveSiblingThreadFailure | ShadowedRemoval
+        );
+        let owner_last = remove || matches!(case, CanceledChildOwnerLast);
+        let combined = format!("{CANCEL_CHILD}\n    {REMOVE_FINDER}");
+        let edits = match case {
+            CanceledList | CanceledListThreadFailure => CANCEL_LIST,
+            ShadowedList => r#"set "overlay_tab_plugins" { overlay_tab_plugins {}; }"#,
+            CanceledChild | CanceledChildOwnerLast => CANCEL_CHILD,
+            RemoveSibling | RemoveSiblingThreadFailure | ShadowedRemoval => &combined,
+        };
+        let tabs = if omitted {
+            ""
+        } else {
+            r#"overlay_tab_plugins { "yinz:strider" label="First"; "yinz:configuration" label="Second"; }"#
+        };
+        let binding = r#"keybinds { normal { bind "Ctrl Alt y" { NewPane; }; }; }"#;
+        let primary = format!(
+            r#"{A}
+{tabs}
+{binding}
+plugins {{ aux location="file:/aux.scm" {{ cwd "/old"; }}; }}"#
+        );
+        if later {
+            std::fs::create_dir(f.managed().parent().unwrap()).unwrap();
+            std::fs::write(
+                f.dir.path().join("config.d/zz.kdl"),
+                r#"overlay_tab_plugins { "yinz:file-finder" label="Later"; strider; }"#,
+            )
+            .unwrap();
+        }
+        let seed = f.seed(&primary);
+        assert_eq!(seed.resolved.overlay_tab_plugins.is_none(), omitted);
+        let private = r#"overlay_tab_plugins { "yinz:configuration" label="Private"; "yinz:file-finder"; }
+plugins { strider location="yinz:strider" { cwd "/private"; }; }"#;
+        let missing = r#"configuration_edits { remove "plugins" "aux"; }"#;
+        if missing_peer {
+            f.apply(peer, &format!("{private}\n{missing}"), false, false)
+                .unwrap();
+        }
+        f.rebind(
+            peer,
+            vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+            vec![],
+            false,
+        )
+        .unwrap();
+        if owner_last || !missing_peer {
+            let group = r#"overlay_tab_plugins { "yinz:strider" label="Start"; custom label="Keep"; "yinz:file-finder"; }
+plugins { custom location="file:/custom.scm" { cwd "/owner"; }; }"#;
+            f.apply(
+                owner,
+                if owner_last { group } else { private },
+                false,
+                false,
+            )
+            .unwrap();
+        }
+        let (mut shared, mut theme) = f.with(|s| {
+            let state = &mut s.session_configuration;
+            if owner_last {
+                // Give the theme its own order and labels, independent of the writer.
+                let mut source = state.get_client_configuration(&owner);
+                let tabs = source.overlay_tab_plugins.as_mut().unwrap();
+                tabs.swap(1, 2);
+                tabs[0].label = "Theme".into();
+                state.set_application_theme_source(source);
+            }
+            if missing_active {
+                // Only the thread base lacks this dependency among the successful clients.
+                Arc::make_mut(&mut state.thread_config)
+                    .plugins
+                    .aliases
+                    .remove("aux");
+            }
+            (
+                state.thread_config.as_ref().clone(),
+                state.application_theme_source().clone(),
+            )
+        });
+        let fragment = format!(
+            r#"{B}
+{binding}
+configuration_edits {{
+    set "plugins" "aux" "cwd" {{ cwd "/old"; }}
+    {edits}
+}}"#
+        );
+        let replay = |base: &Config| f.dirs().replay_saved_settings(None, base, &fragment);
+        let mut expected: HashMap<_, _> = ids.iter().map(|&id| (id, f.client_config(id))).collect();
+        if missing_peer {
+            assert!(replay(&expected[&peer])
+                .unwrap_err()
+                .diagnostic_message()
+                .contains("alias aux requires"));
+        }
+        if missing_active {
+            assert!(replay(&shared)
+                .unwrap_err()
+                .diagnostic_message()
+                .contains("alias aux requires"));
+        }
+        let mut recipients = HashSet::from([writer, peer]);
+        let remove_finder = |base: &mut Config| {
+            if let Some(tabs) = &mut base.overlay_tab_plugins {
+                tabs.retain(|tab| tab.location != "yinz:file-finder");
+            }
+        };
+        if owner_last {
+            let mut reordered = expected[&owner].clone();
+            reordered
+                .overlay_tab_plugins
+                .as_mut()
+                .unwrap()
+                .rotate_left(1);
+            if remove {
+                remove_finder(&mut reordered);
+                remove_finder(expected.get_mut(&owner).unwrap());
+                remove_finder(&mut shared);
+                remove_finder(&mut theme);
+                recipients.insert(owner);
+            }
+            assert_eq!(
+                replay(&f.client_config(owner)).unwrap().overlay_tab_plugins,
+                reordered.overlay_tab_plugins
+            );
+        }
+        if later {
+            if matches!(case, ShadowedList) {
+                shared.plugins.aliases.insert(
+                    "strider".into(),
+                    seed.resolved.plugins.aliases["strider"].clone(),
+                );
+            }
+            for base in expected.values_mut().chain([&mut shared, &mut theme]) {
+                base.overlay_tab_plugins
+                    .clone_from(&seed.resolved.overlay_tab_plugins);
+            }
+        }
+        let keys = expected
+            .get_mut(&peer)
+            .unwrap()
+            .keybinds
+            .get_input_mode_mut(&InputMode::Normal);
+        assert_eq!(
+            keys.insert(key("Ctrl Alt y"), vec![new_pane()]),
+            Some(vec![Action::Quit])
+        );
+        f.drain();
+        f.apply(writer, &fragment, true, all).unwrap();
+        let written = f.dirs().observe(None).unwrap().resolved;
+        assert_eq!(written.plugin_runners["demo"].program, "B");
+        assert_eq!(
+            written.overlay_tab_plugins,
+            seed.resolved.overlay_tab_plugins
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.dir.path().join("config.kdl")).unwrap(),
+            primary
+        );
+        let managed = std::fs::read_to_string(f.managed()).unwrap();
+        let doc = managed.parse().unwrap();
+        yinz_config::kdl::options::from_kdl(&doc).unwrap();
+        let patches = editor::patches_from_kdl(doc.get(editor::EDITS_BLOCK).unwrap()).unwrap();
+        let overlays: Vec<_> = patches
+            .iter()
+            .filter(|p| p.path[0] == "overlay_tab_plugins")
+            .collect();
+        assert_eq!(
+            overlays.len(),
+            usize::from(remove || matches!(case, ShadowedList))
+        );
+        if matches!(case, ShadowedList) {
+            assert_eq!(overlays[0].path, ["overlay_tab_plugins"]);
+            assert!(overlays[0].node.is_some());
+        }
+        if remove {
+            assert_eq!(
+                overlays[0].path,
+                ["overlay_tab_plugins", "yinz:file-finder"]
+            );
+            assert!(!overlays[0].reset && overlays[0].node.is_none());
+        }
+        let direct = replay(&written).unwrap();
+        if omitted {
+            assert_eq!(direct.overlay_tab_plugins, Some(vec![]));
+        } else if later {
+            assert_ne!(direct.overlay_tab_plugins, written.overlay_tab_plugins);
+        } else {
+            let mut reversed = seed.resolved.overlay_tab_plugins.clone().unwrap();
+            reversed.reverse();
+            assert_eq!(direct.overlay_tab_plugins, Some(reversed));
+        }
+        let check_tabs = |actual: &Config, before: &Config| {
+            assert_eq!(actual.overlay_tab_plugins, before.overlay_tab_plugins);
+            assert_eq!(
+                actual.resolved_overlay_tab_plugins().unwrap(),
+                before.resolved_overlay_tab_plugins().unwrap()
+            );
+            assert_aliases(&actual.plugins, &before.plugins);
+        };
+        let check = || {
+            f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(
+                    state.saved_config.overlay_tab_plugins,
+                    written.overlay_tab_plugins
+                );
+                assert_eq!(state.saved_config.plugin_runners, written.plugin_runners);
+                for (id, before) in &expected {
+                    let effective = state.get_client_configuration(id);
+                    assert_eq!(effective.plugin_runners, written.plugin_runners);
+                    assert_eq!(effective.keybinds, before.keybinds);
+                    check_tabs(&effective, before);
+                    check_tabs(&state.base_client_configuration(id), before);
+                }
+                check_tabs(state.application_theme_source(), &theme);
+                check_tabs(&state.thread_config, &shared);
+            })
+        };
+        let mut screens = recipients.clone();
+        for (instruction, _) in f.screen.try_iter() {
+            let ScreenInstruction::Reconfigure {
+                client_id,
+                keybinds,
+                config,
+            } = instruction
+            else {
+                panic!("unexpected screen instruction")
+            };
+            assert!(screens.remove(&client_id));
+            assert_eq!(keybinds, expected[&client_id].keybinds);
+            assert_eq!(
+                config.overlay_tab_plugins,
+                shared.resolved_overlay_tab_plugins().unwrap()
+            );
+            assert_aliases(&config.plugin_aliases, &shared.plugins);
+        }
+        assert!(screens.is_empty(), "missing {screens:?}");
+        let (plugins, failures) = f.plugin_messages();
+        assert!(failures.is_empty());
+        for (id, keys, saved) in plugins {
+            assert!(recipients.remove(&id) && saved);
+            assert_eq!(keys.as_ref(), Some(&expected[&id].keybinds));
+        }
+        assert!(recipients.is_empty());
+        check();
+        f.drain();
+        let echo = f.observe_change(seed, |c| c.same_settings(&written));
+        for _ in 0..2 {
+            assert_eq!(
+                handle_disk_change(&f.session, echo.clone()).unwrap(),
+                DiskConfigDelivery::Accepted
+            );
+            check();
+            f.silent();
+        }
+    }
+
+    #[test]
+    fn mixed_save_storage_failure_reports_live_scope() {
+        for all in [false, true] {
+            for (local, runners) in [(true, true), (true, false), (false, true), (false, false)] {
+                let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
+                let primary = format!(
+                    "{A}\nkeybinds {{ normal {{ bind \"Ctrl Alt y\" {{ NewPane; }}; }}; }}"
+                );
+                f.seed(&primary);
+                let ids = f.state.read().unwrap().interactive_client_ids();
+                let (writer, other) = if all {
+                    (ids[0], ids[1])
+                } else {
+                    (ids[1], ids[0])
+                };
+                f.rebind(
+                    writer,
+                    vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
+                    vec![],
+                    false,
+                )
+                .unwrap();
+                let mut expected = f.client_config(writer).keybinds;
+                let untouched = f.client_config(other).keybinds;
+                assert_eq!(
+                    bound(&expected, InputMode::Normal, "Ctrl Alt y"),
+                    Some(vec![Action::Quit])
+                );
+                assert_eq!(
+                    bound(&untouched, InputMode::Normal, "Ctrl Alt y"),
+                    Some(vec![new_pane()])
+                );
+                if local {
+                    expected
+                        .get_input_mode_mut(&InputMode::Normal)
+                        .insert(key("Ctrl Alt y"), vec![new_pane()]);
+                }
+                f.drain();
+                let blocker = f.dir.path().join("config.d");
+                std::fs::write(&blocker, "blocked").unwrap();
+                let definitions = if runners {
+                    r#"plugin_runners { demo "B"; sibling "S"; added "private-program"; }"#
+                } else {
+                    A
+                };
+                let action = if local { "NewPane" } else { "Quit" };
+                let fragment = format!("{definitions}\nkeybinds {{ normal {{ bind \"Ctrl Alt y\" {{ {action}; }}; }}; }}");
+                let error = f
+                    .apply(writer, &fragment, true, all)
+                    .unwrap_err()
+                    .to_string();
+                let messages = f.messages();
+                let mut messages = messages.iter();
+                assert!(
+                    matches!(messages.next(), Some(PluginInstruction::FailedToWriteConfigToDisk {
+                    file_path: Some(path), reason: Some(reason)
+                }) if *path == f.managed() && reason == &error)
+                );
+                let writer_after = f.client_config(writer);
+                assert_eq!(writer_after.keybinds, expected);
+                assert_eq!(f.client_config(other).keybinds, untouched);
+                let table = writer_after.plugin_runners;
+                assert_eq!(table, f.client_config(other).plugin_runners);
+                assert_eq!(table["demo"].program, if runners { "B" } else { "A" });
+                assert_eq!(table["sibling"].program, "S");
+                assert_eq!(
+                    table.get("added").map(|runner| runner.program.as_str()),
+                    runners.then_some("private-program")
+                );
+                if runners {
+                    assert!(
+                        matches!(messages.next(), Some(PluginInstruction::ReplacePluginRunners(sent)) if *sent == table)
+                    );
+                }
+                if local {
+                    assert!(
+                        matches!(messages.next(), Some(PluginInstruction::Reconfigure {
+                        client_id, keybinds: Some(keys), was_written_to_disk: false, ..
+                    }) if *client_id == writer && keys == &expected)
+                    );
+                }
+                assert!(!messages.any(|m| matches!(
+                    m,
+                    PluginInstruction::ReplacePluginRunners(_)
+                        | PluginInstruction::Reconfigure { .. }
+                )));
+                assert_eq!(
+                    f.screen_reconfigures(),
+                    if local {
+                        vec![(writer, expected)]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert_eq!(
+                    std::fs::read_to_string(f.dir.path().join("config.kdl")).unwrap(),
+                    primary
+                );
+                assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "blocked");
+                let settings = if local {
+                    format!("Local settings changed for client {writer}.")
+                } else {
+                    "Local settings unchanged.".into()
+                };
+                let registry = if runners {
+                    "Session runners changed (added, demo)."
+                } else {
+                    "Session runners unchanged."
+                };
+                assert!(
+                    error.starts_with(&format!("Changes not saved. {settings} {registry} ")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("failed to create") && error.contains(blocker.to_str().unwrap())
+                );
+                assert!(!error.contains("private-program") && !error.contains("sibling"));
             }
         }
     }
@@ -7216,7 +7732,12 @@ plugin_runners { sibling "R"; }"#,
 
     #[test]
     fn plugin_runners_save_reports_delivery_failure() {
-        for (blocked, deferred) in [(true, false), (true, true), (false, false)] {
+        for (blocked, deferred, mixed) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
             let f = Fixture::new(&[CLIENT]);
             f.seed(A);
             let overlay = f.dir.path().join("config.d");
@@ -7226,7 +7747,9 @@ plugin_runners { sibling "R"; }"#,
             let (closed, receiver) = channels::unbounded();
             drop(receiver);
             let queue = f.with(|s| s.senders.to_plugin.replace(SenderWithContext::new(closed)));
-            let fragment = if deferred {
+            let fragment = if mixed {
+                format!("{B}\nmouse_mode false")
+            } else if deferred {
                 format!("{B}\nterminal {{ underline_offset 2; }}")
             } else {
                 B.to_owned()
@@ -7254,7 +7777,9 @@ plugin_runners { sibling "R"; }"#,
                     "{error}"
                 );
                 assert!(
-                    error.contains(if blocked {
+                    error.contains(if mixed {
+                        "Changes not saved. Local settings changed for client 1. Session runners changed (demo)."
+                    } else if blocked {
                         "updated but not saved"
                     } else {
                         "Changes saved"
@@ -7275,6 +7800,11 @@ plugin_runners { sibling "R"; }"#,
                 assert_eq!(state.enqueued_runners["demo"].program, "A");
                 s.senders.to_plugin = queue;
             });
+            if mixed {
+                assert_eq!(f.client_config(CLIENT).options.mouse_mode, Some(false));
+                // Registry publication failed before the screen send.
+                assert!(f.screen.is_empty());
+            }
             if !deferred {
                 f.apply(CLIENT, B, false, true).unwrap();
                 assert!(matches!(f.messages().as_slice(),
@@ -7646,7 +8176,9 @@ plugin_runners { sibling "R"; }"#,
                 assert!(reason.contains(fault));
                 assert_eq!(&format!("{err:#}"), reason);
                 assert!(
-                    reason.starts_with(if live {
+                    reason.starts_with(if live && mode == "mixed" {
+                        "Changes not saved. Local settings changed for client 1. Session runners changed (demo)."
+                    } else if live {
                         "Changes applied to the session but not saved."
                     } else {
                         "Changes refused. Session settings unchanged."
@@ -7865,7 +8397,9 @@ plugin_runners { sibling "R"; }"#,
                 "{error}"
             );
             assert!(
-                error.contains(if live {
+                error.contains(if live && !extra.is_empty() {
+                    "Local settings changed for client 1. Session runners changed (demo)."
+                } else if live {
                     "applied to the session but not saved"
                 } else {
                     "Session settings unchanged"

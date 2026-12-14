@@ -988,6 +988,156 @@ enum RecoveryTarget<'a> {
     },
 }
 
+type RawTabs = Option<Vec<yinz_types::pane_tabs::PaneTabDescriptor>>;
+
+#[derive(Default)]
+struct WriterTabs {
+    base: RawTabs,
+    effective: RawTabs,
+    theme: RawTabs,
+}
+
+struct SavedEdits {
+    tab_edit: Option<TabEdit>,
+    // Fully canceled patches still need to undo the effects of staging.
+    touched_tabs: bool,
+    overlay: String,
+    patches: Vec<Patch>,
+    options: yinz_types::input::options::Options,
+    peer: String,
+    threads: String,
+    aliases: String,
+}
+
+impl SavedEdits {
+    fn read(fragment: &str) -> Result<Self> {
+        let mut document = fragment.parse().context("reading saved settings")?;
+        let options = yinz_config::kdl::options::from_kdl(&document)
+            .map_err(|e| anyhow!("{e}"))
+            .context("parsing saved options")?;
+        let patches = document
+            .get(editor::EDITS_BLOCK)
+            .map(editor::patches_from_kdl)
+            .transpose()
+            .map_err(|e| anyhow!("{e}"))
+            .context("reading saved edits")?
+            .unwrap_or_default();
+
+        // Keep declarations with their ordered edits so resets see the same
+        // base during restricted recovery as during a successful replay.
+        let restricted = |sections: &[&str]| {
+            let mut selected = document.clone();
+            selected.nodes_mut().retain_mut(|node| {
+                if node.name().value() != editor::EDITS_BLOCK {
+                    return sections.contains(&node.name().value());
+                }
+                let edits = node.ensure_children().nodes_mut();
+                edits.retain(|edit| {
+                    edit.entries()
+                        .first()
+                        .and_then(|entry| entry.value().as_string())
+                        .is_some_and(|root| sections.contains(&root))
+                });
+                !edits.is_empty()
+            });
+            selected.to_string()
+        };
+        let peer = restricted(&["keybinds"]);
+        let threads = restricted(&["plugins", "overlay_tab_plugins"]);
+        let aliases = document
+            .get("plugins")
+            .map(ToString::to_string)
+            .unwrap_or_default();
+
+        // A reset can materialize an omitted list or restore a removed node
+        // at its new position. Use the managed writer's path cancellation
+        // rules on just this save, keeping declarations as the reset base.
+        let declaration = document.get("overlay_tab_plugins").cloned();
+        let tabs: Vec<_> = patches
+            .iter()
+            .filter(|p| {
+                p.path
+                    .first()
+                    .is_some_and(|root| root == "overlay_tab_plugins")
+            })
+            .cloned()
+            .collect();
+        let touched_tabs = declaration.is_some() || !tabs.is_empty();
+        document.nodes_mut().clear();
+        if !tabs.is_empty() {
+            document.nodes_mut().push(
+                editor::patches_to_kdl(&tabs)
+                    .map_err(|e| anyhow!("{e}"))
+                    .context("preparing saved overlay edits")?,
+            );
+        }
+        let mut managed = Default::default();
+        yinz_config::config::merge_kdl_fragment(&mut managed, &document);
+        let surviving = managed
+            .get(editor::EDITS_BLOCK)
+            .map(editor::patches_from_kdl)
+            .transpose()
+            .map_err(|e| anyhow!("{e}"))
+            .context("reading surviving overlay edits")?
+            .unwrap_or_default();
+        let tab_edit = if declaration.is_some() || surviving.iter().any(|p| p.path.len() == 1) {
+            Some(TabEdit::WholeList)
+        } else if !surviving.is_empty() {
+            Some(TabEdit::Child)
+        } else {
+            None
+        };
+        if surviving.is_empty() {
+            managed.nodes_mut().clear();
+        }
+        if let Some(declaration) = declaration {
+            managed.nodes_mut().insert(0, declaration);
+        }
+        Ok(Self {
+            tab_edit,
+            touched_tabs,
+            overlay: managed.to_string(),
+            patches,
+            options,
+            peer,
+            threads,
+            aliases,
+        })
+    }
+
+    fn project(&self, disk: &DiskSource, base: &Config) -> Option<RawTabs> {
+        if self.tab_edit.is_none() {
+            return Some(base.overlay_tab_plugins.clone());
+        }
+        Some(disk.replay(&self.overlay, base)?.overlay_tab_plugins)
+    }
+
+    fn replay(&self, disk: &DiskSource, fragment: &str, base: &Config) -> Option<Config> {
+        let mut applied = disk.replay(fragment, base)?;
+        if self.touched_tabs {
+            applied.overlay_tab_plugins = self.project(disk, base)?;
+        }
+        Some(applied)
+    }
+
+    fn project_writer(
+        &self,
+        disk: &DiskSource,
+        staged: &mut Config,
+        original: &RawTabs,
+    ) -> Option<()> {
+        if self.tab_edit.is_some() {
+            let mut base = staged.clone();
+            base.overlay_tab_plugins.clone_from(original);
+            staged.overlay_tab_plugins = self.project(disk, &base)?;
+        } else if self.touched_tabs {
+            staged.overlay_tab_plugins.clone_from(original);
+        }
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabEdit {
     Child,
     WholeList,
@@ -1041,7 +1191,17 @@ impl DiskSource {
         if self.can_replay_mixed_save(fragment, old, resolved) {
             // Replay on the resolved view to separate settings shadowed by a
             // later layer from live overrides.
-            let Some(replayed) = self.replay(fragment, resolved) else {
+            let comparison = SavedEdits::read(fragment).to_log().ok().and_then(|edits| {
+                let replayed = edits.replay(self, fragment, resolved)?;
+                let writer = &save.writer_tabs;
+                edits.project_writer(self, &mut save.candidate, &writer.effective)?;
+                edits.project_writer(self, &mut save.source, &writer.theme)?;
+                if let Some(live) = save.staged.runtime_config.get_mut(&save.client) {
+                    edits.project_writer(self, live, &writer.base)?;
+                }
+                Some((edits, replayed))
+            });
+            let Some((edits, replayed)) = comparison else {
                 // Keep the existing resolved fallback if a dependency vanished
                 // after validation and we cannot compare the fragment.
                 save.source = resolved.clone();
@@ -1059,13 +1219,13 @@ impl DiskSource {
             let mut failed_peer_tabs = None;
             for (id, live) in &mut save.staged.runtime_config {
                 if *id != save.client {
-                    if let Some(applied) = self.replay(fragment, live) {
+                    if let Some(applied) = edits.replay(self, fragment, live) {
                         *live = applied;
                     } else {
                         // An alias missing on this peer must not discard independent
                         // options or bindings, even when the request repeats the disk winner.
                         if let Ok(recovery) = self
-                            .recover_saved_settings(fragment, live, RecoveryTarget::Peer)
+                            .recover_saved_settings(&edits, live, RecoveryTarget::Peer)
                             .to_log()
                         {
                             failed_peer_tabs = recovery.tab_edit;
@@ -1090,7 +1250,7 @@ impl DiskSource {
             // even when the last client to set them needs no update.
             let active = save.staged.thread_config.as_ref();
             let recover_children = matches!(failed_peer_tabs, Some(TabEdit::Child));
-            let (mut shared, recovery) = match self.replay(fragment, active) {
+            let (mut shared, recovery) = match edits.replay(self, fragment, active) {
                 Some(shared) => (shared, None),
                 None => {
                     let mut shared = active.clone();
@@ -1099,7 +1259,7 @@ impl DiskSource {
                         resolved: &resolved.plugins,
                     };
                     let recovery = self
-                        .recover_saved_settings(fragment, &mut shared, target)
+                        .recover_saved_settings(&edits, &mut shared, target)
                         .to_log()
                         .unwrap_or_default();
                     (shared, Some(recovery))
@@ -1260,61 +1420,18 @@ impl DiskSource {
     /// dependencies on the shared thread payload.
     fn recover_saved_settings(
         &self,
-        fragment: &str,
+        saved: &SavedEdits,
         live: &mut Config,
         target: RecoveryTarget<'_>,
     ) -> Result<OverlayRecovery> {
-        let mut document = fragment.parse().context("reading saved settings")?;
-        let options = yinz_config::kdl::options::from_kdl(&document)
-            .map_err(|e| anyhow!("{e}"))
-            .context("parsing saved options")?;
-        live.options = live.options.merge(options);
-        let patches = document
-            .get(editor::EDITS_BLOCK)
-            .map(editor::patches_from_kdl)
-            .transpose()
-            .map_err(|e| anyhow!("{e}"))
-            .context("reading saved edits")?
-            .unwrap_or_default();
-        let mut tab_edit = document
-            .get("overlay_tab_plugins")
-            .map(|_| TabEdit::WholeList);
-        for patch in patches.iter().filter(|patch| !patch.reset) {
-            match patch.path.as_slice() {
-                [root] if root == "overlay_tab_plugins" => {
-                    tab_edit = Some(TabEdit::WholeList);
-                    break;
-                },
-                [root, _, ..] if root == "overlay_tab_plugins" && tab_edit.is_none() => {
-                    tab_edit = Some(TabEdit::Child);
-                },
-                _ => {},
-            }
-        }
-        // Keep declarations and their ordered edits together so a reset sees
-        // the same base as it would during a successful replay.
-        let section = |name: &str| match target {
-            RecoveryTarget::Peer => name == "keybinds",
-            RecoveryTarget::Threads { .. } => matches!(name, "plugins" | "overlay_tab_plugins"),
-        };
-        document.nodes_mut().retain_mut(|node| {
-            if node.name().value() != editor::EDITS_BLOCK {
-                return section(node.name().value());
-            }
-            let edits = node.ensure_children().nodes_mut();
-            edits.retain(|edit| {
-                edit.entries()
-                    .first()
-                    .and_then(|entry| entry.value().as_string())
-                    .is_some_and(section)
-            });
-            !edits.is_empty()
-        });
+        live.options = live.options.merge(saved.options.clone());
+        let patches = &saved.patches;
+        let tab_edit = saved.tab_edit;
         // As in parse_config_layer, resolve actions with the peer's merged
         // layout options before applying option edits from this layer.
         if matches!(target, RecoveryTarget::Peer)
-            && !document.nodes().is_empty()
-            && let Some(applied) = self.replay(&document.to_string(), live)
+            && !saved.peer.is_empty()
+            && let Some(applied) = self.replay(&saved.peer, live)
         {
             live.keybinds = applied.keybinds;
         }
@@ -1352,30 +1469,27 @@ impl DiskSource {
             tab_edit,
             ..Default::default()
         };
-        let restricted = self.replay(&document.to_string(), live);
+        let restricted = saved.replay(self, &saved.threads, live);
         let edits: Vec<_> = patches
             .iter()
             .filter(|p| p.path.first().is_some_and(|root| root == "plugins"))
             .collect();
         // Even a successful restricted replay collapses nodes with different
         // arguments to one literal name. Track nested edits before that happens.
-        if restricted.is_none() || edits.iter().any(|p| p.path.len() > 2) {
-            document
-                .nodes_mut()
-                .retain(|node| node.name().value() == "plugins");
-            if let Some(declared) = self.replay(&document.to_string(), live) {
-                if restricted.is_some() {
-                    recovery.track_alias_edits(&declared.plugins, edits, resolved, true);
-                } else {
-                    // Every reset reads the same post-declaration base, even
-                    // when earlier groups have already changed the live map.
-                    live.plugins = declared.plugins.clone();
-                    for group in AliasGroup::collect(&declared.plugins, &edits) {
-                        let batch = group.batch(&edits);
-                        let base = group.base(&declared.plugins);
-                        let applied = self.replay_alias_edits(&mut live.plugins, &base, &batch);
-                        recovery.track_alias_edits(&base.plugins, &batch, resolved, applied);
-                    }
+        if (restricted.is_none() || edits.iter().any(|p| p.path.len() > 2))
+            && let Some(declared) = self.replay(&saved.aliases, live)
+        {
+            if restricted.is_some() {
+                recovery.track_alias_edits(&declared.plugins, edits, resolved, true);
+            } else {
+                // Every reset reads the same post-declaration base, even
+                // when earlier groups have already changed the live map.
+                live.plugins = declared.plugins.clone();
+                for group in AliasGroup::collect(&declared.plugins, &edits) {
+                    let batch = group.batch(&edits);
+                    let base = group.base(&declared.plugins);
+                    let applied = self.replay_alias_edits(&mut live.plugins, &base, &batch);
+                    recovery.track_alias_edits(&base.plugins, &batch, resolved, applied);
                 }
             }
         }
@@ -1383,22 +1497,10 @@ impl DiskSource {
             live.plugins = applied.plugins;
             live.overlay_tab_plugins = applied.overlay_tab_plugins;
             recovery.tabs_replayed = true;
-        } else if recover_children {
-            // An unrelated alias edit can fail on the active group too. Replay
-            // its ordered child edits separately, deferring target validation
-            // until the disk winners and background aliases are in place.
-            let children: Vec<_> = patches
-                .iter()
-                .filter(|patch| matches!(patch.path.as_slice(), [root, ..] if root == "overlay_tab_plugins"))
-                .cloned()
-                .collect();
-            let block = editor::patches_to_kdl(&children)
-                .map_err(|e| anyhow!("{e}"))
-                .context("preparing saved overlay tab edits")?;
-            if let Some(applied) = self.replay(&block.to_string(), live) {
-                live.overlay_tab_plugins = applied.overlay_tab_plugins;
-                recovery.tabs_replayed = true;
-            }
+        } else if recover_children && let Some(tabs) = saved.project(self, live) {
+            // Retry only surviving children after an unrelated alias failure.
+            live.overlay_tab_plugins = tabs;
+            recovery.tabs_replayed = true;
         }
         Ok(recovery)
     }
@@ -2195,7 +2297,15 @@ fn reconfigure_target(
             // changes. A directory alone can be shadowed, so let the final
             // client and thread comparisons decide whether to deliver it.
             current.plugin_runners.clone_from(&candidate.plugin_runners);
+            let state = &session.session_configuration;
             let save = PendingSave {
+                writer_tabs: WriterTabs {
+                    base: state
+                        .base_client_configuration(&target.client_id)
+                        .overlay_tab_plugins,
+                    effective: current.overlay_tab_plugins.clone(),
+                    theme: state.application_theme_source().overlay_tab_plugins.clone(),
+                },
                 client: target.client_id,
                 source,
                 force_writer: !target.save_only && current != candidate,
@@ -2741,6 +2851,7 @@ fn save_startup_axes(
 }
 
 struct PendingSave {
+    writer_tabs: WriterTabs,
     client: ClientId,
     candidate: Config,
     source: Config,
@@ -2889,6 +3000,7 @@ fn update_new_saved_config(
         changed,
         staged,
         apply_on_failure,
+        ..
     } = save;
     let (started, observed) = match written {
         Ok(view) => view,
@@ -2903,10 +3015,33 @@ fn update_new_saved_config(
                 cause = format!("{cause}. {error:#}");
                 fallback = None;
             }
-            let outcome = if fallback.is_some() {
-                "Changes applied to the session but not saved."
-            } else {
-                "Changes refused. Session settings unchanged."
+            let mixed = !definitions.is_empty() && !matches!(scope, SaveScope::Runners);
+            let outcome = match &fallback {
+                None => "Changes refused. Session settings unchanged.".to_owned(),
+                Some(staged) if mixed => {
+                    let local = if !changed {
+                        "Local settings unchanged.".to_owned()
+                    } else if client == ClientId::NONE {
+                        "Session settings changed.".to_owned()
+                    } else {
+                        format!("Local settings changed for client {client}.")
+                    };
+                    let names: Vec<_> = staged
+                        .runners
+                        .iter()
+                        .filter(|(name, runner)| {
+                            session.session_configuration.runners.get(*name) != Some(*runner)
+                        })
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    let runners = if names.is_empty() {
+                        "Session runners unchanged.".to_owned()
+                    } else {
+                        format!("Session runners changed ({}).", names.join(", "))
+                    };
+                    format!("Changes not saved. {local} {runners}")
+                },
+                Some(_) => "Changes applied to the session but not saved.".to_owned(),
             };
             let reason = format!("{outcome} {cause}");
             // Keep the failure notice first in the FIFO. A disconnected recipient must
@@ -2919,9 +3054,13 @@ fn update_new_saved_config(
                         changed.then_some((client, candidate)).into_iter().collect(),
                         false,
                     )
-                    .with_context(|| format!(
-                        "Session settings updated but not saved. Delivery to the plugin thread failed. {cause}"
-                    ))?;
+                    .with_context(|| {
+                        if mixed {
+                            format!("Delivery to the plugin thread failed. {reason}")
+                        } else {
+                            format!("Session settings updated but not saved. Delivery to the plugin thread failed. {cause}")
+                        }
+                    })?;
             }
             notice
                 .with_context(|| format!("{reason} Could not notify plugins of the failed save"))?;
