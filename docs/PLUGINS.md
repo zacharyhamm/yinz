@@ -248,8 +248,8 @@ delivers keys as `InterceptedKeyPress` instead. Commands that need its own pane 
 |---|---|---|
 | `load_plugins`, `plugins start`, background `LoadNewPlugin`, headless hooks, pickers | Hidden pane record | No pane; events arrive by subscription |
 | `LaunchPlugin`, `yinz plugin --`, `New*PluginPane`, foreground `LoadNewPlugin`, `start-or-reload-plugin` outside configured overlay slot selection | Pane as requested | Headless; succeeds and prints `<location> runs headless: it declares no pane`, then `plugin_N` on the last line |
-| `LaunchOrFocusPlugin` outside configured overlay slot selection | Focus or launch | Reuses a running headless instance and sends it a private `launch_or_focus` pipe message; replaces one that failed or crashed; else starts headless |
-| `yinz pipe --plugin`, keybind pipes, plugin messages to a missing destination | Floating, unfocused | Headless; the message is delivered |
+| `LaunchOrFocusPlugin` outside configured overlay slot selection | Focus or launch | Reuses a running headless instance. Only runners that support `pipe` receive the private `launch_or_focus` message. Replaces a failed or crashed instance or starts a new one headless if absent. |
+| `yinz pipe --plugin`, keybind pipes, plugin messages to a missing destination | Floating, unfocused | Headless. Delivery requires runner support for `pipe`. A directed CLI pipe reports an error if support is missing. |
 | `ReplacePane` hooks, in-place opens | In place | Headless; the target pane stays, even with `--close-replaced-pane` |
 | Layouts, new tabs, resurrection, pane tabs, multipane children | The layout slot | Slot removed, one notification per location, plugin unloaded |
 | `close-pane --pane-id plugin_N`, `ClosePluginPane` | Close, then unload | Unload |

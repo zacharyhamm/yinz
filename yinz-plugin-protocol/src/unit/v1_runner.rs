@@ -597,6 +597,7 @@ fn manifest(
         &RunnerMessage::Finished(Finished::success(id, Value::Unit)),
     )?;
     let mut changed = false;
+    let mut last_payload = String::new();
     let mut loaded = false;
     let mut described = false;
     let mut dirty = false;
@@ -690,7 +691,7 @@ fn manifest(
                 assert!(loaded);
                 writeln!(log, "render")?;
                 value = Value::Frame(format!(
-                    "size {label}{};",
+                    "size {label}{};{last_payload}",
                     if changed { " edited" } else { "" }
                 ));
             },
@@ -712,7 +713,15 @@ fn manifest(
                     redraw = true;
                 }
             },
-            Operation::Pipe(_) => writeln!(log, "pipe")?,
+            Operation::Pipe(delivery) => {
+                writeln!(log, "pipe")?;
+                if delivery.message["name"] == "refresh"
+                    && let Some(payload) = delivery.message["payload"].as_str()
+                {
+                    last_payload = payload.to_owned();
+                    redraw = true;
+                }
+            },
             Operation::Unload => {
                 writeln!(log, "unload")?;
                 if mode == "manifest-hang" {

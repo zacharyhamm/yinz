@@ -82,6 +82,17 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
     assert!(panes.contains("`pane`"));
     assert!(panes.contains(r#"pane unless="view" value="headless""#));
     assert!(panes.contains("Steel") && panes.contains("(yinz-declare-pane)"));
+    assert!(panes.lines().any(|row| {
+        row.starts_with("| `LaunchOrFocusPlugin`")
+            && row.contains("Reuses a running headless instance")
+            && row.contains("Only runners that support `pipe`")
+            && row.contains("`launch_or_focus`")
+    }));
+    assert!(panes.lines().any(|row| {
+        row.starts_with("| `yinz pipe --plugin`")
+            && row.contains("Delivery requires runner support for `pipe`")
+            && row.contains("directed CLI pipe reports an error")
+    }));
 
     let (_, permissions) = guide.split_once("## Answer a permission request").unwrap();
     let (manifest, steel) = permissions.split_once("### Steel plugins").unwrap();

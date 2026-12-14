@@ -2498,7 +2498,14 @@ impl PluginBridge {
                 ..Default::default()
             })
             .location;
-        let plugin_location = &normalized;
+        self.instances_at_location(&normalized, plugin_configuration)
+    }
+
+    fn instances_at_location(
+        &self,
+        plugin_location: &RunPluginLocation,
+        plugin_configuration: &PluginUserConfiguration,
+    ) -> Vec<(PluginId, Option<ClientId>)> {
         let identities = self.plugin_map.lock().unwrap().clone_plugin_assets();
         let destinations: Vec<_> = identities
             .iter()
@@ -2794,10 +2801,11 @@ impl PluginBridge {
         let run_plugin = run_plugin_or_alias.get_run_plugin();
         match run_plugin {
             Some(run_plugin) => {
-                let all_plugin_ids = self.all_plugin_and_client_ids_for_plugin_location(
-                    &run_plugin.location,
-                    &run_plugin.configuration,
-                );
+                // A relative file: target may exist only under a user or site plugin root.
+                // Resolve the full declaration just as we do for in-flight loads.
+                let target = self.normalize_plugin(run_plugin.clone());
+                let all_plugin_ids =
+                    self.instances_at_location(&target.location, &target.configuration);
                 if all_plugin_ids.is_empty() {
                     if let Some(loading_plugin_id) = self.plugin_id_of_loading_plugin(&run_plugin) {
                         return Ok(vec![(loading_plugin_id, None)]);

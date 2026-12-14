@@ -1787,6 +1787,30 @@ permissions "ReadApplicationState"
                 session.wait_until("edited frame", |s| s.contains(&edited));
             }
             if fallback && !file_first && view == "pane" {
+                for payload in ["one", "two"] {
+                    let (status, output) = session.run_cli_action_reporting(CliAction::Pipe {
+                        focus_plugin: false,
+                        name: Some("refresh".into()),
+                        payload: Some(payload.into()),
+                        args: None,
+                        plugin: Some(directory.clone()),
+                        plugin_configuration: Some("view=pane".parse().unwrap()),
+                        configuration_json: None,
+                        force_launch_plugin: false,
+                        skip_plugin_cache: false,
+                        floating_plugin: None,
+                        in_place_plugin: None,
+                        plugin_cwd: None,
+                        plugin_title: None,
+                    });
+                    assert_eq!(status, 0, "{output}");
+                    session.wait_until("edited pane handled refresh", |s| {
+                        s.contains(&format!("{edited}{payload}"))
+                    });
+                    let response = inspect();
+                    assert_eq!(response.plugins.len(), 1, "{response:?}");
+                    assert_eq!(response.plugins[0].id, original.id);
+                }
                 let urls = file_pane_urls(&session);
                 assert_eq!(urls.len(), 1, "{urls:?}");
                 let reported = &urls[0];
