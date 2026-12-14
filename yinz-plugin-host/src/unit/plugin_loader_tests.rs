@@ -5200,10 +5200,14 @@ fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].id, PluginId::new(1));
 
-    let native = root
-        .join(std::ffi::OsStr::from_bytes(b"\xff"))
-        .join("2.scm");
-    std::fs::create_dir(native.parent().unwrap()).unwrap();
+    let directory = root.join(std::ffi::OsStr::from_bytes(b"\xff"));
+    match std::fs::create_dir(&directory) {
+        Ok(()) => {},
+        // Filesystems such as APFS require valid UTF-8 in entry names.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => return,
+        Err(error) => panic!("creating {directory:?}: {error}"),
+    }
+    let native = directory.join("2.scm");
     std::fs::write(&native, SOURCE).unwrap();
     std::fs::remove_file(&link).unwrap();
     symlink(&native, &link).unwrap();

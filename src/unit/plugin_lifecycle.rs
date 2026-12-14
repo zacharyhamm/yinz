@@ -238,6 +238,7 @@ fn inspect_native_destination_and_retained_status_preserve_bytes() {
 #[test]
 #[cfg(unix)]
 fn inspect_scheme_retarget_preserves_status_and_offline_markers() {
+    use nix::libc;
     use std::os::unix::ffi::OsStrExt;
     use yinz_server::plugin_authoring::LogIdentity;
     use yinz_types::cli::{PluginResponse, PluginState};
@@ -248,8 +249,19 @@ fn inspect_scheme_retarget_preserves_status_and_offline_markers() {
     let log = tmp.path().join("log");
     let mut markers = vec![];
     for name in [b"a.scm".as_slice(), b"b.scm", b"\xff.scm"] {
-        let file = tmp.path().join(std::ffi::OsStr::from_bytes(name));
-        fs::write(&file, "").unwrap();
+        let name = std::ffi::OsStr::from_bytes(name);
+        let file = tmp.path().join(name);
+        match fs::write(&file, "") {
+            Ok(()) => {},
+            // APFS can reject the raw name. Both UTF-8 targets are required.
+            Err(error)
+                if name.to_str().is_none()
+                    && matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) =>
+            {
+                continue;
+            },
+            Err(error) => panic!("creating {file:?}: {error}"),
+        }
         let location = RunPluginLocation::File(file.clone());
         let marker = LogIdentity::new(&location, &file, &cwd).marker();
         markers.push(marker.clone());
