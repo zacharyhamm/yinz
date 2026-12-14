@@ -547,9 +547,10 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
         context_menu: reloaded.clone(),
         was_written_to_disk: false,
     });
+    let expected_request = ContextMenuRequestId::new(7);
     let _ = plugin_thread_sender.send(PluginInstruction::RequestContextMenu {
         context: Box::new(ContextMenuContext {
-            request_id: ContextMenuRequestId::new(7),
+            request_id: expected_request,
             client_id,
             ..Default::default()
         }),
@@ -558,7 +559,15 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
 
     let answer = observed!(
         teardown,
-        log.wait("context menu", |events| events.first().cloned())
+        log.wait("reloaded context menu", |events| {
+            events
+                .iter()
+                .find(|event| {
+                    matches!(event, ScreenInstruction::SetContextMenu { request_id, .. }
+                        if *request_id == expected_request)
+                })
+                .cloned()
+        })
     );
     teardown.finish();
 
