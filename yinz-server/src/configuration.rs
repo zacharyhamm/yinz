@@ -3021,12 +3021,18 @@ fn update_new_saved_config(
             let outcome = match &fallback {
                 None => "Changes refused. Session settings unchanged.".to_owned(),
                 Some(staged) if mixed => {
-                    let local = if !changed {
-                        "Local settings unchanged.".to_owned()
+                    let settings = if !changed {
+                        "Client settings unchanged.".to_owned()
                     } else if client == ClientId::NONE {
                         "Session settings changed.".to_owned()
                     } else {
-                        format!("Local settings changed for client {client}.")
+                        format!("Settings changed for client {client} (reconfiguration target).")
+                    };
+                    // A single target can still change shared focus. Screen delivery is best effort.
+                    let focus = if changed && candidate.options.mirror_session == Some(true) {
+                        " Session mirroring may move all clients to the same tab and pane."
+                    } else {
+                        ""
                     };
                     let names: Vec<_> = staged
                         .runners
@@ -3041,7 +3047,7 @@ fn update_new_saved_config(
                     } else {
                         format!("Session runners changed ({}).", names.join(", "))
                     };
-                    format!("Changes not saved. {local} {runners}")
+                    format!("Changes not saved. {settings}{focus} {runners}")
                 },
                 Some(_) => "Changes applied to the session but not saved.".to_owned(),
             };

@@ -4042,10 +4042,17 @@ configuration_edits {{
     #[test]
     fn mixed_save_storage_failure_reports_live_scope() {
         for all in [false, true] {
-            for (local, runners) in [(true, true), (true, false), (false, true), (false, false)] {
+            for (binding, runners, mirror) in [
+                (false, true, true),
+                (true, true, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, false),
+            ] {
+                let changed = binding || mirror;
                 let f = Fixture::new(&[CLIENT, ClientId::new(2)]);
                 let primary = format!(
-                    "{A}\nkeybinds {{ normal {{ bind \"Ctrl Alt y\" {{ NewPane; }}; }}; }}"
+                    "{A}\nmirror_session false\nkeybinds {{ normal {{ bind \"Ctrl Alt y\" {{ NewPane; }}; }}; }}"
                 );
                 f.seed(&primary);
                 let ids = f.state.read().unwrap().interactive_client_ids();
@@ -4071,7 +4078,7 @@ configuration_edits {{
                     bound(&untouched, InputMode::Normal, "Ctrl Alt y"),
                     Some(vec![new_pane()])
                 );
-                if local {
+                if binding {
                     expected
                         .get_input_mode_mut(&InputMode::Normal)
                         .insert(key("Ctrl Alt y"), vec![new_pane()]);
@@ -4084,8 +4091,12 @@ configuration_edits {{
                 } else {
                     A
                 };
-                let action = if local { "NewPane" } else { "Quit" };
-                let fragment = format!("{definitions}\nkeybinds {{ normal {{ bind \"Ctrl Alt y\" {{ {action}; }}; }}; }}");
+                let action = if binding { "NewPane" } else { "Quit" };
+                let fragment = if mirror {
+                    format!("{definitions}\nmirror_session true")
+                } else {
+                    format!("{definitions}\nkeybinds {{ normal {{ bind \"Ctrl Alt y\" {{ {action}; }}; }}; }}")
+                };
                 let error = f
                     .apply(writer, &fragment, true, all)
                     .unwrap_err()
@@ -4099,6 +4110,8 @@ configuration_edits {{
                 );
                 let writer_after = f.client_config(writer);
                 assert_eq!(writer_after.keybinds, expected);
+                assert_eq!(writer_after.options.mirror_session, Some(mirror));
+                assert_eq!(f.client_config(other).options.mirror_session, Some(false));
                 assert_eq!(f.client_config(other).keybinds, untouched);
                 let table = writer_after.plugin_runners;
                 assert_eq!(table, f.client_config(other).plugin_runners);
@@ -4113,7 +4126,7 @@ configuration_edits {{
                         matches!(messages.next(), Some(PluginInstruction::ReplacePluginRunners(sent)) if *sent == table)
                     );
                 }
-                if local {
+                if changed {
                     assert!(
                         matches!(messages.next(), Some(PluginInstruction::Reconfigure {
                         client_id, keybinds: Some(keys), was_written_to_disk: false, ..
@@ -4125,23 +4138,34 @@ configuration_edits {{
                     PluginInstruction::ReplacePluginRunners(_)
                         | PluginInstruction::Reconfigure { .. }
                 )));
-                assert_eq!(
-                    f.screen_reconfigures(),
-                    if local {
-                        vec![(writer, expected)]
-                    } else {
-                        vec![]
-                    }
-                );
+                if changed {
+                    let (
+                        ScreenInstruction::Reconfigure {
+                            client_id,
+                            keybinds,
+                            config,
+                        },
+                        _,
+                    ) = f.screen.try_recv().unwrap()
+                    else {
+                        panic!("expected a screen reconfigure")
+                    };
+                    assert_eq!(client_id, writer);
+                    assert_eq!(keybinds, expected);
+                    assert_eq!(config.session_is_mirrored, mirror);
+                }
+                assert!(f.screen.is_empty());
                 assert_eq!(
                     std::fs::read_to_string(f.dir.path().join("config.kdl")).unwrap(),
                     primary
                 );
                 assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "blocked");
-                let settings = if local {
-                    format!("Local settings changed for client {writer}.")
+                let settings = if mirror {
+                    format!("Settings changed for client {writer} (reconfiguration target). Session mirroring may move all clients to the same tab and pane.")
+                } else if changed {
+                    format!("Settings changed for client {writer} (reconfiguration target).")
                 } else {
-                    "Local settings unchanged.".into()
+                    "Client settings unchanged.".into()
                 };
                 let registry = if runners {
                     "Session runners changed (added, demo)."
@@ -7821,7 +7845,7 @@ plugin_runners { sibling "R"; }"#,
                 );
                 assert!(
                     error.contains(if mixed {
-                        "Changes not saved. Local settings changed for client 1. Session runners changed (demo)."
+                        "Changes not saved. Settings changed for client 1 (reconfiguration target). Session runners changed (demo)."
                     } else if blocked {
                         "updated but not saved"
                     } else {
@@ -8220,7 +8244,7 @@ plugin_runners { sibling "R"; }"#,
                 assert_eq!(&format!("{err:#}"), reason);
                 assert!(
                     reason.starts_with(if live && mode == "mixed" {
-                        "Changes not saved. Local settings changed for client 1. Session runners changed (demo)."
+                        "Changes not saved. Settings changed for client 1 (reconfiguration target). Session runners changed (demo)."
                     } else if live {
                         "Changes applied to the session but not saved."
                     } else {
@@ -8441,7 +8465,7 @@ plugin_runners { sibling "R"; }"#,
             );
             assert!(
                 error.contains(if live && !extra.is_empty() {
-                    "Local settings changed for client 1. Session runners changed (demo)."
+                    "Settings changed for client 1 (reconfiguration target). Session runners changed (demo)."
                 } else if live {
                     "applied to the session but not saved"
                 } else {
