@@ -1525,10 +1525,66 @@ overlay_tab_plugins {{ launcher label="Launch"; content label="Content"; denied 
 mod client_timezone;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_manifest_pane(root: &std::path::Path, label: &str) {
+    fs::write(
+        root.join("plugin.kdl"),
+        format!(
+            r#"runner "exec"
+command "./peer" "manifest-pane" "{label}"
+pane
+permissions "ReadApplicationState"
+"#
+        ),
+    )
+    .unwrap()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn manifest_cli(
+    session: &yinz_integration_tests::TestSession,
+    operation: &str,
+    target: &str,
+    id: yinz_types::internal_ids::PluginId,
+) -> yinz_types::cli::PluginState {
+    use std::process::{Command, Stdio};
+    use yinz_types::cli::PluginResponse;
+    let mut child = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
+        .args([
+            "--session",
+            session.session_name(),
+            "plugins",
+            operation,
+            target,
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!(
+                "plugins {operation} timed out: {:?}",
+                child.wait_with_output()
+            );
+        }
+        std::thread::yield_now();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{operation}: {output:?}");
+    let response: PluginResponse =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    assert_eq!(response.plugins.len(), 1, "{output:?}");
+    assert_eq!(response.plugins[0].id, id, "{output:?}");
+    response.plugins[0].state
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn manifest_runner_session() {
-    use std::process::{Command, Stdio};
-    use yinz_types::cli::{PluginOperation, PluginResponse, PluginState};
+    use yinz_types::cli::{PluginOperation, PluginState};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     fs::copy(
@@ -1536,20 +1592,7 @@ fn manifest_runner_session() {
         root.join("peer"),
     )
     .unwrap();
-    let write = |label: &str| {
-        fs::write(
-            root.join("plugin.kdl"),
-            format!(
-                r#"runner "exec"
-command "./peer" "manifest-pane" "{label}"
-pane
-permissions "ReadApplicationState"
-"#
-            ),
-        )
-        .unwrap()
-    };
-    write("ORIGINAL");
+    write_manifest_pane(&root, "ORIGINAL");
     let url = format!("file:{}", root.display());
     fs::write(
         root.join("companion.scm"),
@@ -1590,41 +1633,8 @@ permissions "ReadApplicationState"
         assert_eq!(output.trim(), format!("plugin_{id}"));
     };
     focus_layout();
-    let cli = |operation: &str, session: &yinz_integration_tests::TestSession| {
-        let mut child = Command::new(std::env::var_os("YINZ_COMPILATION_WORKER").unwrap())
-            .args([
-                "--session",
-                session.session_name(),
-                "plugins",
-                operation,
-                &url,
-                "--json",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!(
-                    "plugins {operation} timed out: {:?}",
-                    child.wait_with_output()
-                );
-            }
-            std::thread::yield_now();
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{operation}: {output:?}");
-        let response: PluginResponse =
-            serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
-        assert_eq!(response.plugins.len(), 1, "{output:?}");
-        assert_eq!(response.plugins[0].id, id, "{output:?}");
-        response.plugins[0].state
-    };
-    write("REPLACEMENT");
-    cli("reload", &session);
+    write_manifest_pane(&root, "REPLACEMENT");
+    manifest_cli(&session, "reload", &url, id);
     session.wait_until("manifest reloaded", |s| {
         s.contains("size REPLACEMENT;") && !s.contains("ORIGINAL")
     });
@@ -1633,7 +1643,10 @@ permissions "ReadApplicationState"
         id
     );
     focus_layout();
-    assert_eq!(cli("stop", &session), PluginState::Stopped);
+    assert_eq!(
+        manifest_cli(&session, "stop", &url, id),
+        PluginState::Stopped
+    );
     session.wait_until("manifest stopped", |s| {
         s.contains("Companion ready") && !s.contains("REPLACEMENT") && !s.contains("ORIGINAL")
     });
@@ -1748,6 +1761,109 @@ permissions "ReadApplicationState"
                 session.wait_until("preserved frame", |s| s.contains(&edited));
             }
         }
+    }
+    session.quit();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn manifest_runner_session_retargets_pane_url_on_reload_by_id() {
+    use std::os::unix::fs::symlink;
+    use yinz_types::cli::{PluginOperation, PluginRequest, PluginState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let current = root.join("current");
+    for label in ["FIRST", "SECOND"] {
+        let plugin = root.join(label);
+        fs::create_dir(&plugin).unwrap();
+        fs::copy(
+            std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+            plugin.join("peer"),
+        )
+        .unwrap();
+        write_manifest_pane(&plugin, label);
+    }
+    symlink(root.join("FIRST"), &current).unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    session.expect_pty_spawn().output(b"READY\r\n");
+    session.wait_until("terminal ready", |s| s.contains("READY"));
+    let focus = |url: String| {
+        let (code, output) = session.run_cli_action_reporting(CliAction::LaunchOrFocusPlugin {
+            floating: true,
+            in_place: false,
+            close_replaced_pane: false,
+            move_to_focused_tab: false,
+            url,
+            configuration: None,
+            configuration_json: None,
+            skip_plugin_cache: false,
+            tab_id: None,
+        });
+        assert_eq!(code, 0, "{output}");
+        output.trim().to_owned()
+    };
+    let target = focus(format!("file:{}/plugin.kdl", current.display()));
+    session.wait_until("original pane", |s| s.contains("size FIRST;"));
+    let file_plugins = || {
+        let mut response = yinz_client::store_client::plugin_request(
+            &yinz_client::session_target::SessionTarget::local(
+                &yinz_integration_tests::test_env::paths(),
+                &session.session_name().into(),
+            ),
+            PluginRequest {
+                operation: PluginOperation::List,
+                target: None,
+                configuration: None,
+                fallback: None,
+                candidates: vec![],
+                caller: None,
+            },
+        )
+        .unwrap();
+        response
+            .plugins
+            .retain(|plugin| plugin.location.starts_with("file:"));
+        response
+    };
+    let id = wait_for_status(PluginState::Running, file_plugins).id;
+    assert_eq!(target, format!("plugin_{id}"));
+    // Both targets stay installed. A second switch exercises the original declaration.
+    for label in ["SECOND", "FIRST"] {
+        fs::remove_file(&current).unwrap();
+        symlink(root.join(label), &current).unwrap();
+        manifest_cli(&session, "reload", &target, id);
+        session.wait_until("replacement pane", |s| {
+            s.contains(&format!("size {label};"))
+        });
+        assert_eq!(wait_for_status(PluginState::Running, file_plugins).id, id);
+        let (code, output) = session.run_cli_action_reporting(CliAction::ListPanes {
+            tab: false,
+            command: false,
+            state: true,
+            geometry: false,
+            all: true,
+            json: true,
+        });
+        assert_eq!(code, 0, "{output}");
+        let panes: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+        let urls: Vec<_> = panes
+            .iter()
+            .filter_map(|p| p["plugin_url"].as_str())
+            .filter(|url| url.starts_with("file:"))
+            .collect();
+        assert_eq!(
+            urls,
+            [format!("file:{}/{label}/plugin.kdl", root.display())]
+        );
+        assert_eq!(focus(urls[0].to_owned()), target);
+        let after = file_plugins();
+        assert_eq!(after.plugins.len(), 1, "{after:?}");
+        assert_eq!(after.plugins[0].id, id);
+        assert_eq!(after.plugins[0].state, PluginState::Running);
     }
     session.quit();
 }

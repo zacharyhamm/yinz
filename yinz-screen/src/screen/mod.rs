@@ -4488,15 +4488,24 @@ impl Screen {
                 plugin.location = location.clone();
             }
         }
+        self.update_plugin_pane_location(plugin_id, location);
+    }
+
+    fn update_plugin_pane_location(
+        &mut self,
+        plugin_id: PluginId,
+        location: RunPluginLocation,
+    ) -> bool {
         for tab in self.core.tabs.values_mut() {
             if let Some(pane) = tab
                 .get_pane_with_id_mut(PaneId::Plugin(plugin_id))
                 .and_then(|pane| pane.plugin_control_mut())
             {
                 pane.update_plugin_location(location);
-                break;
+                return true;
             }
         }
+        false
     }
 
     fn update_plugin_loading_stage(
