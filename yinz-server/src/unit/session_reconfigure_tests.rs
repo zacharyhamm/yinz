@@ -2752,6 +2752,31 @@ plugins {{
 
     #[test]
     fn plugin_runners_mixed_save_recovers_nested_cwd_without_promoting_private_alias() {
+        check_private_alias_cwd("tool", "tool", false);
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_live_cwd() {
+        check_private_alias_cwd("bind", "bind:[]", true);
+        check_private_alias_cwd("unbind", "unbind:[]", false);
+    }
+
+    fn check_private_alias_cwd(name: &str, key: &str, isolate: bool) {
+        // The web conflict fails only full replay. A missing helper forces
+        // isolation of individual plugin edits as well.
+        let (helper, conflict, failure) = if isolate {
+            (
+                r#"helper location="file:/helper.scm" { cwd "/work"; };"#,
+                r#"configuration_edits { remove "plugins" "helper"; }"#,
+                r#"set "plugins" "helper" "cwd" { cwd "/work"; };"#,
+            )
+        } else {
+            (
+                "",
+                r#"web { address "192.0.2.1"; allow_non_loopback true; }"#,
+                "",
+            )
+        };
         let web = "web { allow_non_loopback false; }";
         for all in [false, true] {
             for mouse in ["mouse_mode false", ""] {
@@ -2761,13 +2786,15 @@ plugins {{
                     r#"{A}
 mouse_mode false
 {web}
-plugins {{ tool location="yinz:strider" {{ cwd "/winner"; }}; }}
-overlay_tab_plugins {{ tool label="Files"; }}"#
+plugins {{ {name} location="yinz:strider" {{ cwd "/winner"; }}; {helper} }}
+overlay_tab_plugins {{ {name} label="Files"; }}"#
                 ));
                 f.apply(
                     CLIENT,
-                    r#"mouse_mode true
-plugins { tool location="yinz:configuration" { cwd "/winner"; view "private"; }; }"#,
+                    &format!(
+                        r#"mouse_mode true
+plugins {{ {name} location="yinz:configuration" {{ cwd "/winner"; view "private"; }}; }}"#
+                    ),
                     false,
                     false,
                 )
@@ -2779,36 +2806,53 @@ plugins { tool location="yinz:configuration" { cwd "/winner"; view "private"; };
                 );
                 f.apply(
                     peer,
-                    r#"plugins {
-    tool location="yinz:strider" { cwd "/peer"; view "active"; }
+                    &format!(
+                        r#"plugins {{
+    {name} location="yinz:strider" {{ cwd "/peer"; view "active"; }}
     unrelated location="file:/other.scm"
-}
-web { address "192.0.2.1"; allow_non_loopback true; }"#,
+}}
+{conflict}"#
+                    ),
                     false,
                     false,
                 )
                 .unwrap();
-                let fragment = format!(
-                    r#"{B}
-{mouse}
-{web}
-configuration_edits {{ set "plugins" "tool" "cwd" {{ cwd "/winner"; }}; }}"#
-                );
+                let cwd = format!(r#"set "plugins" "{key}" "cwd" {{ cwd "/winner"; }}"#);
+                let restricted = format!("configuration_edits {{ {cwd}; {failure} }}");
+                let fragment = format!("{B}\n{mouse}\n{web}\n{restricted}");
                 f.state.write().unwrap().remove_client(peer);
                 let mut expected = f.with(|s| {
                     s.session_configuration.remove_client(peer);
                     s.senders.session.retire_attachment(peer);
                     let active = &s.session_configuration.thread_config;
                     assert_eq!(active.overlay_tab_plugins, writer.overlay_tab_plugins);
-                    assert_eq!(alias_cwd(active, "tool"), Some(Path::new("/peer")));
+                    assert_eq!(alias_cwd(active, name), Some(Path::new("/peer")));
                     assert!(f
                         .dirs()
                         .replay_saved_settings(None, active, &fragment)
                         .is_err());
+                    let replay = f.dirs().replay_saved_settings(None, active, &restricted);
+                    if isolate {
+                        assert!(replay
+                            .unwrap_err()
+                            .diagnostic_message()
+                            .contains("alias helper requires"));
+                    } else {
+                        assert!(replay.is_ok());
+                    }
                     active.as_ref().clone()
                 });
-                let tool = expected.plugins.aliases.get_mut("tool").unwrap();
+                let reference = f
+                    .dirs()
+                    .replay_saved_settings(
+                        None,
+                        &expected,
+                        &format!("configuration_edits {{ {cwd}; }}"),
+                    )
+                    .unwrap();
+                let tool = expected.plugins.aliases.get_mut(name).unwrap();
                 tool.initial_cwd = Some("/winner".into());
+                assert_aliases(&expected.plugins, &reference.plugins);
                 let tabs = expected.resolved_overlay_tab_plugins().unwrap();
                 assert_eq!(tabs[0].location, "yinz:strider");
                 assert_eq!(tabs[0].configuration["view"], "active");
@@ -2823,17 +2867,18 @@ configuration_edits {{ set "plugins" "tool" "cwd" {{ cwd "/winner"; }}; }}"#
                     let live = f.client_config(CLIENT);
                     assert_eq!(live.plugin_runners["demo"].program, "B");
                     assert_eq!(live.options.mouse_mode, Some(mouse.is_empty()));
-                    assert_eq!(live.plugins, writer.plugins);
-                    assert_eq!(alias_cwd(&live, "tool"), Some(Path::new("/winner")));
+                    assert_aliases(&live.plugins, &writer.plugins);
+                    assert_eq!(alias_cwd(&live, name), Some(Path::new("/winner")));
                     f.with(|s| {
                         let state = &s.session_configuration;
                         assert_eq!(
                             state.saved_config.resolved_overlay_tab_plugins().unwrap(),
                             saved_tabs
                         );
-                        assert_eq!(state.thread_config.plugins, expected.plugins);
+                        assert_aliases(&state.thread_config.plugins, &expected.plugins);
+                        assert_aliases(&state.saved_config.plugins, &seed.resolved.plugins);
                         assert_eq!(
-                            alias_cwd(&state.thread_config, "tool"),
+                            alias_cwd(&state.thread_config, name),
                             Some(Path::new("/winner"))
                         );
                         assert_eq!(
@@ -2844,7 +2889,12 @@ configuration_edits {{ set "plugins" "tool" "cwd" {{ cwd "/winner"; }}; }}"#
                 };
                 check();
                 f.drain();
-                let echo = f.observe_change(seed, |c| c.plugin_runners["demo"].program == "B");
+                let echo =
+                    f.observe_change(seed.clone(), |c| c.plugin_runners["demo"].program == "B");
+                assert!(SessionConfiguration::same_disk_settings(
+                    &seed.resolved,
+                    &echo.config
+                ));
                 for _ in 0..2 {
                     assert_eq!(
                         handle_disk_change(&f.session, echo.clone()).unwrap(),
@@ -3679,6 +3729,17 @@ configuration_edits {{
 
     #[test]
     fn plugin_runners_mixed_save_recovers_edited_alias_alongside_surviving_tab() {
+        check_surviving_tab("tool", "tool", "unchanged", "unchanged");
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_missing_cwd() {
+        // A bind node serializes with a child block, invalid as a tab entry.
+        // Use unbind as the writer's tab and bind as the unchanged sibling.
+        check_surviving_tab("unbind", "unbind:[]", "bind", "bind:[]");
+    }
+
+    fn check_surviving_tab(name: &str, key: &str, other: &str, other_key: &str) {
         use yinz_types::input::layout::PluginAlias;
 
         for all in [false, true] {
@@ -3686,21 +3747,23 @@ configuration_edits {{
             let seed = f.seed(&format!(
                 r#"{A}
 plugins {{
-    tool location="yinz:strider" {{ cwd "/old"; }}
+    {name} location="yinz:strider" {{ cwd "/old"; }}
     aux location="file:/aux.scm" {{ cwd "/old"; }}
-    unchanged location="file:/unchanged.scm" {{ cwd "/old"; }}
+    {other} location="file:/unchanged.scm" {{ cwd "/old"; }}
 }}
-overlay_tab_plugins {{ tool; }}"#
+overlay_tab_plugins {{ {name}; }}"#
             ));
             // The all-client save uses the first interactive client as writer.
             let ids = f.state.read().unwrap().interactive_client_ids();
             let (writer, peer, departed) = (ids[0], ids[1], ids[2]);
             f.apply(
                 peer,
-                r#"configuration_edits {
+                &format!(
+                    r#"configuration_edits {{
     remove "plugins" "aux"
-    set "plugins" "tool" "cwd" { cwd "/project"; }
-}"#,
+    set "plugins" "{key}" "cwd" {{ cwd "/project"; }}
+}}"#
+                ),
                 false,
                 false,
             )
@@ -3708,12 +3771,14 @@ overlay_tab_plugins {{ tool; }}"#
             let private = f.client_config(peer);
             f.apply(
                 departed,
-                r#"plugins { unrelated location="file:/other.scm"; }
-overlay_tab_plugins { "yinz:file-finder"; "yinz:configuration"; }
-configuration_edits {
-    remove "plugins" "tool"
-    remove "plugins" "unchanged"
-}"#,
+                &format!(
+                    r#"plugins {{ unrelated location="file:/other.scm"; }}
+overlay_tab_plugins {{ "yinz:file-finder"; "yinz:configuration"; }}
+configuration_edits {{
+    remove "plugins" "{key}"
+    remove "plugins" "{other_key}"
+}}"#
+                ),
                 false,
                 false,
             )
@@ -3727,13 +3792,13 @@ configuration_edits {
             let fragment = format!(
                 r#"{B}
 configuration_edits {{
-    set "plugins" "tool" "cwd" {{ cwd "/project"; }}
+    set "plugins" "{key}" "cwd" {{ cwd "/project"; }}
     set "plugins" "aux" "cwd" {{ cwd "/old"; }}
-    set "plugins" "unchanged" "cwd" {{ cwd "/old"; }}
+    set "plugins" "{other_key}" "cwd" {{ cwd "/old"; }}
     remove "overlay_tab_plugins" "yinz:file-finder"
 }}"#
             );
-            for (base, missing) in [(&private, "aux"), (&expected, "tool")] {
+            for (base, missing) in [(&private, "aux"), (&expected, key)] {
                 let error = f
                     .dirs()
                     .replay_saved_settings(None, base, &fragment)
@@ -3742,12 +3807,16 @@ configuration_edits {{
                     .diagnostic_message()
                     .contains(&format!("alias {missing} requires")));
             }
-            // Only tool changed on disk. Leave the other removal and the
+            // Only the requested alias changed on disk. Leave the other removal and the
             // unrelated alias from the departed client in the shared map.
-            assert!(!expected.plugins.aliases.contains_key("unchanged"));
-            let mut tool = seed.resolved.plugins.aliases["tool"].clone();
+            assert!(!expected.plugins.aliases.contains_key(other));
+            let replayed = f
+                .dirs()
+                .replay_saved_settings(None, &seed.resolved, &fragment)
+                .unwrap();
+            let mut tool = seed.resolved.plugins.aliases[name].clone();
             tool.initial_cwd = Some("/project".into());
-            expected.plugins.aliases.insert("tool".into(), tool);
+            expected.plugins.aliases.insert(name.into(), tool);
             expected.overlay_tab_plugins.as_mut().unwrap().remove(0);
             let tabs = expected.resolved_overlay_tab_plugins().unwrap();
             assert_eq!(tabs.len(), 1);
@@ -3758,7 +3827,7 @@ configuration_edits {{
             let screen = mixed_save_screen_for(&f, writer, &expected.plugins);
             assert_eq!(screen.overlay_tab_plugins, tabs);
             let check_tool = |config: &Config| {
-                let mut alias = RunPluginOrAlias::Alias(PluginAlias::new("tool", &None, None));
+                let mut alias = RunPluginOrAlias::Alias(PluginAlias::new(name, &None, None));
                 alias.populate_run_plugin_if_needed(&config.plugins);
                 let plugin = alias.get_run_plugin().unwrap();
                 assert_eq!(plugin.location_for_serialization(), "yinz:strider");
@@ -3767,18 +3836,19 @@ configuration_edits {{
             };
             let check = || {
                 let live = f.client_config(peer);
-                assert_eq!(live.plugins, private.plugins);
+                assert_aliases(&live.plugins, &private.plugins);
                 assert_eq!(live.overlay_tab_plugins, private.overlay_tab_plugins);
                 check_tool(&live);
                 let live = f.client_config(writer);
-                assert_eq!(live.plugins, seed.resolved.plugins);
+                assert_aliases(&live.plugins, &replayed.plugins);
                 assert_eq!(live.overlay_tab_plugins, seed.resolved.overlay_tab_plugins);
                 check_tool(&live);
                 f.with(|s| {
                     let state = &s.session_configuration;
                     check_tool(&state.saved_config);
                     check_tool(&state.thread_config);
-                    assert_eq!(state.thread_config.plugins, expected.plugins);
+                    assert_aliases(&state.thread_config.plugins, &expected.plugins);
+                    assert_aliases(&state.saved_config.plugins, &replayed.plugins);
                     assert_eq!(
                         state.thread_config.resolved_overlay_tab_plugins().unwrap(),
                         tabs
@@ -3789,6 +3859,11 @@ configuration_edits {{
             f.drain();
             let echo = f.observe_change(seed.clone(), |c| c.plugin_runners["demo"].program == "B");
             check_tool(&echo.config);
+            assert_eq!(
+                SessionConfiguration::normalized_disk_settings(&seed.resolved, &echo.config),
+                echo.config
+            );
+            assert_aliases(&echo.config.plugins, &replayed.plugins);
             for _ in 0..2 {
                 assert_eq!(
                     handle_disk_change(&f.session, echo.clone()).unwrap(),
@@ -4750,6 +4825,486 @@ overlay_tab_plugins {{ tool; "yinz:strider"; }}"#
                 f.silent();
             }
         }
+    }
+
+    fn assert_aliases(actual: &PluginAliases, expected: &PluginAliases) {
+        assert_eq!(actual, expected);
+        for (name, alias) in &expected.aliases {
+            assert_eq!(
+                actual.aliases[name].initial_cwd, alias.initial_cwd,
+                "{name}"
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct AliasCase<'a> {
+        disk: &'a str,
+        peer: &'a str,
+        declarations: &'a str,
+        edits: &'a str,
+        after_custom: &'a str,
+        later: &'a str,
+        collision: bool,
+    }
+
+    fn check_alias_save(case: AliasCase, probe: impl Fn(&Config, &Config, &Config)) {
+        const CUSTOM: &str = r#"custom location="file:/saved.scm";"#;
+        const HELPER: &str = r#"helper location="file:/helper.scm" { cwd "/work"; };"#;
+        let custom = format!(r#"set "plugins" "custom" {{ {CUSTOM} }}"#);
+        let (failure, diagnostic) = if case.collision {
+            (
+                r#"remove "plugins" "bind:[]""#,
+                "Edit the ordered parent collection instead",
+            )
+        } else {
+            (
+                r#"set "plugins" "helper" "cwd" { cwd "/work"; }"#,
+                "alias helper requires location or repo",
+            )
+        };
+        let settings = |failure: &str| {
+            format!(
+                "{}\nconfiguration_edits {{\n{}\n{custom}\n{}\n{failure}\n}}",
+                case.declarations, case.edits, case.after_custom
+            )
+        };
+        let restricted = settings(failure);
+        let fragment = format!("{B}\n{restricted}");
+        for all in [false, true] {
+            let peer = ClientId::new(2);
+            let f = Fixture::new(&[CLIENT, peer]);
+            if !case.later.is_empty() {
+                let dir = f.dir.path().join("config.d");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("zz.kdl"), case.later).unwrap();
+            }
+            let seed = f.seed(&format!(
+                r#"{A}
+plugins {{ {CUSTOM} {HELPER} {} }}
+overlay_tab_plugins {{ "yinz:configuration"; }}"#,
+                case.disk
+            ));
+            let old = &seed.resolved;
+            if case.disk.is_empty() && case.later.is_empty() {
+                for name in ["bind", "unbind", "bind:[]", "unbind:[]"] {
+                    assert!(!old.plugins.aliases.contains_key(name));
+                }
+            }
+            let writer = f.client_config(CLIENT);
+            assert!(writer.same_settings(old));
+            assert_eq!(writer.plugin_runners["demo"].program, "A");
+            assert_eq!(writer.plugin_runners["sibling"].program, "S");
+            assert_eq!(alias_cwd(old, "helper"), Some(Path::new("/work")));
+            let remove = if case.collision {
+                ""
+            } else {
+                r#"configuration_edits { remove "plugins" "helper"; }"#
+            };
+            f.apply(
+                peer,
+                &format!(
+                    r#"plugins {{
+    custom location="file:/peer.scm"
+    unrelated location="file:/other.scm"
+    {}
+}}
+{remove}"#,
+                    case.peer
+                ),
+                false,
+                false,
+            )
+            .unwrap();
+            let departed = f.client_config(peer);
+            f.state.write().unwrap().remove_client(peer);
+            let active = f.with(|s| {
+                s.session_configuration.remove_client(peer);
+                s.senders.session.retire_attachment(peer);
+                s.session_configuration.thread_config.as_ref().clone()
+            });
+            assert_aliases(&active.plugins, &departed.plugins);
+            assert_eq!(
+                active.plugins.aliases["custom"].location_for_serialization(),
+                "file:///peer.scm"
+            );
+            assert!(active.plugins.aliases.contains_key("unrelated"));
+            assert_eq!(
+                active.plugins.aliases.contains_key("helper"),
+                case.collision
+            );
+            assert!(writer.same_settings(&f.client_config(CLIENT)));
+            f.drain();
+
+            let dirs = f.dirs();
+            for request in [&fragment, &restricted] {
+                let err = dirs
+                    .replay_saved_settings(None, &active, request)
+                    .unwrap_err()
+                    .diagnostic_message();
+                assert!(err.contains(diagnostic), "{err}");
+            }
+            let mut expected = dirs
+                .replay_saved_settings(None, &active, &format!("{B}\n{}", settings("")))
+                .unwrap();
+            let replayed = dirs.replay_saved_settings(None, old, &fragment).unwrap();
+            let staged = dirs
+                .replay_saved_settings(None, &writer, &fragment)
+                .unwrap();
+            assert_aliases(&staged.plugins, &replayed.plugins);
+            probe(&active, &expected, &replayed);
+            f.apply(CLIENT, &fragment, true, all).unwrap();
+            let echo = f.observe_change(seed.clone(), |c| c.plugin_runners["demo"].program == "B");
+            let disk = &echo.config;
+            let prior = SessionConfiguration::normalized_disk_settings(old, disk);
+            assert_eq!(prior, *disk);
+            assert!(prior.same_settings(disk));
+            if case.later.is_empty() {
+                assert_aliases(&disk.plugins, &replayed.plugins);
+            } else {
+                assert!(!replayed.plugins.aliases.contains_key("bind"));
+                expected
+                    .plugins
+                    .aliases
+                    .insert("bind".into(), disk.plugins.aliases["bind"].clone());
+            }
+            let tabs = disk.resolved_overlay_tab_plugins().unwrap();
+            let check = || {
+                let live = f.client_config(CLIENT);
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    let shared = state.thread_config.as_ref();
+                    for view in [&live, &state.saved_config, shared] {
+                        assert_eq!(view.plugin_runners["demo"].program, "B");
+                        assert_eq!(view.plugin_runners["sibling"].program, "S");
+                        assert_eq!(view.resolved_overlay_tab_plugins().unwrap(), tabs);
+                    }
+                    assert_aliases(&live.plugins, &disk.plugins);
+                    assert_aliases(&state.saved_config.plugins, &disk.plugins);
+                    let aliases = &shared.plugins.aliases;
+                    assert_eq!(aliases["custom"], old.plugins.aliases["custom"]);
+                    assert_eq!(aliases["unrelated"], active.plugins.aliases["unrelated"]);
+                    assert_eq!(aliases.contains_key("helper"), case.collision);
+                    for name in ["bind", "bind:[]", "unbind", "unbind:[]"] {
+                        assert_eq!(
+                            aliases.get(name),
+                            expected.plugins.aliases.get(name),
+                            "{name}"
+                        );
+                    }
+                    assert_aliases(&shared.plugins, &expected.plugins);
+                });
+            };
+            check();
+            assert_eq!(
+                mixed_save_screen(&f, &expected.plugins).overlay_tab_plugins,
+                tabs
+            );
+            f.drain();
+            for _ in 0..2 {
+                assert_eq!(
+                    handle_disk_change(&f.session, echo.clone()).unwrap(),
+                    DiskConfigDelivery::Accepted
+                );
+                check();
+                f.silent();
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_removal() {
+        for name in ["bind", "unbind"] {
+            let key = format!("{name}:[]");
+            check_alias_save(
+                AliasCase {
+                    peer: &format!(r#"{name} location="file:/live.scm";"#),
+                    after_custom: &format!(r#"remove "plugins" "{key}""#),
+                    ..Default::default()
+                },
+                |active, expected, disk| {
+                    assert!(active.plugins.aliases.contains_key(name));
+                    assert!(!active.plugins.aliases.contains_key(&key));
+                    for view in [expected, disk] {
+                        assert!(!view.plugins.aliases.contains_key(name));
+                        assert!(!view.plugins.aliases.contains_key(&key));
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_implicit_parent_cancellation() {
+        use yinz_config::editor;
+        for name in ["bind", "unbind"] {
+            let key = format!("{name}:[]");
+            let create =
+                format!(r#"set "plugins" "{name}" "location" {{ location "file:/temp.scm"; }}"#);
+            check_alias_save(
+                AliasCase {
+                    edits: &format!("{create}\nremove \"plugins\" \"{key}\""),
+                    ..Default::default()
+                },
+                |active, expected, disk| {
+                    for view in [active, expected, disk] {
+                        assert!(!view.plugins.aliases.contains_key(name));
+                        assert!(!view.plugins.aliases.contains_key(&key));
+                    }
+                    let patch = editor::patches_from_kdl(
+                        &format!("configuration_edits {{ {create}; }}")
+                            .parse()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let mut nodes = editor::document(active).unwrap();
+                    editor::patch_document(&mut nodes, &patch[0]).unwrap();
+                    let parent =
+                        editor::find_node(&nodes, &["plugins".into(), key.clone()]).unwrap();
+                    assert_eq!(parent.name, name);
+                    assert!(parent.arguments.is_empty());
+                    assert_eq!(editor::node_key(parent), key);
+                    let created = editor::apply(active, &patch).unwrap();
+                    assert_eq!(
+                        created.plugins.aliases[name].location_for_serialization(),
+                        "file:///temp.scm"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_collision() {
+        use yinz_config::editor;
+        check_alias_save(
+            AliasCase {
+                collision: true,
+                peer: r#"bind location="file:/bare.scm" { cwd "/bare"; mode "bare"; }
+                    "bind:[]" location="file:/literal.scm" { cwd "/literal"; mode "literal"; }"#,
+                ..Default::default()
+            },
+            |active, expected, disk| {
+                let mut nodes = editor::document(active).unwrap();
+                let block = editor::find_node(&nodes, &["plugins".into()]).unwrap();
+                for name in ["bind", "bind:[]"] {
+                    assert!(!disk.plugins.aliases.contains_key(name));
+                    assert_eq!(
+                        editor::node_key(block.children.iter().find(|n| n.name == name).unwrap()),
+                        "bind:[]"
+                    );
+                }
+                let remove = yinz_types::configuration::Patch {
+                    path: vec!["plugins".into(), "bind:[]".into()],
+                    node: None,
+                    reset: false,
+                };
+                assert_eq!(
+                    editor::patch_document(&mut nodes, &remove).unwrap_err(),
+                    "Edit the ordered parent collection instead"
+                );
+                let mut preserved = active.plugins.clone();
+                preserved
+                    .aliases
+                    .insert("custom".into(), disk.plugins.aliases["custom"].clone());
+                assert_aliases(&expected.plugins, &preserved);
+            },
+        );
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_overlapping_literal() {
+        check_alias_save(
+            AliasCase {
+                disk: r#"bind location="file:/b.scm";"#,
+                peer: r#"bind location="file:/live.scm";"#,
+                edits: r#"set "plugins" "bind:[2]" { bind 2 location="file:/a.scm"; }
+                     set "plugins" "bind:[1]" { bind 1 location="file:/b.scm"; }"#,
+                ..Default::default()
+            },
+            |active, expected, disk| {
+                assert_ne!(active.plugins.aliases["bind"], disk.plugins.aliases["bind"]);
+                for view in [expected, disk] {
+                    assert_eq!(
+                        view.plugins.aliases["bind"].location_for_serialization(),
+                        "file:///b.scm"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_literal_and_later_winner() {
+        check_alias_save(
+            AliasCase {
+                peer: r#""bind:[]" location="file:/literal.scm"; "other:[]" location="file:/other.scm";"#,
+                edits: r#"remove "plugins" "bind:[]""#,
+                ..Default::default()
+            },
+            |active, expected, _| {
+                assert!(active.plugins.aliases.contains_key("bind:[]"));
+                assert!(!expected.plugins.aliases.contains_key("bind:[]"));
+                assert_eq!(
+                    active.plugins.aliases["other:[]"],
+                    expected.plugins.aliases["other:[]"]
+                );
+            },
+        );
+        check_alias_save(
+            AliasCase {
+                later: r#"plugins { bind location="file:/winner.scm"; }"#,
+                peer: r#"bind location="file:/live.scm";"#,
+                edits: r#"remove "plugins" "bind:[]""#,
+                ..Default::default()
+            },
+            |_, expected, _| assert!(!expected.plugins.aliases.contains_key("bind")),
+        );
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_resets() {
+        check_alias_save(
+            AliasCase {
+                disk: r#"bind location="file:/disk.scm" { cwd "/disk"; };"#,
+                peer: r#"bind location="file:/live.scm" { cwd "/live"; };"#,
+                edits: r#"set "plugins" "bind:[]" "cwd" { cwd "/temp"; }
+                          reset "plugins" "bind:[]" "cwd""#,
+                ..Default::default()
+            },
+            |_, expected, disk| {
+                assert_eq!(alias_cwd(expected, "bind"), Some(Path::new("/live")));
+                assert_eq!(alias_cwd(disk, "bind"), Some(Path::new("/disk")));
+            },
+        );
+        for edits in [
+            r#"set "plugins" "bind:[]" { bind location="file:/temp.scm"; }
+               reset "plugins" "bind:[]""#,
+            r#"remove "plugins"
+               reset "plugins""#,
+        ] {
+            check_alias_save(
+                AliasCase {
+                    disk: r#"bind location="file:/declared.scm";"#,
+                    peer: r#"bind location="file:/live.scm";"#,
+                    declarations: r#"plugins { bind location="file:/declared.scm"; }"#,
+                    edits,
+                    ..Default::default()
+                },
+                |active, expected, disk| {
+                    assert_ne!(
+                        active.plugins.aliases["bind"],
+                        expected.plugins.aliases["bind"]
+                    );
+                    assert_eq!(
+                        expected.plugins.aliases["bind"],
+                        disk.plugins.aliases["bind"]
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_block() {
+        // A whole-block replacement must keep the builtin background dependencies.
+        let defaults = Config::from_default_assets().unwrap();
+        let block = yinz_config::kdl::plugin_aliases::to_kdl(&defaults.plugins, false);
+        check_alias_save(
+            AliasCase {
+                disk: r#"unrelated location="file:/other.scm";"#,
+                peer: r#"bind location="file:/live.scm"; omitted location="file:/omit.scm";"#,
+                edits: &format!(
+                    r#"set "plugins" {{ plugins {{
+                {}
+                bind location="file:/temp.scm"
+                unrelated location="file:/other.scm"
+                helper location="file:/temp.scm"
+            }}; }}
+            remove "plugins" "bind:[]"
+            reset "plugins" "helper""#,
+                    block.children().unwrap()
+                ),
+                ..Default::default()
+            },
+            |active, expected, _| {
+                assert!(active.plugins.aliases.contains_key("omitted"));
+                assert!(!expected.plugins.aliases.contains_key("omitted"));
+                assert!(!expected.plugins.aliases.contains_key("bind"));
+            },
+        );
+    }
+
+    #[test]
+    fn plugin_runners_mixed_save_editor_key_cwd_dependencies() {
+        let aliases = |entries: &str| {
+            Config::from_kdl(&format!("plugins {{ {entries} }}"), None)
+                .unwrap()
+                .plugins
+        };
+        let resolved = aliases(r#"bind location="file:/disk.scm";"#);
+        let empty = PluginAliases::default();
+        let track = |base: &PluginAliases, disk: &PluginAliases, edits: &str, applied| {
+            let patches = editor::patches_from_kdl(
+                &format!("configuration_edits {{\n{edits}\n}}")
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut recovery = OverlayRecovery::default();
+            recovery.track_alias_edits(base, &patches, disk, applied);
+            recovery
+        };
+        let cwd = r#"remove "plugins" "bind:[]" "cwd""#;
+        let bind = HashSet::from(["bind".to_owned()]);
+        let missing = track(&empty, &resolved, cwd, false);
+        assert_eq!(missing.missing_aliases, bind);
+        assert_eq!(missing.edited_cwds, bind);
+        let literal = aliases(r#""bind:[]" location="file:/literal.scm";"#);
+        assert_eq!(
+            track(&literal, &resolved, cwd, true).edited_cwds,
+            HashSet::from(["bind:[]".to_owned()])
+        );
+        let create = r#"set "plugins" "bind" "location" { location "file:/live.scm"; }"#;
+        let edits = format!("{cwd}\n{create}");
+        assert_eq!(
+            track(&literal, &resolved, &edits, true).edited_cwds,
+            HashSet::from(["bind:[]".to_owned()])
+        );
+        let mut ambiguous = literal;
+        ambiguous.merge(resolved.clone());
+        let rejected = track(&empty, &ambiguous, cwd, false);
+        assert!(rejected.missing_aliases.is_empty() && rejected.edited_cwds.is_empty());
+
+        for cancel in [
+            r#"reset "plugins" "bind:[]" "cwd""#,
+            r#"reset "plugins" "bind:[]""#,
+            r#"reset "plugins""#,
+            r#"set "plugins" "bind:[]" { bind location="file:/new.scm"; }"#,
+            r#"set "plugins" { plugins { bind location="file:/new.scm"; }; }"#,
+        ] {
+            let edits = format!("{cwd}\n{cancel}");
+            let failed = track(&empty, &resolved, &edits, false);
+            assert!(
+                failed.missing_aliases.is_empty() && failed.edited_cwds.is_empty(),
+                "{cancel}"
+            );
+            assert!(
+                track(&resolved, &resolved, &edits, true)
+                    .edited_cwds
+                    .is_empty(),
+                "{cancel}"
+            );
+        }
+        // Updating an earlier node in place cannot change the literal winner.
+        let writes = r#"set "plugins" "bind:[2]" { bind 2 location="file:/a.scm"; }
+                        set "plugins" "bind:[1]" { bind 1 location="file:/b.scm"; }"#;
+        let edits = format!("{writes}\nremove \"plugins\" \"bind:[2]\" \"cwd\"");
+        assert!(track(&empty, &resolved, &edits, true)
+            .edited_cwds
+            .is_empty());
+        let edits = format!("{edits}\nremove \"plugins\" \"bind:[1]\"");
+        assert_eq!(track(&empty, &resolved, &edits, true).edited_cwds, bind);
     }
 
     #[test]

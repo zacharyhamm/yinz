@@ -5,7 +5,9 @@ use yinz_config::config::{
     ConfigWatchDirs, DiskConfigChange, DiskConfigDelivery, DiskConfigObservation,
     MainConfigRevision, ManagedConfigRevision, PluginRunner, PluginRunners, WriteFailureKind,
 };
+use yinz_config::editor;
 use yinz_config::screen_config::ApplicationThemeConfig;
+use yinz_types::configuration::{Node, Patch};
 use yinz_types::input::native_terminal::TerminalConfig;
 use yinz_types::input::plugins::PluginAliases;
 use yinz_types::keys::KeyWithModifier;
@@ -959,9 +961,12 @@ struct DiskSource {
     runner_only_baseline: PluginRunners,
 }
 
-enum RecoveryTarget {
+enum RecoveryTarget<'a> {
     Peer,
-    Threads { recover_children: bool },
+    Threads {
+        recover_children: bool,
+        resolved: &'a PluginAliases,
+    },
 }
 
 enum TabEdit {
@@ -1070,7 +1075,10 @@ impl DiskSource {
                 Some(shared) => (shared, None),
                 None => {
                     let mut shared = active.clone();
-                    let target = RecoveryTarget::Threads { recover_children };
+                    let target = RecoveryTarget::Threads {
+                        recover_children,
+                        resolved: &resolved.plugins,
+                    };
                     let recovery = self
                         .recover_saved_settings(fragment, &mut shared, target)
                         .to_log()
@@ -1235,10 +1243,8 @@ impl DiskSource {
         &self,
         fragment: &str,
         live: &mut Config,
-        target: RecoveryTarget,
+        target: RecoveryTarget<'_>,
     ) -> Result<OverlayRecovery> {
-        use yinz_config::editor;
-
         let mut document = fragment.parse().context("reading saved settings")?;
         let options = yinz_config::kdl::options::from_kdl(&document)
             .map_err(|e| anyhow!("{e}"))
@@ -1313,133 +1319,327 @@ impl DiskSource {
                 .context("applying saved option edits")?
                 .options;
         }
-        let RecoveryTarget::Threads { recover_children } = target else {
+        let RecoveryTarget::Threads {
+            recover_children,
+            resolved,
+        } = target
+        else {
             return Ok(OverlayRecovery {
                 tab_edit,
                 ..Default::default()
             });
         };
-        let mut missing_aliases = HashSet::new();
-        let mut tabs_replayed = false;
-        if let Some(applied) = self.replay(&document.to_string(), live) {
-            live.plugins = applied.plugins;
-            live.overlay_tab_plugins = applied.overlay_tab_plugins;
-            tabs_replayed = true;
-        } else {
-            // A nested edit can require an alias the departed client removed.
-            // Start resets from the declarations in this layer, then isolate
-            // edits by name so one invalid alias cannot discard its siblings.
+        let mut recovery = OverlayRecovery {
+            tab_edit,
+            ..Default::default()
+        };
+        let restricted = self.replay(&document.to_string(), live);
+        let edits: Vec<_> = patches
+            .iter()
+            .filter(|p| p.path.first().is_some_and(|root| root == "plugins"))
+            .collect();
+        // Even a successful restricted replay collapses nodes with different
+        // arguments to one literal name. Track nested edits before that happens.
+        if restricted.is_none() || edits.iter().any(|p| p.path.len() > 2) {
             document
                 .nodes_mut()
                 .retain(|node| node.name().value() == "plugins");
             if let Some(declared) = self.replay(&document.to_string(), live) {
-                live.plugins = declared.plugins;
-                missing_aliases = self.replay_alias_edits(&mut live.plugins, &patches);
-            }
-            // An unrelated alias edit can fail on the active group too. Replay
-            // its ordered child edits separately, deferring target validation
-            // until the disk winners and background aliases are in place.
-            if recover_children {
-                let children: Vec<_> = patches
-                    .iter()
-                    .filter(|patch| matches!(patch.path.as_slice(), [root, ..] if root == "overlay_tab_plugins"))
-                    .cloned()
-                    .collect();
-                let block = editor::patches_to_kdl(&children)
-                    .map_err(|e| anyhow!("{e}"))
-                    .context("preparing saved overlay tab edits")?;
-                if let Some(applied) = self.replay(&block.to_string(), live) {
-                    live.overlay_tab_plugins = applied.overlay_tab_plugins;
-                    tabs_replayed = true;
+                if restricted.is_some() {
+                    recovery.track_alias_edits(&declared.plugins, edits, resolved, true);
+                } else {
+                    // Every reset reads the same post-declaration base, even
+                    // when earlier groups have already changed the live map.
+                    live.plugins = declared.plugins.clone();
+                    for group in AliasGroup::collect(&declared.plugins, &edits) {
+                        let batch = group.batch(&edits);
+                        let base = group.base(&declared.plugins);
+                        let applied = self.replay_alias_edits(&mut live.plugins, &base, &batch);
+                        recovery.track_alias_edits(&base.plugins, &batch, resolved, applied);
+                    }
                 }
             }
         }
-        // A later reset or replacement can cancel a nested directory edit.
-        let mut edited_cwds = HashSet::new();
-        for patch in &patches {
-            match patch.path.as_slice() {
-                [root] if root == "plugins" => edited_cwds.clear(),
-                [root, name] if root == "plugins" => {
-                    edited_cwds.remove(name);
-                },
-                [root, name, field] if root == "plugins" && field == "cwd" => {
-                    if patch.reset {
-                        edited_cwds.remove(name);
-                    } else {
-                        edited_cwds.insert(name.clone());
-                    }
-                },
-                _ => {},
+        if let Some(applied) = restricted {
+            live.plugins = applied.plugins;
+            live.overlay_tab_plugins = applied.overlay_tab_plugins;
+            recovery.tabs_replayed = true;
+        } else if recover_children {
+            // An unrelated alias edit can fail on the active group too. Replay
+            // its ordered child edits separately, deferring target validation
+            // until the disk winners and background aliases are in place.
+            let children: Vec<_> = patches
+                .iter()
+                .filter(|patch| matches!(patch.path.as_slice(), [root, ..] if root == "overlay_tab_plugins"))
+                .cloned()
+                .collect();
+            let block = editor::patches_to_kdl(&children)
+                .map_err(|e| anyhow!("{e}"))
+                .context("preparing saved overlay tab edits")?;
+            if let Some(applied) = self.replay(&block.to_string(), live) {
+                live.overlay_tab_plugins = applied.overlay_tab_plugins;
+                recovery.tabs_replayed = true;
             }
         }
-        Ok(OverlayRecovery {
-            tab_edit,
-            tabs_replayed,
-            edited_cwds,
-            missing_aliases,
-        })
+        Ok(recovery)
     }
 
     fn replay_alias_edits(
         &self,
         plugins: &mut PluginAliases,
-        patches: &[yinz_types::configuration::Patch],
-    ) -> HashSet<String> {
-        let mut missing = HashSet::new();
-        let edits: Vec<_> = patches
-            .iter()
-            .filter(|patch| patch.path.first().is_some_and(|root| root == "plugins"))
-            .collect();
-        let mut names = std::collections::BTreeSet::new();
-        for edit in &edits {
-            if let Some(name) = edit.path.get(1) {
-                names.insert(name.clone());
+        base: &Config,
+        batch: &[Patch],
+    ) -> bool {
+        let block = editor::patches_to_kdl(batch)
+            .map_err(|e| anyhow!("{e}"))
+            .with_context(|| {
+                format!(
+                    "preparing saved alias edits for {:?}",
+                    base.plugins.aliases.keys()
+                )
+            })
+            .to_log();
+        if let Ok(block) = block
+            && let Some(applied) = self.replay(&block.to_string(), base)
+        {
+            for name in base.plugins.aliases.keys() {
+                plugins.aliases.remove(name);
+            }
+            plugins.merge(applied.plugins);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// Serialized aliases and parents synthesized by patch_document have no arguments.
+fn alias_node(name: &str) -> Node {
+    Node {
+        name: name.into(),
+        arguments: vec![],
+        properties: Default::default(),
+        children: vec![],
+    }
+}
+
+// Keep duplicate editor keys together for ambiguity checks, and distinct
+// keys writing the same literal together for last-node-wins parsing.
+#[derive(Default)]
+struct AliasGroup {
+    keys: HashSet<String>,
+    names: HashSet<String>,
+}
+
+impl AliasGroup {
+    fn collect(plugins: &PluginAliases, edits: &[&Patch]) -> Vec<Self> {
+        let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        let mut link = |key: String, name: &str| {
+            by_name.entry(name.into()).or_default().push(key.clone());
+            by_key.entry(key).or_default().push(name.into());
+        };
+        for name in plugins.aliases.keys() {
+            link(editor::node_key(&alias_node(name)), name);
+        }
+        let mut targets = Vec::new();
+        let mut whole_block = false;
+        for patch in edits {
+            if let Some(key) = patch.path.get(1) {
+                targets.push(key.clone());
+                if patch.path.len() > 2 {
+                    // An absent ancestor can be created even after a removal.
+                    // Link its possible key without inserting it into the base.
+                    link(key.clone(), key);
+                    link(editor::node_key(&alias_node(key)), key);
+                } else if let Some(node) = &patch.node {
+                    link(editor::node_key(node), &node.name);
+                }
             } else {
-                // Replacing the entire block can also delete existing aliases.
-                names.extend(plugins.aliases.keys().cloned());
-                if let Some(block) = &edit.node {
-                    names.extend(block.children.iter().map(|alias| alias.name.clone()));
+                whole_block = true;
+                if let Some(block) = &patch.node {
+                    for node in &block.children {
+                        link(editor::node_key(node), &node.name);
+                    }
                 }
             }
         }
-        for name in names {
-            let mut base = Config::default();
-            if let Some(alias) = plugins.aliases.get(&name) {
+        if whole_block {
+            // A replacement also deletes entries omitted from the new block.
+            targets.extend(by_key.keys().cloned());
+        }
+
+        let mut groups = Vec::new();
+        for target in &targets {
+            by_key.entry(target.clone()).or_default();
+        }
+        for target in targets {
+            if !by_key.contains_key(&target) {
+                continue;
+            }
+            let mut group = Self::default();
+            let mut pending = vec![target];
+            while let Some(key) = pending.pop() {
+                let Some(names) = by_key.remove(&key) else {
+                    continue;
+                };
+                for name in names {
+                    pending.extend(by_name.remove(&name).unwrap_or_default());
+                    group.names.insert(name);
+                }
+                group.keys.insert(key);
+            }
+            groups.push(group);
+        }
+        groups
+    }
+
+    fn base(&self, plugins: &PluginAliases) -> Config {
+        let mut base = Config::default();
+        for name in &self.names {
+            if let Some(alias) = plugins.aliases.get(name) {
                 base.plugins.aliases.insert(name.clone(), alias.clone());
             }
-            let mut batch = vec![];
-            for &edit in &edits {
-                if edit.path.get(1).is_some_and(|target| *target != name) {
-                    continue;
-                }
+        }
+        base
+    }
+
+    fn batch(&self, edits: &[&Patch]) -> Vec<Patch> {
+        edits
+            .iter()
+            .filter(|p| p.path.get(1).is_none_or(|key| self.keys.contains(key)))
+            .map(|&edit| {
                 let mut patch = edit.clone();
                 if patch.path.len() == 1
                     && let Some(block) = &mut patch.node
                 {
-                    block.children.retain(|alias| alias.name == name);
+                    block
+                        .children
+                        .retain(|node| self.names.contains(&node.name));
                 }
-                batch.push(patch);
+                patch
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct NestedAliasEdits<'a> {
+    synthesized: bool,
+    edits: Vec<&'a Patch>,
+}
+
+impl NestedAliasEdits<'_> {
+    fn missing_name(&self, original: &[Node], resolved: &PluginAliases) -> Option<String> {
+        let path = &self.edits.first()?.path;
+        // A rejected removal leaves the original base in place. A synthetic
+        // parent alone cannot tell us which literal was missing.
+        if !self.synthesized
+            || editor::find_node(original, &path[..2]).is_some()
+            || !needs_alias_base(&self.edits)
+        {
+            return None;
+        }
+        let target = &path[1];
+        let mut matches = resolved
+            .aliases
+            .keys()
+            .filter(|n| editor::node_key(&alias_node(n)) == *target);
+        match (matches.next(), matches.next()) {
+            (Some(name), None) => Some(name.clone()),
+            (None, None) if editor::node_key(&alias_node(target)) == *target => {
+                Some(target.clone())
+            },
+            _ => None,
+        }
+    }
+
+    fn edits_cwd(&self) -> bool {
+        self.edits
+            .iter()
+            .rev()
+            .find(|p| matches!(p.path.as_slice(), [_,_,field] if field == "cwd"))
+            .is_some_and(|p| !p.reset)
+    }
+}
+
+impl OverlayRecovery {
+    fn track_alias_edits<'a>(
+        &mut self,
+        base: &PluginAliases,
+        batch: impl IntoIterator<Item = &'a Patch>,
+        resolved: &PluginAliases,
+        applied: bool,
+    ) {
+        // Only alias names and arguments determine target identity. Let the
+        // editor handle position, implicit parents and ambiguous matches.
+        let mut root = alias_node("plugins");
+        root.children = base.aliases.keys().map(|n| alias_node(n)).collect();
+        let original = vec![root];
+        let mut nodes = original.clone();
+        let mut nested: HashMap<(String, String), NestedAliasEdits> = HashMap::new();
+        for patch in batch {
+            let mut edit = patch.clone();
+            if patch.reset {
+                edit.node = editor::find_node(&original, &patch.path).cloned();
             }
-            let block = yinz_config::editor::patches_to_kdl(&batch)
-                .map_err(|e| anyhow!("{e}"))
-                .with_context(|| format!("preparing saved edits for alias {name}"))
-                .to_log();
-            if let Ok(block) = block
-                && let Some(applied) = self.replay(&block.to_string(), &base)
-            {
-                plugins.aliases.remove(&name);
-                plugins.merge(applied.plugins);
-            } else if !plugins.aliases.contains_key(&name) && needs_alias_base(&batch) {
-                missing.insert(name);
+            match patch.path.as_slice() {
+                [_] => nested.clear(),
+                [_, key] => nested.retain(|(k, _), _| k != key),
+                [_, key, ..] => {
+                    if let Some(node) = editor::find_node(&nodes, &patch.path[..2]) {
+                        nested
+                            .entry((key.clone(), node.name.clone()))
+                            .or_default()
+                            .edits
+                            .push(patch);
+                    } else {
+                        // The new parent can share a key with a different literal.
+                        let actual = editor::node_key(&alias_node(key));
+                        nested.insert(
+                            (actual, key.clone()),
+                            NestedAliasEdits {
+                                synthesized: true,
+                                edits: vec![patch],
+                            },
+                        );
+                    }
+                },
+                _ => {},
+            }
+            if editor::patch_document(&mut nodes, &edit).is_err() {
+                return;
             }
         }
-        missing
+
+        // Parsing takes the last node for each name, even when an earlier
+        // node was edited in place more recently.
+        let mut seen = HashSet::new();
+        for node in nodes.iter().flat_map(|root| &root.children).rev() {
+            if !seen.insert(&node.name) {
+                continue;
+            }
+            let Some(request) = nested.get(&(editor::node_key(node), node.name.clone())) else {
+                continue;
+            };
+            let name = if applied {
+                node.name.clone()
+            } else if let Some(name) = request.missing_name(&original, resolved) {
+                self.missing_aliases.insert(name.clone());
+                name
+            } else {
+                continue;
+            };
+            if request.edits_cwd() {
+                self.edited_cwds.insert(name);
+            }
+        }
     }
 }
 
 // A nested reset can leave an empty, invalid alias on an absent base even
 // when it canceled the only edit. Check for edits that still need a base.
-fn needs_alias_base(batch: &[yinz_types::configuration::Patch]) -> bool {
+fn needs_alias_base(batch: &[&Patch]) -> bool {
     let mut resets = HashSet::new();
     for edit in batch.iter().rev() {
         if edit.reset {
