@@ -3,7 +3,8 @@ use super::*;
 use std::time::Instant;
 use yinz_config::config::{
     ConfigWatchDirs, DiskConfigChange, DiskConfigDelivery, DiskConfigObservation,
-    MainConfigRevision, ManagedConfigRevision, PluginRunner, PluginRunners, WriteFailureKind,
+    MainConfigRevision, ManagedConfigRevision, PluginRunner, PluginRunners,
+    ReconfigurationFragment, WriteFailureKind,
 };
 use yinz_config::editor;
 use yinz_config::screen_config::ApplicationThemeConfig;
@@ -226,12 +227,12 @@ impl SavedTerminalReconfigure {
     }
 }
 
-fn inspect_startup_axes(fragment: &str, write: bool) -> Result<bool> {
-    let (axes, axes_only) = Config::startup_axes_in_fragment(fragment)
+fn inspect_reconfiguration(fragment: &str, write: bool) -> Result<ReconfigurationFragment> {
+    let inspected = Config::inspect_reconfiguration(fragment)
         .map_err(|error| anyhow!(yinz_config::editor::validation_error(error)))?;
     let explicit: Vec<_> = ["initial_columns", "initial_rows"]
         .into_iter()
-        .zip(axes)
+        .zip(inspected.axes)
         .filter_map(|(name, value)| value.map(|_| name))
         .collect();
     anyhow::ensure!(
@@ -239,7 +240,7 @@ fn inspect_startup_axes(fragment: &str, write: bool) -> Result<bool> {
         "setting terminal {} requires a saved configuration: repeat action reconfigure with --write, or edit the host configuration/drop-in; the entire fragment was refused",
         explicit.join(", ")
     );
-    Ok(axes_only)
+    Ok(inspected)
 }
 
 /// The feature list as the shaper sees it: omission and an empty list both mean
@@ -2124,7 +2125,7 @@ pub(super) fn reconfigure_client(
     else {
         return Ok(false);
     };
-    if inspect_startup_axes(&config, write_config_to_disk)? {
+    if inspect_reconfiguration(&config, write_config_to_disk)?.axes_only {
         return save_startup_axes(&config, session_data).map(|()| true);
     }
     reconfigure_target(
@@ -2247,7 +2248,8 @@ pub(super) fn reconfigure_all_clients(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> bool {
     let result = (|| -> Result<bool> {
-        if inspect_startup_axes(&config, write_config_to_disk)? {
+        let inspected = inspect_reconfiguration(&config, write_config_to_disk)?;
+        if inspected.axes_only {
             return save_startup_axes(&config, session_data).map(|()| true);
         }
         let client_ids = session_state
@@ -2317,11 +2319,7 @@ pub(super) fn reconfigure_all_clients(
             })?
             .context("session is unavailable")??;
         }
-        if config.contains("load_plugins")
-            && !Config::runner_fragment(&config)
-                .map_err(|e| anyhow!("{e}"))?
-                .1
-        {
+        if inspected.has_load_plugins {
             let senders = with_session(session_data, |session| session.senders.clone())?
                 .context("session is unavailable")?;
             let (reply, receiver) = std::sync::mpsc::channel();

@@ -4130,6 +4130,124 @@ configuration_edits { remove "plugins" "yinz:strider"; }"#,
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PluginReport {
+        Silent,
+        Scheduled,
+        Rejected,
+    }
+
+    fn check_plugin_report(fragment: &str, report: PluginReport) {
+        let clients = [CLIENT, ClientId::new(2)];
+        for save in [false, true] {
+            let f = Fixture::new(&clients);
+            let initial = f
+                .seed(&format!(
+                    "{A}\nmouse_mode true\nload_plugins {{ \"yinz:link\"; }}"
+                ))
+                .resolved;
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            reconfigure_all_clients(
+                fragment.into(),
+                save,
+                Some(NotificationEnd::new(tx)),
+                &f.state,
+                &f.session,
+            );
+
+            // Dispatch enqueues List before returning. Retain every reply sender while
+            // checking completion so dropping a request cannot unblock the caller.
+            let messages = f.messages();
+            let queries: Vec<_> = messages
+                .iter()
+                .filter_map(|message| match message {
+                    PluginInstruction::PluginRequest { request, reply, .. }
+                        if request.operation == PluginOperation::List =>
+                    {
+                        Some(reply)
+                    },
+                    _ => None,
+                })
+                .collect();
+            let scheduled = report == PluginReport::Scheduled;
+            assert_eq!(
+                queries.len(),
+                usize::from(scheduled),
+                "{fragment}, save={save}"
+            );
+            let result = if scheduled {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                queries[0].send(Ok(scheduled_plugins())).unwrap();
+                global_async_runtime::get_tokio_runtime().block_on(async {
+                    tokio::time::timeout(RECONFIGURE_TEST_TIMEOUT, rx)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                })
+            } else {
+                rx.try_recv().unwrap()
+            };
+            assert!(result.confirmed);
+            assert_eq!(
+                result.stdout_message.as_deref(),
+                scheduled.then_some("Scheduled plugin state: plugin_0 Running, plugin_1 Loading")
+            );
+            let expected = if report == PluginReport::Rejected {
+                assert_eq!(result.exit_status, Some(1));
+                assert!(result.error_message.is_some());
+                assert!(!f.managed().exists());
+                initial.clone()
+            } else {
+                assert_eq!(result.error_message, None, "{fragment}, save={save}");
+                assert_eq!(result.exit_status, None);
+                Config::from_kdl(fragment, Some(initial.clone())).unwrap()
+            };
+            let check_settings = |actual: Config, expected: &Config| {
+                assert_eq!(actual.plugin_runners, expected.plugin_runners);
+                assert_eq!(actual.options.mouse_mode, expected.options.mouse_mode);
+                assert_eq!(actual.env, expected.env);
+                assert_eq!(actual.background_plugins, expected.background_plugins);
+            };
+            for client in clients {
+                check_settings(f.client_config(client), &expected);
+            }
+            check_settings(f.reload(), if save { &expected } else { &initial });
+        }
+    }
+
+    #[test]
+    fn incidental_load_plugins_mentions_complete_silently() {
+        let runner = r#"plugin_runners { demo "C" "load_plugins"; }"#;
+        check_plugin_report(runner, PluginReport::Silent);
+        check_plugin_report(&format!("{runner}\nmouse_mode false"), PluginReport::Silent);
+        check_plugin_report("// load_plugins {}\nmouse_mode false", PluginReport::Silent);
+        check_plugin_report(r#"env { load_plugins "value"; }"#, PluginReport::Silent);
+    }
+
+    #[test]
+    fn explicit_load_plugins_with_runners_defers_one_report_per_batch() {
+        for declaration in [
+            r#"load_plugins { "yinz:link"; }"#,
+            r#""load\u{5f}plugins" { "yinz:configuration"; }"#,
+            "load_plugins clear-defaults=true {}",
+        ] {
+            check_plugin_report(&format!("{B}\n{declaration}"), PluginReport::Scheduled);
+        }
+    }
+
+    #[test]
+    fn invalid_load_plugins_rejects_siblings_without_a_query() {
+        for invalid in ["load_plugins {", "load_plugins {}\nload_plugins {}"] {
+            check_plugin_report(
+                &format!("{B}\nmouse_mode false\n{invalid}"),
+                PluginReport::Rejected,
+            );
+        }
+    }
+
     fn save_background_plugins(
         f: &Fixture,
         writer: ClientId,

@@ -46,6 +46,14 @@ impl LayoutSelections {
     }
 }
 
+/// Explicit settings in a reconfiguration fragment, before merging with inherited values.
+#[derive(Debug, Default)]
+pub struct ReconfigurationFragment {
+    pub axes: [Option<u16>; 2],
+    pub axes_only: bool,
+    pub has_load_plugins: bool,
+}
+
 pub type PluginRunners = BTreeMap<String, PluginRunner>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1244,21 +1252,34 @@ impl Config {
     pub fn startup_axes_in_fragment(
         fragment: &str,
     ) -> Result<([Option<u16>; 2], bool), ConfigError> {
+        let inspected = Self::inspect_reconfiguration(fragment)?;
+        Ok((inspected.axes, inspected.axes_only))
+    }
+
+    /// Inspect the submitted nodes. Full validation still happens when applying the fragment.
+    pub fn inspect_reconfiguration(fragment: &str) -> Result<ReconfigurationFragment, ConfigError> {
         let doc: kdl::KdlDocument = fragment.parse()?;
+        let mut inspected = ReconfigurationFragment {
+            has_load_plugins: doc
+                .nodes()
+                .iter()
+                .any(|node| node.name().value() == "load_plugins"),
+            ..Default::default()
+        };
         let mut blocks = doc
             .nodes()
             .iter()
             .filter(|node| node.name().value() == "terminal");
         let Some(block) = blocks.next() else {
-            return Ok(([None, None], false));
+            return Ok(inspected);
         };
         if blocks.next().is_some() {
             // Keep the ordinary duplicate-block validation and diagnostic.
-            return Self::from_kdl(fragment, None).map(|_| ([None, None], false));
+            return Self::from_kdl(fragment, None).map(|_| inspected);
         }
         let terminal = crate::kdl::native_terminal::from_kdl(block)?;
-        let axes = [terminal.initial_columns, terminal.initial_rows];
-        let axes_only = axes != [None, None]
+        inspected.axes = [terminal.initial_columns, terminal.initial_rows];
+        inspected.axes_only = inspected.axes != [None, None]
             && doc.nodes().len() == 1
             && block.children().is_some_and(|children| {
                 children
@@ -1266,7 +1287,7 @@ impl Config {
                     .iter()
                     .all(|node| matches!(node.name().value(), "initial_columns" | "initial_rows"))
             });
-        Ok((axes, axes_only))
+        Ok(inspected)
     }
 
     /// Persist a KDL `fragment` into `<overlay_dir>/yinz-managed.kdl`, and answer the path.

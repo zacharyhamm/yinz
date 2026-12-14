@@ -1032,3 +1032,39 @@ fn load_plugins_clear_defaults_survives_serialization() {
         vec!["yinz:configuration", "yinz:link"]
     );
 }
+
+#[test]
+fn load_plugins_membership_uses_decoded_top_level_names() {
+    for (fragment, expected) in [
+        ("mouse_mode false", false),
+        ("// load_plugins {}", false),
+        (r#"env { load_plugins "value"; }"#, false),
+        (r#"plugin_runners { demo "C" "load_plugins"; }"#, false),
+        ("load_plugins_extra {}", false),
+        ("load_plugins {}", true),
+        (r#""load_plugins" {}"#, true),
+        (r#""load\u{5f}plugins" {}"#, true),
+    ] {
+        let inspected = Config::inspect_reconfiguration(fragment).unwrap();
+        assert_eq!(inspected.has_load_plugins, expected, "{fragment}");
+        assert_eq!(inspected.axes, [None, None]);
+        assert!(!inspected.axes_only);
+    }
+}
+
+#[test]
+fn load_plugins_membership_preserves_startup_axes() {
+    for (suffix, declared, axes_only) in [
+        ("", false, true),
+        ("mouse_mode false", false, false),
+        ("load_plugins clear-defaults=true {}", true, false),
+    ] {
+        let fragment = format!("terminal {{ initial_columns 100; }}\n{suffix}");
+        let inspected = Config::inspect_reconfiguration(&fragment).unwrap();
+        assert_eq!(inspected.has_load_plugins, declared);
+        assert_eq!(
+            Config::startup_axes_in_fragment(&fragment).unwrap(),
+            ([Some(100), None], axes_only)
+        );
+    }
+}
