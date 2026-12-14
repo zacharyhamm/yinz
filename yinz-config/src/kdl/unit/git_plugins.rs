@@ -213,16 +213,17 @@ fn manifest_location_aliases() {
         "../plugin.kdl",
         "plugin.kdl/",
         "Plugin.kdl",
+        "tools/Plugin.kdl",
         "other.kdl",
     ] {
-        assert!(
-            Config::from_kdl(
-                &format!(r#"plugins {{ panel repo="./tools" entrypoint="{name}"; }}"#),
-                None
-            )
-            .is_err(),
-            "{name}"
-        );
+        let error = Config::from_kdl(
+            &format!(r#"plugins {{ panel repo="./tools" entrypoint="{name}"; }}"#),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("relative Scheme file"), "{name}: {error}");
+        assert!(error.contains("tools/plugin.kdl"), "{name}: {error}");
     }
 }
 

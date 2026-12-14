@@ -4,6 +4,9 @@ use url::Url;
 use yinz_layout_types::git_plugin::{GitPlugin, GitRevision};
 use yinz_layout_types::plugins::{plugin_entry, PluginEntry, DEFAULT_GIT_ENTRY};
 
+pub(super) const INVALID_ENTRYPOINT: &str =
+    "entrypoint must be a relative Scheme file inside the repository";
+
 /// Check a Git plugin declaration: its repository, entrypoint and revision.
 pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
     if plugin.repo.is_empty() || plugin.repo.starts_with('-') || plugin.repo.contains('\0') {
@@ -32,7 +35,7 @@ pub fn validate_git_plugin(plugin: &GitPlugin) -> Result<(), &'static str> {
             PluginEntry::Steel | PluginEntry::Manifest
         )
     {
-        return Err("entrypoint must be a relative Scheme file inside the repository");
+        return Err(INVALID_ENTRYPOINT);
     }
     if let Some(revision) = &plugin.revision {
         if plugin.is_local() {

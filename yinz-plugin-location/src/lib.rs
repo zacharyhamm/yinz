@@ -285,7 +285,15 @@ pub fn resolve_repository_path(
         let path = expand_plugin_path(PathBuf::from(&plugin.repo));
         plugin.repo = base.join(path).to_string_lossy().into_owned();
     }
-    validate_git_plugin(plugin).map_err(|e| PluginsConfigError::InvalidRepository(e.into()))
+    validate_git_plugin(plugin).map_err(|error| {
+        let message = match error {
+            git_plugin::INVALID_ENTRYPOINT => format!(
+                "{error}. For a manifest, use a relative path ending in plugin.kdl, such as tools/plugin.kdl"
+            ),
+            other => other.to_owned(),
+        };
+        PluginsConfigError::InvalidRepository(message)
+    })
 }
 
 #[cfg(test)]

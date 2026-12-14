@@ -4280,10 +4280,11 @@ fn manifest_location_git_toast_shows_runner_failure() {
     test.connect(&[ClientId::new(1)]);
     // The configured names alone exceed all six visible rows at maximum width.
     let names: Vec<_> = (1..=20).map(|i| format!("runner_backend_{i:02}")).collect();
-    let definitions = names
+    let mut definitions = names
         .iter()
         .map(|name| format!("{name} \"never\";"))
         .collect::<String>();
+    definitions.push_str(r#""a\nReason: ready" "never"; "Team A (50%)" "never";"#);
     let runners =
         yinz_config::config::Config::from_kdl(&format!("plugin_runners {{ {definitions} }}"), None)
             .unwrap()
@@ -4293,6 +4294,8 @@ fn manifest_location_git_toast_shows_runner_failure() {
         std::env::vars_os,
     ));
     let path = dir.join("plugin.kdl").canonicalize().unwrap();
+    let long_name = "x".repeat(300);
+    let long_manifest = format!("runner \"{long_name}\"\nentrypoint \"launch\"\n");
     for (manifest, reason, expect_list) in [
         (
             "runner \"exec\"\ncommand \"./launch\"\n",
@@ -4304,6 +4307,7 @@ fn manifest_location_git_toast_shows_runner_failure() {
             "unknown plugin runner \"typo\"",
             true,
         ),
+        (long_manifest.as_str(), "unknown plugin runner \"xxx", true),
     ] {
         std::fs::write(dir.join("plugin.kdl"), manifest).unwrap();
         logs.lock().unwrap().clear();
@@ -4321,7 +4325,18 @@ fn manifest_location_git_toast_shows_runner_failure() {
         if expect_list {
             let configured = names.join(", ");
             assert!(!toast.contains(&names[0]), "{toast}");
-            for detail in [path.to_str().unwrap(), &configured] {
+            let mut details = vec![
+                path.to_str().unwrap(),
+                &configured,
+                r#"a\nReason: ready"#,
+                "Team A (50%)",
+            ];
+            if manifest == long_manifest {
+                assert!(!toast.contains(&long_name), "{toast}");
+                assert!(visible.contains('…'), "{visible}");
+                details.push(&long_name);
+            }
+            for detail in details {
                 assert!(error.contains(detail), "{error}");
                 assert!(
                     logs.lock().unwrap().iter().any(|line| {

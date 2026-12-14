@@ -12,11 +12,20 @@ use yinz_steel::runner_client::Payload;
 const MANIFEST_REASON: &str = "\nReason: ";
 
 /// Extract only the runner diagnostic, leaving the full source in logs and status.
-pub(crate) fn manifest_reason(error: &str) -> Option<&str> {
+pub(crate) fn manifest_reason(error: &str) -> Option<String> {
     let attributed = error.strip_prefix("[plugin-source:")?;
     let (_, reason) = attributed.rsplit_once(MANIFEST_REASON)?;
     // The configured runner list and any debug backtrace follow the reason line.
-    reason.lines().next()
+    let reason = reason.lines().next()?;
+    // Both runner diagnostics include one debug-quoted name. Even at two cells per
+    // character, keep it within two 46-cell rows so the log command still fits.
+    if let Some((prefix, rest)) = reason.split_once('"')
+        && let Some((name, suffix)) = rest.rsplit_once('"')
+        && let Some((end, _)) = name.char_indices().nth(40)
+    {
+        return Some(format!("{prefix}\"{}…\"{suffix}", &name[..end]));
+    }
+    Some(reason.to_owned())
 }
 
 #[derive(Debug)]
@@ -89,7 +98,18 @@ impl RunnerRegistry {
             let configured = if self.0.is_empty() {
                 "(none)".to_owned()
             } else {
-                self.0.keys().cloned().collect::<Vec<_>>().join(", ")
+                // A quoted KDL name can contain a newline followed by another Reason line.
+                self.0
+                    .keys()
+                    .map(|name| {
+                        if name.contains(char::is_control) {
+                            format!("{name:?}")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             format!("unknown plugin runner {name:?}\nconfigured runners: {configured}")
         } else {
