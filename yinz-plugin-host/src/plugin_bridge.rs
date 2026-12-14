@@ -124,7 +124,7 @@ pub struct PluginBridge {
     /// Whether each plugin has a pane; the only owner of `ScreenInstruction::AddPlugin`.
     pub(crate) panes: PluginPanes,
     independent_plugin_ids: HashSet<PluginId>,
-    configured_plugins: Vec<RunPlugin>,
+    configured_plugins: Vec<background_plugins::ConfiguredPlugin>,
     resolved_plugin_locations: HashMap<RunPluginLocation, RunPluginLocation>,
     latest_plugin_errors: HashMap<PluginId, String>,
     plugin_callers: HashMap<PluginId, yinz_types::internal_ids::TerminalId>,
@@ -141,6 +141,8 @@ pub struct PluginBridge {
     next_load_id: u64,
     // Last scheduled attempt: a delayed load result must not settle a replacement cache.
     load_ids: HashMap<PluginId, u64>,
+    // Preparation can select a different manifest without publishing a replacement.
+    manifest_attempts: HashMap<PluginId, Arc<std::sync::OnceLock<String>>>,
     // plugins that run as a single instance for the whole session rather than one per client
     shared_plugin_ids: HashSet<PluginId>,
     plugin_ids_waiting_for_permission_request: HashSet<PluginId>,
@@ -350,6 +352,7 @@ impl PluginBridge {
             next_plugin_id: 0,
             next_load_id: 0,
             load_ids: HashMap::new(),
+            manifest_attempts: HashMap::new(),
             shared_plugin_ids: HashSet::new(),
             cached_events_for_pending_plugins: HashMap::new(),
             plugin_ids_waiting_for_permission_request: HashSet::new(),

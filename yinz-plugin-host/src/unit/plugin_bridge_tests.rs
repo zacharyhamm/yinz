@@ -7382,7 +7382,14 @@ fn background_reconciliation_isolates_rejections_and_retries_corrected_alias() {
         .reconcile_background_plugins(declarations.clone(), client)
         .unwrap();
     test.finish_reload(PluginId::new(0));
-    assert_eq!(test.bridge.configured_plugins, vec![valid.clone()]);
+    assert_eq!(
+        test.bridge
+            .configured_plugins
+            .iter()
+            .map(|entry| &entry.run)
+            .collect::<Vec<_>>(),
+        vec![&valid]
+    );
     assert!(test
         .bridge
         .plugin_request(lifecycle_request(Op::Start, &rejected), client)

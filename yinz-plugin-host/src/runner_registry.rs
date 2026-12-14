@@ -45,6 +45,7 @@ impl RunnerRegistry {
     pub(crate) fn check_manifest(
         &self,
         config: &mut yinz_config::plugins::PluginConfig,
+        attempt: Option<&std::sync::OnceLock<String>>,
     ) -> Result<()> {
         use yinz_types::input::plugins::{plugin_entry, PluginEntry};
         if config.manifest.is_none() && plugin_entry(&config.path) == PluginEntry::Manifest {
@@ -64,6 +65,9 @@ impl RunnerRegistry {
         };
         let path = selection.identity();
         let marker = yinz_plugin_authoring::LogIdentity::manifest(&config.location, &path).marker();
+        if let Some(attempt) = attempt {
+            let _ = attempt.set(marker.clone());
+        }
         selection
             .read(config.repository_root.as_deref())
             .context(marker.clone())?;

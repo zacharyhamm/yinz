@@ -2221,17 +2221,22 @@ mod description {
         context
     }
 
+    pub(super) fn capture() -> &'static Mutex<Vec<String>> {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            log::set_logger(&LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        &LOG.0
+    }
+
     pub(super) fn run(
         exit: Exit,
         declaration: &str,
         pane: &str,
         names: &str,
     ) -> Option<anyhow::Error> {
-        static START: std::sync::Once = std::sync::Once::new();
-        START.call_once(|| {
-            log::set_logger(&LOG).unwrap();
-            log::set_max_level(log::LevelFilter::Info);
-        });
+        capture();
         let primary = ClientId::new(1);
         let peer = ClientId::new(2);
         let gate = match exit {
@@ -4446,6 +4451,133 @@ fn manifest_location_runner_retry_and_git() {
     std::fs::write(&path, "runner \"missing\"\n").unwrap();
     let (_, error) = load_manifest(&mut test, run, "plugin.kdl");
     assert!(!error.contains("unknown plugin runner") && !error.contains(REFUSAL));
+}
+
+#[test]
+fn manifest_location_background_replaces_steel_across_roots() {
+    let a = tempdir().unwrap();
+    let b = tempdir().unwrap();
+    std::fs::write(a.path().join("panel.scm"), "(void)").unwrap();
+    manifest_fixture(&b.path().join("panel.scm"));
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let declarations = |url| {
+        std::collections::BTreeSet::from([RunPluginOrAlias::RunPlugin(
+            yinz_runtime::plugin_location::run_plugin_from_url(url).unwrap(),
+        )])
+    };
+    test.bridge.user_plugin_dir = Some(a.path().into());
+    let old = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins(declarations("file:panel.scm"), client)
+        .unwrap();
+    test.finish_reload(old);
+    assert!(test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(old, None)
+        .is_some());
+
+    test.bridge.user_plugin_dir = Some(b.path().into());
+    let new = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins(declarations("file:panel.scm/plugin.kdl"), client)
+        .unwrap();
+    assert!(test.bridge.run_plugin_of_plugin_id(old).is_none());
+    let error = manifest_error(&mut test, new, REFUSAL);
+    assert!(
+        error.contains(b.path().canonicalize().unwrap().to_str().unwrap()),
+        "{error}"
+    );
+    let next = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins(declarations("file:panel.scm"), client)
+        .unwrap();
+    assert_eq!(test.bridge.next_plugin_id(), next);
+}
+
+#[test]
+fn manifest_location_failure_markers_follow_attempt_only() {
+    use std::os::unix::fs::symlink;
+    let logs = description::capture();
+    let tmp = tempdir().unwrap();
+    let a = tmp.path().join("first");
+    let b = tmp.path().join("second");
+    let link = tmp.path().join("current");
+    manifest_fixture(&a);
+    manifest_fixture(&b);
+    symlink(&a, &link).unwrap();
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1)]);
+    let run = RunPlugin {
+        location: RunPluginLocation::File(link.clone()),
+        ..Default::default()
+    };
+    let (id, _) = load_manifest(&mut test, run.clone(), REFUSAL);
+    let before = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .reload_metadata(id)
+        .unwrap();
+    std::fs::remove_file(&link).unwrap();
+    symlink(&b, &link).unwrap();
+    let selected = b.join("plugin.kdl").canonicalize().unwrap();
+    let assert_marker = |location, expected: &str, diagnostic: &str| {
+        let marker = yinz_plugin_authoring::LogIdentity::manifest(location, &selected).marker();
+        let lines = std::mem::take(&mut *logs.lock().unwrap());
+        assert!(
+            lines.iter().any(|line| line.contains(expected)),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), diagnostic.lines().count(), "{lines:?}");
+        for line in lines {
+            assert!(line.starts_with(&marker), "{line}");
+            assert_eq!(line.matches("[plugin-source:").count(), 1, "{line}");
+        }
+    };
+    logs.lock().unwrap().clear();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    let error = manifest_error(&mut test, id, REFUSAL);
+    assert_marker(&run.location, REFUSAL, &error);
+    let after = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .reload_metadata(id)
+        .unwrap();
+    assert_eq!(before.data_owner, after.data_owner);
+    assert_eq!(before.cache_dir, after.cache_dir);
+    assert_eq!(
+        before.config.local_manifest_key(),
+        after.config.local_manifest_key()
+    );
+
+    let location = RunPluginLocation::Git(yinz_types::input::git_plugin::GitPlugin {
+        repo: tmp.path().to_str().unwrap().into(),
+        entrypoint: "second/plugin.kdl".into(),
+        revision: None,
+    });
+    let (_, error) = load_manifest(
+        &mut test,
+        RunPlugin {
+            location: location.clone(),
+            ..Default::default()
+        },
+        REFUSAL,
+    );
+    assert_marker(&location, REFUSAL, &error);
+
+    std::fs::write(&selected, "runner \"missing\"\n").unwrap();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    let error = manifest_error(&mut test, id, "read manifest");
+    assert!(error.lines().count() > 1);
+    assert_marker(&run.location, "read manifest", &error);
 }
 
 #[test]

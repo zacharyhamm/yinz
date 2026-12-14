@@ -1728,6 +1728,17 @@ pub fn plugin_thread_main(
                     || plugin_aliases != new_aliases;
                 plugin_aliases = new_aliases;
                 *plugin_bridge.plugin_aliases.lock().unwrap() = plugin_aliases.clone();
+                plugin_bridge.site_plugin_dir = site_plugin_dir;
+                plugin_bridge
+                    .reconfigure(
+                        client_id,
+                        keybinds,
+                        default_mode,
+                        default_shell,
+                        layout_dir,
+                        user_plugin_dir,
+                    )
+                    .non_fatal();
                 if notification_binding_changed
                     && (hooks.get(HookPoint::Notification).is_some()
                         || new_hooks.get(HookPoint::Notification).is_some())
@@ -1745,17 +1756,6 @@ pub fn plugin_thread_main(
                 }
                 hooks = new_hooks;
                 context_menu = new_context_menu;
-                plugin_bridge.site_plugin_dir = site_plugin_dir;
-                plugin_bridge
-                    .reconfigure(
-                        client_id,
-                        keybinds,
-                        default_mode,
-                        default_shell,
-                        layout_dir,
-                        user_plugin_dir,
-                    )
-                    .non_fatal();
                 // reconfigure resends InitialKeybinds; the screen also sends ModeUpdate.
                 if was_written_to_disk {
                     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

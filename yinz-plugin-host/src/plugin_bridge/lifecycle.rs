@@ -39,6 +39,7 @@ pub struct LoadingContext {
     pub temporary_data_dir: Arc<OwnedDir>,
     pub plugin_own_cache_dir: PathBuf,
     pub plugin_config: PluginConfig,
+    manifest_attempt: Option<Arc<std::sync::OnceLock<String>>>,
     pub data_owner: Url,
     pub tab_index: Option<TabId>,
     pub path_to_default_shell: PathBuf,
@@ -238,7 +239,10 @@ impl LoadingContext {
                 .flatten(),
             )?;
         }
-        self.registry.check_manifest(&mut self.plugin_config)?;
+        self.registry.check_manifest(
+            &mut self.plugin_config,
+            self.pane_ticket.and(self.manifest_attempt.as_deref()),
+        )?;
         let Some(ticket) = self.pane_ticket else {
             return Ok(true);
         };
@@ -377,6 +381,7 @@ impl LoadingContext {
 
         Ok(LoadingContext {
             runner: plugin_bridge.runner.clone(),
+            manifest_attempt: plugin_bridge.manifest_attempts.get(&plugin_id).cloned(),
             registry: plugin_bridge.registry.clone(),
             #[cfg(test)]
             owned_steel: false,
@@ -554,6 +559,8 @@ impl PluginBridge {
         self.latest_plugin_errors.remove(&plugin_id);
         self.next_load_id += 1;
         self.load_ids.insert(plugin_id, self.next_load_id);
+        // Late repository work holds only the previous load's slot.
+        self.manifest_attempts.insert(plugin_id, Default::default());
         self.web.begin_load(plugin_id, self.next_load_id);
         self.next_load_id
     }
@@ -885,6 +892,7 @@ impl PluginBridge {
         }
         self.shared_plugin_ids.remove(&pid);
         self.load_ids.remove(&pid);
+        self.manifest_attempts.remove(&pid);
 
         // Remove from plugin_map on main thread. A plugin whose loader has not run yet has
         // nothing to remove; it is marked instead, under the same lock, so the loader gives up
@@ -1107,9 +1115,18 @@ impl PluginBridge {
             })
             .context("resolve notifications after policy failure")
             .non_fatal();
-        if let Some(identity) = self.plugin_map.lock().unwrap().log_identity(plugin_id) {
+        let attempted = load_id.and_then(|_| self.manifest_attempts.get(&plugin_id)?.get());
+        if let Some(identity) = attempted
+            .cloned()
+            .or_else(|| self.plugin_map.lock().unwrap().log_identity(plugin_id))
+        {
+            // The diagnostic sent to the client already includes its source on the first line.
             for line in error.lines() {
-                log::error!("{} {}", identity, line);
+                if line.starts_with(&identity) {
+                    log::error!("{line}");
+                } else {
+                    log::error!("{identity} {line}");
+                }
             }
         }
         self.web.failed(
@@ -1960,14 +1977,19 @@ pub(super) fn handle_plugin_loading_failure(
     error: impl std::fmt::Debug,
     client_id: Option<ClientId>,
 ) {
-    log::error!("{:?}", error);
+    let error = format!("{error:?}");
+    // Already attributed preparation errors are logged line by line by plugin_failed
+    // after it verifies the load ID. Do not emit a second, multiline record here.
+    if load_id.is_none() || !error.starts_with("[plugin-source:") {
+        log::error!("{error}");
+    }
     let _ = senders.send_to_plugin(PluginInstruction::PluginFailed {
         load_id,
         plugin_id,
         generation: None,
         instance_id: None,
         loading_client: client_id,
-        error: format!("{:?}", error),
+        error,
         failed_to_load: true,
     });
 }

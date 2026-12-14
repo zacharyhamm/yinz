@@ -2046,3 +2046,83 @@ fn migration_initializes_notification_policy_without_repeating_session_start() {
         "only the notification policy should load; startup must not replay after resume"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[serial(plugin_tests)]
+fn manifest_location_notification_uses_incoming_directory() {
+    let root = tempdir().unwrap();
+    let tools = root.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    std::fs::write(tools.join("launch"), "").unwrap();
+    std::fs::write(
+        tools.join("plugin.kdl"),
+        "runner \"exec\"\ncommand \"./launch\"\n",
+    )
+    .unwrap();
+    let (sender, screen, teardown) = owned_default(None, None);
+    let log = teardown.screen_log(screen);
+    sender.send(PluginInstruction::AddClient(CLIENT_1)).unwrap();
+    let config =
+        yinz_config::config::Config::from_kdl(r#"hooks { notification "file:tools"; }"#, None)
+            .unwrap();
+    sender
+        .send(PluginInstruction::Reconfigure {
+            plugin_aliases: config.plugins,
+            client_id: CLIENT_1,
+            keybinds: None,
+            default_mode: None,
+            default_shell: None,
+            layout_dir: None,
+            user_plugin_dir: Some(root.path().into()),
+            site_plugin_dir: None,
+            hooks: config.hooks,
+            context_menu: Default::default(),
+            was_written_to_disk: false,
+        })
+        .unwrap();
+    let id = observed!(
+        teardown,
+        log.wait("notification policy selection", |events| {
+            events.iter().find_map(|event| match event {
+                ScreenInstruction::NotificationPolicy(id, reason)
+                    if id.is_some() || reason.is_some() =>
+                {
+                    Some(*id)
+                },
+                _ => None,
+            })
+        })
+    )
+    .expect("policy should resolve in the incoming user directory");
+    observed!(teardown, log.wait("manifest policy failure", |events| {
+        events.iter().any(|event| matches!(event, ScreenInstruction::NotificationPolicyUnavailable { plugin_id, .. } if *plugin_id == id)).then_some(())
+    }));
+    let (reply, receive) = std::sync::mpsc::channel();
+    sender
+        .send(PluginInstruction::PluginRequest {
+            request: yinz_types::cli::PluginRequest {
+                operation: yinz_types::cli::PluginOperation::List,
+                target: None,
+                configuration: None,
+                fallback: None,
+                candidates: vec![],
+                caller: None,
+            },
+            client_id: CLIENT_1,
+            reply,
+        })
+        .unwrap();
+    let list = receive.recv_timeout(default_timeout()).unwrap().unwrap();
+    teardown.finish();
+    let policy = list.plugins.iter().find(|plugin| plugin.id == id).unwrap();
+    let error = policy.latest_error.as_deref().unwrap();
+    assert!(
+        error.contains("manifest plugins cannot be started yet"),
+        "{error}"
+    );
+    assert!(
+        error.contains(tools.canonicalize().unwrap().to_str().unwrap()),
+        "{error}"
+    );
+}

@@ -26,6 +26,22 @@ fn status_error(error: &str) -> String {
     format!("{}{ELISION}{}", &cause[..head], &cause[tail..])
 }
 
+/// The declaration is still needed for explicit start. Keep the selected identity
+/// even after a stop, so an unchanged configuration cannot revive the plugin.
+pub(super) struct ConfiguredPlugin {
+    id: PluginId,
+    pub(super) run: RunPlugin,
+    location: RunPluginLocation,
+}
+
+impl ConfiguredPlugin {
+    fn matches(&self, run: &RunPlugin, location: &RunPluginLocation) -> bool {
+        self.location == *location
+            && self.run.configuration.without_caller_context()
+                == run.configuration.without_caller_context()
+    }
+}
+
 impl PluginBridge {
     pub(crate) fn select_plugin(&self, run: &RunPlugin) -> Result<PluginConfig> {
         PluginConfig::select_in(
@@ -40,18 +56,23 @@ impl PluginBridge {
     }
 
     pub(super) fn normalize_plugin(&self, mut run: RunPlugin) -> RunPlugin {
+        run.location = self.normalized_location(&run, true);
+        run
+    }
+
+    fn normalized_location(&self, run: &RunPlugin, use_cache: bool) -> RunPluginLocation {
         use yinz_config::plugins::FileSelection;
         if let RunPluginLocation::File(path) = &run.location {
             let directories = [
                 self.user_plugin_dir.as_deref(),
                 self.site_plugin_dir.as_deref(),
             ];
-            let selection = PluginConfig::select_file(&run, directories.into_iter().flatten());
-            run.location = match selection {
+            let selection = PluginConfig::select_file(run, directories.into_iter().flatten());
+            return match selection {
                 Ok(FileSelection::Manifest(manifest)) => {
                     RunPluginLocation::File(manifest.identity())
                 },
-                _ if self.resolved_plugin_locations.contains_key(&run.location) => {
+                _ if use_cache && self.resolved_plugin_locations.contains_key(&run.location) => {
                     self.resolved_plugin_locations[&run.location].clone()
                 },
                 Ok(FileSelection::Steel(Some(selected))) if selected.is_file() => {
@@ -66,7 +87,7 @@ impl PluginBridge {
                 )),
             };
         }
-        run
+        run.location.clone()
     }
 
     pub(super) fn remember_plugin_location(&mut self, run: &RunPlugin) {
@@ -85,6 +106,13 @@ impl PluginBridge {
             && let (RunPluginLocation::File(_), Some(source)) =
                 (&metadata.config.location, &metadata.resolved_source_path)
         {
+            for configured in self
+                .configured_plugins
+                .iter_mut()
+                .filter(|entry| entry.id == id)
+            {
+                configured.location = RunPluginLocation::File(source.clone());
+            }
             // Refresh only this declaration, not every alias of its previous source.
             self.resolved_plugin_locations.insert(
                 RunPluginLocation::File(metadata.config.path.clone()),
@@ -258,8 +286,9 @@ impl PluginBridge {
                 declaration.populate_run_plugin_if_needed(&aliases);
                 match declaration.get_run_plugin() {
                     Some(run) => {
-                        self.remember_plugin_location(&run);
-                        Some(run)
+                        // Only the incoming set uses the new search roots.
+                        let location = self.normalized_location(&run, false);
+                        Some((run, location))
                     },
                     None => {
                         log::error!("Unknown background plugin alias: {declaration:?}");
@@ -268,38 +297,44 @@ impl PluginBridge {
                 }
             })
             .collect();
-        let removed: Vec<_> = self
-            .identities()
-            .into_iter()
-            .filter(|(id, run)| {
-                !self.independent_plugin_ids.contains(id)
-                    && self
-                        .configured_plugins
+        let removed: std::collections::BTreeSet<_> = self
+            .configured_plugins
+            .iter()
+            .filter(|old| {
+                !self.independent_plugin_ids.contains(&old.id)
+                    && self.load_ids.contains_key(&old.id)
+                    && !desired
                         .iter()
-                        .any(|old| self.same_identity(old, run))
-                    && !desired.iter().any(|new| self.same_identity(new, run))
+                        .any(|(run, location)| old.matches(run, location))
             })
-            .map(|(id, _)| id)
+            .map(|old| old.id)
             .collect();
         for id in removed {
             self.stop_plugin(id)?;
         }
-        let mut reconciled = vec![];
-        for run in desired {
-            if !self
+        let mut reconciled: Vec<ConfiguredPlugin> = vec![];
+        for (run, location) in desired {
+            let id = if let Some(old) = self
                 .configured_plugins
                 .iter()
-                .any(|old| self.same_identity(old, &run))
-                && let Err(error) = self.start_background_plugin(
+                .chain(&reconciled)
+                .find(|old| old.matches(&run, &location))
+            {
+                old.id
+            } else {
+                match self.start_background_plugin(
                     RunPluginOrAlias::RunPlugin(run.clone()),
                     client,
                     false,
-                )
-            {
-                log::error!("Failed to start background plugin {run:?}: {error:#}");
-                continue;
-            }
-            reconciled.push(run);
+                ) {
+                    Ok((id, _)) => id,
+                    Err(error) => {
+                        log::error!("Failed to start background plugin {run:?}: {error:#}");
+                        continue;
+                    },
+                }
+            };
+            reconciled.push(ConfiguredPlugin { id, run, location });
         }
         self.configured_plugins = reconciled;
         Ok(())
@@ -448,7 +483,11 @@ impl PluginBridge {
                 let mut candidates: Vec<_> = request
                     .candidates
                     .into_iter()
-                    .chain(self.configured_plugins.clone())
+                    .chain(
+                        self.configured_plugins
+                            .iter()
+                            .map(|entry| entry.run.clone()),
+                    )
                     .filter(|run| {
                         self.normalize_plugin(run.clone()).location
                             == self.normalize_plugin(fallback.clone()).location
