@@ -33,7 +33,7 @@ fn reader_fixture() -> Option<tempfile::TempDir> {
     // Binding must fail before even attempting the absent leaf.
     let path = t.path().join("plugin.kdl");
     for pin in [None, Some(t.path())] {
-        let message = refused(&path, pin, "initial binding failed").to_string();
+        let message = refused(&path, pin, "initial binding failed");
         assert!(
             message.contains(&format!("manifest parent held {gap}")),
             "{message}"
@@ -72,19 +72,23 @@ fn success(path: &Path, pin: Option<&Path>, text: &str) {
     assert_eq!(result.manifest, parse_manifest(path, text).unwrap());
 }
 
-fn refused(path: &Path, pin: Option<&Path>, rule: &str) -> ManifestFileError {
-    let err = read_manifest(path, pin).unwrap_err();
+fn diagnostic_body(path: &Path, pin: Option<&Path>, err: &ManifestFileError) -> String {
     assert_eq!(err.selected.as_os_str(), path.as_os_str());
     assert_eq!(
         err.pinned_root.as_deref().map(Path::as_os_str),
         pin.map(Path::as_os_str)
     );
-    let message = err.to_string();
-    assert!(
-        message.contains(&Excerpt::path(path).to_string()) && message.contains(rule),
-        "expected {rule} in {message}"
-    );
-    err
+    err.to_string()
+        .strip_prefix(&format!("{}: ", Excerpt::path(path)))
+        .unwrap_or_else(|| panic!("unexpected source label: {err}"))
+        .to_owned()
+}
+
+fn refused(path: &Path, pin: Option<&Path>, rule: &str) -> String {
+    let err = read_manifest(path, pin).unwrap_err();
+    let body = diagnostic_body(path, pin, &err);
+    assert!(body.contains(rule), "expected {rule} in {err}");
+    body
 }
 
 #[test]
@@ -169,7 +173,10 @@ fn byte_limit_and_original_parser_diagnostics() {
     for source in ["runner \"exec\" /-", "runner \"exec\"\ncommand 123"] {
         fs::write(&path, source).unwrap();
         let expected = parse_manifest(&path, source).unwrap_err();
-        let err = refused(&path, None, &expected.to_string());
+        let err = read_manifest(&path, None).unwrap_err();
+        assert_eq!(err.selected.as_os_str(), path.as_os_str());
+        assert!(err.pinned_root.is_none());
+        assert_eq!(err.to_string(), expected.to_string());
         assert_eq!(
             err.source()
                 .unwrap()
@@ -188,18 +195,17 @@ fn all_declarations_precede_completion() {
     let path = root.join("plugin.kdl");
     fs::write(&path, FILES).unwrap();
     let mut calls = 0;
-    for (field, file) in [("build", "make"), ("agent-provider", "provider")] {
+    for (declaration, file) in [
+        ("build ./make", "make"),
+        ("agent-provider provider", "provider"),
+    ] {
         let err = read_with(&path, None, || calls += 1).unwrap_err();
-        let message = err.to_string();
-        for part in [
-            path.to_str().unwrap(),
-            field,
-            file,
-            "existing regular file",
-            "OriginalError",
-        ] {
-            assert!(message.contains(part), "{message}");
-        }
+        let message = diagnostic_body(&path, None, &err);
+        assert!(
+            message.starts_with(&format!("{declaration}: expected an existing regular file"))
+                && message.contains("OriginalError"),
+            "{message}"
+        );
         assert_eq!(calls, 0);
         fs::write(root.join(file), "").unwrap();
     }
@@ -217,10 +223,10 @@ fn build_source(program: &str) -> String {
 
 fn check_refusal(path: &Path, pin: Option<&Path>, program: &str, rule: &str) {
     fs::write(path, build_source(program)).unwrap();
-    let err = refused(path, pin, rule).to_string();
+    let body = refused(path, pin, rule);
     assert!(
-        err.contains(program) && err.contains("command") && !err.contains("a b"),
-        "{err}"
+        body.starts_with(&format!("command {program}: ")) && !body.contains("a b"),
+        "{body}"
     );
 }
 
@@ -275,7 +281,7 @@ fn native_links() {
         path_tests::links::probe_qualification(&File::open(&tools).unwrap(), c"./ordinary")
     {
         fs::write(&path, build_source("./ordinary")).unwrap();
-        let message = refused(&path, pin, "Insufficient").to_string();
+        let message = refused(&path, pin, "Insufficient");
         for part in [
             "command ./ordinary",
             "QualificationOpen",
@@ -311,8 +317,8 @@ fn declaration_refusal_explains_target_before_native_metadata() {
         ("../shared", "outside the containment root", "Outside"),
     ] {
         fs::write(&path, build_source(program)).unwrap();
-        let message = refused(&path, None, outcome).to_string();
-        let prefix = format!("{}: command {program}: {reason}", Excerpt::path(&path));
+        let message = refused(&path, None, outcome);
+        let prefix = format!("command {program}: {reason}");
         let details = message
             .strip_prefix(&prefix)
             .unwrap_or_else(|| panic!("{message}"));
@@ -325,7 +331,7 @@ fn native_declaration_error_includes_platform_reason() {
     let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");
     fs::write(&path, "runner \"exec\"\ncommand \"./plugin.kdl/app\"").unwrap();
-    let message = refused(&path, None, "existing regular file").to_string();
+    let message = refused(&path, None, "existing regular file");
     let reason = std::io::Error::from_raw_os_error(libc::ENOTDIR);
     for part in [
         "command ./plugin.kdl/app",
@@ -449,8 +455,14 @@ fn completion_distinguishes_identity_spelling_and_containment() {
             },
         })
         .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains(path.to_str().unwrap()) && message.contains("completion"));
+        let body = diagnostic_body(&path, Some(&root), &error);
+        let message = body
+            .strip_prefix(&format!("pinned root {}: ", Excerpt::path(&root)))
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(
+            message.starts_with("completion binding failed:"),
+            "{message}"
+        );
         let (first, last) = error.passes();
         let new_pin = Witness::new(&root);
         let new_parent = Witness::new(&tools);
