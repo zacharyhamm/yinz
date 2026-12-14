@@ -175,10 +175,14 @@ impl fmt::Display for ManifestTextError {
     }
 }
 
-impl std::error::Error for ManifestTextError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl std::error::Error for ManifestTextError {}
+
+impl ManifestTextError {
+    /// Borrow the diagnostic included in Display. It is omitted from the source
+    /// chain so formatting with context reports it once.
+    pub fn diagnostic(&self) -> &ManifestError {
         match self {
-            Self::Syntax { diagnostic, .. } | Self::Validation(diagnostic) => Some(diagnostic),
+            Self::Syntax { diagnostic, .. } | Self::Validation(diagnostic) => diagnostic,
         }
     }
 }
@@ -221,16 +225,26 @@ impl<'a> Excerpt<'a> {
 }
 
 fn printable_chars(text: &str) -> impl Iterator<Item = (char, bool)> + Clone + '_ {
-    text.chars().scan(false, |after_printable, ch| {
+    let mut chars = text.chars().peekable();
+    let mut previous = None;
+    let mut after_printable = false;
+    std::iter::from_fn(move || {
+        let ch = chars.next()?;
+        // VS16 is visible as part of an emoji keycap only in this exact position.
+        let keycap_selector = ch == '\u{fe0f}'
+            && matches!(previous, Some('0'..='9' | '#' | '*'))
+            && chars.peek() == Some(&'\u{20e3}');
         // Rust's debug escaping treats a combining mark in isolation. Allow visible
         // marks after a printable character while still escaping invisible controls.
         let printable = matches!(ch, '\'' | '"' | '\\')
             || ch.escape_debug().len() == 1
-            || (*after_printable
+            || keycap_selector
+            || (after_printable
                 && GeneralCategoryGroup::Mark
                     .contains(CodePointMapData::<GeneralCategory>::new().get(ch))
                 && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch));
-        *after_printable = printable;
+        previous = Some(ch);
+        after_printable = printable;
         Some((ch, printable))
     })
 }
@@ -314,7 +328,8 @@ fn expected_form(field: &str) -> &'static str {
 ///
 /// The input may contain up to 65,536 bytes, 16 simultaneously pending slashdash
 /// targets and 16 simultaneously open block comments. Child blocks and type annotations
-/// are forbidden, including in disabled syntax. The caller supplies the source path
+/// are forbidden, including in disabled syntax. These syntax errors point to the
+/// opening delimiter before runner pairing. The caller supplies the source path
 /// for diagnostics. The returned manifest owns its declarations and applies the independent
 /// [decoded declaration limit](MAX_MANIFEST_DECLARATION_BYTES).
 pub fn parse_manifest(
@@ -329,6 +344,8 @@ pub fn parse_manifest(
 ///
 /// The caller retains ownership and disposal of the AST on success and failure. The manifest and
 /// diagnostic can both outlive the document. Child blocks are rejected without traversing them.
+/// Launch annotations and child blocks use the declaration span when available
+/// and the first runner's launch form if that runner is valid.
 /// Paths and argv are retained as declarations for later filesystem validation and launch.
 /// Each selected path or program is checked against [MAX_MANIFEST_DECLARATION_BYTES] before
 /// inspecting or copying its decoded spelling.
@@ -357,10 +374,22 @@ pub fn validate_manifest(
             expected: expected_form(field),
         };
         let checked = || declaration().check(duplicate);
+        // Only a shape failure needs a possible forward lookup. Never replace
+        // the earlier error with a later runner error or skip an invalid runner.
+        let checked_launch = || {
+            checked().map_err(|mut error| {
+                if !duplicate
+                    && let Some(name) = runner.or_else(|| first_runner(source_path, document))
+                {
+                    error.expected = if name == "exec" { EXEC } else { CONFIGURED };
+                }
+                error
+            })
+        };
         match field {
             "runner" => runner = Some(checked()?.runner()?),
-            "command" => command = Some(checked()?),
-            "entrypoint" => entrypoint = Some(checked()?),
+            "command" => command = Some(checked_launch()?),
+            "entrypoint" => entrypoint = Some(checked_launch()?),
             "pane" => pane = checked()?.pane()?,
             "workers" => workers = checked()?.workers()?,
             "permissions" => permissions = checked()?.permissions()?,
@@ -403,6 +432,15 @@ pub fn validate_manifest(
         name,
         version,
     })
+}
+
+fn first_runner<'a>(source_path: &'a Path, document: &'a KdlDocument) -> Option<&'a str> {
+    let declaration = Declaration {
+        source_path,
+        node: document.get("runner")?,
+        expected: RUNNER,
+    };
+    declaration.check(false).ok()?.runner().ok()
 }
 
 fn missing(source_path: &Path, field: &str, expected: &'static str) -> ManifestError {

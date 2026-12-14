@@ -1560,6 +1560,15 @@ the supplied source path, decoded field, expected form and an AST byte span
 when available. The caller retains the AST. Workspace checks cover the
 validator crate's declared dependencies and its resolved engine-free graph.
 
+For a constructed document, a node annotation or child block on a launch
+declaration highlights the whole node when its span is available. The error
+names the offending field. If the first `runner` declaration is valid, its
+value determines the expected launch form even when it comes later.
+For example, an annotated `entrypoint` paired with `runner "exec"`
+shows the expected `command` form. A missing or invalid first runner leaves
+the field's own form in place. Duplicate declarations take precedence over
+shape errors on the duplicate.
+
 #457 provides private KDL 4.5.0 identifier and value parsers. Both take the
 original UTF-8 source and an absolute byte cursor. They return decoded scalars
 with half-open original byte ranges or diagnostics at original byte positions.
@@ -1573,11 +1582,22 @@ path, the decoded declaration name when available, the expected form, a byte
 range and a one-based line and Unicode scalar column. `ManifestTextError::Validation`
 carries the borrowed validator's diagnostic for the assembled live declarations.
 
+After adding Yinz error context, use `{:#}` or `{:?}` to see the context and
+the complete diagnostic together. Downcast to `ManifestTextError` and call
+`diagnostic()` for the structured fields. For a selected file, downcast to
+`ManifestFileError` and call `text_error()` to borrow the parse or validation
+error, if present. The source chain skips these already displayed diagnostics
+and private reader wrappers. File failures expose their underlying native
+cause directly when available. Context can therefore include the bare OS or
+UTF-8 detail again, with the selected path and operation shown just once.
+
 The parser checks the inclusive 65,536-byte limit before framing. It allows up
 to 16 pending slashdash targets across document and entry framing and up to
 16 open block comments independently. It rejects child blocks and node and
-value type annotations even in disabled syntax. A bare line comment ends a
-node. A backslash continuation can carry a pending target onto the next line.
+value type annotations even in disabled syntax. These syntax errors point
+at the opening `{` or `(` and use the field's own form before runner pairing.
+A bare line comment ends a node. A backslash continuation can carry a
+pending target onto the next line.
 
 For every live or disabled entry, first probe the identifier. An identifier
 error takes precedence over looking for equals. On a match with immediate `=`,
@@ -1589,6 +1609,10 @@ including surplus raw closing hashes, separators, comments, newlines and
 continuations. A completed disabled entry supplies separation for one
 following entry. Assemble the live AST with original source spans and pass it
 to #403's validator.
+
+For a quoted `command` argument, an identifier error can indicate a missing
+closing double quote or an unsupported escape. Close `"okay` as `"okay"`.
+To pass a literal backslash in `bad\q`, write `"bad\\q"` or use `r"bad\q"`.
 
 The #457 plan v9 assignment packet (`4a60bbff-34cc-4eed-9984-cadded9765f4`)
 retains the whole-manifest fixtures for #496 in the `manifest-tests` step at
@@ -1785,7 +1809,11 @@ expected form. Each rendered diagnostic or view stays within 5 KiB, including
 alternate Debug. Parser Display keeps its unquoted prefix for short printable
 source and field values and reports the original byte offset. Debug quotes
 short text and preserves printable Unicode, including visible marks after a
-printable character. Controls, invalid bytes and clipped excerpts are escaped.
+printable character. Keycaps on digits, `#` and `*` stay readable with or
+without the emoji presentation selector. A standalone selector is escaped.
+Controls, invalid bytes and clipped excerpts are escaped. A decoded newline
+in an unknown field appears as `\n` on one line. The structured field retains
+the newline and the span covers the original node spelling.
 Successful views omit argv and the component chronology from formatting, and
 the original declarations and observations remain available through the API.
 

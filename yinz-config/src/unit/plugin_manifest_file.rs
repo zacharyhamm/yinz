@@ -177,14 +177,8 @@ fn byte_limit_and_original_parser_diagnostics() {
         assert_eq!(err.selected.as_os_str(), path.as_os_str());
         assert!(err.pinned_root.is_none());
         assert_eq!(err.to_string(), expected.to_string());
-        assert_eq!(
-            err.source()
-                .unwrap()
-                .source()
-                .unwrap()
-                .downcast_ref::<ManifestTextError>(),
-            Some(&expected)
-        );
+        assert!(err.source().is_none());
+        assert_eq!(err.text_error(), Some(&expected));
     }
 }
 
@@ -673,4 +667,102 @@ fn restricted_relative_selection() {
         String::from_utf8_lossy(&output.stderr)
     );
     t.close().unwrap();
+}
+
+fn contextual_read_error(path: &Path, pin: Option<&Path>) -> anyhow::Error {
+    use yinz_runtime::errors::prelude::Context;
+    let error = read_manifest(path, pin)
+        .context("loading test plugin")
+        .unwrap_err();
+    let file = error.downcast_ref::<ManifestFileError>().unwrap();
+    assert_eq!(file.selected.as_os_str(), path.as_os_str());
+    assert_eq!(
+        file.pinned_root.as_deref().map(Path::as_os_str),
+        pin.map(Path::as_os_str)
+    );
+    error
+}
+
+#[test]
+fn byte_limit_and_original_parser_diagnostics_with_context() {
+    let Some(t) = reader_fixture() else { return };
+    let root = t.path().join("./");
+    let path = root.join("plugin.kdl");
+    for input in text_tests::CONTEXT_CASES {
+        fs::write(&path, input).unwrap();
+        let expected = parse_manifest(&path, input).unwrap_err();
+        for pin in [None, Some(root.as_path())] {
+            let error = contextual_read_error(&path, pin);
+            let file = error.downcast_ref::<ManifestFileError>().unwrap();
+            assert_eq!(file.to_string(), expected.to_string());
+            assert!(file.source().is_none());
+            assert_eq!(file.text_error(), Some(&expected));
+            assert_eq!(
+                file.text_error()
+                    .unwrap()
+                    .diagnostic()
+                    .source_path
+                    .as_os_str(),
+                path.as_os_str()
+            );
+            text_tests::assert_context(
+                &error,
+                &file.to_string(),
+                &path,
+                &expected.diagnostic().detail,
+            );
+        }
+    }
+}
+
+#[test]
+fn byte_limit_and_original_parser_diagnostics_native_causes() {
+    let Some(t) = reader_fixture() else { return };
+    let root = t.path().join("./");
+    fs::write(root.join("invalid"), [0xff]).unwrap();
+    fs::write(root.join("large"), vec![0; 65537]).unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    for (name, operation) in [
+        ("missing", "cannot open manifest without following symlinks"),
+        ("invalid", "manifest must be UTF-8"),
+        ("large", "manifest exceeds 65536 bytes"),
+        ("dir", "manifest must be a regular file"),
+    ] {
+        let path = root.join(name);
+        for pin in [None, Some(root.as_path())] {
+            let error = contextual_read_error(&path, pin);
+            let file = error.downcast_ref::<ManifestFileError>().unwrap();
+            assert!(file.text_error().is_none());
+            let direct = file.to_string();
+            assert!(
+                direct.starts_with(&format!("{}: {operation}", path.display())),
+                "{direct}"
+            );
+            text_tests::assert_context(&error, &direct, &path, operation);
+            match name {
+                "missing" => {
+                    let io = file
+                        .source()
+                        .unwrap()
+                        .downcast_ref::<std::io::Error>()
+                        .unwrap();
+                    assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+                    assert_eq!(io.raw_os_error(), Some(libc::ENOENT));
+                    assert!(direct.contains(&io.to_string()));
+                    assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+                },
+                "invalid" => {
+                    let utf = file
+                        .source()
+                        .unwrap()
+                        .downcast_ref::<std::str::Utf8Error>()
+                        .unwrap();
+                    assert_eq!(utf.valid_up_to(), 0);
+                    assert!(direct.contains(&utf.to_string()));
+                    assert!(error.chain().any(|cause| cause.is::<std::str::Utf8Error>()));
+                },
+                _ => assert!(file.source().is_none()),
+            }
+        }
+    }
 }

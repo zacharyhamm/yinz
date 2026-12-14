@@ -2,7 +2,8 @@
 use super::{
     paths::binding::{self, Binding, Mode, Pass, Refusal, Relation, Role},
     reader, validate_manifest_path, Excerpt, ManifestPathDeclaration as Declaration,
-    ManifestPathField as Field, ManifestValidationOutcome as Outcome, PluginManifest,
+    ManifestPathField as Field, ManifestTextError, ManifestValidationOutcome as Outcome,
+    PluginManifest,
 };
 use std::{
     ffi::OsStr,
@@ -39,10 +40,27 @@ enum Cause {
     Declaration(String),
 }
 
+impl ManifestFileError {
+    /// Borrow a parse or validation failure. Its diagnostic is already in Display,
+    /// so only underlying native file errors appear in the source chain.
+    pub fn text_error(&self) -> Option<&ManifestTextError> {
+        match &self.cause {
+            Cause::Read(error) => match error.as_ref() {
+                reader::ManifestReadError::Parse(text) => Some(text),
+                reader::ManifestReadError::File { .. } => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl std::error::Error for ManifestFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.cause {
-            Cause::Read(error) => Some(error.as_ref()),
+            Cause::Read(error) => match error.as_ref() {
+                reader::ManifestReadError::File { source, .. } => source.source(),
+                reader::ManifestReadError::Parse(_) => None,
+            },
             _ => None,
         }
     }

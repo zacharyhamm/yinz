@@ -222,11 +222,8 @@ fn all_diagnostic_text_fields_are_clipped_before_escaping() {
         assert!(rendered.contains(r#"\x01E" [truncated]"#));
         assert!(!rendered.contains("EZ"));
     }
-    let nested = validation
-        .source()
-        .unwrap()
-        .downcast_ref::<ManifestError>()
-        .unwrap();
+    assert!(validation.source().is_none());
+    let nested = validation.diagnostic();
     assert_eq!(nested.expected, EXPECTED);
     assert_eq!(diagnostic.expected.as_bytes(), EXPECTED_BYTES);
 
@@ -261,11 +258,8 @@ fn all_diagnostic_text_fields_are_clipped_before_escaping() {
         }
     }
     for wrapper in [&validation, &syntax] {
-        let nested = wrapper
-            .source()
-            .unwrap()
-            .downcast_ref::<ManifestError>()
-            .unwrap();
+        assert!(wrapper.source().is_none());
+        let nested = wrapper.diagnostic();
         assert_eq!(
             nested.source_path.as_os_str().as_encoded_bytes(),
             source.as_bytes()
@@ -845,4 +839,106 @@ fn validates_the_documented_exec_with_build_example() {
             ],
         }),
     );
+}
+
+#[test]
+fn launch_shape_uses_only_the_first_runner_and_keeps_the_whole_node() {
+    for (field, annotation, runners, expected) in [
+        ("entrypoint", true, "", CONFIGURED),
+        (
+            "entrypoint",
+            true,
+            "runner \"steel\"\nrunner \"exec\"",
+            CONFIGURED,
+        ),
+        (
+            "command",
+            false,
+            "runner \"python\" {}\nrunner \"python\"",
+            EXEC,
+        ),
+    ] {
+        assert_launch_shape(field, annotation, runners, true, expected);
+    }
+    for (field, runner, expected) in [
+        ("entrypoint", "exec", EXEC),
+        ("command", "python", CONFIGURED),
+        ("command", "exec", EXEC),
+        ("entrypoint", "python", CONFIGURED),
+    ] {
+        for annotation in [true, false] {
+            for first in [true, false] {
+                assert_launch_shape(
+                    field,
+                    annotation,
+                    &format!("runner \"{runner}\""),
+                    first,
+                    expected,
+                );
+            }
+        }
+    }
+}
+
+fn assert_launch_shape(field: &str, annotation: bool, runners: &str, first: bool, expected: &str) {
+    let mut document = parsed(runners);
+    let mut node = declaration_node(field, "x".into());
+    node.name_mut().set_span(26..29);
+    let detail = if annotation {
+        node.set_ty("tag");
+        "node type annotations are forbidden"
+    } else {
+        node.set_children(KdlDocument::new());
+        "child blocks are forbidden"
+    };
+    let index = if first { 0 } else { document.nodes().len() };
+    document.nodes_mut().insert(index, node);
+    let error = validate_manifest(Path::new(SOURCE), &document).unwrap_err();
+    drop(document);
+    assert_diagnostic(
+        &error,
+        field,
+        expected,
+        Some(ManifestSpan {
+            byte_offset: 25,
+            byte_len: 20,
+        }),
+    );
+    assert_eq!(error.detail, detail);
+}
+
+#[test]
+fn duplicate_launch_precedes_shape_and_shallow_rejection_keeps_children() {
+    let mut document = parsed("runner \"exec\"\nentrypoint \"a\"\nentrypoint \"b\" {}");
+    let mut children = KdlDocument::new();
+    for _ in 0..64 {
+        let mut node = KdlNode::new("runner");
+        node.set_children(children);
+        children = KdlDocument::new();
+        children.nodes_mut().push(node);
+    }
+    document.nodes_mut()[2].set_children(children);
+    let error = validate_manifest(Path::new(SOURCE), &document).unwrap_err();
+    assert_eq!(error.detail, "duplicate declaration");
+    assert_eq!(error.expected, CONFIGURED);
+    document.nodes_mut().remove(1);
+    let error = validate_manifest(Path::new(SOURCE), &document).unwrap_err();
+    assert_eq!(error.detail, "child blocks are forbidden");
+    assert_eq!(error.expected, EXEC);
+    assert_eq!(document.nodes()[1].children().unwrap().nodes().len(), 1);
+}
+
+#[test]
+fn incomplete_keycaps_and_unrelated_selectors_stay_escaped() {
+    for text in [
+        "\u{fe0f}",
+        "1\u{fe0f}",
+        "x\u{fe0f}\u{20e3}",
+        "#\u{fe0f}\n\u{20e3}",
+    ] {
+        for rendered in renderings(&Excerpt(text.as_bytes())) {
+            assert!(rendered.contains(r"\xef\xb8\x8f"));
+            assert!(!rendered.contains(['\u{fe0f}', '\n']));
+        }
+    }
 }

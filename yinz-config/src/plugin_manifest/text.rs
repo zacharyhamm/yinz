@@ -170,7 +170,7 @@ impl Framer<'_> {
     ) -> Result<Option<KdlEntry>, ManifestTextError> {
         let start = self.cursor;
         let key = match leaf::identifier(self.source, start)
-            .map_err(|error| self.leaf_error(field, error, "invalid identifier"))?
+            .map_err(|error| self.entry_identifier_error(field, error))?
         {
             IdentifierProbe::Match(key) if self.source[key.span.end..].starts_with('=') => {
                 self.cursor = key.span.end + 1;
@@ -300,6 +300,38 @@ impl Framer<'_> {
 
     fn point(&self, field: Option<&str>, detail: &str) -> ManifestTextError {
         self.error(field, self.cursor..self.cursor, detail)
+    }
+
+    // A quoted argument is probed as a possible property key first. Keep that
+    // committed failure and the original byte position from KDL.
+    fn entry_identifier_error(&self, field: Option<&str>, error: LeafError) -> ManifestTextError {
+        if field == Some("command")
+            && self.tail().starts_with('"')
+            && let LeafErrorKind::Kdl { label, .. } = error.kind
+        {
+            let point = error.span.start;
+            // KDL labels the missing delimiter even after an escaped backslash.
+            // An unsupported escape points just past the introducing backslash.
+            if label == Some("string") && point == self.source.len() {
+                return self.error(
+                    field,
+                    error.span,
+                    "invalid identifier: missing closing double quote for string",
+                );
+            }
+            if label.is_none()
+                && point > self.cursor
+                && point < self.source.len()
+                && self.source.as_bytes()[point - 1] == b'\\'
+            {
+                return self.error(
+                    field,
+                    error.span,
+                    "invalid identifier: unsupported escape, double a literal backslash",
+                );
+            }
+        }
+        self.leaf_error(field, error, "invalid identifier")
     }
 
     fn leaf_error(

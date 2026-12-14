@@ -901,7 +901,7 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
     use super::discover_manifest_path;
 
     let (dir, anchor) = fixture();
-    let label = Path::new("./工房/設定/plugin.kdl");
+    let label = Path::new("./工房/設定1️⃣/plugin.kdl");
     let declaration = Declaration::entrypoint(label, "./插件.py");
     let discovery = discover_manifest_path(declaration, anchor.as_fd()).unwrap();
     assert!(matches!(
@@ -916,12 +916,12 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
     assert_eq!(
         discovery.to_string(),
         format!(
-            "./工房/設定/plugin.kdl: entrypoint ./插件.py: initial file lookup failed: {}",
+            "./工房/設定1️⃣/plugin.kdl: entrypoint ./插件.py: initial file lookup failed: {}",
             std::io::Error::from_raw_os_error(libc::ENOENT)
         )
     );
     let debug = format!("{discovery:?}");
-    assert!(debug.contains(r#"source_path: "./工房/設定/plugin.kdl""#));
+    assert!(debug.contains(r#"source_path: "./工房/設定1️⃣/plugin.kdl""#));
     assert!(debug.contains(r#"spelling: "./插件.py""#));
     assert!(debug.contains(&format!("OriginalError {{ errno: {} }}", libc::ENOENT)));
 
@@ -931,9 +931,9 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
         assert!(matches!(discovery.outcome, Outcome::Regular { .. }));
         assert!(discovery
             .to_string()
-            .starts_with("./工房/設定/plugin.kdl: entrypoint ./插件.py: Regular"));
+            .starts_with("./工房/設定1️⃣/plugin.kdl: entrypoint ./插件.py: Regular"));
         for debug in [format!("{discovery:?}"), format!("{discovery:#?}")] {
-            assert!(debug.contains(r#"source_path: "./工房/設定/plugin.kdl""#));
+            assert!(debug.contains(r#"source_path: "./工房/設定1️⃣/plugin.kdl""#));
             assert!(debug.contains(r#"spelling: "./插件.py""#));
         }
     }
@@ -942,7 +942,7 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
     assert_eq!(error.reason(), Reason::MalformedSpelling);
     assert_eq!(
         error.to_string(),
-        "./工房/設定/plugin.kdl: entrypoint ./插件.py/.: path must be nonempty and relative, \
+        "./工房/設定1️⃣/plugin.kdl: entrypoint ./插件.py/.: path must be nonempty and relative, \
          with no NUL, trailing slash or final dot or dot-dot component"
     );
     let lookup = ManifestCommand {
@@ -954,7 +954,7 @@ fn discovery_formats_unicode_and_explains_the_failure_channel() {
     assert_eq!(error.reason(), Reason::MalformedSpelling);
     assert_eq!(
         error.to_string(),
-        "./工房/設定/plugin.kdl: build .: lookup program must be nonempty and slashless, \
+        "./工房/設定1️⃣/plugin.kdl: build .: lookup program must be nonempty and slashless, \
          with no NUL, and differ from dot and dot-dot"
     );
 }

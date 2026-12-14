@@ -901,6 +901,19 @@ fn honors_escaped_quoted_delimiters_through_the_handoff_to_framing() {
 
 #[test]
 fn preserves_identifier_error_precedence_and_true_eof_quote_points() {
+    assert_syntax(
+        &format!(r#"{EXEC_PREFIX}"end\\"#),
+        "command",
+        EXEC,
+        36..36,
+        (2, 22),
+        "missing closing double quote",
+    );
+    oracle_exec(
+        &format!(r#"{EXEC_PREFIX}"a\\b" r"a\b""#),
+        &[r"a\b", r"a\b"],
+        PaneDeclaration::None,
+    );
     let bad_identifier = r#""bad\q""#;
     let isolated = bad_identifier.parse::<KdlIdentifier>().unwrap_err();
     assert_pinned_error(&isolated, 5..5, None);
@@ -913,7 +926,7 @@ fn preserves_identifier_error_precedence_and_true_eof_quote_points() {
             EXEC,
             35..35,
             (2, 21),
-            "invalid identifier",
+            "invalid identifier: unsupported escape, double a literal backslash",
         );
     }
     let value = format!(r#"{EXEC_PREFIX}valid="bad\q""#);
@@ -921,8 +934,18 @@ fn preserves_identifier_error_precedence_and_true_eof_quote_points() {
     assert_syntax(&value, "command", EXEC, 36..41, (2, 22), "invalid value");
 
     for (tail, span, location, detail) in [
-        (bad_identifier, 37..37, (2, 23), "invalid identifier"),
-        (r#""bad\q"=1"#, 37..37, (2, 23), "invalid identifier"),
+        (
+            bad_identifier,
+            37..37,
+            (2, 23),
+            "invalid identifier: unsupported escape, double a literal backslash",
+        ),
+        (
+            r#""bad\q"=1"#,
+            37..37,
+            (2, 23),
+            "invalid identifier: unsupported escape, double a literal backslash",
+        ),
         (r#"foo="bad\q""#, 36..41, (2, 22), "invalid value"),
     ] {
         let source = format!(r#"{EXEC_PREFIX}/-{tail} r"ok""#);
@@ -946,7 +969,11 @@ fn preserves_identifier_error_precedence_and_true_eof_quote_points() {
             EXEC,
             offset..offset,
             (2, column),
-            "string",
+            if tail.starts_with('"') {
+                "missing closing double quote"
+            } else {
+                "string"
+            },
         );
     }
 }
@@ -961,7 +988,7 @@ fn reports_decoded_fields_and_scalar_columns_on_original_multibyte_lines() {
         EXEC,
         41..41,
         (2, 25),
-        "invalid identifier",
+        "invalid identifier: unsupported escape, double a literal backslash",
     );
 
     let prefix = "runner \"exec\"\r\n/*界é*/command \"demo\" ";
@@ -981,7 +1008,7 @@ fn reports_decoded_fields_and_scalar_columns_on_original_multibyte_lines() {
                 EXEC,
                 offset..offset,
                 (2, column),
-                "invalid identifier",
+                "invalid identifier: unsupported escape, double a literal backslash",
             );
         }
         let source = format!(r#"{prefix}{marker}foo="bad\q""#);
@@ -1070,5 +1097,147 @@ fn preserves_live_ast_spans_through_disabled_tails() {
         let (line, prefix) = source[..span.start].rsplit_once("\r\n").unwrap();
         assert_eq!(line, "runner \"exec\"");
         assert_eq!(prefix.chars().count() + 1, column);
+    }
+}
+
+#[test]
+fn launch_shape_syntax_stops_at_the_opener() {
+    for (runner, field, expected, start, brace) in [
+        ("exec", "entrypoint", CONFIGURED, 14, 29),
+        ("python", "command", EXEC, 16, 28),
+    ] {
+        assert_syntax(
+            &format!("runner \"{runner}\"\n(tag){field} \"x\""),
+            field,
+            expected,
+            start..start + 1,
+            (2, 1),
+            "node type annotations are forbidden",
+        );
+        assert_syntax(
+            &format!("runner \"{runner}\"\n{field} \"x\" {{}}"),
+            field,
+            expected,
+            brace..brace + 1,
+            (2, brace - start + 1),
+            "child blocks are forbidden",
+        );
+    }
+}
+
+#[test]
+fn keycaps_in_source_and_decoded_field_keep_their_presentation() {
+    for cap in ["1️⃣", "#️⃣", "*️⃣", "0\u{20e3}"] {
+        let label = format!("./{cap}/plugin.kdl");
+        let source = format!(r#""field{cap}" "x""#);
+        let error = parse_manifest(Path::new(&label), &source).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{label} at byte 0: field{cap}:")),
+            "{error}"
+        );
+        for debug in [format!("{error:?}"), format!("{error:#?}")] {
+            assert!(debug.contains(&format!("source_path: \"{label}\"")));
+            assert!(debug.contains(&format!("field: \"field{cap}\"")));
+        }
+        let ManifestTextError::Validation(diagnostic) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(
+            diagnostic.source_path.as_os_str().as_encoded_bytes(),
+            label.as_bytes()
+        );
+        assert_eq!(diagnostic.field, format!("field{cap}"));
+        assert_eq!(
+            diagnostic.span,
+            Some(ManifestSpan {
+                byte_offset: 0,
+                byte_len: source.len()
+            })
+        );
+    }
+}
+
+#[test]
+fn multiline_unknown_field_is_escaped_but_keeps_its_source_span() {
+    for node in ["\"a\\nb\" \"x\"", "\"a\nb\" \"x\""] {
+        let error = parse_manifest(Path::new(SOURCE), &format!("  {node}\n")).unwrap_err();
+        let display = error.to_string();
+        assert_eq!(display.lines().count(), 1);
+        assert!(display.contains(r#""a\nb": unknown manifest field"#));
+        let ManifestTextError::Validation(diagnostic) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(diagnostic.field, "a\nb");
+        assert_eq!(
+            diagnostic.span,
+            Some(ManifestSpan {
+                byte_offset: 2,
+                byte_len: node.len()
+            })
+        );
+    }
+}
+
+pub(super) fn assert_context(error: &anyhow::Error, direct: &str, path: &Path, reason: &str) {
+    for message in [format!("{error:#}"), format!("{error:?}")] {
+        for part in [
+            "loading test plugin",
+            direct,
+            path.to_str().unwrap(),
+            reason,
+        ] {
+            assert_eq!(message.matches(part).count(), 1, "{message}");
+        }
+    }
+}
+
+pub(super) const CONTEXT_CASES: [&str; 2] = [
+    "runner \"exec\"\ncommand (tag)\"x\"",
+    "runner \"exec\"\ncommand \".\"",
+];
+
+#[test]
+fn contextual_parse_errors_keep_one_complete_diagnostic() {
+    use yinz_runtime::errors::prelude::Context;
+    for input in CONTEXT_CASES {
+        let path = Path::new(SOURCE);
+        let error = parse_manifest(path, input)
+            .context("loading test plugin")
+            .unwrap_err();
+        let typed = error.downcast_ref::<ManifestTextError>().unwrap();
+        let (diagnostic, len, reason, admission) = match typed {
+            ManifestTextError::Syntax {
+                diagnostic,
+                line,
+                column,
+            } => {
+                assert_eq!((*line, *column), (2, 9));
+                assert!(typed.to_string().contains("line 2, column 9"));
+                (diagnostic, 1, "value type annotations are forbidden", None)
+            },
+            ManifestTextError::Validation(diagnostic) => (
+                diagnostic,
+                3,
+                "program must be nonempty, contain no NUL and differ from dot and dot-dot",
+                Some(ManifestPathAdmissionReason::MalformedSpelling),
+            ),
+        };
+        assert_eq!(diagnostic.source_path.as_os_str(), path.as_os_str());
+        assert_eq!(diagnostic.field, "command");
+        assert_eq!(diagnostic.expected, EXEC);
+        assert_eq!(diagnostic.detail, reason);
+        assert_eq!(diagnostic.admission_reason(), admission);
+        assert_eq!(
+            diagnostic.span,
+            Some(ManifestSpan {
+                byte_offset: 22,
+                byte_len: len
+            })
+        );
+        let direct = typed.to_string();
+        assert!(direct.contains(&format!("at byte 22: command: {reason} (expected {EXEC})")));
+        assert_context(&error, &direct, path, reason);
     }
 }
