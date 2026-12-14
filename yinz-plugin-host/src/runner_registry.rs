@@ -15,7 +15,7 @@ const MANIFEST_REASON: &str = "\nReason: ";
 pub(crate) fn manifest_reason(error: &str) -> Option<&str> {
     let attributed = error.strip_prefix("[plugin-source:")?;
     let (_, reason) = attributed.rsplit_once(MANIFEST_REASON)?;
-    // Debug formatting can append a backtrace after the reason line.
+    // The configured runner list and any debug backtrace follow the reason line.
     reason.lines().next()
 }
 
@@ -91,7 +91,7 @@ impl RunnerRegistry {
             } else {
                 self.0.keys().cloned().collect::<Vec<_>>().join(", ")
             };
-            format!("unknown plugin runner {name:?}, configured runners: {configured}")
+            format!("unknown plugin runner {name:?}\nconfigured runners: {configured}")
         } else {
             format!("manifest plugins cannot be started yet (runner {name:?})")
         };

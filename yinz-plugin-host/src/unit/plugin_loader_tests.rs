@@ -4257,6 +4257,7 @@ fn show_manifest(
 #[test]
 fn manifest_location_git_toast_shows_runner_failure() {
     use yinz_panes::ui::notification::{notification_lines, notification_width};
+    let logs = description::capture();
     let tmp = tempdir().unwrap();
     // Use a local checkout with a managed revision's full path, without fetching anything.
     let root = tmp
@@ -4277,17 +4278,35 @@ fn manifest_location_git_toast_shows_runner_failure() {
     };
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1)]);
-    for (manifest, reason) in [
+    // The configured names alone exceed all six visible rows at maximum width.
+    let names: Vec<_> = (1..=20).map(|i| format!("runner_backend_{i:02}")).collect();
+    let definitions = names
+        .iter()
+        .map(|name| format!("{name} \"never\";"))
+        .collect::<String>();
+    let runners =
+        yinz_config::config::Config::from_kdl(&format!("plugin_runners {{ {definitions} }}"), None)
+            .unwrap()
+            .plugin_runners;
+    test.bridge.registry = Arc::new(crate::runner_registry::RunnerRegistry(
+        runners,
+        std::env::vars_os,
+    ));
+    let path = dir.join("plugin.kdl").canonicalize().unwrap();
+    for (manifest, reason, expect_list) in [
         (
             "runner \"exec\"\ncommand \"./launch\"\n",
             "manifest plugins cannot be started yet (runner \"exec\")",
+            false,
         ),
         (
             "runner \"typo\"\nentrypoint \"launch\"\n",
             "unknown plugin runner \"typo\"",
+            true,
         ),
     ] {
         std::fs::write(dir.join("plugin.kdl"), manifest).unwrap();
+        logs.lock().unwrap().clear();
         let (id, error, toast) = show_manifest(&mut test, run.clone(), reason);
         assert!(error.starts_with("[plugin-source:"), "{error}");
         let toast = toast.expect("interactive Git load must report failure after acknowledgement");
@@ -4299,6 +4318,19 @@ fn manifest_location_git_toast_shows_runner_failure() {
             "{visible}"
         );
         assert!(!toast.contains("[plugin-source:"), "{toast}");
+        if expect_list {
+            let configured = names.join(", ");
+            assert!(!toast.contains(&names[0]), "{toast}");
+            for detail in [path.to_str().unwrap(), &configured] {
+                assert!(error.contains(detail), "{error}");
+                assert!(
+                    logs.lock().unwrap().iter().any(|line| {
+                        line.starts_with("[plugin-source:") && line.contains(detail)
+                    }),
+                    "missing log detail: {detail}"
+                );
+            }
+        }
     }
 }
 
