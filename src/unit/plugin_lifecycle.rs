@@ -140,6 +140,14 @@ fn file_status(
 #[test]
 #[cfg(unix)]
 fn inspect_native_destination_and_retained_status_preserve_bytes() {
+    for siblings in [[b'a', b'b'], [0xfe, 0xff]] {
+        check_manifest_inspect(siblings);
+    }
+}
+
+#[cfg(unix)]
+fn check_manifest_inspect(siblings: [u8; 2]) {
+    use nix::libc;
     use std::os::unix::{ffi::OsStringExt, fs::symlink};
     use yinz_server::plugin_authoring::LogIdentity;
     use yinz_types::{
@@ -150,10 +158,21 @@ fn inspect_native_destination_and_retained_status_preserve_bytes() {
     let tmp = tempfile::tempdir_in(&cwd).unwrap();
     let root = tmp.path();
     let [first, second] =
-        [254, 255].map(|byte| root.join(std::ffi::OsString::from_vec(vec![b'%', b' ', byte])));
+        siblings.map(|byte| root.join(std::ffi::OsString::from_vec(vec![b'%', b' ', byte])));
+    for dir in [&first, &second] {
+        match fs::create_dir(dir) {
+            Ok(()) => {},
+            Err(error)
+                if dir.to_str().is_none()
+                    && matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) =>
+            {
+                return;
+            },
+            Err(error) => panic!("creating {dir:?}: {error}"),
+        }
+    }
     let log = root.join("log");
     let markers = [&first, &second].map(|dir| {
-        fs::create_dir(dir).unwrap();
         let file = dir.join("plugin.kdl");
         fs::write(&file, "invalid").unwrap();
         LogIdentity::manifest(&RunPluginLocation::File(file.clone()), &file).marker()

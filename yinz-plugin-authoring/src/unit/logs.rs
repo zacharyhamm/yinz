@@ -277,6 +277,12 @@ fn plugin_cli_explicit_targets_match_log_resolution() {
 
 #[test]
 fn manifest_selection_preserves_native_markers_and_first_candidate_errors() {
+    for siblings in [*b"abc", [0xfd, 0xfe, 0xff]] {
+        check_manifest_selection(siblings);
+    }
+}
+
+fn check_manifest_selection(siblings: [u8; 3]) {
     use std::os::unix::{ffi::OsStringExt, fs::symlink};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -296,8 +302,17 @@ fn manifest_selection_preserves_native_markers_and_first_candidate_errors() {
     let log = root.join("log");
     let mut entries = vec![];
     for (index, base) in [&site, &user, &cwd].into_iter().enumerate() {
-        let physical = root.join(std::ffi::OsString::from_vec(vec![0xfd + index as u8]));
-        std::fs::create_dir_all(&physical).unwrap();
+        let physical = root.join(std::ffi::OsString::from_vec(vec![siblings[index]]));
+        match std::fs::create_dir(&physical) {
+            Ok(()) => {},
+            Err(error)
+                if !siblings[index].is_ascii()
+                    && matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) =>
+            {
+                return;
+            },
+            Err(error) => panic!("creating {physical:?}: {error}"),
+        }
         std::fs::create_dir_all(base).unwrap();
         symlink(&physical, base.join("tools.scm")).unwrap();
         assert!(lookup("alias").is_err());

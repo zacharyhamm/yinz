@@ -1612,6 +1612,59 @@ fn plugin_cli_reports_and_stops_a_failed_description() {
 }
 
 #[test]
+fn plugin_logs_from_native_cwd_keep_history_with_selected_session() {
+    use nix::libc;
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+    use yinz_server::plugin_authoring::LogIdentity;
+    use yinz_types::input::layout::RunPluginLocation;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cwd = root.join(OsStr::from_bytes(b"\xff"));
+    match fs::create_dir(&cwd) {
+        Ok(()) => {},
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => return,
+        Err(error) => panic!("creating {cwd:?}: {error}"),
+    }
+    let session = Session::new();
+    // Keep the CLI's history separate from the running server's log.
+    let log = root.join(format!("yinz-{}/yinz-log", nix::unistd::Uid::current()));
+    fs::create_dir_all(&log).unwrap();
+    let marker = |dir: &Path| {
+        let path = dir.join("keys.scm");
+        fs::write(&path, "(void)").unwrap();
+        LogIdentity::new(&RunPluginLocation::File(path.clone()), &path, dir).marker()
+    };
+    let local = marker(&cwd);
+    fs::write(
+        log.join("yinz.log"),
+        format!("{local}\n{}\n", marker(&root)),
+    )
+    .unwrap();
+    let query = |extra: &[&str]| {
+        session
+            .cmd(&["plugins", "log", "./keys.scm", "--json"])
+            .current_dir(&cwd)
+            .env("TMPDIR", &root)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let result = success(query(&[]));
+    let runtime = result["runtime"].as_str().unwrap();
+    assert!(
+        runtime.contains("runtime status unknown") && runtime.contains("encode data request"),
+        "{runtime}"
+    );
+    assert_eq!(result["historical"], true);
+    assert_eq!(result["output"], format!("{local}\n"));
+    failure(
+        query(&["--configuration-json", "[]"]),
+        "--configuration-json must be an object",
+    );
+}
+
+#[test]
 fn plugin_logs_use_resolved_managed_source_after_deletion() {
     let session = Session::with_setup(|dir| {
         let managed = dir.join("managed #%");

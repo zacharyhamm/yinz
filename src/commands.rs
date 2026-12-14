@@ -2199,16 +2199,15 @@ fn plugin_lifecycle_request(
             }
         };
         if inspect {
-            // Preserve canonical Scheme cache keys whenever JSON can carry them.
+            // Keep canonical Scheme keys when possible. Without a usable declaration
+            // leave the native path intact so an encoding failure follows the normal
+            // unavailable-Inspect path after configuration validation.
             if let RunPluginLocation::File(path) = &mut run.location
                 && path.to_str().is_none()
+                && let Some(declared) = &run.declared_path
+                && declared.to_str().is_some()
             {
-                *path = run
-                    .declared_path
-                    .as_ref()
-                    .filter(|p| p.to_str().is_some())
-                    .context("plugin location has no UTF-8 declaration")?
-                    .clone();
+                path.clone_from(declared);
             }
             run = RunPlugin {
                 location: run.location,
