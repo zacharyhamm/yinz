@@ -452,10 +452,25 @@ impl PluginLoader {
                 running.mark_failed();
                 running.dispose();
             }
-            self.plugin_map
-                .lock()
-                .unwrap()
-                .remove_matching_instance(self.plugin_id, &plugin);
+            {
+                let mut map = self.plugin_map.lock().unwrap();
+                // A load callback can register before it fails. Once removed, this
+                // instance cannot be matched by the bridge's crash handler.
+                if map
+                    .remove_matching_instance(self.plugin_id, &plugin)
+                    .is_some()
+                    && loaded.is_err()
+                    && self.plugin_config.manifest.is_some()
+                    && map.load_is_current(self.plugin_id, &self.cancel)
+                {
+                    crate::plugin_bridge::reset_manifest_registrations(
+                        &self.senders,
+                        self.plugin_id,
+                        map.has_available_instance(self.plugin_id)
+                            .then_some(self.client_id),
+                    );
+                }
+            }
             anyhow::ensure!(!self.cancel.load(Ordering::Acquire), CANCELLED_BY_HOST);
             if self.script_client_disconnected() {
                 return self.clone_instance_for_other_clients();

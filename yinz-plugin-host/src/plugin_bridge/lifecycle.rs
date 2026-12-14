@@ -23,6 +23,24 @@ fn clear_screen_registrations(
     let _ = senders.send_to_screen(ScreenInstruction::ClearAllPluginHighlights(plugin_id));
 }
 
+// Defaults and highlights belong to the whole plugin. A shared instance may
+// intercept for any acting client, even after its map owner changes.
+pub(crate) fn reset_manifest_registrations(
+    senders: &ThreadSenders,
+    plugin_id: PluginId,
+    only_client: Option<ClientId>,
+) {
+    if let Some(client) = only_client {
+        let _ = senders.send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(
+            plugin_id,
+            Some(client),
+        ));
+        return;
+    }
+    let _ = senders.send_to_server(ServerInstruction::ResetManifestKeybinds(plugin_id));
+    clear_screen_registrations(senders, plugin_id, None);
+}
+
 fn make_plugin_url_path_safe(url: String) -> String {
     url
 }
@@ -1037,13 +1055,27 @@ impl PluginBridge {
             }
             // The failed instances were just marked unavailable; another client's may run on.
             let stopped = !map.has_available_instance(plugin_id);
+            if !instances.is_empty()
+                && map
+                    .cached_metadata(plugin_id)
+                    .is_some_and(|m| m.config.manifest.is_some())
+            {
+                // Order the reset before a joining client can register its instance.
+                if stopped {
+                    reset_manifest_registrations(&self.senders, plugin_id, None);
+                } else {
+                    for (client, _, _) in &instances {
+                        reset_manifest_registrations(&self.senders, plugin_id, Some(*client));
+                    }
+                }
+            }
             drop(map);
             let mut panes = self.panes.lock().unwrap();
             let effects =
                 panes.failure_effects(plugin_id, &error, Failure::Crash { generation }, stopped);
             send_effects(&self.senders, effects);
             drop(panes);
-            for (id, instance) in instances {
+            for (_, id, instance) in instances {
                 let accepted = self.plugin_executor.execute_for_plugin_tagged(
                     plugin_id,
                     "failed_dispose",
@@ -1411,8 +1443,7 @@ impl PluginBridge {
             // Cleanup hooks can register again. Queue resets on each destination before
             // load can send fresh registrations under the retained plugin ID.
             if retiring_manifest {
-                let _ = senders.send_to_server(ServerInstruction::ResetManifestKeybinds(plugin_id));
-                clear_screen_registrations(&senders, plugin_id, None);
+                reset_manifest_registrations(&senders, plugin_id, None);
             }
             // A replacement must opt in again, including when BeforeClose resubscribed.
             let _ =

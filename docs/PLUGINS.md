@@ -81,6 +81,12 @@ Cached grants cannot change that set. Prepare any build output yourself and
 omit named workers. After editing, use `yinz plugins reload file:tools` to
 read the new declarations. Use `yinz plugins stop file:tools` to stop it.
 
+If a parent symlink moves from installation A to B, `file:tools` now targets B.
+Find A's original ID with `yinz plugins list --running`. For example, if A is
+`plugin_10`, use `yinz plugins reload plugin_10` to reread the location and
+switch that instance to B, or `yinz plugins stop plugin_10` to stop A.
+Starting B separately can leave both installations running.
+
 ## Steel Scheme
 
 Scheme sources use `.scm`, `.ss`, or `.sld`. All builtin plugins use Steel.

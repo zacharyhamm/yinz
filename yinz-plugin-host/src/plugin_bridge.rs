@@ -1,4 +1,5 @@
 mod lifecycle;
+pub(crate) use lifecycle::reset_manifest_registrations;
 #[cfg(test)]
 use lifecycle::{arm_unload_watchdog, handle_plugin_loading_failure, PaneTicket};
 pub use lifecycle::{handle_plugin_crash, LoadingContext};

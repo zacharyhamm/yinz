@@ -1583,6 +1583,48 @@ fn manifest_cli(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn manifest_runner_session_crash_releases_terminal_input() {
+    use yinz_types::cli::{PluginOperation, PluginState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::copy(
+        std::env::var_os("YINZ_TEST_V1_RUNNER").unwrap(),
+        root.join("peer"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("plugin.kdl"),
+        r#"runner "exec"
+command "./peer" "manifest-key-crash" "headless"
+permissions "InterceptInput"
+"#,
+    )
+    .unwrap();
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let terminal = session.expect_pty_spawn();
+    terminal.output(b"READY\r\n");
+    session.wait_until("terminal ready", |s| s.contains("READY"));
+    lifecycle(&session, PluginOperation::Start, &root, None);
+    let id = wait_for_plugin_state(&session, &root, PluginState::Running).id;
+    // Only delivery of an intercepted key makes this runner exit.
+    session.send_stdin(b"x");
+    assert_eq!(
+        wait_for_plugin_state(&session, &root, PluginState::Failed).id,
+        id
+    );
+    session.send_stdin(b"y");
+    terminal.wait_for_stdin("first key after the crash reaches the shell", |bytes| {
+        bytes.ends_with(b"y")
+    });
+    session.quit();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn manifest_runner_session() {
     use yinz_types::cli::{PluginOperation, PluginState};
     let dir = tempfile::tempdir().unwrap();

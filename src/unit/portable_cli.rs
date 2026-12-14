@@ -73,6 +73,10 @@ fn plugins_docs_guide_distinguishes_manifest_and_steel() {
         "edits intact",
         "running headless instance",
         "user or site plugin directory",
+        "parent symlink",
+        "yinz plugins list --running",
+        "yinz plugins reload plugin_10",
+        "yinz plugins stop plugin_10",
     ] {
         assert!(locations.contains(phrase), "missing {phrase}");
     }

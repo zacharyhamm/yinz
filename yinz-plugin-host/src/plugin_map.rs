@@ -366,7 +366,7 @@ impl PluginMap {
         plugin: PluginId,
         instance: Option<PluginInstanceId>,
         generation: Option<u64>,
-    ) -> Vec<(PluginInstanceId, Arc<Mutex<RunningPlugin>>)> {
+    ) -> Vec<(ClientId, PluginInstanceId, Arc<Mutex<RunningPlugin>>)> {
         self.instance_ids
             .iter()
             .filter_map(|(key, id)| {
@@ -384,7 +384,7 @@ impl PluginMap {
                     return None;
                 }
                 self.availability[key].store(true, Ordering::Release);
-                Some((*id, self.plugin_assets[key].0.clone()))
+                Some((key.1, *id, self.plugin_assets[key].0.clone()))
             })
             .collect()
     }

@@ -607,6 +607,24 @@ fn manifest(
         assert_eq!(call.generation, init.plugin.generation);
         let mut value = Value::Unit;
         let mut redraw = false;
+        let mut callback = |command, permission_id| -> Result<_, Box<dyn std::error::Error>> {
+            CODEC.write_json(
+                output,
+                &RunnerMessage::HostCall(HostCall {
+                    exchange_id: id,
+                    actor: Some(call.actor.clone()),
+                    permission_id,
+                    command,
+                }),
+            )?;
+            let HostMessage::HostReply(r) = CODEC.read_json(input)? else {
+                panic!()
+            };
+            assert_eq!(id, r.exchange_id);
+            id += 1;
+            assert_eq!(id, r.next_id);
+            Ok(r.reply)
+        };
         match call.operation {
             Operation::Describe(d) => {
                 assert!(!loaded && call.actor.is_none() && mode.starts_with("manifest-describe"));
@@ -635,29 +653,14 @@ fn manifest(
                 loaded = true;
                 dirty = true;
                 writeln!(log, "load {}", l.initial_render)?;
-                let mut callback =
-                    |command, permission_id| -> Result<_, Box<dyn std::error::Error>> {
-                        CODEC.write_json(
-                            output,
-                            &RunnerMessage::HostCall(HostCall {
-                                exchange_id: id,
-                                actor: Some(call.actor.clone()),
-                                permission_id,
-                                command,
-                            }),
-                        )?;
-                        let HostMessage::HostReply(r) = CODEC.read_json(input)? else {
-                            panic!()
-                        };
-                        assert_eq!(id, r.exchange_id);
-                        id += 1;
-                        assert_eq!(id, r.next_id);
-                        Ok(r.reply)
-                    };
                 callback(
                     json!({"Subscribe":["Key","ConfigWasWrittenToDisk","BeforeClose"]}),
                     None,
                 )??;
+                if mode == "manifest-key-crash" {
+                    callback(json!({"Subscribe":["InterceptedKeyPress"]}), None)??;
+                    callback(json!("InterceptKeyPresses"), None)??;
+                }
                 if mode == "manifest-hook" {
                     callback(json!({"Subscribe":["Hook"]}), None)??;
                 }
@@ -677,6 +680,9 @@ fn manifest(
                         }]]}),
                         None,
                     )??;
+                }
+                if mode == "manifest-register-load-crash" {
+                    return Ok(());
                 }
                 if mode == "manifest-grants" {
                     callback(json!("GetLayoutDir"), None)??;
@@ -718,13 +724,19 @@ fn manifest(
             Operation::Update(e) => {
                 writeln!(log, "update {}", e.event)?;
                 if e.event.get("Hook").is_some() {
-                    writeln!(log, "hook {}", call.actor.unwrap().id)?;
+                    writeln!(log, "hook {}", call.actor.as_ref().unwrap().id)?;
+                }
+                if mode.starts_with("manifest-register-") && e.event.get("Key").is_some() {
+                    callback(json!("InterceptKeyPresses"), None)??;
+                }
+                if mode == "manifest-key-crash" && e.event.get("InterceptedKeyPress").is_some() {
+                    return Ok(());
                 }
                 if e.event == "ConfigWasWrittenToDisk" {
-                    if mode == "manifest-crash" {
+                    if mode == "manifest-register-crash" {
                         return Ok(());
                     }
-                    if mode == "manifest-timeout" {
+                    if mode == "manifest-register-timeout" {
                         output.write_all(&[0])?;
                         output.flush()?;
                         input.read_exact(&mut [0])?;

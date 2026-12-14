@@ -605,10 +605,13 @@ fn manifest_runner_directed_and_broadcast_pipes() {
     }
 }
 
+const REGISTRATION_GRANTS: &str =
+    r#"permissions "InterceptInput" "Reconfigure" "ChangeApplicationState""#;
+
 #[test]
 fn manifest_runner_reload_releases_registrations_before_replacement() {
     use discovery::Event::{Disposed, Initialized};
-    let grants = r#"permissions "InterceptInput" "Reconfigure" "ChangeApplicationState""#;
+    let grants = REGISTRATION_GRANTS;
     let (_dir, root) = fixture("register-old", grants);
     let mut test = TestBridge::new();
     let id = test.bridge.next_plugin_id();
@@ -828,9 +831,108 @@ fn manifest_runner_cleanup_attempts_and_replacement() {
 }
 
 #[test]
+fn manifest_runner_failed_load_releases_intercept() {
+    let (_dir, root) = fixture("register-load-crash", REGISTRATION_GRANTS);
+    let mut test = TestBridge::new();
+    let mut context = test.context(1, 1, "");
+    context.plugin_config = test.bridge.select_plugin(&run(&root)).unwrap();
+    assert!(test.load(context).is_err());
+    let screen = test.receiver::<ScreenInstruction>();
+    let actions: Vec<_> = screen
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ScreenInstruction::InterceptKeyPresses(_, _) => Some("intercept"),
+            ScreenInstruction::ClearKeyPressesIntercepts(_, None) => Some("release"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, ["intercept", "release"]);
+}
+
+#[test]
+fn manifest_runner_failure_preserves_healthy_and_replacement_registrations() {
+    let (_dir, root) = fixture("register-crash", REGISTRATION_GRANTS);
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    test.bridge.add_client(second).unwrap();
+    test.finish_reload(id);
+    let healthy = test.instance_id(id, second);
+    let screen = test.receiver::<ScreenInstruction>();
+    let server = test.receiver::<ServerInstruction>();
+    let clients: Vec<_> = screen
+        .try_iter()
+        .filter_map(|(i, _)| match i {
+            ScreenInstruction::InterceptKeyPresses(pid, client) if pid == id => Some(client),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clients, [first, second]);
+    update(&mut test, id);
+    let (generation, instance, error) = test
+        .receiver::<PluginInstruction>()
+        .try_iter()
+        .find_map(|(i, _)| match i {
+            PluginInstruction::PluginFailed {
+                generation: Some(g),
+                instance_id: Some(instance),
+                error,
+                ..
+            } => Some((g, instance, error)),
+            _ => None,
+        })
+        .expect("first client's crash");
+    let report = |test: &mut TestBridge| {
+        test.bridge
+            .plugin_failed(
+                id,
+                None,
+                Some(generation),
+                Some(instance),
+                error.clone(),
+                false,
+            )
+            .unwrap()
+    };
+    report(&mut test);
+    test.settle(id);
+    let clears = || {
+        screen
+            .try_iter()
+            .filter_map(|(i, _)| match i {
+                ScreenInstruction::ClearKeyPressesIntercepts(pid, client) if pid == id => {
+                    Some(client)
+                },
+                ScreenInstruction::ClearAllPluginHighlights(pid) if pid == id => {
+                    panic!("cleared live highlights")
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(clears(), [Some(first)]);
+    assert_eq!(test.instance_id(id, second), healthy);
+    assert!(!server
+        .try_iter()
+        .any(|(i, _)| matches!(i, ServerInstruction::ResetManifestKeybinds(pid) if pid == id)));
+
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert_ne!(test.instance_id(id, first), instance);
+    screen.try_iter().for_each(drop);
+    server.try_iter().for_each(drop);
+    report(&mut test);
+    assert!(clears().is_empty());
+    assert!(!server
+        .try_iter()
+        .any(|(i, _)| matches!(i, ServerInstruction::ResetManifestKeybinds(pid) if pid == id)));
+}
+
+#[test]
 fn manifest_runner_failed_update_is_retired() {
     for mode in ["crash", "timeout"] {
-        let (_dir, root) = fixture(mode, "");
+        let (_dir, root) = fixture(&format!("register-{mode}"), REGISTRATION_GRANTS);
         let mut test = TestBridge::new();
         let process = Arc::new(OnceLock::new());
         let observed = process.clone();
@@ -858,9 +960,28 @@ fn manifest_runner_failed_update_is_retired() {
                 });
             }
         });
-        let id = start(&mut test, run(&root));
+        let id = start(
+            &mut test,
+            run(&root).with_configuration(BTreeMap::from([("shared".into(), "true".into())])),
+        );
         let (g, handle, status) = process.get().unwrap();
         let instance = test.instance_id(id, ClientId::new(1));
+        // The shared guest also intercepts on behalf of a non-owner before it fails.
+        let second = ClientId::new(2);
+        test.bridge.add_client(second).unwrap();
+        test.bridge
+            .update_plugins(
+                vec![(
+                    Some(id),
+                    Some(second),
+                    Event::Key(yinz_types::keys::KeyWithModifier::new(
+                        yinz_types::keys::BareKey::Char('k'),
+                    )),
+                )],
+                tokio::sync::mpsc::channel(1).0,
+            )
+            .unwrap();
+        test.settle(id);
         expire.store(mode == "timeout", Ordering::Release);
         update(&mut test, id);
         let failure = test
@@ -892,6 +1013,29 @@ fn manifest_runner_failed_update_is_retired() {
             .plugin_failed(id, None, Some(*g), Some(instance), failure, false)
             .unwrap();
         test.settle(id);
+        let mut released = vec![];
+        for (instruction, _) in test.receiver::<ScreenInstruction>().try_iter() {
+            match instruction {
+                ScreenInstruction::InterceptKeyPresses(pid, client) if pid == id => {
+                    released.push(if client == second { "peer" } else { "owner" })
+                },
+                ScreenInstruction::ClearKeyPressesIntercepts(pid, None) if pid == id => {
+                    released.push("all clients")
+                },
+                ScreenInstruction::ClearAllPluginHighlights(pid) if pid == id => {
+                    released.push("highlights")
+                },
+                ScreenInstruction::PluginUnloaded(pid) if pid == id => {
+                    panic!("lost retry identity")
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(released, ["owner", "peer", "all clients", "highlights"]);
+        assert!(test
+            .receiver::<ServerInstruction>()
+            .try_iter()
+            .any(|(i, _)| matches!(i, ServerInstruction::ResetManifestKeybinds(pid) if pid == id)));
         update(&mut test, id);
         test.pipe(id, "retired");
         test.settle(id);
