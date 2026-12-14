@@ -343,8 +343,18 @@ directory. For relative manifests, lookup tries the declaration, then the
 user plugin directory, then the selected site plugin directory, if any.
 An explicit `user_plugin_dir` disables site fallback. Offline lookup cannot
 recover an earlier site selection and can fail if the manifest disappeared.
-An explicit Scheme path such as `./keys.scm` keeps its own history after
-deletion even if another plugin directory contains `keys.scm`.
+
+After you delete `keys.scm` from the working directory, `yinz plugins log ./keys.scm`
+still shows the deleted script's history if the fallback search finds
+nothing or finds a regular Scheme file first. If the first match is a
+directory named `keys.scm`, the same query shows the history for
+`keys.scm/plugin.kdl` or reports an error if the manifest is missing.
+From the directory that held the script, use its absolute path to skip
+the fallback search and read the deleted script's history.
+
+```sh
+yinz plugins log "$PWD/keys.scm"
+```
 
 Steel startup and call failures and worker disposal can leave historical
 `[stderr]` lines under the owning source. Each line includes the Steel path,
