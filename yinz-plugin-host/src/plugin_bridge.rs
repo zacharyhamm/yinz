@@ -2041,15 +2041,23 @@ impl PluginBridge {
                 self.base_modes.insert(client_id, default_mode);
             }
         }
+        self.default_shell = default_shell;
+        self.layout_dir = layout_dir;
+        self.user_plugin_dir = user_plugin_dir;
+        self.update_keybinds(client_id, keybinds)
+    }
+
+    pub(crate) fn update_keybinds(
+        &mut self,
+        client_id: ClientId,
+        keybinds: Option<Keybinds>,
+    ) -> Result<()> {
         if let Some(keybinds) = keybinds.as_ref() {
             self.default_keybinds = keybinds.clone();
             if client_id != ClientId::NONE {
                 self.keybinds.insert(client_id, keybinds.clone());
             }
         }
-        self.default_shell = default_shell.clone();
-        self.layout_dir = layout_dir.clone();
-        self.user_plugin_dir = user_plugin_dir.clone();
         let configuration = self.plugin_configuration(client_id);
         let plugins_to_reconfigure: Vec<RunningPluginEntry> = {
             let mut map = self.plugin_map.lock().unwrap();

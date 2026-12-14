@@ -841,6 +841,7 @@ pub enum ScreenInstruction {
         client_id: ClientId,
         response_channel: crossbeam::channel::Sender<Option<TabInfo>>,
     },
+    UpdateKeybinds(ClientId, Keybinds),
     /// A config reload. Everything the screen takes from the options travels in `config`;
     /// the keybinds are separate because they go into the per-client mode info, not the screen.
     Reconfigure {

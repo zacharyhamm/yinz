@@ -1705,6 +1705,13 @@ pub fn plugin_thread_main(
                         .non_fatal();
                 }
             },
+            PluginInstruction::UpdateKeybinds(client_id, keybinds) => {
+                if client_id == ClientId::NONE || bus.senders.session.owns_attachment(client_id) {
+                    plugin_bridge
+                        .update_keybinds(client_id, Some(keybinds))
+                        .non_fatal();
+                }
+            },
             PluginInstruction::Reconfigure {
                 plugin_aliases: new_aliases,
                 client_id,

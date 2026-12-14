@@ -17,6 +17,31 @@ use yinz_types::style::Styling;
 use yinz_types::style::ThemeHue;
 
 impl Screen {
+    pub(super) fn update_keybinds(
+        &mut self,
+        client_id: ClientId,
+        keybinds: Keybinds,
+    ) -> Result<()> {
+        self.core
+            .default_mode_info
+            .update_keybinds(keybinds.clone());
+        if self.connected_clients_contains(&client_id) {
+            let mode_info = self
+                .core
+                .mode_info
+                .entry(client_id)
+                .or_insert_with(|| self.core.default_mode_info.clone());
+            mode_info.update_keybinds(keybinds);
+            for tab in self.core.tabs.values_mut() {
+                tab.change_mode_info(mode_info.clone(), client_id);
+                tab.mark_active_pane_for_rerender(client_id);
+                tab.update_input_modes()?;
+            }
+        }
+        self.broadcast_nested_shortcuts();
+        self.render().context("rendering updated keybindings")
+    }
+
     /// Apply a reloaded configuration. `config` is destructured without `..`, so a field added
     /// to `ScreenConfig` does not compile until this says what a reload does with it.
     pub fn reconfigure(

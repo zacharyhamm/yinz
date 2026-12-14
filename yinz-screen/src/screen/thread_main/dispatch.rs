@@ -1901,6 +1901,9 @@ pub(super) fn dispatch(
         ScreenInstruction::RenameSession(name, client_id, _completion_tx) => {
             screen.rename_session(name, client_id)?;
         },
+        ScreenInstruction::UpdateKeybinds(client_id, keybinds) => {
+            screen.update_keybinds(client_id, keybinds).non_fatal();
+        },
         ScreenInstruction::Reconfigure {
             client_id,
             keybinds,

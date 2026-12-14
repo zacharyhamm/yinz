@@ -924,3 +924,79 @@ fn queued_palette_close_preserves_replacement_mode_and_preparation() {
     })
     .unwrap();
 }
+
+#[test]
+fn manifest_reset_without_defaults_preserves_pending_unlock() {
+    let mut session = session();
+    for client in [CLIENT_1, ClientId::new(2)] {
+        session
+            .session_configuration
+            .set_client_runtime_configuration(client, Config::from_default_assets().unwrap());
+    }
+    let pending = LockedEscape::new(Instant::now(), DEFAULT_TIMEOUT);
+    session.locked_escapes.insert(CLIENT_1, pending);
+    let (plugin_tx, plugin_rx) = channels::unbounded();
+    session.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
+    session.reset_manifest_keybinds(crate::PluginId::new(8));
+    assert!(plugin_rx.is_empty());
+    assert!(session.pending_mouse_updates.is_empty());
+    session
+        .resolve_locked_escape(CLIENT_1, pending.token)
+        .unwrap();
+    assert_eq!(session.current_input_modes[&CLIENT_1], InputMode::Normal);
+    assert_unlock_reported_to_plugins(&plugin_rx);
+}
+
+#[test]
+fn manifest_reset_only_sends_changed_keymaps_during_background_reload() {
+    let mut session = session();
+    let client = ClientId::new(2);
+    let bindings = |action| {
+        let mut keys = crate::Keybinds::default();
+        keys.0
+            .entry(InputMode::Normal)
+            .or_default()
+            .insert(key("Alt x"), vec![action]);
+        keys
+    };
+    let custom = Config {
+        keybinds: bindings(Action::Quit),
+        ..Default::default()
+    };
+    let configuration = &mut session.session_configuration;
+    configuration.set_client_runtime_configuration(CLIENT_1, custom);
+    configuration.set_client_runtime_configuration(client, Config::default());
+    let id = crate::PluginId::new(8);
+    configuration.register_plugin_default_keybinds(id, bindings(Action::NoOp));
+    configuration.register_plugin_default_keybinds(
+        crate::PluginId::new(9),
+        bindings(Action::ToggleFocusFullscreen),
+    );
+    let pending = LockedEscape::new(Instant::now(), DEFAULT_TIMEOUT);
+    session.locked_escapes.insert(CLIENT_1, pending);
+    let (plugin_tx, plugin_rx) = channels::unbounded();
+    let (screen_tx, screen_rx) = channels::unbounded();
+    session.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
+    session.senders.to_screen = Some(SenderWithContext::new(screen_tx));
+
+    session.reset_manifest_keybinds(id);
+
+    let expected = bindings(Action::ToggleFocusFullscreen);
+    assert_eq!(
+        session.session_configuration.get_client_keybinds(&client),
+        &expected
+    );
+    assert_eq!(session.locked_escapes[&CLIENT_1].token, pending.token);
+    assert!(
+        matches!(screen_rx.try_recv().unwrap().0, ScreenInstruction::UpdateKeybinds(c, keys) if c == client && keys == expected)
+    );
+    assert!(screen_rx.is_empty());
+    assert!(
+        matches!(plugin_rx.try_recv().unwrap().0, PluginInstruction::UpdateKeybinds(c, keys) if c == client && keys == expected)
+    );
+    assert!(
+        plugin_rx.is_empty(),
+        "reset must not queue background reconciliation"
+    );
+    assert!(session.pending_mouse_updates.is_empty());
+}

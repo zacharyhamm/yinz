@@ -355,6 +355,7 @@ pub enum PluginInstruction {
     ReleasePluginInstancePipes(PluginId, PluginInstanceId),
     ReplacePluginRunners(yinz_config::config::PluginRunners),
     ConfigWritten(ClientId),
+    UpdateKeybinds(ClientId, Keybinds),
     Reconfigure {
         plugin_aliases: yinz_types::input::plugins::PluginAliases,
         client_id: ClientId,

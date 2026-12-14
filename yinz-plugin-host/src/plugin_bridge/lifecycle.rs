@@ -1411,7 +1411,7 @@ impl PluginBridge {
             // Cleanup hooks can register again. Queue resets on each destination before
             // load can send fresh registrations under the retained plugin ID.
             if retiring_manifest {
-                clear_default_bindings(&senders, plugin_id);
+                let _ = senders.send_to_server(ServerInstruction::ResetManifestKeybinds(plugin_id));
                 clear_screen_registrations(&senders, plugin_id, None);
             }
             // A replacement must opt in again, including when BeforeClose resubscribed.

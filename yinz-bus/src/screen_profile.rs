@@ -341,7 +341,7 @@ impl ScreenInstruction {
             } => Profile::new(HELD).reported_by(*client),
             I::GoToTab { .. } => Profile::new(HELD),
             // A server-wide reconfiguration names no attachment.
-            I::Reconfigure { client_id, .. } => {
+            I::UpdateKeybinds(client_id, _) | I::Reconfigure { client_id, .. } => {
                 Profile::new(HELD).reported_by((*client_id != ClientId::NONE).then_some(*client_id))
             },
             // These carry pane ids, but they only recolour the frames of the panes they find.

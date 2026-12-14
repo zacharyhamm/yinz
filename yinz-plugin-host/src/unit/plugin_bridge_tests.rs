@@ -12269,3 +12269,45 @@ fn active_unload_watchdog_retires_call() {
         3,
     );
 }
+
+#[test]
+fn manifest_reset_updates_subscribed_plugins_and_future_loads() {
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    let plugin = PluginId::new(1);
+    test.connect(&[client]);
+    test.bridge
+        .reconfigure(
+            client,
+            Some(keybinds_binding('g')),
+            Some(InputMode::Locked),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let context = test.context(1, client.get(), SUBSCRIBES_TO_INITIAL_KEYBINDS);
+    assert_eq!(context.keybinds, keybinds_binding('g'));
+    test.load(context).unwrap();
+    let instructions = test.receiver::<PluginInstruction>();
+    instructions.try_iter().for_each(drop);
+
+    let keys = Keybinds::default();
+    test.bridge
+        .update_keybinds(client, Some(keys.clone()))
+        .unwrap();
+    test.settle(plugin);
+    assert!(sent_initial_keybinds(&instructions, plugin, client, &keys));
+    let instance = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(plugin, Some(client))
+        .unwrap();
+    assert_eq!(instance.lock().unwrap().env().keybinds, keys);
+    let next = test.context(2, client.get(), "(void)");
+    assert_eq!(next.keybinds, keys);
+    assert_eq!(next.default_mode, InputMode::Locked);
+    test.bridge.unload_plugin(plugin).unwrap();
+}

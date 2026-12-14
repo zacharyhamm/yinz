@@ -10181,3 +10181,28 @@ fn client_timezone_palette_discovery_execution_and_refresh_use_current_report() 
     };
     assert_eq!(context.timezone.as_deref(), Some("Asia/Kolkata"));
 }
+
+#[test]
+fn manifest_reset_refreshes_palette_shortcuts_without_changing_mode() {
+    let mut screen = screen();
+    let receiver = screen_wired_to_server(&mut screen);
+    screen.change_mode(InputMode::Locked, None, CLIENT).unwrap();
+    let mut keys = Keybinds::default();
+    keys.0.entry(InputMode::Normal).or_default().insert(
+        KeyWithModifier::new(BareKey::Char('z')).with_alt_modifier(),
+        vec![Action::ToggleFocusFullscreen],
+    );
+    screen.update_keybinds(CLIENT, keys).unwrap();
+    screen.toggle_command_palette(CLIENT);
+    screen.command_palette_handles_input(&None, b"Fullscreen", false, CLIENT);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    let rendered = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(rendered.contains("Alt z"), "{rendered}");
+
+    screen.update_keybinds(CLIENT, Keybinds::default()).unwrap();
+    assert_eq!(screen.core.mode_info[&CLIENT].mode, InputMode::Locked);
+    assert!(screen.core.default_mode_info.keybinds.is_empty());
+    let rendered = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(rendered.contains("> Fullscreen"), "{rendered}");
+    assert!(!rendered.contains("Alt z"), "{rendered}");
+}

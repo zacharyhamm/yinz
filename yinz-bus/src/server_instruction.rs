@@ -133,6 +133,7 @@ pub enum ServerInstruction {
         change: DiskConfigChange,
         reply: tokio::sync::mpsc::UnboundedSender<DiskConfigDelivery>,
     },
+    ResetManifestKeybinds(PluginId),
     RebindKeys {
         client_id: ClientId,
         keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,

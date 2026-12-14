@@ -3261,6 +3261,11 @@ fn run_server(
                         notify_config_file_updated(&mut os_input, &session_state, &session_data)?;
                     }
                 },
+                ServerInstruction::ResetManifestKeybinds(plugin_id) => {
+                    with_session_mut(&session_data, |session| {
+                        session.reset_manifest_keybinds(plugin_id);
+                    })?;
+                },
                 ServerInstruction::RebindKeys {
                     client_id,
                     keys_to_rebind,

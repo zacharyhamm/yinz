@@ -254,6 +254,7 @@ impl ScreenInstruction {
             | Self::ListNotifications { .. }
             | Self::ListTabs { .. }
             | Self::GetCurrentTabInfo { .. }
+            | Self::UpdateKeybinds(..)
             | Self::Reconfigure { .. }
             | Self::SetApplicationThemeConfig(..)
             | Self::RerunCommandPane(..)

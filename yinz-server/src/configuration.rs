@@ -2138,6 +2138,35 @@ impl SessionMetaData {
             .context("reporting a failed config write to the plugins")
     }
 
+    /// A retiring manifest changes only its defaults. A full reload here would
+    /// reconcile background declarations before the new instance publishes its identity.
+    pub(crate) fn reset_manifest_keybinds(&mut self, plugin_id: PluginId) {
+        let configuration = &mut self.session_configuration;
+        if configuration
+            .plugin_default_keybinds
+            .remove(&plugin_id)
+            .is_none()
+        {
+            return;
+        }
+        let previous = std::mem::take(&mut configuration.effective_keybinds);
+        configuration.refresh_effective_keybinds();
+        for (&client, keys) in &configuration.effective_keybinds {
+            if previous.get(&client) == Some(keys) {
+                continue;
+            }
+            self.locked_escapes.remove(&client);
+            self.senders
+                .send_to_screen(ScreenInstruction::UpdateKeybinds(client, keys.clone()))
+                .context("updating screen keybindings after manifest retirement")
+                .non_fatal();
+            self.senders
+                .send_to_plugin(PluginInstruction::UpdateKeybinds(client, keys.clone()))
+                .context("updating plugin keybindings after manifest retirement")
+                .non_fatal();
+        }
+    }
+
     /// Reconfigure every thread for the clients whose configuration changed, each with its
     /// plugins' default keybinds filled in, and cancel their pending locked escapes.
     pub fn propagate_configuration_changes(

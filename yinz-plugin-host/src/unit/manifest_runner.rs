@@ -321,7 +321,28 @@ fn manifest_runner_background_symlink_keeps_instance() {
     let (_replacement, replacement) = fixture("pane", "");
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+    // Inspect the server FIFO before load completes and before ApplyCachedEvents
+    // can publish B. A generic RebindKeys here would reconcile A against B.
+    let server = test.receiver::<ServerInstruction>();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _probe = discovery::observe(&alias.join("plugin.kdl"), move |_, _, _, event| {
+        if event == discovery::Event::Initialized {
+            let resets: Vec<_> = server
+                .try_iter()
+                .filter_map(|(instruction, _)| match instruction {
+                    ServerInstruction::ResetManifestKeybinds(pid) => Some(pid),
+                    ServerInstruction::RebindKeys {
+                        plugin_id: Some(pid),
+                        ..
+                    } if pid == id => panic!("full reconfiguration during reload"),
+                    _ => None,
+                })
+                .collect();
+            tx.send(resets).unwrap();
+        }
+    });
     test.bridge.reload_plugin_with_id(id).unwrap();
+    assert_eq!(rx.recv_timeout(rv::default_timeout()).unwrap(), [id]);
     test.finish_reload(id);
     assert!(calls(&replacement).contains("init one argument"));
     assert_ne!(test.instance_id(id, client), instance);
@@ -618,21 +639,19 @@ fn manifest_runner_reload_releases_registrations_before_replacement() {
             }
         }
         for (instruction, _) in server.try_iter() {
-            if let ServerInstruction::RebindKeys {
-                plugin_id: Some(pid),
-                keys_to_rebind,
-                ..
-            } = instruction
-                && pid == id
-            {
-                messages.push(
-                    if keys_to_rebind.is_empty() {
-                        "reset"
-                    } else {
-                        "bind"
-                    }
-                    .into(),
-                );
+            match instruction {
+                ServerInstruction::ResetManifestKeybinds(pid) if pid == id => {
+                    messages.push("reset".into())
+                },
+                ServerInstruction::RebindKeys {
+                    plugin_id: Some(pid),
+                    keys_to_rebind,
+                    ..
+                } if pid == id => {
+                    assert!(!keys_to_rebind.is_empty());
+                    messages.push("bind".into());
+                },
+                _ => {},
             }
         }
         messages
