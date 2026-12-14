@@ -1,5 +1,6 @@
 //! Session lifecycle operations reuse the loader and its retained retry metadata.
 use super::*;
+use yinz_config::plugins::FileSelection;
 use yinz_types::cli::{PluginOperation, PluginRequest, PluginResponse, PluginState, PluginStatus};
 
 // A single diagnostic can exceed the entire IPC frame. Leave room for other
@@ -60,40 +61,54 @@ impl PluginBridge {
         run
     }
 
+    fn file_selection(&self, run: &RunPlugin) -> Option<FileSelection> {
+        let directories = [
+            self.user_plugin_dir.as_deref(),
+            self.site_plugin_dir.as_deref(),
+        ];
+        PluginConfig::select_file(run, directories.into_iter().flatten()).ok()
+    }
+
     fn normalized_location(&self, run: &RunPlugin, use_cache: bool) -> RunPluginLocation {
-        use yinz_config::plugins::FileSelection;
-        if let RunPluginLocation::File(path) = &run.location {
-            let directories = [
-                self.user_plugin_dir.as_deref(),
-                self.site_plugin_dir.as_deref(),
-            ];
-            let selection = PluginConfig::select_file(run, directories.into_iter().flatten());
-            return match selection {
-                Ok(FileSelection::Manifest(manifest)) => {
-                    RunPluginLocation::File(manifest.identity())
-                },
-                _ if use_cache && self.resolved_plugin_locations.contains_key(&run.location) => {
-                    self.resolved_plugin_locations[&run.location].clone()
-                },
-                Ok(FileSelection::Steel(Some(selected))) if selected.is_file() => {
-                    RunPluginLocation::File(yinz_runtime::common_path::source_path(
-                        &selected,
-                        &self.yinz_cwd,
-                    ))
-                },
-                _ => RunPluginLocation::File(yinz_runtime::common_path::source_path(
-                    path,
-                    &self.yinz_cwd,
-                )),
-            };
+        let RunPluginLocation::File(path) = &run.location else {
+            return run.location.clone();
+        };
+        match self.file_selection(run) {
+            Some(FileSelection::Manifest(manifest)) => RunPluginLocation::File(manifest.identity()),
+            _ if use_cache && self.resolved_plugin_locations.contains_key(&run.location) => {
+                self.resolved_plugin_locations[&run.location].clone()
+            },
+            Some(FileSelection::Steel(selected)) => self.steel_location(path, selected.as_deref()),
+            None => self.steel_location(path, None),
         }
-        run.location.clone()
+    }
+
+    fn steel_location(
+        &self,
+        path: &std::path::Path,
+        selected: Option<&std::path::Path>,
+    ) -> RunPluginLocation {
+        let source = selected.filter(|file| file.is_file()).unwrap_or(path);
+        RunPluginLocation::File(yinz_runtime::common_path::source_path(
+            source,
+            &self.yinz_cwd,
+        ))
     }
 
     pub(super) fn remember_plugin_location(&mut self, run: &RunPlugin) {
-        let normalized = self.normalize_plugin(run.clone());
-        self.resolved_plugin_locations
-            .insert(run.location.clone(), normalized.location);
+        let RunPluginLocation::File(path) = &run.location else {
+            return;
+        };
+        if self.resolved_plugin_locations.contains_key(&run.location) {
+            return;
+        }
+        // Retry metadata owns manifest identities. Pinning one here would redirect
+        // Steel grants if the same declaration later selects a script.
+        if let Some(FileSelection::Steel(selected)) = self.file_selection(run) {
+            let location = self.steel_location(path, selected.as_deref());
+            self.resolved_plugin_locations
+                .insert(run.location.clone(), location);
+        }
     }
 
     pub(super) fn refresh_loaded_plugin_location(&mut self, id: PluginId) {

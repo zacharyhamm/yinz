@@ -4589,6 +4589,44 @@ fn background_reconciliation_clears_converged_steel_ids() {
 }
 
 #[test]
+fn manifest_location_refusal_does_not_redirect_steel_grant() {
+    let first = tempdir().unwrap();
+    let second = tempdir().unwrap();
+    let directory = first.path().join("panel.scm");
+    manifest_fixture(&directory);
+    let script = second.path().join("panel.scm");
+    std::fs::write(&script, "(void)").unwrap();
+
+    let mut test = TestBridge::new();
+    test.connect(&[ClientId::new(1)]);
+    test.bridge.user_plugin_dir = Some(first.path().into());
+    let url = "file:panel.scm";
+    let run = yinz_runtime::plugin_location::run_plugin_from_url(url).unwrap();
+    let (id, _) = load_manifest(&mut test, run, REFUSAL);
+    let manifest_key = test
+        .bridge
+        .plugin_config_of_plugin_id(id)
+        .unwrap()
+        .local_manifest_key()
+        .unwrap();
+
+    // Keep the failed ID for retry and grant before the Steel file has ever loaded.
+    test.bridge.user_plugin_dir = Some(second.path().into());
+    let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
+    let permissions = vec![PermissionType::ReadFiles];
+    test.bridge
+        .grant_permissions_to_location(url, permissions.clone(), shutdown)
+        .unwrap();
+    let cache = PermissionCache::from_path(test.bridge.permission_cache_path(None).unwrap());
+    let steel_key = RunPluginLocation::File(script.canonicalize().unwrap()).to_string();
+    let stale_key =
+        RunPluginLocation::File(directory.join("plugin.kdl").canonicalize().unwrap()).to_string();
+    assert!(cache.check_permissions(steel_key, &permissions));
+    assert!(cache.get_permissions(stale_key).is_none());
+    assert!(cache.get_permissions(manifest_key).is_none());
+}
+
+#[test]
 fn manifest_location_background_replaces_steel_across_roots() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
