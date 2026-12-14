@@ -86,17 +86,45 @@ fn insert_forwarding_separator(args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
+// xflags reports help as a global parse error. Keep validating all other arguments
+// so a help flag cannot hide a typo or consume a literal operand after `--`.
+fn take_plugin_schema_help(args: &mut Vec<OsString>) -> bool {
+    if !args.first().is_some_and(|arg| arg == "plugin-schema") {
+        return false;
+    }
+
+    let mut help = false;
+    let mut literal = false;
+    args.retain(|arg| {
+        literal |= arg == "--";
+        if !literal && (arg == "--help" || arg == "-h") {
+            help = true;
+            return false;
+        }
+        true
+    });
+    help
+}
+
 fn main() -> anyhow::Result<()> {
     let shell = &Shell::new()?;
 
     // `from_vec` - unlike `from_env` - expects argv without the program name, which the separator
     // pass still needs to see so its indices line up with the tests.
-    let flags = flags::Xtask::from_vec(
-        insert_forwarding_separator(env::args_os().collect::<Vec<_>>())
-            .into_iter()
-            .skip(1)
-            .collect(),
-    )?;
+    let mut args = insert_forwarding_separator(env::args_os().collect())
+        .into_iter()
+        .skip(1)
+        .collect();
+    let help = take_plugin_schema_help(&mut args);
+    let flags = flags::Xtask::from_vec(args)?;
+    if help {
+        println!(
+            "Usage: cargo x plugin-schema [--check] [-h | --help]\n\n\
+             By default, regenerate the plugin protocol JSON Schema and reference tables.\n\
+             --check  Compare the checked-in bytes without writing."
+        );
+        return Ok(());
+    }
     let now = Instant::now();
 
     match flags.subcommand {

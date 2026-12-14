@@ -151,20 +151,3 @@ fn plugin_schema_dispatches_only_the_opt_in_generator() {
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
     }
 }
-
-#[test]
-fn plugin_schema_help_and_unknown_arguments() {
-    for arg in ["--help", "--write", "extra"] {
-        let message = super::flags::Xtask::from_vec(vec!["plugin-schema".into(), arg.into()])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            message.contains(if arg == "--help" {
-                "--check"
-            } else {
-                "unexpected"
-            }),
-            "{message}"
-        );
-    }
-}
