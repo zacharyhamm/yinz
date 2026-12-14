@@ -5175,3 +5175,70 @@ fn manifest_location_inspect_scheme_link_uses_fresh_canonical_keys() {
         }
     }
 }
+
+#[test]
+fn manifest_location_inspect_native_scheme_retarget_avoids_plain_link_cache() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    use yinz_types::cli::PluginOperation::Inspect;
+
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let root = test._dirs[0].path().canonicalize().unwrap();
+    let link = root.join("link.scm");
+    let first = root.join("1.scm");
+    let context = test.context(1, 1, SOURCE);
+    test.load(context).unwrap();
+    symlink(&first, &link).unwrap();
+    let mut run = RunPlugin {
+        location: RunPluginLocation::File(link.clone()),
+        ..Default::default()
+    };
+    let mut plain = lifecycle_request(Inspect, &run);
+    plain.target = Some(link.to_str().unwrap().into());
+    let selected = test.bridge.plugin_request(plain, client).unwrap().plugins;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, PluginId::new(1));
+
+    let native = root
+        .join(std::ffi::OsStr::from_bytes(b"\xff"))
+        .join("2.scm");
+    std::fs::create_dir(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, SOURCE).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    symlink(&native, &link).unwrap();
+    // Both Inspect requests carry the UTF-8 declaration in place of the native File.
+    run.declared_path = Some(link.clone());
+    let requests = ["alias".to_owned(), format!("file:{}", link.display())].map(|target| {
+        let mut request = lifecycle_request(Inspect, &run);
+        request.target = Some(target);
+        request
+    });
+    for request in &requests {
+        let selected = test.bridge.plugin_request(request.clone(), client).unwrap();
+        assert!(selected.plugins.is_empty(), "{:?}", selected.plugins);
+    }
+
+    // Inspect can report a selected source before its worker starts.
+    test.bridge.loading_plugins.insert((
+        PluginId::new(2),
+        RunPlugin {
+            location: RunPluginLocation::File(native.clone()),
+            ..Default::default()
+        },
+    ));
+    for request in requests {
+        let selected = test.bridge.plugin_request(request, client).unwrap().plugins;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, PluginId::new(2));
+        assert_eq!(selected[0].state, yinz_types::cli::PluginState::Loading);
+        assert_eq!(
+            selected[0].location,
+            url::Url::from_file_path(&native).unwrap().as_str()
+        );
+    }
+    assert_eq!(
+        test.bridge.resolved_plugin_locations[&run.location],
+        RunPluginLocation::File(first)
+    );
+}

@@ -113,15 +113,38 @@ fn wire_inspect(name: &str, config: &super::Config) -> yinz_types::cli::PluginRe
     request
 }
 
+fn file_status(
+    path: &std::path::Path,
+    state: yinz_types::cli::PluginState,
+) -> yinz_types::cli::PluginResponse {
+    use yinz_types::{
+        cli::{PluginResponse, PluginStatus},
+        internal_ids::PluginId,
+    };
+    PluginResponse {
+        plugins: vec![PluginStatus {
+            id: PluginId::new(7),
+            location: url::Url::from_file_path(path).unwrap().into(),
+            state,
+            configuration: Default::default(),
+            background: true,
+            shared: false,
+            clients: vec![],
+            pending_permissions: vec![],
+            latest_error: None,
+            pane: None,
+        }],
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn inspect_native_destination_and_retained_status_preserve_bytes() {
     use std::os::unix::{ffi::OsStringExt, fs::symlink};
     use yinz_server::plugin_authoring::LogIdentity;
     use yinz_types::{
-        cli::{PluginResponse, PluginState, PluginStatus},
+        cli::{PluginResponse, PluginState},
         input::layout::RunPluginOrAlias,
-        internal_ids::PluginId,
     };
     let cwd = std::env::current_dir().unwrap();
     let tmp = tempfile::tempdir_in(&cwd).unwrap();
@@ -177,22 +200,7 @@ fn inspect_native_destination_and_retained_status_preserve_bytes() {
     )
     .unwrap();
     assert!(start.candidates.contains(&run));
-    let mut response = PluginResponse {
-        plugins: vec![PluginStatus {
-            id: PluginId::new(7),
-            location: url::Url::from_file_path(first.join("plugin.kdl"))
-                .unwrap()
-                .into(),
-            state: PluginState::Failed,
-            configuration: Default::default(),
-            background: true,
-            shared: false,
-            clients: vec![],
-            pending_permissions: vec![],
-            latest_error: None,
-            pane: None,
-        }],
-    };
+    let mut response = file_status(&first.join("plugin.kdl"), PluginState::Failed);
     fs::remove_file(&link).unwrap();
     symlink(&second, &link).unwrap();
     config.plugins.aliases.insert(
@@ -229,14 +237,23 @@ fn inspect_native_destination_and_retained_status_preserve_bytes() {
 
 #[test]
 #[cfg(unix)]
-fn inspect_keeps_distinct_scheme_keys_on_retarget() {
+fn inspect_scheme_retarget_preserves_status_and_offline_markers() {
+    use std::os::unix::ffi::OsStrExt;
+    use yinz_server::plugin_authoring::LogIdentity;
+    use yinz_types::cli::{PluginResponse, PluginState};
     let cwd = std::env::current_dir().unwrap();
     let tmp = tempfile::tempdir_in(&cwd).unwrap();
     let link = tmp.path().join("link.scm");
     let url = format!("file:{}", link.strip_prefix(&cwd).unwrap().display());
-    for name in ["a.scm", "b.scm"] {
-        let file = tmp.path().join(name);
+    let log = tmp.path().join("log");
+    let mut markers = vec![];
+    for name in [b"a.scm".as_slice(), b"b.scm", b"\xff.scm"] {
+        let file = tmp.path().join(std::ffi::OsStr::from_bytes(name));
         fs::write(&file, "").unwrap();
+        let location = RunPluginLocation::File(file.clone());
+        let marker = LogIdentity::new(&location, &file, &cwd).marker();
+        markers.push(marker.clone());
+        fs::write(&log, markers.join("\n")).unwrap();
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let mut config = super::Config::default();
         config.plugins.aliases.insert(
@@ -245,8 +262,25 @@ fn inspect_keeps_distinct_scheme_keys_on_retarget() {
         );
         for target in ["alias", &url] {
             let run = wire_inspect(target, &config).fallback.unwrap();
-            assert_eq!(run.location, RunPluginLocation::File(file.clone()));
+            let wire_path = if file.to_str().is_some() {
+                &file
+            } else {
+                &link
+            };
+            assert_eq!(run.location, RunPluginLocation::File(wire_path.clone()));
             assert_eq!(run.declared_path.as_ref(), Some(&link));
+            assert_eq!(
+                PluginConfig::select_in(&run, []).unwrap().location,
+                location
+            );
+            let status = file_status(&file, PluginState::Loading);
+            let unloaded = PluginResponse { plugins: vec![] };
+            for response in [None, Some(&unloaded), Some(&status)] {
+                let output =
+                    super::plugin_log_output(target, response, Some(&config), None, None, &log, 10)
+                        .unwrap();
+                assert_eq!(output, format!("{marker}\n"));
+            }
         }
         fs::remove_file(&link).unwrap();
     }

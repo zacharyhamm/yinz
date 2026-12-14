@@ -479,7 +479,22 @@ impl PluginBridge {
             .strip_prefix("plugin_")
             .and_then(|id| id.parse::<u32>().ok())
             .map(PluginId::new);
-        let fallback = request.fallback;
+        let mut fallback = request.fallback;
+        // Inspect sends the declaration twice when JSON cannot carry the
+        // canonical File. Recover that Scheme key before consulting the cache:
+        // a plain path query may have pinned the link to an earlier source.
+        if request.operation == PluginOperation::Inspect
+            && by_id.is_none()
+            && let Some(run) = &mut fallback
+            && let RunPluginLocation::File(path) = &run.location
+            && run.declared_path.as_ref() == Some(path)
+            && let Ok(selected) = self.select_plugin(run)
+            && selected.local_manifest().is_none()
+            && let RunPluginLocation::File(native) = selected.location
+            && native.to_str().is_none()
+        {
+            run.location = RunPluginLocation::File(native);
+        }
         // Only the session knows the search roots. Probe plain relative paths
         // for manifests without adding a Scheme fallback or pinning the probe.
         let manifest = fallback
