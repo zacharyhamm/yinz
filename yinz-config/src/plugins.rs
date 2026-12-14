@@ -320,11 +320,9 @@ impl PluginConfig {
                 },
                 Err(e) => {
                     let message = format!("failed to read the plugin at '{}'", path.display());
-                    // A stale alias can have a former directory replaced by a file.
-                    // Preserve the native error for check and other selection callers.
-                    if kind != PluginEntry::Manifest
-                        && e.kind() == std::io::ErrorKind::NotADirectory
-                    {
+                    // This lookup precedes directory selection. Once a directory
+                    // is selected below, errors belong to its manifest instead.
+                    if kind != PluginEntry::Manifest {
                         return Err(e).context(NonManifestFile(message));
                     }
                     return Err(e).context(message);

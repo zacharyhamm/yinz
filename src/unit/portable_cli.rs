@@ -2370,6 +2370,70 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_scheme_selection_errors_precede_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| cli(root, args).output().unwrap();
+        fs::write(root.join("old"), "former directory").unwrap();
+        let long = format!("{}.scm", "a".repeat(252));
+        fs::write(
+            root.join("config.kdl"),
+            format!(
+                r#"user_plugin_dir "{}"
+plugins {{ unavailable location="file:./{long}"; }}"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        let too_long = std::io::Error::from_raw_os_error(nix::libc::ENAMETOOLONG).to_string();
+        failure(run(&["check", "unavailable", "--json"]), &too_long);
+        failure(
+            run(&["write", "unavailable", "--file", "missing"]),
+            &too_long,
+        );
+        for (path, errno) in [
+            ("old/demo.scm", nix::libc::ENOTDIR),
+            (long.as_str(), nix::libc::ENAMETOOLONG),
+        ] {
+            let reason = std::io::Error::from_raw_os_error(errno).to_string();
+            let url = format!("file:./{path}");
+            for args in [
+                &["check", &url, "--json"][..],
+                &["check", "--file", path, "--json"],
+                &["check", &format!("./{path}"), "--json"],
+            ] {
+                let out = run(args);
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains(path),
+                    "{out:?}"
+                );
+                failure(out, &reason);
+            }
+        }
+        failure(
+            run(&["check", "folder/sub/demo.scm", "--json"]),
+            "at most one folder",
+        );
+
+        // Once a directory is selected, the child manifest owns the diagnostic.
+        fs::create_dir(root.join("demo.scm")).unwrap();
+        fs::write(root.join("demo.scm/plugin.kdl"), "invalid").unwrap();
+        for args in [
+            &["check", "file:./demo.scm", "--json"][..],
+            &["check", "--file", "demo.scm", "--json"],
+            &["check", "./demo.scm", "--json"],
+        ] {
+            let out = run(args);
+            assert!(!out.status.success());
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let diagnostic = report["diagnostics"][0].as_str().unwrap();
+            assert!(
+                diagnostic.contains("plugin.kdl") && diagnostic.contains("unknown manifest field")
+            );
+        }
+    }
+
+    #[test]
     fn manifest_cli_stale_alias_keeps_managed_scheme_destination() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2399,15 +2463,9 @@ plugins {{
         }
         failure(run(&["check", "wasm"]), "unsupported");
         failure(run(&["check", "stale"]), &reason);
-        for args in [
-            &["check", "stale", "--json"][..],
-            &["check", "file:./old/demo.scm", "--json"],
-            &["check", "--file", "old/demo.scm", "--json"],
-        ] {
-            let out = run(args);
-            assert!(String::from_utf8_lossy(&out.stderr).contains("demo.scm"));
-            failure(out, &reason);
-        }
+        let stale = run(&["check", "stale", "--json"]);
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("demo.scm"));
+        failure(stale, &reason);
         let broken = run(&["check", "broken", "--json"]);
         assert!(!broken.status.success());
         let report: Value = serde_json::from_slice(&broken.stdout).unwrap();

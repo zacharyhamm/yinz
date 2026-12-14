@@ -9,7 +9,9 @@ use yinz_config::{
     config::Config,
     plugins::{FileSelection, ManifestSelection, NonManifestFile, PluginConfig},
 };
-use yinz_server::plugin_authoring::{git, manifest, resolve_explicit_plugin_path};
+use yinz_server::plugin_authoring::{
+    authoring::is_script_plugin, git, manifest, resolve_explicit_plugin_path,
+};
 use yinz_types::{authoring::PluginCheckReport, input::layout::RunPluginLocation};
 
 pub(super) struct Targets<'a> {
@@ -18,6 +20,14 @@ pub(super) struct Targets<'a> {
     pub bootstrap: Option<PathBuf>,
     pub data: &'a Path,
 }
+
+#[derive(Clone, Copy)]
+enum SelectionMode {
+    Check,
+    UnitTest,
+    Mutation,
+}
+
 struct Selected {
     selection: ManifestSelection,
     pin: Option<PathBuf>,
@@ -30,7 +40,7 @@ impl Targets<'_> {
         &self,
         name: Option<&str>,
         file: Option<&Path>,
-        guard: bool,
+        mode: SelectionMode,
     ) -> Result<Option<Selected>> {
         let mut alias = None;
         let mut pin = None;
@@ -51,7 +61,7 @@ impl Targets<'_> {
                 // Direct Scheme URLs use the resolved filename, even for an
                 // extensionless link. The URL parser preserves a plugin.kdl leaf.
                 if let RunPluginLocation::File(path) = &url.location
-                    && yinz_server::plugin_authoring::authoring::is_script_plugin(path)
+                    && is_script_plugin(path)
                     && path.is_file()
                 {
                     return Ok(None);
@@ -91,13 +101,19 @@ impl Targets<'_> {
                         resolve_explicit_plugin_path(name, &std::env::current_dir()?)?
                     {
                         manifest::file(&path)
+                    } else if matches!(mode, SelectionMode::Check)
+                        && is_script_plugin(Path::new(name.trim()))
+                    {
+                        // Explicit managed Scheme names never probe for a manifest.
+                        // Leave name validation and diagnostics to the Scheme command.
+                        return Ok(None);
                     } else {
                         manifest::managed(
                             self.dir
                                 .as_deref()
                                 .context("no plugin folder is configured")?,
                             name,
-                            guard,
+                            matches!(mode, SelectionMode::Mutation),
                         )?
                     }
                 },
@@ -126,11 +142,15 @@ impl Targets<'_> {
 
     pub fn guard(&self, name: &str, operation: &str) -> Result<()> {
         // Unit tests check the selected leaf in testing::run and allow linked parents.
-        let guard_links = operation != "test";
+        let mode = if operation == "test" {
+            SelectionMode::UnitTest
+        } else {
+            SelectionMode::Mutation
+        };
         let alias = self
             .config
             .is_some_and(|config| config.plugins.aliases.contains_key(name));
-        match self.select(Some(name), None, guard_links) {
+        match self.select(Some(name), None, mode) {
             Ok(Some(target)) => {
                 return manifest::require_scheme(
                     &target.selection.selected,
@@ -138,13 +158,21 @@ impl Targets<'_> {
                     operation,
                 )
             },
-            Err(error) if alias && error.is::<NonManifestFile>() => {},
+            // A former alias parent replaced by a file is stale. Other I/O
+            // failures (including denied traversal) still block mutations.
+            Err(error)
+                if alias
+                    && error.is::<NonManifestFile>()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_none_or(|e| e.kind() == std::io::ErrorKind::NotADirectory) => {},
             Err(error) => return Err(error),
             Ok(None) => {},
         }
         if alias && let Some(dir) = self.dir.as_deref() {
             // A Scheme or builtin alias does not redirect a managed mutation.
-            let destination = manifest::managed(dir, name, guard_links)?;
+            let destination =
+                manifest::managed(dir, name, matches!(mode, SelectionMode::Mutation))?;
             manifest::require_scheme(&destination, None, operation)?;
         }
         Ok(())
@@ -157,7 +185,7 @@ impl Targets<'_> {
         json: bool,
         handshake: bool,
     ) -> Result<bool> {
-        let target = match self.select(name, file, false) {
+        let target = match self.select(name, file, SelectionMode::Check) {
             Ok(Some(target)) => target,
             Ok(None) => {
                 if handshake {
