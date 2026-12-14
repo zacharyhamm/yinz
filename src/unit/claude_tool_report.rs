@@ -1,14 +1,13 @@
 use super::*;
-use nix::poll::{poll, PollFd, PollFlags};
 use serde_json::{json, Value};
-use std::{fs, os::fd::AsFd};
+use std::fs;
 
 #[test]
 fn claude_reporter_delivers_pre_tool_use_before_writing_evidence() {
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let interprocess::local_socket::Listener::UdSocket(listener) = listener(root);
+    let listener = listener(root);
     let _supervisor = pane_routing::Supervisor::new(root, "report-test", 7);
     let claude = root.join("claude");
     yinz_test_support::write_warm_script(&claude, "\"$@\"\nexit $?");
@@ -62,21 +61,7 @@ fn claude_reporter_delivers_pre_tool_use_before_writing_evidence() {
             .to_string(),
         );
 
-        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-        assert_eq!(
-            poll(&mut fds, 5000u16).unwrap(),
-            1,
-            "report never reached the session"
-        );
-        let mut receiver =
-            IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap().into());
-        receiver
-            .set_recv_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg()
-        else {
-            panic!("expected PreToolUse report");
-        };
+        let (receiver, report) = receive_report(&listener, &mut child);
         assert_eq!(report.event.unwrap().hook, "PreToolUse");
         if acknowledge {
             receiver

@@ -59,11 +59,20 @@ impl Supervisor {
                 read_msg::<ServerToHostMsg, _>(&mut stream).unwrap(),
                 Some(ServerToHostMsg::Query)
             ));
-            write_msg(
-                &mut stream,
-                &HostToServerMsg::Status(state.lock().unwrap().clone()),
-            )
-            .unwrap();
+            let status = HostToServerMsg::Status(state.lock().unwrap().clone());
+            // The hook watchdog can close this query before we reply. Keep
+            // serving later queries, but surface any other fixture failure.
+            if let Err(error) = write_msg(&mut stream, &status) {
+                assert!(
+                    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        )
+                    }),
+                    "{error:#}"
+                );
+            }
         });
         Self {
             status,
@@ -80,6 +89,19 @@ impl Drop for Supervisor {
         self.thread.take().unwrap().join().unwrap();
     }
 }
+#[test]
+fn supervisor_answers_after_a_reporter_abandons_its_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(dir.path(), "owner", 42);
+    let mut abandoned = std::os::unix::net::UnixStream::connect(&supervisor.path).unwrap();
+    // Close the reply direction before sending so the supervisor cannot win the race.
+    abandoned.shutdown(std::net::Shutdown::Read).unwrap();
+    write_msg(&mut abandoned, &ServerToHostMsg::Query).unwrap();
+    let reply = yinz_process::pty_host::client::query(&supervisor.path);
+    drop(supervisor);
+    assert_eq!(reply.unwrap().terminal_id, 42);
+}
+
 struct Session {
     probes: Arc<AtomicUsize>,
     messages: mpsc::Receiver<ClientToServerMsg>,

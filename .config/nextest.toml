@@ -201,6 +201,13 @@ filter = '(package(yinz-muse) & test(=tests::reports_reach_the_bound_pane_and_no
 threads-required = "num-test-threads"
 priority = 100
 
+# These reporters also have to resolve the pane through a test supervisor
+# inside the one-second hook deadline.
+[[profile.unit.overrides]]
+filter = 'binary(agent_report) & (test(=claude_tool_report::claude_reporter_delivers_pre_tool_use_before_writing_evidence) | test(=daemon_hooks_use_the_registered_conversation_and_ignore_inherited_targets))'
+threads-required = "num-test-threads"
+priority = 100
+
 # Native Claude observers use real bounded reporters; keep their latency/acknowledgement
 # checks isolated when the broader unit profile schedules other binaries too.
 [[profile.unit.overrides]]

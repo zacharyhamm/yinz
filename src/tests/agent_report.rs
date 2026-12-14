@@ -75,6 +75,37 @@ fn listener(dir: &std::path::Path) -> interprocess::local_socket::Listener {
         .unwrap()
 }
 
+// A watchdog exit during pane lookup leaves no session connection to accept.
+fn receive_report(
+    listener: &interprocess::local_socket::Listener,
+    child: &mut Child,
+) -> (
+    IpcReceiverWithContext<ClientToServerMsg>,
+    yinz_types::agent::report::AgentReport,
+) {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::os::fd::AsFd;
+
+    let interprocess::local_socket::Listener::UdSocket(socket) = listener;
+    let mut fds = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
+    if poll(&mut fds, 5000u16).unwrap() == 0 {
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        panic!("report never reached the session, reporter exit status {status:?}");
+    }
+    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
+    receiver
+        .set_recv_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) = receiver.recv_client_msg() else {
+        panic!("expected agent report");
+    };
+    (receiver, report)
+}
+
 fn agent_command(dir: &std::path::Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
     command
@@ -173,12 +204,7 @@ fn daemon_hooks_use_the_registered_conversation_and_ignore_inherited_targets() {
             })
             .to_string(),
         );
-        let mut receiver =
-            IpcReceiverWithContext::<ClientToServerMsg>::new(listener.accept().unwrap());
-        let report = match receiver.recv_client_msg() {
-            IpcRecv::Msg(ClientToServerMsg::AgentReport(report), _) => report,
-            _ => panic!("expected mapped report"),
-        };
+        let (receiver, report) = receive_report(&listener, &mut child);
         assert_eq!(
             report.pane_id,
             yinz_types::data::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(15))
