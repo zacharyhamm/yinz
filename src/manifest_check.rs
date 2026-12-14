@@ -134,7 +134,7 @@ impl Targets<'_> {
             Ok(Some(target)) => {
                 return manifest::require_scheme(
                     &target.selection.selected,
-                    target.pin.as_deref(),
+                    target.pin.as_deref().map(|root| (root, name)),
                     operation,
                 )
             },
@@ -170,6 +170,7 @@ impl Targets<'_> {
                 }
                 return Ok(false);
             },
+            Err(error) if error.is::<NonManifestFile>() => return Err(error),
             Err(error) => {
                 return print_report(&manifest::failure(format!("{error:#}")), json, None)
                     .map(|_| true)

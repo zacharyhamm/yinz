@@ -2399,6 +2399,20 @@ plugins {{
         }
         failure(run(&["check", "wasm"]), "unsupported");
         failure(run(&["check", "stale"]), &reason);
+        for args in [
+            &["check", "stale", "--json"][..],
+            &["check", "file:./old/demo.scm", "--json"],
+            &["check", "--file", "old/demo.scm", "--json"],
+        ] {
+            let out = run(args);
+            assert!(String::from_utf8_lossy(&out.stderr).contains("demo.scm"));
+            failure(out, &reason);
+        }
+        let broken = run(&["check", "broken", "--json"]);
+        assert!(!broken.status.success());
+        let report: Value = serde_json::from_slice(&broken.stdout).unwrap();
+        let diagnostic = report["diagnostics"][0].as_str().unwrap();
+        assert!(diagnostic.contains("plugin.kdl") && diagnostic.contains(&reason));
         failure(run(&["write", "broken", "--file", "missing"]), &reason);
         for name in ["wasm", "stale"] {
             let path = managed.join(format!("{name}.scm"));
@@ -2763,6 +2777,26 @@ build "./build""#,
         let run = || cli(root, &["check", "pinned", "--json"]).output().unwrap();
         assert_eq!(success(run())["diagnostics"], json!([]));
         assert!(!root.join("started").exists());
+        for args in [
+            &["format", "pinned"][..],
+            &["write", "pinned", "--file", "missing"],
+            &["edit", "pinned", "--file", "missing"],
+            &["test", "pinned", "--kind", "unit"],
+        ] {
+            let out = cli(root, args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(r#"yinz plugins check "pinned""#)
+                    && err.contains("same configuration")
+                    && err.contains("local development checkout")
+                    && !err.contains("--file"),
+                "{err}"
+            );
+            if matches!(args[0], "write" | "edit") {
+                assert!(err.contains("plugin source or plugin.kdl"), "{err}");
+            }
+            failure(out, "custom");
+        }
         fs::remove_file(checkout.join("entry")).unwrap();
         let out = run();
         assert!(!out.status.success());

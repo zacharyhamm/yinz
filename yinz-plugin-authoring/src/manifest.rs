@@ -111,18 +111,25 @@ pub fn file_diagnostic(error: &anyhow::Error) -> Option<String> {
     }
 }
 
-fn refusal(operation: &str, name: &str) -> String {
+fn refusal(operation: &str, name: &str, alias: Option<&str>) -> String {
     let alternative = match operation {
         "format" => "use the runner's formatter",
         "test" => "use the runner's unit test command",
         _ => "edit the plugin source or plugin.kdl directly",
     };
-    format!("{operation} is Scheme-only. For manifest runner {name:?}, {alternative}, then run yinz plugins check --file ./plugin.kdl from the plugin directory")
+    let guidance = match alias {
+        Some(alias) => format!(
+            " in a local development checkout, then run yinz plugins check {alias:?} with the same configuration to verify the configured revision"
+        ),
+        None => ", then run yinz plugins check --file ./plugin.kdl from the plugin directory".into(),
+    };
+    format!("{operation} is Scheme-only. For manifest runner {name:?}, {alternative}{guidance}")
 }
 
-pub fn require_scheme(path: &Path, pin: Option<&Path>, operation: &str) -> Result<()> {
+pub fn require_scheme(path: &Path, git: Option<(&Path, &str)>, operation: &str) -> Result<()> {
     if explicit(path) {
-        bail!("{}", refusal(operation, &declaration(path, pin)?))
+        let (pin, alias) = git.unzip();
+        bail!("{}", refusal(operation, &declaration(path, pin)?, alias))
     }
     Ok(())
 }
@@ -174,7 +181,7 @@ pub fn format_refusal(path: &Path, source: &str) -> PluginCheckReport {
             let mut report = declarations(&manifest, lines);
             report
                 .diagnostics
-                .push(refusal("format", runner(&manifest)));
+                .push(refusal("format", runner(&manifest), None));
             report
         },
         Err(error) => failure(error),
