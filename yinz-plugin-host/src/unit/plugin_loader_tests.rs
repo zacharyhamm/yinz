@@ -4731,6 +4731,48 @@ fn manifest_location_refusal_does_not_redirect_steel_grant() {
 }
 
 #[test]
+fn manifest_location_background_keeps_independent_missing_steel_retry() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("panel.scm");
+    let declaration = RunPluginOrAlias::RunPlugin(RunPlugin {
+        location: RunPluginLocation::File(path.clone()),
+        ..Default::default()
+    });
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let (steel, _) = test
+        .bridge
+        .start_background_plugin(declaration.clone(), client, true)
+        .unwrap();
+    manifest_error(&mut test, steel, "failed to find the plugin");
+
+    manifest_fixture(&path);
+    let manifest = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins([declaration.clone()].into(), client)
+        .unwrap();
+    assert_ne!(test.bridge.next_plugin_id(), manifest);
+    manifest_error(&mut test, manifest, REFUSAL);
+
+    let next = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins([declaration].into(), client)
+        .unwrap();
+    assert_eq!(test.bridge.next_plugin_id(), next);
+    test.bridge
+        .reconcile_background_plugins(Default::default(), client)
+        .unwrap();
+    assert!(test.bridge.run_plugin_of_plugin_id(manifest).is_none());
+    assert!(test
+        .bridge
+        .plugin_config_of_plugin_id(steel)
+        .unwrap()
+        .manifest
+        .is_none());
+}
+
+#[test]
 fn manifest_location_background_replaces_steel_across_roots() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();

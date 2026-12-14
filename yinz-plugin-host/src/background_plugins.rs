@@ -168,16 +168,23 @@ impl PluginBridge {
         self.normalize_plugin(run)
     }
 
-    fn matches_location(&self, id: PluginId, run: &RunPlugin, target: &RunPlugin) -> bool {
+    // Only fall back to source matching when neither side is a local manifest.
+    // An unresolved Steel retry's declaration may now point to a manifest directory.
+    fn matches_manifest(&self, id: PluginId, target_key: Option<&str>) -> Option<bool> {
         let loaded_key = self
             .plugin_config_of_plugin_id(id)
             .and_then(|config| config.local_manifest_key());
+        (loaded_key.is_some() || target_key.is_some())
+            .then_some(loaded_key.as_deref() == target_key)
+    }
+
+    fn matches_location(&self, id: PluginId, run: &RunPlugin, target: &RunPlugin) -> bool {
         let target_key = self
             .select_plugin(target)
             .ok()
             .and_then(|config| config.local_manifest_key());
-        if loaded_key.is_some() || target_key.is_some() {
-            return loaded_key == target_key;
+        if let Some(matches) = self.matches_manifest(id, target_key.as_deref()) {
+            return matches;
         }
         let declaration = |run: &RunPlugin| match &run.location {
             RunPluginLocation::File(path) => Some(
@@ -247,18 +254,26 @@ impl PluginBridge {
             .get_run_plugin()
             .context("unknown plugin alias")?;
         self.remember_plugin_location(&run);
-        self.select_plugin(&run)
+        let selected = self
+            .select_plugin(&run)
             .with_context(|| format!("Failed to resolve plugin: {}", run.location))?;
         // A declaration can select a different script after a search root changes.
         // Configuration adds that source even when the old one is still wanted.
-        let configured_location = (!independent).then(|| self.normalized_location(&run, false));
+        let configured_location = (!independent).then(|| {
+            (
+                self.normalized_location(&run, false),
+                selected.local_manifest_key(),
+            )
+        });
         let existing = self.identities().into_iter().find(|(id, other)| {
             other.configuration.without_caller_context()
                 == run.configuration.without_caller_context()
                 && match &configured_location {
-                    Some(location) => {
-                        self.loaded_plugin_identity(*id, other.clone()).location == *location
-                    },
+                    Some((location, key)) => self
+                        .matches_manifest(*id, key.as_deref())
+                        .unwrap_or_else(|| {
+                            self.loaded_plugin_identity(*id, other.clone()).location == *location
+                        }),
                     None => self.matches_location(*id, other, &run),
                 }
         });
