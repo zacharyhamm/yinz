@@ -234,7 +234,7 @@ pub fn format_file(path: &Path, check: bool, cache_dir: &Path) -> anyhow::Result
     if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
         anyhow::bail!("refusing to format through a symlink");
     }
-    crate::manifest::require_scheme(&crate::manifest::file(path), None, "format")?;
+    crate::manifest::require_scheme(&crate::manifest::file(path)?, None, "format")?;
     let source = crate::limits::read_source(path)?;
     let report = check_source(
         path,

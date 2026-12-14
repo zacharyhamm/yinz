@@ -73,7 +73,7 @@ pub fn run(
         bail!("test selection refuses symlinks");
     }
     if options.kind == PluginTestKind::Unit {
-        let selected = yinz_plugin_authoring::manifest::file(path);
+        let selected = yinz_plugin_authoring::manifest::file(path)?;
         if selected == path || selected.try_exists()? || selected.is_symlink() {
             yinz_plugin_authoring::manifest::require_scheme(&selected, None, "test")?;
         }

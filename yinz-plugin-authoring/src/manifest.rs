@@ -9,7 +9,7 @@ use std::{
 use yinz_config::{config::PluginRunners, plugin_manifest::*, plugins::ManifestSelection};
 use yinz_types::{
     authoring::{OutlineEntry, OutlineKind, PluginCheckReport},
-    input::plugins::{plugin_entry, PluginEntry, MANIFEST_NAME},
+    input::plugins::{plugin_entry, PluginEntry, PluginsConfigError, MANIFEST_NAME},
 };
 
 pub fn explicit(path: &Path) -> bool {
@@ -24,7 +24,7 @@ pub fn managed(dir: &Path, name: &str, guard_links: bool) -> Result<PathBuf> {
         return Ok(scheme);
     }
     let candidate = if explicit(&target) {
-        file(&target)
+        file(&target)?
     } else {
         let candidate = target.join(MANIFEST_NAME);
         match fs::symlink_metadata(&candidate) {
@@ -60,19 +60,26 @@ pub fn managed(dir: &Path, name: &str, guard_links: bool) -> Result<PathBuf> {
     Ok(candidate)
 }
 
-pub fn file(path: &Path) -> PathBuf {
+pub fn file(path: &Path) -> Result<PathBuf> {
+    // Classify the declared leaf before directory expansion, just like file: URLs.
+    let kind = plugin_entry(path);
+    if kind == PluginEntry::Lua {
+        bail!(PluginsConfigError::UnsupportedLuaPlugin(
+            path.display().to_string()
+        ));
+    }
     // A directory can itself be called plugin.kdl. Never follow a link
     // with that name to decide whether it is a directory.
-    let directory = if explicit(path) {
+    let directory = if kind == PluginEntry::Manifest {
         fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
     } else {
         path.is_dir()
     };
-    if directory {
+    Ok(if directory {
         path.join(MANIFEST_NAME)
     } else {
         path.to_owned()
-    }
+    })
 }
 
 pub fn runner(manifest: &PluginManifest) -> &str {

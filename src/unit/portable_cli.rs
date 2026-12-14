@@ -2341,6 +2341,43 @@ plugins {{
     }
 
     #[test]
+    fn manifest_cli_lua_directory_requires_explicit_manifest() {
+        let dir = fixture();
+        let root = dir.path();
+        let plugins = root.join("plugins");
+        fs::rename(plugins.join("demo"), plugins.join("demo.lua")).unwrap();
+        fs::write(
+            plugins.join("demo.lua/plugin.kdl"),
+            "runner \"custom\"\nentrypoint \"entry\"",
+        )
+        .unwrap();
+        let check = |args: &[&str]| {
+            command(root)
+                .current_dir(&plugins)
+                .args(["--config", "../config.kdl", "plugins", "check"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for target in [
+            &["demo.lua"][..],
+            &["./demo.lua"],
+            &["--file", "demo.lua"],
+            &["file:./demo.lua"],
+        ] {
+            failure(check(target), "Lua plugins are no longer supported");
+            let out = check(&[target, &["--handshake", "--json"]].concat());
+            assert!(!out.status.success(), "{out:?}");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let message = report["diagnostics"][0].as_str().unwrap();
+            assert!(message.contains("migrate to Steel Scheme"), "{message}");
+        }
+        assert!(!root.join("started").exists());
+        success(check(&["./demo.lua/plugin.kdl", "--handshake", "--json"]));
+        assert!(root.join("started").exists());
+    }
+
+    #[test]
     fn manifest_cli_directory_named_like_manifest() {
         let dir = fixture();
         let root = dir.path();

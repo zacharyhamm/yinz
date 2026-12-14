@@ -46,7 +46,7 @@ impl Targets<'_> {
         let mut pin = None;
         let mut selected = None;
         let path = if let Some(path) = file {
-            manifest::file(path)
+            manifest::file(path)?
         } else if let Some(name) = name {
             alias = self
                 .config
@@ -100,7 +100,7 @@ impl Targets<'_> {
                     if let Some(path) =
                         resolve_explicit_plugin_path(name, &std::env::current_dir()?)?
                     {
-                        manifest::file(&path)
+                        manifest::file(&path)?
                     } else if matches!(mode, SelectionMode::Check)
                         && is_script_plugin(Path::new(name.trim()))
                     {
