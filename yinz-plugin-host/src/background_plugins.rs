@@ -126,7 +126,14 @@ impl PluginBridge {
                 .iter_mut()
                 .filter(|entry| entry.id == id)
             {
-                configured.location = RunPluginLocation::File(source.clone());
+                configured.location = if metadata.config.manifest.is_some() {
+                    metadata.config.location.clone()
+                } else {
+                    RunPluginLocation::File(source.clone())
+                };
+            }
+            if metadata.config.manifest.is_some() {
+                return;
             }
             // Refresh only this declaration, not every alias of its previous source.
             self.resolved_plugin_locations.insert(

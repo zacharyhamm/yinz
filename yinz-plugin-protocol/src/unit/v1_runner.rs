@@ -556,9 +556,17 @@ fn manifest(
     assert_eq!(init.runner, Json::Null);
     let mut args = std::env::args().skip(2);
     let label = args.next().expect("label");
-    if let Some(entry) = init.entry {
-        assert_eq!(entry, root.join("entry.data"));
+    if mode == "manifest-configured" {
+        assert!(matches!(init.plugin.location, RunPluginLocation::Git(_)));
+        let entry = root.join("entry.data");
+        assert_eq!(init.entry.as_ref(), Some(&entry));
         assert_eq!(args.next().as_deref(), entry.to_str());
+    } else {
+        assert_eq!(init.entry, None);
+        assert_eq!(
+            init.plugin.location,
+            RunPluginLocation::File(root.join("plugin.kdl"))
+        );
     }
     assert!(args.next().is_none());
     let mut log = std::fs::OpenOptions::new()

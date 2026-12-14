@@ -871,6 +871,11 @@ impl PluginMap {
         let path = &metadata.config.path;
         let location =
             RunPluginLocation::File(path.canonicalize().unwrap_or_else(|_| path.clone()));
+        if metadata.config.manifest.is_some() {
+            // Only the screen needs the declared path. The instance and its metadata
+            // already carry the physical plugin.kdl selected during preparation.
+            return Some(location);
+        }
         metadata.config.location = location.clone();
         for ((id, _), host) in &mut self.instance_hosts {
             if *id == plugin_id {

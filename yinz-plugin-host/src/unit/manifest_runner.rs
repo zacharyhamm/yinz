@@ -294,6 +294,68 @@ fn manifest_runner_grants() {
 }
 
 #[test]
+fn manifest_runner_background_symlink_keeps_instance() {
+    let (_dir, root) = fixture("pane", "");
+    let links = tempdir().unwrap();
+    let alias = links.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let declaration = RunPluginOrAlias::RunPlugin(run(&alias.join("plugin.kdl")));
+    let declarations = || std::collections::BTreeSet::from([declaration.clone()]);
+    let mut test = TestBridge::new();
+    let client = ClientId::new(1);
+    test.connect(&[client]);
+    let id = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins(declarations(), client)
+        .unwrap();
+    test.finish_reload(id);
+    let instance = test.instance_id(id, client);
+    let next = test.bridge.next_plugin_id();
+    test.bridge
+        .reconcile_background_plugins(declarations(), client)
+        .unwrap();
+    assert_eq!(test.bridge.next_plugin_id(), next);
+    assert_eq!(test.instance_id(id, client), instance);
+
+    // Explicit reload must still follow the selected spelling to a new physical root.
+    let (_replacement, replacement) = fixture("pane", "");
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    assert!(calls(&replacement).contains("init one argument"));
+    assert_ne!(test.instance_id(id, client), instance);
+    test.bridge.unload_plugin(id).unwrap();
+    test.bridge
+        .reconcile_background_plugins(declarations(), client)
+        .unwrap();
+    assert_eq!(test.bridge.next_plugin_id(), next);
+}
+
+#[test]
+fn manifest_runner_directory_identity_on_reload_and_attachment() {
+    let (_dir, root) = fixture("pane", "pane");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    for _ in 0..2 {
+        test.bridge.reload_plugin_with_id(id).unwrap();
+        test.finish_reload(id);
+        let config = test.bridge.plugin_config_of_plugin_id(id).unwrap();
+        assert_eq!(
+            config.location,
+            RunPluginLocation::File(root.join("plugin.kdl"))
+        );
+        assert_eq!(config.path, root);
+    }
+    let second = ClientId::new(2);
+    test.bridge.add_client(second).unwrap();
+    test.finish_reload(id);
+    assert!(test.bridge.plugin_map.lock().unwrap().contains(id, second));
+    // Each peer validates Initialize.location against its physical root before logging.
+    assert_eq!(calls(&root).matches("init one argument").count(), 4);
+}
+
+#[test]
 fn manifest_runner_configured_and_git() {
     let (dir, root) = fixture("pane", "");
     let mut test = TestBridge::new();
@@ -304,7 +366,7 @@ fn manifest_runner_configured_and_git() {
     )
     .unwrap();
     let config = format!(
-        r#"plugin_runners {{ example "{}" "manifest-pane" "configured label"; }}"#,
+        r#"plugin_runners {{ example "{}" "manifest-configured" "configured label"; }}"#,
         root.join("peer").display()
     );
     let table = yinz_config::config::Config::from_kdl(&config, None)
@@ -492,12 +554,10 @@ fn manifest_runner_cleanup_attempts_and_replacement() {
         if reload {
             let log = events.lock();
             let disposed = log.iter().position(|(_, e)| *e == Disposed).unwrap();
-            assert!(
-                log[disposed + 1..]
-                    .iter()
-                    .any(|(g, e)| g != old && *e == Registered),
-                "{log:?}"
-            );
+            let current = log[disposed + 1..]
+                .iter()
+                .find_map(|(g, e)| (g != old && *e == Registered).then_some(*g))
+                .expect("replacement registered after disposal");
             drop(log);
             assert_eq!(test.bridge.panes.lock().unwrap().scanned(id), Some(false));
             let host = test
@@ -522,9 +582,24 @@ fn manifest_runner_cleanup_attempts_and_replacement() {
                     shutdown.clone(),
                 )
                 .unwrap();
-            test.bridge.plugin_tick(id, *old, shutdown);
-            test.settle(id);
+            // A retired mailbox cannot be claimed. Exercise generation filtering
+            // independently, with the same subscribed event and no claim token.
+            let deliver = |test: &mut TestBridge, generation| {
+                test.bridge
+                    .plugin_event(
+                        id,
+                        generation,
+                        vec![(client, Event::ConfigWasWrittenToDisk)],
+                        shutdown.clone(),
+                    )
+                    .unwrap();
+                test.settle(id);
+            };
+            test.bridge.plugin_tick(id, *old, shutdown.clone());
+            deliver(&mut test, *old);
             assert!(!calls(&root).contains("ConfigWasWrittenToDisk"));
+            deliver(&mut test, current);
+            assert_eq!(calls(&root).matches("ConfigWasWrittenToDisk").count(), 1);
             test.pipe(id, "replacement");
             test.settle(id);
             assert_eq!(test.pipe_acknowledgements(), ["replacement"]);

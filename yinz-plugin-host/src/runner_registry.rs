@@ -59,12 +59,11 @@ impl RunnerRegistry {
         config: &mut yinz_config::plugins::PluginConfig,
         attempt: Option<&std::sync::OnceLock<String>>,
     ) -> Result<Option<Arc<dyn crate::runner::Runner>>> {
+        use yinz_types::input::layout::RunPluginLocation;
         use yinz_types::input::plugins::{plugin_entry, PluginEntry};
         if config.manifest.is_none() && plugin_entry(&config.path) == PluginEntry::Manifest {
-            if matches!(
-                config.location,
-                yinz_types::input::layout::RunPluginLocation::Git(_)
-            ) && config.repository_root.is_none()
+            if matches!(config.location, RunPluginLocation::Git(_))
+                && config.repository_root.is_none()
             {
                 bail!("repository plugin was not prepared");
             }
@@ -111,6 +110,11 @@ impl RunnerRegistry {
                 format!("unknown plugin runner {name:?}\nconfigured runners: {configured}")
             } else {
                 if file.manifest.workers.is_empty() {
+                    // A reload can reselect a different physical parent. Keep the declaration
+                    // for the next read, but initialize this instance with the prepared identity.
+                    if matches!(config.location, RunPluginLocation::File(_)) {
+                        config.location = RunPluginLocation::File(path);
+                    }
                     return Ok(Some(Arc::new(crate::manifest::Manifest {
                         file,
                         name: name.to_owned(),
