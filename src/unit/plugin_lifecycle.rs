@@ -140,7 +140,7 @@ fn file_status(
 #[test]
 #[cfg(unix)]
 fn inspect_native_destination_and_retained_status_preserve_bytes() {
-    for siblings in [[b'a', b'b'], [0xfe, 0xff]] {
+    for siblings in [*b"ab", [0xfe, 0xff]] {
         check_manifest_inspect(siblings);
     }
 }
