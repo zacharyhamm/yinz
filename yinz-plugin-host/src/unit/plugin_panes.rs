@@ -326,6 +326,23 @@ fn plugin_panes_failures_before_the_declaration_create_no_pane() {
 }
 
 #[test]
+fn manifest_location_toast_omits_backtrace_but_completion_keeps_it() {
+    let mut ledger = PaneLedger::default();
+    let (request, mut rx) = show_request(1, Some(CLIENT), None);
+    ledger.request(P1, 1, request);
+    let reason = "manifest plugins cannot be started yet (runner \"exec\")";
+    let error = format!("[plugin-source:tools] tools/plugin.kdl\nReason: {reason}\n\nStack backtrace:\n   0: anyhow");
+    assert_eq!(
+        kinds(&ledger.fail(P1, 1, &error)),
+        [format!(
+            "Toast({reason} (yinz plugins log plugin_1)\n{})",
+            location(1)
+        )]
+    );
+    assert_eq!(answered(&mut rx).error_message, Some(error));
+}
+
+#[test]
 fn plugin_panes_repeated_early_failures_update_the_preserved_slot() {
     let mut ledger = PaneLedger::default();
     ledger.request(P1, 1, placed(1));

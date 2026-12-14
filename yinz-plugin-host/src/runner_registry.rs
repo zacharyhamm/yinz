@@ -14,7 +14,9 @@ const MANIFEST_REASON: &str = "\nReason: ";
 /// Extract only the runner diagnostic, leaving the full source in logs and status.
 pub(crate) fn manifest_reason(error: &str) -> Option<&str> {
     let attributed = error.strip_prefix("[plugin-source:")?;
-    Some(attributed.rsplit_once(MANIFEST_REASON)?.1)
+    let (_, reason) = attributed.rsplit_once(MANIFEST_REASON)?;
+    // Debug formatting can append a backtrace after the reason line.
+    reason.lines().next()
 }
 
 #[derive(Debug)]
