@@ -3001,9 +3001,7 @@ build "./build""#,
             };
             fs::write(
                 folder.join("plugin.kdl"),
-                format!(
-                    "runner \"exec\"\ncommand \"peer\" \"probe-{mode}\" \"$literal\"{extra}"
-                ),
+                format!("runner \"exec\"\ncommand \"peer\" \"probe-{mode}\" \"$literal\"{extra}"),
             )
             .unwrap();
             let mut cmd = cli(root, &["check", "demo", "--handshake", "--json"]);
@@ -3015,10 +3013,7 @@ build "./build""#,
             let out = cmd.env("PATH", path).output().unwrap();
             if reason.is_empty() {
                 success(out);
-                assert_eq!(
-                    observed(&folder)["argv"],
-                    json!(["probe-ok", "$literal"])
-                );
+                assert_eq!(observed(&folder)["argv"], json!(["probe-ok", "$literal"]));
             } else {
                 assert!(!out.status.success());
                 let r: Value = serde_json::from_slice(&out.stdout).unwrap();

@@ -1029,10 +1029,7 @@ pub(crate) mod registry {
         let selection =
             yinz_config::plugins::ManifestSelection::new(root.join("plugin.kdl")).unwrap();
         let config = Config::from_kdl(
-            &format!(
-                r#"plugin_runners {{ custom {:?} "manifest-stall"; }}"#,
-                peer()
-            ),
+            &format!(r#"plugin_runners {{ custom {:?} "probe-stall"; }}"#, peer()),
             None,
         )
         .unwrap();

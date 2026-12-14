@@ -243,31 +243,13 @@ impl Client {
             .result
             .map_err(EvalError::into_error)
             .context("Initialize")?;
-        let runtime = &mut group.0;
-        let state = runtime.wire.clone().context("missing runner handshake")?;
-        let charges = runtime.group.unwrap_or_default();
-        let call = v::Call {
-            exchange_id: state.next_id()?,
-            generation: state.generation().context("runner has not initialized")?,
-            group: if charges.completed {
-                v::Group::Continue
-            } else {
-                v::Group::Start
-            },
-            operation: v::Operation::Describe(v::Configuration { configuration }),
-            entry: v::Entry::Enter,
-            actor: None,
-        };
-        let output = runtime
-            .submit_call(state, call, deadline, ResultKind::Value, charges)
+        // Explicit offline discovery also probes runners that do not advertise
+        // optional live pane confirmation. Keep the original startup budget.
+        group
+            .describe_until(configuration, deadline)
             .context("Describe")?
-            .ordinary()
             .result
-            .context("Describe")?;
-        let Output::Value(Value::Bool(pane)) = output else {
-            bail!("Describe expected a boolean pane result")
-        };
-        Ok(pane)
+            .context("Describe")
     }
     pub fn ready(&self) -> Option<&v::Ready> {
         self.0.ready()
@@ -382,6 +364,10 @@ impl<'a> Group<'a> {
             .ready()
             .context("missing runner handshake")?
             .require("describe")?;
+        self.describe_until(configuration, deadline)
+    }
+
+    fn describe_until(&mut self, configuration: Value, deadline: Instant) -> Result<Outcome<bool>> {
         let operation = v::Operation::Describe(v::Configuration { configuration });
         Ok(self
             .ordinary_call(None, operation, deadline, ResultKind::Value)?
@@ -503,7 +489,6 @@ impl Charges {
             ..Default::default()
         };
         let result = match f.value {
-            Ok(v::Value::Pane(pane)) if kind == ResultKind::Value => Ok(Output::Value(pane)),
             Ok(value) => {
                 if kind == ResultKind::Value {
                     // Session matches the variant to the pending discovery operation.
