@@ -1102,6 +1102,25 @@ fn read_manifest_public_api() {
         let pin = root.join("./");
         fs::write(&path, text).unwrap();
         fs::write(root.join("shared"), "").unwrap();
+        let parent = fs::File::open(root.join("tools")).unwrap();
+        if let Some(gap) = build_output::held_attachment_gap(&parent) {
+            for boundary in [None, Some(pin.as_path())] {
+                let err = read_manifest(&path, boundary).unwrap_err();
+                assert_eq!(err.selected.as_os_str(), path.as_os_str());
+                let message = err.to_string();
+                assert!(
+                    message.contains("initial binding failed")
+                        && message.contains(&format!("manifest parent held {gap}")),
+                    "{message}"
+                );
+            }
+            eprintln!("reader fixture lacks directory attachment evidence: {gap}");
+            assert_ne!(
+                std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+                Ok("1")
+            );
+            return;
+        }
         (
             read_manifest(&path, Some(&pin)).unwrap(),
             read_manifest(&path, None).unwrap_err(),

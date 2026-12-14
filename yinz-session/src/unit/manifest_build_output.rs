@@ -265,6 +265,19 @@ fn attachment_gap(base: &File, selected: Option<&str>) -> Option<Gap> {
     })
 }
 
+pub(super) fn held_attachment_gap(base: &File) -> Option<String> {
+    let gap = attachment_gap(base, None)?;
+    Some(match gap.reason {
+        ValidationReason::Evidence(reason) => format!("identity unavailable ({reason:?})"),
+        ValidationReason::Native => format!(
+            "unavailable ({:?}: {})",
+            gap.native,
+            io::Error::from_raw_os_error(gap.errno.unwrap())
+        ),
+        _ => panic!("unexpected attachment gap: {gap:?}"),
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn qualification_gap(base: &File, spelling: &str) -> Option<Gap> {
     use std::os::fd::{FromRawFd, OwnedFd};

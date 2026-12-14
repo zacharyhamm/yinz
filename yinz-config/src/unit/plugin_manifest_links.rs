@@ -1247,26 +1247,24 @@ fn capable(force: bool) -> bool {
         assert_eq!(fs, "apfs");
     }
     #[cfg(target_os = "linux")]
-    if ok {
-        if let Err(e) = probe_qualification(&base, operand) {
-            let d = Declaration::entrypoint(Path::new(LABEL), "./ordinary");
-            let result = validate_manifest_path(d, base.as_fd(), base.as_fd()).unwrap();
-            let Verdict::Insufficient(site) = result.outcome else {
-                panic!("{result}")
-            };
-            assert_eq!(
-                (site.operation, site.reason, site.errno),
-                (Op::QualificationOpen, Stop::Native, Some(e))
-            );
-            assert!(matches!(
-                super::super::discover_manifest_path(d, base.as_fd())
-                    .unwrap()
-                    .outcome,
-                Outcome::LinkHandoff { .. }
-            ));
-            eprintln!("measured qualification unavailable errno {e}");
-            ok = false;
-        }
+    if ok && let Err(e) = probe_qualification(&base, operand) {
+        let d = Declaration::entrypoint(Path::new(LABEL), "./ordinary");
+        let result = validate_manifest_path(d, base.as_fd(), base.as_fd()).unwrap();
+        let Verdict::Insufficient(site) = result.outcome else {
+            panic!("{result}")
+        };
+        assert_eq!(
+            (site.operation, site.reason, site.errno),
+            (Op::QualificationOpen, Stop::Native, Some(e))
+        );
+        assert!(matches!(
+            super::super::discover_manifest_path(d, base.as_fd())
+                .unwrap()
+                .outcome,
+            Outcome::LinkHandoff { .. }
+        ));
+        eprintln!("measured qualification unavailable errno {e}");
+        ok = false;
     }
     assert!(ok || !(strict() || force));
     eprintln!(

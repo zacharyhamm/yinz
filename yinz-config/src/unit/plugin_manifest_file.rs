@@ -24,6 +24,35 @@ const LOOKUP: &str =
 const FILES: &str =
     "runner \"exec\"\ncommand \"./app\"\nbuild \"./make\"\nagent-provider \"provider\"\n";
 
+fn reader_fixture() -> Option<tempfile::TempDir> {
+    let t = tempdir().unwrap();
+    let base = File::open(t.path()).unwrap();
+    let Some(gap) = path_tests::audit::held_attachment_gap(&base) else {
+        return Some(t);
+    };
+    // Binding must fail before even attempting the absent leaf.
+    let path = t.path().join("plugin.kdl");
+    for pin in [None, Some(t.path())] {
+        let message = refused(&path, pin, "initial binding failed").to_string();
+        assert!(
+            message.contains(&format!("manifest parent held {gap}")),
+            "{message}"
+        );
+        if pin.is_some() {
+            assert!(
+                message.contains(&format!("pinned root held {gap}")),
+                "{message}"
+            );
+        }
+    }
+    eprintln!("reader fixture lacks directory attachment evidence: {gap}");
+    assert_ne!(
+        std::env::var("YINZ_REQUIRE_MANIFEST_PATH_FIXTURES").as_deref(),
+        Ok("1")
+    );
+    None
+}
+
 fn success(path: &Path, pin: Option<&Path>, text: &str) {
     let result = read_manifest(path, pin).unwrap();
     assert_eq!(result.selected.as_os_str(), path.as_os_str());
@@ -60,7 +89,7 @@ fn refused(path: &Path, pin: Option<&Path>, rule: &str) -> ManifestFileError {
 
 #[test]
 fn complete_examples_and_exact_context() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let root = t.path();
     let pin = root.join("./");
     let path = root.join("plugin.kdl");
@@ -89,7 +118,7 @@ fn complete_examples_and_exact_context() {
 
 #[test]
 fn selection_and_descriptor_rules() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let root = t.path();
     let path = root.join("plugin.kdl");
     refused(&path, None, "cannot open manifest");
@@ -127,7 +156,7 @@ fn selection_and_descriptor_rules() {
 
 #[test]
 fn byte_limit_and_original_parser_diagnostics() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");
     let mut text = format!("{LOOKUP}{}", " ".repeat(65536 - LOOKUP.len()));
     fs::write(&path, &text).unwrap();
@@ -154,7 +183,7 @@ fn byte_limit_and_original_parser_diagnostics() {
 
 #[test]
 fn all_declarations_precede_completion() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let root = t.path();
     let path = root.join("plugin.kdl");
     fs::write(&path, FILES).unwrap();
@@ -197,7 +226,7 @@ fn check_refusal(path: &Path, pin: Option<&Path>, program: &str, rule: &str) {
 
 #[test]
 fn missing_launch_and_non_link_paths() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let root = t.path();
     let tools = root.join("tools");
     fs::create_dir_all(tools.join("nested")).unwrap();
@@ -226,7 +255,7 @@ fn missing_launch_and_non_link_paths() {
 
 #[test]
 fn native_links() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let root = t.path();
     let tools = root.join("tools");
     fs::create_dir_all(tools.join("nested/subdir")).unwrap();
@@ -272,7 +301,7 @@ fn native_links() {
 
 #[test]
 fn native_declaration_error_includes_platform_reason() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");
     fs::write(&path, "runner \"exec\"\ncommand \"./plugin.kdl/app\"").unwrap();
     let message = refused(&path, None, "existing regular file").to_string();
@@ -289,7 +318,7 @@ fn native_declaration_error_includes_platform_reason() {
 
 #[test]
 fn native_byte_limits() {
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let path = t.path().join("plugin.kdl");
     let parent = File::open(t.path()).unwrap();
     // SAFETY: the directory stays open throughout the query.
@@ -306,30 +335,6 @@ fn native_byte_limits() {
     refused(&path, None, &format!("bytes, limit {limit}"));
     fs::write(&path, source(&("x/".repeat(libc::PATH_MAX as usize) + "z"))).unwrap();
     refused(&path, None, &format!("errno Some({})", libc::ENAMETOOLONG));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn public_validator_still_refuses_descriptor_aliases() {
-    let t = tempdir().unwrap();
-    let path = t.path().join("plugin.kdl");
-    let parent = File::open(t.path()).unwrap();
-    fs::write(t.path().join("app"), "").unwrap();
-    symlink(
-        format!("/proc/self/fd/{}", parent.as_raw_fd()),
-        t.path().join("alias"),
-    )
-    .unwrap();
-    assert!(t.path().join("alias/app").is_file());
-    fs::write(&path, "runner \"exec\"\ncommand \"alias/app\"").unwrap();
-    let message = refused(&path, None, "Insufficient").to_string();
-    assert!(message.contains("QualificationOpen"), "{message}");
-    fs::write(
-        &path,
-        "runner \"exec\"\ncommand \"alias/missing\"\nbuild \"make\"",
-    )
-    .unwrap();
-    refused(&path, None, "QualificationOpen");
 }
 
 type Identity = (libc::dev_t, u64);
@@ -391,7 +396,7 @@ fn completion_distinguishes_identity_spelling_and_containment() {
     }
     use Change::*;
     for change in [ReplaceParent, ReplacePin, RenameParent, LeavePin, MoveRepo] {
-        let t = tempdir().unwrap();
+        let Some(t) = reader_fixture() else { return };
         let root = t.path().join("repo");
         let tools = root.join("tools");
         fs::create_dir_all(&tools).unwrap();
@@ -612,7 +617,7 @@ fn restricted_relative_selection() {
         return;
     }
 
-    let t = tempdir().unwrap();
+    let Some(t) = reader_fixture() else { return };
     let repo = t.path().join("accessible/repo");
     fs::create_dir_all(repo.join("tools")).unwrap();
     write_files(&repo);

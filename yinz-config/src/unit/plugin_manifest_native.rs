@@ -1681,6 +1681,36 @@ pub(super) fn suite(strict: bool) {
     eprintln!("strict={strict}, completed 3/3");
 }
 
+// Match the held directory observation independently of the reader.
+pub(in super::super) fn held_attachment_gap(base: &File) -> Option<String> {
+    let fd = base.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    match probe(fd, c"", libc::AT_EMPTY_PATH, DUAL) {
+        Ok(st) if st.stx_mask & 0x101 == 0x101 && mount(&st).is_some() => None,
+        Ok(st) => Some(format!(
+            "identity unavailable (Partial({:?}))",
+            partial(&st, st.stx_mask)
+        )),
+        Err(errno) => {
+            assert!(matches!(
+                errno,
+                libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES
+            ));
+            Some(format!(
+                "unavailable (Statx: {})",
+                std::io::Error::from_raw_os_error(errno)
+            ))
+        },
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: the descriptor and output buffer are live.
+        (unsafe { libc::fstatfs(fd, buf.as_mut_ptr()) } < 0)
+            .then(|| format!("unavailable (Fstatfs: {})", std::io::Error::last_os_error()))
+    }
+}
+
 // An independent syscall on the actual fixture decides which assertion is
 // reachable. A weak host still exercises both public entry points.
 pub(super) fn minimum(base: &File, path: &CStr) -> bool {
