@@ -66,6 +66,35 @@ fn plugin_default_keybinds_fill_only_free_slots_and_return_after_unbind() {
 }
 
 #[test]
+fn manifest_reload_resets_default_bindings_for_all_clients() {
+    let mut configuration = SessionConfiguration::default();
+    let clients = [ClientId::new(1), ClientId::new(2)];
+    for client in clients {
+        configuration.set_client_runtime_configuration(client, Config::default());
+    }
+    let key = KeyWithModifier::from_str("Alt x").unwrap();
+    for action in [Some(Action::NoOp), None, Some(Action::Quit)] {
+        let mut defaults = Keybinds::default();
+        if let Some(action) = &action {
+            defaults
+                .0
+                .entry(InputMode::Normal)
+                .or_default()
+                .insert(key.clone(), vec![action.clone()]);
+        }
+        configuration.register_plugin_default_keybinds(crate::PluginId::new(8), defaults);
+        for client in clients {
+            assert_eq!(
+                configuration
+                    .get_client_keybinds(&client)
+                    .get_actions_for_key_in_mode(&InputMode::Normal, &key),
+                action.clone().map(|action| vec![action]).as_ref()
+            );
+        }
+    }
+}
+
+#[test]
 fn lower_plugin_id_wins_default_keybind_conflicts_until_it_unloads() {
     let key = KeyWithModifier::from_str("Alt x").unwrap();
     let mut configuration = SessionConfiguration::default();

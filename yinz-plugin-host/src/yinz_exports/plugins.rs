@@ -728,7 +728,7 @@ pub(super) fn clear_key_presses_intercepts(env: &mut PluginEnv) {
         .senders
         .send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(
             env.plugin_id,
-            env.client_id,
+            Some(env.client_id),
         ));
 }
 

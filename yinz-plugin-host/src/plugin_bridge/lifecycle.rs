@@ -1,6 +1,28 @@
 //! Plugin preparation, instance replacement, client attachment, and teardown.
 use super::*;
 
+fn clear_default_bindings(senders: &ThreadSenders, pid: PluginId) {
+    let _ = senders.send_to_server(ServerInstruction::RebindKeys {
+        client_id: ClientId::NONE,
+        keys_to_rebind: vec![],
+        keys_to_unbind: vec![],
+        write_config_to_disk: false,
+        plugin_id: Some(pid),
+    });
+}
+
+// Unconditional cleanup avoids taking a busy guest's lock during stop.
+fn clear_screen_registrations(
+    senders: &ThreadSenders,
+    plugin_id: PluginId,
+    client: Option<ClientId>,
+) {
+    let _ = senders.send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(
+        plugin_id, client,
+    ));
+    let _ = senders.send_to_screen(ScreenInstruction::ClearAllPluginHighlights(plugin_id));
+}
+
 fn make_plugin_url_path_safe(url: String) -> String {
     url
 }
@@ -871,13 +893,7 @@ impl PluginBridge {
         if let (Some(cancel), true) = (&cancel, still_loading) {
             cancel.store(true, Ordering::Relaxed);
         }
-        let _ = self.senders.send_to_server(ServerInstruction::RebindKeys {
-            client_id: ClientId::NONE,
-            keys_to_rebind: vec![],
-            keys_to_unbind: vec![],
-            write_config_to_disk: false,
-            plugin_id: Some(pid),
-        });
+        clear_default_bindings(&self.senders, pid);
         self.cancel_permission_requests(pid, None);
         {
             let mut panes = self.panes.lock().unwrap();
@@ -959,19 +975,7 @@ impl PluginBridge {
         for (index, ((plugin_id, client_id), (running_plugin, subscriptions))) in
             plugins_to_cleanup.into_iter().enumerate()
         {
-            // Unconditionally, rather than asking the plugin whether it intercepts: asking
-            // takes its lock, and an instance still running on its executor thread holds that
-            // lock for as long as it runs. The screen only drops an intercept that is this
-            // plugin's, so a clear for one that never intercepted costs nothing.
-            let _ = self
-                .senders
-                .send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(
-                    plugin_id, client_id,
-                ));
-            // Clear any regex highlights this plugin registered across all panes
-            let _ = self
-                .senders
-                .send_to_screen(ScreenInstruction::ClearAllPluginHighlights(plugin_id));
+            clear_screen_registrations(&self.senders, plugin_id, Some(client_id));
 
             let cleanup =
                 move |senders: ThreadSenders,
@@ -1199,6 +1203,7 @@ impl PluginBridge {
             log::error!("Could not find running plugin with id: {}", plugin_id);
             return Ok(());
         };
+        let retiring_manifest = plugin_config.manifest.is_some();
         if let RunPluginLocation::Git(source) = &plugin_config.location {
             plugin_config.path = source.entrypoint.clone();
             plugin_config.repository_root = None;
@@ -1402,6 +1407,12 @@ impl PluginBridge {
                     loading_context.plugin_own_data_dir = directory.path().to_path_buf();
                     loading_context.temporary_data_dir = directory.clone();
                 }
+            }
+            // Cleanup hooks can register again. Queue resets on each destination before
+            // load can send fresh registrations under the retained plugin ID.
+            if retiring_manifest {
+                clear_default_bindings(&senders, plugin_id);
+                clear_screen_registrations(&senders, plugin_id, None);
             }
             // A replacement must opt in again, including when BeforeClose resubscribed.
             let _ =

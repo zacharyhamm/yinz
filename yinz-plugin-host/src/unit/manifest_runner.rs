@@ -585,6 +585,98 @@ fn manifest_runner_directed_and_broadcast_pipes() {
 }
 
 #[test]
+fn manifest_runner_reload_releases_registrations_before_replacement() {
+    use discovery::Event::{Disposed, Initialized};
+    let grants = r#"permissions "InterceptInput" "Reconfigure" "ChangeApplicationState""#;
+    let (_dir, root) = fixture("register-old", grants);
+    let mut test = TestBridge::new();
+    let id = test.bridge.next_plugin_id();
+    let screen = test.receiver::<ScreenInstruction>();
+    let server = test.receiver::<ServerInstruction>();
+    let registrations = move || {
+        let mut messages = vec![];
+        for (instruction, _) in screen.try_iter() {
+            match instruction {
+                ScreenInstruction::InterceptKeyPresses(pid, _) if pid == id => {
+                    messages.push("intercept".to_owned())
+                },
+                ScreenInstruction::SetPluginRegexHighlights {
+                    plugin_id,
+                    highlights,
+                    ..
+                } if plugin_id == id => messages.push(highlights[0].pattern.clone()),
+                ScreenInstruction::ClearKeyPressesIntercepts(pid, None) if pid == id => {
+                    messages.push("release".into())
+                },
+                ScreenInstruction::ClearAllPluginHighlights(pid) if pid == id => {
+                    messages.push("clear".into())
+                },
+                ScreenInstruction::PluginUnloaded(pid) if pid == id => {
+                    panic!("lost retained identity")
+                },
+                _ => {},
+            }
+        }
+        for (instruction, _) in server.try_iter() {
+            if let ServerInstruction::RebindKeys {
+                plugin_id: Some(pid),
+                keys_to_rebind,
+                ..
+            } = instruction
+                && pid == id
+            {
+                messages.push(
+                    if keys_to_rebind.is_empty() {
+                        "reset"
+                    } else {
+                        "bind"
+                    }
+                    .into(),
+                );
+            }
+        }
+        messages
+    };
+    let registrations = Arc::new(registrations);
+    let phases = Arc::new(Mutex::new(Vec::new()));
+    let observed = phases.clone();
+    let drain = registrations.clone();
+    let _probe = discovery::observe(&root.join("plugin.kdl"), move |_, _, _, event| {
+        if matches!(event, Disposed | Initialized) {
+            observed.lock().unwrap().push((event, drain()));
+        }
+    });
+    assert_eq!(start(&mut test, run(&root)), id);
+    assert_eq!(
+        std::mem::take(&mut *phases.lock().unwrap()),
+        [(Initialized, vec![])]
+    );
+    assert_eq!(registrations(), ["intercept", "old", "bind"]);
+    for (mode, permissions) in [("pane", ""), ("register-new", grants)] {
+        write(&root, mode, permissions);
+        test.bridge.reload_plugin_with_id(id).unwrap();
+        test.finish_reload(id);
+        // The two destination queues are drained synchronously at each guest boundary.
+        assert_eq!(
+            std::mem::take(&mut *phases.lock().unwrap()),
+            [
+                (Disposed, vec![]),
+                (
+                    Initialized,
+                    vec!["release".into(), "clear".into(), "reset".into()]
+                ),
+            ]
+        );
+        let expected = if permissions.is_empty() {
+            vec![]
+        } else {
+            vec!["intercept", "new", "bind"]
+        };
+        assert_eq!(registrations(), expected);
+    }
+}
+
+#[test]
 fn manifest_runner_cleanup_attempts_and_replacement() {
     for (reload, interrupt, mode) in [
         (false, false, "pane"),

@@ -661,6 +661,23 @@ fn manifest(
                 if mode == "manifest-hook" {
                     callback(json!({"Subscribe":["Hook"]}), None)??;
                 }
+                if let Some(pattern) = mode.strip_prefix("manifest-register-") {
+                    callback(json!("InterceptKeyPresses"), None)??;
+                    callback(
+                        json!({"RegisterDefaultKeybindings":
+                            r#"keybinds { normal { bind "Alt x" { NoOp; }; }; }"#
+                        }),
+                        None,
+                    )??;
+                    callback(
+                        json!({"SetPaneRegexHighlights":[{"Terminal":1},[{
+                            "pattern":pattern, "style":"Emphasis0", "layer":"Hint",
+                            "context":{}, "on_hover":false, "bold":false,
+                            "italic":false, "underline":true
+                        }]]}),
+                        None,
+                    )??;
+                }
                 if mode == "manifest-grants" {
                     callback(json!("GetLayoutDir"), None)??;
                     let denial = callback(json!("CloseFocus"), None)?.unwrap_err();

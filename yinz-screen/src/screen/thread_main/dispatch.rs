@@ -2198,9 +2198,9 @@ pub(super) fn dispatch(
             state.keybind_intercepts.insert(client_id, plugin_id);
         },
         ScreenInstruction::ClearKeyPressesIntercepts(plugin_id, client_id) => {
-            if state.keybind_intercepts.get(&client_id) == Some(&plugin_id) {
-                state.keybind_intercepts.remove(&client_id);
-            }
+            state.keybind_intercepts.retain(|client, owner| {
+                *owner != plugin_id || client_id.is_some_and(|target| target != *client)
+            });
         },
         ScreenInstruction::ReplacePaneWithExistingPane(
             old_pane_id,

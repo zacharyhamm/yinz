@@ -50,9 +50,12 @@ fn clearing_another_plugins_intercept_leaves_this_ones_in_place() {
 
     for step in [
         ScreenInstruction::InterceptKeyPresses(crate::PluginId::new(intercepting), client_id),
-        ScreenInstruction::ClearKeyPressesIntercepts(crate::PluginId::new(other), client_id),
+        ScreenInstruction::ClearKeyPressesIntercepts(crate::PluginId::new(other), Some(client_id)),
         typed('x', client_id),
-        ScreenInstruction::ClearKeyPressesIntercepts(crate::PluginId::new(intercepting), client_id),
+        ScreenInstruction::ClearKeyPressesIntercepts(
+            crate::PluginId::new(intercepting),
+            Some(client_id),
+        ),
         typed('y', client_id),
     ] {
         let _ = mock_screen.to_screen.send(step);
@@ -72,6 +75,49 @@ fn clearing_another_plugins_intercept_leaves_this_ones_in_place() {
         intercepted_keys(&received.lock()),
         vec![(yinz_types::internal_ids::PluginId::new(intercepting), 'x')],
         "the other plugin's clear left the intercept standing; the plugin's own ended it"
+    );
+}
+
+#[test]
+fn manifest_reload_returns_shared_clients_to_terminal_until_fresh_intercept() {
+    let size = Size { cols: 80, rows: 24 };
+    let mut mock = MockScreen::new(size);
+    let first = mock.main_client_id;
+    let second = ClientId::new(2);
+    assert_ne!(first, second);
+    let plugin = PluginId::new(8);
+    let other = PluginId::new(9);
+    let plugins = mock.plugin_receiver.take().unwrap();
+    let writer = mock.pty_writer_receiver.take().unwrap();
+    let thread = mock.run(None, vec![]);
+    for instruction in [
+        ScreenInstruction::AddClient(second, size, None, None),
+        ScreenInstruction::InterceptKeyPresses(plugin, first),
+        ScreenInstruction::InterceptKeyPresses(plugin, second),
+        typed('a', first),
+        typed('b', second),
+        ScreenInstruction::ClearKeyPressesIntercepts(plugin, None),
+        typed('c', first),
+        typed('d', second),
+        ScreenInstruction::InterceptKeyPresses(plugin, second),
+        ScreenInstruction::ClearKeyPressesIntercepts(other, None),
+        typed('e', second),
+    ] {
+        mock.to_screen.send(instruction).unwrap();
+    }
+    mock.teardown(vec![thread]);
+    let writes: Vec<_> = writer
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PtyWriteInstruction::Write(bytes, _, _) => Some(bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, [b"c".to_vec(), b"d".to_vec()]);
+    let events: Vec<_> = plugins.try_iter().map(|(event, _)| event).collect();
+    assert_eq!(
+        intercepted_keys(&events),
+        [(plugin, 'a'), (plugin, 'b'), (plugin, 'e')]
     );
 }
 

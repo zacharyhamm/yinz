@@ -57,6 +57,46 @@ fn leaving_a_hover_highlight_for_a_nonselectable_pane_requests_a_render() {
 }
 
 #[test]
+fn manifest_reload_replaces_click_targets_on_the_surviving_terminal() {
+    let mut tab = create_new_tab(Size { cols: 80, rows: 20 }, ModeInfo::default());
+    let terminal = crate::TerminalId::new(1);
+    let pane = PaneId::Terminal(terminal);
+    let plugin = crate::PluginId::new(42);
+    tab.handle_pty_bytes(terminal, b"old new".to_vec()).unwrap();
+    for (pattern, column, absent) in [("old", 1, 5), ("new", 5, 1)] {
+        tab.set_plugin_regex_highlights_for_pane(
+            pane,
+            plugin,
+            vec![RegexHighlight {
+                pattern: pattern.into(),
+                style: HighlightStyle::Emphasis0,
+                layer: HighlightLayer::Hint,
+                context: BTreeMap::new(),
+                on_hover: false,
+                bold: false,
+                italic: false,
+                underline: true,
+                tooltip_text: None,
+            }],
+            &Style::default(),
+        );
+        let terminal = tab
+            .get_pane_with_id_mut(pane)
+            .unwrap()
+            .terminal_mut()
+            .unwrap();
+        let hit = terminal
+            .plugin_highlight_at(&Position::new(0, column))
+            .unwrap();
+        assert_eq!((hit.0, hit.1.as_str()), (plugin, pattern));
+        assert!(terminal
+            .plugin_highlight_at(&Position::new(0, absent))
+            .is_none());
+        tab.clear_all_plugin_highlights(plugin);
+    }
+}
+
+#[test]
 fn click_on_plugin_highlight_sends_highlight_clicked() {
     let size = Size {
         cols: 121,
