@@ -79,6 +79,17 @@ impl ManifestSelection {
     }
 }
 
+/// A directory won the search, but its manifest was absent. Keep the
+/// candidate for focus lookups without treating it as a loadable manifest.
+#[derive(Debug)]
+pub struct MissingDirectoryManifest(pub PathBuf);
+
+impl std::fmt::Display for MissingDirectoryManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "expected manifest {}", self.0.display())
+    }
+}
+
 pub enum FileSelection {
     Steel(Option<PathBuf>),
     Manifest(ManifestSelection),
@@ -310,8 +321,13 @@ impl PluginConfig {
                 path
             } else if meta.is_dir() || (meta.is_symlink() && path.is_dir()) {
                 let selected = path.join(MANIFEST_NAME);
-                fs::symlink_metadata(&selected)
-                    .with_context(|| format!("expected manifest {}", selected.display()))?;
+                if let Err(error) = fs::symlink_metadata(&selected) {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        return Err(error).context(MissingDirectoryManifest(selected));
+                    }
+                    return Err(error)
+                        .with_context(|| format!("expected manifest {}", selected.display()));
+                }
                 selected
             } else if kind == PluginEntry::Steel {
                 // Steel has always followed the final link and searched again on ENOENT.

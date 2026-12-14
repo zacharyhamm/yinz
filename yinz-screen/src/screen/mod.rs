@@ -4491,6 +4491,15 @@ impl Screen {
         self.update_plugin_pane_location(plugin_id, location);
     }
 
+    // Selection and placement arrive independently, including on a reload
+    // that recreates a pane after a headless interval.
+    fn apply_manifest_identity(&mut self, plugin_id: PluginId) -> bool {
+        let Some(path) = self.core.manifest_identities.get(&plugin_id) else {
+            return false;
+        };
+        self.update_plugin_pane_location(plugin_id, RunPluginLocation::File(path.clone()))
+    }
+
     fn update_plugin_pane_location(
         &mut self,
         plugin_id: PluginId,

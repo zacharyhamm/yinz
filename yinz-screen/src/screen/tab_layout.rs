@@ -149,6 +149,8 @@ impl Screen {
             for plugin_id in placed_plugins {
                 if self.plugin_has_no_pane(plugin_id) {
                     removed_plugin_panes |= self.remove_plugin_pane_quietly(plugin_id);
+                } else {
+                    self.apply_manifest_identity(plugin_id);
                 }
             }
             if removed_plugin_panes {
@@ -525,6 +527,7 @@ impl Screen {
                     removed_plugin_panes |= self.remove_plugin_pane_quietly(*plugin_id);
                     continue;
                 }
+                self.apply_manifest_identity(*plugin_id);
                 let pane_id = PaneId::Plugin(*plugin_id);
                 let plugin_exists = self
                     .core

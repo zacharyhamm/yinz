@@ -1750,6 +1750,16 @@ permissions "ReadApplicationState"
                 session.send_stdin(b"x");
                 session.wait_until("edited frame", |s| s.contains(&edited));
             }
+            if !file_first && view == "pane" {
+                session.run_cli_action(CliAction::ToggleFloatingPanes { tab_id: None });
+                session.wait_until("edited pane hidden", |s| !s.contains(&edited));
+                let manifest = root.join("plugin.kdl");
+                let saved = root.join("plugin.kdl.saved");
+                fs::rename(&manifest, &saved).unwrap();
+                assert_eq!(launch(first, view), id);
+                session.wait_until("refocused during rename", |s| s.contains(&edited));
+                fs::rename(saved, manifest).unwrap();
+            }
             assert_eq!(launch(second, view), id);
             let response = inspect();
             assert_eq!(response.plugins.len(), 1, "{response:?}");
@@ -1831,15 +1841,7 @@ fn manifest_runner_session_retargets_pane_url_on_reload_by_id() {
     };
     let id = wait_for_status(PluginState::Running, file_plugins).id;
     assert_eq!(target, format!("plugin_{id}"));
-    // Both targets stay installed. A second switch exercises the original declaration.
-    for label in ["SECOND", "FIRST"] {
-        fs::remove_file(&current).unwrap();
-        symlink(root.join(label), &current).unwrap();
-        manifest_cli(&session, "reload", &target, id);
-        session.wait_until("replacement pane", |s| {
-            s.contains(&format!("size {label};"))
-        });
-        assert_eq!(wait_for_status(PluginState::Running, file_plugins).id, id);
+    let pane_urls = || {
         let (code, output) = session.run_cli_action_reporting(CliAction::ListPanes {
             tab: false,
             command: false,
@@ -1850,16 +1852,71 @@ fn manifest_runner_session_retargets_pane_url_on_reload_by_id() {
         });
         assert_eq!(code, 0, "{output}");
         let panes: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
-        let urls: Vec<_> = panes
+        panes
             .iter()
             .filter_map(|p| p["plugin_url"].as_str())
             .filter(|url| url.starts_with("file:"))
-            .collect();
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // Keep both installations. Switch back through the original declaration
+    // after both a retained pane and a pane recreated at an unchanged identity.
+    for (label, headless) in [
+        ("SECOND", false),
+        ("FIRST", false),
+        ("SECOND", true),
+        ("FIRST", false),
+    ] {
+        fs::remove_file(&current).unwrap();
+        symlink(root.join(label), &current).unwrap();
+        if headless {
+            fs::write(
+                current.join("plugin.kdl"),
+                r#"runner "exec"
+command "./peer" "manifest-pane" "HEADLESS"
+permissions "ReadApplicationState"
+"#,
+            )
+            .unwrap();
+            manifest_cli(&session, "reload", &target, id);
+            let running = wait_for_status(PluginState::Running, || {
+                let mut response = file_plugins();
+                response.plugins.retain(|p| p.pane == Some(false));
+                response
+            });
+            assert_eq!(running.id, id);
+            session.wait_until("pane removed", |s| {
+                s.contains("READY") && !s.contains("size FIRST")
+            });
+            assert!(pane_urls().is_empty());
+            write_manifest_pane(&current, label);
+        }
+        manifest_cli(&session, "reload", &target, id);
+        let replacement = format!("size {label};");
+        if !headless {
+            session.wait_until("replacement pane", |s| s.contains(&replacement));
+        }
+        let running = wait_for_status(PluginState::Running, || {
+            let mut response = file_plugins();
+            response.plugins.retain(|p| p.pane == Some(true));
+            response
+        });
+        assert_eq!(running.id, id);
+        let urls = pane_urls();
         assert_eq!(
             urls,
             [format!("file:{}/{label}/plugin.kdl", root.display())]
         );
-        assert_eq!(focus(urls[0].to_owned()), target);
+        if headless {
+            // The restored floating pane starts unfocused.
+            assert_eq!(focus(urls[0].clone()), target);
+            session.wait_until("restored pane", |s| s.contains(&replacement));
+        }
+        session.send_stdin(b"x");
+        let edited = format!("size {label} edited;");
+        session.wait_until("edited replacement", |s| s.contains(&edited));
+        assert_eq!(focus(urls[0].clone()), target);
+        session.wait_until("focus preserved edits", |s| s.contains(&edited));
         let after = file_plugins();
         assert_eq!(after.plugins.len(), 1, "{after:?}");
         assert_eq!(after.plugins[0].id, id);

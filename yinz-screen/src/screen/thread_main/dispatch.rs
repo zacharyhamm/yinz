@@ -1479,15 +1479,8 @@ pub(super) fn dispatch(
             screen.core.plugin_search_directories = directories;
         },
         ScreenInstruction::ManifestIdentity(pid, path) => {
-            // Initial publication can precede pane placement. A changed identity
-            // comes from a successful reload that may have retained the old pane.
-            let previous = screen.core.manifest_identities.insert(pid, path.clone());
-            if previous.is_some_and(|old| old != path)
-                && screen.update_plugin_pane_location(
-                    pid,
-                    yinz_types::input::layout::RunPluginLocation::File(path),
-                )
-            {
+            screen.core.manifest_identities.insert(pid, path);
+            if screen.apply_manifest_identity(pid) {
                 screen.log_and_report_session_state()?;
             }
         },

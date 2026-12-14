@@ -178,7 +178,11 @@ impl Screen {
         }
         match self.pane_tabs_tab_mut(id) {
             Ok(tab) => {
+                let plugin = result.as_ref().ok().map(|(plugin, _)| *plugin);
                 tab.pane_tab_loaded(id, index, generation, result)?;
+                if let Some(plugin) = plugin {
+                    self.apply_manifest_identity(plugin);
+                }
                 self.report_pane_tabs()?;
                 self.log_and_report_session_state()
                     .context("failed to report loaded pane tab")?;

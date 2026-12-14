@@ -920,6 +920,34 @@ fn an_add_plugin_parked_for_a_client_is_dropped_when_the_plugin_goes_paneless() 
 }
 
 #[test]
+fn manifest_identity_precedes_floating_and_layout_placement() {
+    for layout in [false, true] {
+        let mut harness = Harness::new();
+        harness
+            .screen
+            .core
+            .manifest_identities
+            .insert(PLUGIN, "/selected/plugin.kdl".into());
+        if layout {
+            harness.land_layout_with(PLUGIN);
+        } else {
+            assert!(harness.add_plugin(PLUGIN).0);
+        }
+        let pane = PaneId::Plugin(PLUGIN);
+        let info = harness
+            .screen
+            .tab_containing_pane(pane)
+            .unwrap()
+            .get_pane_info(pane)
+            .unwrap();
+        assert_eq!(
+            info.process.plugin_url.as_deref(),
+            Some("file:/selected/plugin.kdl")
+        );
+    }
+}
+
+#[test]
 fn manifest_focus_uses_site_until_shadowed_by_user_install() {
     let mut harness = Harness::new();
     let dir = tempfile::tempdir().unwrap();

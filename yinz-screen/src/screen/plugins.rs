@@ -37,7 +37,7 @@ pub(super) struct PendingOverlayTabs {
 /// Match the host's published manifest identity. Keep the original request for
 /// a miss so that reload can repeat selection from the declaration.
 fn focus_location(request: &RunPluginOrAlias, directories: &[PathBuf]) -> Option<RunPluginOrAlias> {
-    use yinz_config::plugins::{FileSelection, PluginConfig};
+    use yinz_config::plugins::{FileSelection, MissingDirectoryManifest, PluginConfig};
 
     let RunPluginOrAlias::RunPlugin(run) = request else {
         return None;
@@ -45,13 +45,17 @@ fn focus_location(request: &RunPluginOrAlias, directories: &[PathBuf]) -> Option
     if !matches!(run.location, RunPluginLocation::File(_)) {
         return None;
     }
-    let FileSelection::Manifest(selection) =
-        PluginConfig::select_file(run, directories.iter().map(PathBuf::as_path)).ok()?
-    else {
-        return None;
+    let path = match PluginConfig::select_file(run, directories.iter().map(PathBuf::as_path)) {
+        Ok(FileSelection::Manifest(selection)) => selection.identity(),
+        Ok(FileSelection::Steel(_)) => return None,
+        Err(error) => {
+            // Keep a missing leaf distinct from a successful file selection.
+            let missing = error.downcast_ref::<MissingDirectoryManifest>()?;
+            missing.0.parent()?.canonicalize().ok()?
+        },
     };
     let mut lookup = run.clone();
-    lookup.location = RunPluginLocation::File(selection.identity());
+    lookup.location = RunPluginLocation::File(path);
     Some(RunPluginOrAlias::RunPlugin(lookup))
 }
 
@@ -66,8 +70,21 @@ pub(super) fn matches_focus(
         && let RunPluginOrAlias::RunPlugin(request) = request
         && let Some(Run::Plugin(RunPluginOrAlias::RunPlugin(running))) = running
     {
-        return matches!(&request.location, RunPluginLocation::File(path) if path == identity)
-            && request.configuration == running.configuration;
+        let RunPluginLocation::File(path) = &request.location else {
+            return false;
+        };
+        if request.configuration != running.configuration {
+            return false;
+        }
+        // During an installation update only the original directory request
+        // may reuse this instance. A retargeted directory has a different parent.
+        return path == identity
+            || (identity.parent() == Some(path.as_path())
+                && request.declared_path.is_some()
+                && request.declared_path == running.declared_path
+                && path.is_dir()
+                && std::fs::symlink_metadata(identity)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
     }
     request.is_equivalent_to_run(running)
 }
@@ -466,6 +483,7 @@ impl Screen {
             return Ok(false);
         }
         if restored_pane_tab {
+            self.apply_manifest_identity(plugin_id);
             // The surviving pane tab takes precedence over the reload's floating placement.
             let pane_id = PaneId::Plugin(plugin_id);
             if let Some(completion) = completion_tx.as_mut() {
@@ -593,6 +611,7 @@ impl Screen {
             Err::<(), _>(anyhow!("Tab index not found: {:?}", tab_index)).non_fatal();
         }
         let pane_id = PaneId::Plugin(plugin_id);
+        self.apply_manifest_identity(plugin_id);
         let plugin_exists = self.core.tabs.values().any(|tab| tab.has_plugin(plugin_id));
         if plugin_exists && let Some(pending_events) = pending.waiting_for_pane.remove(&pane_id) {
             replay_pending_plugin_events(self, pending_events)?;
@@ -964,6 +983,7 @@ impl Screen {
         }
         tab.select_pane_tab(info.id, active, pending.focus_client)?;
         tab.focus_pane_tabs(info.id, false, pending.focus_client)?;
+        self.apply_manifest_identity(*plugin);
         self.report_pane_tabs()?;
         self.log_and_report_session_state()?;
         Ok(true)
