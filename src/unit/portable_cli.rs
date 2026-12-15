@@ -124,6 +124,25 @@ fn plugins_docs_navigation_and_skill_commands() {
         run(&["skills", "show", "yinz-plugins"]).stdout,
         skill.as_bytes()
     );
+    let panel = "file:///absolute/path/panel/plugin.kdl";
+    let manifest_commands = skill
+        .split_once("## Manifest plugins\n")
+        .unwrap()
+        .1
+        .split_once("## Steel Scheme\n")
+        .unwrap()
+        .0
+        .lines()
+        .filter_map(|line| line.strip_prefix("yinz --session main plugins "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        manifest_commands,
+        [
+            format!("start {panel}"),
+            "list --running --json".to_owned(),
+            format!("stop {panel}"),
+        ]
+    );
     let mut commands = 0;
     for line in skill
         .lines()
@@ -140,7 +159,7 @@ fn plugins_docs_navigation_and_skill_commands() {
         assert!(out.status.success(), "{line}: {out:?}");
         commands += 1;
     }
-    assert_eq!(commands, 24);
+    assert_eq!(commands, 25);
 }
 
 #[test]

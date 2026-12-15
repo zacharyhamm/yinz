@@ -28,13 +28,17 @@ and grant only required permissions. Grants are fixed without a prompt.
 Edit directly and use the language's own unit tests. For Rust start with
 `testing::Harness` without a session, then build and stage the clock as
 shown in guide. Static checks run no build. Probe only a built runner
-supporting `describe`, then check live status after scheduling a launch.
+supporting `describe`. If multiple configurations share a URL, use the
+exact configuration for start and stop. Before stopping by ID, confirm
+that the ID returned by `start` matches the intended location and
+configuration in the running list.
 
 ```sh
 yinz plugins check ./panel/plugin.kdl --json
 yinz plugins check ./panel/plugin.kdl --handshake
 yinz --session main plugins start file:///absolute/path/panel/plugin.kdl
-yinz --session main plugins stop plugin_10
+yinz --session main plugins list --running --json
+yinz --session main plugins stop file:///absolute/path/panel/plugin.kdl
 ```
 
 ## Steel Scheme
