@@ -1223,7 +1223,7 @@ fn receive(socket: &UnixDatagram) -> String {
     String::from_utf8(bytes[..len].into()).unwrap()
 }
 
-fn failure(test: &TestBridge, id: PluginId, name: &str) {
+fn failure(test: &TestBridge, id: PluginId, name: &str) -> String {
     let screen = test.receiver::<ScreenInstruction>();
     let end = Instant::now() + rv::default_timeout();
     loop {
@@ -1239,7 +1239,7 @@ fn failure(test: &TestBridge, id: PluginId, name: &str) {
                 text.contains(name) && text.contains(&format!("yinz plugins log plugin_{id}")),
                 "{text}"
             );
-            break;
+            return text;
         }
     }
 }
@@ -1678,6 +1678,33 @@ fn manifest_worker_messages_permissions_and_timer() {
             .try_iter()
             .any(|(i, _)| matches!(i, ScreenInstruction::RequestPluginPermissions(..))));
     }
+}
+
+#[test]
+fn manifest_worker_failure_shows_log_command_before_long_name() {
+    use yinz_panes::ui::notification::{notification_lines, notification_width};
+
+    let logs = description::capture();
+    let name = "x".repeat(128);
+    let (_dir, root) = fixture("workers", &format!("workers \"{name}\""));
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    post(&registry(&test), &name, "crash");
+    let text = failure(&test, id, &name);
+    for cols in [30, 40] {
+        let width = notification_width(&text, cols).unwrap();
+        let visible = notification_lines(&text, width).join(" ");
+        assert!(
+            visible.starts_with(&format!("Worker failed. yinz plugins log plugin_{id}")),
+            "{visible}"
+        );
+    }
+    assert!(logs.lock().unwrap().iter().any(|line| {
+        line.contains(root.to_str().unwrap())
+            && line.contains(&format!("Plugin worker {name} failed"))
+    }));
+    update(&mut test, id);
+    assert!(calls(&root).contains("ConfigWasWrittenToDisk"));
 }
 
 #[test]

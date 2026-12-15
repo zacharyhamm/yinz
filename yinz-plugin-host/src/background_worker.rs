@@ -246,7 +246,7 @@ impl Workers {
                     }
                     if let Some((senders, plugin_id, _)) = report {
                         let text = format!(
-                            "Worker {worker_name:?} failed. See yinz plugins log plugin_{plugin_id}"
+                            "Worker failed.\nyinz plugins log plugin_{plugin_id}\n{worker_name:?}"
                         );
                         senders
                             .send_to_screen(yinz_bus::screen::ScreenInstruction::PluginNotify {

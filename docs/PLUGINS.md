@@ -77,8 +77,12 @@ runners. For example, if the list includes `python`, change `runner "Python"`
 to `runner "python"`. Yinz starts the runner in the manifest directory.
 Only run trusted plugins. External programs run with the server user's access.
 The manifest grants exactly the listed host permissions without a prompt.
-Cached grants cannot change that set. Prepare any build output yourself and
-omit named workers. After editing, use `yinz plugins reload file:tools` to
+Cached grants cannot change that set. Prepare any build output yourself.
+
+If your plugin uses [named workers](PLUGIN_RUNNERS.md#named-workers), list
+them in the manifest, for example `workers "refresh" "index"`. The parent
+and each worker process must advertise the `workers` capability at startup.
+After editing, use `yinz plugins reload file:tools` to
 read the new declarations. Use `yinz plugins stop file:tools` to stop it.
 
 If a parent symlink moves from installation A to B, `file:tools` now targets B.
