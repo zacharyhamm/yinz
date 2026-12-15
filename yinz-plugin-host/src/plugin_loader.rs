@@ -37,6 +37,17 @@ fn create_plugin_fs_entries(plugin_own_data_dir: &PathBuf, plugin_own_cache_dir:
 pub(crate) struct ManifestAttempt {
     pub marker: std::sync::OnceLock<String>,
     pub tag: std::sync::OnceLock<Arc<str>>,
+    // Attachments join the same load. Its replay may run before or after
+    // another attachment has registered a working copy.
+    pub attachment: Mutex<AttachmentFailure>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum AttachmentFailure {
+    #[default]
+    None,
+    Pending(String),
+    Published,
 }
 
 #[derive(Debug)]
@@ -56,15 +67,17 @@ pub(crate) fn report_peer_failure(
     load: Option<u64>,
     client: ClientId,
     error: &anyhow::Error,
-) {
+) -> Option<String> {
     let message = format!("plugin {id} load {load:?} peer client {client} failed: {error:#}");
     if let Some(tag) = error
         .downcast_ref::<StartError>()
         .and_then(|e| e.tag.as_deref())
     {
         crate::plugin_process::publish_error(tag, &message);
+        Some(message)
     } else {
         log::error!("{message}");
+        None
     }
 }
 

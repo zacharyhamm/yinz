@@ -1152,8 +1152,10 @@ impl WorkerRuntime {
                 if let Some(group) = &mut self.group {
                     *group = charges;
                 }
-                if self.ordinary || result.result.is_err() {
+                if result.result.is_err() {
                     self.diagnostics.offer();
+                } else if self.ordinary {
+                    self.diagnostics.offer_lines();
                 }
                 Ok(result)
             },

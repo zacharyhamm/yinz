@@ -1423,6 +1423,26 @@ impl PluginBridge {
         }
         let mut applied_plugin_paths = HashSet::new();
         for plugin_id in plugin_ids.iter().copied() {
+            if !done_receiving_permissions
+                && let Some(attempt) = self.manifest_attempts.get(&plugin_id)
+            {
+                use crate::plugin_loader::AttachmentFailure;
+                // Serialize the survivor check and status change with insertion.
+                // A delayed rejection cannot fail a recovered copy, and a later
+                // recovery may clear only the attachment error we published.
+                let map = self.plugin_map.lock().unwrap();
+                let mut failure = attempt.attachment.lock().unwrap();
+                if map.has_available_instance(plugin_id) {
+                    if matches!(*failure, AttachmentFailure::Published) {
+                        self.latest_plugin_errors.remove(&plugin_id);
+                    }
+                    *failure = AttachmentFailure::None;
+                } else if let AttachmentFailure::Pending(message) = &mut *failure {
+                    self.latest_plugin_errors
+                        .insert(plugin_id, std::mem::take(message));
+                    *failure = AttachmentFailure::Published;
+                }
+            }
             // The loader has returned, even if a live instance still needs permission.
             // Keeping it marked as loading would admit pipes after that instance fails.
             if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(plugin_id) {

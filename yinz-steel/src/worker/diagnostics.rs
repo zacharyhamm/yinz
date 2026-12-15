@@ -206,6 +206,7 @@ pub(super) struct Diagnostics {
     prefix: usize,
     terminal: Option<String>,
     attempted: usize,
+    raw_line_end: usize,
     reporter: Reporter,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     admission: Option<Admission>,
@@ -286,11 +287,27 @@ impl Diagnostics {
         }
     }
 
+    // Ordinary runners can split a line (even a UTF-8 code point) across
+    // responses. Leave its suffix in the bounded capture until LF or retirement.
+    pub(super) fn offer_lines(&mut self) {
+        if self.eof {
+            self.offer();
+        } else if !self.retiring {
+            self.report_through(self.raw_line_end);
+        }
+    }
+
     fn report(&mut self, final_input: bool) {
         if final_input {
             self.candidate.clear();
         }
-        let end = self.stable();
+        self.report_through(self.stable());
+        if final_input {
+            self.reporter.close();
+        }
+    }
+
+    fn report_through(&mut self, end: usize) {
         if let Some(sink) = &mut self.reporter.0
             && self.attempted < end
         {
@@ -299,9 +316,6 @@ impl Diagnostics {
             if !best_effort(|| drop(sink(bytes))) {
                 self.reporter.close();
             }
-        }
-        if final_input {
-            self.reporter.close();
         }
     }
 
@@ -356,6 +370,9 @@ impl Diagnostics {
     fn feed(&mut self, bytes: &[u8]) {
         if self.raw {
             let count = bytes.len().min(MAX_ERRORS - self.ordinary.len());
+            if let Some(last) = bytes[..count].iter().rposition(|&b| b == b'\n') {
+                self.raw_line_end = self.ordinary.len() + last + 1;
+            }
             self.ordinary.extend_from_slice(&bytes[..count]);
             self.truncated |= count < bytes.len();
             return;

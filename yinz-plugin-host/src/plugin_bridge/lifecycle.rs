@@ -1204,6 +1204,9 @@ impl PluginBridge {
             yinz_types::web::ApplicationFailure::Initialization,
         );
         self.cancel_permission_requests(plugin_id, instance_id);
+        if let Some(attempt) = self.manifest_attempts.get(&plugin_id) {
+            *attempt.attachment.lock().unwrap() = crate::plugin_loader::AttachmentFailure::None;
+        }
         self.latest_plugin_errors.insert(plugin_id, error);
         self.finish_pipe_requests();
 
@@ -1771,6 +1774,8 @@ impl PluginBridge {
             };
             // This attachment is not connected yet, but must share the token remove_client sets.
             loading_context.client_cancel = client_cancel.clone();
+            let attempt = loading_context.manifest_attempt.clone();
+            let cancel = loading_context.cancel.clone();
 
             log::info!(
                 "attach trace: PluginBridge::add_client client_id={client_id} plugin_id={plugin_id} executor enqueue begin"
@@ -1822,7 +1827,14 @@ impl PluginBridge {
                                 "attach trace: plugin executor client_id={client_id} plugin_id={plugin_id} plugin load failed after {:?}",
                                 load_started_at.elapsed()
                             );
-                            crate::plugin_loader::report_peer_failure(plugin_id, Some(load_id), client_id, &e);
+                            if let Some(message) = crate::plugin_loader::report_peer_failure(plugin_id, Some(load_id), client_id, &e)
+                                && let Some(attempt) = attempt
+                            {
+                                let map = plugin_map.lock().unwrap();
+                                if map.load_is_current(plugin_id, &cancel) && !map.has_available_instance(plugin_id) {
+                                    *attempt.attachment.lock().unwrap() = crate::plugin_loader::AttachmentFailure::Pending(message);
+                                }
+                            }
                             finish_failed_attach(&senders, load_id, plugin_id);
                         },
                     }

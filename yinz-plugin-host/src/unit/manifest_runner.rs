@@ -2508,6 +2508,11 @@ fn manifest_runner_runtime_exit_reaches_status_and_history() {
     assert_eq!(current.state, PluginState::Failed);
     assert_eq!(current.runner_name, None);
     let log = history(&root.join("plugin.kdl"));
+    assert_eq!(
+        log.matches("[stderr] partial-UPDATE_EXIT_SUFFIX").count(),
+        1,
+        "{log}"
+    );
     for text in [current.latest_error.unwrap(), log] {
         assert!(
             text.contains("exit status: 28") && text.contains("UPDATE_EXIT_SUFFIX"),
@@ -2574,4 +2579,139 @@ fn manifest_runner_exec_multiline_output_and_stderr() {
         );
     }
     assert_running(&status(&mut test, id));
+}
+
+#[test]
+fn manifest_runner_rejected_attachment_without_survivor() {
+    capture_history();
+    for delayed in [false, true] {
+        let (_dir, root) = fixture("reject", "");
+        let mut test = TestBridge::new();
+        let [one, two, three] = [1, 2, 3].map(ClientId::new);
+        test.connect(&[one]);
+        let (id, _) = test
+            .bridge
+            .load_plugin(
+                &Some(run(&root)),
+                None,
+                Size::default(),
+                None,
+                false,
+                Some(one),
+                shown(),
+            )
+            .unwrap();
+        test.finish_failed_reload(id);
+        let initial = status(&mut test, id);
+        assert_eq!(initial.state, PluginState::Failed);
+        assert_eq!(initial.pane, Some(false));
+        assert!(initial
+            .latest_error
+            .unwrap()
+            .contains("READY_STDERR_SUFFIX"));
+
+        let instructions = test.receiver::<PluginInstruction>();
+        let attach = |test: &mut TestBridge, client| {
+            test.bridge.add_client(client).unwrap();
+            test.wait_for_executor(id);
+            instructions
+                .try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    PluginInstruction::ApplyCachedEvents {
+                        load_id,
+                        plugin_ids,
+                        ..
+                    } if plugin_ids.contains(&id) => Some(load_id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let replay = |test: &mut TestBridge, load| {
+            test.bridge
+                .apply_cached_events_for_load(
+                    load,
+                    vec![id],
+                    false,
+                    tokio::sync::mpsc::channel(1).0,
+                )
+                .unwrap();
+            test.wait_for_executor(id);
+        };
+        let rejected = attach(&mut test, two);
+        if !delayed {
+            replay(&mut test, rejected);
+            let failed = status(&mut test, id);
+            assert_eq!(failed.state, PluginState::Failed);
+            assert!(failed.clients.is_empty());
+            assert_eq!(failed.runner_name, None);
+            let error = failed.latest_error.unwrap();
+            for part in [
+                "peer client",
+                "exec",
+                "offers protocol [1]",
+                "runner script 2 selected protocol 42",
+                "READY_STDERR_SUFFIX",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+
+        write(&root, "logs", "");
+        let recovery = attach(&mut test, three);
+        assert_eq!(rejected, recovery);
+        if delayed {
+            // The replacement is already registered when the rejection reaches the bridge.
+            replay(&mut test, rejected);
+            assert_running(&status(&mut test, id));
+        }
+        replay(&mut test, recovery);
+        let current = status(&mut test, id);
+        assert_running(&current);
+        assert_eq!(current.clients, [three]);
+        assert!(!test
+            .bridge
+            .cached_events_for_pending_plugins
+            .contains_key(&id));
+        let path = root.join("plugin.kdl");
+        let log = history(&path);
+        assert_eq!(log.matches("offers protocol [1]").count(), 2, "{log}");
+        assert!(
+            log.lines()
+                .any(|line| line.contains(&format!("[exec:{}]", path.display()))
+                    && line.contains("peer client")
+                    && line.contains("READY_STDERR_SUFFIX")),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn manifest_runner_split_stderr_across_successful_calls() {
+    capture_history();
+    let (_dir, root) = fixture("split", "");
+    let path = root.join("plugin.kdl");
+    let mut test = TestBridge::new();
+    let id = start(&mut test, run(&root));
+    let loaded = history(&path);
+    assert!(loaded.contains("[stderr] first line"), "{loaded}");
+    assert!(!loaded.contains("[stderr] split-"), "{loaded}");
+    update(&mut test, id);
+    let updated = history(&path);
+    assert!(updated.contains("[stderr] split-é"), "{updated}");
+    assert!(!updated.contains("last fragment"), "{updated}");
+    write(&root, "pane", "");
+    test.bridge.reload_plugin_with_id(id).unwrap();
+    test.finish_reload(id);
+    let log = history(&path);
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("[stderr]"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{log}");
+    for (line, expected) in lines.iter().zip(["first line", "split-é", "last fragment"]) {
+        assert!(
+            line.contains(&format!("[exec:{}]", path.display())) && line.ends_with(expected),
+            "{line}"
+        );
+    }
 }

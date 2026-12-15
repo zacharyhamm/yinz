@@ -921,6 +921,11 @@ fn manifest(
                 loaded = true;
                 dirty = true;
                 writeln!(log, "load {}", l.initial_render)?;
+                if mode == "manifest-split" {
+                    io::stderr().write_all(b"first line\nsplit-\xc3")?;
+                } else if mode == "manifest-crash" {
+                    eprint!("partial-");
+                }
                 callback(
                     json!({"Subscribe":["Key","ConfigWasWrittenToDisk","BeforeClose"]}),
                     None,
@@ -1034,12 +1039,15 @@ fn manifest(
                         )??;
                     }
                 }
+                if mode == "manifest-split" && e.event == "ConfigWasWrittenToDisk" {
+                    io::stderr().write_all(b"\xa9\nlast fragment")?;
+                }
                 if mode == "manifest-close" && e.event == "BeforeClose" {
                     eprintln!("CLOSE_EXIT_SUFFIX");
                     std::process::exit(27);
                 }
                 if mode == "manifest-crash" && e.event == "ConfigWasWrittenToDisk" {
-                    eprintln!("UPDATE_EXIT_SUFFIX");
+                    eprint!("UPDATE_EXIT_SUFFIX");
                     std::process::exit(28);
                 }
                 if e.event.get("Hook").is_some() {
